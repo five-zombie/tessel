@@ -14,6 +14,7 @@ use tessel_core::{Command, HistoryStack, PixelCoord, SceneState};
 use tessel_render::{CameraPreset, OrbitCamera, PixelCamera2D, RenderError, ViewportRenderer};
 
 use crate::input::{handle_global_shortcuts, GlobalShortcutContext};
+use crate::mcp_debounce::McpRedrawDebouncer;
 use crate::project_files::ProjectFileManager;
 use crate::settings::{
     load_api_key_from_keyring, load_or_create_mcp_token, rotate_mcp_token, AppPaths, AppSettings,
@@ -85,6 +86,7 @@ struct StudioState {
     settings: AppSettings,
     mcp_token: String,
     live_mcp: Option<LiveMcpServerHandle>,
+    mcp_debouncer: McpRedrawDebouncer,
     jobs: BackgroundJobs,
 }
 
@@ -654,23 +656,38 @@ fn handle_camera_tool_call(
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct McpPollOutcome {
+    request_redraw: bool,
+}
+
 impl StudioState {
     fn poll_live_mcp(
         &mut self,
-        mut capture_preview: impl FnMut() -> Option<Vec<u8>>,
+        now: Instant,
+        mut capture_preview: impl FnMut(
+            &mut SceneState,
+            OrbitCamera,
+            PixelCamera2D,
+            bool,
+            f32,
+            f32,
+            bool,
+        ) -> Option<Vec<u8>>,
         mut render_offscreen: impl FnMut(
             &str,
             &SceneState,
             &std::path::Path,
             &serde_json::Value,
         ) -> Result<serde_json::Value, tessel_ai::AiError>,
-    ) {
+    ) -> McpPollOutcome {
+        let mut outcome = McpPollOutcome::default();
         let pending: Vec<_> = match &self.live_mcp {
             Some(handle) => std::iter::from_fn(|| handle.rx.try_recv().ok()).collect(),
-            None => return,
+            None => return outcome,
         };
         if pending.is_empty() {
-            return;
+            return outcome;
         }
         let mut cached_preview: Option<Option<Vec<u8>>> = None;
         for req in pending {
@@ -681,8 +698,22 @@ impl StudioState {
                 .and_then(|u| u.as_str())
                 == Some("tessel://viewport/preview");
             let preview_bytes = if wants_preview {
+                let flushed = self.mcp_debouncer.flush();
+                if flushed {
+                    outcome.request_redraw = true;
+                }
                 cached_preview
-                    .get_or_insert_with(&mut capture_preview)
+                    .get_or_insert_with(|| {
+                        capture_preview(
+                            &mut self.scene,
+                            self.camera_3d,
+                            self.camera_2d,
+                            self.render_preview,
+                            self.display_light_azimuth,
+                            self.display_light_elevation,
+                            flushed,
+                        )
+                    })
                     .as_deref()
             } else {
                 None
@@ -760,6 +791,7 @@ impl StudioState {
                             } else {
                                 self.camera_3d_target = Some(vp_goal);
                             }
+                            outcome.request_redraw = true;
                         }
                         serde_json::json!({
                             "content": [{ "type": "text", "text": val.to_string() }],
@@ -791,6 +823,7 @@ impl StudioState {
                 let result = match preview {
                     Some(p) => {
                         self.render_preview = p;
+                        outcome.request_redraw = true;
                         let val = serde_json::json!({ "ok": true, "preview": p });
                         serde_json::json!({
                             "content": [{ "type": "text", "text": val.to_string() }],
@@ -815,6 +848,9 @@ impl StudioState {
             } else if call_name == "viewport_screenshot"
                 || call_name == "viewport_render_turntable_gif"
             {
+                if self.mcp_debouncer.flush() {
+                    outcome.request_redraw = true;
+                }
                 let id = req
                     .payload
                     .get("id")
@@ -855,6 +891,8 @@ impl StudioState {
                 }))
             } else {
                 let prev_uid = self.scene.scene_uid();
+                let prev_rev = self.scene.revision;
+                let prev_dirty = self.scene.dirty_viewport;
                 let resp = dispatch_mcp_message_with_preview(
                     &req.payload,
                     &mut self.scene,
@@ -865,14 +903,25 @@ impl StudioState {
                 if self.scene.scene_uid() != prev_uid {
                     self.sync_after_external_scene_replace();
                 }
+                let mutated = self.scene.revision != prev_rev
+                    || self.scene.scene_uid() != prev_uid
+                    || (!prev_dirty && self.scene.dirty_viewport);
+                if mutated {
+                    cached_preview = None;
+                    if self.mcp_debouncer.record_mutation(now) {
+                        outcome.request_redraw = true;
+                    }
+                }
                 resp
             };
             let _ = req.reply_tx.send(reply);
         }
+        outcome
     }
 
     fn toggle_live_mcp(&mut self) {
         if let Some(handle) = self.live_mcp.take() {
+            self.mcp_debouncer.flush();
             handle.stop();
             tracing::info!("Live MCP HTTP server stopped");
         } else {
@@ -1080,6 +1129,7 @@ impl Default for StudioState {
             settings,
             mcp_token,
             live_mcp: None,
+            mcp_debouncer: McpRedrawDebouncer::default(),
             jobs: BackgroundJobs::default(),
         }
     }
@@ -1238,16 +1288,35 @@ impl GpuState {
         self.surface.configure(&self.device, &self.surface_config);
     }
 
-    fn render(&mut self, studio: &mut StudioState) -> Result<RenderOutcome, RenderError> {
-        if self.device_lost.load(Ordering::SeqCst) {
-            return Err(RenderError::SurfaceTexture(wgpu::SurfaceError::Lost));
-        }
+    fn poll_live_mcp(&mut self, studio: &mut StudioState, now: Instant) -> McpPollOutcome {
         let device = &self.device;
         let queue = &self.queue;
-        let main_vp = &self.viewport_renderer;
+        let main_vp = &mut self.viewport_renderer;
         let offscreen_vp = &mut self.offscreen_screenshot_renderer;
+        let pixels_per_point = self.egui_ctx.pixels_per_point();
         studio.poll_live_mcp(
-            || {
+            now,
+            |scene, camera_3d, camera_2d, render_preview, light_az, light_el, flushed| {
+                if flushed || scene.dirty_viewport {
+                    main_vp.sync_scene(device, queue, scene, None, None);
+                    scene.dirty_viewport = false;
+                    let mut encoder =
+                        device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("tessel-mcp-preview-flush"),
+                        });
+                    main_vp.render_with_light(
+                        queue,
+                        &mut encoder,
+                        scene,
+                        &camera_3d,
+                        &camera_2d,
+                        pixels_per_point,
+                        render_preview,
+                        light_az,
+                        light_el,
+                    );
+                    queue.submit(std::iter::once(encoder.finish()));
+                }
                 main_vp
                     .capture_png_bytes(device, queue)
                     .map_err(|err| tracing::warn!("live MCP viewport PNG capture failed: {err}"))
@@ -1267,7 +1336,13 @@ impl GpuState {
                     )
                 }
             },
-        );
+        )
+    }
+
+    fn render(&mut self, studio: &mut StudioState) -> Result<RenderOutcome, RenderError> {
+        if self.device_lost.load(Ordering::SeqCst) {
+            return Err(RenderError::SurfaceTexture(wgpu::SurfaceError::Lost));
+        }
 
         let raw_input = self.egui_state.take_egui_input(&self.window);
         let mut desired_viewport = self.viewport_renderer.size();
@@ -1542,6 +1617,12 @@ impl GpuState {
             );
             toggle_mcp_server |= mcp_action.toggle_server;
             rotate_mcp |= mcp_action.rotate_token;
+            if studio
+                .mcp_debouncer
+                .set_enabled(studio.mcp_dialog.debounce_redraw)
+            {
+                ctx.request_repaint();
+            }
             quick_action = ui::quick_start::show_quick_start(
                 ctx,
                 &mut studio.quick_start,
@@ -2551,6 +2632,7 @@ impl GpuState {
         self.viewport_renderer.set_gizmo_mode(studio.gizmo_mode);
         self.viewport_renderer.set_show_gizmo(show_3d_gizmo);
         self.viewport_renderer.set_placement_ghost(placement_ghost);
+        studio.mcp_debouncer.flush();
         self.viewport_renderer.sync_scene(
             &self.device,
             &self.queue,
@@ -2572,7 +2654,6 @@ impl GpuState {
         let next_repaint = compute_next_repaint_delay(
             egui_repaint,
             studio.jobs.any_busy(),
-            studio.live_mcp.is_some(),
             studio
                 .project_files
                 .next_autosave_wakeup(studio.scene.revision),
@@ -2705,12 +2786,10 @@ const MAX_SURFACE_RECONFIG_BEFORE_RECOVERY: u32 = 5;
 const RENDER_ERROR_BACKOFF: Duration = Duration::from_millis(250);
 
 /// Computes the next idle wakeup delay combining egui repaint requests, background jobs,
-/// live MCP polling, and pending autosave timers. Returns `None` when the event loop can
-/// sleep indefinitely.
+/// and pending autosave timers. Returns `None` when the event loop can sleep indefinitely.
 fn compute_next_repaint_delay(
     egui_repaint: Duration,
     jobs_busy: bool,
-    live_mcp_active: bool,
     autosave_wakeup: Option<Duration>,
 ) -> Option<Duration> {
     let mut best: Option<Duration> = if egui_repaint == Duration::MAX {
@@ -2721,13 +2800,29 @@ fn compute_next_repaint_delay(
     if jobs_busy {
         best = Some(best.map_or(JOB_POLL_INTERVAL, |d| d.min(JOB_POLL_INTERVAL)));
     }
-    if live_mcp_active {
-        best = Some(best.map_or(LIVE_MCP_POLL_INTERVAL, |d| d.min(LIVE_MCP_POLL_INTERVAL)));
-    }
     if let Some(auto) = autosave_wakeup {
         best = Some(best.map_or(auto, |d| d.min(auto)));
     }
     best
+}
+
+/// Computes the earliest `about_to_wait` wakeup deadline from any pending UI/job repaint,
+/// any pending debounced MCP flush, and the Live HTTP MCP poll interval.
+fn compute_next_idle_wakeup(
+    now: Instant,
+    next_repaint_at: Option<Instant>,
+    mcp_flush_at: Option<Instant>,
+    live_mcp_active: bool,
+) -> Option<Instant> {
+    let mut earliest = next_repaint_at;
+    if let Some(flush_at) = mcp_flush_at {
+        earliest = Some(earliest.map_or(flush_at, |e| e.min(flush_at)));
+    }
+    if live_mcp_active {
+        let mcp_poll_at = now + LIVE_MCP_POLL_INTERVAL;
+        earliest = Some(earliest.map_or(mcp_poll_at, |e| e.min(mcp_poll_at)));
+    }
+    earliest
 }
 
 #[derive(Default)]
@@ -2921,17 +3016,47 @@ impl ApplicationHandler for TesselApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some(deadline) = self.next_repaint_at {
-            if Instant::now() >= deadline {
-                self.next_repaint_at = None;
-                if let Some(gpu) = self.gpu.as_ref() {
-                    gpu.window.request_redraw();
+        let now = Instant::now();
+        let mut request_redraw = false;
+
+        if self.studio.live_mcp.is_some() {
+            if let Some(gpu) = self.gpu.as_mut() {
+                if gpu.poll_live_mcp(&mut self.studio, now).request_redraw {
+                    request_redraw = true;
                 }
-            } else {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
             }
-        } else {
+        }
+
+        if self.studio.mcp_debouncer.is_due(now) {
+            self.studio.mcp_debouncer.flush();
+            request_redraw = true;
+        }
+
+        if let Some(deadline) = self.next_repaint_at {
+            if now >= deadline {
+                self.next_repaint_at = None;
+                request_redraw = true;
+            }
+        }
+
+        if request_redraw {
             event_loop.set_control_flow(ControlFlow::Wait);
+            if let Some(gpu) = self.gpu.as_ref() {
+                gpu.window.request_redraw();
+            }
+            return;
+        }
+
+        let earliest = compute_next_idle_wakeup(
+            now,
+            self.next_repaint_at,
+            self.studio.mcp_debouncer.next_flush_at(),
+            self.studio.live_mcp.is_some(),
+        );
+
+        match earliest {
+            Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
 }
@@ -3261,30 +3386,22 @@ mod tests {
 
     #[test]
     fn compute_next_repaint_delay_sleeps_when_idle_and_honors_earliest_wakeup() {
+        assert_eq!(compute_next_repaint_delay(Duration::MAX, false, None), None);
         assert_eq!(
-            compute_next_repaint_delay(Duration::MAX, false, false, None),
-            None
-        );
-        assert_eq!(
-            compute_next_repaint_delay(Duration::ZERO, true, true, Some(Duration::from_secs(5))),
+            compute_next_repaint_delay(Duration::ZERO, true, Some(Duration::from_secs(5))),
             Some(Duration::ZERO)
         );
         assert_eq!(
-            compute_next_repaint_delay(Duration::MAX, true, true, Some(Duration::from_secs(5))),
+            compute_next_repaint_delay(Duration::MAX, true, Some(Duration::from_secs(5))),
             Some(JOB_POLL_INTERVAL)
         );
         assert_eq!(
-            compute_next_repaint_delay(Duration::MAX, false, true, Some(Duration::from_secs(5))),
-            Some(LIVE_MCP_POLL_INTERVAL)
-        );
-        assert_eq!(
-            compute_next_repaint_delay(Duration::MAX, false, false, Some(Duration::from_secs(3))),
+            compute_next_repaint_delay(Duration::MAX, false, Some(Duration::from_secs(3))),
             Some(Duration::from_secs(3))
         );
         assert_eq!(
             compute_next_repaint_delay(
                 Duration::from_millis(25),
-                true,
                 true,
                 Some(Duration::from_secs(3))
             ),
@@ -3492,5 +3609,26 @@ mod tests {
         assert_eq!(studio.new_project_kind, NewProjectKind::LowPoly);
         assert!(!tmp_recovery.exists());
         assert!(!studio.quick_start.has_recovery);
+    }
+
+    #[test]
+    fn compute_next_idle_wakeup_honors_mcp_poll_and_debounce_deadline() {
+        let now = Instant::now();
+        assert_eq!(compute_next_idle_wakeup(now, None, None, false), None);
+
+        let poll_deadline = compute_next_idle_wakeup(now, None, None, true).unwrap();
+        assert_eq!(poll_deadline, now + LIVE_MCP_POLL_INTERVAL);
+
+        let flush_sooner = now + Duration::from_millis(30);
+        assert_eq!(
+            compute_next_idle_wakeup(now, None, Some(flush_sooner), true),
+            Some(flush_sooner)
+        );
+
+        let repaint_sooner = now + Duration::from_millis(10);
+        assert_eq!(
+            compute_next_idle_wakeup(now, Some(repaint_sooner), Some(flush_sooner), true),
+            Some(repaint_sooner)
+        );
     }
 }

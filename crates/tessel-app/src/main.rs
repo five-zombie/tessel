@@ -1,6 +1,7 @@
 mod app;
 mod icon;
 mod input;
+mod mcp_debounce;
 mod project_files;
 mod settings;
 mod ui;

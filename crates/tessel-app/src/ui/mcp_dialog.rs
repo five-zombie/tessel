@@ -57,13 +57,26 @@ impl McpTransportMode {
 
 pub const REDACTED_TOKEN_PLACEHOLDER: &str = "<REDACTED_MCP_TOKEN>";
 
-#[derive(Default)]
 pub struct McpDialogState {
     pub open: bool,
     pub client: McpClientTarget,
     pub transport: McpTransportMode,
     pub reveal_token: bool,
+    pub debounce_redraw: bool,
     pub status_message: Option<String>,
+}
+
+impl Default for McpDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            client: McpClientTarget::default(),
+            transport: McpTransportMode::default(),
+            reveal_token: false,
+            debounce_redraw: true,
+            status_message: None,
+        }
+    }
 }
 
 pub struct McpDialogAction {
@@ -303,7 +316,16 @@ pub fn show_mcp_dialog(
                 }
             });
 
-            ui.add_space(8.0);
+            ui.add_space(4.0);
+            ui.checkbox(
+                &mut state.debounce_redraw,
+                "Debounce viewport redraw (600ms) during MCP bursts",
+            )
+            .on_hover_text(
+                "Batches Live HTTP MCP scene mutations before syncing GPU buffers; screenshots and previews always flush immediately.",
+            );
+
+            ui.add_space(6.0);
             ui.separator();
             ui.add_space(8.0);
 
