@@ -4842,3 +4842,476 @@ fn pixel_canvas_4k_and_resize_mcp_tools_roundtrip() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn b1_scene_select_node_schema_and_null_deselect() {
+    let tools = crate::tools::tool_definitions();
+    let select_schema = tools
+        .iter()
+        .find(|t| t["name"] == "scene_select_node")
+        .expect("scene_select_node tool schema");
+    assert_eq!(
+        select_schema["inputSchema"]["properties"]["node_id"]["type"],
+        json!(["integer", "null"])
+    );
+
+    let dir = std::env::temp_dir().join("tessel_b1_select_node");
+    let _ = std::fs::create_dir_all(&dir);
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    let created = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "Cube", "kind": "cube" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let id = created["node_id"].as_u64().unwrap();
+    assert_eq!(scene.selected_node, Some(NodeId(id)));
+
+    let deselected = execute_tool_call(
+        "scene_select_node",
+        &json!({ "node_id": null }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(deselected["ok"], true);
+    assert!(deselected["selected_node_id"].is_null());
+    assert_eq!(scene.selected_node, None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn b1_scene_delete_node_recursive_atomic_undo_redo() {
+    let dir = std::env::temp_dir().join("tessel_b1_delete_recursive");
+    let _ = std::fs::create_dir_all(&dir);
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    let g1 = execute_tool_call(
+        "scene_create_group",
+        &json!({ "name": "TitanGroup" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+    let g2 = execute_tool_call(
+        "scene_create_group",
+        &json!({ "name": "HeadGroup", "parent_node_id": g1 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+    let mesh_id = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "Skull", "kind": "cube" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+    execute_tool_call(
+        "scene_set_parent",
+        &json!({ "node_id": mesh_id, "parent_node_id": g2 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let keep_id = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "Wall", "kind": "cube" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+
+    let res = execute_tool_call(
+        "scene_delete_node",
+        &json!({ "node_id": g1, "recursive": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(res["ok"], true);
+    assert_eq!(res["recursive"], true);
+    assert_eq!(res["deleted_count"], 3);
+    assert_eq!(scene.nodes.len(), 1);
+    assert!(scene.nodes.contains_key(&NodeId(keep_id)));
+
+    // Single Undo restores entire subtree with parent links intact.
+    execute_tool_call("history_undo", &json!({}), &mut scene, &mut history, &dir).unwrap();
+    assert_eq!(scene.nodes.len(), 4);
+    assert_eq!(scene.nodes[&NodeId(g2)].parent, Some(NodeId(g1)));
+    assert_eq!(scene.nodes[&NodeId(mesh_id)].parent, Some(NodeId(g2)));
+
+    // Redo removes all 3 again cleanly.
+    execute_tool_call("history_redo", &json!({}), &mut scene, &mut history, &dir).unwrap();
+    assert_eq!(scene.nodes.len(), 1);
+    assert!(scene.nodes.contains_key(&NodeId(keep_id)));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn b1_scene_inspect_filters_and_world_bounds() {
+    let dir = std::env::temp_dir().join("tessel_b1_inspect_filters");
+    let _ = std::fs::create_dir_all(&dir);
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    let grp = execute_tool_call(
+        "scene_create_group",
+        &json!({ "name": "Tower", "position": [10.0, 0.0, 0.0], "scale": [2.0, 2.0, 2.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+    let child = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "Roof", "kind": "cube", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+    execute_tool_call(
+        "scene_set_parent",
+        &json!({ "node_id": child, "parent_node_id": grp }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let _other = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "Ground", "kind": "cube", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // Filter by parent_id + include_palette: false + summary_only: true
+    let filtered = execute_tool_call(
+        "scene_inspect",
+        &json!({ "parent_id": grp, "summary_only": true, "include_palette": false }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert!(filtered.get("palette").is_none());
+    assert!(filtered["scene"].get("environment").is_none());
+    assert_eq!(filtered["scene"]["total_nodes"], 3);
+    assert_eq!(filtered["scene"]["filtered_nodes"], 1);
+    let nodes = filtered["scene"]["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0]["id"], child);
+    let wb_min = nodes[0]["world_bounds"]["min"].as_array().unwrap();
+    let wb_max = nodes[0]["world_bounds"]["max"].as_array().unwrap();
+    // Cube [-0.5..0.5] scaled by 2 and translated by +10 -> [9.0..11.0] on X.
+    assert!((wb_min[0].as_f64().unwrap() - 9.0).abs() < 1e-4);
+    assert!((wb_max[0].as_f64().unwrap() - 11.0).abs() < 1e-4);
+
+    // parent_id: null returns only root-level nodes (Tower + Ground).
+    let roots = execute_tool_call(
+        "scene_inspect",
+        &json!({ "parent_id": null, "include_palette": false }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(roots["scene"]["nodes"].as_array().unwrap().len(), 2);
+
+    // Invalid filter types are rejected.
+    assert!(execute_tool_call(
+        "scene_inspect",
+        &json!({ "parent_id": "bad" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn b1_scene_batch_continue_on_error_compact_dry_run_and_warnings() {
+    let dir = std::env::temp_dir().join("tessel_b1_batch_enhancements");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // 1. dry_run: true validates refs, estimates triangle delta, skips disk writes, does not mutate scene.
+    let dry = execute_tool_call(
+        "scene_batch",
+        &json!({
+            "dry_run": true,
+            "compact": true,
+            "calls": [
+                { "name": "mesh_create_primitive", "arguments": { "name": "PreviewBox", "kind": "cube", "size": 1.0 } },
+                { "name": "scene_set_node_transform", "arguments": { "node_id": "$0.node_id", "position": [0.0, 2.0, 0.0] } },
+                { "name": "project_save", "arguments": { "filename": "should_not_exist.tessel" } }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(dry["ok"], true);
+    assert_eq!(dry["dry_run"], true);
+    assert!(dry.get("results").is_none(), "compact mode omits results");
+    assert_eq!(dry["nodes_before"], 0);
+    assert_eq!(dry["nodes_after"], 1);
+    assert!(dry["estimated_triangle_delta"].as_i64().unwrap() > 0);
+    assert_eq!(scene.nodes.len(), 0, "dry_run must not mutate real scene");
+    assert_eq!(scene.revision, 0, "dry_run must not bump revision");
+    assert!(
+        !dir.join("should_not_exist.tessel").exists(),
+        "dry_run must not write files to disk"
+    );
+
+    // 2. continue_on_error: true preserves partial commit + compact mode returns created_node_ids.
+    let partial = execute_tool_call(
+        "scene_batch",
+        &json!({
+            "continue_on_error": true,
+            "compact": true,
+            "calls": [
+                { "name": "mesh_create_primitive", "arguments": { "name": "BoxA", "kind": "cube", "size": 1.0 } },
+                { "name": "scene_delete_node", "arguments": { "node_id": 999999 } },
+                { "name": "mesh_create_primitive", "arguments": { "name": "BoxB", "kind": "cube", "size": 1.0 } }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(partial["ok"], false);
+    assert_eq!(partial["partial"], true);
+    assert_eq!(partial["succeeded"], 2);
+    assert_eq!(partial["failed"], 1);
+    assert_eq!(partial["errors"].as_array().unwrap().len(), 1);
+    assert_eq!(partial["created_node_ids"].as_array().unwrap().len(), 2);
+    assert_eq!(scene.nodes.len(), 2);
+    // BoxA and BoxB are both at origin with identical bounds -> z_fighting warning emitted!
+    let warn_codes: Vec<&str> = partial["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w["code"].as_str())
+        .collect();
+    assert!(
+        warn_codes.contains(&"z_fighting"),
+        "expected z_fighting warning, got {warn_codes:?}"
+    );
+
+    // 3. Negative scale & out_of_bounds warnings.
+    let hazard = execute_tool_call(
+        "scene_batch",
+        &json!({
+            "compact": true,
+            "calls": [
+                { "name": "mesh_create_primitive", "arguments": { "name": "FarNeg", "kind": "cube", "size": 1.0 } },
+                { "name": "scene_set_node_transform", "arguments": { "node_id": "$0.node_id", "position": [800.0, 0.0, 0.0], "scale": [-1.0, 1.0, 1.0] } }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let hazard_codes: Vec<&str> = hazard["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w["code"].as_str())
+        .collect();
+    assert!(hazard_codes.contains(&"negative_scale"));
+    assert!(hazard_codes.contains(&"out_of_bounds"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn b1_mesh_fill_smart_material_subdivided_sculpted_and_error_includes_node_id() {
+    let dir = std::env::temp_dir().join("tessel_b1_smart_material");
+    let _ = std::fs::create_dir_all(&dir);
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // Subdivided + sculpted mesh succeeds cleanly.
+    let head = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "TitanHead", "kind": "sphere", "size": 2.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+    execute_tool_call(
+        "mesh_smooth_subdivide",
+        &json!({ "node_id": head, "iterations": 1 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "mesh_sculpt_stroke",
+        &json!({ "node_id": head, "brush": "inflate", "center": [0.0, 1.0, 0.0], "radius": 0.8, "strength": 0.4 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let baked = execute_tool_call(
+        "mesh_fill_smart_material",
+        &json!({ "node_id": head, "resolution": 32, "samples": 8 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(baked["ok"], true);
+
+    // Empty mesh error includes node_id and root cause.
+    let empty_id = scene.allocate_node_id();
+    scene.nodes.insert(
+        empty_id,
+        tessel_core::SceneNode {
+            id: empty_id,
+            name: "EmptyMesh".into(),
+            kind: tessel_core::NodeKind::LowPolyMesh,
+            visible: true,
+            parent: None,
+            transform: tessel_core::Transform::default(),
+        },
+    );
+    scene
+        .lowpoly_meshes
+        .insert(empty_id, tessel_core::LowPolyMesh::new());
+    let err = execute_tool_call(
+        "mesh_fill_smart_material",
+        &json!({ "node_id": empty_id.0, "resolution": 32, "samples": 8 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains(&format!("node {}", empty_id.0)) && msg.contains("zero triangles"),
+        "expected descriptive error with node_id and cause, got: {msg}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn b1_audit_batch_edge_cases_non_object_args_failed_ref_and_hidden_group_zfighting() {
+    let dir = std::env::temp_dir().join("tessel_b1_audit_edges");
+    let _ = std::fs::create_dir_all(&dir);
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // 1. Non-object 'arguments' is rejected in atomic mode.
+    let bad_args = execute_tool_call(
+        "scene_batch",
+        &json!({
+            "calls": [
+                { "name": "scene_inspect", "arguments": "not-an-object" }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    );
+    assert!(bad_args.is_err());
+
+    // 2. Under continue_on_error, referencing a failed call's $0.ok or $0.node_id fails cleanly.
+    let ref_fail = execute_tool_call(
+        "scene_batch",
+        &json!({
+            "continue_on_error": true,
+            "calls": [
+                { "name": "scene_delete_node", "arguments": { "node_id": 999999 } },
+                { "name": "scene_select_node", "arguments": { "node_id": "$0.node_id" } },
+                { "name": "mesh_create_primitive", "arguments": { "name": "SurvivingBox", "kind": "cube", "size": 1.0 } }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(ref_fail["ok"], false);
+    assert_eq!(ref_fail["succeeded"], 1);
+    assert_eq!(ref_fail["failed"], 2);
+    let err1 = ref_fail["errors"][1]["error"].as_str().unwrap();
+    assert!(
+        err1.contains("targets failed call #0"),
+        "expected clear failed-call ref error, got: {err1}"
+    );
+
+    // 3. A child cube inside a hidden parent group does NOT trigger false-positive z_fighting
+    //    against the visible cube at the same position.
+    let hidden_batch = execute_tool_call(
+        "scene_batch",
+        &json!({
+            "compact": true,
+            "calls": [
+                { "name": "scene_create_group", "arguments": { "name": "HiddenGrp" } },
+                { "name": "scene_set_node_visibility", "arguments": { "node_id": "$0.node_id", "visible": false } },
+                { "name": "mesh_create_primitive", "arguments": { "name": "HiddenCube", "kind": "cube", "size": 1.0 } },
+                { "name": "scene_set_parent", "arguments": { "node_id": "$2.node_id", "parent_node_id": "$0.node_id" } }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let codes: Vec<&str> = hidden_batch["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w["code"].as_str())
+        .collect();
+    assert!(
+        !codes.contains(&"z_fighting"),
+        "hidden parent group must not produce z_fighting warning, got: {codes:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

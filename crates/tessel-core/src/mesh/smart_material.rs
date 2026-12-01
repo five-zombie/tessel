@@ -285,4 +285,24 @@ mod tests {
             "expected concave corner ({corner_r:.3}) darker from cavity dirt than flat plane ({plane_r:.3})"
         );
     }
+
+    #[test]
+    fn smart_material_clamps_out_of_range_uvs_and_sculpted_mesh_succeeds() {
+        let mat = PaletteIndex::new(3).unwrap();
+        let mut cube = create_primitive(PrimitiveKind::Cube, 1.0, mat);
+        // Push UVs well outside [0.0, 1.0] (both negative and > 1.0).
+        for face in &mut cube.faces {
+            face.uvs = vec![[-0.35, -0.2], [1.4, -0.1], [1.3, 1.25], [-0.2, 1.35]];
+        }
+        let mut params = SmartMaterialParams::from_base(Rgba8::rgb(140, 130, 120));
+        params.resolution = 32;
+        params.samples = 8;
+        let out = generate_smart_material_texture(&cube, &params).unwrap();
+        assert_eq!(out.albedo.width, 32);
+        assert_eq!(out.albedo.height, 32);
+        assert!(
+            out.covered_texels > 0,
+            "clamped out-of-range UVs should still rasterize texels"
+        );
+    }
 }

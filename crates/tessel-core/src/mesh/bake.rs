@@ -370,7 +370,7 @@ pub fn bake_mesh_maps(mesh: &LowPolyMesh, params: &BakeParams) -> Result<BakedMa
     const MAX_BAKE_RAY_BVH_BUDGET: u64 = 3_000_000_000;
     let ray_maps = u64::from(want_ao) + u64::from(want_thickness);
     if ray_maps > 0 {
-        let log_cost = u64::from((tri_count as u32).max(1).ilog2()) + 2;
+        let log_cost = u64::from(tri_count.max(1).ilog2()) + 2;
         let est_work = u64::from(res)
             .saturating_mul(u64::from(res))
             .saturating_mul(u64::from(samples))
@@ -436,12 +436,15 @@ pub fn bake_mesh_maps(mesh: &LowPolyMesh, params: &BakeParams) -> Result<BakedMa
         let v1 = tri_mesh.vertices[i1];
         let v2 = tri_mesh.vertices[i2];
 
-        let uv0 = Vec2::from_array(v0.uv);
-        let uv1 = Vec2::from_array(v1.uv);
-        let uv2 = Vec2::from_array(v2.uv);
-        if !uv0.is_finite() || !uv1.is_finite() || !uv2.is_finite() {
+        let uv0_raw = Vec2::from_array(v0.uv);
+        let uv1_raw = Vec2::from_array(v1.uv);
+        let uv2_raw = Vec2::from_array(v2.uv);
+        if !uv0_raw.is_finite() || !uv1_raw.is_finite() || !uv2_raw.is_finite() {
             continue;
         }
+        let uv0 = uv0_raw.clamp(Vec2::ZERO, Vec2::ONE);
+        let uv1 = uv1_raw.clamp(Vec2::ZERO, Vec2::ONE);
+        let uv2 = uv2_raw.clamp(Vec2::ZERO, Vec2::ONE);
 
         let area = edge_fn(uv0, uv1, uv2);
         if !area.is_finite() || area.abs() < 1e-10 {

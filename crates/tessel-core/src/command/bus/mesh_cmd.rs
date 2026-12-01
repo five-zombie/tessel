@@ -1139,7 +1139,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                         let edge = |ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32| {
                             (cx - ax) * (by - ay) - (cy - ay) * (bx - ax)
                         };
-                        for chunk in tri.indices.chunks_exact(3) {
+                        for chunk in tri.indices.as_chunks::<3>().0 {
                             let (Some(v0), Some(v1), Some(v2)) = (
                                 tri.vertices.get(chunk[0] as usize),
                                 tri.vertices.get(chunk[1] as usize),

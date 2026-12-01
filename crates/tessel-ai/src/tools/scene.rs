@@ -15,8 +15,25 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "scene_inspect",
-            "description": "List and inspect all scene nodes (id, name, kind, position, scale, bounds, face/voxel counts) and active palette colors (1..=255).",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "List and inspect scene nodes (id, name, kind, position, scale, local bounds, world_bounds, face/voxel counts) and active palette colors (1..=255). Supports optional parent_id filter, summary_only compact mode, and include_palette toggle.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "parent_id": {
+                        "type": ["integer", "null"],
+                        "minimum": 1,
+                        "description": "Filter nodes to direct children of this parent node_id (pass null for root-level nodes; omit to return all nodes)"
+                    },
+                    "summary_only": {
+                        "type": "boolean",
+                        "description": "When true, returns compact per-node summaries and omits verbose scene environment/lighting settings (default false)"
+                    },
+                    "include_palette": {
+                        "type": "boolean",
+                        "description": "When false, omits the palette array from the response to save context tokens (default true)"
+                    }
+                }
+            }
         }),
         json!({
             "name": "palette_set_color",
@@ -40,11 +57,15 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "scene_delete_node",
-            "description": "Delete a scene node by its node_id (supports Undo/Redo).",
+            "description": "Delete a scene node by its node_id (supports Undo/Redo). Pass recursive=true to also delete all descendants in one atomic undoable transaction.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "node_id": { "type": "integer", "minimum": 1 }
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "recursive": {
+                        "type": "boolean",
+                        "description": "When true, deletes the node and its entire descendant subtree atomically (default false)"
+                    }
                 },
                 "required": ["node_id"]
             }
@@ -68,7 +89,7 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "scene_batch",
-            "description": "Execute up to 512 tool calls atomically in one MCP request. Supports referencing prior call results via \"$N.field\" or \"$N.nested.field\" placeholders (e.g. \"$0.node_id\", \"$1.bone_ids.P2_Root\"). If any call fails, the entire scene and undo history roll back cleanly.",
+            "description": "Execute up to 512 tool calls in one MCP request with automatic scene warnings (z-fighting, negative scale, out-of-bounds). Supports \"$N.field\" placeholders, continue_on_error (partial commit), compact response mode, and dry_run validation + polygon delta preview.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -84,6 +105,18 @@ pub(super) fn scene_tools() -> Vec<Value> {
                             },
                             "required": ["name"]
                         }
+                    },
+                    "continue_on_error": {
+                        "type": "boolean",
+                        "description": "When true, continues executing remaining calls if a call fails instead of rolling back the batch; failed calls are returned in 'errors' (default false)"
+                    },
+                    "compact": {
+                        "type": "boolean",
+                        "description": "When true, omits verbose per-call 'results' and returns only ok, count, succeeded, failed, created_node_ids, errors, and warnings (default false)"
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "When true, validates arguments, \"$N.field\" references, and estimates triangle/node delta on an isolated copy without mutating the scene, undo history, or disk (default false)"
                     }
                 },
                 "required": ["calls"]

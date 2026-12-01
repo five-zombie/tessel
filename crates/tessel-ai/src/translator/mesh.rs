@@ -947,7 +947,23 @@ pub(super) fn execute(
                 }
             };
 
-            let out = generate_smart_material_texture(mesh, &params)?;
+            let out = generate_smart_material_texture(mesh, &params).map_err(|err| {
+                let tri_count = mesh.triangle_count();
+                let cause = if tri_count == 0 {
+                    "mesh has zero triangles (empty geometry)".to_string()
+                } else if matches!(err, tessel_core::CoreError::OutOfBounds) {
+                    format!(
+                        "bake ray budget exceeded or invalid bake dimensions (resolution={}, samples={}, triangles={tri_count})",
+                        params.resolution, params.samples
+                    )
+                } else {
+                    err.to_string()
+                };
+                AiError::InvalidArguments(format!(
+                    "mesh_fill_smart_material failed on node {}: {cause}",
+                    node_id.0
+                ))
+            })?;
             let (w, h) = (out.albedo.width, out.albedo.height);
             let mut ao_attached = false;
             if attach_ao {

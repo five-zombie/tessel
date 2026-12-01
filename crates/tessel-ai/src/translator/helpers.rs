@@ -710,6 +710,11 @@ pub(super) fn resolve_batch_refs(value: &Value, results: &[Value]) -> Result<Val
                     results.len()
                 ))
             })?;
+            if cur.get("ok") == Some(&Value::Bool(false)) && cur.get("error").is_some() {
+                return Err(AiError::InvalidArguments(format!(
+                    "batch reference '{s}' targets failed call #{idx}"
+                )));
+            }
             for seg in path.split('.') {
                 cur = if let Some(obj) = cur.as_object() {
                     obj.get(seg)

@@ -63,11 +63,69 @@ pub fn execute_tool_call(
     }
 }
 
+/// Filtering and verbosity options for `scene_inspect` / `scene_summary_json_with_options`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SceneInspectOptions {
+    /// `None` = all nodes, `Some(None)` = root-level nodes only, `Some(Some(pid))` = direct children of `pid`.
+    pub parent_filter: Option<Option<tessel_core::NodeId>>,
+    /// When `true`, returns compact per-node summaries and omits verbose scene environment/lighting blocks.
+    pub summary_only: bool,
+}
+
 pub fn scene_summary_json(scene: &SceneState) -> Value {
+    scene_summary_json_with_options(scene, SceneInspectOptions::default())
+}
+
+pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOptions) -> Value {
+    let total_nodes = scene.nodes.len();
     let nodes: Vec<Value> = scene
         .nodes
         .values()
+        .filter(|n| match opts.parent_filter {
+            None => true,
+            Some(expected_parent) => n.parent == expected_parent,
+        })
         .map(|n| {
+            let world_bounds = scene.node_world_bounds(n.id).map(|(wmin, wmax)| {
+                json!({
+                    "min": wmin.to_array(),
+                    "max": wmax.to_array()
+                })
+            });
+            if opts.summary_only {
+                let mut obj = json!({
+                    "id": n.id.0,
+                    "name": n.name,
+                    "kind": format!("{:?}", n.kind),
+                    "visible": n.visible,
+                    "parent": n.parent.map(|p| p.0),
+                });
+                if let Some(wb) = world_bounds {
+                    obj["world_bounds"] = wb;
+                }
+                match n.kind {
+                    tessel_core::NodeKind::VoxelVolume => {
+                        obj["voxels"] = json!(scene
+                            .voxel_volumes
+                            .get(&n.id)
+                            .map_or(0, |v| v.voxel_count()));
+                    }
+                    tessel_core::NodeKind::LowPolyMesh => {
+                        obj["triangles"] = json!(scene
+                            .lowpoly_meshes
+                            .get(&n.id)
+                            .map_or(0, |m| m.triangle_count()));
+                    }
+                    tessel_core::NodeKind::PixelCanvas => {
+                        obj["frames"] = json!(scene
+                            .pixel_canvases
+                            .get(&n.id)
+                            .map_or(0, |c| c.frames.len()));
+                    }
+                    _ => {}
+                }
+                return obj;
+            }
             let detail = match n.kind {
                 tessel_core::NodeKind::VoxelVolume => {
                     let count = scene
@@ -104,7 +162,7 @@ pub fn scene_summary_json(scene: &SceneState) -> Value {
                 )
                 .then(|| rig.should_skin_node(n.id))
             });
-            json!({
+            let mut obj = json!({
                 "id": n.id.0,
                 "name": n.name,
                 "kind": format!("{:?}", n.kind),
@@ -114,9 +172,24 @@ pub fn scene_summary_json(scene: &SceneState) -> Value {
                 "position": n.transform.translation.to_array(),
                 "scale": n.transform.scale.to_array(),
                 "stats": detail
-            })
+            });
+            if let Some(wb) = world_bounds {
+                obj["world_bounds"] = wb;
+            }
+            obj
         })
         .collect();
+
+    if opts.summary_only {
+        return json!({
+            "active_mode": scene.active_mode.label(),
+            "revision": scene.revision,
+            "selected_node": scene.selected_node.map(|n| n.0),
+            "total_nodes": total_nodes,
+            "filtered_nodes": nodes.len(),
+            "nodes": nodes
+        });
+    }
 
     let animations: Vec<Value> = scene
         .character_rig

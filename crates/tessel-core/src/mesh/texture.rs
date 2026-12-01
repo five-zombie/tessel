@@ -114,15 +114,14 @@ mod compact_rgba {
     fn encode_base64(input: &[u8]) -> String {
         let out_len = input.len().div_ceil(3).saturating_mul(4);
         let mut out = String::with_capacity(out_len);
-        let mut chunks = input.chunks_exact(3);
-        for chunk in &mut chunks {
+        let (chunks, rem) = input.as_chunks::<3>();
+        for chunk in chunks {
             let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
             out.push(B64_TABLE[((n >> 18) & 63) as usize] as char);
             out.push(B64_TABLE[((n >> 12) & 63) as usize] as char);
             out.push(B64_TABLE[((n >> 6) & 63) as usize] as char);
             out.push(B64_TABLE[(n & 63) as usize] as char);
         }
-        let rem = chunks.remainder();
         if rem.len() == 1 {
             let n = u32::from(rem[0]) << 16;
             out.push(B64_TABLE[((n >> 18) & 63) as usize] as char);
@@ -173,7 +172,7 @@ mod compact_rgba {
         }
         consume_mesh_tex_budget(exact_len)?;
         let mut out = Vec::with_capacity(exact_len);
-        let mut iter = bytes.chunks_exact(4).peekable();
+        let mut iter = bytes.as_chunks::<4>().0.iter().peekable();
         while let Some(chunk) = iter.next() {
             let is_last = iter.peek().is_none();
             let a = b64_val(chunk[0]).ok_or("invalid base64 char")?;

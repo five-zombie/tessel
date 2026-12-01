@@ -823,6 +823,8 @@ impl StudioState {
                 let result = match preview {
                     Some(p) => {
                         self.render_preview = p;
+                        self.scene.dirty_viewport = true;
+                        cached_preview = None;
                         outcome.request_redraw = true;
                         let val = serde_json::json!({ "ok": true, "preview": p });
                         serde_json::json!({
@@ -856,12 +858,15 @@ impl StudioState {
                     .get("id")
                     .cloned()
                     .unwrap_or(serde_json::Value::Null);
-                let args = req
+                let mut args = req
                     .payload
                     .get("params")
                     .and_then(|p| p.get("arguments"))
                     .cloned()
                     .unwrap_or_else(|| serde_json::json!({}));
+                if call_name == "viewport_screenshot" {
+                    apply_live_screenshot_preview_default(&mut args, self.render_preview);
+                }
                 let result = match render_offscreen(
                     call_name,
                     &self.scene,
@@ -3061,6 +3066,17 @@ impl ApplicationHandler for TesselApp {
     }
 }
 
+fn apply_live_screenshot_preview_default(args: &mut serde_json::Value, render_preview: bool) {
+    if !render_preview {
+        return;
+    }
+    if let Some(obj) = args.as_object_mut() {
+        if obj.get("preview").is_none_or(serde_json::Value::is_null) {
+            obj.insert("preview".into(), serde_json::Value::Bool(true));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3630,5 +3646,24 @@ mod tests {
             compute_next_idle_wakeup(now, Some(repaint_sooner), Some(flush_sooner), true),
             Some(repaint_sooner)
         );
+    }
+
+    #[test]
+    fn live_screenshot_inherits_render_preview_unless_explicitly_overridden() {
+        let mut omitted = serde_json::json!({ "width": 320, "height": 240 });
+        apply_live_screenshot_preview_default(&mut omitted, true);
+        assert_eq!(omitted["preview"], serde_json::json!(true));
+
+        let mut null_preview = serde_json::json!({ "preview": null });
+        apply_live_screenshot_preview_default(&mut null_preview, true);
+        assert_eq!(null_preview["preview"], serde_json::json!(true));
+
+        let mut explicit_false = serde_json::json!({ "preview": false });
+        apply_live_screenshot_preview_default(&mut explicit_false, true);
+        assert_eq!(explicit_false["preview"], serde_json::json!(false));
+
+        let mut preview_off = serde_json::json!({ "width": 320 });
+        apply_live_screenshot_preview_default(&mut preview_off, false);
+        assert!(preview_off.get("preview").is_none());
     }
 }

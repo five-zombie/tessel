@@ -17,7 +17,10 @@ use tessel_io::{
 };
 
 use super::helpers::*;
-use super::{execute_tool_call, palette_summary_json, scene_summary_json};
+use super::{
+    execute_tool_call, palette_summary_json, scene_summary_json, scene_summary_json_with_options,
+    SceneInspectOptions,
+};
 use crate::error::AiError;
 
 pub(super) fn execute(
@@ -52,12 +55,43 @@ pub(super) fn execute(
             history.execute(scene, Command::SetMode(mode))?;
             Ok(json!({ "ok": true, "active_mode": mode.label() }))
         }
-        "scene_inspect" | "scene_list_nodes" => Ok(json!({
-            "ok": true,
-            "export_dir": canonical_export_dir_string(allowed_export_dir),
-            "scene": scene_summary_json(scene),
-            "palette": palette_summary_json(scene)["colors"]
-        })),
+        "scene_inspect" | "scene_list_nodes" => {
+            let parent_filter = match args.get("parent_id") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(v) => {
+                    let raw = v.as_u64().filter(|&n| n >= 1).ok_or_else(|| {
+                        AiError::InvalidArguments(
+                            "'parent_id' must be an integer >= 1 or null".into(),
+                        )
+                    })?;
+                    Some(Some(NodeId(raw)))
+                }
+            };
+            let summary_only = parse_opt_bool(args, "summary_only")?;
+            let include_palette = match args.get("include_palette") {
+                None | Some(Value::Null) => true,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'include_palette' must be a boolean".into(),
+                    ))
+                }
+            };
+            let opts = SceneInspectOptions {
+                parent_filter,
+                summary_only,
+            };
+            let mut out = json!({
+                "ok": true,
+                "export_dir": canonical_export_dir_string(allowed_export_dir),
+                "scene": scene_summary_json_with_options(scene, opts),
+            });
+            if include_palette {
+                out["palette"] = palette_summary_json(scene)["colors"].clone();
+            }
+            Ok(out)
+        }
         "palette_set_color" => {
             let index = parse_palette_index(args, 0)?;
             let mut color = if let Some(arr) = args.get("rgb").and_then(Value::as_array) {
@@ -200,9 +234,31 @@ pub(super) fn execute(
                 .get("node_id")
                 .and_then(Value::as_u64)
                 .ok_or_else(|| AiError::InvalidArguments("missing 'node_id'".into()))?;
+            let recursive = parse_opt_bool(args, "recursive")?;
             let node_id = NodeId(raw_id);
-            history.execute(scene, Command::DeleteNode(node_id))?;
-            Ok(json!({ "ok": true, "deleted_node_id": raw_id }))
+            let deleted_ids: Vec<u64> = if recursive {
+                let subtree = scene.collect_subtree_postorder(node_id);
+                if subtree.is_empty() {
+                    return Err(tessel_core::CoreError::NodeNotFound(node_id).into());
+                }
+                if subtree.len() == 1 {
+                    history.execute(scene, Command::DeleteNode(node_id))?;
+                } else {
+                    let cmds = subtree.iter().copied().map(Command::DeleteNode).collect();
+                    history.execute(scene, Command::Transaction(cmds))?;
+                }
+                subtree.into_iter().map(|id| id.0).collect()
+            } else {
+                history.execute(scene, Command::DeleteNode(node_id))?;
+                vec![raw_id]
+            };
+            Ok(json!({
+                "ok": true,
+                "deleted_node_id": raw_id,
+                "recursive": recursive,
+                "deleted_node_ids": deleted_ids,
+                "deleted_count": deleted_ids.len()
+            }))
         }
         "scene_rename_node" => {
             let raw_id = args
@@ -246,47 +302,148 @@ pub(super) fn execute(
             if calls.len() > MAX_BATCH_CALLS {
                 return Err(AiError::BatchLimitExceeded);
             }
-            let prev_scene = scene.clone();
-            let prev_history = history.clone();
+            let continue_on_error = parse_opt_bool(args, "continue_on_error")?;
+            let compact = parse_opt_bool(args, "compact")?;
+            let dry_run = parse_opt_bool(args, "dry_run")?;
+
+            let initial_node_ids: std::collections::BTreeSet<NodeId> =
+                scene.nodes.keys().copied().collect();
+            let nodes_before = scene.nodes.len();
+            let triangles_before = total_scene_triangles(scene);
+
+            // Atomic mode keeps a rollback snapshot; dry_run executes on an isolated clone.
+            let mut dry_scene_buf = dry_run.then(|| scene.clone());
+            let mut dry_history_buf = dry_run.then(|| history.clone());
+            let rollback_snapshot =
+                (!dry_run && !continue_on_error).then(|| (scene.clone(), history.clone()));
+
+            let (work_scene, work_history): (&mut SceneState, &mut HistoryStack) =
+                match (dry_scene_buf.as_mut(), dry_history_buf.as_mut()) {
+                    (Some(s), Some(h)) => (s, h),
+                    _ => (scene, history),
+                };
+
             let mut results = Vec::with_capacity(calls.len());
+            let mut errors: Vec<Value> = Vec::new();
+            let mut succeeded = 0usize;
             let mut disk_side_effects: Vec<String> = Vec::new();
+
+            let abort_or_record = |idx: usize,
+                                   sub_name: &str,
+                                   err_msg: String,
+                                   disk_side_effects: &[String],
+                                   results: &mut Vec<Value>,
+                                   errors: &mut Vec<Value>|
+             -> Result<(), AiError> {
+                if continue_on_error {
+                    errors.push(json!({
+                        "index": idx,
+                        "name": sub_name,
+                        "error": err_msg
+                    }));
+                    results.push(json!({
+                        "ok": false,
+                        "error": err_msg
+                    }));
+                    Ok(())
+                } else {
+                    let note = if disk_side_effects.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "; note: in-memory scene was rolled back, but prior disk-write calls already committed files: [{}]",
+                            disk_side_effects.join(", ")
+                        )
+                    };
+                    Err(AiError::InvalidArguments(format!(
+                        "batch aborted at calls[{idx}] ({sub_name}): {err_msg}{note}"
+                    )))
+                }
+            };
+
+            let mut batch_err: Option<AiError> = None;
             for (idx, item) in calls.iter().enumerate() {
                 let Some(sub_name) = item.get("name").and_then(Value::as_str) else {
-                    *scene = prev_scene;
-                    *history = prev_history;
-                    return Err(AiError::InvalidArguments(format!(
-                        "calls[{idx}] missing 'name'"
-                    )));
+                    if let Err(e) = abort_or_record(
+                        idx,
+                        "<missing>",
+                        format!("calls[{idx}] missing 'name'"),
+                        &disk_side_effects,
+                        &mut results,
+                        &mut errors,
+                    ) {
+                        batch_err = Some(e);
+                        break;
+                    }
+                    continue;
                 };
                 if sub_name == "scene_batch" {
-                    *scene = prev_scene;
-                    *history = prev_history;
-                    return Err(AiError::InvalidArguments(
+                    if let Err(e) = abort_or_record(
+                        idx,
+                        sub_name,
                         "nested 'scene_batch' is not allowed".into(),
-                    ));
+                        &disk_side_effects,
+                        &mut results,
+                        &mut errors,
+                    ) {
+                        batch_err = Some(e);
+                        break;
+                    }
+                    continue;
                 }
-                let raw_args = item.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let raw_args = match item.get("arguments") {
+                    None | Some(Value::Null) => json!({}),
+                    Some(v @ Value::Object(_)) => v.clone(),
+                    Some(_) => {
+                        if let Err(e) = abort_or_record(
+                            idx,
+                            sub_name,
+                            format!("calls[{idx}] 'arguments' must be a JSON object"),
+                            &disk_side_effects,
+                            &mut results,
+                            &mut errors,
+                        ) {
+                            batch_err = Some(e);
+                            break;
+                        }
+                        continue;
+                    }
+                };
                 let sub_args = match resolve_batch_refs(&raw_args, &results) {
                     Ok(v) => v,
                     Err(err) => {
-                        *scene = prev_scene;
-                        *history = prev_history;
-                        let note = if disk_side_effects.is_empty() {
-                            String::new()
-                        } else {
-                            format!(
-                                "; note: in-memory scene was rolled back, but prior disk-write calls already committed files: [{}]",
-                                disk_side_effects.join(", ")
-                            )
-                        };
-                        return Err(AiError::InvalidArguments(format!(
-                            "batch aborted at calls[{idx}] ({sub_name}): {err}{note}"
-                        )));
+                        if let Err(e) = abort_or_record(
+                            idx,
+                            sub_name,
+                            err.to_string(),
+                            &disk_side_effects,
+                            &mut results,
+                            &mut errors,
+                        ) {
+                            batch_err = Some(e);
+                            break;
+                        }
+                        continue;
                     }
                 };
-                match execute_tool_call(sub_name, &sub_args, scene, history, allowed_export_dir) {
+                if dry_run && is_disk_write_tool(sub_name) {
+                    results.push(json!({
+                        "ok": true,
+                        "dry_run_skipped": true,
+                        "tool": sub_name
+                    }));
+                    succeeded += 1;
+                    continue;
+                }
+                match execute_tool_call(
+                    sub_name,
+                    &sub_args,
+                    work_scene,
+                    work_history,
+                    allowed_export_dir,
+                ) {
                     Ok(val) => {
-                        if is_disk_write_tool(sub_name) {
+                        if !dry_run && is_disk_write_tool(sub_name) {
                             if sub_name == "mesh_bake_maps" {
                                 if let Some(files) = val.get("files").and_then(Value::as_object) {
                                     for p in files.values().filter_map(Value::as_str) {
@@ -303,29 +460,73 @@ pub(super) fn execute(
                             }
                         }
                         results.push(val);
+                        succeeded += 1;
                     }
                     Err(err) => {
-                        *scene = prev_scene;
-                        *history = prev_history;
-                        let note = if disk_side_effects.is_empty() {
-                            String::new()
-                        } else {
-                            format!(
-                                "; note: in-memory scene was rolled back, but prior disk-write calls already committed files: [{}]",
-                                disk_side_effects.join(", ")
-                            )
-                        };
-                        return Err(AiError::InvalidArguments(format!(
-                            "batch aborted at calls[{idx}] ({sub_name}): {err}{note}"
-                        )));
+                        if let Err(e) = abort_or_record(
+                            idx,
+                            sub_name,
+                            err.to_string(),
+                            &disk_side_effects,
+                            &mut results,
+                            &mut errors,
+                        ) {
+                            batch_err = Some(e);
+                            break;
+                        }
                     }
                 }
             }
-            Ok(json!({
-                "ok": true,
+
+            if let Some(err) = batch_err {
+                if let Some((prev_scene, prev_history)) = rollback_snapshot {
+                    *scene = prev_scene;
+                    *history = prev_history;
+                }
+                return Err(err);
+            }
+
+            let created_node_ids: Vec<u64> = work_scene
+                .nodes
+                .keys()
+                .filter(|id| !initial_node_ids.contains(id))
+                .map(|id| id.0)
+                .collect();
+            let nodes_after = work_scene.nodes.len();
+            let triangles_after = total_scene_triangles(work_scene);
+            let warnings = collect_scene_batch_warnings(work_scene);
+
+            let ok = errors.is_empty();
+            let partial = !errors.is_empty() && succeeded > 0;
+            let mut response = json!({
+                "ok": ok,
                 "count": results.len(),
-                "results": results
-            }))
+                "warnings": warnings
+            });
+            if compact {
+                response["succeeded"] = json!(succeeded);
+                response["failed"] = json!(errors.len());
+                response["created_node_ids"] = json!(created_node_ids);
+            } else {
+                response["results"] = json!(results);
+            }
+            if continue_on_error {
+                response["succeeded"] = json!(succeeded);
+                response["failed"] = json!(errors.len());
+                response["partial"] = json!(partial);
+                response["errors"] = json!(errors);
+            }
+            if dry_run {
+                response["dry_run"] = json!(true);
+                response["nodes_before"] = json!(nodes_before);
+                response["nodes_after"] = json!(nodes_after);
+                response["triangles_before"] = json!(triangles_before);
+                response["triangles_after"] = json!(triangles_after);
+                response["estimated_triangle_delta"] =
+                    json!(triangles_after as i64 - triangles_before as i64);
+                response["created_node_ids"] = json!(created_node_ids);
+            }
+            Ok(response)
         }
         "scene_create_group" => {
             let name = args
@@ -1253,4 +1454,163 @@ fn read_opt_rgb(args: &Value, key: &str, min: f32, max: f32) -> Result<Option<[f
         col[i] = c;
     }
     Ok(Some(col))
+}
+
+fn total_scene_triangles(scene: &SceneState) -> usize {
+    scene
+        .lowpoly_meshes
+        .values()
+        .map(tessel_core::LowPolyMesh::triangle_count)
+        .sum()
+}
+
+/// Scans the scene for lightweight geometric hazards after a `scene_batch`:
+/// - `negative_scale`: any node with negative scale component
+/// - `out_of_bounds`: any node extending beyond `±500m` recommended scene extent
+/// - `z_fighting`: pairs of visible 3D nodes sharing a coplanar overlapping boundary plane
+fn collect_scene_batch_warnings(scene: &SceneState) -> Vec<Value> {
+    const MAX_WARNINGS: usize = 32;
+    const SCENE_WARN_EXTENT_METERS: f32 = 500.0;
+    const MAX_ZFIGHT_NODES: usize = 256;
+    const COPLANAR_EPS: f32 = 1e-3;
+    const OVERLAP_EPS: f32 = 1e-3;
+
+    let mut warnings = Vec::new();
+    let mut visible_bounds: Vec<(NodeId, &str, glam::Vec3, glam::Vec3)> = Vec::new();
+
+    for (&id, node) in &scene.nodes {
+        if warnings.len() >= MAX_WARNINGS {
+            return warnings;
+        }
+        let s = node.transform.scale;
+        if s.x < 0.0 || s.y < 0.0 || s.z < 0.0 {
+            warnings.push(json!({
+                "code": "negative_scale",
+                "node_id": id.0,
+                "name": node.name,
+                "scale": s.to_array(),
+                "message": "node has negative scale which can invert face normals or winding"
+            }));
+            if warnings.len() >= MAX_WARNINGS {
+                return warnings;
+            }
+        }
+
+        let wb = scene.node_world_bounds(id);
+        let max_abs = if let Some((wmin, wmax)) = wb {
+            wmin.abs().max(wmax.abs()).max_element()
+        } else {
+            scene
+                .node_world_matrix(id)
+                .transform_point3(glam::Vec3::ZERO)
+                .abs()
+                .max_element()
+        };
+        if !max_abs.is_finite() || max_abs > SCENE_WARN_EXTENT_METERS {
+            let mut w = json!({
+                "code": "out_of_bounds",
+                "node_id": id.0,
+                "name": node.name,
+                "max_extent": if max_abs.is_finite() { json!(max_abs) } else { Value::Null },
+                "message": format!("node extends beyond recommended ±{SCENE_WARN_EXTENT_METERS}m scene bounds")
+            });
+            if let Some((wmin, wmax)) = wb {
+                w["world_bounds"] = json!({ "min": wmin.to_array(), "max": wmax.to_array() });
+            }
+            warnings.push(w);
+            if warnings.len() >= MAX_WARNINGS {
+                return warnings;
+            }
+        }
+
+        if is_node_effectively_visible(scene, id)
+            && matches!(
+                node.kind,
+                tessel_core::NodeKind::LowPolyMesh | tessel_core::NodeKind::VoxelVolume
+            )
+            && visible_bounds.len() < MAX_ZFIGHT_NODES
+        {
+            if let Some((wmin, wmax)) = wb {
+                visible_bounds.push((id, node.name.as_str(), wmin, wmax));
+            }
+        }
+    }
+
+    for i in 0..visible_bounds.len() {
+        let (id_a, name_a, a_min, a_max) = visible_bounds[i];
+        for &(id_b, name_b, b_min, b_max) in &visible_bounds[(i + 1)..] {
+            if warnings.len() >= MAX_WARNINGS {
+                return warnings;
+            }
+            if has_coplanar_z_fighting(a_min, a_max, b_min, b_max, COPLANAR_EPS, OVERLAP_EPS) {
+                warnings.push(json!({
+                    "code": "z_fighting",
+                    "node_ids": [id_a.0, id_b.0],
+                    "names": [name_a, name_b],
+                    "message": "nodes share coplanar overlapping bounds that may cause z-fighting"
+                }));
+            }
+        }
+    }
+
+    warnings
+}
+
+fn has_coplanar_z_fighting(
+    a_min: glam::Vec3,
+    a_max: glam::Vec3,
+    b_min: glam::Vec3,
+    b_max: glam::Vec3,
+    coplanar_eps: f32,
+    overlap_eps: f32,
+) -> bool {
+    let a_min_arr = a_min.to_array();
+    let a_max_arr = a_max.to_array();
+    let b_min_arr = b_min.to_array();
+    let b_max_arr = b_max.to_array();
+
+    for axis in 0..3 {
+        let same_min = (a_min_arr[axis] - b_min_arr[axis]).abs() <= coplanar_eps;
+        let same_max = (a_max_arr[axis] - b_max_arr[axis]).abs() <= coplanar_eps;
+        if !same_min && !same_max {
+            continue;
+        }
+        // Require positive overlap on the other two axes so adjacent non-overlapping objects
+        // (e.g. floor tiles side-by-side at y=0) do not trigger false positives.
+        let mut other_overlap = true;
+        for other in 0..3 {
+            if other == axis {
+                continue;
+            }
+            let overlap =
+                a_max_arr[other].min(b_max_arr[other]) - a_min_arr[other].max(b_min_arr[other]);
+            if overlap <= overlap_eps {
+                other_overlap = false;
+                break;
+            }
+        }
+        if other_overlap {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_node_effectively_visible(scene: &SceneState, id: NodeId) -> bool {
+    let mut curr = Some(id);
+    let mut hops = 0usize;
+    while let Some(nid) = curr {
+        if hops >= tessel_core::MAX_NODE_HIERARCHY_DEPTH {
+            break;
+        }
+        let Some(node) = scene.nodes.get(&nid) else {
+            return false;
+        };
+        if !node.visible {
+            return false;
+        }
+        curr = node.parent;
+        hops += 1;
+    }
+    true
 }

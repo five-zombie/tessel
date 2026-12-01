@@ -914,6 +914,140 @@ impl SceneState {
         }
         mat
     }
+
+    /// Collects `root` and all of its descendants in deterministic post-order
+    /// (deepest children first, `root` last) with cycle protection.
+    /// Returns an empty vector if `root` does not exist in `self.nodes`.
+    pub fn collect_subtree_postorder(&self, root: NodeId) -> Vec<NodeId> {
+        if !self.nodes.contains_key(&root) {
+            return Vec::new();
+        }
+        let mut visited = std::collections::BTreeSet::new();
+        let mut stack: Vec<(NodeId, bool)> = vec![(root, false)];
+        let mut out = Vec::new();
+        while let Some((nid, expanded)) = stack.pop() {
+            if expanded {
+                out.push(nid);
+                continue;
+            }
+            if !visited.insert(nid) {
+                continue;
+            }
+            stack.push((nid, true));
+            // Push children in reverse BTreeMap order so lower NodeIds are popped first.
+            let children: Vec<NodeId> = self
+                .nodes
+                .iter()
+                .filter_map(|(&cid, node)| (node.parent == Some(nid)).then_some(cid))
+                .collect();
+            for cid in children.into_iter().rev() {
+                if !visited.contains(&cid) {
+                    stack.push((cid, false));
+                }
+            }
+        }
+        out
+    }
+
+    /// Computes the world-space AABB `(min, max)` of `id` accounting for its full parent
+    /// hierarchy (position, rotation, and scale). For `Group` nodes, returns the union of
+    /// its descendants' world bounds. Returns `None` for non-3D or empty nodes.
+    pub fn node_world_bounds(&self, id: NodeId) -> Option<(glam::Vec3, glam::Vec3)> {
+        let mut visited = std::collections::BTreeSet::new();
+        self.node_world_bounds_inner(id, 0, &mut visited)
+    }
+
+    fn node_world_bounds_inner(
+        &self,
+        id: NodeId,
+        depth: usize,
+        visited: &mut std::collections::BTreeSet<NodeId>,
+    ) -> Option<(glam::Vec3, glam::Vec3)> {
+        if depth >= MAX_NODE_HIERARCHY_DEPTH || !visited.insert(id) {
+            return None;
+        }
+        let node = self.nodes.get(&id)?;
+        let mat = self.node_world_matrix(id);
+        match node.kind {
+            NodeKind::LowPolyMesh => {
+                let mesh = self.lowpoly_meshes.get(&id)?;
+                if mesh.vertices.is_empty() {
+                    return None;
+                }
+                let mut wmin = glam::Vec3::splat(f32::INFINITY);
+                let mut wmax = glam::Vec3::splat(f32::NEG_INFINITY);
+                let mut any = false;
+                for &v in &mesh.vertices {
+                    let wp = mat.transform_point3(v);
+                    if wp.is_finite() {
+                        wmin = wmin.min(wp);
+                        wmax = wmax.max(wp);
+                        any = true;
+                    }
+                }
+                any.then_some((wmin, wmax))
+            }
+            NodeKind::VoxelVolume => {
+                let vol = self.voxel_volumes.get(&id)?;
+                if vol.is_empty() {
+                    return None;
+                }
+                let mut min_c = glam::IVec3::splat(i32::MAX);
+                let mut max_c = glam::IVec3::splat(i32::MIN);
+                for (coord, _) in vol.iter_voxels() {
+                    min_c = min_c.min(glam::IVec3::new(coord.x, coord.y, coord.z));
+                    max_c = max_c.max(glam::IVec3::new(coord.x, coord.y, coord.z));
+                }
+                let s = self.unit_scale;
+                let lmin = min_c.as_vec3() * s;
+                let lmax = (max_c + glam::IVec3::ONE).as_vec3() * s;
+                transform_aabb_finite(mat, lmin, lmax)
+            }
+            NodeKind::Group => {
+                let mut wmin = glam::Vec3::splat(f32::INFINITY);
+                let mut wmax = glam::Vec3::splat(f32::NEG_INFINITY);
+                let mut any = false;
+                let children: Vec<NodeId> = self
+                    .nodes
+                    .iter()
+                    .filter_map(|(&cid, child)| (child.parent == Some(id)).then_some(cid))
+                    .collect();
+                for cid in children {
+                    if let Some((cmin, cmax)) =
+                        self.node_world_bounds_inner(cid, depth + 1, visited)
+                    {
+                        wmin = wmin.min(cmin);
+                        wmax = wmax.max(cmax);
+                        any = true;
+                    }
+                }
+                any.then_some((wmin, wmax))
+            }
+            NodeKind::PixelCanvas | NodeKind::RigRoot => None,
+        }
+    }
+}
+
+fn transform_aabb_finite(
+    mat: glam::Mat4,
+    min: glam::Vec3,
+    max: glam::Vec3,
+) -> Option<(glam::Vec3, glam::Vec3)> {
+    let mut wmin = glam::Vec3::splat(f32::INFINITY);
+    let mut wmax = glam::Vec3::splat(f32::NEG_INFINITY);
+    for dx in [min.x, max.x] {
+        for dy in [min.y, max.y] {
+            for dz in [min.z, max.z] {
+                let p = mat.transform_point3(glam::Vec3::new(dx, dy, dz));
+                if !p.is_finite() {
+                    return None;
+                }
+                wmin = wmin.min(p);
+                wmax = wmax.max(p);
+            }
+        }
+    }
+    (wmin.is_finite() && wmax.is_finite()).then_some((wmin, wmax))
 }
 
 impl Default for SceneState {
@@ -990,5 +1124,77 @@ mod tests {
         mesh.vertices.push(glam::Vec3::ZERO);
         state.lowpoly_meshes.insert(mesh_id, mesh);
         assert!(state.has_authored_content());
+    }
+
+    #[test]
+    fn collect_subtree_postorder_and_world_bounds_respect_hierarchy() {
+        let mut state = SceneState::new();
+        let root_id = state.allocate_node_id();
+        let child_id = state.allocate_node_id();
+        let grand_id = state.allocate_node_id();
+
+        state.nodes.insert(
+            root_id,
+            SceneNode {
+                id: root_id,
+                name: "RootGroup".into(),
+                kind: NodeKind::Group,
+                visible: true,
+                parent: None,
+                transform: Transform {
+                    translation: glam::Vec3::new(10.0, 0.0, 0.0),
+                    rotation: glam::Quat::IDENTITY,
+                    scale: glam::Vec3::splat(2.0),
+                },
+            },
+        );
+        state.nodes.insert(
+            child_id,
+            SceneNode {
+                id: child_id,
+                name: "ChildGroup".into(),
+                kind: NodeKind::Group,
+                visible: true,
+                parent: Some(root_id),
+                transform: Transform::default(),
+            },
+        );
+        state.nodes.insert(
+            grand_id,
+            SceneNode {
+                id: grand_id,
+                name: "Box".into(),
+                kind: NodeKind::LowPolyMesh,
+                visible: true,
+                parent: Some(child_id),
+                transform: Transform {
+                    translation: glam::Vec3::new(1.0, 0.0, 0.0),
+                    rotation: glam::Quat::IDENTITY,
+                    scale: glam::Vec3::ONE,
+                },
+            },
+        );
+        let mesh = crate::mesh::ops::create_primitive(
+            crate::mesh::PrimitiveKind::Cube,
+            1.0,
+            PaletteIndex::DEFAULT_ACTIVE,
+        );
+        state.lowpoly_meshes.insert(grand_id, mesh);
+
+        // Post-order: grandchild -> child -> root
+        assert_eq!(
+            state.collect_subtree_postorder(root_id),
+            vec![grand_id, child_id, root_id]
+        );
+        assert!(state.collect_subtree_postorder(NodeId(999)).is_empty());
+
+        // World bounds: local cube [-0.5..0.5] + child offset (1,0,0) = [0.5..1.5],
+        // scaled by 2 = [1.0..3.0], translated by +10 = [11.0..13.0] on X.
+        let (wmin, wmax) = state.node_world_bounds(grand_id).unwrap();
+        assert!((wmin.x - 11.0).abs() < 1e-4, "wmin.x = {}", wmin.x);
+        assert!((wmax.x - 13.0).abs() < 1e-4, "wmax.x = {}", wmax.x);
+
+        // Group world bounds equals union of its descendants.
+        assert_eq!(state.node_world_bounds(root_id), Some((wmin, wmax)));
     }
 }
