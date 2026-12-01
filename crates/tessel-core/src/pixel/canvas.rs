@@ -37,6 +37,62 @@ impl PixelFrame {
 /// Maximum supported width or height (in pixels) for a `PixelCanvas` (4K).
 pub const MAX_PIXEL_CANVAS_DIM: u32 = 4096;
 
+fn default_onion_prev_color() -> [u8; 3] {
+    [90, 150, 255]
+}
+fn default_onion_next_color() -> [u8; 3] {
+    [90, 220, 130]
+}
+fn default_onion_opacity() -> f32 {
+    0.35
+}
+fn default_onion_prev_frames() -> u8 {
+    1
+}
+
+/// Customizable onion-skinning appearance & frame range for 2D pixel animation (`S4`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct OnionSkinSettings {
+    #[serde(default = "default_onion_prev_color")]
+    pub prev_color: [u8; 3],
+    #[serde(default = "default_onion_next_color")]
+    pub next_color: [u8; 3],
+    #[serde(default = "default_onion_opacity")]
+    pub opacity: f32,
+    #[serde(default = "default_onion_prev_frames")]
+    pub prev_frames: u8,
+    #[serde(default)]
+    pub next_frames: u8,
+}
+
+impl Default for OnionSkinSettings {
+    fn default() -> Self {
+        Self {
+            prev_color: default_onion_prev_color(),
+            next_color: default_onion_next_color(),
+            opacity: default_onion_opacity(),
+            prev_frames: default_onion_prev_frames(),
+            next_frames: 0,
+        }
+    }
+}
+
+impl OnionSkinSettings {
+    /// Validates finite values and clamps opacity & frame range to safe bounds.
+    pub fn validated(self) -> Result<Self, CoreError> {
+        if !self.opacity.is_finite() {
+            return Err(CoreError::OutOfBounds);
+        }
+        Ok(Self {
+            prev_color: self.prev_color,
+            next_color: self.next_color,
+            opacity: self.opacity.clamp(0.05, 0.95),
+            prev_frames: self.prev_frames.min(4),
+            next_frames: self.next_frames.min(4),
+        })
+    }
+}
+
 /// Unit Anchor: 2D sprite & texture canvas with layers and frame-by-frame animation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PixelCanvas {
@@ -45,6 +101,8 @@ pub struct PixelCanvas {
     pub frames: Vec<PixelFrame>,
     pub active_frame: usize,
     pub onion_skin: bool,
+    #[serde(default)]
+    pub onion_skin_settings: OnionSkinSettings,
     pub fps: u16,
     next_layer_id: u32,
 }
@@ -64,6 +122,7 @@ impl PixelCanvas {
             frames: vec![PixelFrame::new(LayerId(1), width, height)],
             active_frame: 0,
             onion_skin: false,
+            onion_skin_settings: OnionSkinSettings::default(),
             fps: 8,
             next_layer_id: 2,
         })
@@ -222,31 +281,141 @@ impl PixelCanvas {
         out
     }
 
-    /// Composites the active frame with optional previous-frame blue-tinted onion skinning into `out`,
-    /// reusing `prev_scratch` when onion skinning is enabled so zero per-frame allocations occur.
+    /// Composites the active frame with optional previous/next-frame tinted onion skinning into `out`,
+    /// reusing `prev_scratch` and `onion_scratch` so zero per-frame allocations occur even at 4K.
+    ///
+    /// Overlapping previous/next ghosts are interleaved by frame distance and alpha-blended together,
+    /// then the active frame is alpha-composited OVER the accumulated onion skin so semi-transparent
+    /// active pixels still reveal the ghosts underneath.
+    pub fn composite_viewport_rgba_with_scratches(
+        &self,
+        palette: &Palette,
+        out: &mut Vec<u8>,
+        prev_scratch: &mut Vec<u8>,
+        onion_scratch: &mut Vec<u8>,
+    ) {
+        self.composite_frame_rgba_into(self.active_frame, palette, out);
+        if !self.onion_skin {
+            return;
+        }
+        let cfg = self.onion_skin_settings;
+        let base_opacity = if cfg.opacity.is_finite() {
+            cfg.opacity.clamp(0.05, 0.95)
+        } else {
+            0.35
+        };
+        let prev_count = usize::from(cfg.prev_frames.min(4));
+        let next_count = usize::from(cfg.next_frames.min(4));
+        let max_dist = prev_count.max(next_count);
+        if max_dist == 0 {
+            return;
+        }
+
+        onion_scratch.clear();
+        onion_scratch.resize(out.len(), 0u8);
+        let blend_ghost_under = |onion: &mut [u8], scratch: &[u8], tint: [u8; 3], scale: f32| {
+            let tr = f32::from(tint[0]);
+            let tg = f32::from(tint[1]);
+            let tb = f32::from(tint[2]);
+            for (dst, src) in onion
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(scratch.as_chunks::<4>().0)
+            {
+                if src[3] == 0 {
+                    continue;
+                }
+                let src_a = ((f32::from(src[3]) / 255.0) * scale).clamp(0.0, 1.0);
+                if src_a <= 0.001 {
+                    continue;
+                }
+                let sr = (f32::from(src[0]) * 0.45 + tr * 0.55).clamp(0.0, 255.0);
+                let sg = (f32::from(src[1]) * 0.45 + tg * 0.55).clamp(0.0, 255.0);
+                let sb = (f32::from(src[2]) * 0.45 + tb * 0.55).clamp(0.0, 255.0);
+
+                // Source-under blend: closer ghosts already in `onion` stay in front while
+                // overlapping previous/next ghosts blend visibly through the remaining alpha.
+                let dst_a = f32::from(dst[3]) / 255.0;
+                let contrib = src_a * (1.0 - dst_a);
+                let out_a = (dst_a + contrib).clamp(0.0, 1.0);
+                if out_a > 1e-4 {
+                    dst[0] = ((f32::from(dst[0]) * dst_a + sr * contrib) / out_a)
+                        .clamp(0.0, 255.0)
+                        .round() as u8;
+                    dst[1] = ((f32::from(dst[1]) * dst_a + sg * contrib) / out_a)
+                        .clamp(0.0, 255.0)
+                        .round() as u8;
+                    dst[2] = ((f32::from(dst[2]) * dst_a + sb * contrib) / out_a)
+                        .clamp(0.0, 255.0)
+                        .round() as u8;
+                    dst[3] = (out_a * 255.0).clamp(0.0, 255.0).round() as u8;
+                }
+            }
+        };
+
+        // Interleave by distance so dist=1 prev & next take precedence over dist=2..4 ghosts,
+        // and overlapping prev/next silhouettes blend visibly instead of discarding next.
+        for dist in 1..=max_dist {
+            let scale = base_opacity / (dist as f32);
+            if dist <= prev_count {
+                if let Some(prev_idx) = self.active_frame.checked_sub(dist) {
+                    self.composite_frame_rgba_into(prev_idx, palette, prev_scratch);
+                    blend_ghost_under(onion_scratch, prev_scratch, cfg.prev_color, scale);
+                }
+            }
+            if dist <= next_count {
+                let next_idx = self.active_frame.saturating_add(dist);
+                if next_idx < self.frames.len() {
+                    self.composite_frame_rgba_into(next_idx, palette, prev_scratch);
+                    blend_ghost_under(onion_scratch, prev_scratch, cfg.next_color, scale);
+                }
+            }
+        }
+
+        // Composite active frame OVER accumulated onion-skin buffer (supports semi-transparent active pixels).
+        for (dst, bg) in out
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(onion_scratch.as_chunks::<4>().0)
+        {
+            if bg[3] == 0 || dst[3] == 255 {
+                continue;
+            }
+            if dst[3] == 0 {
+                *dst = *bg;
+                continue;
+            }
+            let fg_a = f32::from(dst[3]) / 255.0;
+            let bg_a = f32::from(bg[3]) / 255.0;
+            let bg_contrib = bg_a * (1.0 - fg_a);
+            let out_a = (fg_a + bg_contrib).clamp(0.0, 1.0);
+            if out_a > 1e-4 {
+                dst[0] = ((f32::from(dst[0]) * fg_a + f32::from(bg[0]) * bg_contrib) / out_a)
+                    .clamp(0.0, 255.0)
+                    .round() as u8;
+                dst[1] = ((f32::from(dst[1]) * fg_a + f32::from(bg[1]) * bg_contrib) / out_a)
+                    .clamp(0.0, 255.0)
+                    .round() as u8;
+                dst[2] = ((f32::from(dst[2]) * fg_a + f32::from(bg[2]) * bg_contrib) / out_a)
+                    .clamp(0.0, 255.0)
+                    .round() as u8;
+                dst[3] = (out_a * 255.0).clamp(0.0, 255.0).round() as u8;
+            }
+        }
+    }
+
+    /// Composites the active frame with optional previous/next-frame tinted onion skinning into `out`,
+    /// reusing `prev_scratch`.
     pub fn composite_viewport_rgba_with_scratch(
         &self,
         palette: &Palette,
         out: &mut Vec<u8>,
         prev_scratch: &mut Vec<u8>,
     ) {
-        self.composite_frame_rgba_into(self.active_frame, palette, out);
-        if self.onion_skin && self.active_frame > 0 {
-            self.composite_frame_rgba_into(self.active_frame - 1, palette, prev_scratch);
-            for (dst, src) in out
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(prev_scratch.as_chunks::<4>().0)
-            {
-                if dst[3] == 0 && src[3] > 0 {
-                    dst[0] = (u16::from(src[0]) / 2) as u8;
-                    dst[1] = (u16::from(src[1]) * 3 / 4) as u8;
-                    dst[2] = src[2].saturating_add(60);
-                    dst[3] = (u16::from(src[3]) / 3) as u8;
-                }
-            }
-        }
+        let mut onion_scratch = Vec::new();
+        self.composite_viewport_rgba_with_scratches(palette, out, prev_scratch, &mut onion_scratch);
     }
 
     /// Composites the active frame with optional previous-frame blue-tinted onion skinning into `out`.
@@ -311,5 +480,125 @@ mod tests {
         assert_eq!(&buf[0..4], &[110, 30, 120, 255]);
         // Pixel 1: 50% blue over transparent -> (20, 40, 220, 128)
         assert_eq!(&buf[4..8], &[20, 40, 220, 128]);
+    }
+
+    #[test]
+    fn onion_skin_renders_prev_and_next_frames_with_custom_colors_and_opacity() {
+        let mut palette = Palette::default();
+        let white = PaletteIndex::new(10).unwrap();
+        palette.set(
+            white,
+            PaletteEntry::matte("White", Rgba8::rgba(255, 255, 255, 255)),
+        );
+
+        let mut canvas = PixelCanvas::new(3, 1).unwrap();
+        // Frame 0: pixel at x=0
+        let l0 = canvas.frames[0].layers[0].id;
+        canvas.frames[0]
+            .layer_mut(l0)
+            .unwrap()
+            .set(PixelCoord::new(0, 0), Some(white));
+        // Frame 1 (active): pixel at x=1
+        let l1 = canvas.allocate_layer_id();
+        let mut f1 = PixelFrame::new(l1, 3, 1);
+        f1.layer_mut(l1)
+            .unwrap()
+            .set(PixelCoord::new(1, 0), Some(white));
+        canvas.frames.push(f1);
+        // Frame 2 (next): pixel at x=2
+        let l2 = canvas.allocate_layer_id();
+        let mut f2 = PixelFrame::new(l2, 3, 1);
+        f2.layer_mut(l2)
+            .unwrap()
+            .set(PixelCoord::new(2, 0), Some(white));
+        canvas.frames.push(f2);
+
+        canvas.active_frame = 1;
+        canvas.onion_skin = true;
+        canvas.onion_skin_settings = OnionSkinSettings {
+            prev_color: [20, 40, 255],
+            next_color: [20, 255, 40],
+            opacity: 0.5,
+            prev_frames: 1,
+            next_frames: 1,
+        };
+
+        let rgba = canvas.composite_viewport_rgba(&palette);
+        // x=0: prev frame blue-tinted ghost
+        assert!(rgba[2] > rgba[0] && rgba[3] > 100);
+        // x=1: active frame solid white
+        assert_eq!(&rgba[4..8], &[255, 255, 255, 255]);
+        // x=2: next frame green-tinted ghost
+        assert!(rgba[9] > rgba[8] && rgba[11] > 100);
+    }
+
+    #[test]
+    fn onion_skin_blends_overlapping_prev_next_and_semitransparent_active() {
+        let mut palette = Palette::default();
+        let white = PaletteIndex::new(10).unwrap();
+        palette.set(
+            white,
+            PaletteEntry::matte("White", Rgba8::rgba(255, 255, 255, 255)),
+        );
+        let semi = PaletteIndex::new(11).unwrap();
+        palette.set(
+            semi,
+            PaletteEntry::matte("Semi", Rgba8::rgba(255, 255, 255, 128)),
+        );
+
+        let mut canvas = PixelCanvas::new(2, 1).unwrap();
+        // Frame 0 (prev): pixels at x=0 and x=1
+        let l0 = canvas.frames[0].layers[0].id;
+        canvas.frames[0]
+            .layer_mut(l0)
+            .unwrap()
+            .set(PixelCoord::new(0, 0), Some(white));
+        canvas.frames[0]
+            .layer_mut(l0)
+            .unwrap()
+            .set(PixelCoord::new(1, 0), Some(white));
+        // Frame 1 (active): empty at x=0, semi-transparent white at x=1
+        let l1 = canvas.allocate_layer_id();
+        let mut f1 = PixelFrame::new(l1, 2, 1);
+        f1.layer_mut(l1)
+            .unwrap()
+            .set(PixelCoord::new(1, 0), Some(semi));
+        canvas.frames.push(f1);
+        // Frame 2 (next): pixel at x=0 (overlaps prev!)
+        let l2 = canvas.allocate_layer_id();
+        let mut f2 = PixelFrame::new(l2, 2, 1);
+        f2.layer_mut(l2)
+            .unwrap()
+            .set(PixelCoord::new(0, 0), Some(white));
+        canvas.frames.push(f2);
+
+        canvas.active_frame = 1;
+        canvas.onion_skin = true;
+        canvas.onion_skin_settings = OnionSkinSettings {
+            prev_color: [0, 0, 255],
+            next_color: [0, 255, 0],
+            opacity: 0.5,
+            prev_frames: 1,
+            next_frames: 1,
+        };
+
+        let rgba = canvas.composite_viewport_rgba(&palette);
+        // x=0: overlapping prev (blue) + next (green) must blend both channels (alpha > 0.5, green > red)
+        assert!(
+            rgba[3] > 150,
+            "overlapping prev+next ghosts must accumulate alpha > 150, got {}",
+            rgba[3]
+        );
+        assert!(
+            rgba[1] > rgba[0] + 20 && rgba[2] > rgba[0] + 20,
+            "overlapping prev+next ghosts must retain both green and blue tints, got {:?}",
+            &rgba[0..4]
+        );
+        // x=1: semi-transparent active pixel (alpha=128) over blue prev ghost must have alpha > 128 and blue > red
+        assert!(
+            rgba[7] > 150 && rgba[6] > rgba[4],
+            "semi-transparent active pixel must reveal onion skin behind it, got {:?}",
+            &rgba[4..8]
+        );
     }
 }

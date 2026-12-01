@@ -323,12 +323,109 @@ pub(super) fn execute(
         }
         "pixel_set_onion_skin" => {
             let node_id = find_pixel_node(args, scene)?;
-            let enabled = args
-                .get("enabled")
-                .and_then(Value::as_bool)
-                .ok_or_else(|| AiError::InvalidArguments("missing boolean 'enabled'".into()))?;
-            history.execute(scene, Command::SetPixelOnionSkin { node_id, enabled })?;
-            Ok(json!({ "ok": true, "node_id": node_id.0, "onion_skin": enabled }))
+            let (cur_enabled, cur_settings) = scene
+                .pixel_canvases
+                .get(&node_id)
+                .map(|c| (c.onion_skin, c.onion_skin_settings))
+                .ok_or_else(|| AiError::InvalidArguments("pixel canvas not found".into()))?;
+            let enabled = match args.get("enabled") {
+                None | Some(Value::Null) => cur_enabled,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'enabled' must be a boolean".into(),
+                    ));
+                }
+            };
+            let mut settings = cur_settings;
+            let parse_rgb_u8 = |key: &str| -> Result<Option<[u8; 3]>, AiError> {
+                let Some(val) = args.get(key).filter(|v| !v.is_null()) else {
+                    return Ok(None);
+                };
+                let arr = val.as_array().ok_or_else(|| {
+                    AiError::InvalidArguments(format!("'{key}' must be [r, g, b] in 0..=255"))
+                })?;
+                if arr.len() != 3 {
+                    return Err(AiError::InvalidArguments(format!(
+                        "'{key}' must have 3 integers [r, g, b]"
+                    )));
+                }
+                let mut out = [0u8; 3];
+                for (i, item) in arr.iter().enumerate() {
+                    let v = item.as_u64().ok_or_else(|| {
+                        AiError::InvalidArguments(format!(
+                            "'{key}[{i}]' must be an integer 0..=255"
+                        ))
+                    })?;
+                    out[i] = u8::try_from(v).map_err(|_| {
+                        AiError::InvalidArguments(format!("'{key}[{i}]' out of range 0..=255"))
+                    })?;
+                }
+                Ok(Some(out))
+            };
+            if let Some(c) = parse_rgb_u8("prev_color")? {
+                settings.prev_color = c;
+            }
+            if let Some(c) = parse_rgb_u8("next_color")? {
+                settings.next_color = c;
+            }
+            if let Some(val) = args.get("opacity").filter(|v| !v.is_null()) {
+                let op = val.as_f64().ok_or_else(|| {
+                    AiError::InvalidArguments("'opacity' must be a finite number".into())
+                })? as f32;
+                if !op.is_finite() || !(0.05..=0.95).contains(&op) {
+                    return Err(AiError::InvalidArguments(
+                        "'opacity' must be a finite number in 0.05..=0.95".into(),
+                    ));
+                }
+                settings.opacity = op;
+            }
+            if let Some(val) = args.get("prev_frames").filter(|v| !v.is_null()) {
+                let n = val.as_u64().ok_or_else(|| {
+                    AiError::InvalidArguments("'prev_frames' must be an integer 0..=4".into())
+                })?;
+                if n > 4 {
+                    return Err(AiError::InvalidArguments(
+                        "'prev_frames' must be in 0..=4".into(),
+                    ));
+                }
+                settings.prev_frames = n as u8;
+            }
+            if let Some(val) = args.get("next_frames").filter(|v| !v.is_null()) {
+                let n = val.as_u64().ok_or_else(|| {
+                    AiError::InvalidArguments("'next_frames' must be an integer 0..=4".into())
+                })?;
+                if n > 4 {
+                    return Err(AiError::InvalidArguments(
+                        "'next_frames' must be in 0..=4".into(),
+                    ));
+                }
+                settings.next_frames = n as u8;
+            }
+            let any_extra = args.get("prev_color").is_some_and(|v| !v.is_null())
+                || args.get("next_color").is_some_and(|v| !v.is_null())
+                || args.get("opacity").is_some_and(|v| !v.is_null())
+                || args.get("prev_frames").is_some_and(|v| !v.is_null())
+                || args.get("next_frames").is_some_and(|v| !v.is_null());
+            if !any_extra && args.get("enabled").is_none_or(Value::is_null) {
+                return Err(AiError::InvalidArguments(
+                    "pixel_set_onion_skin requires 'enabled' or an onion-skin option".into(),
+                ));
+            }
+            history.execute(
+                scene,
+                Command::SetPixelOnionSkinSettings {
+                    node_id,
+                    enabled,
+                    settings,
+                },
+            )?;
+            Ok(json!({
+                "ok": true,
+                "node_id": node_id.0,
+                "onion_skin": enabled,
+                "settings": settings
+            }))
         }
         "pixel_flood_fill" => {
             let node_id = find_pixel_node(args, scene)?;
@@ -676,6 +773,7 @@ pub(super) fn execute(
                 "height": canvas.height,
                 "fps": canvas.fps,
                 "onion_skin": canvas.onion_skin,
+                "onion_skin_settings": canvas.onion_skin_settings,
                 "active_frame": canvas.active_frame,
                 "frame_count": canvas.frames.len(),
                 "frames": frames,
@@ -683,15 +781,55 @@ pub(super) fn execute(
         }
         "pixel_export_sprite_sheet" => {
             let node_id = find_pixel_node(args, scene)?;
-            let filename = args
-                .get("filename")
-                .and_then(Value::as_str)
-                .unwrap_or("sprite_sheet.png");
+            let filename = match args.get("filename") {
+                None | Some(Value::Null) => "sprite_sheet.png",
+                Some(Value::String(s)) => s.as_str(),
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'filename' must be a string".into(),
+                    ))
+                }
+            };
+            let padding_px = match args.get("padding_px") {
+                None | Some(Value::Null) => 0u32,
+                Some(v) => {
+                    let p = v.as_u64().ok_or_else(|| {
+                        AiError::InvalidArguments("'padding_px' must be an integer 0..=64".into())
+                    })?;
+                    if p > 64 {
+                        return Err(AiError::InvalidArguments(
+                            "'padding_px' must be in 0..=64".into(),
+                        ));
+                    }
+                    p as u32
+                }
+            };
+            let columns = match args.get("columns") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let c = v.as_u64().ok_or_else(|| {
+                        AiError::InvalidArguments("'columns' must be an integer 1..=128".into())
+                    })?;
+                    if c == 0 || c > 128 {
+                        return Err(AiError::InvalidArguments(
+                            "'columns' must be in 1..=128".into(),
+                        ));
+                    }
+                    Some(c as u32)
+                }
+            };
             let canvas = scene
                 .pixel_canvases
                 .get(&node_id)
                 .ok_or_else(|| AiError::InvalidArguments("pixel canvas not found".into()))?;
-            let (bytes, meta) = export_sprite_sheet_bytes(canvas, &scene.palette)?;
+            let (bytes, meta) = tessel_io::export_sprite_sheet_bytes_with_options(
+                canvas,
+                &scene.palette,
+                tessel_io::SpriteSheetOptions {
+                    padding_px,
+                    columns,
+                },
+            )?;
             let target = resolve_safe_export_path(allowed_export_dir, filename)?;
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent).map_err(tessel_io::IoError::from)?;

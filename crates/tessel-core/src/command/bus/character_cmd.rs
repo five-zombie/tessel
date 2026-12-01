@@ -15,9 +15,54 @@ use crate::pixel::{FrameIndex, LayerId, PixelCanvas, PixelEdit, PixelFrame, Pixe
 use crate::scene::{AppMode, NodeId, NodeKind, SceneNode, SceneState, Transform};
 use crate::voxel::{ops as voxel_ops, VoxelCoord, VoxelEdit, VoxelVolume};
 
-use super::{insert_validated_scene_node, Command, UndoDelta};
+use super::{insert_validated_scene_node, Command, PropertyPatch, UndoDelta};
+
+fn validate_keyframe_fields(keyframe: &Keyframe) -> Result<Keyframe, CoreError> {
+    if !keyframe.time_secs.is_finite()
+        || keyframe.time_secs < 0.0
+        || keyframe.time_secs > 600.0
+        || !keyframe.translation.is_finite()
+        || !keyframe.rotation.is_finite()
+        || keyframe.rotation.length_squared() <= 1e-8
+        || !keyframe.scale.is_finite()
+        || keyframe.scale.x <= 1e-6
+        || keyframe.scale.y <= 1e-6
+        || keyframe.scale.z <= 1e-6
+    {
+        return Err(CoreError::OutOfBounds);
+    }
+    if let crate::character::KeyframeInterpolation::CubicBezier { p1x, p1y, p2x, p2y } =
+        keyframe.interpolation
+    {
+        if !p1x.is_finite()
+            || !p1y.is_finite()
+            || !p2x.is_finite()
+            || !p2y.is_finite()
+            || !(0.0..=1.0).contains(&p1x)
+            || !(0.0..=1.0).contains(&p2x)
+            || !(-1.0..=2.0).contains(&p1y)
+            || !(-1.0..=2.0).contains(&p2y)
+        {
+            return Err(CoreError::OutOfBounds);
+        }
+    }
+    let mut normalized = *keyframe;
+    normalized.rotation = crate::character::safe_quat_normalize(normalized.rotation);
+    Ok(normalized)
+}
 
 pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, CoreError> {
+    const MAX_RIG_BONES: usize = 1024;
+    const MAX_RIG_CLIPS: usize = 256;
+    const MAX_KEYFRAMES_PER_CHANNEL: usize = 16_384;
+    const MAX_TRACKS_PER_CLIP: usize = 512;
+    const MAX_CLIP_LAYERS: usize = 64;
+    const MAX_CONSTRAINTS: usize = 256;
+    const MAX_SOCKETS: usize = 256;
+    const MAX_BONE_GROUPS: usize = 256;
+    const MAX_EVENTS_PER_CLIP: usize = 1024;
+    const MAX_EVENT_PAYLOAD_LEN: usize = 1024;
+
     let delta = match cmd {
         Command::UpdateAnimationClipMeta {
             clip_index,
@@ -29,6 +74,11 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     return Err(CoreError::OutOfBounds);
                 }
             }
+            let validated_name = match name {
+                Some(n) => Some(crate::scene::validate_node_name(n)?),
+                None => None,
+            };
+            let prev = scene.character_rig.clone();
             let rig = scene
                 .character_rig
                 .as_mut()
@@ -37,20 +87,16 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .animations
                 .get_mut(*clip_index)
                 .ok_or(CoreError::OutOfBounds)?;
-            let previous = clip.clone();
-            if let Some(n) = name {
-                let trimmed = n.trim();
-                if !trimmed.is_empty() {
-                    clip.name = trimmed.to_string();
-                }
+            if let Some(n) = validated_name {
+                clip.name = n;
             }
             if let Some(d) = duration_secs {
                 clip.duration_secs = *d;
+                if rig.active_animation == *clip_index && rig.playback_time > *d {
+                    rig.playback_time = *d;
+                }
             }
-            UndoDelta::RestoreAnimationClip {
-                clip_index: *clip_index,
-                previous,
-            }
+            UndoDelta::RestoreCharacterRig(prev)
         }
         Command::ApplyBipedRig => {
             let mut next = CharacterRig::biped_template();
@@ -203,6 +249,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             parent,
             position,
         } => {
+            let validated_name = crate::scene::validate_node_name(name)?;
             if !position.is_finite() {
                 return Err(CoreError::OutOfBounds);
             }
@@ -210,21 +257,29 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             let rig = scene
                 .character_rig
                 .get_or_insert_with(CharacterRig::default);
+            if rig.bones.len() >= MAX_RIG_BONES {
+                scene.character_rig = prev;
+                return Err(CoreError::OutOfBounds);
+            }
             if let Some(pid) = parent {
                 if rig.bone(*pid).is_none() {
                     scene.character_rig = prev;
                     return Err(CoreError::OutOfBounds);
                 }
             }
-            let next_id = rig
-                .bones
-                .iter()
-                .map(|b| b.id.0.saturating_add(1))
-                .max()
-                .unwrap_or(0);
+            let next_id = match rig.bones.iter().map(|b| b.id.0).max() {
+                Some(m) => match m.checked_add(1) {
+                    Some(v) => v,
+                    None => {
+                        scene.character_rig = prev;
+                        return Err(CoreError::OutOfBounds);
+                    }
+                },
+                None => 0,
+            };
             rig.bones.push(Bone::new(
                 BoneId(next_id),
-                name.clone(),
+                validated_name,
                 *parent,
                 Transform {
                     translation: *position,
@@ -235,16 +290,17 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             UndoDelta::RestoreCharacterRig(prev)
         }
         Command::SetBoneRotation { bone_id, rotation } => {
-            if !rotation.is_finite() {
+            if !rotation.is_finite() || rotation.length_squared() <= 1e-8 {
                 return Err(CoreError::OutOfBounds);
             }
+            let normalized = crate::character::safe_quat_normalize(*rotation);
             let rig = scene
                 .character_rig
                 .as_mut()
                 .ok_or(CoreError::CharacterRigNotFound)?;
             let bone = rig.bone_mut(*bone_id).ok_or(CoreError::OutOfBounds)?;
             let previous = bone.pose_local.rotation;
-            bone.pose_local.rotation = bone.clamp_rotation_quat(*rotation);
+            bone.pose_local.rotation = bone.clamp_rotation_quat(normalized);
             UndoDelta::RestoreBoneRotation {
                 bone_id: *bone_id,
                 previous,
@@ -289,9 +345,10 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             }
         }
         Command::SetBoneRestRotation { bone_id, rotation } => {
-            if !rotation.is_finite() {
+            if !rotation.is_finite() || rotation.length_squared() <= 1e-8 {
                 return Err(CoreError::OutOfBounds);
             }
+            let normalized = crate::character::safe_quat_normalize(*rotation);
             let rig = scene
                 .character_rig
                 .as_mut()
@@ -299,8 +356,8 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             let bone = rig.bone_mut(*bone_id).ok_or(CoreError::OutOfBounds)?;
             let previous_rest = bone.rest_local.rotation;
             let previous_pose = bone.pose_local.rotation;
-            bone.rest_local.rotation = *rotation;
-            bone.pose_local.rotation = *rotation;
+            bone.rest_local.rotation = normalized;
+            bone.pose_local.rotation = normalized;
             UndoDelta::RestoreBoneRestRotation {
                 bone_id: *bone_id,
                 previous_rest,
@@ -328,12 +385,58 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             )?;
             let mut applied = Vec::with_capacity(2);
             for (id, rot) in [(*root_bone, root_local), (*mid_bone, mid_local)] {
-                let delta = Command::SetBoneRotation {
+                match (Command::SetBoneRotation {
                     bone_id: id,
                     rotation: rot,
+                })
+                .apply(scene)
+                {
+                    Ok(delta) => applied.push(delta),
+                    Err(err) => {
+                        for prev_delta in applied.into_iter().rev() {
+                            let _ = prev_delta.revert(scene);
+                        }
+                        return Err(err);
+                    }
                 }
-                .apply(scene)?;
-                applied.push(delta);
+            }
+            UndoDelta::Transaction(applied)
+        }
+        Command::SolveChainIk {
+            bone_ids,
+            target,
+            max_iterations,
+            tolerance,
+            pole,
+        } => {
+            let rig = scene
+                .character_rig
+                .as_ref()
+                .ok_or(CoreError::CharacterRigNotFound)?;
+            let rots = crate::character::ik::solve_chain_ik_with_pole(
+                rig,
+                bone_ids,
+                *target,
+                *max_iterations,
+                *tolerance,
+                *pole,
+            )?;
+            let mut applied = Vec::with_capacity(rots.len());
+            for (id, rot) in rots {
+                match (Command::SetBoneRotation {
+                    bone_id: id,
+                    rotation: rot,
+                })
+                .apply(scene)
+                {
+                    Ok(delta) => applied.push(delta),
+                    Err(err) => {
+                        for prev_delta in applied.into_iter().rev() {
+                            let _ = prev_delta.revert(scene);
+                        }
+                        return Err(err);
+                    }
+                }
             }
             UndoDelta::Transaction(applied)
         }
@@ -419,44 +522,32 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             name,
             duration_secs,
         } => {
-            if !duration_secs.is_finite() || *duration_secs <= 0.0 {
+            let validated_name = crate::scene::validate_node_name(name)?;
+            if !duration_secs.is_finite() || !(0.05..=600.0).contains(duration_secs) {
                 return Err(CoreError::OutOfBounds);
             }
             let prev_rig = scene.character_rig.clone();
-            let had_rig = scene.character_rig.is_some();
             let rig = scene
                 .character_rig
                 .get_or_insert_with(CharacterRig::default);
-            let previous_active = rig.active_animation;
-            let previous_time = rig.playback_time;
+            if rig.animations.len() >= MAX_RIG_CLIPS {
+                scene.character_rig = prev_rig;
+                return Err(CoreError::OutOfBounds);
+            }
             rig.animations
-                .push(AnimationClip::new_empty(name.clone(), *duration_secs));
+                .push(AnimationClip::new_empty(validated_name, *duration_secs));
             rig.active_animation = rig.animations.len().saturating_sub(1);
             rig.playback_time = 0.0;
             rig.playing = false;
-            if had_rig {
-                UndoDelta::PopAnimationClip {
-                    previous_active,
-                    previous_time,
-                }
-            } else {
-                UndoDelta::RestoreCharacterRig(prev_rig)
-            }
+            rig.apply_active_animation();
+            UndoDelta::RestoreCharacterRig(prev_rig)
         }
         Command::SetAnimationKeyframe {
             clip_index,
             bone_id,
             keyframe,
         } => {
-            if !keyframe.time_secs.is_finite() || keyframe.time_secs < 0.0 {
-                return Err(CoreError::OutOfBounds);
-            }
-            if !keyframe.translation.is_finite()
-                || !keyframe.scale.is_finite()
-                || !keyframe.rotation.is_finite()
-            {
-                return Err(CoreError::OutOfBounds);
-            }
+            let normalized = validate_keyframe_fields(keyframe)?;
             let rig = scene
                 .character_rig
                 .as_mut()
@@ -468,8 +559,21 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .animations
                 .get_mut(*clip_index)
                 .ok_or(CoreError::OutOfBounds)?;
+            let existing_ch = clip.channels.iter().find(|c| c.bone_id == *bone_id);
+            if existing_ch.is_none() && clip.channels.len() >= MAX_TRACKS_PER_CLIP {
+                return Err(CoreError::OutOfBounds);
+            }
+            if let Some(ch) = existing_ch {
+                let replaces = ch
+                    .keyframes
+                    .iter()
+                    .any(|k| (k.time_secs - normalized.time_secs).abs() <= 1e-3);
+                if !replaces && ch.keyframes.len() >= MAX_KEYFRAMES_PER_CHANNEL {
+                    return Err(CoreError::OutOfBounds);
+                }
+            }
             let previous = clip.clone();
-            clip.upsert_keyframe(*bone_id, *keyframe);
+            clip.upsert_keyframe(*bone_id, normalized);
             UndoDelta::RestoreAnimationClip {
                 clip_index: *clip_index,
                 previous,
@@ -480,6 +584,9 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             bone_id,
             time_secs,
         } => {
+            if !time_secs.is_finite() || *time_secs < 0.0 {
+                return Err(CoreError::OutOfBounds);
+            }
             let rig = scene
                 .character_rig
                 .as_mut()
@@ -489,7 +596,8 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .get_mut(*clip_index)
                 .ok_or(CoreError::OutOfBounds)?;
             let previous = clip.clone();
-            clip.remove_keyframe(*bone_id, *time_secs);
+            clip.remove_keyframe(*bone_id, *time_secs)
+                .ok_or(CoreError::OutOfBounds)?;
             UndoDelta::RestoreAnimationClip {
                 clip_index: *clip_index,
                 previous,
@@ -502,10 +610,12 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             time_secs,
             weight,
         } => {
-            if !time_secs.is_finite() || *time_secs < 0.0 || !weight.is_finite() {
-                return Err(CoreError::OutOfBounds);
-            }
-            if target.is_empty() {
+            let validated_target = crate::scene::validate_node_name(target)?;
+            if !time_secs.is_finite()
+                || !(0.0..=600.0).contains(time_secs)
+                || !weight.is_finite()
+                || !(0.0..=1.0).contains(weight)
+            {
                 return Err(CoreError::OutOfBounds);
             }
             if !scene.nodes.contains_key(node_id) {
@@ -519,8 +629,24 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .animations
                 .get_mut(*clip_index)
                 .ok_or(CoreError::OutOfBounds)?;
+            let existing = clip
+                .morph_tracks
+                .iter()
+                .find(|t| t.node == *node_id && t.target == validated_target);
+            if existing.is_none() && clip.morph_tracks.len() >= MAX_TRACKS_PER_CLIP {
+                return Err(CoreError::OutOfBounds);
+            }
+            if let Some(tr) = existing {
+                let replaces = tr
+                    .keys
+                    .iter()
+                    .any(|k| (k.time_secs - *time_secs).abs() <= 1e-3);
+                if !replaces && tr.keys.len() >= MAX_KEYFRAMES_PER_CHANNEL {
+                    return Err(CoreError::OutOfBounds);
+                }
+            }
             let previous = clip.clone();
-            clip.upsert_morph_weight(*node_id, target, *time_secs, *weight);
+            clip.upsert_morph_weight(*node_id, &validated_target, *time_secs, *weight);
             UndoDelta::RestoreAnimationClip {
                 clip_index: *clip_index,
                 previous,
@@ -532,12 +658,13 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             time_secs,
             visible,
         } => {
-            if !time_secs.is_finite() || *time_secs < 0.0 {
+            if !time_secs.is_finite() || !(0.0..=600.0).contains(time_secs) {
                 return Err(CoreError::OutOfBounds);
             }
             if !scene.nodes.contains_key(node_id) {
                 return Err(CoreError::NodeNotFound(*node_id));
             }
+            let prev = scene.character_rig.clone();
             let rig = scene
                 .character_rig
                 .as_mut()
@@ -546,24 +673,62 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .animations
                 .get_mut(*clip_index)
                 .ok_or(CoreError::OutOfBounds)?;
-            let previous = clip.clone();
-            clip.upsert_visibility_key(*node_id, *time_secs, *visible);
-            UndoDelta::RestoreAnimationClip {
-                clip_index: *clip_index,
-                previous,
+            let existing = clip.visibility_tracks.iter().find(|t| t.node == *node_id);
+            if existing.is_none() && clip.visibility_tracks.len() >= MAX_TRACKS_PER_CLIP {
+                return Err(CoreError::OutOfBounds);
             }
+            if let Some(tr) = existing {
+                let replaces = tr
+                    .keys
+                    .iter()
+                    .any(|k| (k.time_secs - *time_secs).abs() <= 1e-3);
+                if !replaces && tr.keys.len() >= MAX_KEYFRAMES_PER_CHANNEL {
+                    return Err(CoreError::OutOfBounds);
+                }
+            }
+            clip.upsert_visibility_key(*node_id, *time_secs, *visible);
+            rig.apply_active_animation();
+            UndoDelta::RestoreCharacterRig(prev)
+        }
+        Command::RemoveVisibilityKeyframe {
+            clip_index,
+            node_id,
+            time_secs,
+        } => {
+            if !time_secs.is_finite() || *time_secs < 0.0 {
+                return Err(CoreError::OutOfBounds);
+            }
+            let prev = scene.character_rig.clone();
+            let rig = scene
+                .character_rig
+                .as_mut()
+                .ok_or(CoreError::CharacterRigNotFound)?;
+            let clip = rig
+                .animations
+                .get_mut(*clip_index)
+                .ok_or(CoreError::OutOfBounds)?;
+            clip.remove_visibility_key(*node_id, *time_secs)
+                .ok_or(CoreError::OutOfBounds)?;
+            rig.apply_active_animation();
+            UndoDelta::RestoreCharacterRig(prev)
         }
         Command::SetParentSwitchKeyframe {
             clip_index,
             node_id,
             key,
         } => {
-            if !key.time_secs.is_finite() || key.time_secs < 0.0 {
+            if !key.time_secs.is_finite()
+                || !(0.0..=600.0).contains(&key.time_secs)
+                || !key.position.is_finite()
+                || !key.rotation.is_finite()
+                || key.rotation.length_squared() <= 1e-8
+            {
                 return Err(CoreError::OutOfBounds);
             }
             if !scene.nodes.contains_key(node_id) {
                 return Err(CoreError::NodeNotFound(*node_id));
             }
+            let prev = scene.character_rig.clone();
             let rig = scene
                 .character_rig
                 .as_mut()
@@ -577,51 +742,121 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .animations
                 .get_mut(*clip_index)
                 .ok_or(CoreError::OutOfBounds)?;
-            let previous = clip.clone();
-            clip.upsert_parent_switch_key(*node_id, *key);
-            rig.apply_active_animation();
-            UndoDelta::RestoreAnimationClip {
-                clip_index: *clip_index,
-                previous,
+            let existing = clip
+                .parent_switch_tracks
+                .iter()
+                .find(|t| t.node == *node_id);
+            if existing.is_none() && clip.parent_switch_tracks.len() >= MAX_TRACKS_PER_CLIP {
+                return Err(CoreError::OutOfBounds);
             }
+            if let Some(tr) = existing {
+                let replaces = tr
+                    .keys
+                    .iter()
+                    .any(|k| (k.time_secs - key.time_secs).abs() <= 1e-3);
+                if !replaces && tr.keys.len() >= MAX_KEYFRAMES_PER_CHANNEL {
+                    return Err(CoreError::OutOfBounds);
+                }
+            }
+            let mut normalized_key = *key;
+            normalized_key.rotation =
+                crate::character::safe_quat_normalize(normalized_key.rotation);
+            clip.upsert_parent_switch_key(*node_id, normalized_key);
+            rig.apply_active_animation();
+            UndoDelta::RestoreCharacterRig(prev)
+        }
+        Command::RemoveParentSwitchKeyframe {
+            clip_index,
+            node_id,
+            time_secs,
+        } => {
+            if !time_secs.is_finite() || *time_secs < 0.0 {
+                return Err(CoreError::OutOfBounds);
+            }
+            let prev = scene.character_rig.clone();
+            let rig = scene
+                .character_rig
+                .as_mut()
+                .ok_or(CoreError::CharacterRigNotFound)?;
+            let clip = rig
+                .animations
+                .get_mut(*clip_index)
+                .ok_or(CoreError::OutOfBounds)?;
+            clip.remove_parent_switch_key(*node_id, *time_secs)
+                .ok_or(CoreError::OutOfBounds)?;
+            rig.apply_active_animation();
+            UndoDelta::RestoreCharacterRig(prev)
         }
         Command::SetClipLayers { layers } => {
+            if layers.len() > MAX_CLIP_LAYERS {
+                return Err(CoreError::OutOfBounds);
+            }
+            let prev = scene.character_rig.clone();
             let rig = scene
                 .character_rig
                 .as_mut()
                 .ok_or(CoreError::CharacterRigNotFound)?;
-            let previous = std::mem::replace(&mut rig.clip_layers, layers.clone());
+            for layer in layers {
+                if layer.clip_index >= rig.animations.len()
+                    || !layer.time_offset.is_finite()
+                    || !layer.weight.is_finite()
+                    || !(0.0..=1.0).contains(&layer.weight)
+                {
+                    return Err(CoreError::OutOfBounds);
+                }
+            }
+            rig.clip_layers = layers.clone();
             rig.apply_active_animation();
-            UndoDelta::RestoreClipLayers(previous)
+            UndoDelta::RestoreCharacterRig(prev)
         }
         Command::UpsertAnimationClip { clip, activate } => {
+            let prev = scene.character_rig.clone();
             let rig = scene
                 .character_rig
                 .as_mut()
                 .ok_or(CoreError::CharacterRigNotFound)?;
-            if let Some(idx) = rig.animations.iter().position(|c| c.name == clip.name) {
-                let previous = std::mem::replace(&mut rig.animations[idx], clip.clone());
+            let mut validated = clip.clone();
+            rig.validate_animation_clip(&mut validated)?;
+            if let Some(idx) = rig.animations.iter().position(|c| c.name == validated.name) {
+                rig.animations[idx] = validated;
                 if *activate {
                     rig.active_animation = idx;
                 }
                 rig.apply_active_animation();
-                UndoDelta::RestoreAnimationClip {
-                    clip_index: idx,
-                    previous,
-                }
+                UndoDelta::RestoreCharacterRig(prev)
             } else {
-                let previous_active = rig.active_animation;
-                let previous_time = rig.playback_time;
-                rig.animations.push(clip.clone());
+                if rig.animations.len() >= MAX_RIG_CLIPS {
+                    return Err(CoreError::OutOfBounds);
+                }
+                rig.animations.push(validated);
                 if *activate {
                     rig.active_animation = rig.animations.len().saturating_sub(1);
                 }
                 rig.apply_active_animation();
-                UndoDelta::PopAnimationClip {
-                    previous_active,
-                    previous_time,
-                }
+                UndoDelta::RestoreCharacterRig(prev)
             }
+        }
+        Command::ReplaceAnimationClip {
+            clip_index,
+            clip,
+            activate,
+        } => {
+            let prev = scene.character_rig.clone();
+            let rig = scene
+                .character_rig
+                .as_mut()
+                .ok_or(CoreError::CharacterRigNotFound)?;
+            if *clip_index >= rig.animations.len() {
+                return Err(CoreError::OutOfBounds);
+            }
+            let mut validated = clip.clone();
+            rig.validate_animation_clip(&mut validated)?;
+            rig.animations[*clip_index] = validated;
+            if *activate {
+                rig.active_animation = *clip_index;
+            }
+            rig.apply_active_animation();
+            UndoDelta::RestoreCharacterRig(prev)
         }
         Command::RemoveMorphWeightKeyframe {
             clip_index,
@@ -629,6 +864,9 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             target,
             time_secs,
         } => {
+            if !time_secs.is_finite() || *time_secs < 0.0 {
+                return Err(CoreError::OutOfBounds);
+            }
             let rig = scene
                 .character_rig
                 .as_mut()
@@ -638,7 +876,8 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .get_mut(*clip_index)
                 .ok_or(CoreError::OutOfBounds)?;
             let previous = clip.clone();
-            clip.remove_morph_weight(*node_id, target, *time_secs);
+            clip.remove_morph_weight(*node_id, target, *time_secs)
+                .ok_or(CoreError::OutOfBounds)?;
             UndoDelta::RestoreAnimationClip {
                 clip_index: *clip_index,
                 previous,
@@ -680,15 +919,31 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             });
             if rig.animations.is_empty() {
                 rig.active_animation = 0;
-            } else if *clip_index < rig.active_animation {
-                rig.active_animation -= 1;
-            } else if rig.active_animation >= rig.animations.len() {
-                rig.active_animation = rig.animations.len() - 1;
+                rig.playback_time = 0.0;
+                rig.playing = false;
+                for b in &mut rig.bones {
+                    b.pose_local = b.rest_local;
+                }
+                rig.morph_weights.clear();
+                rig.node_visibility.clear();
+                rig.node_parent_overrides.clear();
+                rig.node_transform_overrides.clear();
+                if !rig.constraints.is_empty() {
+                    crate::character::evaluate_rig_constraints(rig);
+                }
+            } else {
+                if *clip_index < rig.active_animation {
+                    rig.active_animation -= 1;
+                } else if rig.active_animation >= rig.animations.len() {
+                    rig.active_animation = rig.animations.len() - 1;
+                }
+                rig.apply_active_animation();
             }
             UndoDelta::RestoreCharacterRig(previous)
         }
         Command::RemoveBone { bone_id } => {
             let previous = scene.character_rig.clone();
+            let previous_selected_bone = scene.selected_bone;
             let rig = scene
                 .character_rig
                 .as_mut()
@@ -696,6 +951,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             if rig.bone(*bone_id).is_none() {
                 return Err(CoreError::OutOfBounds);
             }
+            let old_order: Vec<BoneId> = rig.bones.iter().map(|b| b.id).collect();
             // Collect the whole subtree: any bone whose parent chain
             // reaches `bone_id` goes too.
             let mut removed = vec![*bone_id];
@@ -747,6 +1003,11 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 mask.retain(|bid| !removed.contains(bid));
             }
             rig.node_bone_masks.retain(|_, mask| !mask.is_empty());
+            for ov in rig.node_parent_overrides.values_mut() {
+                if ov.bone_id.is_some_and(|bid| removed.contains(&bid)) {
+                    ov.bone_id = None;
+                }
+            }
             for clip in rig.animations.iter_mut() {
                 clip.channels.retain(|c| !removed.contains(&c.bone_id));
                 for track in clip.parent_switch_tracks.iter_mut() {
@@ -757,7 +1018,71 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     }
                 }
             }
-            UndoDelta::RestoreCharacterRig(previous)
+            let new_order: Vec<BoneId> = rig.bones.iter().map(|b| b.id).collect();
+            let has_remaining_bones = !new_order.is_empty();
+            if scene
+                .selected_bone
+                .is_some_and(|sel| removed.contains(&sel))
+            {
+                scene.selected_bone = None;
+            }
+
+            let mut new_idx_by_bone: std::collections::BTreeMap<BoneId, u16> =
+                std::collections::BTreeMap::new();
+            for (idx, &bid) in new_order.iter().enumerate() {
+                if let Ok(j) = u16::try_from(idx) {
+                    new_idx_by_bone.insert(bid, j);
+                }
+            }
+            let mut old_to_new: std::collections::BTreeMap<u16, Option<u16>> =
+                std::collections::BTreeMap::new();
+            for (old_idx, &bid) in old_order.iter().enumerate() {
+                if let Ok(oj) = u16::try_from(old_idx) {
+                    old_to_new.insert(oj, new_idx_by_bone.get(&bid).copied());
+                }
+            }
+
+            let mut deltas = vec![UndoDelta::RestoreCharacterRig(previous)];
+            if scene.selected_bone != previous_selected_bone {
+                deltas.push(UndoDelta::RestoreSelectedBone(previous_selected_bone));
+            }
+            for (&nid, mesh) in &mut scene.lowpoly_meshes {
+                if mesh.skin_weights.is_empty() {
+                    continue;
+                }
+                deltas.push(UndoDelta::RestoreLowPolyMesh {
+                    node_id: nid,
+                    previous_mesh: mesh.clone(),
+                });
+                if !has_remaining_bones {
+                    mesh.skin_weights.clear();
+                } else {
+                    for sw in mesh.skin_weights.values_mut() {
+                        for k in 0..4 {
+                            if sw.weights[k] > 0.0 {
+                                match old_to_new.get(&sw.joints[k]).copied().flatten() {
+                                    Some(mapped) => sw.joints[k] = mapped,
+                                    None => {
+                                        sw.joints[k] = 0;
+                                        sw.weights[k] = 0.0;
+                                    }
+                                }
+                            } else {
+                                sw.joints[k] = 0;
+                            }
+                        }
+                        crate::character::prune_and_normalize_weights(sw);
+                    }
+                }
+            }
+            if deltas.len() > 1 {
+                UndoDelta::Transaction(deltas)
+            } else {
+                deltas
+                    .into_iter()
+                    .next()
+                    .unwrap_or(UndoDelta::RestoreCharacterRig(None))
+            }
         }
         Command::SetNodeTransformKeyframe {
             clip_index,
@@ -767,14 +1092,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             if !scene.nodes.contains_key(node_id) {
                 return Err(CoreError::NodeNotFound(*node_id));
             }
-            if !keyframe.time_secs.is_finite()
-                || keyframe.time_secs < 0.0
-                || !keyframe.translation.is_finite()
-                || !keyframe.rotation.is_finite()
-                || !keyframe.scale.is_finite()
-            {
-                return Err(CoreError::OutOfBounds);
-            }
+            let normalized = validate_keyframe_fields(keyframe)?;
             let prev = scene.character_rig.clone();
             let rig = scene
                 .character_rig
@@ -782,14 +1100,55 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             if rig.animations.is_empty() && *clip_index == 0 {
                 rig.animations.push(AnimationClip::new_empty(
                     "SceneAnim",
-                    keyframe.time_secs.max(1.0),
+                    normalized.time_secs.max(1.0),
                 ));
             }
+            let Some(clip) = rig.animations.get_mut(*clip_index) else {
+                scene.character_rig = prev;
+                return Err(CoreError::OutOfBounds);
+            };
+            let existing = clip
+                .node_transform_tracks
+                .iter()
+                .find(|t| t.node == *node_id);
+            if existing.is_none() && clip.node_transform_tracks.len() >= MAX_TRACKS_PER_CLIP {
+                scene.character_rig = prev;
+                return Err(CoreError::OutOfBounds);
+            }
+            if let Some(tr) = existing {
+                let replaces = tr
+                    .keyframes
+                    .iter()
+                    .any(|k| (k.time_secs - normalized.time_secs).abs() <= 1e-3);
+                if !replaces && tr.keyframes.len() >= MAX_KEYFRAMES_PER_CHANNEL {
+                    scene.character_rig = prev;
+                    return Err(CoreError::OutOfBounds);
+                }
+            }
+            clip.upsert_node_transform_key(*node_id, normalized);
+            rig.apply_active_animation();
+            UndoDelta::RestoreCharacterRig(prev)
+        }
+        Command::RemoveNodeTransformKeyframe {
+            clip_index,
+            node_id,
+            time_secs,
+        } => {
+            if !time_secs.is_finite() || *time_secs < 0.0 {
+                return Err(CoreError::OutOfBounds);
+            }
+            let prev = scene.character_rig.clone();
+            let rig = scene
+                .character_rig
+                .as_mut()
+                .ok_or(CoreError::CharacterRigNotFound)?;
             let clip = rig
                 .animations
                 .get_mut(*clip_index)
                 .ok_or(CoreError::OutOfBounds)?;
-            clip.upsert_node_transform_key(*node_id, *keyframe);
+            clip.remove_node_transform_key(*node_id, *time_secs)
+                .ok_or(CoreError::OutOfBounds)?;
+            rig.apply_active_animation();
             UndoDelta::RestoreCharacterRig(prev)
         }
         Command::SetNodeVisibility { node_id, visible } => {
@@ -834,7 +1193,13 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             let rig = scene
                 .character_rig
                 .get_or_insert_with(CharacterRig::default);
-            let result = crate::character::create_bone_grid(rig, spec)?;
+            let result = match crate::character::create_bone_grid(rig, spec) {
+                Ok(res) => res,
+                Err(err) => {
+                    scene.character_rig = previous;
+                    return Err(err);
+                }
+            };
             if let Some(nid) = *bind_node {
                 if !scene.nodes.contains_key(&nid) {
                     scene.character_rig = previous;
@@ -853,7 +1218,13 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .character_rig
                 .as_mut()
                 .ok_or(CoreError::CharacterRigNotFound)?;
-            let prefix_tag = format!("{}_c", bone_prefix.trim());
+            let trimmed_prefix = bone_prefix.trim();
+            let eff_prefix = if trimmed_prefix.is_empty() {
+                "Cloth"
+            } else {
+                trimmed_prefix
+            };
+            let prefix_tag = format!("{eff_prefix}_c");
             let mut col_map: std::collections::BTreeMap<usize, Vec<(usize, BoneId)>> =
                 std::collections::BTreeMap::new();
             for bone in &rig.bones {
@@ -873,7 +1244,14 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 rows.sort_by_key(|(r, _)| *r);
                 columns.push(rows.into_iter().map(|(_, id)| id).collect());
             }
-            let clip_idx = crate::character::bake_cloth_grid_animation(rig, &columns, params)?;
+            let clip_idx = match crate::character::bake_cloth_grid_animation(rig, &columns, params)
+            {
+                Ok(idx) => idx,
+                Err(err) => {
+                    scene.character_rig = previous;
+                    return Err(err);
+                }
+            };
             rig.active_animation = clip_idx;
             rig.apply_active_animation();
             UndoDelta::RestoreCharacterRig(previous)
@@ -887,18 +1265,27 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             UndoDelta::RestoreBoneRotations(previous)
         }
         Command::SetBoneScale { bone_id, scale } => {
-            if !scale.is_finite() {
+            if !scale.is_finite()
+                || scale.x <= 1e-6
+                || scale.y <= 1e-6
+                || scale.z <= 1e-6
+                || scale.x > 1000.0
+                || scale.y > 1000.0
+                || scale.z > 1000.0
+            {
                 return Err(CoreError::OutOfBounds);
             }
-            let clamped = glam::Vec3::new(scale.x.max(1e-6), scale.y.max(1e-6), scale.z.max(1e-6));
-            let prev = scene.character_rig.clone();
             let rig = scene
                 .character_rig
                 .as_mut()
                 .ok_or(CoreError::CharacterRigNotFound)?;
             let bone = rig.bone_mut(*bone_id).ok_or(CoreError::OutOfBounds)?;
-            bone.pose_local.scale = clamped;
-            UndoDelta::RestoreCharacterRig(prev)
+            let previous = bone.pose_local.scale;
+            bone.pose_local.scale = *scale;
+            UndoDelta::RestoreBoneScale {
+                bone_id: *bone_id,
+                previous,
+            }
         }
         Command::SetBoneProperties {
             bone_id,
@@ -912,7 +1299,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             lod_level,
             physics_collider,
         } => {
-            if let Some(Some((min_d, max_d))) = rotation_limits_deg {
+            if let PropertyPatch::Set((min_d, max_d)) = rotation_limits_deg {
                 for axis in 0..3 {
                     if !min_d[axis].is_finite()
                         || !max_d[axis].is_finite()
@@ -932,7 +1319,12 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     return Err(CoreError::OutOfBounds);
                 }
             }
-            if let Some(Some(col)) = physics_collider {
+            if let Some(lod) = lod_level {
+                if *lod > 8 {
+                    return Err(CoreError::OutOfBounds);
+                }
+            }
+            if let PropertyPatch::Set(col) = physics_collider {
                 let valid = match col {
                     crate::character::BoneColliderMeta::Capsule { radius, height } => {
                         radius.is_finite() && *radius > 0.0 && height.is_finite() && *height > 0.0
@@ -945,14 +1337,16 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     return Err(CoreError::OutOfBounds);
                 }
             }
-            let prev = scene.character_rig.clone();
             let rig = scene
                 .character_rig
                 .as_mut()
                 .ok_or(CoreError::CharacterRigNotFound)?;
             let bone = rig.bone_mut(*bone_id).ok_or(CoreError::OutOfBounds)?;
-            if let Some(lim) = rotation_limits_deg {
-                bone.rotation_limits_deg = *lim;
+            let previous = Box::new(bone.clone());
+            match rotation_limits_deg {
+                PropertyPatch::Unchanged => {}
+                PropertyPatch::Clear => bone.rotation_limits_deg = None,
+                PropertyPatch::Set(lim) => bone.rotation_limits_deg = Some(*lim),
             }
             if let Some(v) = inherit_rotation {
                 bone.inherit_rotation = *v;
@@ -975,10 +1369,15 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             if let Some(v) = lod_level {
                 bone.lod_level = *v;
             }
-            if let Some(c) = physics_collider {
-                bone.physics_collider = c.clone();
+            match physics_collider {
+                PropertyPatch::Unchanged => {}
+                PropertyPatch::Clear => bone.physics_collider = None,
+                PropertyPatch::Set(c) => bone.physics_collider = Some(c.clone()),
             }
-            UndoDelta::RestoreCharacterRig(prev)
+            UndoDelta::RestoreBone {
+                bone_id: *bone_id,
+                previous,
+            }
         }
         Command::SetChainPole { end_bone_id, pole } => {
             let prev = scene.character_rig.clone();
@@ -1006,7 +1405,8 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .character_rig
                 .as_mut()
                 .ok_or(CoreError::CharacterRigNotFound)?;
-            let cname = match constraint {
+            let mut normalized = constraint.clone();
+            let cname = match &mut normalized {
                 crate::character::BoneConstraint::IkFkBlend {
                     name,
                     root,
@@ -1016,17 +1416,23 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     pole,
                     weight,
                 } => {
-                    if name.trim().is_empty()
-                        || !target.is_finite()
+                    *name = crate::scene::validate_node_name(name)?;
+                    let mid_parent = rig.bone(*mid).and_then(|b| b.parent);
+                    let end_parent = rig.bone(*end).and_then(|b| b.parent);
+                    if !target.is_finite()
                         || !weight.is_finite()
+                        || !(0.0..=1.0).contains(weight)
                         || pole.is_some_and(|p| !p.is_finite())
                         || rig.bone(*root).is_none()
-                        || rig.bone(*mid).is_none()
-                        || rig.bone(*end).is_none()
+                        || *root == *mid
+                        || *mid == *end
+                        || *root == *end
+                        || mid_parent != Some(*root)
+                        || end_parent != Some(*mid)
                     {
                         return Err(CoreError::OutOfBounds);
                     }
-                    name.as_str()
+                    name.clone()
                 }
                 crate::character::BoneConstraint::LookAt {
                     name,
@@ -1035,15 +1441,17 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     up,
                     influence,
                 } => {
-                    if name.trim().is_empty()
-                        || !target.is_finite()
+                    *name = crate::scene::validate_node_name(name)?;
+                    if !target.is_finite()
                         || !up.is_finite()
+                        || up.length_squared() <= 1e-8
                         || !influence.is_finite()
+                        || !(0.0..=1.0).contains(influence)
                         || rig.bone(*bone_id).is_none()
                     {
                         return Err(CoreError::OutOfBounds);
                     }
-                    name.as_str()
+                    name.clone()
                 }
                 crate::character::BoneConstraint::CopyTransform {
                     name,
@@ -1051,14 +1459,16 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     source_bone_id,
                     influence,
                 } => {
-                    if name.trim().is_empty()
-                        || !influence.is_finite()
+                    *name = crate::scene::validate_node_name(name)?;
+                    if !influence.is_finite()
+                        || !(0.0..=1.0).contains(influence)
+                        || *bone_id == *source_bone_id
                         || rig.bone(*bone_id).is_none()
                         || rig.bone(*source_bone_id).is_none()
                     {
                         return Err(CoreError::OutOfBounds);
                     }
-                    name.as_str()
+                    name.clone()
                 }
             };
             if let Some(existing) = rig.constraints.iter_mut().find(|c| {
@@ -1069,14 +1479,60 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 };
                 n == cname
             }) {
-                *existing = constraint.clone();
+                *existing = normalized;
             } else {
-                rig.constraints.push(constraint.clone());
+                if rig.constraints.len() >= MAX_CONSTRAINTS {
+                    return Err(CoreError::OutOfBounds);
+                }
+                rig.constraints.push(normalized);
             }
             crate::character::evaluate_rig_constraints(rig);
             UndoDelta::RestoreCharacterRig(prev)
         }
+        Command::RemoveRigConstraint { name } => {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::OutOfBounds);
+            }
+            let prev = scene.character_rig.clone();
+            let rig = scene
+                .character_rig
+                .as_mut()
+                .ok_or(CoreError::CharacterRigNotFound)?;
+            let before = rig.constraints.len();
+            rig.constraints.retain(|c| {
+                let n = match c {
+                    crate::character::BoneConstraint::IkFkBlend { name, .. }
+                    | crate::character::BoneConstraint::LookAt { name, .. }
+                    | crate::character::BoneConstraint::CopyTransform { name, .. } => name.as_str(),
+                };
+                n != trimmed
+            });
+            if rig.constraints.len() == before {
+                return Err(CoreError::OutOfBounds);
+            }
+            if !rig.animations.is_empty() {
+                rig.apply_active_animation();
+            } else {
+                for b in &mut rig.bones {
+                    b.pose_local = b.rest_local;
+                }
+                crate::character::evaluate_rig_constraints(rig);
+            }
+            UndoDelta::RestoreCharacterRig(prev)
+        }
         Command::UpsertRigSocket { socket } => {
+            let trimmed = crate::scene::validate_node_name(&socket.name)?;
+            if !socket.local_offset.translation.is_finite()
+                || !socket.local_offset.rotation.is_finite()
+                || socket.local_offset.rotation.length_squared() <= 1e-8
+                || !socket.local_offset.scale.is_finite()
+                || socket.local_offset.scale.x <= 1e-6
+                || socket.local_offset.scale.y <= 1e-6
+                || socket.local_offset.scale.z <= 1e-6
+            {
+                return Err(CoreError::OutOfBounds);
+            }
             let prev = scene.character_rig.clone();
             let rig = scene
                 .character_rig
@@ -1085,33 +1541,76 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             if rig.bone(socket.bone_id).is_none() {
                 return Err(CoreError::OutOfBounds);
             }
-            if let Some(existing) = rig.sockets.iter_mut().find(|s| s.name == socket.name) {
-                *existing = socket.clone();
+            let mut normalized = socket.clone();
+            normalized.name = trimmed;
+            normalized.local_offset.rotation =
+                crate::character::safe_quat_normalize(normalized.local_offset.rotation);
+            if let Some(existing) = rig.sockets.iter_mut().find(|s| s.name == normalized.name) {
+                *existing = normalized;
             } else {
-                rig.sockets.push(socket.clone());
+                if rig.sockets.len() >= MAX_SOCKETS {
+                    return Err(CoreError::OutOfBounds);
+                }
+                rig.sockets.push(normalized);
+            }
+            UndoDelta::RestoreCharacterRig(prev)
+        }
+        Command::RemoveRigSocket { name } => {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::OutOfBounds);
+            }
+            let prev = scene.character_rig.clone();
+            let rig = scene
+                .character_rig
+                .as_mut()
+                .ok_or(CoreError::CharacterRigNotFound)?;
+            let before = rig.sockets.len();
+            rig.sockets.retain(|s| s.name != trimmed);
+            if rig.sockets.len() == before {
+                return Err(CoreError::OutOfBounds);
             }
             UndoDelta::RestoreCharacterRig(prev)
         }
         Command::UpsertBoneGroup { group } => {
+            let validated_name = crate::scene::validate_node_name(&group.name)?;
             let prev = scene.character_rig.clone();
             let rig = scene
                 .character_rig
                 .as_mut()
                 .ok_or(CoreError::CharacterRigNotFound)?;
-            rig.bone_groups.insert(group.name.clone(), group.clone());
+            if !group.bone_ids.iter().all(|bid| rig.bone(*bid).is_some()) {
+                return Err(CoreError::OutOfBounds);
+            }
+            if !rig.bone_groups.contains_key(&validated_name)
+                && rig.bone_groups.len() >= MAX_BONE_GROUPS
+            {
+                return Err(CoreError::OutOfBounds);
+            }
+            let mut normalized = group.clone();
+            normalized.name = validated_name.clone();
+            rig.bone_groups.insert(validated_name, normalized);
             UndoDelta::RestoreCharacterRig(prev)
         }
         Command::SavePosePreset { name } => {
+            let trimmed = crate::scene::validate_node_name(name)?;
             let prev = scene.character_rig.clone();
             let rig = scene
                 .character_rig
                 .as_mut()
                 .ok_or(CoreError::CharacterRigNotFound)?;
+            if !rig.pose_library.contains_key(&trimmed) && rig.pose_library.len() >= 256 {
+                return Err(CoreError::OutOfBounds);
+            }
             let snapshot = rig.bones.iter().map(|b| (b.id, b.pose_local)).collect();
-            rig.pose_library.insert(name.clone(), snapshot);
+            rig.pose_library.insert(trimmed, snapshot);
             UndoDelta::RestoreCharacterRig(prev)
         }
         Command::ApplyPosePreset { name, flipped } => {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::OutOfBounds);
+            }
             let prev = scene.character_rig.clone();
             let rig = scene
                 .character_rig
@@ -1119,16 +1618,33 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .ok_or(CoreError::CharacterRigNotFound)?;
             let pose = rig
                 .pose_library
-                .get(name)
+                .get(trimmed)
                 .cloned()
                 .ok_or(CoreError::OutOfBounds)?;
             for (bid, tr) in pose {
                 if let Some(b) = rig.bone_mut(bid) {
                     b.pose_local = tr;
+                    b.pose_local.rotation =
+                        b.clamp_rotation_quat(crate::character::safe_quat_normalize(tr.rotation));
                 }
             }
             if *flipped {
                 crate::character::swap_rig_pose_lr(rig);
+            }
+            UndoDelta::RestoreCharacterRig(prev)
+        }
+        Command::DeletePosePreset { name } => {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::OutOfBounds);
+            }
+            let prev = scene.character_rig.clone();
+            let rig = scene
+                .character_rig
+                .as_mut()
+                .ok_or(CoreError::CharacterRigNotFound)?;
+            if rig.pose_library.remove(trimmed).is_none() {
+                return Err(CoreError::OutOfBounds);
             }
             UndoDelta::RestoreCharacterRig(prev)
         }
@@ -1142,6 +1658,14 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             UndoDelta::RestoreCharacterRig(prev)
         }
         Command::AddAnimationEvent { clip_index, event } => {
+            let validated_name = crate::scene::validate_node_name(&event.name)?;
+            if !event.time_secs.is_finite()
+                || event.time_secs < 0.0
+                || event.time_secs > 600.0
+                || event.payload.len() > MAX_EVENT_PAYLOAD_LEN
+            {
+                return Err(CoreError::OutOfBounds);
+            }
             let prev = scene.character_rig.clone();
             let rig = scene
                 .character_rig
@@ -1151,12 +1675,31 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .animations
                 .get_mut(*clip_index)
                 .ok_or(CoreError::OutOfBounds)?;
-            if !event.time_secs.is_finite() || event.time_secs < 0.0 {
+            if clip.events.len() >= MAX_EVENTS_PER_CLIP {
                 return Err(CoreError::OutOfBounds);
             }
-            clip.events.push(event.clone());
+            let mut normalized = event.clone();
+            normalized.name = validated_name;
+            clip.events.push(normalized);
             clip.events
                 .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+            UndoDelta::RestoreCharacterRig(prev)
+        }
+        Command::RemoveAnimationEvent {
+            clip_index,
+            event_index,
+        } => {
+            let prev = scene.character_rig.clone();
+            let rig = scene
+                .character_rig
+                .as_mut()
+                .ok_or(CoreError::CharacterRigNotFound)?;
+            let clip = rig
+                .animations
+                .get_mut(*clip_index)
+                .ok_or(CoreError::OutOfBounds)?;
+            clip.remove_event(*event_index)
+                .ok_or(CoreError::OutOfBounds)?;
             UndoDelta::RestoreCharacterRig(prev)
         }
         Command::ApplyFootRoll {

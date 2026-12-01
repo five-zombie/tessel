@@ -5,6 +5,11 @@ struct ShadowMapUniform {
     fog_color_density: vec4<f32>,
     fog_params: vec4<f32>,
     lookdev_tint: vec4<f32>,
+    npr_ink_spec: vec4<f32>,
+    lighting_params: vec4<f32>,
+    npr_extra: vec4<f32>,
+    sky_horizon_outline: vec4<f32>,
+    sky_zenith: vec4<f32>,
 };
 
 @group(0) @binding(0)

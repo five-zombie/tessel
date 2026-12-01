@@ -178,10 +178,54 @@ pub fn raycast_voxels(
         return None;
     }
 
-    let origin = ray_origin_world / unit_scale;
+    let mut origin = ray_origin_world / unit_scale;
     if !origin.is_finite() || origin.x.abs() > 1e8 || origin.y.abs() > 1e8 || origin.z.abs() > 1e8 {
         return None;
     }
+
+    // Advance origin to the volume's occupied AABB so distant rays (up to 1000m+) and
+    // orthographic rays (near plane behind eye) don't exhaust DDA steps in empty space.
+    let (bmin_c, bmax_c) = volume.bounds()?;
+    let bmin = Vec3::new(bmin_c.x as f32, bmin_c.y as f32, bmin_c.z as f32);
+    let bmax = Vec3::new(
+        (bmax_c.x as f32) + 1.0,
+        (bmax_c.y as f32) + 1.0,
+        (bmax_c.z as f32) + 1.0,
+    );
+    let mut t_enter = f32::NEG_INFINITY;
+    let mut t_exit = f32::INFINITY;
+    for axis in 0..3 {
+        let d = dir[axis];
+        let o = origin[axis];
+        if d.abs() < 1e-6 {
+            if o < bmin[axis] || o > bmax[axis] {
+                return None;
+            }
+        } else {
+            let t0 = (bmin[axis] - o) / d;
+            let t1 = (bmax[axis] - o) / d;
+            let (near_t, far_t) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+            t_enter = t_enter.max(near_t);
+            t_exit = t_exit.min(far_t);
+        }
+    }
+    if t_exit < 0.0 || t_enter > t_exit {
+        return None;
+    }
+    if t_enter > 0.0 {
+        let backoff = (t_enter * 1e-5).max(1e-3);
+        origin += dir * (t_enter - backoff).max(0.0);
+        if !origin.is_finite()
+            || origin.x.abs() > 1e8
+            || origin.y.abs() > 1e8
+            || origin.z.abs() > 1e8
+        {
+            return None;
+        }
+    }
+    let extent = bmax - bmin;
+    let manhattan_steps = (extent.x + extent.y + extent.z).ceil() as u32;
+    let effective_steps = max_steps.max(manhattan_steps.saturating_add(16)).min(4096);
     let mut voxel = origin.floor().as_ivec3();
 
     let step = IVec3::new(
@@ -245,7 +289,7 @@ pub fn raycast_voxels(
     );
 
     let mut last_normal = IVec3::ZERO;
-    for _ in 0..max_steps {
+    for _ in 0..effective_steps {
         let coord = VoxelCoord::from_ivec3(voxel);
         if volume.get(coord).is_some() {
             return Some(VoxelHit {
@@ -298,6 +342,34 @@ mod tests {
         .unwrap();
         assert_eq!(hit.voxel, VoxelCoord::new(0, 0, 0));
         assert_eq!(hit.normal, IVec3::new(0, 0, 1));
+
+        // Distant ray (500m away) must still advance to the AABB and hit with exact normal.
+        let far_hit = raycast_voxels(
+            &vol,
+            Vec3::new(0.05, 0.05, 500.0),
+            Vec3::new(0.0, 0.0, -1.0),
+            0.1,
+            256,
+        )
+        .unwrap();
+        assert_eq!(far_hit.voxel, VoxelCoord::new(0, 0, 0));
+        assert_eq!(far_hit.normal, IVec3::new(0, 0, 1));
+
+        // Diagonal ray across a 180^3 volume (Manhattan distance ~540 > Euclidean ~312 > 256)
+        // must still reach the far corner voxel without exhausting DDA steps.
+        let mut diag_vol = VoxelVolume::new();
+        diag_vol.set(VoxelCoord::new(0, 0, 0), Some(c));
+        diag_vol.set(VoxelCoord::new(180, 180, 180), Some(c));
+        let diag_dir = Vec3::new(1.0, 1.0, 1.0).normalize();
+        let diag_hit = raycast_voxels(
+            &diag_vol,
+            Vec3::new(1.05, 1.05, 1.05) * 0.1,
+            diag_dir,
+            0.1,
+            64,
+        )
+        .unwrap();
+        assert_eq!(diag_hit.voxel, VoxelCoord::new(180, 180, 180));
     }
 
     #[test]

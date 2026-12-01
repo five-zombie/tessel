@@ -307,14 +307,33 @@ impl<'a> SurfaceTarget<'a> {
     }
 }
 
+/// Blend mode for a `ClipLayer` composited over the base animation clip (`S5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipLayerBlendMode {
+    /// Replaces (or blends toward) the layer clip's pose on matching bones.
+    #[default]
+    Override,
+    /// Adds weighted delta translation, rotation, and scale on top of the active pose.
+    Additive,
+}
+
+fn default_clip_layer_weight() -> f32 {
+    1.0
+}
+
 /// Independent animation clip layer applied to bones matching `bone_prefix`
-/// (enables simultaneous per-character playback, e.g. P1 `Walk` + P2 `ShotFall`).
+/// (enables simultaneous per-character playback or additive upper-body/breathing overlays).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClipLayer {
     pub clip_index: usize,
     pub bone_prefix: String,
     #[serde(default)]
     pub time_offset: f32,
+    #[serde(default)]
+    pub blend_mode: ClipLayerBlendMode,
+    #[serde(default = "default_clip_layer_weight")]
+    pub weight: f32,
 }
 
 /// Unit Anchor: Hierarchical humanoid/custom character rig with starter animations.
@@ -575,15 +594,206 @@ impl CharacterRig {
         Ok(())
     }
 
+    /// Normalized playback time in `[0.0, duration_secs]`, preserving the exact end-of-clip
+    /// boundary `duration_secs` within `1e-4` instead of wrapping it back to `0.0`.
+    pub fn normalized_playback_time(time_secs: f32, duration_secs: f32) -> f32 {
+        if !time_secs.is_finite() || !duration_secs.is_finite() || duration_secs <= 0.0 {
+            return 0.0;
+        }
+        if time_secs >= 0.0 && (time_secs - duration_secs).abs() <= 1e-4 {
+            duration_secs
+        } else {
+            time_secs.rem_euclid(duration_secs)
+        }
+    }
+
+    /// Returns the normalized playback timestamp of the active animation clip (or `0.0` when empty).
+    pub fn active_clip_time(&self) -> f32 {
+        let Some(clip) = self.animations.get(self.active_animation) else {
+            return 0.0;
+        };
+        Self::normalized_playback_time(self.playback_time, clip.duration_secs)
+    }
+
+    /// Validates and sanitizes a single `AnimationClip` against this rig's bones.
+    pub fn validate_animation_clip(
+        &self,
+        clip: &mut AnimationClip,
+    ) -> Result<(), crate::CoreError> {
+        const MAX_KEYFRAMES_PER_CHANNEL: usize = 16_384;
+        const MAX_TRACKS_PER_CLIP: usize = 512;
+        const MAX_EVENTS_PER_CLIP: usize = 1024;
+        const MAX_EVENT_PAYLOAD_LEN: usize = 1024;
+
+        let valid_bones: BTreeSet<BoneId> = self.bones.iter().map(|b| b.id).collect();
+        clip.name = crate::scene::validate_node_name(&clip.name)?;
+        if !clip.duration_secs.is_finite() || !(0.05..=600.0).contains(&clip.duration_secs) {
+            return Err(crate::CoreError::OutOfBounds);
+        }
+        if let Some(fps) = clip.stepped_fps {
+            if !fps.is_finite() || !(1.0..=60.0).contains(&fps) {
+                return Err(crate::CoreError::OutOfBounds);
+            }
+        }
+        if clip.channels.len() > MAX_TRACKS_PER_CLIP
+            || clip.morph_tracks.len() > MAX_TRACKS_PER_CLIP
+            || clip.visibility_tracks.len() > MAX_TRACKS_PER_CLIP
+            || clip.parent_switch_tracks.len() > MAX_TRACKS_PER_CLIP
+            || clip.node_transform_tracks.len() > MAX_TRACKS_PER_CLIP
+            || clip.events.len() > MAX_EVENTS_PER_CLIP
+        {
+            return Err(crate::CoreError::OutOfBounds);
+        }
+
+        let validate_kf = |kf: &mut super::nano::Keyframe| -> Result<(), crate::CoreError> {
+            if !kf.time_secs.is_finite()
+                || kf.time_secs < 0.0
+                || kf.time_secs > 600.0
+                || !kf.translation.is_finite()
+                || !kf.rotation.is_finite()
+                || kf.rotation.length_squared() <= 1e-8
+                || !kf.scale.is_finite()
+                || kf.scale.x <= 1e-6
+                || kf.scale.y <= 1e-6
+                || kf.scale.z <= 1e-6
+            {
+                return Err(crate::CoreError::OutOfBounds);
+            }
+            if let super::nano::KeyframeInterpolation::CubicBezier { p1x, p1y, p2x, p2y } =
+                kf.interpolation
+            {
+                if !p1x.is_finite()
+                    || !p1y.is_finite()
+                    || !p2x.is_finite()
+                    || !p2y.is_finite()
+                    || !(0.0..=1.0).contains(&p1x)
+                    || !(0.0..=1.0).contains(&p2x)
+                    || !(-1.0..=2.0).contains(&p1y)
+                    || !(-1.0..=2.0).contains(&p2y)
+                {
+                    return Err(crate::CoreError::OutOfBounds);
+                }
+            }
+            kf.rotation = super::constraints::safe_quat_normalize(kf.rotation);
+            Ok(())
+        };
+
+        let mut seen_channels = BTreeSet::new();
+        for ch in &mut clip.channels {
+            if !valid_bones.contains(&ch.bone_id) || !seen_channels.insert(ch.bone_id) {
+                return Err(crate::CoreError::OutOfBounds);
+            }
+            if ch.keyframes.len() > MAX_KEYFRAMES_PER_CHANNEL {
+                return Err(crate::CoreError::OutOfBounds);
+            }
+            for kf in &mut ch.keyframes {
+                validate_kf(kf)?;
+            }
+            ch.keyframes
+                .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+        }
+
+        let mut seen_morph = BTreeSet::new();
+        for mt in &mut clip.morph_tracks {
+            mt.target = crate::scene::validate_node_name(&mt.target)?;
+            if !seen_morph.insert((mt.node, mt.target.clone()))
+                || mt.keys.len() > MAX_KEYFRAMES_PER_CHANNEL
+            {
+                return Err(crate::CoreError::OutOfBounds);
+            }
+            for k in &mut mt.keys {
+                if !k.time_secs.is_finite()
+                    || k.time_secs < 0.0
+                    || k.time_secs > 600.0
+                    || !k.weight.is_finite()
+                    || !(0.0..=1.0).contains(&k.weight)
+                {
+                    return Err(crate::CoreError::OutOfBounds);
+                }
+            }
+            mt.keys.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+        }
+
+        let mut seen_vis = BTreeSet::new();
+        for vt in &mut clip.visibility_tracks {
+            if !seen_vis.insert(vt.node) || vt.keys.len() > MAX_KEYFRAMES_PER_CHANNEL {
+                return Err(crate::CoreError::OutOfBounds);
+            }
+            for k in &vt.keys {
+                if !k.time_secs.is_finite() || k.time_secs < 0.0 || k.time_secs > 600.0 {
+                    return Err(crate::CoreError::OutOfBounds);
+                }
+            }
+            vt.keys.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+        }
+
+        let mut seen_ps = BTreeSet::new();
+        for pst in &mut clip.parent_switch_tracks {
+            if !seen_ps.insert(pst.node) || pst.keys.len() > MAX_KEYFRAMES_PER_CHANNEL {
+                return Err(crate::CoreError::OutOfBounds);
+            }
+            for k in &mut pst.keys {
+                if !k.time_secs.is_finite()
+                    || k.time_secs < 0.0
+                    || k.time_secs > 600.0
+                    || !k.position.is_finite()
+                    || !k.rotation.is_finite()
+                    || k.rotation.length_squared() <= 1e-8
+                    || k.bone_id.is_some_and(|bid| !valid_bones.contains(&bid))
+                {
+                    return Err(crate::CoreError::OutOfBounds);
+                }
+                k.rotation = super::constraints::safe_quat_normalize(k.rotation);
+            }
+            pst.keys.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+        }
+
+        let mut seen_nt = BTreeSet::new();
+        for nt in &mut clip.node_transform_tracks {
+            if !seen_nt.insert(nt.node) || nt.keyframes.len() > MAX_KEYFRAMES_PER_CHANNEL {
+                return Err(crate::CoreError::OutOfBounds);
+            }
+            for kf in &mut nt.keyframes {
+                validate_kf(kf)?;
+            }
+            nt.keyframes
+                .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+        }
+
+        for ev in &mut clip.events {
+            ev.name = crate::scene::validate_node_name(&ev.name)?;
+            if !ev.time_secs.is_finite()
+                || ev.time_secs < 0.0
+                || ev.time_secs > 600.0
+                || ev.payload.len() > MAX_EVENT_PAYLOAD_LEN
+            {
+                return Err(crate::CoreError::OutOfBounds);
+            }
+        }
+        clip.events
+            .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+        Ok(())
+    }
+
     /// Full rig-wide invariant validation and sanitization (bones, metadata, constraints,
     /// sockets, bone groups, pose library, animations, keyframes, and clip layers).
-    /// Shared single source of truth for `Command::SetCharacterRig` and `tessel-io::rig_io`.
+    /// Shared single source of truth for `Command::SetCharacterRig`, `.tessel` load, and `tessel-io::rig_io`.
     pub fn validate_and_sanitize(&mut self) -> Result<(), crate::CoreError> {
         const MAX_RIG_CLIPS: usize = 256;
-        const MAX_KEYFRAMES_PER_CHANNEL: usize = 16_384;
+        const MAX_CONSTRAINTS: usize = 256;
+        const MAX_SOCKETS: usize = 256;
+        const MAX_BONE_GROUPS: usize = 256;
+        const MAX_POSE_LIBRARY: usize = 256;
+        const MAX_CLIP_LAYERS: usize = 64;
 
         self.validate_and_sort_bones()?;
-        if self.animations.len() > MAX_RIG_CLIPS {
+        if self.animations.len() > MAX_RIG_CLIPS
+            || self.constraints.len() > MAX_CONSTRAINTS
+            || self.sockets.len() > MAX_SOCKETS
+            || self.bone_groups.len() > MAX_BONE_GROUPS
+            || self.pose_library.len() > MAX_POSE_LIBRARY
+            || self.clip_layers.len() > MAX_CLIP_LAYERS
+        {
             return Err(crate::CoreError::OutOfBounds);
         }
 
@@ -598,7 +808,7 @@ impl CharacterRig {
             {
                 return Err(crate::CoreError::OutOfBounds);
             }
-            t.rotation = t.rotation.normalize();
+            t.rotation = super::constraints::safe_quat_normalize(t.rotation);
             Ok(())
         };
 
@@ -639,6 +849,8 @@ impl CharacterRig {
         }
 
         let valid_bones: BTreeSet<BoneId> = self.bones.iter().map(|b| b.id).collect();
+        let parent_of: BTreeMap<BoneId, Option<BoneId>> =
+            self.bones.iter().map(|b| (b.id, b.parent)).collect();
 
         if let Some(root_motion) = self.root_motion_bone {
             if !valid_bones.contains(&root_motion) {
@@ -675,6 +887,11 @@ impl CharacterRig {
                     valid_bones.contains(root)
                         && valid_bones.contains(mid)
                         && valid_bones.contains(end)
+                        && root != mid
+                        && mid != end
+                        && root != end
+                        && parent_of.get(mid).copied().flatten() == Some(*root)
+                        && parent_of.get(end).copied().flatten() == Some(*mid)
                         && target.is_finite()
                         && pole.is_none_or(|p| p.is_finite())
                         && weight.is_finite()
@@ -704,6 +921,7 @@ impl CharacterRig {
                     *name = crate::scene::validate_node_name(name)?;
                     valid_bones.contains(bone_id)
                         && valid_bones.contains(source_bone_id)
+                        && bone_id != source_bone_id
                         && influence.is_finite()
                         && (0.0..=1.0).contains(influence)
                 }
@@ -735,69 +953,57 @@ impl CharacterRig {
                 valid_tr(tr)?;
             }
         }
-        for clip in &mut self.animations {
-            clip.name = crate::scene::validate_node_name(&clip.name)?;
-            if !clip.duration_secs.is_finite() || !(0.05..=600.0).contains(&clip.duration_secs) {
-                return Err(crate::CoreError::OutOfBounds);
-            }
-            if let Some(fps) = clip.stepped_fps {
-                if !fps.is_finite() || !(1.0..=60.0).contains(&fps) {
-                    return Err(crate::CoreError::OutOfBounds);
-                }
-            }
-            let mut seen_channels = BTreeSet::new();
-            for ch in &mut clip.channels {
-                if !valid_bones.contains(&ch.bone_id) || !seen_channels.insert(ch.bone_id) {
-                    return Err(crate::CoreError::OutOfBounds);
-                }
-                if ch.keyframes.len() > MAX_KEYFRAMES_PER_CHANNEL {
-                    return Err(crate::CoreError::OutOfBounds);
-                }
-                for kf in &mut ch.keyframes {
-                    if !kf.time_secs.is_finite()
-                        || kf.time_secs < 0.0
-                        || kf.time_secs > 600.0
-                        || !kf.translation.is_finite()
-                        || !kf.rotation.is_finite()
-                        || kf.rotation.length_squared() <= 1e-8
-                        || !kf.scale.is_finite()
-                        || kf.scale.x <= 1e-6
-                        || kf.scale.y <= 1e-6
-                        || kf.scale.z <= 1e-6
-                    {
-                        return Err(crate::CoreError::OutOfBounds);
-                    }
-                    if let super::nano::KeyframeInterpolation::CubicBezier { p1x, p1y, p2x, p2y } =
-                        kf.interpolation
-                    {
-                        if !p1x.is_finite()
-                            || !p1y.is_finite()
-                            || !p2x.is_finite()
-                            || !p2y.is_finite()
-                            || !(0.0..=1.0).contains(&p1x)
-                            || !(0.0..=1.0).contains(&p2x)
-                            || !(-1.0..=2.0).contains(&p1y)
-                            || !(-1.0..=2.0).contains(&p2y)
-                        {
-                            return Err(crate::CoreError::OutOfBounds);
-                        }
-                    }
-                    kf.rotation = kf.rotation.normalize();
-                }
-                ch.keyframes
-                    .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
-            }
-            for ev in &mut clip.events {
-                ev.name = crate::scene::validate_node_name(&ev.name)?;
-                if !ev.time_secs.is_finite() || ev.time_secs < 0.0 || ev.time_secs > 600.0 {
-                    return Err(crate::CoreError::OutOfBounds);
-                }
+        let mut validated_clips = std::mem::take(&mut self.animations);
+        for clip in &mut validated_clips {
+            if let Err(err) = self.validate_animation_clip(clip) {
+                self.animations = validated_clips;
+                return Err(err);
             }
         }
+        self.animations = validated_clips;
+
         for layer in &self.clip_layers {
-            if layer.clip_index >= self.animations.len() || !layer.time_offset.is_finite() {
+            if layer.clip_index >= self.animations.len()
+                || !layer.time_offset.is_finite()
+                || !layer.weight.is_finite()
+                || !(0.0..=1.0).contains(&layer.weight)
+            {
                 return Err(crate::CoreError::OutOfBounds);
             }
+        }
+
+        // Sanitize runtime override caches so crafted files cannot inject invalid quaternions,
+        // zero scales, or dangling bone references.
+        for key in self.node_parent_overrides.values_mut() {
+            if !key.time_secs.is_finite()
+                || key.time_secs < 0.0
+                || !key.position.is_finite()
+                || !key.rotation.is_finite()
+                || key.rotation.length_squared() <= 1e-8
+                || key.bone_id.is_some_and(|bid| !valid_bones.contains(&bid))
+            {
+                return Err(crate::CoreError::OutOfBounds);
+            }
+            key.rotation = super::constraints::safe_quat_normalize(key.rotation);
+        }
+        for kf in self.node_transform_overrides.values_mut() {
+            if !kf.time_secs.is_finite()
+                || kf.time_secs < 0.0
+                || !kf.translation.is_finite()
+                || !kf.rotation.is_finite()
+                || kf.rotation.length_squared() <= 1e-8
+                || !kf.scale.is_finite()
+                || kf.scale.x <= 1e-6
+                || kf.scale.y <= 1e-6
+                || kf.scale.z <= 1e-6
+            {
+                return Err(crate::CoreError::OutOfBounds);
+            }
+            kf.rotation = super::constraints::safe_quat_normalize(kf.rotation);
+        }
+        if self.animations.is_empty() {
+            self.active_animation = 0;
+            self.playing = false;
         }
         Ok(())
     }
@@ -826,7 +1032,7 @@ impl CharacterRig {
         for bone in &self.bones {
             let local = Mat4::from_scale_rotation_translation(
                 bone.pose_local.scale,
-                bone.pose_local.rotation,
+                super::constraints::safe_quat_normalize(bone.pose_local.rotation),
                 bone.pose_local.translation,
             );
             let mat = match bone.parent.and_then(|pid| world.get(&pid)) {
@@ -834,7 +1040,7 @@ impl CharacterRig {
                     if bone.inherit_rotation && bone.inherit_scale {
                         parent_mat * local
                     } else {
-                        let (ps, pr, pt) = parent_mat.to_scale_rotation_translation();
+                        let (ps, pr, pt) = super::constraints::safe_decompose_trs(parent_mat);
                         let eff_s = if bone.inherit_scale { ps } else { Vec3::ONE };
                         let eff_r = if bone.inherit_rotation {
                             pr
@@ -844,7 +1050,9 @@ impl CharacterRig {
                         let world_pos = pt + pr * (ps * bone.pose_local.translation);
                         Mat4::from_scale_rotation_translation(
                             eff_s * bone.pose_local.scale,
-                            (eff_r * bone.pose_local.rotation).normalize(),
+                            super::constraints::safe_quat_normalize(
+                                eff_r * bone.pose_local.rotation,
+                            ),
                             world_pos,
                         )
                     }
@@ -856,42 +1064,33 @@ impl CharacterRig {
         world
     }
 
-    /// Evaluates the active `AnimationClip` at `playback_time` into bone poses.
-    /// Samples `clip_index` at `time_secs` (wrapping within the clip
-    /// duration) without touching live poses. Returns one entry per bone in
-    /// hierarchy order, mirroring `apply_active_animation` math. `None` for
-    /// a missing clip.
+    /// Samples `clip_index` at `time_secs` (using the same end-of-clip boundary, `inherit_*`,
+    /// and constraint semantics as `apply_active_animation`) without mutating live poses.
+    /// Returns `None` for a missing clip or non-finite `time_secs`.
     pub fn sample_clip_pose(
         &self,
         clip_index: usize,
         time_secs: f32,
     ) -> Option<Vec<SampledBonePose>> {
-        let clip = self.animations.get(clip_index)?;
-        let t = if clip.duration_secs > 0.0 {
-            time_secs.max(0.0) % clip.duration_secs
-        } else {
-            0.0
-        };
-        let mut world_mats: BTreeMap<BoneId, Mat4> = BTreeMap::new();
-        let mut out = Vec::with_capacity(self.bones.len());
-        for bone in &self.bones {
-            let sampled = clip.sample_bone(bone.id, t);
-            let local_t =
-                bone.rest_local.translation + sampled.map(|k| k.translation).unwrap_or(Vec3::ZERO);
-            let local_r =
-                bone.rest_local.rotation * sampled.map(|k| k.rotation).unwrap_or(Quat::IDENTITY);
-            let local_s = bone.rest_local.scale * sampled.map(|k| k.scale).unwrap_or(Vec3::ONE);
-            let local = Mat4::from_scale_rotation_translation(local_s, local_r, local_t);
-            let world = match bone.parent.and_then(|p| world_mats.get(&p)) {
-                Some(parent_world) => *parent_world * local,
-                None => local,
-            };
-            let (_, _, world_pos) = world.to_scale_rotation_translation();
-            world_mats.insert(bone.id, world);
+        if !time_secs.is_finite() || clip_index >= self.animations.len() {
+            return None;
+        }
+        let mut sim = self.clone();
+        sim.active_animation = clip_index;
+        sim.playback_time = time_secs;
+        sim.clip_layers.clear();
+        sim.apply_active_animation();
+        let world_mats = sim.world_pose_matrices();
+        let mut out = Vec::with_capacity(sim.bones.len());
+        for bone in &sim.bones {
+            let world_pos = world_mats
+                .get(&bone.id)
+                .map(|m| m.w_axis.truncate())
+                .unwrap_or(Vec3::ZERO);
             out.push(SampledBonePose {
                 bone_id: bone.id,
                 world_position: world_pos,
-                local_rotation: local_r,
+                local_rotation: super::constraints::safe_quat_normalize(bone.pose_local.rotation),
             });
         }
         Some(out)
@@ -901,28 +1100,23 @@ impl CharacterRig {
         let Some(clip) = self.animations.get(self.active_animation).cloned() else {
             return;
         };
-        let t = if clip.duration_secs > 0.0 {
-            if self.playback_time >= 0.0 && (self.playback_time - clip.duration_secs).abs() <= 1e-4
-            {
-                clip.duration_secs
-            } else {
-                self.playback_time.rem_euclid(clip.duration_secs)
-            }
-        } else {
-            0.0
-        };
+        let t = Self::normalized_playback_time(self.playback_time, clip.duration_secs);
         for bone in &mut self.bones {
             bone.pose_local = bone.rest_local;
             if let Some(sampled) = clip.sample_bone(bone.id, t) {
                 bone.pose_local.translation = bone.rest_local.translation + sampled.translation;
-                bone.pose_local.rotation = bone.rest_local.rotation * sampled.rotation;
-                bone.pose_local.scale = bone.rest_local.scale * sampled.scale;
+                bone.pose_local.rotation = super::constraints::safe_quat_normalize(
+                    bone.rest_local.rotation * sampled.rotation,
+                );
+                bone.pose_local.scale =
+                    (bone.rest_local.scale * sampled.scale).max(Vec3::splat(1e-6));
             }
         }
         self.morph_weights.clear();
         for (node, target, weight) in clip.sample_morph_weights(t) {
             if weight.is_finite() {
-                self.morph_weights.insert((node, target), weight);
+                self.morph_weights
+                    .insert((node, target), weight.clamp(0.0, 1.0));
             }
         }
         self.node_visibility.clear();
@@ -940,15 +1134,29 @@ impl CharacterRig {
 
         // Apply optional per-prefix clip layers on top of the active clip.
         let layers = self.clip_layers.clone();
+        let base_play_t = if self.playback_time.is_finite() {
+            self.playback_time
+        } else {
+            0.0
+        };
         for layer in layers {
             let Some(layer_clip) = self.animations.get(layer.clip_index).cloned() else {
                 continue;
             };
-            let lt = if layer_clip.duration_secs > 0.0 {
-                (self.playback_time + layer.time_offset).rem_euclid(layer_clip.duration_secs)
+            let w = if layer.weight.is_finite() {
+                layer.weight.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            if w <= 1e-5 {
+                continue;
+            }
+            let offset = if layer.time_offset.is_finite() {
+                layer.time_offset
             } else {
                 0.0
             };
+            let lt = Self::normalized_playback_time(base_play_t + offset, layer_clip.duration_secs);
             for bone in &mut self.bones {
                 let matches = if layer.bone_prefix.is_empty() {
                     !bone.name.contains('_')
@@ -958,26 +1166,124 @@ impl CharacterRig {
                 if !matches {
                     continue;
                 }
-                bone.pose_local = bone.rest_local;
-                if let Some(sampled) = layer_clip.sample_bone(bone.id, lt) {
-                    bone.pose_local.translation = bone.rest_local.translation + sampled.translation;
-                    bone.pose_local.rotation = bone.rest_local.rotation * sampled.rotation;
-                    bone.pose_local.scale = bone.rest_local.scale * sampled.scale;
+                let Some(sampled) = layer_clip.sample_bone(bone.id, lt) else {
+                    continue;
+                };
+                match layer.blend_mode {
+                    ClipLayerBlendMode::Override => {
+                        let ov = Transform {
+                            translation: bone.rest_local.translation + sampled.translation,
+                            rotation: super::constraints::safe_quat_normalize(
+                                bone.rest_local.rotation * sampled.rotation,
+                            ),
+                            scale: (bone.rest_local.scale * sampled.scale).max(Vec3::splat(1e-6)),
+                        };
+                        if w >= 1.0 - 1e-5 {
+                            bone.pose_local = ov;
+                        } else {
+                            bone.pose_local.translation =
+                                bone.pose_local.translation.lerp(ov.translation, w);
+                            bone.pose_local.rotation = super::constraints::safe_quat_normalize(
+                                bone.pose_local.rotation.slerp(ov.rotation, w),
+                            );
+                            bone.pose_local.scale = bone
+                                .pose_local
+                                .scale
+                                .lerp(ov.scale, w)
+                                .max(Vec3::splat(1e-6));
+                        }
+                    }
+                    ClipLayerBlendMode::Additive => {
+                        bone.pose_local.translation += sampled.translation * w;
+                        let add_rot = Quat::IDENTITY
+                            .slerp(super::constraints::safe_quat_normalize(sampled.rotation), w);
+                        bone.pose_local.rotation = super::constraints::safe_quat_normalize(
+                            bone.pose_local.rotation * add_rot,
+                        );
+                        let add_scale = Vec3::ONE.lerp(sampled.scale, w).max(Vec3::splat(1e-6));
+                        bone.pose_local.scale =
+                            (bone.pose_local.scale * add_scale).max(Vec3::splat(1e-6));
+                    }
                 }
             }
             for (node, target, weight) in layer_clip.sample_morph_weights(lt) {
                 if weight.is_finite() {
-                    self.morph_weights.insert((node, target), weight);
+                    let key = (node, target);
+                    match layer.blend_mode {
+                        ClipLayerBlendMode::Override => {
+                            let prev = self.morph_weights.get(&key).copied().unwrap_or(0.0);
+                            self.morph_weights
+                                .insert(key, (prev + (weight - prev) * w).clamp(0.0, 1.0));
+                        }
+                        ClipLayerBlendMode::Additive => {
+                            let entry = self.morph_weights.entry(key).or_insert(0.0);
+                            *entry = (*entry + weight * w).clamp(0.0, 1.0);
+                        }
+                    }
                 }
             }
-            for (node, visible) in layer_clip.sample_node_visibility(lt) {
-                self.node_visibility.insert(node, visible);
-            }
-            for (node, key) in layer_clip.sample_parent_switches(lt) {
-                self.node_parent_overrides.insert(node, key);
+            // Discrete overrides (visibility & parent switches) apply only for Override layers
+            // with effective weight >= 0.5 so muted or Additive layers do not clobber base tracks.
+            if layer.blend_mode == ClipLayerBlendMode::Override && w >= 0.5 {
+                for (node, visible) in layer_clip.sample_node_visibility(lt) {
+                    self.node_visibility.insert(node, visible);
+                }
+                for (node, key) in layer_clip.sample_parent_switches(lt) {
+                    self.node_parent_overrides.insert(node, key);
+                }
             }
             for (node, kf) in layer_clip.sample_node_transforms(lt) {
-                self.node_transform_overrides.insert(node, kf);
+                match layer.blend_mode {
+                    ClipLayerBlendMode::Override => {
+                        if w >= 1.0 - 1e-5 {
+                            self.node_transform_overrides.insert(node, kf);
+                        } else {
+                            let prev = self
+                                .node_transform_overrides
+                                .get(&node)
+                                .copied()
+                                .unwrap_or_else(|| {
+                                    super::nano::Keyframe::rotation_only(lt, Quat::IDENTITY)
+                                });
+                            self.node_transform_overrides.insert(
+                                node,
+                                super::nano::Keyframe {
+                                    time_secs: lt,
+                                    translation: prev.translation.lerp(kf.translation, w),
+                                    rotation: super::constraints::safe_quat_normalize(
+                                        prev.rotation.slerp(kf.rotation, w),
+                                    ),
+                                    scale: prev.scale.lerp(kf.scale, w).max(Vec3::splat(1e-5)),
+                                    interpolation: kf.interpolation,
+                                },
+                            );
+                        }
+                    }
+                    ClipLayerBlendMode::Additive => {
+                        let prev = self
+                            .node_transform_overrides
+                            .get(&node)
+                            .copied()
+                            .unwrap_or_else(|| {
+                                super::nano::Keyframe::rotation_only(lt, Quat::IDENTITY)
+                            });
+                        let add_rot = Quat::IDENTITY
+                            .slerp(super::constraints::safe_quat_normalize(kf.rotation), w);
+                        let add_scale = Vec3::ONE.lerp(kf.scale, w).max(Vec3::splat(1e-5));
+                        self.node_transform_overrides.insert(
+                            node,
+                            super::nano::Keyframe {
+                                time_secs: lt,
+                                translation: prev.translation + kf.translation * w,
+                                rotation: super::constraints::safe_quat_normalize(
+                                    prev.rotation * add_rot,
+                                ),
+                                scale: (prev.scale * add_scale).max(Vec3::splat(1e-5)),
+                                interpolation: kf.interpolation,
+                            },
+                        );
+                    }
+                }
             }
         }
         if !self.constraints.is_empty() {
@@ -995,7 +1301,10 @@ impl CharacterRig {
         if let Some(bid) = key.bone_id {
             let bone_world = world_mats.get(&bid).copied().unwrap_or(Mat4::IDENTITY);
             let bone_rest = rest_mats.get(&bid).copied().unwrap_or(Mat4::IDENTITY);
-            let offset = Mat4::from_rotation_translation(key.rotation, key.position);
+            let offset = Mat4::from_rotation_translation(
+                super::constraints::safe_quat_normalize(key.rotation),
+                key.position,
+            );
             let bone_rest_inv = if bone_rest.determinant().abs() > 1e-8 {
                 bone_rest.inverse()
             } else {
@@ -1003,8 +1312,12 @@ impl CharacterRig {
             };
             bone_world * offset * bone_rest_inv * base_node_mat
         } else {
-            let (base_scale, _, _) = base_node_mat.to_scale_rotation_translation();
-            Mat4::from_scale_rotation_translation(base_scale, key.rotation, key.position)
+            let (base_scale, _, _) = super::constraints::safe_decompose_trs(base_node_mat);
+            Mat4::from_scale_rotation_translation(
+                base_scale,
+                super::constraints::safe_quat_normalize(key.rotation),
+                key.position,
+            )
         }
     }
 
@@ -1086,6 +1399,9 @@ impl CharacterRig {
         surface: Option<&SurfaceTarget<'_>>,
         options: &GroundingOptions,
     ) -> Option<(BoneId, f32, f32, f32)> {
+        if !fallback_floor_y.is_finite() {
+            return None;
+        }
         let (root_id, bone_ids) = self.sub_skeleton_root_and_bones(bone_prefix)?;
         let world_mats = self.world_pose_matrices();
         let min_pt = if let Some(pt) =
@@ -1294,19 +1610,23 @@ impl CharacterRig {
                                 .bones
                                 .iter()
                                 .find(|b| b.id == ch.end)
+                                .filter(|b| b.inherit_rotation)
                                 .and_then(|b| b.parent)
                                 .and_then(|pid| post_ik_mats.get(&pid))
-                                .map(|m| m.to_scale_rotation_translation().1)
+                                .map(|&m| super::constraints::safe_matrix_rotation(m))
                                 .unwrap_or(Quat::IDENTITY);
                             let foot_world_rot = post_ik_mats
                                 .get(&ch.end)
-                                .map(|m| m.to_scale_rotation_translation().1)
+                                .map(|&m| super::constraints::safe_matrix_rotation(m))
                                 .unwrap_or(parent_world_rot);
-                            let desired_world = (tilt_world * foot_world_rot).normalize();
-                            let desired_local =
-                                (parent_world_rot.inverse() * desired_world).normalize();
+                            let desired_world = super::constraints::safe_quat_normalize(
+                                tilt_world * foot_world_rot,
+                            );
+                            let desired_local = super::constraints::safe_quat_normalize(
+                                parent_world_rot.inverse() * desired_world,
+                            );
                             if let Some(fb) = self.bone_mut(ch.end) {
-                                fb.pose_local.rotation = desired_local;
+                                fb.pose_local.rotation = fb.clamp_rotation_quat(desired_local);
                             }
                         }
                     }
@@ -1329,6 +1649,43 @@ impl CharacterRig {
         self.bake_clip_layers_with_bounds(name, fps, duration_override, clamp_floor_y, None)
     }
 
+    /// Clamps a specific root bone's connected subtree (identified by `root_id`) so its lowest
+    /// joint sits at `floor_y` (used when multiple unparented roots share a prefix, e.g. cloth grids).
+    fn clamp_root_subtree_joints_to_floor(&mut self, root_id: BoneId, floor_y: f32) {
+        if !floor_y.is_finite() {
+            return;
+        }
+        let mut subtree = BTreeSet::new();
+        subtree.insert(root_id);
+        loop {
+            let mut added = false;
+            for b in &self.bones {
+                if !subtree.contains(&b.id) && b.parent.is_some_and(|p| subtree.contains(&p)) {
+                    subtree.insert(b.id);
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        let world_mats = self.world_pose_matrices();
+        let mut min_y: Option<f32> = None;
+        for id in &subtree {
+            if let Some(mat) = world_mats.get(id) {
+                let y = mat.w_axis.y;
+                if y.is_finite() && min_y.is_none_or(|m| y < m) {
+                    min_y = Some(y);
+                }
+            }
+        }
+        if let Some(y) = min_y {
+            if let Some(root) = self.bone_mut(root_id) {
+                root.pose_local.translation.y += floor_y - y;
+            }
+        }
+    }
+
     /// Bakes the current `clip_layers` composition into a standalone `AnimationClip`,
     /// optionally clamping each sub-skeleton to `clamp_floor_y` using skinned mesh vertices
     /// when `bounds` is provided.
@@ -1340,46 +1697,100 @@ impl CharacterRig {
         clamp_floor_y: Option<f32>,
         bounds: Option<&super::skin::SkinnedBoundsCache>,
     ) -> Option<AnimationClip> {
-        if self.bones.is_empty() || self.animations.is_empty() {
+        if self.animations.is_empty() || !fps.is_finite() || fps <= 0.0 {
             return None;
         }
+        if let Some(d) = duration_override {
+            if !d.is_finite() || d <= 0.0 {
+                return None;
+            }
+        }
+        if let Some(fy) = clamp_floor_y {
+            if !fy.is_finite() {
+                return None;
+            }
+        }
         let duration_secs = if let Some(d) = duration_override {
-            d.max(0.05)
-        } else if !self.clip_layers.is_empty() {
-            self.clip_layers
-                .iter()
-                .filter_map(|l| self.animations.get(l.clip_index).map(|c| c.duration_secs))
-                .fold(0.0_f32, f32::max)
-                .max(0.1)
+            d.clamp(0.05, 600.0)
         } else {
-            self.animations
+            let base_dur = self
+                .animations
                 .get(self.active_animation)
                 .map(|c| c.duration_secs)
-                .unwrap_or(1.0)
-                .max(0.1)
-        };
-        let duration_secs = if duration_secs.is_finite() {
-            duration_secs.clamp(0.05, 600.0)
-        } else {
-            1.0
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .unwrap_or(0.0);
+            let max_dur = self
+                .clip_layers
+                .iter()
+                .filter(|l| l.weight.is_finite() && l.weight > 1e-5)
+                .filter_map(|l| self.animations.get(l.clip_index).map(|c| c.duration_secs))
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .fold(base_dur, f32::max);
+            if max_dur > 0.0 {
+                max_dur.clamp(0.05, 600.0)
+            } else {
+                1.0
+            }
         };
         let steps = ((duration_secs * fps.clamp(1.0, 120.0)).round() as usize).clamp(1, 2048);
 
-        // Collect all sub-skeleton prefixes present in the rig for optional floor clamping.
-        let mut prefixes: Vec<String> = Vec::new();
+        // Collect all root bones grouped by prefix so single-root sub-skeletons use skinned bounds
+        // and multi-root unparented grids (e.g. Cloth_c0_r0, Cloth_c1_r0) clamp every column root.
+        let mut prefix_roots: BTreeMap<String, Vec<BoneId>> = BTreeMap::new();
         for b in &self.bones {
             if b.parent.is_none() {
                 let pfx = match b.name.find('_') {
                     Some(pos) => b.name[..=pos].to_string(),
                     None => String::new(),
                 };
-                if !prefixes.contains(&pfx) {
-                    prefixes.push(pfx);
-                }
+                prefix_roots.entry(pfx).or_default().push(b.id);
             }
         }
 
         let mut baked = AnimationClip::new_empty(name, duration_secs);
+        // Preserve base clip events and active layer events within [0, duration_secs].
+        if let Some(base_clip) = self.animations.get(self.active_animation) {
+            for ev in &base_clip.events {
+                if ev.time_secs.is_finite() && ev.time_secs >= 0.0 && ev.time_secs <= duration_secs
+                {
+                    baked.events.push(ev.clone());
+                }
+            }
+        }
+        for layer in &self.clip_layers {
+            if !layer.weight.is_finite() || layer.weight <= 1e-5 {
+                continue;
+            }
+            if let Some(layer_clip) = self.animations.get(layer.clip_index) {
+                let offset = if layer.time_offset.is_finite() {
+                    layer.time_offset
+                } else {
+                    0.0
+                };
+                for ev in &layer_clip.events {
+                    if !ev.time_secs.is_finite() {
+                        continue;
+                    }
+                    let shifted = ev.time_secs - offset;
+                    if (0.0..=duration_secs).contains(&shifted) {
+                        let duplicate = baked.events.iter().any(|existing| {
+                            existing.name == ev.name
+                                && existing.payload == ev.payload
+                                && (existing.time_secs - shifted).abs() <= 1e-3
+                        });
+                        if !duplicate {
+                            let mut cloned = ev.clone();
+                            cloned.time_secs = shifted;
+                            baked.events.push(cloned);
+                        }
+                    }
+                }
+            }
+        }
+        baked
+            .events
+            .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+
         let mut sim = self.clone();
         let mut last_vis: std::collections::BTreeMap<NodeId, bool> =
             std::collections::BTreeMap::new();
@@ -1390,34 +1801,37 @@ impl CharacterRig {
             } else {
                 (step as f32 / steps as f32) * duration_secs
             };
-            // Avoid modulo wrap to 0.0 on the final frame by clamping slightly below duration.
-            sim.playback_time = if step == steps {
-                (duration_secs - 1e-4).max(0.0)
-            } else {
-                t
-            };
+            sim.playback_time = t;
             sim.apply_active_animation();
             if let Some(fy) = clamp_floor_y {
-                for pfx in &prefixes {
-                    let _ = sim.clamp_sub_skeleton_to_floor_with_bounds(pfx, fy, bounds);
+                for (pfx, roots) in &prefix_roots {
+                    if roots.len() == 1 {
+                        let _ = sim.clamp_sub_skeleton_to_floor_with_bounds(pfx, fy, bounds);
+                    } else {
+                        for &rid in roots {
+                            sim.clamp_root_subtree_joints_to_floor(rid, fy);
+                        }
+                    }
                 }
             }
             for b in &sim.bones {
-                let rot_delta = b.rest_local.rotation.inverse() * b.pose_local.rotation;
+                let rot_delta = super::constraints::safe_quat_normalize(
+                    b.rest_local.rotation.inverse() * b.pose_local.rotation,
+                );
                 let trans_delta = b.pose_local.translation - b.rest_local.translation;
                 let scale_delta = Vec3::new(
                     if b.rest_local.scale.x.abs() > 1e-6 {
-                        b.pose_local.scale.x / b.rest_local.scale.x
+                        (b.pose_local.scale.x / b.rest_local.scale.x).max(1e-6)
                     } else {
                         1.0
                     },
                     if b.rest_local.scale.y.abs() > 1e-6 {
-                        b.pose_local.scale.y / b.rest_local.scale.y
+                        (b.pose_local.scale.y / b.rest_local.scale.y).max(1e-6)
                     } else {
                         1.0
                     },
                     if b.rest_local.scale.z.abs() > 1e-6 {
-                        b.pose_local.scale.z / b.rest_local.scale.z
+                        (b.pose_local.scale.z / b.rest_local.scale.z).max(1e-6)
                     } else {
                         1.0
                     },
@@ -1514,6 +1928,9 @@ impl CharacterRig {
             surface,
             options,
         } = req;
+        if !fps.is_finite() || fps <= 0.0 || !fallback_floor_y.is_finite() {
+            return None;
+        }
         let mut clip = self.animations.get(clip_index)?.clone();
         let (root_id, _) = self.sub_skeleton_root_and_bones(bone_prefix)?;
         let duration = if clip.duration_secs.is_finite() {
@@ -1568,11 +1985,7 @@ impl CharacterRig {
             } else {
                 (step as f32 / steps as f32) * duration
             };
-            sim.playback_time = if step == steps {
-                (duration - 1e-4).max(0.0)
-            } else {
-                t
-            };
+            sim.playback_time = t;
             sim.apply_active_animation();
             let _ = sim.clamp_sub_skeleton_to_surface_v2(
                 bone_prefix,
@@ -1785,5 +2198,125 @@ mod tests {
             hit.y
         );
         assert!(hit.normal.y > 0.99);
+    }
+
+    #[test]
+    fn clip_layer_additive_vs_override_and_weight_blending() {
+        let mut rig = CharacterRig::biped_template();
+        let mut base = AnimationClip::new_empty("Base", 1.0);
+        base.upsert_keyframe(
+            BoneId(1),
+            super::super::nano::Keyframe::rotation_only(0.0, Quat::from_rotation_x(0.4)),
+        );
+        let mut overlay = AnimationClip::new_empty("Overlay", 1.0);
+        overlay.upsert_keyframe(
+            BoneId(1),
+            super::super::nano::Keyframe::rotation_only(0.0, Quat::from_rotation_y(0.6)),
+        );
+        rig.animations = vec![base, overlay];
+        rig.active_animation = 0;
+        rig.playback_time = 0.0;
+
+        // Additive layer at weight 0.5 composes +0.3 rad Y rotation onto base +0.4 rad X rotation.
+        rig.clip_layers = vec![ClipLayer {
+            clip_index: 1,
+            bone_prefix: String::new(),
+            time_offset: 0.0,
+            blend_mode: ClipLayerBlendMode::Additive,
+            weight: 0.5,
+        }];
+        rig.apply_active_animation();
+        let got_add = rig.bone(BoneId(1)).unwrap().pose_local.rotation;
+        let want_add = (Quat::from_rotation_x(0.4) * Quat::from_rotation_y(0.3)).normalize();
+        assert!(
+            got_add.angle_between(want_add) < 1e-4,
+            "additive layer mismatch: got={got_add:?}, want={want_add:?}"
+        );
+
+        // Override layer at weight 1.0 replaces base pose with overlay pose.
+        rig.clip_layers[0].blend_mode = ClipLayerBlendMode::Override;
+        rig.clip_layers[0].weight = 1.0;
+        rig.apply_active_animation();
+        let got_ov = rig.bone(BoneId(1)).unwrap().pose_local.rotation;
+        let want_ov = Quat::from_rotation_y(0.6);
+        assert!(
+            got_ov.angle_between(want_ov) < 1e-4,
+            "override layer mismatch: got={got_ov:?}, want={want_ov:?}"
+        );
+    }
+
+    #[test]
+    fn rig_audit_regressions_playback_time_layers_bake_and_sanitize() {
+        // normalized_playback_time preserves exact duration, wraps > duration, guards NaN
+        assert!((CharacterRig::normalized_playback_time(2.0, 2.0) - 2.0).abs() < 1e-5);
+        assert!((CharacterRig::normalized_playback_time(2.5, 2.0) - 0.5).abs() < 1e-5);
+        assert_eq!(CharacterRig::normalized_playback_time(f32::NAN, 2.0), 0.0);
+
+        // Override layer preserves unkeyed bones from active base clip; bake honors active duration + preserves events
+        let mut rig = CharacterRig::biped_template();
+        let mut base = AnimationClip::new_empty("BaseLong", 3.0);
+        base.upsert_keyframe(
+            BoneId(1),
+            super::super::nano::Keyframe::rotation_only(0.0, Quat::from_rotation_x(0.5)),
+        );
+        base.upsert_keyframe(
+            BoneId(2),
+            super::super::nano::Keyframe::rotation_only(0.0, Quat::from_rotation_z(0.7)),
+        );
+        base.events
+            .push(super::super::constraints::AnimationEventKey {
+                time_secs: 1.5,
+                name: "Beat".into(),
+                payload: String::new(),
+            });
+        let mut overlay = AnimationClip::new_empty("ShortOverlay", 1.0);
+        overlay.upsert_keyframe(
+            BoneId(1),
+            super::super::nano::Keyframe::rotation_only(0.0, Quat::from_rotation_y(0.4)),
+        );
+        rig.animations = vec![base, overlay];
+        rig.active_animation = 0;
+        rig.clip_layers = vec![ClipLayer {
+            clip_index: 1,
+            bone_prefix: String::new(),
+            time_offset: 0.0,
+            blend_mode: ClipLayerBlendMode::Override,
+            weight: 1.0,
+        }];
+        rig.playback_time = 0.0;
+        rig.apply_active_animation();
+        // BoneId(2) has no channel in ShortOverlay -> keeps base 0.7 rad Z rotation!
+        assert!(
+            rig.bone(BoneId(2))
+                .unwrap()
+                .pose_local
+                .rotation
+                .angle_between(Quat::from_rotation_z(0.7))
+                < 1e-4
+        );
+        let baked = rig
+            .bake_clip_layers_with_bounds("Combined".into(), 10.0, None, None, None)
+            .unwrap();
+        assert!((baked.duration_secs - 3.0).abs() < 1e-5);
+        assert_eq!(baked.events.len(), 1);
+        assert!(rig
+            .bake_clip_layers_with_bounds("BadFps".into(), f32::NAN, None, None, None)
+            .is_none());
+
+        // validate_and_sanitize rejects self-referencing CopyTransform & resets playing when 0 clips
+        let mut bad_rig = CharacterRig::biped_template();
+        bad_rig.animations.clear();
+        bad_rig.playing = true;
+        bad_rig.validate_and_sanitize().unwrap();
+        assert!(!bad_rig.playing);
+        bad_rig
+            .constraints
+            .push(super::super::constraints::BoneConstraint::CopyTransform {
+                name: "SelfCopy".into(),
+                bone_id: BoneId(0),
+                source_bone_id: BoneId(0),
+                influence: 1.0,
+            });
+        assert!(bad_rig.validate_and_sanitize().is_err());
     }
 }

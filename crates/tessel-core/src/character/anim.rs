@@ -98,7 +98,11 @@ impl AnimationClip {
     pub fn new_empty(name: impl Into<String>, duration_secs: f32) -> Self {
         Self {
             name: name.into(),
-            duration_secs: duration_secs.max(0.1),
+            duration_secs: if duration_secs.is_finite() {
+                duration_secs.clamp(0.05, 600.0)
+            } else {
+                1.0
+            },
             channels: Vec::new(),
             morph_tracks: Vec::new(),
             visibility_tracks: Vec::new(),
@@ -112,7 +116,11 @@ impl AnimationClip {
     /// Quantizes `time_secs` when `stepped_fps` is configured (enables 8/12 FPS stepped poses
     /// while the viewport camera continues rendering smoothly at 60 FPS).
     pub fn effective_time(&self, time_secs: f32) -> f32 {
-        let t = time_secs.max(0.0);
+        let t = if time_secs.is_finite() {
+            time_secs.max(0.0)
+        } else {
+            0.0
+        };
         match self.stepped_fps {
             Some(fps) if fps.is_finite() && fps > 0.0 => (t * fps).floor() / fps,
             _ => t,
@@ -141,6 +149,14 @@ impl AnimationClip {
         baked.stepped_fps = Some(safe_fps);
         baked.visibility_tracks = self.visibility_tracks.clone();
         baked.parent_switch_tracks = self.parent_switch_tracks.clone();
+        baked.events = self
+            .events
+            .iter()
+            .filter(|ev| {
+                ev.time_secs.is_finite() && ev.time_secs >= 0.0 && ev.time_secs <= duration
+            })
+            .cloned()
+            .collect();
 
         for step in 0..=steps {
             let t = if step == steps {
@@ -265,7 +281,11 @@ impl AnimationClip {
 
     /// Inserts or replaces a keyframe (within 1ms tolerance) for `bone_id`, keeping timestamps sorted.
     pub fn upsert_keyframe(&mut self, bone_id: BoneId, keyframe: Keyframe) {
-        let time = keyframe.time_secs.max(0.0);
+        let time = if keyframe.time_secs.is_finite() {
+            keyframe.time_secs.clamp(0.0, 600.0)
+        } else {
+            0.0
+        };
         let kf = Keyframe {
             time_secs: time,
             ..keyframe
@@ -274,18 +294,24 @@ impl AnimationClip {
             self.duration_secs = time;
         }
         if let Some(channel) = self.channels.iter_mut().find(|c| c.bone_id == bone_id) {
-            if let Some(existing) = channel
+            if let Some((idx, _)) = channel
                 .keyframes
-                .iter_mut()
-                .find(|k| (k.time_secs - time).abs() <= 1e-3)
+                .iter()
+                .enumerate()
+                .filter(|(_, k)| (k.time_secs - time).abs() <= 1e-3)
+                .min_by(|(_, a), (_, b)| {
+                    (a.time_secs - time)
+                        .abs()
+                        .total_cmp(&(b.time_secs - time).abs())
+                })
             {
-                *existing = kf;
+                channel.keyframes[idx] = kf;
             } else {
                 channel.keyframes.push(kf);
-                channel
-                    .keyframes
-                    .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
             }
+            channel
+                .keyframes
+                .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
         } else {
             self.channels.push(BoneChannel {
                 bone_id,
@@ -311,7 +337,11 @@ impl AnimationClip {
     /// Inserts or replaces a morph weight keyframe (within 1ms tolerance),
     /// keeping timestamps sorted.
     pub fn upsert_morph_weight(&mut self, node: NodeId, target: &str, time_secs: f32, weight: f32) {
-        let time = time_secs.max(0.0);
+        let time = if time_secs.is_finite() {
+            time_secs.clamp(0.0, 600.0)
+        } else {
+            0.0
+        };
         if time > self.duration_secs {
             self.duration_secs = time;
         }
@@ -320,21 +350,30 @@ impl AnimationClip {
             .iter_mut()
             .find(|t| t.node == node && t.target == target)
         {
-            if let Some(existing) = track
+            if let Some((idx, _)) = track
                 .keys
-                .iter_mut()
-                .find(|k| (k.time_secs - time).abs() <= 1e-3)
+                .iter()
+                .enumerate()
+                .filter(|(_, k)| (k.time_secs - time).abs() <= 1e-3)
+                .min_by(|(_, a), (_, b)| {
+                    (a.time_secs - time)
+                        .abs()
+                        .total_cmp(&(b.time_secs - time).abs())
+                })
             {
-                existing.weight = weight;
+                track.keys[idx] = MorphWeightKey {
+                    time_secs: time,
+                    weight,
+                };
             } else {
                 track.keys.push(MorphWeightKey {
                     time_secs: time,
                     weight,
                 });
-                track
-                    .keys
-                    .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
             }
+            track
+                .keys
+                .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
         } else {
             self.morph_tracks.push(MorphWeightTrack {
                 node,
@@ -402,26 +441,39 @@ impl AnimationClip {
 
     /// Inserts or replaces a step visibility keyframe (within 1ms tolerance) for `node`.
     pub fn upsert_visibility_key(&mut self, node: NodeId, time_secs: f32, visible: bool) {
-        let time = time_secs.max(0.0);
+        let time = if time_secs.is_finite() {
+            time_secs.clamp(0.0, 600.0)
+        } else {
+            0.0
+        };
         if time > self.duration_secs {
             self.duration_secs = time;
         }
         if let Some(track) = self.visibility_tracks.iter_mut().find(|t| t.node == node) {
-            if let Some(existing) = track
+            if let Some((idx, _)) = track
                 .keys
-                .iter_mut()
-                .find(|k| (k.time_secs - time).abs() <= 1e-3)
+                .iter()
+                .enumerate()
+                .filter(|(_, k)| (k.time_secs - time).abs() <= 1e-3)
+                .min_by(|(_, a), (_, b)| {
+                    (a.time_secs - time)
+                        .abs()
+                        .total_cmp(&(b.time_secs - time).abs())
+                })
             {
-                existing.visible = visible;
+                track.keys[idx] = VisibilityKey {
+                    time_secs: time,
+                    visible,
+                };
             } else {
                 track.keys.push(VisibilityKey {
                     time_secs: time,
                     visible,
                 });
-                track
-                    .keys
-                    .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
             }
+            track
+                .keys
+                .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
         } else {
             self.visibility_tracks.push(VisibilityTrack {
                 node,
@@ -431,6 +483,21 @@ impl AnimationClip {
                 }],
             });
         }
+    }
+
+    /// Removes the visibility keyframe matching `time_secs` (within 1ms tolerance); drops the track
+    /// when its last key is removed.
+    pub fn remove_visibility_key(&mut self, node: NodeId, time_secs: f32) -> Option<bool> {
+        let t_idx = self.visibility_tracks.iter().position(|t| t.node == node)?;
+        let k_idx = self.visibility_tracks[t_idx]
+            .keys
+            .iter()
+            .position(|k| (k.time_secs - time_secs).abs() <= 1e-3)?;
+        let removed = self.visibility_tracks[t_idx].keys.remove(k_idx);
+        if self.visibility_tracks[t_idx].keys.is_empty() {
+            self.visibility_tracks.remove(t_idx);
+        }
+        Some(removed.visible)
     }
 
     /// Samples every node visibility track at `time_secs` (step hold from latest key <= time_secs).
@@ -456,7 +523,11 @@ impl AnimationClip {
 
     /// Inserts or replaces a dynamic parent-switch / prop-drop keyframe (within 1ms tolerance) for `node`.
     pub fn upsert_parent_switch_key(&mut self, node: NodeId, key: ParentSwitchKey) {
-        let time = key.time_secs.max(0.0);
+        let time = if key.time_secs.is_finite() {
+            key.time_secs.clamp(0.0, 600.0)
+        } else {
+            0.0
+        };
         let k = ParentSwitchKey {
             time_secs: time,
             ..key
@@ -469,24 +540,52 @@ impl AnimationClip {
             .iter_mut()
             .find(|t| t.node == node)
         {
-            if let Some(existing) = track
+            if let Some((idx, _)) = track
                 .keys
-                .iter_mut()
-                .find(|x| (x.time_secs - time).abs() <= 1e-3)
+                .iter()
+                .enumerate()
+                .filter(|(_, x)| (x.time_secs - time).abs() <= 1e-3)
+                .min_by(|(_, a), (_, b)| {
+                    (a.time_secs - time)
+                        .abs()
+                        .total_cmp(&(b.time_secs - time).abs())
+                })
             {
-                *existing = k;
+                track.keys[idx] = k;
             } else {
                 track.keys.push(k);
-                track
-                    .keys
-                    .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
             }
+            track
+                .keys
+                .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
         } else {
             self.parent_switch_tracks.push(ParentSwitchTrack {
                 node,
                 keys: vec![k],
             });
         }
+    }
+
+    /// Removes the parent-switch keyframe matching `time_secs` (within 1ms tolerance); drops the
+    /// track when its last key is removed.
+    pub fn remove_parent_switch_key(
+        &mut self,
+        node: NodeId,
+        time_secs: f32,
+    ) -> Option<ParentSwitchKey> {
+        let t_idx = self
+            .parent_switch_tracks
+            .iter()
+            .position(|t| t.node == node)?;
+        let k_idx = self.parent_switch_tracks[t_idx]
+            .keys
+            .iter()
+            .position(|k| (k.time_secs - time_secs).abs() <= 1e-3)?;
+        let removed = self.parent_switch_tracks[t_idx].keys.remove(k_idx);
+        if self.parent_switch_tracks[t_idx].keys.is_empty() {
+            self.parent_switch_tracks.remove(t_idx);
+        }
+        Some(removed)
     }
 
     /// Samples every parent-switch track at `time_secs`.
@@ -536,7 +635,11 @@ impl AnimationClip {
     /// Inserts or replaces a per-node local TRS delta keyframe (within 1ms tolerance),
     /// keeping timestamps sorted and extending `duration_secs` if needed.
     pub fn upsert_node_transform_key(&mut self, node: NodeId, keyframe: Keyframe) {
-        let time = keyframe.time_secs.max(0.0);
+        let time = if keyframe.time_secs.is_finite() {
+            keyframe.time_secs.clamp(0.0, 600.0)
+        } else {
+            0.0
+        };
         if time > self.duration_secs {
             self.duration_secs = time;
         }
@@ -549,23 +652,56 @@ impl AnimationClip {
             .iter_mut()
             .find(|t| t.node == node)
         {
-            if let Some(existing) = track
+            if let Some((idx, _)) = track
                 .keyframes
-                .iter_mut()
-                .find(|k| (k.time_secs - time).abs() <= 1e-3)
+                .iter()
+                .enumerate()
+                .filter(|(_, k)| (k.time_secs - time).abs() <= 1e-3)
+                .min_by(|(_, a), (_, b)| {
+                    (a.time_secs - time)
+                        .abs()
+                        .total_cmp(&(b.time_secs - time).abs())
+                })
             {
-                *existing = kf;
+                track.keyframes[idx] = kf;
             } else {
                 track.keyframes.push(kf);
-                track
-                    .keyframes
-                    .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
             }
+            track
+                .keyframes
+                .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
         } else {
             self.node_transform_tracks.push(NodeTransformTrack {
                 node,
                 keyframes: vec![kf],
             });
+        }
+    }
+
+    /// Removes the per-node transform keyframe matching `time_secs` (within 1ms tolerance); drops
+    /// the track when its last key is removed.
+    pub fn remove_node_transform_key(&mut self, node: NodeId, time_secs: f32) -> Option<Keyframe> {
+        let t_idx = self
+            .node_transform_tracks
+            .iter()
+            .position(|t| t.node == node)?;
+        let k_idx = self.node_transform_tracks[t_idx]
+            .keyframes
+            .iter()
+            .position(|k| (k.time_secs - time_secs).abs() <= 1e-3)?;
+        let removed = self.node_transform_tracks[t_idx].keyframes.remove(k_idx);
+        if self.node_transform_tracks[t_idx].keyframes.is_empty() {
+            self.node_transform_tracks.remove(t_idx);
+        }
+        Some(removed)
+    }
+
+    /// Removes an animation event marker by index.
+    pub fn remove_event(&mut self, index: usize) -> Option<super::constraints::AnimationEventKey> {
+        if index < self.events.len() {
+            Some(self.events.remove(index))
+        } else {
+            None
         }
     }
 
@@ -596,8 +732,10 @@ impl AnimationClip {
                     sampled = Keyframe {
                         time_secs,
                         translation: a.translation.lerp(b.translation, eased),
-                        rotation: a.rotation.slerp(b.rotation, eased),
-                        scale: a.scale.lerp(b.scale, eased),
+                        rotation: super::constraints::safe_quat_normalize(
+                            a.rotation.slerp(b.rotation, eased),
+                        ),
+                        scale: a.scale.lerp(b.scale, eased).max(Vec3::splat(1e-5)),
                         interpolation: a.interpolation,
                     };
                     break;
@@ -645,8 +783,10 @@ impl AnimationClip {
                 return Some(Keyframe {
                     time_secs,
                     translation: a.translation.lerp(b.translation, eased),
-                    rotation: a.rotation.slerp(b.rotation, eased),
-                    scale: a.scale.lerp(b.scale, eased),
+                    rotation: super::constraints::safe_quat_normalize(
+                        a.rotation.slerp(b.rotation, eased),
+                    ),
+                    scale: a.scale.lerp(b.scale, eased).max(Vec3::splat(1e-5)),
                     interpolation: a.interpolation,
                 });
             }

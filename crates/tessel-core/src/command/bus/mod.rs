@@ -26,6 +26,17 @@ use crate::pixel::{
 use crate::scene::{AppMode, NodeId, NodeKind, SceneNode, SceneState, Transform};
 use crate::voxel::{ops as voxel_ops, VoxelCoord, VoxelEdit, VoxelVolume};
 
+/// Explicit tri-state patch for nullable properties so JSON serialization preserves
+/// the distinction between leaving a field unchanged vs clearing it to `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "op", content = "value", rename_all = "snake_case")]
+pub enum PropertyPatch<T> {
+    #[default]
+    Unchanged,
+    Clear,
+    Set(T),
+}
+
 /// Single Command Bus: every mutation from UI, Direct AI, or MCP flows through this enum.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Command {
@@ -95,12 +106,21 @@ pub enum Command {
         node_id: NodeId,
         frame: FrameIndex,
     },
+    SetActivePixelLayer {
+        node_id: NodeId,
+        frame: FrameIndex,
+        layer_index: usize,
+    },
     SetPixelFps {
         node_id: NodeId,
         fps: u16,
     },
     CreateVoxelVolume {
         name: String,
+    },
+    ImportVoxelVolume {
+        name: String,
+        volume: Box<VoxelVolume>,
     },
     SetVoxels {
         node_id: NodeId,
@@ -381,6 +401,11 @@ pub enum Command {
         node_id: NodeId,
         enabled: bool,
     },
+    SetPixelOnionSkinSettings {
+        node_id: NodeId,
+        enabled: bool,
+        settings: crate::pixel::OnionSkinSettings,
+    },
     UpdateAnimationClipMeta {
         clip_index: usize,
         name: Option<String>,
@@ -472,15 +497,30 @@ pub enum Command {
         time_secs: f32,
         visible: bool,
     },
+    RemoveVisibilityKeyframe {
+        clip_index: usize,
+        node_id: NodeId,
+        time_secs: f32,
+    },
     SetParentSwitchKeyframe {
         clip_index: usize,
         node_id: NodeId,
         key: crate::ParentSwitchKey,
     },
+    RemoveParentSwitchKeyframe {
+        clip_index: usize,
+        node_id: NodeId,
+        time_secs: f32,
+    },
     SetClipLayers {
         layers: Vec<ClipLayer>,
     },
     UpsertAnimationClip {
+        clip: AnimationClip,
+        activate: bool,
+    },
+    ReplaceAnimationClip {
+        clip_index: usize,
         clip: AnimationClip,
         activate: bool,
     },
@@ -502,6 +542,11 @@ pub enum Command {
         clip_index: usize,
         node_id: NodeId,
         keyframe: Keyframe,
+    },
+    RemoveNodeTransformKeyframe {
+        clip_index: usize,
+        node_id: NodeId,
+        time_secs: f32,
     },
     DuplicateNode {
         node_id: NodeId,
@@ -567,7 +612,7 @@ pub enum Command {
     },
     SetBoneProperties {
         bone_id: BoneId,
-        rotation_limits_deg: Option<Option<([f32; 3], [f32; 3])>>,
+        rotation_limits_deg: PropertyPatch<([f32; 3], [f32; 3])>,
         inherit_rotation: Option<bool>,
         inherit_scale: Option<bool>,
         connected: Option<bool>,
@@ -575,17 +620,30 @@ pub enum Command {
         spring_stiffness: Option<f32>,
         spring_damping: Option<f32>,
         lod_level: Option<u8>,
-        physics_collider: Option<Option<crate::character::BoneColliderMeta>>,
+        physics_collider: PropertyPatch<crate::character::BoneColliderMeta>,
     },
     SetChainPole {
         end_bone_id: BoneId,
         pole: Option<glam::Vec3>,
     },
+    SolveChainIk {
+        bone_ids: Vec<BoneId>,
+        target: glam::Vec3,
+        max_iterations: u32,
+        tolerance: f32,
+        pole: Option<glam::Vec3>,
+    },
     UpsertRigConstraint {
         constraint: crate::character::BoneConstraint,
     },
+    RemoveRigConstraint {
+        name: String,
+    },
     UpsertRigSocket {
         socket: crate::character::RigSocket,
+    },
+    RemoveRigSocket {
+        name: String,
     },
     UpsertBoneGroup {
         group: crate::character::BoneGroup,
@@ -597,12 +655,19 @@ pub enum Command {
         name: String,
         flipped: bool,
     },
+    DeletePosePreset {
+        name: String,
+    },
     MirrorRigPose {
         left_to_right: bool,
     },
     AddAnimationEvent {
         clip_index: usize,
         event: crate::character::AnimationEventKey,
+    },
+    RemoveAnimationEvent {
+        clip_index: usize,
+        event_index: usize,
     },
     ApplyFootRoll {
         heel_id: BoneId,
@@ -636,6 +701,9 @@ pub enum Command {
     SaveCameraBookmark {
         bookmark: crate::scene::CameraBookmark,
     },
+    DeleteCameraBookmark {
+        index: usize,
+    },
     AddReferenceImagePlane {
         plane: crate::scene::ReferenceImagePlane,
     },
@@ -643,6 +711,9 @@ pub enum Command {
         params: crate::scene::NprLookParams,
     },
     SetPostProcess(crate::scene::PostProcessSettings),
+    SetSumieSettings(crate::scene::SumieSettings),
+    SetEnvironmentSettings(crate::scene::EnvironmentSettings),
+    SetLightingSettings(crate::scene::LightingSettings),
     Transaction(Vec<Command>),
 }
 
@@ -715,6 +786,11 @@ pub enum UndoDelta {
     },
     RestoreActivePixelFrame {
         node_id: NodeId,
+        previous_active: usize,
+    },
+    RestoreActivePixelLayer {
+        node_id: NodeId,
+        frame: FrameIndex,
         previous_active: usize,
     },
     RestorePixelFps {
@@ -802,6 +878,15 @@ pub enum UndoDelta {
         bone_id: BoneId,
         previous: glam::Vec3,
     },
+    RestoreBoneScale {
+        bone_id: BoneId,
+        previous: glam::Vec3,
+    },
+    RestoreBone {
+        bone_id: BoneId,
+        previous: Box<Bone>,
+    },
+    RestoreSelectedBone(Option<BoneId>),
     RestoreBoneRestPosition {
         bone_id: BoneId,
         previous_rest: glam::Vec3,
@@ -847,6 +932,11 @@ pub enum UndoDelta {
         node_id: NodeId,
         previous: bool,
     },
+    RestorePixelOnionSkinSettings {
+        node_id: NodeId,
+        previous_enabled: bool,
+        previous_settings: crate::pixel::OnionSkinSettings,
+    },
     RestorePixelCanvas {
         node_id: NodeId,
         previous: Box<PixelCanvas>,
@@ -878,6 +968,9 @@ pub enum UndoDelta {
         previous: crate::scene::PostProcessSettings,
         previous_npr_bloom: f32,
     },
+    RestoreSumieSettings(crate::scene::SumieSettings),
+    RestoreEnvironmentSettings(crate::scene::EnvironmentSettings),
+    RestoreLightingSettings(crate::scene::LightingSettings),
     Transaction(Vec<UndoDelta>),
 }
 
@@ -929,10 +1022,15 @@ impl Command {
             | Self::SetMeshInstances { .. }
             | Self::SetLookDevPreset { .. }
             | Self::SaveCameraBookmark { .. }
+            | Self::DeleteCameraBookmark { .. }
             | Self::AddReferenceImagePlane { .. }
             | Self::SetNprLookParams { .. }
-            | Self::SetPostProcess(..) => scene_cmd::apply(self, scene),
+            | Self::SetPostProcess(..)
+            | Self::SetSumieSettings(..)
+            | Self::SetEnvironmentSettings(..)
+            | Self::SetLightingSettings(..) => scene_cmd::apply(self, scene),
             Self::CreateVoxelVolume { .. }
+            | Self::ImportVoxelVolume { .. }
             | Self::SetVoxels { .. }
             | Self::FillVoxelBox { .. }
             | Self::ConvertPixelToVoxel { .. }
@@ -945,9 +1043,11 @@ impl Command {
             | Self::AddPixelFrame { .. }
             | Self::FloodFillPixels { .. }
             | Self::SetActivePixelFrame { .. }
+            | Self::SetActivePixelLayer { .. }
             | Self::SetPixelFps { .. }
             | Self::SetPixelLayerOpacity { .. }
-            | Self::SetPixelOnionSkin { .. } => pixel_cmd::apply(self, scene),
+            | Self::SetPixelOnionSkin { .. }
+            | Self::SetPixelOnionSkinSettings { .. } => pixel_cmd::apply(self, scene),
             Self::CreatePrimitiveMesh { .. }
             | Self::CreateTerrainMesh { .. }
             | Self::CreateCurveTubeMesh { .. }
@@ -1018,6 +1118,7 @@ impl Command {
             | Self::SetBoneRestPosition { .. }
             | Self::SetBoneRestRotation { .. }
             | Self::SolveTwoBoneIk { .. }
+            | Self::SolveChainIk { .. }
             | Self::BindNodeToBone { .. }
             | Self::SetNodeBoneMask { .. }
             | Self::SetNodeRigSkinned { .. }
@@ -1026,14 +1127,18 @@ impl Command {
             | Self::RemoveAnimationKeyframe { .. }
             | Self::SetMorphWeightKeyframe { .. }
             | Self::SetVisibilityKeyframe { .. }
+            | Self::RemoveVisibilityKeyframe { .. }
             | Self::SetParentSwitchKeyframe { .. }
+            | Self::RemoveParentSwitchKeyframe { .. }
             | Self::SetClipLayers { .. }
             | Self::UpsertAnimationClip { .. }
+            | Self::ReplaceAnimationClip { .. }
             | Self::RemoveMorphWeightKeyframe { .. }
             | Self::SetActiveAnimationClip { .. }
             | Self::RemoveAnimationClip { .. }
             | Self::RemoveBone { .. }
             | Self::SetNodeTransformKeyframe { .. }
+            | Self::RemoveNodeTransformKeyframe { .. }
             | Self::SetNodeVisibility { .. }
             | Self::SetAnimationPlaybackTime { .. }
             | Self::CreateBoneGrid { .. }
@@ -1043,12 +1148,16 @@ impl Command {
             | Self::SetBoneProperties { .. }
             | Self::SetChainPole { .. }
             | Self::UpsertRigConstraint { .. }
+            | Self::RemoveRigConstraint { .. }
             | Self::UpsertRigSocket { .. }
+            | Self::RemoveRigSocket { .. }
             | Self::UpsertBoneGroup { .. }
             | Self::SavePosePreset { .. }
             | Self::ApplyPosePreset { .. }
+            | Self::DeletePosePreset { .. }
             | Self::MirrorRigPose { .. }
             | Self::AddAnimationEvent { .. }
+            | Self::RemoveAnimationEvent { .. }
             | Self::ApplyFootRoll { .. } => character_cmd::apply(self, scene),
             Self::Transaction(commands) => {
                 if commands.is_empty() {

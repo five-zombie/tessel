@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use tessel_core::{AutoSkinSolver, SceneState};
 
 use crate::error::IoError;
-use crate::ExportPreset;
+use crate::{prepare_scene_for_export, ExportOptions, ExportPreset};
 
 use super::collect::{CollectedMesh, PaletteMaterialGroup};
 
@@ -128,11 +128,27 @@ pub fn export_glb_bytes(
     scene: &SceneState,
     preset: ExportPreset,
 ) -> Result<(Vec<u8>, usize), IoError> {
-    let scale = preset.scale_factor();
-    let skin_solver = scene
-        .character_rig
-        .as_ref()
-        .and_then(|rig| AutoSkinSolver::from_rig(rig, scale));
+    export_glb_bytes_with_options(scene, ExportOptions::from_preset(preset))
+}
+
+/// Builds a valid glTF 2.0 Binary (`.glb`) honoring custom scale, up-axis, pivot, and selection filters (`S4`).
+pub fn export_glb_bytes_with_options(
+    orig_scene: &SceneState,
+    opts: ExportOptions,
+) -> Result<(Vec<u8>, usize), IoError> {
+    let scale = opts.effective_scale()?;
+    let prepared = prepare_scene_for_export(orig_scene, &opts)?;
+    let inv_weight_xform = Mat4::from_translation(-prepared.pivot_shift * scale)
+        * Mat4::from_quat(prepared.up_rot.inverse());
+    let scene = prepared.scene.as_ref();
+    let skin_solver = scene.character_rig.as_ref().and_then(|export_rig| {
+        let weight_rig = orig_scene
+            .character_rig
+            .as_ref()
+            .filter(|orig| orig.bones.len() == export_rig.bones.len())
+            .unwrap_or(export_rig);
+        AutoSkinSolver::from_rig_with_export_space(weight_rig, export_rig, scale, inv_weight_xform)
+    });
     let node_is_skinned = |node_id: tessel_core::NodeId| -> bool {
         skin_solver
             .as_ref()
@@ -146,17 +162,17 @@ pub fn export_glb_bytes(
         (
             CollectedMesh::from_scene_untextured_filtered(
                 scene,
-                preset,
+                scale,
                 skin_solver.as_ref(),
                 &node_is_skinned,
             ),
-            CollectedMesh::from_scene_untextured_filtered(scene, preset, None, |nid| {
+            CollectedMesh::from_scene_untextured_filtered(scene, scale, None, |nid| {
                 !node_is_skinned(nid)
             }),
         )
     } else {
         (
-            CollectedMesh::from_scene_untextured(scene, preset, None),
+            CollectedMesh::from_scene_untextured(scene, scale, None),
             CollectedMesh::empty(),
         )
     };
@@ -525,14 +541,53 @@ pub fn export_glb_bytes(
             let node_idx = nodes.len();
             bone_to_node.insert(bone.id, node_idx);
             let t = bone.rest_local.translation * scale;
-            let r = bone.rest_local.rotation.to_array();
+            let r = tessel_core::safe_quat_normalize(bone.rest_local.rotation).to_array();
             let s = bone.rest_local.scale.to_array();
-            nodes.push(json!({
+            let mut bnode = json!({
                 "name": bone.name,
                 "translation": [t.x, t.y, t.z],
                 "rotation": r,
                 "scale": s
-            }));
+            });
+            let mut extras = serde_json::Map::new();
+            if let Some(col) = &bone.physics_collider {
+                let col_json = match col {
+                    tessel_core::BoneColliderMeta::Capsule { radius, height } => json!({
+                        "shape": "capsule",
+                        "radius": radius * scale,
+                        "height": height * scale
+                    }),
+                    tessel_core::BoneColliderMeta::Box { half_extents } => json!({
+                        "shape": "box",
+                        "half_extents": [
+                            half_extents[0] * scale,
+                            half_extents[1] * scale,
+                            half_extents[2] * scale
+                        ]
+                    }),
+                };
+                extras.insert("physics_collider".to_string(), col_json);
+            }
+            let bone_sockets: Vec<Value> = rig
+                .sockets
+                .iter()
+                .filter(|sock| sock.bone_id == bone.id)
+                .map(|sock| {
+                    json!({
+                        "name": sock.name,
+                        "translation": (sock.local_offset.translation * scale).to_array(),
+                        "rotation": tessel_core::safe_quat_normalize(sock.local_offset.rotation).to_array(),
+                        "scale": sock.local_offset.scale.to_array()
+                    })
+                })
+                .collect();
+            if !bone_sockets.is_empty() {
+                extras.insert("sockets".to_string(), Value::Array(bone_sockets));
+            }
+            if !extras.is_empty() {
+                bnode["extras"] = Value::Object(extras);
+            }
+            nodes.push(bnode);
         }
 
         for bone in &rig.bones {
@@ -563,7 +618,17 @@ pub fn export_glb_bytes(
             let mut samplers: Vec<Value> = Vec::new();
             let mut channels: Vec<Value> = Vec::new();
 
+            let non_inheriting_bones: std::collections::BTreeSet<tessel_core::BoneId> = rig
+                .bones
+                .iter()
+                .filter(|b| b.parent.is_some() && (!b.inherit_rotation || !b.inherit_scale))
+                .map(|b| b.id)
+                .collect();
+
             for ch in &clip.channels {
+                if non_inheriting_bones.contains(&ch.bone_id) {
+                    continue;
+                }
                 let Some(&target_node) = bone_to_node.get(&ch.bone_id) else {
                     continue;
                 };
@@ -623,7 +688,10 @@ pub fn export_glb_bytes(
                     .unwrap_or(glam::Quat::IDENTITY);
                 let raw_rots: Vec<[f32; 4]> = kf_indices
                     .iter()
-                    .map(|&idx| (rest_r * ch.keyframes[idx].rotation).normalize().to_array())
+                    .map(|&idx| {
+                        tessel_core::safe_quat_normalize(rest_r * ch.keyframes[idx].rotation)
+                            .to_array()
+                    })
                     .collect();
                 let rots: Vec<[f32; 4]> = if is_cubic {
                     let aligned = align_quat_hemispheres(raw_rots);
@@ -735,6 +803,145 @@ pub fn export_glb_bytes(
                 }
             }
 
+            // Compensate glTF always-inherit hierarchy for bones with `!inherit_rotation` or
+            // `!inherit_scale` by sampling `world_pose_matrices` and backing out parent world TRS.
+            if !non_inheriting_bones.is_empty() && !clip.channels.is_empty() {
+                let duration = if clip.duration_secs.is_finite() {
+                    clip.duration_secs.clamp(0.05, 600.0)
+                } else {
+                    1.0
+                };
+                let steps = ((duration * 24.0).round() as usize).clamp(1, 2048);
+                let mut sim = rig.clone();
+                sim.clip_layers.clear();
+                sim.active_animation = clip_idx;
+                let mut times = Vec::with_capacity(steps + 1);
+                let mut per_bone_t: BTreeMap<tessel_core::BoneId, Vec<[f32; 3]>> = BTreeMap::new();
+                let mut per_bone_r: BTreeMap<tessel_core::BoneId, Vec<[f32; 4]>> = BTreeMap::new();
+                let mut per_bone_s: BTreeMap<tessel_core::BoneId, Vec<[f32; 3]>> = BTreeMap::new();
+                for step in 0..=steps {
+                    let t = if step == steps {
+                        duration
+                    } else {
+                        (step as f32 / steps as f32) * duration
+                    };
+                    times.push(t);
+                    sim.playback_time = t;
+                    sim.apply_active_animation();
+                    let world_mats = sim.world_pose_matrices();
+                    for &bid in &non_inheriting_bones {
+                        let Some(bone) = sim.bone(bid) else {
+                            continue;
+                        };
+                        let Some(&wmat) = world_mats.get(&bid) else {
+                            continue;
+                        };
+                        let parent_inv = bone
+                            .parent
+                            .and_then(|pid| world_mats.get(&pid))
+                            .filter(|pm| pm.determinant().abs() > 1e-8)
+                            .map(|pm| pm.inverse())
+                            .unwrap_or(glam::Mat4::IDENTITY);
+                        let local_mat = parent_inv * wmat;
+                        let (ls, lr, lt) = tessel_core::safe_decompose_trs(local_mat);
+                        per_bone_t
+                            .entry(bid)
+                            .or_default()
+                            .push((lt * scale).to_array());
+                        per_bone_r
+                            .entry(bid)
+                            .or_default()
+                            .push(tessel_core::safe_quat_normalize(lr).to_array());
+                        per_bone_s.entry(bid).or_default().push(ls.to_array());
+                    }
+                }
+                let min_t = times.iter().copied().fold(f32::INFINITY, f32::min);
+                let max_t = times.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let time_bv = push_view(
+                    &mut bin,
+                    &mut buffer_views,
+                    bytemuck::cast_slice(&times),
+                    None,
+                );
+                let time_acc = accessors.len();
+                accessors.push(json!({
+                    "bufferView": time_bv,
+                    "componentType": 5126,
+                    "count": times.len(),
+                    "type": "SCALAR",
+                    "min": [min_t],
+                    "max": [max_t]
+                }));
+                for &bid in &non_inheriting_bones {
+                    let Some(&target_node) = bone_to_node.get(&bid) else {
+                        continue;
+                    };
+                    if let Some(rots) = per_bone_r.get(&bid) {
+                        let bv = push_view(
+                            &mut bin,
+                            &mut buffer_views,
+                            bytemuck::cast_slice(rots),
+                            None,
+                        );
+                        let acc = accessors.len();
+                        accessors.push(json!({
+                            "bufferView": bv, "componentType": 5126,
+                            "count": rots.len(), "type": "VEC4"
+                        }));
+                        let s_idx = samplers.len();
+                        samplers.push(json!({
+                            "input": time_acc, "interpolation": "LINEAR", "output": acc
+                        }));
+                        channels.push(json!({
+                            "sampler": s_idx,
+                            "target": { "node": target_node, "path": "rotation" }
+                        }));
+                    }
+                    if let Some(trans) = per_bone_t.get(&bid) {
+                        let bv = push_view(
+                            &mut bin,
+                            &mut buffer_views,
+                            bytemuck::cast_slice(trans),
+                            None,
+                        );
+                        let acc = accessors.len();
+                        accessors.push(json!({
+                            "bufferView": bv, "componentType": 5126,
+                            "count": trans.len(), "type": "VEC3"
+                        }));
+                        let s_idx = samplers.len();
+                        samplers.push(json!({
+                            "input": time_acc, "interpolation": "LINEAR", "output": acc
+                        }));
+                        channels.push(json!({
+                            "sampler": s_idx,
+                            "target": { "node": target_node, "path": "translation" }
+                        }));
+                    }
+                    if let Some(scales) = per_bone_s.get(&bid) {
+                        let bv = push_view(
+                            &mut bin,
+                            &mut buffer_views,
+                            bytemuck::cast_slice(scales),
+                            None,
+                        );
+                        let acc = accessors.len();
+                        accessors.push(json!({
+                            "bufferView": bv, "componentType": 5126,
+                            "count": scales.len(), "type": "VEC3"
+                        }));
+                        let s_idx = samplers.len();
+                        samplers.push(json!({
+                            "input": time_acc, "interpolation": "LINEAR", "output": acc
+                        }));
+                        channels.push(json!({
+                            "sampler": s_idx,
+                            "target": { "node": target_node, "path": "scale" }
+                        }));
+                    }
+                }
+            }
+
             // Morph weight tracks: one channel per animated mesh node. The
             // output holds the FULL weight array per keyframe (all targets,
             // missing tracks read as their sampled value or 0.0), matching
@@ -817,13 +1024,55 @@ pub fn export_glb_bytes(
                 }));
             }
 
-            // Export per-node visibility tracks as STEP-interpolated scale [0,0,0] / [1,1,1].
+            // Determine nodes that combine multiple TRS/visibility track types so we emit at most
+            // one glTF 2.0 channel per `(node, path)` (glTF 2.0 §3.7.3.1 forbids duplicates).
+            let vis_nodes: std::collections::BTreeSet<tessel_core::NodeId> = clip
+                .visibility_tracks
+                .iter()
+                .filter(|t| !t.keys.is_empty())
+                .map(|t| t.node)
+                .collect();
+            let ps_nodes: std::collections::BTreeSet<tessel_core::NodeId> = clip
+                .parent_switch_tracks
+                .iter()
+                .filter(|t| !t.keys.is_empty())
+                .map(|t| t.node)
+                .collect();
+            let nt_nodes: std::collections::BTreeSet<tessel_core::NodeId> = clip
+                .node_transform_tracks
+                .iter()
+                .filter(|t| !t.keyframes.is_empty())
+                .map(|t| t.node)
+                .collect();
+            let combined_nodes: std::collections::BTreeSet<tessel_core::NodeId> = vis_nodes
+                .iter()
+                .chain(ps_nodes.iter())
+                .chain(nt_nodes.iter())
+                .copied()
+                .filter(|nid| {
+                    let count = usize::from(vis_nodes.contains(nid))
+                        + usize::from(ps_nodes.contains(nid))
+                        + usize::from(nt_nodes.contains(nid));
+                    count >= 2
+                })
+                .collect();
+
+            // Export standalone per-node visibility tracks as STEP-interpolated scale [0,0,0] / base_scale.
             for vis_track in &clip.visibility_tracks {
-                if vis_track.keys.is_empty() {
+                if vis_track.keys.is_empty() || combined_nodes.contains(&vis_track.node) {
                     continue;
                 }
-                let Some(pos) = morphed_order.iter().position(|id| *id == vis_track.node) else {
+                let Some(&target_gltf_node) = scene_node_to_gltf.get(&vis_track.node) else {
                     continue;
+                };
+                let base_scale = if group_to_gltf.contains_key(&vis_track.node) {
+                    scene
+                        .nodes
+                        .get(&vis_track.node)
+                        .map(|n| n.transform.scale)
+                        .unwrap_or(Vec3::ONE)
+                } else {
+                    Vec3::ONE
                 };
                 let times: Vec<f32> = vis_track.keys.iter().map(|k| k.time_secs).collect();
                 let scales: Vec<[f32; 3]> = vis_track
@@ -831,7 +1080,7 @@ pub fn export_glb_bytes(
                     .iter()
                     .map(|k| {
                         if k.visible {
-                            [1.0, 1.0, 1.0]
+                            base_scale.to_array()
                         } else {
                             [0.0, 0.0, 0.0]
                         }
@@ -875,12 +1124,16 @@ pub fn export_glb_bytes(
                 }));
                 channels.push(json!({
                     "sampler": sampler_idx,
-                    "target": { "node": morph_base_node + pos, "path": "scale" }
+                    "target": { "node": target_gltf_node, "path": "scale" }
                 }));
             }
 
-            // Export per-node dynamic parent-switch tracks as standard glTF 2.0 TRS channels.
-            if !clip.parent_switch_tracks.is_empty() {
+            // Export standalone per-node dynamic parent-switch tracks as standard glTF 2.0 TRS channels.
+            if clip
+                .parent_switch_tracks
+                .iter()
+                .any(|t| !t.keys.is_empty() && !combined_nodes.contains(&t.node))
+            {
                 let rest_mats = rig.world_rest_matrices();
                 let duration = if clip.duration_secs.is_finite() {
                     clip.duration_secs.clamp(0.05, 600.0)
@@ -892,14 +1145,18 @@ pub fn export_glb_bytes(
                 sim.clip_layers.clear();
                 sim.active_animation = clip_idx;
                 for ps_track in &clip.parent_switch_tracks {
-                    if ps_track.keys.is_empty() {
+                    if ps_track.keys.is_empty() || combined_nodes.contains(&ps_track.node) {
                         continue;
                     }
-                    let Some(pos) = morphed_order.iter().position(|id| *id == ps_track.node) else {
+                    let Some(&target_gltf_node) = scene_node_to_gltf.get(&ps_track.node) else {
                         continue;
                     };
                     let base_mat = scene.node_rest_world_matrix(ps_track.node);
-                    let base_inv = base_mat.inverse();
+                    let base_inv = if base_mat.determinant().abs() > 1e-8 {
+                        base_mat.inverse()
+                    } else {
+                        glam::Mat4::IDENTITY
+                    };
                     let mut times = Vec::with_capacity(steps + 1);
                     let mut trans_out: Vec<[f32; 3]> = Vec::with_capacity(steps + 1);
                     let mut rot_out: Vec<[f32; 4]> = Vec::with_capacity(steps + 1);
@@ -909,11 +1166,7 @@ pub fn export_glb_bytes(
                         } else {
                             (step as f32 / steps as f32) * duration
                         };
-                        sim.playback_time = if step == steps {
-                            (duration - 1e-4).max(0.0)
-                        } else {
-                            t
-                        };
+                        sim.playback_time = t;
                         sim.apply_active_animation();
                         let world_mats = sim.world_pose_matrices();
                         let sampled = sim
@@ -929,10 +1182,10 @@ pub fn export_glb_bytes(
                                 &rest_mats,
                             );
                         let delta_mat = world_override * base_inv;
-                        let (_, r, tr) = delta_mat.to_scale_rotation_translation();
+                        let (_, r, tr) = tessel_core::safe_decompose_trs(delta_mat);
                         times.push(t);
                         trans_out.push((tr * scale).to_array());
-                        rot_out.push(r.normalize().to_array());
+                        rot_out.push(tessel_core::safe_quat_normalize(r).to_array());
                     }
                     let min_t = times.iter().copied().fold(f32::INFINITY, f32::min);
                     let max_t = times.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -972,7 +1225,7 @@ pub fn export_glb_bytes(
                     }));
                     channels.push(json!({
                         "sampler": t_sampler,
-                        "target": { "node": morph_base_node + pos, "path": "translation" }
+                        "target": { "node": target_gltf_node, "path": "translation" }
                     }));
                     let r_bv = push_view(
                         &mut bin,
@@ -995,14 +1248,14 @@ pub fn export_glb_bytes(
                     }));
                     channels.push(json!({
                         "sampler": r_sampler,
-                        "target": { "node": morph_base_node + pos, "path": "rotation" }
+                        "target": { "node": target_gltf_node, "path": "rotation" }
                     }));
                 }
             }
 
-            // Export per-node local TRS tracks (`node_transform_tracks`) as standard glTF 2.0 TRS channels.
+            // Export standalone per-node local TRS tracks (`node_transform_tracks`).
             for nt_track in &clip.node_transform_tracks {
-                if nt_track.keyframes.is_empty() {
+                if nt_track.keyframes.is_empty() || combined_nodes.contains(&nt_track.node) {
                     continue;
                 }
                 let Some(&target_gltf_node) = scene_node_to_gltf.get(&nt_track.node) else {
@@ -1102,9 +1355,10 @@ pub fn export_glb_bytes(
                 let raw_rots: Vec<[f32; 4]> = nt_indices
                     .iter()
                     .map(|&idx| {
-                        (base_tr.rotation * nt_track.keyframes[idx].rotation)
-                            .normalize()
-                            .to_array()
+                        tessel_core::safe_quat_normalize(
+                            base_tr.rotation * nt_track.keyframes[idx].rotation,
+                        )
+                        .to_array()
                     })
                     .collect();
                 let rot_out: Vec<[f32; 4]> = if is_nt_cubic {
@@ -1171,12 +1425,218 @@ pub fn export_glb_bytes(
                 }));
             }
 
+            // Unified composite channel export for nodes combining >=2 of visibility / parent-switch /
+            // node-transform tracks so every `(node, path)` target is strictly unique per animation.
+            if !combined_nodes.is_empty() {
+                let rest_mats = rig.world_rest_matrices();
+                let duration = if clip.duration_secs.is_finite() {
+                    clip.duration_secs.clamp(0.05, 600.0)
+                } else {
+                    1.0
+                };
+                let steps = ((duration * 24.0).round() as usize).clamp(1, 2048);
+                let mut sim = rig.clone();
+                sim.clip_layers.clear();
+                sim.active_animation = clip_idx;
+
+                for &nid in &combined_nodes {
+                    let Some(&target_gltf_node) = scene_node_to_gltf.get(&nid) else {
+                        continue;
+                    };
+                    let has_vis = vis_nodes.contains(&nid);
+                    let has_ps = ps_nodes.contains(&nid);
+                    let has_nt = nt_nodes.contains(&nid);
+                    let base_tr = scene
+                        .nodes
+                        .get(&nid)
+                        .map(|n| n.transform)
+                        .unwrap_or_default();
+                    let base_mat = scene.node_rest_world_matrix(nid);
+                    let base_inv = if base_mat.determinant().abs() > 1e-8 {
+                        base_mat.inverse()
+                    } else {
+                        glam::Mat4::IDENTITY
+                    };
+                    let mut times: Vec<f32> = (0..=steps)
+                        .map(|s| {
+                            if s == steps {
+                                duration
+                            } else {
+                                (s as f32 / steps as f32) * duration
+                            }
+                        })
+                        .collect();
+                    if let Some(vt) = clip.visibility_tracks.iter().find(|t| t.node == nid) {
+                        for k in &vt.keys {
+                            if k.time_secs.is_finite() {
+                                times.push(k.time_secs.clamp(0.0, duration));
+                            }
+                        }
+                    }
+                    if let Some(nt) = clip.node_transform_tracks.iter().find(|t| t.node == nid) {
+                        for k in &nt.keyframes {
+                            if k.time_secs.is_finite() {
+                                times.push(k.time_secs.clamp(0.0, duration));
+                            }
+                        }
+                    }
+                    times.sort_by(f32::total_cmp);
+                    times.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
+
+                    let mut trans_out: Vec<[f32; 3]> = Vec::with_capacity(times.len());
+                    let mut rot_out: Vec<[f32; 4]> = Vec::with_capacity(times.len());
+                    let mut scale_out: Vec<[f32; 3]> = Vec::with_capacity(times.len());
+
+                    for &t in &times {
+                        sim.playback_time = t;
+                        sim.apply_active_animation();
+                        let nt_kf = sim.node_transform_overrides.get(&nid).copied();
+                        let (tr_vec, rot_q, mut scl_vec) = if has_ps {
+                            let world_mats = sim.world_pose_matrices();
+                            let sampled = sim.node_parent_overrides.get(&nid).copied();
+                            if let Some(ps_key) = sampled {
+                                let world_override =
+                                    tessel_core::CharacterRig::compute_node_override_matrix(
+                                        ps_key,
+                                        base_mat,
+                                        &world_mats,
+                                        &rest_mats,
+                                    );
+                                let delta_mat = world_override * base_inv;
+                                let (_, r, tr) = tessel_core::safe_decompose_trs(delta_mat);
+                                let s = nt_kf
+                                    .map(|kf| base_tr.scale * kf.scale)
+                                    .unwrap_or(Vec3::ONE);
+                                (tr * scale, tessel_core::safe_quat_normalize(r), s)
+                            } else {
+                                (Vec3::ZERO, glam::Quat::IDENTITY, Vec3::ONE)
+                            }
+                        } else if let Some(kf) = nt_kf {
+                            (
+                                (base_tr.translation + kf.translation) * scale,
+                                tessel_core::safe_quat_normalize(base_tr.rotation * kf.rotation),
+                                base_tr.scale * kf.scale,
+                            )
+                        } else {
+                            (
+                                base_tr.translation * scale,
+                                tessel_core::safe_quat_normalize(base_tr.rotation),
+                                base_tr.scale,
+                            )
+                        };
+                        if has_vis && sim.node_visibility.get(&nid).copied() == Some(false) {
+                            scl_vec = Vec3::ZERO;
+                        }
+                        trans_out.push(tr_vec.to_array());
+                        rot_out.push(rot_q.to_array());
+                        scale_out.push(scl_vec.to_array());
+                    }
+
+                    let min_t = times.iter().copied().fold(f32::INFINITY, f32::min);
+                    let max_t = times.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let time_bv = push_view(
+                        &mut bin,
+                        &mut buffer_views,
+                        bytemuck::cast_slice(&times),
+                        None,
+                    );
+                    let time_acc = accessors.len();
+                    accessors.push(json!({
+                        "bufferView": time_bv,
+                        "componentType": 5126,
+                        "count": times.len(),
+                        "type": "SCALAR",
+                        "min": [min_t],
+                        "max": [max_t]
+                    }));
+                    if has_ps || has_nt {
+                        let t_bv = push_view(
+                            &mut bin,
+                            &mut buffer_views,
+                            bytemuck::cast_slice(&trans_out),
+                            None,
+                        );
+                        let t_acc = accessors.len();
+                        accessors.push(json!({
+                            "bufferView": t_bv, "componentType": 5126,
+                            "count": trans_out.len(), "type": "VEC3"
+                        }));
+                        let t_sampler = samplers.len();
+                        samplers.push(json!({
+                            "input": time_acc, "interpolation": "LINEAR", "output": t_acc
+                        }));
+                        channels.push(json!({
+                            "sampler": t_sampler,
+                            "target": { "node": target_gltf_node, "path": "translation" }
+                        }));
+
+                        let r_bv = push_view(
+                            &mut bin,
+                            &mut buffer_views,
+                            bytemuck::cast_slice(&rot_out),
+                            None,
+                        );
+                        let r_acc = accessors.len();
+                        accessors.push(json!({
+                            "bufferView": r_bv, "componentType": 5126,
+                            "count": rot_out.len(), "type": "VEC4"
+                        }));
+                        let r_sampler = samplers.len();
+                        samplers.push(json!({
+                            "input": time_acc, "interpolation": "LINEAR", "output": r_acc
+                        }));
+                        channels.push(json!({
+                            "sampler": r_sampler,
+                            "target": { "node": target_gltf_node, "path": "rotation" }
+                        }));
+                    }
+                    if has_vis || has_nt {
+                        let s_bv = push_view(
+                            &mut bin,
+                            &mut buffer_views,
+                            bytemuck::cast_slice(&scale_out),
+                            None,
+                        );
+                        let s_acc = accessors.len();
+                        accessors.push(json!({
+                            "bufferView": s_bv, "componentType": 5126,
+                            "count": scale_out.len(), "type": "VEC3"
+                        }));
+                        let s_sampler = samplers.len();
+                        samplers.push(json!({
+                            "input": time_acc,
+                            "interpolation": if has_vis && !has_nt { "STEP" } else { "LINEAR" },
+                            "output": s_acc
+                        }));
+                        channels.push(json!({
+                            "sampler": s_sampler,
+                            "target": { "node": target_gltf_node, "path": "scale" }
+                        }));
+                    }
+                }
+            }
+
             if !channels.is_empty() {
-                animations.push(json!({
+                let mut anim_json = json!({
                     "name": clip.name,
                     "samplers": samplers,
                     "channels": channels
-                }));
+                });
+                if !clip.events.is_empty() {
+                    let events_json: Vec<Value> = clip
+                        .events
+                        .iter()
+                        .map(|ev| {
+                            json!({
+                                "time_secs": ev.time_secs,
+                                "name": ev.name,
+                                "payload": ev.payload
+                            })
+                        })
+                        .collect();
+                    anim_json["extras"] = json!({ "events": events_json });
+                }
+                animations.push(anim_json);
             }
         }
     }
@@ -1296,7 +1756,8 @@ pub fn export_glb_bytes(
         let mut t_pos = Vec::with_capacity(tri.vertices.len());
         let mut t_norm = Vec::with_capacity(tri.vertices.len());
         let mut t_uv = Vec::with_capacity(tri.vertices.len());
-        let need_uv1 = lp_mesh.ao_map.is_some() && lp_mesh.texture.is_none();
+        let need_uv1 =
+            (lp_mesh.ao_map.is_some() || lp_mesh.normal_map.is_some()) && lp_mesh.texture.is_none();
         let mut t_uv1 = if need_uv1 {
             Vec::with_capacity(tri.vertices.len())
         } else {
@@ -1507,7 +1968,11 @@ pub fn export_glb_bytes(
                 mat_json["extensions"] = Value::Object(exts);
             }
             if let Some(n_tex_idx) = norm_tex_idx {
-                mat_json["normalTexture"] = json!({ "index": n_tex_idx });
+                mat_json["normalTexture"] = if need_uv1 {
+                    json!({ "index": n_tex_idx, "texCoord": 1 })
+                } else {
+                    json!({ "index": n_tex_idx })
+                };
             }
             if let Some((a_tex_idx, tex_coord)) = ao_tex_info {
                 mat_json["occlusionTexture"] = if tex_coord > 0 {
@@ -1634,7 +2099,7 @@ pub fn export_glb_bytes(
                 let mut deltas = vec![[0.0f32; 3]; tri.vertices.len()];
                 for (corner, src) in tri.source_indices.iter().enumerate() {
                     if let Some(d) = morph.deltas.get(src) {
-                        deltas[corner] = (d * scale).to_array();
+                        deltas[corner] = (node_mat.transform_vector3(*d) * scale).to_array();
                     }
                 }
                 let d_bv = push_view(
@@ -1653,7 +2118,13 @@ pub fn export_glb_bytes(
                     let mut n_deltas = vec![[0.0f32; 3]; tri.vertices.len()];
                     for (corner, src) in tri.source_indices.iter().enumerate() {
                         if let Some(nd) = morph.normal_deltas.get(src) {
-                            n_deltas[corner] = nd.to_array();
+                            let base_n = Vec3::from_array(tri.vertices[corner].normal);
+                            let base_world =
+                                normal_mat.transform_vector3(base_n).normalize_or_zero();
+                            let morphed_world = normal_mat
+                                .transform_vector3(base_n + *nd)
+                                .normalize_or_zero();
+                            n_deltas[corner] = (morphed_world - base_world).to_array();
                         }
                     }
                     let nd_bv = push_view(

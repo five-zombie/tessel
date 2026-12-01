@@ -39,11 +39,14 @@ pub use pipeline::{
 pub use ribbon::{
     build_ribbon_visibility_track, generate_ribbon_mesh, sample_trajectory_points, RibbonParams,
 };
-pub use sculpt::{apply_sculpt_stroke, SculptBrushKind, SculptStrokeParams};
+pub use sculpt::{apply_sculpt_stroke, SculptBrushKind, SculptFalloff, SculptStrokeParams};
 pub use smart_material::{
     generate_smart_material_texture, SmartMaterialOutput, SmartMaterialParams,
 };
-pub use texture::{box_atlas_uv, MeshTexture, UvProjection, DEFAULT_MESH_TEX_SIZE};
+pub use texture::{
+    box_atlas_uv, with_mesh_tex_decode_budget, MeshTexture, UvProjection, DEFAULT_MESH_TEX_SIZE,
+    MAX_MESH_TEX_SIZE,
+};
 pub use uv_seam::{
     canonical_edge, normalize_texel_density, unwrap_with_uv_seams, TexelDensityReport,
 };

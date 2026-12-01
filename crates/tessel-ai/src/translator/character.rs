@@ -43,6 +43,17 @@ pub(super) fn execute(
                 ));
             }
             let activate = parse_opt_bool_default(args, "activate", true)?;
+            let overwrite = parse_opt_bool_default(args, "overwrite", false)?;
+            if !overwrite
+                && scene
+                    .character_rig
+                    .as_ref()
+                    .is_some_and(|r| r.animations.iter().any(|c| c.name == name))
+            {
+                return Err(AiError::InvalidArguments(format!(
+                    "animation clip '{name}' already exists; pass overwrite=true to replace it"
+                )));
+            }
             if scene.character_rig.is_none() {
                 history.execute(
                     scene,
@@ -55,41 +66,38 @@ pub(super) fn execute(
                 let clip = tessel_core::AnimationClip::new_empty(name.clone(), duration_secs);
                 history.execute(scene, Command::UpsertAnimationClip { clip, activate })?;
             }
-            let clip_index = scene
+            let (clip_index, stored_duration) = scene
                 .character_rig
                 .as_ref()
-                .and_then(|r| r.animations.iter().position(|c| c.name == name))
-                .unwrap_or(0);
+                .and_then(|r| {
+                    r.animations
+                        .iter()
+                        .enumerate()
+                        .find(|(_, c)| c.name == name)
+                        .map(|(i, c)| (i, c.duration_secs))
+                })
+                .unwrap_or((0, duration_secs));
             Ok(json!({
                 "ok": true,
                 "clip_index": clip_index,
                 "name": name,
-                "duration_secs": duration_secs
+                "duration_secs": stored_duration
             }))
         }
         "character_update_clip" => {
-            let rig = scene
-                .character_rig
-                .as_ref()
-                .ok_or_else(|| AiError::InvalidArguments("no character rig applied".into()))?;
-            let clip_index = if let Some(idx) = args.get("clip_index").and_then(Value::as_u64) {
-                usize::try_from(idx)
-                    .map_err(|_| AiError::InvalidArguments("clip_index overflow".into()))?
-            } else if let Some(name) = args.get("clip_name").and_then(Value::as_str) {
-                rig.animations
-                    .iter()
-                    .position(|c| c.name == name)
-                    .ok_or_else(|| AiError::InvalidArguments(format!("clip '{name}' not found")))?
-            } else {
-                rig.active_animation
-            };
-            let name = args
-                .get("name")
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            let duration_secs = match args.get("duration_secs") {
+            let clip_index = resolve_clip_index_readonly(args, scene)?;
+            let name = match parse_opt_str(args, "name")? {
                 None => None,
+                Some(s) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        return Err(AiError::InvalidArguments("'name' must not be empty".into()));
+                    }
+                    Some(trimmed.to_string())
+                }
+            };
+            let duration_secs = match args.get("duration_secs") {
+                None | Some(Value::Null) => None,
                 Some(v) => {
                     let d = v.as_f64().ok_or_else(|| {
                         AiError::InvalidArguments("'duration_secs' must be a number".into())
@@ -128,19 +136,29 @@ pub(super) fn execute(
         }
         "character_create_bone_grid" => {
             let mut spec = tessel_core::BoneGridSpec::default();
-            if let Some(p) = args.get("prefix").and_then(Value::as_str) {
-                spec.prefix = p.to_string();
+            if let Some(p) = parse_opt_str(args, "prefix")? {
+                let trimmed = p.trim();
+                spec.prefix = if trimmed.is_empty() {
+                    "Cloth".to_string()
+                } else {
+                    trimmed.to_string()
+                };
             }
-            spec.cols = parse_opt_usize(args, "cols", spec.cols)?.clamp(2, 16);
-            spec.rows = parse_opt_usize(args, "rows", spec.rows)?.clamp(2, 16);
+            spec.cols = parse_opt_usize(args, "cols", spec.cols)?;
+            spec.rows = parse_opt_usize(args, "rows", spec.rows)?;
+            if !(2..=16).contains(&spec.cols) || !(2..=16).contains(&spec.rows) {
+                return Err(AiError::InvalidArguments(
+                    "'cols' and 'rows' must be in 2..=16".into(),
+                ));
+            }
             if let Some(v) = parse_opt_vec3(args, "origin")? {
                 spec.origin = v;
             }
             spec.width = parse_opt_f32_finite(args, "width", spec.width)?;
             spec.height = parse_opt_f32_finite(args, "height", spec.height)?;
-            if spec.width <= 0.0 || spec.height <= 0.0 {
+            if spec.width < 0.01 || spec.height < 0.01 {
                 return Err(AiError::InvalidArguments(
-                    "'width' and 'height' must be > 0".into(),
+                    "'width' and 'height' must be >= 0.01".into(),
                 ));
             }
             if let Some(v) = parse_opt_vec3(args, "axis_u")? {
@@ -149,6 +167,7 @@ pub(super) fn execute(
             if let Some(v) = parse_opt_vec3(args, "axis_v")? {
                 spec.axis_v = v;
             }
+            spec.pin_top_row = parse_opt_bool_default(args, "pin_top_row", spec.pin_top_row)?;
             if let Some(raw_pb) = args.get("parent_bone").filter(|v| !v.is_null()) {
                 let pb = raw_pb
                     .as_u64()
@@ -162,19 +181,21 @@ pub(super) fn execute(
             }
             let bind_node = match args.get("bind_node") {
                 None | Some(Value::Null) => None,
-                Some(v) => Some(NodeId(v.as_u64().ok_or_else(|| {
-                    AiError::InvalidArguments("'bind_node' must be a valid node id".into())
+                Some(v) => Some(NodeId(v.as_u64().filter(|&n| n >= 1).ok_or_else(|| {
+                    AiError::InvalidArguments("'bind_node' must be a positive node id".into())
                 })?)),
             };
             let cols = spec.cols;
             let rows = spec.rows;
             let prefix = spec.prefix.clone();
+            let pin_top_row = spec.pin_top_row;
             history.execute(scene, Command::CreateBoneGrid { spec, bind_node })?;
             Ok(json!({
                 "ok": true,
                 "prefix": prefix,
                 "cols": cols,
                 "rows": rows,
+                "pin_top_row": pin_top_row,
                 "bone_count": cols * rows
             }))
         }
@@ -183,30 +204,82 @@ pub(super) fn execute(
                 .get("bone_prefix")
                 .and_then(Value::as_str)
                 .ok_or_else(|| AiError::InvalidArguments("missing 'bone_prefix'".into()))?
+                .trim()
                 .to_string();
             let mut params = tessel_core::ClothWindParams::default();
-            if let Some(cn) = args.get("clip_name").and_then(Value::as_str) {
-                params.clip_name = cn.to_string();
+            if let Some(cn) = parse_opt_str(args, "clip_name")? {
+                let trimmed = cn.trim();
+                params.clip_name = if trimmed.is_empty() {
+                    "ClothWind".to_string()
+                } else {
+                    trimmed.to_string()
+                };
             }
             if let Some(v) = parse_opt_vec3(args, "wind_dir")? {
                 params.wind_dir = v;
             }
             params.wind_strength =
                 parse_opt_f32_finite(args, "wind_strength", params.wind_strength)?;
+            if !(-50.0..=50.0).contains(&params.wind_strength) {
+                return Err(AiError::InvalidArguments(
+                    "'wind_strength' must be in -50.0..=50.0".into(),
+                ));
+            }
             params.gravity = parse_opt_f32_finite(args, "gravity", params.gravity)?;
+            if !(-50.0..=50.0).contains(&params.gravity) {
+                return Err(AiError::InvalidArguments(
+                    "'gravity' must be in -50.0..=50.0".into(),
+                ));
+            }
             params.turbulence = parse_opt_f32_finite(args, "turbulence", params.turbulence)?;
+            if !(0.0..=50.0).contains(&params.turbulence) {
+                return Err(AiError::InvalidArguments(
+                    "'turbulence' must be in 0.0..=50.0".into(),
+                ));
+            }
             params.phase_offset = parse_opt_f32_finite(args, "phase_offset", params.phase_offset)?;
+            params.stiffness = parse_opt_f32_finite(args, "stiffness", params.stiffness)?;
+            if !(0.0..=1.0).contains(&params.stiffness) {
+                return Err(AiError::InvalidArguments(
+                    "'stiffness' must be in 0.0..=1.0".into(),
+                ));
+            }
+            params.wave_freq = parse_opt_f32_finite(args, "wave_freq", params.wave_freq)?;
+            if !(0.1..=10.0).contains(&params.wave_freq) {
+                return Err(AiError::InvalidArguments(
+                    "'wave_freq' must be in 0.1..=10.0".into(),
+                ));
+            }
+            params.flutter = parse_opt_f32_finite(args, "flutter", params.flutter)?;
+            if !(0.0..=4.0).contains(&params.flutter) {
+                return Err(AiError::InvalidArguments(
+                    "'flutter' must be in 0.0..=4.0".into(),
+                ));
+            }
+            params.ik_iterations = parse_opt_u32(args, "ik_iterations", params.ik_iterations)?;
+            if !(1..=64).contains(&params.ik_iterations) {
+                return Err(AiError::InvalidArguments(
+                    "'ik_iterations' must be in 1..=64".into(),
+                ));
+            }
+            params.ik_tolerance = parse_opt_f32_finite(args, "ik_tolerance", params.ik_tolerance)?;
+            if !(1e-4..=1.0).contains(&params.ik_tolerance) {
+                return Err(AiError::InvalidArguments(
+                    "'ik_tolerance' must be in 0.0001..=1.0".into(),
+                ));
+            }
+            params.interpolation = parse_interpolation_strict(args)?;
             params.duration_secs =
                 parse_opt_f32_finite(args, "duration_secs", params.duration_secs)?;
-            if !(0.05..=600.0).contains(&params.duration_secs) {
+            if !(0.1..=120.0).contains(&params.duration_secs) {
                 return Err(AiError::InvalidArguments(
-                    "'duration_secs' must be in 0.05..=600.0".into(),
+                    "'duration_secs' must be in 0.1..=120.0".into(),
                 ));
             }
             params.fps = parse_opt_f32_finite(args, "fps", params.fps)?;
-            if !(1.0..=120.0).contains(&params.fps) {
+            if !(1.0..=60.0).contains(&params.fps) {
                 return Err(AiError::InvalidArguments(
-                    "'fps' must be in 1.0..=120.0".into(),
+                    "'fps' must be in 1.0..=60.0".into(),
                 ));
             }
             let clip_name = params.clip_name.clone();
@@ -220,12 +293,7 @@ pub(super) fn execute(
             Ok(json!({ "ok": true, "clip_name": clip_name }))
         }
         "character_stick_gizmo_pose" => {
-            let bone_id = BoneId(
-                args.get("bone_id")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| AiError::InvalidArguments("missing 'bone_id'".into()))?
-                    as u32,
-            );
+            let bone_id = parse_bone_id(args, "bone_id")?;
             let mode_str = args
                 .get("mode")
                 .and_then(Value::as_str)
@@ -245,18 +313,36 @@ pub(super) fn execute(
             let angle_deg = args
                 .get("angle_deg")
                 .and_then(Value::as_f64)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'angle_deg'".into()))?
-                as f32;
-            let chain_len = args.get("chain_len").and_then(Value::as_u64).unwrap_or(3) as usize;
-            let snap_deg = args.get("snap_deg").and_then(Value::as_f64).unwrap_or(0.0) as f32;
-            let mirror_lr = args
-                .get("mirror_lr")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let axis_lock = args
-                .get("axis_lock")
-                .and_then(Value::as_u64)
-                .map(|v| v as u8);
+                .map(|v| v as f32)
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| {
+                    AiError::InvalidArguments("missing finite numeric 'angle_deg'".into())
+                })?;
+            let chain_len = parse_opt_usize(args, "chain_len", 3)?;
+            if !(1..=32).contains(&chain_len) {
+                return Err(AiError::InvalidArguments(
+                    "'chain_len' must be in 1..=32".into(),
+                ));
+            }
+            let snap_deg = parse_opt_f32_finite(args, "snap_deg", 0.0)?;
+            if snap_deg < 0.0 {
+                return Err(AiError::InvalidArguments(
+                    "'snap_deg' must be >= 0.0".into(),
+                ));
+            }
+            let mirror_lr = parse_opt_bool_default(args, "mirror_lr", false)?;
+            let axis_lock = match args.get("axis_lock") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let raw = v.as_u64().ok_or_else(|| {
+                        AiError::InvalidArguments("'axis_lock' must be an integer 0..=2".into())
+                    })?;
+                    let axis = u8::try_from(raw).ok().filter(|&a| a <= 2).ok_or_else(|| {
+                        AiError::InvalidArguments("'axis_lock' must be 0, 1, or 2".into())
+                    })?;
+                    Some(axis)
+                }
+            };
             let params = tessel_core::StickGizmoParams {
                 bone_id,
                 mode,
@@ -270,20 +356,10 @@ pub(super) fn execute(
             Ok(json!({ "ok": true, "bone_id": bone_id.0, "mode": mode }))
         }
         "character_apply_biped_rig" => {
-            let preset = args
-                .get("preset")
-                .and_then(Value::as_str)
-                .unwrap_or("starter");
-            let append = args.get("append").and_then(Value::as_bool).unwrap_or(false);
-            let include_default_clips = match args.get("include_default_clips") {
-                None | Some(Value::Null) => true,
-                Some(Value::Bool(b)) => *b,
-                Some(_) => {
-                    return Err(AiError::InvalidArguments(
-                        "'include_default_clips' must be a boolean".into(),
-                    ));
-                }
-            };
+            let preset = parse_opt_str(args, "preset")?.unwrap_or("starter");
+            let append = parse_opt_bool_default(args, "append", false)?;
+            let include_default_clips =
+                parse_opt_bool_default(args, "include_default_clips", true)?;
             if append {
                 let template = match preset {
                     "starter" => tessel_core::CharacterRig::biped_template(),
@@ -294,24 +370,21 @@ pub(super) fn execute(
                         )));
                     }
                 };
-                let prefix = args.get("prefix").and_then(Value::as_str).unwrap_or("P2_");
+                let prefix = parse_opt_str(args, "prefix")?.unwrap_or("P2_");
                 let offset = parse_opt_vec3(args, "offset")?.unwrap_or(glam::Vec3::ZERO);
-                let yaw_deg = args.get("yaw_deg").and_then(Value::as_f64).unwrap_or(0.0) as f32;
-                if !yaw_deg.is_finite() {
-                    return Err(AiError::InvalidArguments("'yaw_deg' must be finite".into()));
-                }
+                let yaw_deg = parse_opt_f32_finite(args, "yaw_deg", 0.0)?;
                 let yaw_q = glam::Quat::from_rotation_y(yaw_deg.to_radians());
 
                 let mut cmds = Vec::with_capacity(template.bones.len() + 4);
                 let base_rig_clips: Vec<String>;
                 let base_id = if let Some(rig) = scene.character_rig.as_ref() {
                     base_rig_clips = rig.animations.iter().map(|c| c.name.clone()).collect();
-                    rig.bones
-                        .iter()
-                        .map(|b| b.id.0)
-                        .max()
-                        .map(|m| m + 1)
-                        .unwrap_or(0)
+                    match rig.bones.iter().map(|b| b.id.0).max() {
+                        Some(m) => m.checked_add(1).ok_or_else(|| {
+                            AiError::InvalidArguments("bone id space exhausted".into())
+                        })?,
+                        None => 0,
+                    }
                 } else {
                     let (base_tmpl, base_cmd) = match preset {
                         "starter" => (
@@ -336,19 +409,22 @@ pub(super) fn execute(
                             .map(|c| c.name.clone())
                             .collect();
                     }
-                    base_tmpl
-                        .bones
-                        .iter()
-                        .map(|b| b.id.0)
-                        .max()
-                        .map(|m| m + 1)
-                        .unwrap_or(0)
+                    match base_tmpl.bones.iter().map(|b| b.id.0).max() {
+                        Some(m) => m.checked_add(1).ok_or_else(|| {
+                            AiError::InvalidArguments("bone id space exhausted".into())
+                        })?,
+                        None => 0,
+                    }
                 };
                 let mut id_map = std::collections::BTreeMap::new();
                 let mut bone_ids_json = serde_json::Map::new();
                 let mut appended_root: Option<BoneId> = None;
                 for (i, b) in template.bones.iter().enumerate() {
-                    let new_id = BoneId(base_id + i as u32);
+                    let offset_u32 = u32::try_from(i)
+                        .map_err(|_| AiError::InvalidArguments("bone id space exhausted".into()))?;
+                    let new_id = BoneId(base_id.checked_add(offset_u32).ok_or_else(|| {
+                        AiError::InvalidArguments("bone id space exhausted".into())
+                    })?);
                     id_map.insert(b.id, new_id);
                     let new_parent = b.parent.and_then(|p| id_map.get(&p).copied());
                     let pos = if new_parent.is_none() {
@@ -558,13 +634,18 @@ pub(super) fn execute(
                 .and_then(Value::as_u64)
                 .ok_or_else(|| AiError::InvalidArguments("missing 'node_id'".into()))?;
             let node_id = NodeId(raw_node);
-            let bone_id = match args.get("bone_id").and_then(Value::as_u64) {
-                Some(raw) => {
+            let bone_id = match args.get("bone_id") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let raw = v.as_u64().ok_or_else(|| {
+                        AiError::InvalidArguments(
+                            "'bone_id' must be a non-negative integer or null".into(),
+                        )
+                    })?;
                     Some(BoneId(u32::try_from(raw).map_err(|_| {
                         AiError::InvalidArguments("bone_id overflow".into())
                     })?))
                 }
-                None => None,
             };
             history.execute(scene, Command::BindNodeToBone { node_id, bone_id })?;
             Ok(json!({
@@ -637,7 +718,7 @@ pub(super) fn execute(
                 u32::try_from(raw_id)
                     .map_err(|_| AiError::InvalidArguments("bone_id overflow".into()))?,
             );
-            let has_rot = args.get("rotation_deg").is_some();
+            let has_rot = args.get("rotation_deg").is_some_and(|v| !v.is_null());
             let trans_delta = parse_opt_vec3(args, "translation")?;
             if !has_rot && trans_delta.is_none() {
                 return Err(AiError::InvalidArguments(
@@ -666,7 +747,9 @@ pub(super) fn execute(
                 let mut preview_rig = rig.clone();
                 if let Some(b) = preview_rig.bones.iter_mut().find(|b| b.id == bone_id) {
                     if let Some(delta) = rot_delta {
-                        b.pose_local.rotation = b.rest_local.rotation * delta;
+                        b.pose_local.rotation = b.clamp_rotation_quat(
+                            tessel_core::safe_quat_normalize(b.rest_local.rotation * delta),
+                        );
                     }
                     if let Some(td) = trans_delta {
                         b.pose_local.translation = b.rest_local.translation + td;
@@ -730,52 +813,87 @@ pub(super) fn execute(
             Ok(json!({ "ok": true, "bone_id": bone_id.0 }))
         }
         "character_set_clip_layer" => {
-            if args.get("clear").and_then(Value::as_bool).unwrap_or(false) {
+            if parse_opt_bool_default(args, "clear", false)? {
                 history.execute(scene, Command::SetClipLayers { layers: Vec::new() })?;
                 return Ok(json!({ "ok": true, "layers": 0 }));
             }
-            let bone_prefix = args
-                .get("bone_prefix")
-                .and_then(Value::as_str)
+            let bone_prefix = parse_opt_str(args, "bone_prefix")?
                 .unwrap_or("")
                 .to_string();
-            let time_offset = args
-                .get("time_offset")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0) as f32;
-            if !time_offset.is_finite() {
-                return Err(AiError::InvalidArguments(
-                    "'time_offset' must be finite".into(),
-                ));
-            }
+            let explicit_blend_mode = match parse_opt_str(args, "blend_mode")? {
+                None => None,
+                Some("override") => Some(tessel_core::ClipLayerBlendMode::Override),
+                Some("additive") => Some(tessel_core::ClipLayerBlendMode::Additive),
+                Some(other) => {
+                    return Err(AiError::InvalidArguments(format!(
+                        "unsupported blend_mode '{other}'; use 'override' or 'additive'"
+                    )));
+                }
+            };
             let rig = scene
                 .character_rig
                 .as_ref()
                 .ok_or_else(|| AiError::InvalidArguments("no character rig applied".into()))?;
-            let clip_index = if let Some(idx) = args.get("clip_index").and_then(Value::as_u64) {
-                idx as usize
-            } else if let Some(name) = args.get("clip_name").and_then(Value::as_str) {
-                rig.animations
-                    .iter()
-                    .position(|c| c.name == name)
-                    .ok_or_else(|| AiError::InvalidArguments(format!("clip '{name}' not found")))?
+            let opt_clip_index = if args.get("clip_index").is_some_and(|v| !v.is_null())
+                || args.get("clip_name").is_some_and(|v| !v.is_null())
+            {
+                let idx = resolve_clip_index_readonly(args, scene)?;
+                if idx >= rig.animations.len() {
+                    return Err(AiError::InvalidArguments("clip_index out of range".into()));
+                }
+                Some(idx)
             } else {
-                return Err(AiError::InvalidArguments(
-                    "missing 'clip_name' or 'clip_index'".into(),
-                ));
+                None
             };
-            if clip_index >= rig.animations.len() {
-                return Err(AiError::InvalidArguments("clip_index out of range".into()));
+            if parse_opt_bool_default(args, "remove", false)? {
+                let mut layers = rig.clip_layers.clone();
+                let before = layers.len();
+                layers.retain(|l| {
+                    let prefix_match = l.bone_prefix == bone_prefix;
+                    let clip_match = opt_clip_index.is_none_or(|idx| l.clip_index == idx);
+                    let mode_match = explicit_blend_mode.is_none_or(|m| l.blend_mode == m);
+                    !(prefix_match && clip_match && mode_match)
+                });
+                let removed = before - layers.len();
+                let remaining = layers.len();
+                history.execute(scene, Command::SetClipLayers { layers })?;
+                return Ok(json!({
+                    "ok": true,
+                    "removed": removed,
+                    "layers": remaining
+                }));
             }
+            let time_offset = parse_opt_f32_finite(args, "time_offset", 0.0)?;
+            let blend_mode =
+                explicit_blend_mode.unwrap_or(tessel_core::ClipLayerBlendMode::Override);
+            let weight = parse_opt_f32_finite(args, "weight", 1.0)?;
+            if !(0.0..=1.0).contains(&weight) {
+                return Err(AiError::InvalidArguments(
+                    "'weight' must be in 0.0..=1.0".into(),
+                ));
+            }
+            let clip_index = opt_clip_index.ok_or_else(|| {
+                AiError::InvalidArguments("missing 'clip_name' or 'clip_index'".into())
+            })?;
             let mut layers = rig.clip_layers.clone();
-            if let Some(existing) = layers.iter_mut().find(|l| l.bone_prefix == bone_prefix) {
-                existing.clip_index = clip_index;
-                existing.time_offset = time_offset;
+            let existing_pos = layers.iter().position(|l| {
+                l.bone_prefix == bone_prefix
+                    && l.blend_mode == blend_mode
+                    && (blend_mode == tessel_core::ClipLayerBlendMode::Override
+                        || l.clip_index == clip_index)
+            });
+            if let Some(pos) = existing_pos {
+                layers[pos].clip_index = clip_index;
+                layers[pos].time_offset = time_offset;
+                layers[pos].blend_mode = blend_mode;
+                layers[pos].weight = weight;
             } else {
                 layers.push(tessel_core::ClipLayer {
                     clip_index,
                     bone_prefix: bone_prefix.clone(),
                     time_offset,
+                    blend_mode,
+                    weight,
                 });
             }
             let count = layers.len();
@@ -784,6 +902,8 @@ pub(super) fn execute(
                 "ok": true,
                 "bone_prefix": bone_prefix,
                 "clip_index": clip_index,
+                "blend_mode": blend_mode,
+                "weight": weight,
                 "layers": count
             }))
         }
@@ -816,7 +936,7 @@ pub(super) fn execute(
                 }
             };
             let clamp_floor_y = match args.get("floor_y") {
-                None => None,
+                None | Some(Value::Null) => None,
                 Some(v) => {
                     let fy = v.as_f64().ok_or_else(|| {
                         AiError::InvalidArguments("'floor_y' must be a number".into())
@@ -827,14 +947,8 @@ pub(super) fn execute(
                     Some(fy)
                 }
             };
-            let activate = args
-                .get("activate")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            let clear_layers = args
-                .get("clear_layers")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let activate = parse_opt_bool_default(args, "activate", true)?;
+            let clear_layers = parse_opt_bool_default(args, "clear_layers", false)?;
             let rig = scene
                 .character_rig
                 .as_ref()
@@ -898,53 +1012,50 @@ pub(super) fn execute(
             }
             let target = parse_opt_vec3(args, "target")?
                 .ok_or_else(|| AiError::InvalidArguments("missing 'target' [x,y,z]".into()))?;
-            let max_iterations = args
-                .get("max_iterations")
-                .and_then(Value::as_u64)
-                .map(|v| (v.min(64) as u32).max(1))
-                .unwrap_or(24);
-            let tolerance = args
-                .get("tolerance")
-                .and_then(Value::as_f64)
-                .map(|v| (v as f32).clamp(1e-4, 1.0))
-                .unwrap_or(1e-3);
-            let rig = scene
-                .character_rig
-                .as_ref()
-                .ok_or_else(|| AiError::InvalidArguments("no character rig applied".into()))?;
-            let rots = tessel_core::solve_chain_ik(rig, &chain, target, max_iterations, tolerance)?;
-            let cmds: Vec<Command> = rots
-                .iter()
-                .map(|&(bone_id, rotation)| Command::SetBoneRotation { bone_id, rotation })
-                .collect();
-            if cmds.len() == 1 {
-                if let Some(c) = cmds.into_iter().next() {
-                    history.execute(scene, c)?;
-                }
-            } else if !cmds.is_empty() {
-                history.execute(scene, Command::Transaction(cmds))?;
+            let max_iterations = parse_opt_u32(args, "max_iterations", 24)?;
+            if !(1..=64).contains(&max_iterations) {
+                return Err(AiError::InvalidArguments(
+                    "'max_iterations' must be in 1..=64".into(),
+                ));
             }
+            let tolerance = parse_opt_f32_finite(args, "tolerance", 1e-3)?;
+            if !(1e-4..=1.0).contains(&tolerance) {
+                return Err(AiError::InvalidArguments(
+                    "'tolerance' must be in 0.0001..=1.0".into(),
+                ));
+            }
+            let pole = if args.get("pole_vector").is_some_and(|v| !v.is_null()) {
+                parse_opt_vec3(args, "pole_vector")?
+            } else {
+                None
+            };
+            let solved_bones = chain.len().saturating_sub(1);
+            let end_bone_id = chain.last().map(|b| b.0);
+            history.execute(
+                scene,
+                Command::SolveChainIk {
+                    bone_ids: chain,
+                    target,
+                    max_iterations,
+                    tolerance,
+                    pole,
+                },
+            )?;
             Ok(json!({
                 "ok": true,
-                "solved_bones": rots.len(),
-                "end_bone_id": chain.last().map(|b| b.0)
+                "solved_bones": solved_bones,
+                "end_bone_id": end_bone_id,
+                "max_iterations": max_iterations,
+                "tolerance": tolerance,
+                "pole_vector": pole.map(|p| p.to_array())
             }))
         }
         "character_set_clip_stepped_fps" => {
+            let clip_index = resolve_clip_index_readonly(args, scene)?;
             let rig = scene
                 .character_rig
                 .as_ref()
                 .ok_or_else(|| AiError::InvalidArguments("no character rig applied".into()))?;
-            let clip_index = if let Some(idx) = args.get("clip_index").and_then(Value::as_u64) {
-                idx as usize
-            } else if let Some(name) = args.get("clip_name").and_then(Value::as_str) {
-                rig.animations
-                    .iter()
-                    .position(|c| c.name == name)
-                    .ok_or_else(|| AiError::InvalidArguments(format!("clip '{name}' not found")))?
-            } else {
-                rig.active_animation
-            };
             let mut clip =
                 rig.animations.get(clip_index).cloned().ok_or_else(|| {
                     AiError::InvalidArguments(format!("clip {clip_index} not found"))
@@ -955,28 +1066,27 @@ pub(super) fn execute(
                     let f = v.as_f64().ok_or_else(|| {
                         AiError::InvalidArguments("'stepped_fps' must be a number or null".into())
                     })? as f32;
-                    if !f.is_finite() || f < 1.0 {
+                    if !f.is_finite() || !(1.0..=60.0).contains(&f) {
                         return Err(AiError::InvalidArguments(
-                            "'stepped_fps' must be >= 1.0".into(),
+                            "'stepped_fps' must be finite in 1.0..=60.0".into(),
                         ));
                     }
-                    Some(f.clamp(1.0, 60.0))
+                    Some(f)
                 }
                 None => clip.stepped_fps,
             };
-            let bake_stepped = args
-                .get("bake_stepped")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let bake_stepped = parse_opt_bool_default(args, "bake_stepped", false)?;
             clip.stepped_fps = stepped_fps;
             if bake_stepped {
                 let fps = stepped_fps.unwrap_or(12.0);
                 clip = clip.bake_stepped(fps);
             }
+            let persisted_stepped_fps = clip.stepped_fps;
             let clip_name = clip.name.clone();
             history.execute(
                 scene,
-                Command::UpsertAnimationClip {
+                Command::ReplaceAnimationClip {
+                    clip_index,
                     clip,
                     activate: false,
                 },
@@ -985,7 +1095,7 @@ pub(super) fn execute(
                 "ok": true,
                 "clip_index": clip_index,
                 "clip_name": clip_name,
-                "stepped_fps": stepped_fps,
+                "stepped_fps": persisted_stepped_fps,
                 "baked": bake_stepped
             }))
         }
@@ -997,10 +1107,7 @@ pub(super) fn execute(
                     "'fps' must be in 1.0..=120.0".into(),
                 ));
             }
-            let bone_prefix = args
-                .get("bone_prefix")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let bone_prefix = parse_opt_str(args, "bone_prefix")?.unwrap_or("");
             let (surface_ids, options) = parse_grounding_args(args)?;
             let surface = if !surface_ids.is_empty() {
                 Some(
@@ -1016,20 +1123,11 @@ pub(super) fn execute(
             } else {
                 None
             };
+            let clip_index = resolve_clip_index_readonly(args, scene)?;
             let rig = scene
                 .character_rig
                 .as_ref()
                 .ok_or_else(|| AiError::InvalidArguments("no character rig applied".into()))?;
-            let clip_index = if let Some(idx) = args.get("clip_index").and_then(Value::as_u64) {
-                idx as usize
-            } else if let Some(name) = args.get("clip_name").and_then(Value::as_str) {
-                rig.animations
-                    .iter()
-                    .position(|c| c.name == name)
-                    .ok_or_else(|| AiError::InvalidArguments(format!("clip '{name}' not found")))?
-            } else {
-                rig.active_animation
-            };
             let bounds = tessel_core::SkinnedBoundsCache::from_scene_excluding_many(
                 scene,
                 rig,
@@ -1054,7 +1152,8 @@ pub(super) fn execute(
             let duration_secs = clamped.duration_secs;
             history.execute(
                 scene,
-                Command::UpsertAnimationClip {
+                Command::ReplaceAnimationClip {
+                    clip_index,
                     clip: clamped,
                     activate: false,
                 },
@@ -1075,14 +1174,8 @@ pub(super) fn execute(
             }))
         }
         "character_clamp_to_floor" => {
-            let floor_y = args.get("floor_y").and_then(Value::as_f64).unwrap_or(0.0) as f32;
-            if !floor_y.is_finite() {
-                return Err(AiError::InvalidArguments("'floor_y' must be finite".into()));
-            }
-            let bone_prefix = args
-                .get("bone_prefix")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let floor_y = parse_opt_f32_finite(args, "floor_y", 0.0)?;
+            let bone_prefix = parse_opt_str(args, "bone_prefix")?.unwrap_or("");
             let (surface_ids, options) = parse_grounding_args(args)?;
             let surface = if !surface_ids.is_empty() {
                 Some(
@@ -1167,16 +1260,19 @@ pub(super) fn execute(
             let node_id = args
                 .get("node_id")
                 .and_then(Value::as_u64)
+                .filter(|&n| n >= 1)
                 .map(NodeId)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'node_id'".into()))?;
+                .ok_or_else(|| {
+                    AiError::InvalidArguments("missing positive integer 'node_id'".into())
+                })?;
             let time_secs = args
                 .get("time_secs")
                 .and_then(Value::as_f64)
                 .ok_or_else(|| AiError::InvalidArguments("missing 'time_secs'".into()))?
                 as f32;
-            if !time_secs.is_finite() || time_secs < 0.0 {
+            if !time_secs.is_finite() || !(0.0..=600.0).contains(&time_secs) {
                 return Err(AiError::InvalidArguments(
-                    "'time_secs' must be finite and >= 0".into(),
+                    "'time_secs' must be finite in 0.0..=600.0".into(),
                 ));
             }
             let bone_id = match args.get("bone_id") {
@@ -1191,61 +1287,29 @@ pub(super) fn execute(
                 }
             };
             let position = parse_opt_vec3(args, "position")?.unwrap_or(glam::Vec3::ZERO);
-            let rotation = if args.get("rotation_deg").is_some() {
+            let rotation = if args.get("rotation_deg").is_some_and(|v| !v.is_null()) {
                 parse_rotation_deg(args)?
             } else {
                 glam::Quat::IDENTITY
             };
-            let clip_index = if let Some(idx) = args.get("clip_index").and_then(Value::as_u64) {
-                idx as usize
-            } else if let Some(name) = args.get("clip_name").and_then(Value::as_str) {
-                let existing = scene
-                    .character_rig
-                    .as_ref()
-                    .and_then(|r| r.animations.iter().position(|c| c.name == name));
-                match existing {
-                    Some(i) => i,
-                    None => {
-                        let dur = args
-                            .get("duration_secs")
-                            .and_then(Value::as_f64)
-                            .unwrap_or((time_secs as f64).max(1.0))
-                            as f32;
-                        history.execute(
-                            scene,
-                            Command::AddAnimationClip {
-                                name: name.to_string(),
-                                duration_secs: dur.max(0.1),
-                            },
-                        )?;
-                        scene
-                            .character_rig
-                            .as_ref()
-                            .map(|r| r.animations.len().saturating_sub(1))
-                            .unwrap_or(0)
-                    }
-                }
-            } else {
-                scene
-                    .character_rig
-                    .as_ref()
-                    .map(|r| r.active_animation)
-                    .unwrap_or(0)
-            };
+            let (clip_index, create_cmd) =
+                plan_clip_index_or_create(args, scene, true, time_secs.max(1.0))?;
             let key = tessel_core::ParentSwitchKey {
                 time_secs,
                 bone_id,
                 position,
                 rotation,
             };
-            history.execute(
-                scene,
-                Command::SetParentSwitchKeyframe {
-                    clip_index,
-                    node_id,
-                    key,
-                },
-            )?;
+            let key_cmd = Command::SetParentSwitchKeyframe {
+                clip_index,
+                node_id,
+                key,
+            };
+            if let Some(cmd) = create_cmd {
+                history.execute(scene, Command::Transaction(vec![cmd, key_cmd]))?;
+            } else {
+                history.execute(scene, key_cmd)?;
+            }
             Ok(json!({
                 "ok": true,
                 "clip_index": clip_index,
@@ -1255,66 +1319,77 @@ pub(super) fn execute(
                 "detached": bone_id.is_none()
             }))
         }
-        "character_set_visibility_keyframe" => {
+        "character_remove_parent_switch_keyframe" => {
+            let clip_index = resolve_clip_index_readonly(args, scene)?;
             let node_id = args
                 .get("node_id")
                 .and_then(Value::as_u64)
+                .filter(|&n| n >= 1)
                 .map(NodeId)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'node_id'".into()))?;
+                .ok_or_else(|| {
+                    AiError::InvalidArguments("missing positive integer 'node_id'".into())
+                })?;
             let time_secs = args
                 .get("time_secs")
                 .and_then(Value::as_f64)
                 .ok_or_else(|| AiError::InvalidArguments("missing 'time_secs'".into()))?
                 as f32;
+            if !time_secs.is_finite() || !(0.0..=600.0).contains(&time_secs) {
+                return Err(AiError::InvalidArguments(
+                    "'time_secs' must be finite in 0.0..=600.0".into(),
+                ));
+            }
+            history.execute(
+                scene,
+                Command::RemoveParentSwitchKeyframe {
+                    clip_index,
+                    node_id,
+                    time_secs,
+                },
+            )?;
+            Ok(json!({
+                "ok": true,
+                "clip_index": clip_index,
+                "node_id": node_id.0,
+                "time_secs": time_secs
+            }))
+        }
+        "character_set_visibility_keyframe" => {
+            let node_id = args
+                .get("node_id")
+                .and_then(Value::as_u64)
+                .filter(|&n| n >= 1)
+                .map(NodeId)
+                .ok_or_else(|| {
+                    AiError::InvalidArguments("missing positive integer 'node_id'".into())
+                })?;
+            let time_secs = args
+                .get("time_secs")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| AiError::InvalidArguments("missing 'time_secs'".into()))?
+                as f32;
+            if !time_secs.is_finite() || !(0.0..=600.0).contains(&time_secs) {
+                return Err(AiError::InvalidArguments(
+                    "'time_secs' must be finite in 0.0..=600.0".into(),
+                ));
+            }
             let visible = args
                 .get("visible")
                 .and_then(Value::as_bool)
                 .ok_or_else(|| AiError::InvalidArguments("missing boolean 'visible'".into()))?;
-            let clip_index = if let Some(idx) = args.get("clip_index").and_then(Value::as_u64) {
-                idx as usize
-            } else if let Some(name) = args.get("clip_name").and_then(Value::as_str) {
-                let existing = scene
-                    .character_rig
-                    .as_ref()
-                    .and_then(|r| r.animations.iter().position(|c| c.name == name));
-                match existing {
-                    Some(i) => i,
-                    None => {
-                        let dur = args
-                            .get("duration_secs")
-                            .and_then(Value::as_f64)
-                            .unwrap_or((time_secs as f64).max(1.0))
-                            as f32;
-                        history.execute(
-                            scene,
-                            Command::AddAnimationClip {
-                                name: name.to_string(),
-                                duration_secs: dur.max(0.1),
-                            },
-                        )?;
-                        scene
-                            .character_rig
-                            .as_ref()
-                            .map(|r| r.animations.len().saturating_sub(1))
-                            .unwrap_or(0)
-                    }
-                }
-            } else {
-                scene
-                    .character_rig
-                    .as_ref()
-                    .map(|r| r.active_animation)
-                    .unwrap_or(0)
+            let (clip_index, create_cmd) =
+                plan_clip_index_or_create(args, scene, true, time_secs.max(1.0))?;
+            let key_cmd = Command::SetVisibilityKeyframe {
+                clip_index,
+                node_id,
+                time_secs,
+                visible,
             };
-            history.execute(
-                scene,
-                Command::SetVisibilityKeyframe {
-                    clip_index,
-                    node_id,
-                    time_secs,
-                    visible,
-                },
-            )?;
+            if let Some(cmd) = create_cmd {
+                history.execute(scene, Command::Transaction(vec![cmd, key_cmd]))?;
+            } else {
+                history.execute(scene, key_cmd)?;
+            }
             Ok(json!({
                 "ok": true,
                 "clip_index": clip_index,
@@ -1323,87 +1398,58 @@ pub(super) fn execute(
                 "visible": visible
             }))
         }
+        "character_remove_visibility_keyframe" => {
+            let clip_index = resolve_clip_index_readonly(args, scene)?;
+            let node_id = args
+                .get("node_id")
+                .and_then(Value::as_u64)
+                .filter(|&n| n >= 1)
+                .map(NodeId)
+                .ok_or_else(|| {
+                    AiError::InvalidArguments("missing positive integer 'node_id'".into())
+                })?;
+            let time_secs = args
+                .get("time_secs")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| AiError::InvalidArguments("missing 'time_secs'".into()))?
+                as f32;
+            if !time_secs.is_finite() || !(0.0..=600.0).contains(&time_secs) {
+                return Err(AiError::InvalidArguments(
+                    "'time_secs' must be finite in 0.0..=600.0".into(),
+                ));
+            }
+            history.execute(
+                scene,
+                Command::RemoveVisibilityKeyframe {
+                    clip_index,
+                    node_id,
+                    time_secs,
+                },
+            )?;
+            Ok(json!({
+                "ok": true,
+                "clip_index": clip_index,
+                "node_id": node_id.0,
+                "time_secs": time_secs
+            }))
+        }
         "character_set_keyframe" => {
-            let parse_interp =
-                |obj: &Value| -> Result<tessel_core::KeyframeInterpolation, AiError> {
-                    match obj
-                    .get("interpolation")
-                    .and_then(Value::as_str)
-                    .unwrap_or("linear")
-                {
-                    "linear" => Ok(tessel_core::KeyframeInterpolation::Linear),
-                    "step" => Ok(tessel_core::KeyframeInterpolation::Step),
-                    "ease_in" => Ok(tessel_core::KeyframeInterpolation::EaseIn),
-                    "ease_out" => Ok(tessel_core::KeyframeInterpolation::EaseOut),
-                    "ease_in_out" => Ok(tessel_core::KeyframeInterpolation::EaseInOut),
-                    "cubic_bezier" => {
-                        let (p1x, p1y, p2x, p2y) = match obj.get("bezier") {
-                            None | Some(Value::Null) => (0.25, 0.1, 0.25, 1.0),
-                            Some(val) => {
-                                let a = val.as_array().ok_or_else(|| {
-                                    AiError::InvalidArguments(
-                                        "'bezier' must be an array of 4 numbers [p1x,p1y,p2x,p2y]"
-                                            .into(),
-                                    )
-                                })?;
-                                if a.len() != 4 {
-                                    return Err(AiError::InvalidArguments(
-                                        "'bezier' must have exactly 4 numbers [p1x,p1y,p2x,p2y]"
-                                            .into(),
-                                    ));
-                                }
-                                let mut pts = [0.0f32; 4];
-                                for (i, item) in a.iter().enumerate() {
-                                    let v = item.as_f64().ok_or_else(|| {
-                                        AiError::InvalidArguments(
-                                            "'bezier' entries must be finite numbers".into(),
-                                        )
-                                    })? as f32;
-                                    if !v.is_finite() {
-                                        return Err(AiError::InvalidArguments(
-                                            "'bezier' entries must be finite numbers".into(),
-                                        ));
-                                    }
-                                    pts[i] = v;
-                                }
-                                (
-                                    pts[0].clamp(0.0, 1.0),
-                                    pts[1].clamp(-1.0, 2.0),
-                                    pts[2].clamp(0.0, 1.0),
-                                    pts[3].clamp(-1.0, 2.0),
-                                )
-                            }
-                        };
-                        Ok(tessel_core::KeyframeInterpolation::CubicBezier {
-                            p1x,
-                            p1y,
-                            p2x,
-                            p2y,
-                        })
-                    }
-                    other => Err(AiError::InvalidArguments(format!(
-                        "unsupported interpolation '{other}'; use linear|step|ease_in|ease_out|ease_in_out|cubic_bezier"
-                    ))),
-                }
-                };
             let parse_kf_entry = |obj: &Value| -> Result<(BoneId, Keyframe), AiError> {
-                let raw_id = obj
-                    .get("bone_id")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| AiError::InvalidArguments("missing 'bone_id'".into()))?;
-                let bone_id = BoneId(
-                    u32::try_from(raw_id)
-                        .map_err(|_| AiError::InvalidArguments("bone_id overflow".into()))?,
-                );
+                let bone_id = parse_bone_id(obj, "bone_id")?;
                 let time_secs = obj
                     .get("time_secs")
                     .and_then(Value::as_f64)
                     .ok_or_else(|| AiError::InvalidArguments("missing 'time_secs'".into()))?
                     as f32;
+                if !time_secs.is_finite() || !(0.0..=600.0).contains(&time_secs) {
+                    return Err(AiError::InvalidArguments(
+                        "'time_secs' must be finite in 0.0..=600.0".into(),
+                    ));
+                }
                 let rotation = parse_rotation_deg(obj)?;
                 let translation = parse_opt_vec3(obj, "translation")?.unwrap_or(glam::Vec3::ZERO);
                 let scale = parse_opt_vec3(obj, "scale")?.unwrap_or(glam::Vec3::ONE);
-                let interpolation = parse_interp(obj)?;
+                let interpolation = parse_interpolation_strict(obj)?;
                 Ok((
                     bone_id,
                     Keyframe {
@@ -1441,49 +1487,27 @@ pub(super) fn execute(
                 None
             };
 
-            let clip_index = if let Some(idx) = args.get("clip_index").and_then(Value::as_u64) {
-                idx as usize
-            } else if let Some(name) = args.get("clip_name").and_then(Value::as_str) {
-                let existing = scene
-                    .character_rig
-                    .as_ref()
-                    .and_then(|r| r.animations.iter().position(|c| c.name == name));
-                if let Some(i) = existing {
-                    i
-                } else {
-                    let duration_secs = args
-                        .get("duration_secs")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(2.0) as f32;
-                    history.execute(
-                        scene,
-                        Command::AddAnimationClip {
-                            name: name.to_string(),
-                            duration_secs,
-                        },
-                    )?;
-                    scene
-                        .character_rig
-                        .as_ref()
-                        .map_or(0, |r| r.animations.len().saturating_sub(1))
-                }
-            } else {
-                scene
-                    .character_rig
-                    .as_ref()
-                    .map_or(0, |r| r.active_animation)
-            };
+            let max_time = bulk_entries
+                .as_ref()
+                .map(|list| list.iter().map(|(_, k)| k.time_secs).fold(2.0f32, f32::max))
+                .or_else(|| single_entry.as_ref().map(|(_, k)| k.time_secs.max(2.0)))
+                .unwrap_or(2.0);
+            let (clip_index, create_cmd) = plan_clip_index_or_create(args, scene, true, max_time)?;
 
             if let Some(entries) = bulk_entries {
                 let count = entries.len();
-                let cmds: Vec<Command> = entries
-                    .into_iter()
-                    .map(|(bone_id, keyframe)| Command::SetAnimationKeyframe {
+                let mut cmds =
+                    Vec::with_capacity(entries.len() + usize::from(create_cmd.is_some()));
+                if let Some(cmd) = create_cmd {
+                    cmds.push(cmd);
+                }
+                cmds.extend(entries.into_iter().map(|(bone_id, keyframe)| {
+                    Command::SetAnimationKeyframe {
                         clip_index,
                         bone_id,
                         keyframe,
-                    })
-                    .collect();
+                    }
+                }));
                 history.execute(scene, Command::Transaction(cmds))?;
                 return Ok(json!({
                     "ok": true,
@@ -1498,14 +1522,16 @@ pub(super) fn execute(
             let time_secs = keyframe.time_secs;
             let translation = keyframe.translation;
             let scale = keyframe.scale;
-            history.execute(
-                scene,
-                Command::SetAnimationKeyframe {
-                    clip_index,
-                    bone_id,
-                    keyframe,
-                },
-            )?;
+            let key_cmd = Command::SetAnimationKeyframe {
+                clip_index,
+                bone_id,
+                keyframe,
+            };
+            if let Some(cmd) = create_cmd {
+                history.execute(scene, Command::Transaction(vec![cmd, key_cmd]))?;
+            } else {
+                history.execute(scene, key_cmd)?;
+            }
             Ok(json!({
                 "ok": true,
                 "clip_index": clip_index,
@@ -1516,18 +1542,9 @@ pub(super) fn execute(
             }))
         }
         "character_solve_ik" => {
-            let parse_bone = |key: &str| -> Result<BoneId, AiError> {
-                let raw = args
-                    .get(key)
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| AiError::InvalidArguments(format!("missing '{key}'")))?;
-                Ok(BoneId(u32::try_from(raw).map_err(|_| {
-                    AiError::InvalidArguments(format!("'{key}' overflow"))
-                })?))
-            };
-            let root = parse_bone("root_bone_id")?;
-            let mid = parse_bone("mid_bone_id")?;
-            let end = parse_bone("end_bone_id")?;
+            let root = parse_bone_id(args, "root_bone_id")?;
+            let mid = parse_bone_id(args, "mid_bone_id")?;
+            let end = parse_bone_id(args, "end_bone_id")?;
             let target = parse_opt_vec3(args, "target")?
                 .ok_or_else(|| AiError::InvalidArguments("missing 'target'".into()))?;
             let pole = if let Some(pt) = parse_opt_vec3(args, "pole_target")? {
@@ -1548,37 +1565,62 @@ pub(super) fn execute(
             };
             let end_world_rot_deg = parse_opt_vec3(args, "end_world_rotation_deg")?;
             let end_rot_deg = parse_opt_vec3(args, "end_rotation_deg")?;
+            if end_world_rot_deg.is_some() && end_rot_deg.is_some() {
+                return Err(AiError::InvalidArguments(
+                    "provide either 'end_world_rotation_deg' or 'end_rotation_deg', not both"
+                        .into(),
+                ));
+            }
 
-            history.execute(
-                scene,
-                Command::SolveTwoBoneIk {
-                    root_bone: root,
-                    mid_bone: mid,
-                    end_bone: end,
-                    target,
-                    pole,
-                },
-            )?;
+            let ik_cmd = Command::SolveTwoBoneIk {
+                root_bone: root,
+                mid_bone: mid,
+                end_bone: end,
+                target,
+                pole,
+            };
             if let Some(wdeg) = end_world_rot_deg {
+                let rig = scene
+                    .character_rig
+                    .as_ref()
+                    .ok_or_else(|| AiError::InvalidArguments("no character rig applied".into()))?;
+                let mut sim = rig.clone();
+                let (root_rot, mid_rot) =
+                    tessel_core::character::solve_for_rig(&sim, root, mid, end, target, Some(pole))
+                        .map_err(|e| AiError::InvalidArguments(e.to_string()))?;
+                if let Some(b) = sim.bone_mut(root) {
+                    b.pose_local.rotation = root_rot;
+                }
+                if let Some(b) = sim.bone_mut(mid) {
+                    b.pose_local.rotation = mid_rot;
+                }
                 let desired_world = glam::Quat::from_euler(
                     glam::EulerRot::XYZ,
                     wdeg.x.to_radians(),
                     wdeg.y.to_radians(),
                     wdeg.z.to_radians(),
                 );
-                let parent_world_rot = scene
-                    .character_rig
-                    .as_ref()
-                    .and_then(|r| r.world_pose_matrices().get(&mid).copied())
-                    .map(|m| m.to_scale_rotation_translation().1.normalize())
-                    .unwrap_or(glam::Quat::IDENTITY);
-                let local_rot = (parent_world_rot.inverse() * desired_world).normalize();
+                let inherit_rot = sim.bone(end).is_none_or(|b| b.inherit_rotation);
+                let local_rot = if inherit_rot {
+                    let parent_world_rot = sim
+                        .world_pose_matrices()
+                        .get(&mid)
+                        .copied()
+                        .map(tessel_core::safe_matrix_rotation)
+                        .unwrap_or(glam::Quat::IDENTITY);
+                    tessel_core::safe_quat_normalize(parent_world_rot.inverse() * desired_world)
+                } else {
+                    tessel_core::safe_quat_normalize(desired_world)
+                };
                 history.execute(
                     scene,
-                    Command::SetBoneRotation {
-                        bone_id: end,
-                        rotation: local_rot,
-                    },
+                    Command::Transaction(vec![
+                        ik_cmd,
+                        Command::SetBoneRotation {
+                            bone_id: end,
+                            rotation: local_rot,
+                        },
+                    ]),
                 )?;
             } else if let Some(deg) = end_rot_deg {
                 let rest = scene
@@ -1595,11 +1637,16 @@ pub(super) fn execute(
                 );
                 history.execute(
                     scene,
-                    Command::SetBoneRotation {
-                        bone_id: end,
-                        rotation: rest * delta,
-                    },
+                    Command::Transaction(vec![
+                        ik_cmd,
+                        Command::SetBoneRotation {
+                            bone_id: end,
+                            rotation: tessel_core::safe_quat_normalize(rest * delta),
+                        },
+                    ]),
                 )?;
+            } else {
+                history.execute(scene, ik_cmd)?;
             }
 
             let bone_delta_deg = |bid: BoneId| -> [f32; 3] {
@@ -1619,7 +1666,9 @@ pub(super) fn execute(
                 .as_ref()
                 .and_then(|rig| rig.world_pose_matrices().get(&end).copied())
                 .map(|m| m.transform_point3(glam::Vec3::ZERO).to_array())
-                .unwrap_or([f32::NAN; 3]);
+                .ok_or_else(|| {
+                    AiError::InvalidArguments(format!("end bone {} missing after IK solve", end.0))
+                })?;
             Ok(json!({
                 "ok": true,
                 "root_bone_id": root.0,
@@ -1639,54 +1688,17 @@ pub(super) fn execute(
                 .and_then(Value::as_f64)
                 .ok_or_else(|| AiError::InvalidArguments("missing 'time_secs'".into()))?
                 as f32;
-            if !time_secs.is_finite() || time_secs < 0.0 {
+            if !time_secs.is_finite() || !(0.0..=600.0).contains(&time_secs) {
                 return Err(AiError::InvalidArguments(
-                    "'time_secs' must be finite and >= 0".into(),
+                    "'time_secs' must be finite in 0.0..=600.0".into(),
                 ));
             }
-            let clip_index = if let Some(idx) = args.get("clip_index").and_then(Value::as_u64) {
-                idx as usize
-            } else if let Some(name) = args.get("clip_name").and_then(Value::as_str) {
-                let existing = scene
-                    .character_rig
-                    .as_ref()
-                    .and_then(|r| r.animations.iter().position(|c| c.name == name));
-                match existing {
-                    Some(i) => i,
-                    None => {
-                        let dur = args
-                            .get("duration_secs")
-                            .and_then(Value::as_f64)
-                            .unwrap_or((time_secs as f64).max(1.0))
-                            as f32;
-                        history.execute(
-                            scene,
-                            Command::AddAnimationClip {
-                                name: name.to_string(),
-                                duration_secs: dur.max(0.1),
-                            },
-                        )?;
-                        scene
-                            .character_rig
-                            .as_ref()
-                            .map(|r| r.animations.len().saturating_sub(1))
-                            .unwrap_or(0)
-                    }
-                }
-            } else {
-                scene
-                    .character_rig
-                    .as_ref()
-                    .map(|r| r.active_animation)
-                    .unwrap_or(0)
-            };
-
             let rig = scene
                 .character_rig
                 .as_ref()
                 .ok_or_else(|| AiError::InvalidArguments("no character rig applied".into()))?;
             let filter_ids: Option<Vec<BoneId>> = match args.get("bone_ids") {
-                None => None,
+                None | Some(Value::Null) => None,
                 Some(v) => {
                     let arr = v.as_array().ok_or_else(|| {
                         AiError::InvalidArguments("'bone_ids' must be an array".into())
@@ -1703,64 +1715,25 @@ pub(super) fn execute(
                     Some(out)
                 }
             };
-            let interpolation = match args.get("interpolation").and_then(Value::as_str) {
-                None | Some("linear") => tessel_core::KeyframeInterpolation::Linear,
-                Some("step") => tessel_core::KeyframeInterpolation::Step,
-                Some("ease_in") => tessel_core::KeyframeInterpolation::EaseIn,
-                Some("ease_out") => tessel_core::KeyframeInterpolation::EaseOut,
-                Some("ease_in_out") => tessel_core::KeyframeInterpolation::EaseInOut,
-                Some("cubic_bezier") => {
-                    let (p1x, p1y, p2x, p2y) = match args.get("bezier") {
-                        None | Some(Value::Null) => (0.25, 0.1, 0.25, 1.0),
-                        Some(val) => {
-                            let a = val.as_array().ok_or_else(|| {
-                                AiError::InvalidArguments(
-                                    "'bezier' must be an array of 4 numbers [p1x,p1y,p2x,p2y]"
-                                        .into(),
-                                )
-                            })?;
-                            if a.len() != 4 {
-                                return Err(AiError::InvalidArguments(
-                                    "'bezier' must have exactly 4 numbers [p1x,p1y,p2x,p2y]".into(),
-                                ));
-                            }
-                            let mut pts = [0.0f32; 4];
-                            for (i, item) in a.iter().enumerate() {
-                                let v = item.as_f64().ok_or_else(|| {
-                                    AiError::InvalidArguments(
-                                        "'bezier' entries must be finite numbers".into(),
-                                    )
-                                })? as f32;
-                                if !v.is_finite() {
-                                    return Err(AiError::InvalidArguments(
-                                        "'bezier' entries must be finite numbers".into(),
-                                    ));
-                                }
-                                pts[i] = v;
-                            }
-                            (
-                                pts[0].clamp(0.0, 1.0),
-                                pts[1].clamp(-1.0, 2.0),
-                                pts[2].clamp(0.0, 1.0),
-                                pts[3].clamp(-1.0, 2.0),
-                            )
-                        }
-                    };
-                    tessel_core::KeyframeInterpolation::CubicBezier { p1x, p1y, p2x, p2y }
-                }
-                Some(other) => {
-                    return Err(AiError::InvalidArguments(format!(
-                        "unknown interpolation '{other}'; use linear|step|ease_in|ease_out|ease_in_out|cubic_bezier"
-                    )));
-                }
-            };
-            let cmds: Vec<Command> = rig
+            let interpolation = parse_interpolation_strict(args)?;
+            let (clip_index, create_cmd) =
+                plan_clip_index_or_create(args, scene, true, time_secs.max(1.0))?;
+            let key_cmds: Vec<Command> = rig
                 .bones
                 .iter()
                 .filter(|b| filter_ids.as_ref().is_none_or(|list| list.contains(&b.id)))
                 .map(|b| {
-                    let rot_delta = b.rest_local.rotation.inverse() * b.pose_local.rotation;
+                    let rot_delta = tessel_core::safe_quat_normalize(
+                        b.rest_local.rotation.inverse() * b.pose_local.rotation,
+                    );
                     let trans_delta = b.pose_local.translation - b.rest_local.translation;
+                    let rs = b.rest_local.scale;
+                    let ps = b.pose_local.scale;
+                    let scale_delta = glam::Vec3::new(
+                        if rs.x.abs() > 1e-6 { ps.x / rs.x } else { ps.x },
+                        if rs.y.abs() > 1e-6 { ps.y / rs.y } else { ps.y },
+                        if rs.z.abs() > 1e-6 { ps.z / rs.z } else { ps.z },
+                    );
                     Command::SetAnimationKeyframe {
                         clip_index,
                         bone_id: b.id,
@@ -1768,18 +1741,23 @@ pub(super) fn execute(
                             time_secs,
                             translation: trans_delta,
                             rotation: rot_delta,
-                            scale: glam::Vec3::ONE,
+                            scale: scale_delta,
                             interpolation,
                         },
                     }
                 })
                 .collect();
-            let keyframed_bones = cmds.len();
+            let keyframed_bones = key_cmds.len();
             if keyframed_bones == 0 {
                 return Err(AiError::InvalidArguments(
                     "no matching bones found to snapshot".into(),
                 ));
             }
+            let mut cmds = Vec::with_capacity(key_cmds.len() + usize::from(create_cmd.is_some()));
+            if let Some(cmd) = create_cmd {
+                cmds.push(cmd);
+            }
+            cmds.extend(key_cmds);
             history.execute(scene, Command::Transaction(cmds))?;
             Ok(json!({
                 "ok": true,
@@ -1792,13 +1770,16 @@ pub(super) fn execute(
             let node_id = args
                 .get("node_id")
                 .and_then(Value::as_u64)
+                .filter(|&n| n >= 1)
                 .map(NodeId)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'node_id'".into()))?;
+                .ok_or_else(|| {
+                    AiError::InvalidArguments("missing positive integer 'node_id'".into())
+                })?;
             let target = args
                 .get("target")
                 .and_then(Value::as_str)
                 .ok_or_else(|| AiError::InvalidArguments("missing 'target'".into()))?;
-            if target.is_empty() {
+            if target.trim().is_empty() {
                 return Err(AiError::InvalidArguments(
                     "'target' must not be empty".into(),
                 ));
@@ -1808,53 +1789,35 @@ pub(super) fn execute(
                 .and_then(Value::as_f64)
                 .ok_or_else(|| AiError::InvalidArguments("missing 'time_secs'".into()))?
                 as f32;
+            if !time_secs.is_finite() || !(0.0..=600.0).contains(&time_secs) {
+                return Err(AiError::InvalidArguments(
+                    "'time_secs' must be finite in 0.0..=600.0".into(),
+                ));
+            }
             let weight = args
                 .get("weight")
                 .and_then(Value::as_f64)
                 .ok_or_else(|| AiError::InvalidArguments("missing 'weight'".into()))?
                 as f32;
-            let clip_index = if let Some(idx) = args.get("clip_index").and_then(Value::as_u64) {
-                idx as usize
-            } else if let Some(name) = args.get("clip_name").and_then(Value::as_str) {
-                let existing = scene
-                    .character_rig
-                    .as_ref()
-                    .and_then(|r| r.animations.iter().position(|c| c.name == name));
-                if let Some(i) = existing {
-                    i
-                } else {
-                    let duration_secs = args
-                        .get("duration_secs")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(2.0) as f32;
-                    history.execute(
-                        scene,
-                        Command::AddAnimationClip {
-                            name: name.to_string(),
-                            duration_secs,
-                        },
-                    )?;
-                    scene
-                        .character_rig
-                        .as_ref()
-                        .map_or(0, |r| r.animations.len().saturating_sub(1))
-                }
-            } else {
-                scene
-                    .character_rig
-                    .as_ref()
-                    .map_or(0, |r| r.active_animation)
+            if !weight.is_finite() || !(0.0..=1.0).contains(&weight) {
+                return Err(AiError::InvalidArguments(
+                    "'weight' must be finite in 0.0..=1.0".into(),
+                ));
+            }
+            let (clip_index, create_cmd) =
+                plan_clip_index_or_create(args, scene, true, time_secs.max(2.0))?;
+            let key_cmd = Command::SetMorphWeightKeyframe {
+                clip_index,
+                node_id,
+                target: target.to_string(),
+                time_secs,
+                weight,
             };
-            history.execute(
-                scene,
-                Command::SetMorphWeightKeyframe {
-                    clip_index,
-                    node_id,
-                    target: target.to_string(),
-                    time_secs,
-                    weight,
-                },
-            )?;
+            if let Some(cmd) = create_cmd {
+                history.execute(scene, Command::Transaction(vec![cmd, key_cmd]))?;
+            } else {
+                history.execute(scene, key_cmd)?;
+            }
             Ok(json!({
                 "ok": true,
                 "clip_index": clip_index,
@@ -1865,25 +1828,29 @@ pub(super) fn execute(
             }))
         }
         "character_remove_morph_weight" => {
+            let clip_index = resolve_clip_index_readonly(args, scene)?;
             let node_id = args
                 .get("node_id")
                 .and_then(Value::as_u64)
+                .filter(|&n| n >= 1)
                 .map(NodeId)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'node_id'".into()))?;
+                .ok_or_else(|| {
+                    AiError::InvalidArguments("missing positive integer 'node_id'".into())
+                })?;
             let target = args
                 .get("target")
                 .and_then(Value::as_str)
                 .ok_or_else(|| AiError::InvalidArguments("missing 'target'".into()))?;
-            let clip_index = args
-                .get("clip_index")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'clip_index'".into()))?
-                as usize;
             let time_secs = args
                 .get("time_secs")
                 .and_then(Value::as_f64)
                 .ok_or_else(|| AiError::InvalidArguments("missing 'time_secs'".into()))?
                 as f32;
+            if !time_secs.is_finite() || !(0.0..=600.0).contains(&time_secs) {
+                return Err(AiError::InvalidArguments(
+                    "'time_secs' must be finite in 0.0..=600.0".into(),
+                ));
+            }
             history.execute(
                 scene,
                 Command::RemoveMorphWeightKeyframe {
@@ -2053,6 +2020,7 @@ pub(super) fn execute(
                                 "rotation_quat": k.rotation.to_array(),
                                 "rotation_deg": quat_to_degrees(k.rotation),
                                 "scale": k.scale.to_array(),
+                                "interpolation": k.interpolation,
                             })
                         })
                         .collect();
@@ -2070,14 +2038,65 @@ pub(super) fn execute(
                     })
                 })
                 .collect();
+            let visibility_tracks: Vec<Value> = clip
+                .visibility_tracks
+                .iter()
+                .map(|t| {
+                    json!({
+                        "node_id": t.node.0,
+                        "keys": t.keys.iter().map(|k| json!({ "time_secs": k.time_secs, "visible": k.visible })).collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            let parent_switch_tracks: Vec<Value> = clip
+                .parent_switch_tracks
+                .iter()
+                .map(|t| {
+                    json!({
+                        "node_id": t.node.0,
+                        "keys": t.keys.iter().map(|k| json!({
+                            "time_secs": k.time_secs,
+                            "bone_id": k.bone_id.map(|b| b.0),
+                            "position": k.position.to_array(),
+                            "rotation_deg": quat_to_degrees(k.rotation),
+                        })).collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            let node_transform_tracks: Vec<Value> = clip
+                .node_transform_tracks
+                .iter()
+                .map(|t| {
+                    json!({
+                        "node_id": t.node.0,
+                        "keyframes": t.keyframes.iter().map(|k| json!({
+                            "time_secs": k.time_secs,
+                            "translation": k.translation.to_array(),
+                            "rotation_deg": quat_to_degrees(k.rotation),
+                            "scale": k.scale.to_array(),
+                            "interpolation": k.interpolation,
+                        })).collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            let events: Vec<Value> = clip
+                .events
+                .iter()
+                .map(|e| json!({ "time_secs": e.time_secs, "name": e.name, "payload": e.payload }))
+                .collect();
             Ok(json!({
                 "ok": true,
                 "clip_index": clip_index,
                 "name": clip.name,
                 "duration_secs": clip.duration_secs,
+                "stepped_fps": clip.stepped_fps,
                 "is_active": rig.active_animation == clip_index,
                 "channels": channels,
                 "morph_tracks": morph_tracks,
+                "visibility_tracks": visibility_tracks,
+                "parent_switch_tracks": parent_switch_tracks,
+                "node_transform_tracks": node_transform_tracks,
+                "events": events,
             }))
         }
         "character_sample_pose" => {
@@ -2124,24 +2143,38 @@ pub(super) fn execute(
             Ok(json!({ "ok": true, "clip_index": clip_index }))
         }
         "character_set_playback_time" => {
-            let clip_index = if args.get("clip_index").is_some() || args.get("clip_name").is_some()
+            let clip_index = if args.get("clip_index").is_some_and(|v| !v.is_null())
+                || args.get("clip_name").is_some_and(|v| !v.is_null())
             {
-                Some(resolve_clip_index(args, scene, history, false)?)
+                Some(resolve_clip_index_readonly(args, scene)?)
             } else {
                 None
             };
-            let playing = args.get("playing").and_then(Value::as_bool);
-            let time_secs = if let Some(t) = args.get("time_secs").and_then(Value::as_f64) {
-                t as f32
-            } else if playing.is_some() {
-                scene
-                    .character_rig
-                    .as_ref()
-                    .map_or(0.0, |r| r.playback_time)
-            } else {
-                return Err(AiError::InvalidArguments(
-                    "missing 'time_secs' or 'playing'".into(),
-                ));
+            let playing = parse_opt_bool_opt(args, "playing")?;
+            let time_secs = match args.get("time_secs") {
+                None | Some(Value::Null) => {
+                    if playing.is_some() {
+                        scene
+                            .character_rig
+                            .as_ref()
+                            .map_or(0.0, |r| r.playback_time)
+                    } else {
+                        return Err(AiError::InvalidArguments(
+                            "missing 'time_secs' or 'playing'".into(),
+                        ));
+                    }
+                }
+                Some(v) => {
+                    let t = v.as_f64().ok_or_else(|| {
+                        AiError::InvalidArguments("'time_secs' must be a finite number".into())
+                    })? as f32;
+                    if !t.is_finite() || t < 0.0 {
+                        return Err(AiError::InvalidArguments(
+                            "'time_secs' must be finite and >= 0".into(),
+                        ));
+                    }
+                    t
+                }
             };
             history.execute(
                 scene,
@@ -2224,43 +2257,102 @@ pub(super) fn execute(
                 "dropped_channels": before_channels - after_channels,
             }))
         }
+        "character_rename_bone" => {
+            let bone_id = parse_bone_id(args, "bone_id")?;
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AiError::InvalidArguments("missing 'name'".into()))?
+                .trim()
+                .to_string();
+            if name.is_empty() {
+                return Err(AiError::InvalidArguments("'name' cannot be empty".into()));
+            }
+            history.execute(
+                scene,
+                Command::RenameBone {
+                    bone_id,
+                    name: name.clone(),
+                },
+            )?;
+            Ok(json!({
+                "ok": true,
+                "bone_id": bone_id.0,
+                "name": name,
+            }))
+        }
+        "character_reparent_bone" => {
+            let bone_id = parse_bone_id(args, "bone_id")?;
+            let parent = match args.get("parent_bone_id") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(parse_bone_id(args, "parent_bone_id")?),
+            };
+            history.execute(scene, Command::ReparentBone { bone_id, parent })?;
+            Ok(json!({
+                "ok": true,
+                "bone_id": bone_id.0,
+                "parent_bone_id": parent.map(|b| b.0),
+            }))
+        }
         "character_set_bone_scale" => {
             let bone_id = parse_bone_id(args, "bone_id")?;
             let scale = parse_opt_vec3(args, "scale")?
                 .ok_or_else(|| AiError::InvalidArguments("missing 'scale'".into()))?;
+            if scale.x <= 1e-6
+                || scale.y <= 1e-6
+                || scale.z <= 1e-6
+                || scale.x > 1000.0
+                || scale.y > 1000.0
+                || scale.z > 1000.0
+            {
+                return Err(AiError::InvalidArguments(
+                    "'scale' axes must be > 1e-6 and <= 1000.0".into(),
+                ));
+            }
             history.execute(scene, Command::SetBoneScale { bone_id, scale })?;
-            Ok(json!({ "ok": true, "bone_id": bone_id.0, "scale": scale.to_array() }))
+            let persisted = scene
+                .character_rig
+                .as_ref()
+                .and_then(|r| r.bone(bone_id))
+                .map(|b| b.pose_local.scale)
+                .unwrap_or(scale);
+            Ok(json!({ "ok": true, "bone_id": bone_id.0, "scale": persisted.to_array() }))
         }
         "character_set_bone_properties" => {
             let bone_id = parse_bone_id(args, "bone_id")?;
-            let rotation_limits_deg = match (
-                parse_opt_vec3(args, "min_deg")?,
-                parse_opt_vec3(args, "max_deg")?,
-            ) {
-                (Some(mn), Some(mx)) => {
-                    if mn.x > mx.x || mn.y > mx.y || mn.z > mx.z {
-                        return Err(AiError::InvalidArguments(
-                            "'min_deg' must be <= 'max_deg' on all axes".into(),
-                        ));
+            let clear_limits = parse_opt_bool_default(args, "clear_rotation_limits", false)?;
+            let parsed_min = parse_opt_vec3(args, "min_deg")?;
+            let parsed_max = parse_opt_vec3(args, "max_deg")?;
+            if clear_limits && (parsed_min.is_some() || parsed_max.is_some()) {
+                return Err(AiError::InvalidArguments(
+                    "cannot pass 'clear_rotation_limits: true' together with 'min_deg' or 'max_deg'"
+                        .into(),
+                ));
+            }
+            let rotation_limits_deg = if clear_limits {
+                tessel_core::PropertyPatch::Clear
+            } else {
+                match (parsed_min, parsed_max) {
+                    (Some(mn), Some(mx)) => {
+                        if mn.x > mx.x || mn.y > mx.y || mn.z > mx.z {
+                            return Err(AiError::InvalidArguments(
+                                "'min_deg' must be <= 'max_deg' on all axes".into(),
+                            ));
+                        }
+                        tessel_core::PropertyPatch::Set((mn.to_array(), mx.to_array()))
                     }
-                    Some(Some((mn.to_array(), mx.to_array())))
-                }
-                (None, None) => None,
-                _ => {
-                    return Err(AiError::InvalidArguments(
-                        "both 'min_deg' and 'max_deg' must be provided together".into(),
-                    ))
-                }
-            };
-            let opt_b = |k: &str| -> Result<Option<bool>, AiError> {
-                match args.get(k) {
-                    None | Some(Value::Null) => Ok(None),
-                    Some(Value::Bool(b)) => Ok(Some(*b)),
-                    Some(_) => Err(AiError::InvalidArguments(format!(
-                        "'{k}' must be a boolean"
-                    ))),
+                    (None, None) => tessel_core::PropertyPatch::Unchanged,
+                    _ => {
+                        return Err(AiError::InvalidArguments(
+                            "both 'min_deg' and 'max_deg' must be provided together".into(),
+                        ))
+                    }
                 }
             };
+            let inherit_rotation = parse_opt_bool_opt(args, "inherit_rotation")?;
+            let inherit_scale = parse_opt_bool_opt(args, "inherit_scale")?;
+            let connected = parse_opt_bool_opt(args, "connected")?;
+            let deform = parse_opt_bool_opt(args, "deform")?;
             let spring_stiffness = match args.get("spring_stiffness") {
                 None | Some(Value::Null) => None,
                 Some(_) => {
@@ -2297,19 +2389,90 @@ pub(super) fn execute(
                     Some(v as u8)
                 }
             };
+            let physics_collider = match args.get("physics_collider") {
+                None => tessel_core::PropertyPatch::Unchanged,
+                Some(Value::Null) => tessel_core::PropertyPatch::Clear,
+                Some(obj) if obj.is_object() => {
+                    let shape = obj.get("shape").and_then(Value::as_str).ok_or_else(|| {
+                        AiError::InvalidArguments(
+                            "'physics_collider.shape' must be 'capsule' or 'box'".into(),
+                        )
+                    })?;
+                    let parsed = match shape {
+                        "capsule" => {
+                            let radius = parse_opt_f32_finite(obj, "radius", 0.1)?;
+                            let height = parse_opt_f32_finite(obj, "height", 0.3)?;
+                            if radius <= 0.0 || height <= 0.0 || radius > 1000.0 || height > 1000.0
+                            {
+                                return Err(AiError::InvalidArguments(
+                                    "capsule 'radius' and 'height' must be in (0, 1000]".into(),
+                                ));
+                            }
+                            tessel_core::BoneColliderMeta::Capsule { radius, height }
+                        }
+                        "box" => {
+                            let he = parse_opt_vec3(obj, "half_extents")?.ok_or_else(|| {
+                                AiError::InvalidArguments(
+                                    "box collider requires 'half_extents' [x,y,z]".into(),
+                                )
+                            })?;
+                            if he.x <= 0.0
+                                || he.y <= 0.0
+                                || he.z <= 0.0
+                                || he.x > 1000.0
+                                || he.y > 1000.0
+                                || he.z > 1000.0
+                            {
+                                return Err(AiError::InvalidArguments(
+                                    "box 'half_extents' must be in (0, 1000]".into(),
+                                ));
+                            }
+                            tessel_core::BoneColliderMeta::Box {
+                                half_extents: he.to_array(),
+                            }
+                        }
+                        other => {
+                            return Err(AiError::InvalidArguments(format!(
+                                "unsupported collider shape '{other}'; use 'capsule' or 'box'"
+                            )));
+                        }
+                    };
+                    tessel_core::PropertyPatch::Set(parsed)
+                }
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'physics_collider' must be an object or null".into(),
+                    ));
+                }
+            };
+            if rotation_limits_deg == tessel_core::PropertyPatch::Unchanged
+                && inherit_rotation.is_none()
+                && inherit_scale.is_none()
+                && connected.is_none()
+                && deform.is_none()
+                && spring_stiffness.is_none()
+                && spring_damping.is_none()
+                && lod_level.is_none()
+                && physics_collider == tessel_core::PropertyPatch::Unchanged
+            {
+                return Err(AiError::InvalidArguments(
+                    "character_set_bone_properties requires at least one property field to update"
+                        .into(),
+                ));
+            }
             history.execute(
                 scene,
                 Command::SetBoneProperties {
                     bone_id,
                     rotation_limits_deg,
-                    inherit_rotation: opt_b("inherit_rotation")?,
-                    inherit_scale: opt_b("inherit_scale")?,
-                    connected: opt_b("connected")?,
-                    deform: opt_b("deform")?,
+                    inherit_rotation,
+                    inherit_scale,
+                    connected,
+                    deform,
                     spring_stiffness,
                     spring_damping,
                     lod_level,
-                    physics_collider: None,
+                    physics_collider,
                 },
             )?;
             Ok(json!({ "ok": true, "bone_id": bone_id.0 }))
@@ -2322,11 +2485,25 @@ pub(super) fn execute(
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| AiError::InvalidArguments("missing non-empty 'name'".into()))?
                 .to_string();
+            if parse_opt_bool_default(args, "remove", false)? {
+                history.execute(
+                    scene,
+                    Command::RemoveRigConstraint {
+                        name: cname.clone(),
+                    },
+                )?;
+                return Ok(json!({ "ok": true, "name": cname, "removed": true }));
+            }
             let kind = args
                 .get("kind")
                 .and_then(Value::as_str)
                 .ok_or_else(|| AiError::InvalidArguments("missing 'kind'".into()))?;
-            let weight = parse_opt_f32_finite(args, "weight", 1.0)?.clamp(0.0, 1.0);
+            let weight = parse_opt_f32_finite(args, "weight", 1.0)?;
+            if !(0.0..=1.0).contains(&weight) {
+                return Err(AiError::InvalidArguments(
+                    "'weight' must be finite in 0.0..=1.0".into(),
+                ));
+            }
             let constraint = match kind {
                 "ik_fk_blend" => tessel_core::BoneConstraint::IkFkBlend {
                     name: cname.clone(),
@@ -2335,17 +2512,33 @@ pub(super) fn execute(
                     end: parse_bone_id(args, "end")?,
                     target: parse_opt_vec3(args, "target")?
                         .ok_or_else(|| AiError::InvalidArguments("missing 'target'".into()))?,
-                    pole: parse_opt_vec3(args, "pole")?,
+                    pole: if args.get("pole").is_some_and(|v| !v.is_null()) {
+                        parse_opt_vec3(args, "pole")?
+                    } else {
+                        None
+                    },
                     weight,
                 },
-                "look_at" => tessel_core::BoneConstraint::LookAt {
-                    name: cname.clone(),
-                    bone_id: parse_bone_id(args, "bone_id")?,
-                    target: parse_opt_vec3(args, "target")?
-                        .ok_or_else(|| AiError::InvalidArguments("missing 'target'".into()))?,
-                    up: glam::Vec3::Y,
-                    influence: weight,
-                },
+                "look_at" => {
+                    let up = if args.get("up").is_some_and(|v| !v.is_null()) {
+                        parse_opt_vec3(args, "up")?.unwrap_or(glam::Vec3::Y)
+                    } else {
+                        glam::Vec3::Y
+                    };
+                    if up.length_squared() <= 1e-8 {
+                        return Err(AiError::InvalidArguments(
+                            "'up' vector must be non-zero".into(),
+                        ));
+                    }
+                    tessel_core::BoneConstraint::LookAt {
+                        name: cname.clone(),
+                        bone_id: parse_bone_id(args, "bone_id")?,
+                        target: parse_opt_vec3(args, "target")?
+                            .ok_or_else(|| AiError::InvalidArguments("missing 'target'".into()))?,
+                        up,
+                        influence: weight,
+                    }
+                }
                 "copy_transform" => tessel_core::BoneConstraint::CopyTransform {
                     name: cname.clone(),
                     bone_id: parse_bone_id(args, "bone_id")?,
@@ -2369,8 +2562,28 @@ pub(super) fn execute(
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| AiError::InvalidArguments("missing non-empty 'name'".into()))?
                 .to_string();
+            if parse_opt_bool_default(args, "remove", false)? {
+                history.execute(
+                    scene,
+                    Command::RemoveRigSocket {
+                        name: sname.clone(),
+                    },
+                )?;
+                return Ok(json!({ "ok": true, "name": sname, "removed": true }));
+            }
             let bone_id = parse_bone_id(args, "bone_id")?;
             let pos = parse_opt_vec3(args, "position")?.unwrap_or(glam::Vec3::ZERO);
+            let rot = if args.get("rotation_deg").is_some_and(|v| !v.is_null()) {
+                parse_rotation_deg(args)?
+            } else {
+                glam::Quat::IDENTITY
+            };
+            let scale = parse_opt_vec3(args, "scale")?.unwrap_or(glam::Vec3::ONE);
+            if scale.x <= 1e-6 || scale.y <= 1e-6 || scale.z <= 1e-6 {
+                return Err(AiError::InvalidArguments(
+                    "'scale' components must be > 0".into(),
+                ));
+            }
             history.execute(
                 scene,
                 Command::UpsertRigSocket {
@@ -2379,7 +2592,8 @@ pub(super) fn execute(
                         bone_id,
                         local_offset: tessel_core::Transform {
                             translation: pos,
-                            ..tessel_core::Transform::default()
+                            rotation: rot,
+                            scale,
                         },
                     },
                 },
@@ -2426,18 +2640,34 @@ pub(super) fn execute(
                     )?;
                     Ok(json!({ "ok": true, "action": "apply", "name": pname, "flipped": flipped }))
                 }
+                "delete" => {
+                    let pname = args
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| AiError::InvalidArguments("missing 'name'".into()))?
+                        .to_string();
+                    history.execute(
+                        scene,
+                        Command::DeletePosePreset {
+                            name: pname.clone(),
+                        },
+                    )?;
+                    Ok(json!({ "ok": true, "action": "delete", "name": pname }))
+                }
                 "mirror" => {
                     let left_to_right = parse_opt_bool_default(args, "left_to_right", true)?;
                     history.execute(scene, Command::MirrorRigPose { left_to_right })?;
                     Ok(json!({ "ok": true, "action": "mirror", "left_to_right": left_to_right }))
                 }
                 other => Err(AiError::InvalidArguments(format!(
-                    "unsupported action '{other}'; use save|apply|mirror"
+                    "unsupported action '{other}'; use save|apply|mirror|delete"
                 ))),
             }
         }
         "character_bake_spring_bones" => {
-            let clip_index = parse_opt_usize(args, "clip_index", 0)?;
+            let clip_index = resolve_clip_index_readonly(args, scene)?;
             let fps = parse_opt_f32_finite(args, "fps", 24.0)?;
             if !(1.0..=120.0).contains(&fps) {
                 return Err(AiError::InvalidArguments(
@@ -2456,7 +2686,8 @@ pub(super) fn execute(
             let clip_name = baked.name.clone();
             history.execute(
                 scene,
-                Command::UpsertAnimationClip {
+                Command::ReplaceAnimationClip {
+                    clip_index,
                     clip: baked,
                     activate: false,
                 },
@@ -2464,7 +2695,7 @@ pub(super) fn execute(
             Ok(json!({ "ok": true, "clip_index": clip_index, "clip_name": clip_name }))
         }
         "character_add_event" => {
-            let clip_index = parse_opt_usize(args, "clip_index", 0)?;
+            let clip_index = resolve_clip_index_readonly(args, scene)?;
             let time_secs = args
                 .get("time_secs")
                 .and_then(Value::as_f64)
@@ -2473,8 +2704,10 @@ pub(super) fn execute(
                 .ok_or_else(|| {
                     AiError::InvalidArguments("missing finite numeric 'time_secs'".into())
                 })?;
-            if time_secs < 0.0 {
-                return Err(AiError::InvalidArguments("'time_secs' must be >= 0".into()));
+            if !(0.0..=600.0).contains(&time_secs) {
+                return Err(AiError::InvalidArguments(
+                    "'time_secs' must be finite in 0.0..=600.0".into(),
+                ));
             }
             let ename = args
                 .get("name")
@@ -2506,6 +2739,20 @@ pub(super) fn execute(
             Ok(
                 json!({ "ok": true, "clip_index": clip_index, "name": ename, "time_secs": time_secs }),
             )
+        }
+        "character_remove_event" => {
+            let clip_index = resolve_clip_index_readonly(args, scene)?;
+            let event_index = parse_opt_usize_opt(args, "event_index")?.ok_or_else(|| {
+                AiError::InvalidArguments("missing non-negative integer 'event_index'".into())
+            })?;
+            history.execute(
+                scene,
+                Command::RemoveAnimationEvent {
+                    clip_index,
+                    event_index,
+                },
+            )?;
+            Ok(json!({ "ok": true, "clip_index": clip_index, "event_index": event_index }))
         }
         "character_apply_foot_roll" => {
             let heel_id = parse_bone_id(args, "heel_id")?;

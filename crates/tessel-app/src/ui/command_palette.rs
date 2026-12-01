@@ -21,6 +21,7 @@ enum PaletteAction {
     ImportMesh,
     Undo,
     Redo,
+    FocusCamera,
     ResetCamera,
     SpawnStarterBipedVoxel,
     NewPixelCanvas,
@@ -143,8 +144,13 @@ const ACTIONS: &[ActionEntry] = &[
         action: PaletteAction::Redo,
     },
     ActionEntry {
-        label: "Reset Camera View",
+        label: "Focus Camera on Selected / Scene",
         shortcut: "F",
+        action: PaletteAction::FocusCamera,
+    },
+    ActionEntry {
+        label: "Reset Camera View",
+        shortcut: "Shift+F",
         action: PaletteAction::ResetCamera,
     },
 ];
@@ -170,6 +176,7 @@ pub struct CommandPaletteContext<'a> {
     pub scene: &'a mut SceneState,
     pub history: &'a mut HistoryStack,
     pub camera_3d: &'a mut OrbitCamera,
+    pub camera_3d_target: &'a mut Option<OrbitCamera>,
     pub camera_2d: &'a mut PixelCamera2D,
     pub viewport_logical_size: [f32; 2],
     pub export_open: &'a mut bool,
@@ -184,6 +191,7 @@ pub fn show_command_palette(ctx: &egui::Context, c: CommandPaletteContext<'_>) {
         scene,
         history,
         camera_3d,
+        camera_3d_target,
         camera_2d,
         viewport_logical_size,
         export_open,
@@ -289,6 +297,7 @@ pub fn show_command_palette(ctx: &egui::Context, c: CommandPaletteContext<'_>) {
                 scene,
                 history,
                 camera_3d,
+                camera_3d_target,
                 camera_2d,
                 viewport_logical_size,
                 export_open,
@@ -309,6 +318,7 @@ struct CommandPaletteExec<'a> {
     scene: &'a mut SceneState,
     history: &'a mut HistoryStack,
     camera_3d: &'a mut OrbitCamera,
+    camera_3d_target: &'a mut Option<OrbitCamera>,
     camera_2d: &'a mut PixelCamera2D,
     viewport_logical_size: [f32; 2],
     export_open: &'a mut bool,
@@ -322,6 +332,7 @@ fn execute_action(ctx: &egui::Context, action: PaletteAction, e: CommandPaletteE
         scene,
         history,
         camera_3d,
+        camera_3d_target,
         camera_2d,
         viewport_logical_size,
         export_open,
@@ -350,9 +361,17 @@ fn execute_action(ctx: &egui::Context, action: PaletteAction, e: CommandPaletteE
         PaletteAction::Redo => {
             super::redo_history(ctx, history, scene);
         }
+        PaletteAction::FocusCamera => match scene.active_mode {
+            AppMode::Pixel => camera_2d.fit_active_canvas(viewport_logical_size, scene),
+            _ => {
+                let mut goal = *camera_3d;
+                super::viewport::focus_camera_on_selection_or_scene(scene, &mut goal);
+                *camera_3d_target = Some(goal);
+            }
+        },
         PaletteAction::ResetCamera => match scene.active_mode {
             AppMode::Pixel => camera_2d.fit_active_canvas(viewport_logical_size, scene),
-            _ => camera_3d.reset(),
+            _ => *camera_3d_target = Some(OrbitCamera::new()),
         },
         PaletteAction::NewPixelCanvas => {
             if scene.active_mode == AppMode::Pixel {
@@ -555,6 +574,7 @@ mod tests {
         let mut scene = SceneState::new();
         let mut history = HistoryStack::new();
         let mut cam3d = OrbitCamera::new();
+        let mut cam3d_target = None;
         let mut cam2d = PixelCamera2D::new();
         let mut export_open = false;
         let mut import_mesh = false;
@@ -569,6 +589,7 @@ mod tests {
                 scene: &mut scene,
                 history: &mut history,
                 camera_3d: &mut cam3d,
+                camera_3d_target: &mut cam3d_target,
                 camera_2d: &mut cam2d,
                 viewport_logical_size: [1280.0, 720.0],
                 export_open: &mut export_open,
@@ -590,6 +611,7 @@ mod tests {
                 scene: &mut scene,
                 history: &mut history,
                 camera_3d: &mut cam3d,
+                camera_3d_target: &mut cam3d_target,
                 camera_2d: &mut cam2d,
                 viewport_logical_size: [1280.0, 720.0],
                 export_open: &mut export_open,
@@ -607,6 +629,7 @@ mod tests {
                 scene: &mut scene,
                 history: &mut history,
                 camera_3d: &mut cam3d,
+                camera_3d_target: &mut cam3d_target,
                 camera_2d: &mut cam2d,
                 viewport_logical_size: [1280.0, 720.0],
                 export_open: &mut export_open,
@@ -616,5 +639,51 @@ mod tests {
             },
         );
         assert_eq!(requested_mode, Some(AppMode::Pixel));
+
+        // FocusCamera targets off-center node smoothly via camera_3d_target.
+        scene.active_mode = AppMode::LowPoly;
+        history
+            .execute(
+                &mut scene,
+                Command::CreatePrimitiveMesh {
+                    name: "Distant".into(),
+                    kind: PrimitiveKind::Cube,
+                    size: 2.0,
+                    material: PaletteIndex::new(1).unwrap(),
+                },
+            )
+            .unwrap();
+        let nid = scene.selected_node.unwrap();
+        let tx = tessel_core::Transform {
+            translation: glam::Vec3::new(18.0, 0.0, -12.0),
+            ..Default::default()
+        };
+        history
+            .execute(
+                &mut scene,
+                Command::SetNodeTransform {
+                    node_id: nid,
+                    transform: tx,
+                },
+            )
+            .unwrap();
+        execute_action(
+            &ctx,
+            PaletteAction::FocusCamera,
+            CommandPaletteExec {
+                scene: &mut scene,
+                history: &mut history,
+                camera_3d: &mut cam3d,
+                camera_3d_target: &mut cam3d_target,
+                camera_2d: &mut cam2d,
+                viewport_logical_size: [1280.0, 720.0],
+                export_open: &mut export_open,
+                import_mesh: &mut import_mesh,
+                new_project: &mut new_project,
+                requested_mode: &mut requested_mode,
+            },
+        );
+        let goal = cam3d_target.expect("FocusCamera should set camera_3d_target");
+        assert!((goal.target.x - 18.0).abs() < 0.1);
     }
 }

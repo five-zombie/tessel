@@ -19,17 +19,18 @@ pub use cloth::{
 };
 pub use constraints::{
     apply_foot_roll, bake_spring_bones, evaluate_rig_constraints, mirror_rig_pose,
-    prune_and_normalize_weights, retarget_clip_from_mixamo, swap_rig_pose_lr, AnimationEventKey,
+    prune_and_normalize_weights, retarget_clip_from_mixamo, safe_decompose_trs,
+    safe_matrix_rotation, safe_quat_normalize, swap_rig_pose_lr, AnimationEventKey,
     BoneColliderMeta, BoneConstraint, BoneGroup, RigSocket, MIXAMO_TO_TESSEL_MAP,
 };
 pub use gizmo::{
     apply_stick_gizmo_pose, bone_longitudinal_axis, find_mirror_bone, snap_angle_deg,
     StickGizmoMode, StickGizmoParams, StickGizmoSettings,
 };
-pub use ik::{solve_chain_ik, solve_for_rig, solve_two_bone_ik};
+pub use ik::{solve_chain_ik, solve_chain_ik_with_pole, solve_for_rig, solve_two_bone_ik};
 pub use nano::{BoneId, Keyframe, KeyframeInterpolation};
 pub use rig::{
-    CharacterRig, ClipGroundingRequest, ClipLayer, ContactChain, GroundingOptions, SampledBonePose,
-    SkinBinding, SurfaceHit, SurfaceSource, SurfaceTarget,
+    CharacterRig, ClipGroundingRequest, ClipLayer, ClipLayerBlendMode, ContactChain,
+    GroundingOptions, SampledBonePose, SkinBinding, SurfaceHit, SurfaceSource, SurfaceTarget,
 };
 pub use skin::{AutoSkinSolver, SkinnedBoundsCache, VertexSkinWeights};

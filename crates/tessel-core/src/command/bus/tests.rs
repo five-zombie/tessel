@@ -99,7 +99,10 @@ fn phase_i_audit_rejects_inverted_rotation_limits_and_invalid_constraints() {
             &mut scene,
             Command::SetBoneProperties {
                 bone_id,
-                rotation_limits_deg: Some(Some(([30.0, 0.0, 0.0], [-30.0, 0.0, 0.0]))),
+                rotation_limits_deg: crate::PropertyPatch::Set((
+                    [30.0, 0.0, 0.0],
+                    [-30.0, 0.0, 0.0]
+                )),
                 inherit_rotation: None,
                 inherit_scale: None,
                 connected: None,
@@ -107,7 +110,7 @@ fn phase_i_audit_rejects_inverted_rotation_limits_and_invalid_constraints() {
                 spring_stiffness: None,
                 spring_damping: None,
                 lod_level: None,
-                physics_collider: None,
+                physics_collider: crate::PropertyPatch::Unchanged,
             },
         ),
         Err(CoreError::OutOfBounds)
@@ -238,7 +241,7 @@ fn phase_i_audit_apply_pose_preset_flipped_swaps_lr_and_spring_bake_is_stable() 
             &mut scene,
             Command::SetBoneProperties {
                 bone_id: left_arm,
-                rotation_limits_deg: None,
+                rotation_limits_deg: crate::PropertyPatch::Unchanged,
                 inherit_rotation: None,
                 inherit_scale: None,
                 connected: None,
@@ -246,7 +249,7 @@ fn phase_i_audit_apply_pose_preset_flipped_swaps_lr_and_spring_bake_is_stable() 
                 spring_stiffness: Some(200.0),
                 spring_damping: Some(0.1),
                 lod_level: None,
-                physics_collider: None,
+                physics_collider: crate::PropertyPatch::Unchanged,
             },
         )
         .unwrap();
@@ -655,6 +658,8 @@ fn h1_post_process_and_material_contracts_validate_sync_and_undo() {
         bloom_enabled: true,
         bloom_threshold: 0.85,
         bloom_intensity: 0.75,
+        bloom_radius: 1.5,
+        allow_post_process_in_npr: true,
         exposure: 1.4,
         aces_enabled: true,
         fog_enabled: true,
@@ -690,6 +695,94 @@ fn h1_post_process_and_material_contracts_validate_sync_and_undo() {
     assert!((scene.post_process.bloom_intensity - 1.1).abs() < 1e-6);
     history.undo(&mut scene).unwrap();
     assert!(!scene.post_process.bloom_enabled);
+
+    // Command::SetSumieSettings validates finite inputs, clamps bounds, and undoes cleanly.
+    let bad_sumie = crate::SumieSettings {
+        outline_width: f32::NAN,
+        ..Default::default()
+    };
+    assert!(matches!(
+        history.execute(&mut scene, Command::SetSumieSettings(bad_sumie)),
+        Err(CoreError::OutOfBounds)
+    ));
+    let custom_sumie = crate::SumieSettings {
+        outline_width: 0.03,
+        paper_grain: 0.12,
+        ink_rim_strength: 0.8,
+        specular_strength: 0.4,
+        ink_color: [0.1, 0.2, 0.3],
+        band_thresholds: [0.18, 0.62],
+        paper_grain_scale: 32.0,
+        ink_rim_power: 3.5,
+        outline_distance_scale: 0.12,
+    };
+    history
+        .execute(&mut scene, Command::SetSumieSettings(custom_sumie))
+        .unwrap();
+    assert_eq!(scene.sumie, custom_sumie);
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.sumie, crate::SumieSettings::default());
+
+    // S3: EnvironmentSettings & LightingSettings validate, clamp, undo/redo, and preserve serde defaults.
+    let bad_env = crate::EnvironmentSettings {
+        grid_spacing: f32::NAN,
+        ..Default::default()
+    };
+    assert_eq!(
+        history.execute(&mut scene, Command::SetEnvironmentSettings(bad_env)),
+        Err(CoreError::OutOfBounds)
+    );
+    let washi_env = crate::EnvironmentSettings::washi_paper();
+    history
+        .execute(&mut scene, Command::SetEnvironmentSettings(washi_env))
+        .unwrap();
+    assert_eq!(scene.environment, washi_env);
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.environment, crate::EnvironmentSettings::dark_studio());
+
+    let bad_light = crate::LightingSettings {
+        shadow_strength: f32::INFINITY,
+        ..Default::default()
+    };
+    assert_eq!(
+        history.execute(&mut scene, Command::SetLightingSettings(bad_light)),
+        Err(CoreError::OutOfBounds)
+    );
+    let custom_light = crate::LightingSettings {
+        shadow_strength: 0.8,
+        key_light_color: [1.0, 0.95, 0.85],
+        key_intensity: 1.4,
+        ambient_intensity: 0.75,
+        fill_intensity: 0.4,
+        rim_intensity: 0.25,
+    };
+    history
+        .execute(&mut scene, Command::SetLightingSettings(custom_light))
+        .unwrap();
+    assert_eq!(scene.lighting, custom_light);
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.lighting, crate::LightingSettings::default());
+
+    // Command::ImportVoxelVolume inserts a pre-populated volume in 1 undoable step.
+    let mut imported_vol = crate::VoxelVolume::new();
+    let vox_color = PaletteIndex::new(3).unwrap();
+    imported_vol.set(VoxelCoord::new(1, 2, 3), Some(vox_color));
+    history
+        .execute(
+            &mut scene,
+            Command::ImportVoxelVolume {
+                name: "ImportedVox".into(),
+                volume: Box::new(imported_vol),
+            },
+        )
+        .unwrap();
+    let imported_id = scene.selected_node.unwrap();
+    assert_eq!(
+        scene.voxel_volumes[&imported_id].get(VoxelCoord::new(1, 2, 3)),
+        Some(vox_color)
+    );
+    history.undo(&mut scene).unwrap();
+    assert!(!scene.voxel_volumes.contains_key(&imported_id));
 
     // PaletteEntry & MeshMaterial reject NaN and clamp HDR emissive / transmission / IOR.
     let idx = PaletteIndex::new(5).unwrap();
@@ -1021,4 +1114,192 @@ fn flood_fill_pixels_uses_compact_rle_undo_and_roundtrips_undo_redo() {
         ),
         Err(CoreError::OutOfBounds)
     );
+}
+
+#[test]
+fn audit_command_bus_regressions_clips_bones_rollback_and_pixel_layer() {
+    use crate::HistoryStack;
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // 1. RemoveAnimationClip on last clip stops playing & clears overrides
+    history.execute(&mut scene, Command::ApplyBipedRig).unwrap();
+    scene.character_rig.as_mut().unwrap().playing = true;
+    while scene
+        .character_rig
+        .as_ref()
+        .is_some_and(|r| !r.animations.is_empty())
+    {
+        history
+            .execute(&mut scene, Command::RemoveAnimationClip { clip_index: 0 })
+            .unwrap();
+    }
+    assert!(!scene.character_rig.as_ref().unwrap().playing);
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.character_rig.as_ref().unwrap().animations.len(), 1);
+
+    // 2. ReplaceAnimationClip targets exact index even when clip names collide
+    history
+        .execute(
+            &mut scene,
+            Command::AddAnimationClip {
+                name: "Dup".into(),
+                duration_secs: 1.0,
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::AddAnimationClip {
+                name: "Dup".into(),
+                duration_secs: 2.0,
+            },
+        )
+        .unwrap();
+    let idx_second = scene.character_rig.as_ref().unwrap().animations.len() - 1;
+    let mut replacement = crate::character::AnimationClip::new_empty("Dup", 4.0);
+    replacement.stepped_fps = Some(12.0);
+    history
+        .execute(
+            &mut scene,
+            Command::ReplaceAnimationClip {
+                clip_index: idx_second,
+                clip: replacement,
+                activate: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        scene.character_rig.as_ref().unwrap().animations[idx_second - 1].duration_secs,
+        1.0
+    );
+    assert_eq!(
+        scene.character_rig.as_ref().unwrap().animations[idx_second].duration_secs,
+        4.0
+    );
+    history.undo(&mut scene).unwrap();
+    assert_eq!(
+        scene.character_rig.as_ref().unwrap().animations[idx_second].duration_secs,
+        2.0
+    );
+
+    // 3. RemoveBone cleans dangling selected_bone and remaps manual skin_weights
+    history
+        .execute(
+            &mut scene,
+            Command::CreatePrimitiveMesh {
+                name: "Skinned".into(),
+                kind: crate::mesh::PrimitiveKind::Cube,
+                size: 1.0,
+                material: PaletteIndex::new(1).unwrap(),
+            },
+        )
+        .unwrap();
+    let mesh_id = scene.selected_node.unwrap();
+    // Bone index 5 -> LeftLeg, index 6 -> RightLeg; attach skin weights to bone 6 and remove bone 5
+    scene
+        .lowpoly_meshes
+        .get_mut(&mesh_id)
+        .unwrap()
+        .skin_weights
+        .insert(
+            0,
+            crate::character::VertexSkinWeights {
+                joints: [6, 5, 0, 0],
+                weights: [0.6, 0.4, 0.0, 0.0],
+            },
+        );
+    scene.selected_bone = Some(BoneId(5));
+    history
+        .execute(&mut scene, Command::RemoveBone { bone_id: BoneId(5) })
+        .unwrap();
+    assert_eq!(scene.selected_bone, None);
+    let remapped = scene.lowpoly_meshes[&mesh_id].skin_weights[&0];
+    // Old joint 6 moved to index 5 and renormalized to weight 1.0
+    assert_eq!(remapped.joints[0], 5);
+    assert!((remapped.weights[0] - 1.0).abs() < 1e-5);
+
+    // 4. UpsertRigConstraint trims whitespace so RemoveRigConstraint finds it cleanly
+    history
+        .execute(
+            &mut scene,
+            Command::UpsertRigConstraint {
+                constraint: crate::character::BoneConstraint::LookAt {
+                    name: "  AimHead  ".into(),
+                    bone_id: BoneId(2),
+                    target: glam::Vec3::new(0.0, 1.5, 2.0),
+                    up: glam::Vec3::Y,
+                    influence: 0.75,
+                },
+            },
+        )
+        .unwrap();
+    match &scene.character_rig.as_ref().unwrap().constraints[0] {
+        crate::character::BoneConstraint::LookAt { name, .. } => assert_eq!(name, "AimHead"),
+        other => panic!("expected LookAt constraint, got {other:?}"),
+    }
+    history
+        .execute(
+            &mut scene,
+            Command::RemoveRigConstraint {
+                name: "AimHead".into(),
+            },
+        )
+        .unwrap();
+    assert!(scene.character_rig.as_ref().unwrap().constraints.is_empty());
+
+    // 5. SetNodeTransformKeyframe fails atomically without leaving an orphan rig when node_id is missing
+    let mut clean_scene = SceneState::new();
+    let mut clean_hist = HistoryStack::new();
+    assert!(clean_hist
+        .execute(
+            &mut clean_scene,
+            Command::SetNodeTransformKeyframe {
+                clip_index: 0,
+                node_id: NodeId(9999),
+                keyframe: crate::character::Keyframe::rotation_only(0.0, glam::Quat::IDENTITY),
+            },
+        )
+        .is_err());
+    assert!(clean_scene.character_rig.is_none());
+
+    // 6. SetActivePixelLayer execute + undo + redo
+    history
+        .execute(
+            &mut scene,
+            Command::CreatePixelCanvas {
+                name: "LayerTest".into(),
+                width: 8,
+                height: 8,
+            },
+        )
+        .unwrap();
+    let pix_id = scene.active_pixel_node().unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::AddPixelLayer {
+                node_id: pix_id,
+                frame: FrameIndex(0),
+                name: "Top".into(),
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::SetActivePixelLayer {
+                node_id: pix_id,
+                frame: FrameIndex(0),
+                layer_index: 0,
+            },
+        )
+        .unwrap();
+    assert_eq!(scene.pixel_canvases[&pix_id].frames[0].active_layer, 0);
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.pixel_canvases[&pix_id].frames[0].active_layer, 1);
+    history.redo(&mut scene).unwrap();
+    assert_eq!(scene.pixel_canvases[&pix_id].frames[0].active_layer, 0);
 }

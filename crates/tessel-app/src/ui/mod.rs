@@ -2,10 +2,13 @@ pub mod command_palette;
 pub mod export_dialog;
 pub mod icons;
 pub mod inspector;
+pub mod inspector_s4;
+pub mod inspector_s5;
 pub mod mcp_dialog;
 pub mod quick_start;
 pub mod rotate_gizmo;
 pub mod settings_dialog;
+pub mod shortcuts_dialog;
 pub mod status_bar;
 pub mod theme;
 pub mod timeline;
@@ -66,6 +69,57 @@ impl<T: Send + 'static> AsyncJobSlot<T> {
 
 const UI_LAST_ERROR_ID: &str = "tessel_ui_last_error";
 const UI_RIG_STATUS_ID: &str = "tessel_ui_rig_status";
+const UI_ACTIVE_DEBOUNCES_ID: &str = "tessel_active_debounces";
+
+/// Shared label lookup for optional `BoneId` combos.
+pub(crate) fn bone_label_or(
+    bones: &[(tessel_core::BoneId, String)],
+    id: Option<tessel_core::BoneId>,
+    empty_label: &str,
+) -> String {
+    id.and_then(|bid| {
+        bones
+            .iter()
+            .find(|(i, _)| *i == bid)
+            .map(|(_, n)| n.clone())
+    })
+    .unwrap_or_else(|| empty_label.to_string())
+}
+
+/// Shared 3-axis `DragValue` row with configurable optional range.
+pub(crate) fn drag_vec3_row_range(
+    ui: &mut egui::Ui,
+    label: &str,
+    v: &mut [f32; 3],
+    speed: f32,
+    range: Option<std::ops::RangeInclusive<f32>>,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(label)
+                .size(10.5)
+                .color(theme::tokens::ON_SURFACE_VARIANT),
+        );
+        for (prefix, val) in ["X ", "Y ", "Z "].into_iter().zip(v.iter_mut()) {
+            let mut dv = egui::DragValue::new(val)
+                .speed(speed)
+                .prefix(prefix)
+                .fixed_decimals(2);
+            if let Some(ref r) = range {
+                dv = dv.range(r.clone());
+            }
+            let r = ui.add(dv);
+            changed |= r.changed();
+        }
+    });
+    changed
+}
+
+/// Shared unbounded 3-axis `DragValue` row.
+pub(crate) fn drag_vec3_row(ui: &mut egui::Ui, label: &str, v: &mut [f32; 3], speed: f32) -> bool {
+    drag_vec3_row_range(ui, label, v, speed, None)
+}
 
 /// Pending async file-dialog actions requested by character rig UI controls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -135,6 +189,51 @@ pub fn redo_history(ctx: &egui::Context, history: &mut HistoryStack, scene: &mut
     }
 }
 
+#[derive(Clone, Default)]
+struct PendingDebounceEntry {
+    restore: Option<Command>,
+    latest: Option<Command>,
+}
+
+/// Flushes any in-progress debounced slider/drag edits into `HistoryStack` (e.g. on window blur)
+/// so interrupted drags never leave un-undoable scene mutations behind.
+pub fn flush_debounced_commands(
+    ctx: &egui::Context,
+    history: &mut HistoryStack,
+    scene: &mut SceneState,
+) {
+    let list_id = egui::Id::new(UI_ACTIVE_DEBOUNCES_ID);
+    let ids = ctx
+        .data_mut(|d| d.remove_temp::<Vec<egui::Id>>(list_id))
+        .unwrap_or_default();
+    for id in ids {
+        if let Some(entry) = ctx.data_mut(|d| d.remove_temp::<PendingDebounceEntry>(id)) {
+            if let Some(prev) = entry.restore {
+                if let Err(err) = prev.apply(scene) {
+                    push_ui_error(ctx, err);
+                }
+            }
+            if let Some(latest) = entry.latest {
+                exec_history(ctx, history, scene, latest);
+            }
+        }
+    }
+}
+
+/// Discards any orphaned debounced drag snapshots without mutating the active scene
+/// (used when replacing/resetting the scene).
+pub fn clear_debounced_commands(ctx: &egui::Context) {
+    let list_id = egui::Id::new(UI_ACTIVE_DEBOUNCES_ID);
+    let ids = ctx
+        .data_mut(|d| d.remove_temp::<Vec<egui::Id>>(list_id))
+        .unwrap_or_default();
+    ctx.data_mut(|d| {
+        for id in ids {
+            d.remove_temp::<PendingDebounceEntry>(id);
+        }
+    });
+}
+
 /// Debounces continuous slider / `DragValue` edits so an entire drag produces a single
 /// `HistoryStack` entry instead of flooding undo history every frame.
 #[allow(clippy::too_many_arguments)]
@@ -149,11 +248,41 @@ pub fn commit_debounced_command(
     restore_cmd: impl FnOnce(&SceneState) -> Option<Command>,
     new_cmd: Command,
 ) {
+    let id = id.with(scene.scene_uid());
+    let list_id = egui::Id::new(UI_ACTIVE_DEBOUNCES_ID);
+    let untrack = |ctx: &egui::Context, target: egui::Id| {
+        ctx.data_mut(|d| {
+            if let Some(mut list) = d.get_temp::<Vec<egui::Id>>(list_id) {
+                list.retain(|&x| x != target);
+                if list.is_empty() {
+                    d.remove_temp::<Vec<egui::Id>>(list_id);
+                } else {
+                    d.insert_temp(list_id, list);
+                }
+            }
+        });
+    };
+
     if changed && dragging {
-        let has_snapshot = ctx.data(|d| d.get_temp::<Option<Command>>(id).is_some());
-        if !has_snapshot {
-            ctx.data_mut(|d| d.insert_temp(id, restore_cmd(scene)));
-        }
+        let existing = ctx.data(|d| d.get_temp::<PendingDebounceEntry>(id));
+        let restore = match existing {
+            Some(entry) => entry.restore,
+            None => restore_cmd(scene),
+        };
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                id,
+                PendingDebounceEntry {
+                    restore,
+                    latest: Some(new_cmd.clone()),
+                },
+            );
+            let mut list = d.get_temp::<Vec<egui::Id>>(list_id).unwrap_or_default();
+            if !list.contains(&id) {
+                list.push(id);
+                d.insert_temp(list_id, list);
+            }
+        });
         if let Err(err) = new_cmd.apply(scene) {
             push_ui_error(ctx, err);
         }
@@ -161,9 +290,14 @@ pub fn commit_debounced_command(
     }
 
     if drag_stopped {
-        let drag_entry = ctx.data_mut(|d| d.remove_temp::<Option<Command>>(id));
+        let drag_entry = ctx.data_mut(|d| d.remove_temp::<PendingDebounceEntry>(id));
+        untrack(ctx, id);
         let had_drag_change = drag_entry.is_some();
-        if let Some(Some(prev)) = drag_entry {
+        if let Some(PendingDebounceEntry {
+            restore: Some(prev),
+            ..
+        }) = drag_entry
+        {
             if let Err(err) = prev.apply(scene) {
                 push_ui_error(ctx, err);
             }
@@ -175,9 +309,12 @@ pub fn commit_debounced_command(
     }
 
     if changed {
-        if let Some(prev) = ctx
-            .data_mut(|d| d.remove_temp::<Option<Command>>(id))
-            .flatten()
+        let drag_entry = ctx.data_mut(|d| d.remove_temp::<PendingDebounceEntry>(id));
+        untrack(ctx, id);
+        if let Some(PendingDebounceEntry {
+            restore: Some(prev),
+            ..
+        }) = drag_entry
         {
             if let Err(err) = prev.apply(scene) {
                 push_ui_error(ctx, err);

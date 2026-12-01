@@ -79,15 +79,17 @@ pub enum VoxelTool {
     Erase,
     Paint,
     BoxFill,
+    EllipsoidFill,
     Eyedropper,
 }
 
 impl VoxelTool {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Place,
         Self::Erase,
         Self::Paint,
         Self::BoxFill,
+        Self::EllipsoidFill,
         Self::Eyedropper,
     ];
 
@@ -97,6 +99,7 @@ impl VoxelTool {
             Self::Erase => "Erase",
             Self::Paint => "Paint",
             Self::BoxFill => "Box",
+            Self::EllipsoidFill => "Ellipsoid",
             Self::Eyedropper => "Picker",
         }
     }

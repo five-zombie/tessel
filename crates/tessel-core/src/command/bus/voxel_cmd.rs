@@ -33,6 +33,20 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 previous_selection,
             }
         }
+        Command::ImportVoxelVolume { name, volume } => {
+            let (id, previous_selection) = insert_validated_scene_node(
+                scene,
+                name,
+                NodeKind::VoxelVolume,
+                None,
+                Transform::default(),
+            )?;
+            scene.voxel_volumes.insert(id, (**volume).clone());
+            UndoDelta::RemoveNode {
+                id,
+                previous_selection,
+            }
+        }
         Command::SetVoxels { node_id, edits } => {
             let volume = scene
                 .voxel_volumes

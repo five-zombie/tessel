@@ -6,4 +6,4 @@ mod writer;
 mod tests;
 
 pub(crate) use collect::CollectedMesh;
-pub use writer::export_glb_bytes;
+pub use writer::{export_glb_bytes, export_glb_bytes_with_options};

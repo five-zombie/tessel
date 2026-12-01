@@ -74,10 +74,12 @@ pub enum ToolIcon {
     Stop,
     NewProject,
     Hand,
+    Pan,
     Select,
     Sun,
     SceneCamera,
     CameraGizmo,
+    Keyboard,
 }
 
 impl ToolIcon {
@@ -152,17 +154,19 @@ impl ToolIcon {
             Self::Stop => r::STOP,
             Self::NewProject => r::FILE_PLUS,
             Self::Hand => r::HAND,
+            Self::Pan => r::ARROWS_OUT_CARDINAL,
             Self::Select => r::CURSOR,
             Self::Sun => r::SUN,
             Self::SceneCamera => r::VIDEO_CAMERA,
             Self::CameraGizmo => r::APERTURE,
+            Self::Keyboard => r::KEYBOARD,
         }
     }
 }
 
 /// Every icon, for the headless paint smoke test below.
 #[cfg(test)]
-pub const ALL: [ToolIcon; 70] = [
+pub const ALL: [ToolIcon; 72] = [
     ToolIcon::Pencil,
     ToolIcon::Eraser,
     ToolIcon::Fill,
@@ -229,10 +233,12 @@ pub const ALL: [ToolIcon; 70] = [
     ToolIcon::Stop,
     ToolIcon::NewProject,
     ToolIcon::Hand,
+    ToolIcon::Pan,
     ToolIcon::Select,
     ToolIcon::Sun,
     ToolIcon::SceneCamera,
     ToolIcon::CameraGizmo,
+    ToolIcon::Keyboard,
 ];
 
 /// One clickable toolbar cell. To add a button, push one of these into a
@@ -417,6 +423,7 @@ pub fn voxel_tool_icon(tool: tessel_core::VoxelTool) -> (ToolIcon, &'static str)
         tessel_core::VoxelTool::Erase => (ToolIcon::Eraser, tool.label()),
         tessel_core::VoxelTool::Paint => (ToolIcon::Brush, tool.label()),
         tessel_core::VoxelTool::BoxFill => (ToolIcon::BoxFill, tool.label()),
+        tessel_core::VoxelTool::EllipsoidFill => (ToolIcon::Sphere, tool.label()),
         tessel_core::VoxelTool::Eyedropper => (ToolIcon::Eyedropper, tool.label()),
     }
 }

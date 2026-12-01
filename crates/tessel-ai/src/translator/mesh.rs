@@ -842,8 +842,11 @@ pub(super) fn execute(
                 .ok_or_else(|| AiError::InvalidArguments("low-poly mesh not found".into()))?;
 
             let resolve_opt_color = |field: &str| -> Result<Option<Rgba8>, AiError> {
-                let Some(raw) = args.get(field).and_then(Value::as_u64) else {
-                    return Ok(None);
+                let raw = match args.get(field) {
+                    None | Some(Value::Null) => return Ok(None),
+                    Some(v) => v.as_u64().ok_or_else(|| {
+                        AiError::InvalidArguments(format!("'{field}' must be an integer 1..=255"))
+                    })?,
                 };
                 let idx = u8::try_from(raw)
                     .ok()
@@ -854,6 +857,44 @@ pub(super) fn execute(
                 })?;
                 Ok(Some(color))
             };
+            let parse_opt_f32_clamped = |field: &str,
+                                         lo: f32,
+                                         hi: f32|
+             -> Result<Option<f32>, AiError> {
+                match args.get(field) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(v) => {
+                        let f = v.as_f64().ok_or_else(|| {
+                            AiError::InvalidArguments(format!("'{field}' must be a finite number"))
+                        })? as f32;
+                        if !f.is_finite() {
+                            return Err(AiError::InvalidArguments(format!(
+                                "'{field}' must be a finite number"
+                            )));
+                        }
+                        Ok(Some(f.clamp(lo, hi)))
+                    }
+                }
+            };
+            let parse_opt_u32_range =
+                |field: &str, lo: u32, hi: u32| -> Result<Option<u32>, AiError> {
+                    match args.get(field) {
+                        None | Some(Value::Null) => Ok(None),
+                        Some(v) => {
+                            let n = v.as_u64().ok_or_else(|| {
+                                AiError::InvalidArguments(format!(
+                                    "'{field}' must be an integer in {lo}..={hi}"
+                                ))
+                            })?;
+                            if !(u64::from(lo)..=u64::from(hi)).contains(&n) {
+                                return Err(AiError::InvalidArguments(format!(
+                                    "'{field}' must be in {lo}..={hi}"
+                                )));
+                            }
+                            Ok(Some(n as u32))
+                        }
+                    }
+                };
 
             let base_color = if let Some(c) = resolve_opt_color("base_palette_index")? {
                 c
@@ -871,34 +912,40 @@ pub(super) fn execute(
             if let Some(c) = resolve_opt_color("cavity_palette_index")? {
                 params.cavity_dirt_color = c;
             }
-            if let Some(v) = args.get("edge_strength").and_then(Value::as_f64) {
-                params.edge_strength = (v as f32).clamp(0.0, 1.0);
+            if let Some(v) = parse_opt_f32_clamped("edge_strength", 0.0, 1.0)? {
+                params.edge_strength = v;
             }
-            if let Some(v) = args.get("edge_threshold").and_then(Value::as_f64) {
-                params.edge_threshold = (v as f32).clamp(0.5, 0.95);
+            if let Some(v) = parse_opt_f32_clamped("edge_threshold", 0.5, 0.95)? {
+                params.edge_threshold = v;
             }
-            if let Some(v) = args.get("cavity_strength").and_then(Value::as_f64) {
-                params.cavity_strength = (v as f32).clamp(0.0, 1.0);
+            if let Some(v) = parse_opt_f32_clamped("cavity_strength", 0.0, 1.0)? {
+                params.cavity_strength = v;
             }
-            if let Some(v) = args.get("cavity_threshold").and_then(Value::as_f64) {
-                params.cavity_threshold = (v as f32).clamp(0.05, 1.0);
+            if let Some(v) = parse_opt_f32_clamped("cavity_threshold", 0.05, 1.0)? {
+                params.cavity_threshold = v;
             }
-            if let Some(v) = args.get("ao_darken").and_then(Value::as_f64) {
-                params.ao_darken = (v as f32).clamp(0.0, 1.0);
+            if let Some(v) = parse_opt_f32_clamped("ao_darken", 0.0, 1.0)? {
+                params.ao_darken = v;
             }
-            if let Some(v) = args.get("resolution").and_then(Value::as_u64) {
-                params.resolution = (v as u32).clamp(16, 1024);
+            if let Some(v) = parse_opt_u32_range("resolution", 16, tessel_core::MAX_MESH_TEX_SIZE)?
+            {
+                params.resolution = v;
             }
-            if let Some(v) = args.get("samples").and_then(Value::as_u64) {
-                params.samples = (v as u32).clamp(4, 64);
+            if let Some(v) = parse_opt_u32_range("samples", 4, 64)? {
+                params.samples = v;
             }
-            if let Some(v) = args.get("dilation_px").and_then(Value::as_u64) {
-                params.dilation_px = (v as u32).clamp(0, 16);
+            if let Some(v) = parse_opt_u32_range("dilation_px", 0, 16)? {
+                params.dilation_px = v;
             }
-            let attach_ao = args
-                .get("attach_ao")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
+            let attach_ao = match args.get("attach_ao") {
+                None | Some(Value::Null) => true,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'attach_ao' must be a boolean".into(),
+                    ))
+                }
+            };
 
             let out = generate_smart_material_texture(mesh, &params)?;
             let (w, h) = (out.albedo.width, out.albedo.height);
@@ -1306,8 +1353,10 @@ pub(super) fn execute(
                 .and_then(Value::as_f64)
                 .map(|v| v as f32)
                 .ok_or_else(|| AiError::InvalidArguments("missing finite 'radius'".into()))?;
-            if !radius.is_finite() || radius <= 0.0 {
-                return Err(AiError::InvalidArguments("'radius' must be > 0".into()));
+            if !radius.is_finite() || !(0.001..=50.0).contains(&radius) {
+                return Err(AiError::InvalidArguments(
+                    "'radius' must be a finite number in 0.001..=50.0".into(),
+                ));
             }
             let strength = match args.get("strength").filter(|v| !v.is_null()) {
                 None => 0.5f32,
@@ -1315,12 +1364,12 @@ pub(super) fn execute(
                     let f = v.as_f64().ok_or_else(|| {
                         AiError::InvalidArguments("'strength' must be a number".into())
                     })? as f32;
-                    if !f.is_finite() {
+                    if !f.is_finite() || !(-1.0..=1.0).contains(&f) {
                         return Err(AiError::InvalidArguments(
-                            "'strength' must be finite".into(),
+                            "'strength' must be a finite number in -1.0..=1.0".into(),
                         ));
                     }
-                    f.clamp(-1.0, 1.0)
+                    f
                 }
             };
             let mirror_x = match args.get("mirror_x").filter(|v| !v.is_null()) {
@@ -1328,6 +1377,25 @@ pub(super) fn execute(
                 Some(v) => v.as_bool().ok_or_else(|| {
                     AiError::InvalidArguments("'mirror_x' must be a boolean".into())
                 })?,
+            };
+            let falloff = match args.get("falloff").filter(|v| !v.is_null()) {
+                None => tessel_core::SculptFalloff::Smooth,
+                Some(v) => match v
+                    .as_str()
+                    .ok_or_else(|| AiError::InvalidArguments("'falloff' must be a string".into()))?
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "smooth" => tessel_core::SculptFalloff::Smooth,
+                    "linear" => tessel_core::SculptFalloff::Linear,
+                    "sharp" => tessel_core::SculptFalloff::Sharp,
+                    "constant" => tessel_core::SculptFalloff::Constant,
+                    other => {
+                        return Err(AiError::InvalidArguments(format!(
+                            "unknown falloff '{other}', expected smooth|linear|sharp|constant"
+                        )));
+                    }
+                },
             };
             history.execute(
                 scene,
@@ -1341,6 +1409,7 @@ pub(super) fn execute(
                         radius,
                         strength,
                         mirror_x,
+                        falloff,
                     },
                 },
             )?;
@@ -1348,82 +1417,162 @@ pub(super) fn execute(
                 "ok": true,
                 "node_id": node_id.0,
                 "brush": brush_str,
+                "falloff": falloff,
                 "radius": radius,
                 "strength": strength,
                 "mirror_x": mirror_x
             }))
         }
         "mesh_bake_maps" => {
-            let node_id = args
-                .get("node_id")
-                .and_then(Value::as_u64)
-                .map(NodeId)
-                .or_else(|| scene.active_lowpoly_node())
-                .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-            let defaults = BakeParams::default();
-            let maps = if let Some(arr) = args.get("maps").and_then(Value::as_array) {
-                let mut parsed = Vec::with_capacity(arr.len());
-                for item in arr {
-                    let s = item.as_str().ok_or_else(|| {
-                        AiError::InvalidArguments("'maps' entries must be strings".into())
-                    })?;
-                    let kind = match s.to_ascii_lowercase().as_str() {
-                        "ao" => BakeMapKind::Ao,
-                        "curvature" => BakeMapKind::Curvature,
-                        "thickness" => BakeMapKind::Thickness,
-                        other => {
-                            return Err(AiError::InvalidArguments(format!(
-                                "unknown bake map '{other}', expected ao|curvature|thickness"
-                            )))
-                        }
-                    };
-                    if !parsed.contains(&kind) {
-                        parsed.push(kind);
-                    }
-                }
-                if parsed.is_empty() {
-                    return Err(AiError::InvalidArguments(
-                        "'maps' must contain at least one map kind".into(),
-                    ));
-                }
-                parsed
-            } else {
-                defaults.maps
+            let node_id = match args.get("node_id") {
+                None | Some(Value::Null) => scene
+                    .active_lowpoly_node()
+                    .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?,
+                Some(v) => NodeId(v.as_u64().ok_or_else(|| {
+                    AiError::InvalidArguments("'node_id' must be a positive integer".into())
+                })?),
             };
-            let resolution = args
-                .get("resolution")
-                .and_then(Value::as_u64)
-                .map(|v| (v as u32).clamp(16, 1024))
-                .unwrap_or(defaults.resolution);
-            let samples = args
-                .get("samples")
-                .and_then(Value::as_u64)
-                .map(|v| (v as u32).clamp(4, 64))
-                .unwrap_or(defaults.samples);
-            let max_distance = args
-                .get("max_distance")
-                .and_then(Value::as_f64)
-                .map(|v| v as f32)
-                .unwrap_or(defaults.max_distance);
-            let bias = args
-                .get("bias")
-                .and_then(Value::as_f64)
-                .map(|v| v as f32)
-                .unwrap_or(defaults.bias);
-            let dilation_px = args
-                .get("dilation_px")
-                .and_then(Value::as_u64)
-                .map(|v| (v as u32).clamp(0, 16))
-                .unwrap_or(defaults.dilation_px);
-            let attach_ao = args
-                .get("attach_ao")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            let output_prefix = args
-                .get("output_prefix")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+            let defaults = BakeParams::default();
+            let maps = match args.get("maps") {
+                None | Some(Value::Null) => defaults.maps,
+                Some(v) => {
+                    let arr = v.as_array().ok_or_else(|| {
+                        AiError::InvalidArguments("'maps' must be an array of map names".into())
+                    })?;
+                    let mut parsed = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let s = item.as_str().ok_or_else(|| {
+                            AiError::InvalidArguments("'maps' entries must be strings".into())
+                        })?;
+                        let kind = match s.to_ascii_lowercase().as_str() {
+                            "ao" => BakeMapKind::Ao,
+                            "curvature" => BakeMapKind::Curvature,
+                            "thickness" => BakeMapKind::Thickness,
+                            "normal" => BakeMapKind::Normal,
+                            other => {
+                                return Err(AiError::InvalidArguments(format!(
+                                    "unknown bake map '{other}', expected ao|curvature|thickness|normal"
+                                )))
+                            }
+                        };
+                        if !parsed.contains(&kind) {
+                            parsed.push(kind);
+                        }
+                    }
+                    if parsed.is_empty() {
+                        return Err(AiError::InvalidArguments(
+                            "'maps' must contain at least one map kind".into(),
+                        ));
+                    }
+                    parsed
+                }
+            };
+            let resolution = match args.get("resolution") {
+                None | Some(Value::Null) => defaults.resolution,
+                Some(v) => {
+                    let r = v.as_u64().ok_or_else(|| {
+                        AiError::InvalidArguments(format!(
+                            "'resolution' must be an integer in 16..={}",
+                            tessel_core::MAX_MESH_TEX_SIZE
+                        ))
+                    })?;
+                    if !(16..=u64::from(tessel_core::MAX_MESH_TEX_SIZE)).contains(&r) {
+                        return Err(AiError::InvalidArguments(format!(
+                            "'resolution' must be in 16..={}",
+                            tessel_core::MAX_MESH_TEX_SIZE
+                        )));
+                    }
+                    r as u32
+                }
+            };
+            let samples = match args.get("samples") {
+                None | Some(Value::Null) => defaults.samples,
+                Some(v) => {
+                    let s = v.as_u64().ok_or_else(|| {
+                        AiError::InvalidArguments("'samples' must be an integer in 4..=64".into())
+                    })?;
+                    if !(4..=64).contains(&s) {
+                        return Err(AiError::InvalidArguments(
+                            "'samples' must be in 4..=64".into(),
+                        ));
+                    }
+                    s as u32
+                }
+            };
+            let max_distance = match args.get("max_distance") {
+                None | Some(Value::Null) => defaults.max_distance,
+                Some(v) => {
+                    let f = v.as_f64().ok_or_else(|| {
+                        AiError::InvalidArguments("'max_distance' must be a number".into())
+                    })? as f32;
+                    if !f.is_finite() || !(0.0..=100.0).contains(&f) {
+                        return Err(AiError::InvalidArguments(
+                            "'max_distance' must be a finite number in 0.0..=100.0".into(),
+                        ));
+                    }
+                    f
+                }
+            };
+            let bias = match args.get("bias") {
+                None | Some(Value::Null) => defaults.bias,
+                Some(v) => {
+                    let f = v.as_f64().ok_or_else(|| {
+                        AiError::InvalidArguments("'bias' must be a number".into())
+                    })? as f32;
+                    if !f.is_finite() || !(0.0..=1.0).contains(&f) {
+                        return Err(AiError::InvalidArguments(
+                            "'bias' must be a finite number in 0.0..=1.0".into(),
+                        ));
+                    }
+                    f
+                }
+            };
+            let dilation_px = match args.get("dilation_px") {
+                None | Some(Value::Null) => defaults.dilation_px,
+                Some(v) => {
+                    let d = v.as_u64().ok_or_else(|| {
+                        AiError::InvalidArguments(
+                            "'dilation_px' must be an integer in 0..=16".into(),
+                        )
+                    })?;
+                    if d > 16 {
+                        return Err(AiError::InvalidArguments(
+                            "'dilation_px' must be in 0..=16".into(),
+                        ));
+                    }
+                    d as u32
+                }
+            };
+            let attach_ao = match args.get("attach_ao") {
+                None | Some(Value::Null) => true,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'attach_ao' must be a boolean".into(),
+                    ))
+                }
+            };
+            let attach_normal = match args.get("attach_normal") {
+                None | Some(Value::Null) => true,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'attach_normal' must be a boolean".into(),
+                    ))
+                }
+            };
+            let output_prefix = match args.get("output_prefix") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    (!trimmed.is_empty()).then_some(trimmed)
+                }
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'output_prefix' must be a string".into(),
+                    ))
+                }
+            };
 
             let params = BakeParams {
                 resolution,
@@ -1439,47 +1588,79 @@ pub(super) fn execute(
                 .ok_or_else(|| AiError::InvalidArguments("low-poly mesh not found".into()))?;
             let baked = bake_mesh_maps(mesh, &params)?;
 
-            let mut files = serde_json::Map::new();
+            // Pre-validate all output paths and encode PNG bytes BEFORE mutating scene or writing disk
+            // so any validation/command failure leaves zero orphaned files and zero partial mutations.
+            let mut pending_writes: Vec<(&'static str, std::path::PathBuf, Vec<u8>)> = Vec::new();
             if let Some(prefix) = output_prefix {
                 let candidates = [
                     ("ao", baked.ao.as_ref()),
                     ("curvature", baked.curvature.as_ref()),
                     ("thickness", baked.thickness.as_ref()),
+                    ("normal", baked.normal.as_ref()),
                 ];
                 for (suffix, maybe_tex) in candidates {
                     if let Some(tex) = maybe_tex {
                         let rel = format!("{prefix}_{suffix}.png");
                         let target = resolve_safe_export_path(allowed_export_dir, &rel)?;
-                        if let Some(parent) = target.parent() {
-                            std::fs::create_dir_all(parent).map_err(|e| {
-                                AiError::InvalidArguments(format!(
-                                    "failed to create export directory: {e}"
-                                ))
-                            })?;
-                        }
                         let png = export_mesh_texture_png_bytes(tex)?;
-                        std::fs::write(&target, png).map_err(|e| {
-                            AiError::InvalidArguments(format!(
-                                "failed to write baked map '{rel}': {e}"
-                            ))
-                        })?;
-                        files.insert(suffix.into(), json!(target.display().to_string()));
+                        pending_writes.push((suffix, target, png));
                     }
                 }
             }
 
+            let mut attach_cmds = Vec::new();
             let mut ao_attached = false;
+            let mut normal_attached = false;
             if attach_ao {
                 if let Some(ao_tex) = baked.ao {
-                    history.execute(
-                        scene,
-                        Command::SetMeshAoMap {
-                            node_id,
-                            ao_map: Some(ao_tex),
-                        },
-                    )?;
+                    attach_cmds.push(Command::SetMeshAoMap {
+                        node_id,
+                        ao_map: Some(ao_tex),
+                    });
                     ao_attached = true;
                 }
+            }
+            if attach_normal {
+                if let Some(norm_tex) = baked.normal {
+                    attach_cmds.push(Command::SetMeshNormalMap {
+                        node_id,
+                        normal_map: Some(norm_tex),
+                    });
+                    normal_attached = true;
+                }
+            }
+            let executed_attach = !attach_cmds.is_empty();
+            if attach_cmds.len() == 1 {
+                if let Some(c) = attach_cmds.into_iter().next() {
+                    history.execute(scene, c)?;
+                }
+            } else if !attach_cmds.is_empty() {
+                history.execute(scene, Command::Transaction(attach_cmds))?;
+            }
+
+            let mut files = serde_json::Map::new();
+            let mut written_paths: Vec<std::path::PathBuf> = Vec::new();
+            for (suffix, target, png) in pending_writes {
+                let write_res: Result<(), String> = (|| {
+                    if let Some(parent) = target.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("failed to create export directory: {e}"))?;
+                    }
+                    std::fs::write(&target, png).map_err(|e| {
+                        format!("failed to write baked map '{}': {e}", target.display())
+                    })
+                })();
+                if let Err(msg) = write_res {
+                    for p in &written_paths {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    if executed_attach {
+                        let _ = history.undo(scene);
+                    }
+                    return Err(AiError::InvalidArguments(msg));
+                }
+                written_paths.push(target.clone());
+                files.insert(suffix.into(), json!(target.display().to_string()));
             }
 
             Ok(json!({
@@ -1489,6 +1670,7 @@ pub(super) fn execute(
                 "samples": samples,
                 "covered_texels": baked.covered_texels,
                 "ao_attached": ao_attached,
+                "normal_attached": normal_attached,
                 "files": files
             }))
         }
@@ -2954,42 +3136,88 @@ pub(super) fn execute(
                 .get(&node_id)
                 .map(|m| m.material)
                 .ok_or_else(|| AiError::InvalidArguments("low-poly mesh not found".into()))?;
-            if let Some(m) = args.get("metallic").and_then(Value::as_f64) {
-                mat.metallic = m as f32;
-            }
-            if let Some(r) = args.get("roughness").and_then(Value::as_f64) {
-                mat.roughness = r as f32;
-            }
-            if let Some(arr) = args.get("emissive").and_then(Value::as_array) {
-                if arr.len() != 3 {
-                    return Err(AiError::InvalidArguments(
-                        "'emissive' must have 3 numbers [r, g, b]".into(),
-                    ));
-                }
-                let mut em = [0.0f32; 3];
-                for (i, item) in arr.iter().enumerate() {
-                    let v = item.as_f64().ok_or_else(|| {
-                        AiError::InvalidArguments(
-                            "'emissive' entries must be finite numbers".into(),
-                        )
+            match args.get("metallic") {
+                None | Some(Value::Null) => {}
+                Some(v) => {
+                    let m = v.as_f64().ok_or_else(|| {
+                        AiError::InvalidArguments("'metallic' must be a finite number".into())
                     })? as f32;
-                    if !v.is_finite() {
+                    if !m.is_finite() {
                         return Err(AiError::InvalidArguments(
-                            "'emissive' entries must be finite numbers".into(),
+                            "'metallic' must be a finite number".into(),
                         ));
                     }
-                    em[i] = v.max(0.0);
+                    mat.metallic = m;
                 }
-                mat.emissive = em;
             }
-            if let Some(ds) = args.get("double_sided").and_then(Value::as_bool) {
-                mat.double_sided = ds;
+            match args.get("roughness") {
+                None | Some(Value::Null) => {}
+                Some(v) => {
+                    let r = v.as_f64().ok_or_else(|| {
+                        AiError::InvalidArguments("'roughness' must be a finite number".into())
+                    })? as f32;
+                    if !r.is_finite() {
+                        return Err(AiError::InvalidArguments(
+                            "'roughness' must be a finite number".into(),
+                        ));
+                    }
+                    mat.roughness = r;
+                }
             }
-            if let Some(cs) = args.get("cast_shadow").and_then(Value::as_bool) {
-                mat.cast_shadow = cs;
+            match args.get("emissive") {
+                None | Some(Value::Null) => {}
+                Some(v) => {
+                    let arr = v.as_array().ok_or_else(|| {
+                        AiError::InvalidArguments("'emissive' must be an array [r, g, b]".into())
+                    })?;
+                    if arr.len() != 3 {
+                        return Err(AiError::InvalidArguments(
+                            "'emissive' must have 3 numbers [r, g, b]".into(),
+                        ));
+                    }
+                    let mut em = [0.0f32; 3];
+                    for (i, item) in arr.iter().enumerate() {
+                        let c = item.as_f64().ok_or_else(|| {
+                            AiError::InvalidArguments(
+                                "'emissive' entries must be finite numbers".into(),
+                            )
+                        })? as f32;
+                        if !c.is_finite() {
+                            return Err(AiError::InvalidArguments(
+                                "'emissive' entries must be finite numbers".into(),
+                            ));
+                        }
+                        em[i] = c.max(0.0);
+                    }
+                    mat.emissive = em;
+                }
             }
-            if let Some(rs) = args.get("receive_shadow").and_then(Value::as_bool) {
-                mat.receive_shadow = rs;
+            match args.get("double_sided") {
+                None | Some(Value::Null) => {}
+                Some(Value::Bool(ds)) => mat.double_sided = *ds,
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'double_sided' must be a boolean".into(),
+                    ))
+                }
+            }
+            match args.get("cast_shadow") {
+                None | Some(Value::Null) => {}
+                Some(Value::Bool(cs)) => mat.cast_shadow = *cs,
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'cast_shadow' must be a boolean".into(),
+                    ))
+                }
+            }
+            match args.get("receive_shadow") {
+                None | Some(Value::Null) => {}
+                Some(Value::Bool(rs)) => mat.receive_shadow = *rs,
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'receive_shadow' must be a boolean".into(),
+                    ))
+                }
             }
             let parsed_cutoff = match args.get("alpha_cutoff") {
                 None | Some(Value::Null) => None,

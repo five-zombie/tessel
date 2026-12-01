@@ -85,14 +85,18 @@ pub(super) fn pixel_tools() -> Vec<Value> {
         }),
         json!({
             "name": "pixel_set_onion_skin",
-            "description": "Toggle onion skinning on a pixel canvas.",
+            "description": "Toggle and configure onion skinning on a pixel canvas (prev/next tint colors [r,g,b], opacity 0.05..=0.95, and prev_frames/next_frames range 0..=4; undoable).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer" },
-                    "enabled": { "type": "boolean" }
-                },
-                "required": ["enabled"]
+                    "enabled": { "type": "boolean" },
+                    "prev_color": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 255 }, "minItems": 3, "maxItems": 3 },
+                    "next_color": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 255 }, "minItems": 3, "maxItems": 3 },
+                    "opacity": { "type": "number", "minimum": 0.05, "maximum": 0.95 },
+                    "prev_frames": { "type": "integer", "minimum": 0, "maximum": 4 },
+                    "next_frames": { "type": "integer", "minimum": 0, "maximum": 4 }
+                }
             }
         }),
         json!({
@@ -207,12 +211,14 @@ pub(super) fn pixel_tools() -> Vec<Value> {
         }),
         json!({
             "name": "pixel_export_sprite_sheet",
-            "description": "Pack all canvas frames side-by-side into one PNG sprite sheet inside the export dir and return frame rects with durations.",
+            "description": "Pack all canvas frames into one PNG sprite sheet (horizontal strip or 2D grid with optional padding_px and columns) inside the export dir and return frame rects with durations.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer" },
-                    "filename": { "type": "string" }
+                    "filename": { "type": "string" },
+                    "padding_px": { "type": "integer", "minimum": 0, "maximum": 64 },
+                    "columns": { "type": "integer", "minimum": 1, "maximum": 128 }
                 }
             }
         }),

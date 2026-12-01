@@ -111,9 +111,9 @@ pub(super) fn scene_tools() -> Vec<Value> {
                 "properties": {
                     "clip_index": { "type": "integer", "minimum": 0 },
                     "clip_name": { "type": "string" },
-                    "duration_secs": { "type": "number", "minimum": 0.1 },
+                    "duration_secs": { "type": "number", "minimum": 0.05, "maximum": 600.0 },
                     "node_id": { "type": "integer", "minimum": 1 },
-                    "time_secs": { "type": "number", "minimum": 0.0 },
+                    "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 },
                     "translation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Delta offset [dx, dy, dz] added to the node's base position (NOT absolute world coordinates; use [0,0,0] to stay at base position)" },
                     "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
@@ -128,7 +128,7 @@ pub(super) fn scene_tools() -> Vec<Value> {
                             "type": "object",
                             "properties": {
                                 "node_id": { "type": "integer", "minimum": 1 },
-                                "time_secs": { "type": "number", "minimum": 0.0 },
+                                "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 },
                                 "translation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Delta offset [dx, dy, dz] added to the node's base position (NOT absolute world coordinates; use [0,0,0] to stay at base position)" },
                                 "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                                 "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
@@ -139,6 +139,20 @@ pub(super) fn scene_tools() -> Vec<Value> {
                         }
                     }
                 }
+            }
+        }),
+        json!({
+            "name": "scene_remove_node_keyframe",
+            "description": "Remove a scene node TRS keyframe matching time_secs (within 1ms) from an animation clip.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" },
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 }
+                },
+                "required": ["node_id", "time_secs"]
             }
         }),
         json!({
@@ -169,12 +183,36 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "scene_set_lighting",
-            "description": "Set the studio directional key light azimuth_deg (-180..180) and elevation_deg (5..85) for viewport and Render Preview ground shadows.",
+            "description": "Configure studio directional key light direction (azimuth_deg, elevation_deg) and 3-point lighting & shadow intensities (shadow_strength, key_light_color, key_intensity, ambient_intensity, fill_intensity, rim_intensity; undoable).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "azimuth_deg": { "type": "number" },
-                    "elevation_deg": { "type": "number", "minimum": 5.0, "maximum": 85.0 }
+                    "elevation_deg": { "type": "number", "minimum": 5.0, "maximum": 85.0 },
+                    "shadow_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "key_light_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3 },
+                    "key_intensity": { "type": "number", "minimum": 0.0, "maximum": 3.0 },
+                    "ambient_intensity": { "type": "number", "minimum": 0.0, "maximum": 2.0 },
+                    "fill_intensity": { "type": "number", "minimum": 0.0, "maximum": 2.0 },
+                    "rim_intensity": { "type": "number", "minimum": 0.0, "maximum": 2.0 },
+                    "reset": { "type": "boolean", "description": "Reset lighting intensities/colors to defaults before applying overrides" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_set_environment",
+            "description": "Configure viewport background color (or preset dark_studio/neutral_gray/washi_paper), glass sky reflection horizon/zenith colors, and studio ground shadow settings (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "preset": { "type": "string", "enum": ["dark_studio", "neutral_gray", "washi_paper"] },
+                    "background_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3 },
+                    "sky_horizon_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3 },
+                    "sky_zenith_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3 },
+                    "show_ground_shadow": { "type": "boolean" },
+                    "ground_shadow_opacity": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "pedestal_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3 },
+                    "reset": { "type": "boolean", "description": "Reset all environment settings to Dark Studio defaults before applying overrides" }
                 }
             }
         }),
@@ -190,13 +228,14 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "scene_create_clip",
-            "description": "Create a new empty animation clip for node TRS or character animations (works even before any bones or character rig exist).",
+            "description": "Create a new empty animation clip for node TRS or character animations (works even before any bones or character rig exist). Pass overwrite=true to replace an existing clip with the same name.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string" },
                     "duration_secs": { "type": "number", "minimum": 0.05, "maximum": 600.0 },
-                    "activate": { "type": "boolean" }
+                    "activate": { "type": "boolean" },
+                    "overwrite": { "type": "boolean", "description": "When true, replaces an existing clip with the same name (default false)" }
                 },
                 "required": ["name"]
             }
@@ -263,20 +302,41 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "scene_set_post_process",
-            "description": "Configure Cinematic HDR post-processing (Dual-Kawase Bloom, Exposure, ACES Filmic tone mapping) and Forward Distance/Height Atmospheric Fog (undoable). Automatically bypassed in Pixel and NPR Sumi-e modes.",
+            "description": "Configure Cinematic HDR post-processing (Dual-Kawase Bloom, Bloom Radius, Exposure, ACES Filmic tone mapping, optional NPR opt-in) and Forward Distance/Height Atmospheric Fog (undoable).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "bloom_enabled": { "type": "boolean" },
                     "bloom_threshold": { "type": "number", "minimum": 0.0, "maximum": 10.0 },
                     "bloom_intensity": { "type": "number", "minimum": 0.0, "maximum": 4.0 },
+                    "bloom_radius": { "type": "number", "minimum": 0.25, "maximum": 4.0 },
+                    "allow_post_process_in_npr": { "type": "boolean", "description": "When true, applies Bloom/Exposure/ACES in NPR Sumi-e mode instead of bypassing (default false)" },
                     "exposure": { "type": "number", "minimum": 0.05, "maximum": 8.0 },
                     "aces_enabled": { "type": "boolean" },
                     "fog_enabled": { "type": "boolean" },
                     "fog_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3 },
                     "fog_density": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-                    "fog_start": { "type": "number", "minimum": 0.0, "maximum": 500.0 },
+                    "fog_start": { "type": "number", "minimum": 0.0, "maximum": 5000.0 },
                     "fog_height_falloff": { "type": "number", "minimum": 0.0, "maximum": 5.0 }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_set_sumie_settings",
+            "description": "Configure NPR Sumi-e ink-wash style parameters (outline width, paper grain, grain scale, band thresholds, ink rim strength & power, specular step, outline distance scale, ink color, or reset to defaults; undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "outline_width": { "type": "number", "minimum": 0.0, "maximum": 0.06 },
+                    "paper_grain": { "type": "number", "minimum": 0.0, "maximum": 0.25 },
+                    "paper_grain_scale": { "type": "number", "minimum": 2.0, "maximum": 120.0 },
+                    "ink_rim_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "ink_rim_power": { "type": "number", "minimum": 0.5, "maximum": 8.0 },
+                    "specular_strength": { "type": "number", "minimum": 0.0, "maximum": 0.6 },
+                    "band_thresholds": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 2, "maxItems": 2, "description": "Two ascending shading band cutoffs [low, high] in 0.0..=1.0 (default [0.22, 0.58])" },
+                    "outline_distance_scale": { "type": "number", "minimum": 0.0, "maximum": 0.5, "description": "Camera-distance outline scaling factor (0.0 = constant world-space width, default 0.08)" },
+                    "ink_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3 },
+                    "reset": { "type": "boolean", "description": "Reset all Sumi-e style settings to defaults before applying any overrides" }
                 }
             }
         }),

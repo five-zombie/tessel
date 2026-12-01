@@ -1,27 +1,36 @@
 use bytemuck::{Pod, Zeroable};
+use tessel_core::EnvironmentSettings;
 use wgpu::util::DeviceExt;
 
-use crate::vertex::CameraUniform;
+use crate::vertex::{srgb_rgb_to_linear, CameraUniform};
 
 const GROUND_SHADOW_SHADER_WGSL: &str = include_str!("../../../assets/shaders/ground_shadow.wgsl");
 
-/// GPU uniform describing the asset's world-space footprint for soft ground shadow rendering.
+/// GPU uniform describing the asset's world-space footprint for soft ground shadow rendering (48 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct ShadowUniform {
     pub center_enabled: [f32; 4],
     pub extents_height_opacity: [f32; 4],
+    pub pedestal_color: [f32; 4],
 }
 
 impl ShadowUniform {
     pub const DISABLED: Self = Self {
         center_enabled: [0.0, 0.0, 0.0, 0.0],
         extents_height_opacity: [0.5, 0.5, 1.0, 0.85],
+        pedestal_color: [0.065, 0.075, 0.095, 0.0],
     };
 
-    /// Computes a soft ground shadow footprint from an axis-aligned world bounding box.
+    /// Computes a soft ground shadow footprint from an axis-aligned world bounding box using default studio settings.
     pub fn from_bounds(min: [f32; 3], max: [f32; 3]) -> Self {
-        if !min.iter().all(|v| v.is_finite())
+        Self::from_bounds_with_env(min, max, &EnvironmentSettings::default())
+    }
+
+    /// Computes a soft ground shadow footprint applying dynamic `EnvironmentSettings` (visibility, opacity, pedestal color).
+    pub fn from_bounds_with_env(min: [f32; 3], max: [f32; 3], env: &EnvironmentSettings) -> Self {
+        if !env.show_ground_shadow
+            || !min.iter().all(|v| v.is_finite())
             || !max.iter().all(|v| v.is_finite())
             || min[0] > max[0]
             || min[1] > max[1]
@@ -35,9 +44,16 @@ impl ShadowUniform {
         let rx = ((max[0] - min[0]) * 0.5).max(0.25);
         let rz = ((max[2] - min[2]) * 0.5).max(0.25);
         let height = (max[1] - min[1]).max(0.25);
+        let opacity = if env.ground_shadow_opacity.is_finite() {
+            env.ground_shadow_opacity.clamp(0.0, 1.0)
+        } else {
+            0.88
+        };
+        let ped_lin = srgb_rgb_to_linear(env.pedestal_color, [0.065, 0.075, 0.095]);
         Self {
             center_enabled: [cx, ground_y, cz, 1.0],
-            extents_height_opacity: [rx, rz, height, 0.88],
+            extents_height_opacity: [rx, rz, height, opacity],
+            pedestal_color: [ped_lin[0], ped_lin[1], ped_lin[2], 0.0],
         }
     }
 }

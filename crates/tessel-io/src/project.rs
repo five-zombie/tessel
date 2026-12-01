@@ -75,13 +75,91 @@ const MAX_PIXEL_CANVASES: usize = 64;
 const MAX_PIXEL_CANVAS_DIM: u32 = tessel_core::MAX_PIXEL_CANVAS_DIM;
 const MAX_PIXEL_CANVAS_FRAMES: usize = 128;
 const MAX_PIXEL_LAYERS_PER_FRAME: usize = 32;
+const MAX_MESH_TEX_DIM: u32 = tessel_core::MAX_MESH_TEX_SIZE;
+const MAX_SCENE_MESH_TEX_BYTES: usize = 512 * 1024 * 1024;
 
-fn validate_loaded_scene(scene: &SceneState) -> Result<(), IoError> {
+fn validate_mesh_texture(
+    tex: &tessel_core::MeshTexture,
+    total_mesh_tex_bytes: &mut usize,
+) -> Result<(), IoError> {
+    if tex.width == 0
+        || tex.height == 0
+        || tex.width > MAX_MESH_TEX_DIM
+        || tex.height > MAX_MESH_TEX_DIM
+    {
+        return Err(IoError::InvalidDimensions(tex.width, tex.height));
+    }
+    let expected = (tex.width as usize)
+        .checked_mul(tex.height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(IoError::InvalidDimensions(tex.width, tex.height))?;
+    if tex.rgba.len() != expected {
+        return Err(IoError::InvalidDimensions(tex.width, tex.height));
+    }
+    *total_mesh_tex_bytes = total_mesh_tex_bytes
+        .checked_add(expected)
+        .filter(|&n| n <= MAX_SCENE_MESH_TEX_BYTES)
+        .ok_or_else(|| {
+            IoError::PayloadTooLarge(
+                "total decoded mesh texture bytes exceed 512 MiB scene limit".into(),
+            )
+        })?;
+    Ok(())
+}
+
+fn validate_loaded_scene(scene: &mut SceneState) -> Result<(), IoError> {
     if scene.pixel_canvases.len() > MAX_PIXEL_CANVASES {
         return Err(IoError::PayloadTooLarge(format!(
             "pixel canvas count {} exceeds limit {MAX_PIXEL_CANVASES}",
             scene.pixel_canvases.len()
         )));
+    }
+    // Validate scene node transforms, parent references, acyclicity, and max hierarchy depth.
+    for (&nid, node) in &mut scene.nodes {
+        if !node.transform.translation.is_finite()
+            || !node.transform.rotation.is_finite()
+            || node.transform.rotation.length_squared() <= 1e-8
+            || !node.transform.scale.is_finite()
+        {
+            return Err(IoError::InvalidFormat(format!(
+                "invalid non-finite or zero-rotation transform on node {}",
+                nid.0
+            )));
+        }
+        node.transform.rotation = tessel_core::safe_quat_normalize(node.transform.rotation);
+    }
+    for &nid in scene.nodes.keys() {
+        let mut visited = std::collections::BTreeSet::new();
+        let mut curr = Some(nid);
+        while let Some(id) = curr {
+            if !visited.insert(id) || visited.len() > tessel_core::MAX_NODE_HIERARCHY_DEPTH {
+                return Err(IoError::InvalidFormat(
+                    "scene node hierarchy contains a cycle or exceeds depth limit".into(),
+                ));
+            }
+            curr = scene.nodes.get(&id).and_then(|n| n.parent);
+        }
+    }
+    scene.post_process = scene
+        .post_process
+        .validated()
+        .map_err(|e| IoError::InvalidFormat(format!("invalid post_process settings: {e}")))?;
+    scene.sumie = scene
+        .sumie
+        .validated()
+        .map_err(|e| IoError::InvalidFormat(format!("invalid sumie settings: {e}")))?;
+    scene.environment = scene
+        .environment
+        .validated()
+        .map_err(|e| IoError::InvalidFormat(format!("invalid environment settings: {e}")))?;
+    scene.lighting = scene
+        .lighting
+        .validated()
+        .map_err(|e| IoError::InvalidFormat(format!("invalid lighting settings: {e}")))?;
+
+    if let Some(rig) = scene.character_rig.as_mut() {
+        rig.validate_and_sanitize()
+            .map_err(|e| IoError::InvalidFormat(format!("invalid character rig: {e}")))?;
     }
     for canvas in scene.pixel_canvases.values() {
         if canvas.width == 0
@@ -131,6 +209,25 @@ fn validate_loaded_scene(scene: &SceneState) -> Result<(), IoError> {
             }
         }
     }
+    let mut total_mesh_tex_bytes = 0usize;
+    for mesh in scene.lowpoly_meshes.values() {
+        for tex in [
+            mesh.texture.as_ref(),
+            mesh.normal_map.as_ref(),
+            mesh.ao_map.as_ref(),
+            mesh.matcap_map.as_ref(),
+            mesh.face_sdf_map.as_ref(),
+            mesh.hatching_ramp_map.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            validate_mesh_texture(tex, &mut total_mesh_tex_bytes)?;
+        }
+        for layer in &mesh.paint_layers {
+            validate_mesh_texture(&layer.texture, &mut total_mesh_tex_bytes)?;
+        }
+    }
     Ok(())
 }
 
@@ -164,11 +261,13 @@ pub fn decode_tessel_project(bytes: &[u8]) -> Result<SceneState, IoError> {
             "scene.json exceeds 256 MiB decompressed limit".into(),
         ));
     }
-    let scene: SceneState =
+    let mut scene: SceneState =
         tessel_core::pixel::with_pixel_decode_budget(MAX_SCENE_DECODED_PIXELS, || {
-            serde_json::from_str(&scene_buf)
+            tessel_core::with_mesh_tex_decode_budget(MAX_SCENE_MESH_TEX_BYTES, || {
+                serde_json::from_str(&scene_buf)
+            })
         })?;
-    validate_loaded_scene(&scene)?;
+    validate_loaded_scene(&mut scene)?;
     Ok(scene)
 }
 
@@ -189,13 +288,27 @@ pub fn save_tessel_project_with_thumbnail(
             fs::create_dir_all(parent)?;
         }
     }
-    let tmp_path = path.with_extension("tessel.tmp");
-    {
-        let mut file = fs::File::create(&tmp_path)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
+    static PROJECT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = PROJECT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let stem = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("project.tessel");
+    let tmp_path = path.with_file_name(format!(".{stem}.tmp.{pid}.{seq}"));
+    let write_res: Result<(), IoError> = (|| {
+        {
+            let mut file = fs::File::create(&tmp_path)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+        }
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
-    fs::rename(&tmp_path, path)?;
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
         let dir_path = if parent.as_os_str().is_empty() {
@@ -553,6 +666,109 @@ mod tests {
         assert!(
             budgeted.is_err(),
             "20x 4K RLE layers (335M pixels) must exceed 256M scene decode budget"
+        );
+    }
+
+    #[test]
+    fn mesh_texture_4k_compact_roundtrip_legacy_compat_and_validation() {
+        use tessel_core::{Command, MeshTexture, PaletteIndex, PrimitiveKind, Rgba8};
+
+        let mut scene = SceneState::new();
+        Command::CreatePrimitiveMesh {
+            name: "HiRes".into(),
+            kind: PrimitiveKind::Cube,
+            size: 1.0,
+            material: PaletteIndex::new(3).unwrap(),
+        }
+        .apply(&mut scene)
+        .unwrap();
+        let nid = scene.selected_node.unwrap();
+
+        // Regression CRITICAL-2 + CRITICAL-3: 4096x4096 normal map attaches via Command bus
+        // and roundtrips through .tessel archive well below MAX_SCENE_JSON_BYTES (256 MiB).
+        let tex_4k = MeshTexture::solid(4096, 4096, Rgba8::rgba(128, 128, 255, 255));
+        Command::SetMeshNormalMap {
+            node_id: nid,
+            normal_map: Some(tex_4k.clone()),
+        }
+        .apply(&mut scene)
+        .expect("4096x4096 SetMeshNormalMap must succeed");
+
+        let archive_bytes = encode_tessel_project(&scene).expect("encode 4K .tessel");
+        assert!(
+            archive_bytes.len() < 1024 * 1024,
+            "compact RLE 4K archive should be small, got {} bytes",
+            archive_bytes.len()
+        );
+        let loaded = decode_tessel_project(&archive_bytes).expect("reopen 4K .tessel");
+        assert_eq!(
+            loaded.lowpoly_meshes[&nid].normal_map.as_ref().map(|t| (
+                t.width,
+                t.height,
+                t.rgba.len()
+            )),
+            Some((4096, 4096, 4096 * 4096 * 4))
+        );
+
+        // High-entropy base64 fallback roundtrips cleanly too.
+        let mut noisy = Vec::with_capacity(16 * 16 * 4);
+        for i in 0..(16 * 16) {
+            noisy.extend_from_slice(&[(i & 255) as u8, ((i * 7) & 255) as u8, 200, 255]);
+        }
+        let noisy_tex = MeshTexture {
+            width: 16,
+            height: 16,
+            rgba: noisy,
+        };
+        let noisy_json = serde_json::to_string(&noisy_tex).unwrap();
+        assert!(noisy_json.contains("\"b64\""));
+        let decoded_noisy: MeshTexture = serde_json::from_str(&noisy_json).unwrap();
+        assert_eq!(decoded_noisy, noisy_tex);
+
+        // Legacy flat JSON byte array deserializes cleanly.
+        let legacy_json = r#"{"width":1,"height":1,"rgba":[10,20,30,255]}"#;
+        let legacy_tex: MeshTexture = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy_tex.rgba, vec![10, 20, 30, 255]);
+
+        // Regression MEDIUM-10: Invalid MeshTexture dimensions or mismatched length rejected.
+        let bad_dim = r#"{"width":8192,"height":8192,"rgba":{"rle_rgba":[[1,255]]}}"#;
+        assert!(serde_json::from_str::<MeshTexture>(bad_dim).is_err());
+        let bad_len = r#"{"width":2,"height":2,"rgba":[1,2,3,4]}"#;
+        assert!(serde_json::from_str::<MeshTexture>(bad_len).is_err());
+
+        // Regression CRITICAL-1 (re-audit): Multi-texture RLE OOM amplification bomb fails closed
+        // inside `with_mesh_tex_decode_budget` BEFORE allocating 640 MiB+.
+        let bomb_textures = (0..10)
+            .map(|_| r#"{"width":4096,"height":4096,"rgba":{"rle_rgba":[[16777216,4294967295]]}}"#)
+            .collect::<Vec<_>>()
+            .join(",");
+        let bomb_json = format!("[{bomb_textures}]");
+        let budgeted = tessel_core::with_mesh_tex_decode_budget(MAX_SCENE_MESH_TEX_BYTES, || {
+            serde_json::from_str::<Vec<MeshTexture>>(&bomb_json)
+        });
+        assert!(
+            budgeted.is_err(),
+            "10x 4K RLE MeshTextures (640 MiB) must fail closed inside 512 MiB decode budget"
+        );
+    }
+
+    #[test]
+    fn decode_tessel_project_rejects_corrupt_rig_and_sanitizes_overrides() {
+        let mut scene = SceneState::new();
+        Command::ApplyBipedRig.apply(&mut scene).unwrap();
+        // Inject invalid self-referencing CopyTransform constraint into scene before encoding
+        scene.character_rig.as_mut().unwrap().constraints.push(
+            tessel_core::BoneConstraint::CopyTransform {
+                name: "CorruptSelf".into(),
+                bone_id: tessel_core::BoneId(0),
+                source_bone_id: tessel_core::BoneId(0),
+                influence: 1.0,
+            },
+        );
+        let encoded = encode_tessel_project(&scene).unwrap();
+        assert!(
+            decode_tessel_project(&encoded).is_err(),
+            "corrupt rig with self-referencing CopyTransform must be rejected on .tessel load"
         );
     }
 }

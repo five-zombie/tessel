@@ -75,6 +75,106 @@ pub(super) fn parse_opt_usize(args: &Value, field: &str, default: usize) -> Resu
     }
 }
 
+pub(super) fn parse_opt_str<'a>(args: &'a Value, field: &str) -> Result<Option<&'a str>, AiError> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(AiError::InvalidArguments(format!(
+            "'{field}' must be a string"
+        ))),
+    }
+}
+
+pub(super) fn parse_opt_bool_opt(args: &Value, field: &str) -> Result<Option<bool>, AiError> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(AiError::InvalidArguments(format!(
+            "'{field}' must be a boolean"
+        ))),
+    }
+}
+
+pub(super) fn parse_opt_usize_opt(args: &Value, field: &str) -> Result<Option<usize>, AiError> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let raw = v.as_u64().ok_or_else(|| {
+                AiError::InvalidArguments(format!("'{field}' must be a non-negative integer"))
+            })?;
+            usize::try_from(raw)
+                .map(Some)
+                .map_err(|_| AiError::InvalidArguments(format!("'{field}' out of usize range")))
+        }
+    }
+}
+
+pub(super) fn parse_interpolation_strict(
+    obj: &Value,
+) -> Result<tessel_core::KeyframeInterpolation, AiError> {
+    let mode = match obj.get("interpolation") {
+        None | Some(Value::Null) => "linear",
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => {
+            return Err(AiError::InvalidArguments(
+                "'interpolation' must be a string".into(),
+            ));
+        }
+    };
+    match mode {
+        "linear" => Ok(tessel_core::KeyframeInterpolation::Linear),
+        "step" => Ok(tessel_core::KeyframeInterpolation::Step),
+        "ease_in" => Ok(tessel_core::KeyframeInterpolation::EaseIn),
+        "ease_out" => Ok(tessel_core::KeyframeInterpolation::EaseOut),
+        "ease_in_out" => Ok(tessel_core::KeyframeInterpolation::EaseInOut),
+        "cubic_bezier" => {
+            let (p1x, p1y, p2x, p2y) = match obj.get("bezier") {
+                None | Some(Value::Null) => (0.25, 0.1, 0.25, 1.0),
+                Some(val) => {
+                    let a = val.as_array().ok_or_else(|| {
+                        AiError::InvalidArguments(
+                            "'bezier' must be an array of 4 numbers [p1x,p1y,p2x,p2y]".into(),
+                        )
+                    })?;
+                    if a.len() != 4 {
+                        return Err(AiError::InvalidArguments(
+                            "'bezier' must have exactly 4 numbers [p1x,p1y,p2x,p2y]".into(),
+                        ));
+                    }
+                    let mut pts = [0.0f32; 4];
+                    for (i, item) in a.iter().enumerate() {
+                        let v = item.as_f64().ok_or_else(|| {
+                            AiError::InvalidArguments(
+                                "'bezier' entries must be finite numbers".into(),
+                            )
+                        })? as f32;
+                        if !v.is_finite() {
+                            return Err(AiError::InvalidArguments(
+                                "'bezier' entries must be finite numbers".into(),
+                            ));
+                        }
+                        pts[i] = v;
+                    }
+                    if !(0.0..=1.0).contains(&pts[0])
+                        || !(-1.0..=2.0).contains(&pts[1])
+                        || !(0.0..=1.0).contains(&pts[2])
+                        || !(-1.0..=2.0).contains(&pts[3])
+                    {
+                        return Err(AiError::InvalidArguments(
+                            "'bezier' control points must satisfy p1x,p2x in 0.0..=1.0 and p1y,p2y in -1.0..=2.0".into(),
+                        ));
+                    }
+                    (pts[0], pts[1], pts[2], pts[3])
+                }
+            };
+            Ok(tessel_core::KeyframeInterpolation::CubicBezier { p1x, p1y, p2x, p2y })
+        }
+        other => Err(AiError::InvalidArguments(format!(
+            "unsupported interpolation '{other}'; use linear|step|ease_in|ease_out|ease_in_out|cubic_bezier"
+        ))),
+    }
+}
+
 pub(super) fn bone_world_rest_transform(
     rig: &tessel_core::CharacterRig,
     bone_id: BoneId,
@@ -93,7 +193,7 @@ pub(super) fn bone_world_rest_transform(
     let mut world_rot = glam::Quat::IDENTITY;
     for b in chain.into_iter().rev() {
         world_pos += world_rot * b.rest_local.translation;
-        world_rot = (world_rot * b.rest_local.rotation).normalize();
+        world_rot = tessel_core::safe_quat_normalize(world_rot * b.rest_local.rotation);
     }
     Some((world_pos, world_rot))
 }
@@ -103,6 +203,7 @@ pub(super) fn is_disk_write_tool(name: &str) -> bool {
         name,
         "project_save"
             | "project_export"
+            | "character_export_rig"
             | "mesh_bake_vat"
             | "mesh_bake_maps"
             | "pixel_export_sprite_sheet"
@@ -121,7 +222,7 @@ pub(crate) fn canonical_export_dir_string(allowed_export_dir: &Path) -> String {
 
 pub(super) fn parse_opt_bool(args: &Value, field: &str) -> Result<bool, AiError> {
     match args.get(field) {
-        None => Ok(false),
+        None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(b)) => Ok(*b),
         Some(_) => Err(AiError::InvalidArguments(format!(
             "'{field}' must be a boolean"
@@ -167,6 +268,9 @@ pub(super) fn parse_opt_vec3(val: &Value, field: &str) -> Result<Option<glam::Ve
     let Some(raw) = val.get(field) else {
         return Ok(None);
     };
+    if raw.is_null() {
+        return Ok(None);
+    }
     let arr = raw.as_array().ok_or_else(|| {
         AiError::InvalidArguments(format!("'{field}' must be an array of 3 numbers"))
     })?;
@@ -195,88 +299,108 @@ pub(super) fn parse_grounding_args(
     args: &Value,
 ) -> Result<(Vec<NodeId>, tessel_core::GroundingOptions), AiError> {
     let mut surface_ids = Vec::new();
-    if let Some(id) = args.get("surface_node_id").and_then(Value::as_u64) {
-        surface_ids.push(NodeId(id));
-    }
-    if let Some(arr) = args.get("surface_node_ids").and_then(Value::as_array) {
-        if arr.len() > 64 {
-            return Err(AiError::InvalidArguments(
-                "'surface_node_ids' may contain at most 64 entries".into(),
-            ));
-        }
-        for item in arr {
-            let id = item.as_u64().ok_or_else(|| {
-                AiError::InvalidArguments("'surface_node_ids' entries must be integers".into())
+    match args.get("surface_node_id") {
+        None | Some(Value::Null) => {}
+        Some(v) => {
+            let id = v.as_u64().filter(|&n| n >= 1).ok_or_else(|| {
+                AiError::InvalidArguments("'surface_node_id' must be an integer >= 1".into())
             })?;
-            let nid = NodeId(id);
-            if !surface_ids.contains(&nid) {
-                surface_ids.push(nid);
+            surface_ids.push(NodeId(id));
+        }
+    }
+    match args.get("surface_node_ids") {
+        None | Some(Value::Null) => {}
+        Some(v) => {
+            let arr = v.as_array().ok_or_else(|| {
+                AiError::InvalidArguments("'surface_node_ids' must be an array of node IDs".into())
+            })?;
+            if arr.len() > 64 {
+                return Err(AiError::InvalidArguments(
+                    "'surface_node_ids' may contain at most 64 entries".into(),
+                ));
+            }
+            for item in arr {
+                let id = item.as_u64().filter(|&n| n >= 1).ok_or_else(|| {
+                    AiError::InvalidArguments(
+                        "'surface_node_ids' entries must be integers >= 1".into(),
+                    )
+                })?;
+                let nid = NodeId(id);
+                if !surface_ids.contains(&nid) {
+                    surface_ids.push(nid);
+                }
             }
         }
     }
 
     let mut contact_chains = Vec::new();
-    if let Some(arr) = args.get("contact_chains").and_then(Value::as_array) {
-        if arr.len() > 16 {
-            return Err(AiError::InvalidArguments(
-                "'contact_chains' may contain at most 16 entries".into(),
-            ));
-        }
-        for item in arr {
-            let ids = item.as_array().ok_or_else(|| {
+    match args.get("contact_chains") {
+        None | Some(Value::Null) => {}
+        Some(v) => {
+            let arr = v.as_array().ok_or_else(|| {
                 AiError::InvalidArguments(
-                    "'contact_chains' entries must be [root_id, mid_id, end_id]".into(),
+                    "'contact_chains' must be an array of [root_id, mid_id, end_id]".into(),
                 )
             })?;
-            if ids.len() != 3 {
+            if arr.len() > 16 {
                 return Err(AiError::InvalidArguments(
-                    "'contact_chains' entries must have 3 bone IDs".into(),
+                    "'contact_chains' may contain at most 16 entries".into(),
                 ));
             }
-            let parse_bid = |v: &Value| -> Result<BoneId, AiError> {
-                let raw = v
-                    .as_u64()
-                    .and_then(|n| u32::try_from(n).ok())
-                    .ok_or_else(|| {
-                        AiError::InvalidArguments("contact chain bone_id must be u32".into())
-                    })?;
-                Ok(BoneId(raw))
-            };
-            contact_chains.push(tessel_core::ContactChain {
-                root: parse_bid(&ids[0])?,
-                mid: parse_bid(&ids[1])?,
-                end: parse_bid(&ids[2])?,
-            });
+            for item in arr {
+                let ids = item.as_array().ok_or_else(|| {
+                    AiError::InvalidArguments(
+                        "'contact_chains' entries must be [root_id, mid_id, end_id]".into(),
+                    )
+                })?;
+                if ids.len() != 3 {
+                    return Err(AiError::InvalidArguments(
+                        "'contact_chains' entries must have 3 bone IDs".into(),
+                    ));
+                }
+                let parse_bid = |v: &Value| -> Result<BoneId, AiError> {
+                    let raw = v
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(|| {
+                            AiError::InvalidArguments("contact chain bone_id must be u32".into())
+                        })?;
+                    Ok(BoneId(raw))
+                };
+                contact_chains.push(tessel_core::ContactChain {
+                    root: parse_bid(&ids[0])?,
+                    mid: parse_bid(&ids[1])?,
+                    end: parse_bid(&ids[2])?,
+                });
+            }
         }
     }
 
     let defaults = tessel_core::GroundingOptions::default();
-    let step_up_clearance = args
-        .get("step_up_clearance")
-        .and_then(Value::as_f64)
-        .map(|v| (v as f32).clamp(0.05, 20.0))
-        .unwrap_or(defaults.step_up_clearance);
-    let footprint_half_length = args
-        .get("footprint_half_length")
-        .and_then(Value::as_f64)
-        .map(|v| (v as f32).clamp(0.0, 1.0))
-        .unwrap_or(defaults.footprint_half_length);
+    let step_up_clearance =
+        parse_opt_f32_finite(args, "step_up_clearance", defaults.step_up_clearance)?;
+    if !(0.05..=20.0).contains(&step_up_clearance) {
+        return Err(AiError::InvalidArguments(
+            "'step_up_clearance' must be in 0.05..=20.0".into(),
+        ));
+    }
+    let footprint_half_length = parse_opt_f32_finite(
+        args,
+        "footprint_half_length",
+        defaults.footprint_half_length,
+    )?;
+    if !(0.0..=1.0).contains(&footprint_half_length) {
+        return Err(AiError::InvalidArguments(
+            "'footprint_half_length' must be in 0.0..=1.0".into(),
+        ));
+    }
 
     Ok((
         surface_ids,
         tessel_core::GroundingOptions {
-            solve_foot_ik: args
-                .get("solve_foot_ik")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            align_foot_normal: args
-                .get("align_foot_normal")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            pelvis_tilt: args
-                .get("pelvis_tilt")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            solve_foot_ik: parse_opt_bool_default(args, "solve_foot_ik", false)?,
+            align_foot_normal: parse_opt_bool_default(args, "align_foot_normal", false)?,
+            pelvis_tilt: parse_opt_bool_default(args, "pelvis_tilt", false)?,
             step_up_clearance,
             footprint_half_length,
             contact_chains,
@@ -486,6 +610,73 @@ pub(super) fn pixel_frame_summary(frame: &tessel_core::PixelFrame) -> Vec<Value>
         .collect()
 }
 
+/// Resolves `clip_index` or `clip_name` without mutating the scene.
+/// When `auto_create` is true and `clip_name` does not yet exist, returns the planned
+/// index along with `Some(Command::AddAnimationClip { .. })` so the caller can bundle it
+/// atomically into a single `Command::Transaction`.
+pub(super) fn plan_clip_index_or_create(
+    args: &Value,
+    scene: &SceneState,
+    auto_create: bool,
+    default_duration: f32,
+) -> Result<(usize, Option<Command>), AiError> {
+    if let Some(idx) = parse_opt_usize_opt(args, "clip_index")? {
+        return Ok((idx, None));
+    }
+    if let Some(name) = parse_opt_str(args, "clip_name")? {
+        if name.trim().is_empty() {
+            return Err(AiError::InvalidArguments(
+                "'clip_name' must not be empty".into(),
+            ));
+        }
+        let existing = scene
+            .character_rig
+            .as_ref()
+            .and_then(|r| r.animations.iter().position(|c| c.name == name));
+        if let Some(i) = existing {
+            return Ok((i, None));
+        }
+        if !auto_create {
+            return Err(AiError::InvalidArguments(format!(
+                "unknown animation clip '{name}'"
+            )));
+        }
+        let fallback_dur = default_duration.clamp(0.05, 600.0);
+        let duration_secs = parse_opt_f32_finite(args, "duration_secs", fallback_dur)?;
+        if !(0.05..=600.0).contains(&duration_secs) {
+            return Err(AiError::InvalidArguments(
+                "'duration_secs' must be finite in 0.05..=600.0".into(),
+            ));
+        }
+        let planned_idx = scene
+            .character_rig
+            .as_ref()
+            .map_or(0, |r| r.animations.len());
+        return Ok((
+            planned_idx,
+            Some(Command::AddAnimationClip {
+                name: name.to_string(),
+                duration_secs,
+            }),
+        ));
+    }
+    Ok((
+        scene
+            .character_rig
+            .as_ref()
+            .map_or(0, |r| r.active_animation),
+        None,
+    ))
+}
+
+/// Resolves `clip_index` or `clip_name` without creating a clip.
+pub(super) fn resolve_clip_index_readonly(
+    args: &Value,
+    scene: &SceneState,
+) -> Result<usize, AiError> {
+    plan_clip_index_or_create(args, scene, false, 2.0).map(|(idx, _)| idx)
+}
+
 /// Resolves `clip_index` or `clip_name` to a clip index. With `auto_create`,
 /// a missing clip name creates a new clip (needs `duration_secs`, default 2.0);
 /// otherwise unknown names are an error. Falls back to the active clip.
@@ -495,42 +686,11 @@ pub(super) fn resolve_clip_index(
     history: &mut HistoryStack,
     auto_create: bool,
 ) -> Result<usize, AiError> {
-    if let Some(idx) = args.get("clip_index").and_then(Value::as_u64) {
-        return Ok(idx as usize);
+    let (idx, create_cmd) = plan_clip_index_or_create(args, scene, auto_create, 2.0)?;
+    if let Some(cmd) = create_cmd {
+        history.execute(scene, cmd)?;
     }
-    if let Some(name) = args.get("clip_name").and_then(Value::as_str) {
-        let existing = scene
-            .character_rig
-            .as_ref()
-            .and_then(|r| r.animations.iter().position(|c| c.name == name));
-        if let Some(i) = existing {
-            return Ok(i);
-        }
-        if !auto_create {
-            return Err(AiError::InvalidArguments(format!(
-                "unknown animation clip '{name}'"
-            )));
-        }
-        let duration_secs = args
-            .get("duration_secs")
-            .and_then(Value::as_f64)
-            .unwrap_or(2.0) as f32;
-        history.execute(
-            scene,
-            Command::AddAnimationClip {
-                name: name.to_string(),
-                duration_secs,
-            },
-        )?;
-        return Ok(scene
-            .character_rig
-            .as_ref()
-            .map_or(0, |r| r.animations.len().saturating_sub(1)));
-    }
-    Ok(scene
-        .character_rig
-        .as_ref()
-        .map_or(0, |r| r.active_animation))
+    Ok(idx)
 }
 
 /// Resolves `"$N.field"` / `"$N.a.b"` placeholders in `scene_batch` arguments against prior results.

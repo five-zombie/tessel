@@ -881,8 +881,8 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     .and_then(|px| px.checked_mul(4));
                 if tex.width == 0
                     || tex.height == 0
-                    || tex.width > 1024
-                    || tex.height > 1024
+                    || tex.width > crate::mesh::MAX_MESH_TEX_SIZE
+                    || tex.height > crate::mesh::MAX_MESH_TEX_SIZE
                     || expected != Some(tex.rgba.len())
                 {
                     return Err(CoreError::OutOfBounds);
@@ -922,8 +922,8 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     .and_then(|px| px.checked_mul(4));
                 if tex.width == 0
                     || tex.height == 0
-                    || tex.width > 1024
-                    || tex.height > 1024
+                    || tex.width > crate::mesh::MAX_MESH_TEX_SIZE
+                    || tex.height > crate::mesh::MAX_MESH_TEX_SIZE
                     || expected != Some(tex.rgba.len())
                 {
                     return Err(CoreError::OutOfBounds);
@@ -951,8 +951,8 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     .and_then(|px| px.checked_mul(4));
                 if tex.width == 0
                     || tex.height == 0
-                    || tex.width > 1024
-                    || tex.height > 1024
+                    || tex.width > crate::mesh::MAX_MESH_TEX_SIZE
+                    || tex.height > crate::mesh::MAX_MESH_TEX_SIZE
                     || expected != Some(tex.rgba.len())
                 {
                     return Err(CoreError::OutOfBounds);
@@ -1065,8 +1065,8 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     .and_then(|px| px.checked_mul(4));
                 if tex.width == 0
                     || tex.height == 0
-                    || tex.width > 1024
-                    || tex.height > 1024
+                    || tex.width > crate::mesh::MAX_MESH_TEX_SIZE
+                    || tex.height > crate::mesh::MAX_MESH_TEX_SIZE
                     || expected != Some(tex.rgba.len())
                 {
                     return Err(CoreError::OutOfBounds);
@@ -1092,11 +1092,12 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             if !opacity.is_finite() {
                 return Err(CoreError::OutOfBounds);
             }
+            let palette_snapshot = scene.palette.clone();
             let base_color = scene
                 .lowpoly_meshes
                 .get(node_id)
                 .and_then(|m| m.faces.first())
-                .and_then(|f| scene.palette.get(f.material))
+                .and_then(|f| palette_snapshot.get(f.material))
                 .map(|e| e.color)
                 .unwrap_or(Rgba8::rgb(225, 226, 235));
             let mesh = scene
@@ -1121,10 +1122,74 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .unwrap_or((DEFAULT_MESH_TEX_SIZE, DEFAULT_MESH_TEX_SIZE));
 
             if mesh.paint_layers.is_empty() {
-                let base_tex = mesh
-                    .texture
-                    .clone()
-                    .unwrap_or_else(|| MeshTexture::solid(w, h, base_color));
+                let base_tex = if let Some(existing) = mesh.texture.clone() {
+                    existing
+                } else {
+                    let has_multi_mat = mesh.faces.first().is_some_and(|first| {
+                        mesh.faces.iter().any(|f| f.material != first.material)
+                    });
+                    let mut tex = MeshTexture::solid(w, h, base_color);
+                    if has_multi_mat {
+                        // Preserve per-face palette colors when bootstrapping Base on a multi-material mesh.
+                        let tri = mesh.to_triangulated_flat();
+                        let wf = w as f32;
+                        let hf = h as f32;
+                        let max_x = (w - 1) as i32;
+                        let max_y = (h - 1) as i32;
+                        let edge = |ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32| {
+                            (cx - ax) * (by - ay) - (cy - ay) * (bx - ax)
+                        };
+                        for chunk in tri.indices.chunks_exact(3) {
+                            let (Some(v0), Some(v1), Some(v2)) = (
+                                tri.vertices.get(chunk[0] as usize),
+                                tri.vertices.get(chunk[1] as usize),
+                                tri.vertices.get(chunk[2] as usize),
+                            ) else {
+                                continue;
+                            };
+                            let col = palette_snapshot
+                                .get(v0.palette_index)
+                                .map(|e| e.color)
+                                .unwrap_or(base_color);
+                            let [u0, v0y] = v0.uv;
+                            let [u1, v1y] = v1.uv;
+                            let [u2, v2y] = v2.uv;
+                            let area = edge(u0, v0y, u1, v1y, u2, v2y);
+                            if !area.is_finite() || area.abs() < 1e-10 {
+                                continue;
+                            }
+                            let inv_a = 1.0 / area;
+                            let min_px = ((u0.min(u1).min(u2).clamp(0.0, 1.0) * wf).floor() as i32)
+                                .clamp(0, max_x);
+                            let max_px = ((u0.max(u1).max(u2).clamp(0.0, 1.0) * wf).ceil() as i32)
+                                .clamp(0, max_x);
+                            let min_py = ((v0y.min(v1y).min(v2y).clamp(0.0, 1.0) * hf).floor()
+                                as i32)
+                                .clamp(0, max_y);
+                            let max_py = ((v0y.max(v1y).max(v2y).clamp(0.0, 1.0) * hf).ceil()
+                                as i32)
+                                .clamp(0, max_y);
+                            for py in min_py..=max_py {
+                                let tv = (py as f32 + 0.5) / hf;
+                                for px in min_px..=max_px {
+                                    let tu = (px as f32 + 0.5) / wf;
+                                    let w0 = edge(u1, v1y, u2, v2y, tu, tv) * inv_a;
+                                    let w1 = edge(u2, v2y, u0, v0y, tu, tv) * inv_a;
+                                    let w2 = 1.0 - w0 - w1;
+                                    if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
+                                        let off =
+                                            ((py as usize) * (w as usize) + (px as usize)) * 4;
+                                        if off + 4 <= tex.rgba.len() {
+                                            tex.rgba[off..off + 4]
+                                                .copy_from_slice(&[col.r, col.g, col.b, col.a]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    tex
+                };
                 mesh.paint_layers
                     .push(MeshPaintLayer::new(1, "Base", 1.0, base_tex));
             }

@@ -16,13 +16,27 @@ use crate::post_process_pass::PostProcessPass;
 use crate::shadow_pass::{ShadowPass, ShadowUniform};
 use crate::vertex::StudioVertex3D;
 
-/// Clear color matching `surface-container-lowest` (`#0B0E14` in linear sRGB).
-const VIEWPORT_CLEAR_COLOR: wgpu::Color = wgpu::Color {
-    r: 0.0033,
-    g: 0.0044,
-    b: 0.0070,
-    a: 1.0,
-};
+/// Converts an sRGB `[r, g, b]` color (`0.0..=1.0`) to a linear `wgpu::Color` for clear ops.
+fn srgb_rgb_to_wgpu_clear_color(rgb: [f32; 3]) -> wgpu::Color {
+    let to_lin = |c: f32| -> f64 {
+        let s = if c.is_finite() {
+            f64::from(c.clamp(0.0, 1.0))
+        } else {
+            0.0
+        };
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    wgpu::Color {
+        r: to_lin(rgb[0]),
+        g: to_lin(rgb[1]),
+        b: to_lin(rgb[2]),
+        a: 1.0,
+    }
+}
 
 pub const VIEWPORT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 pub const HDR_VIEWPORT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -69,6 +83,7 @@ pub struct ViewportRenderer {
     scratch_indices: Vec<u32>,
     scratch_pixel_rgba: Vec<u8>,
     scratch_onion_rgba: Vec<u8>,
+    scratch_onion_accum: Vec<u8>,
 }
 
 impl ViewportRenderer {
@@ -133,6 +148,7 @@ impl ViewportRenderer {
             scratch_indices: Vec::new(),
             scratch_pixel_rgba: Vec::new(),
             scratch_onion_rgba: Vec::new(),
+            scratch_onion_accum: Vec::new(),
         }
     }
 
@@ -283,6 +299,10 @@ impl ViewportRenderer {
                 self.scratch_onion_rgba.clear();
                 self.scratch_onion_rgba.shrink_to_fit();
             }
+            if self.scratch_onion_accum.capacity() > SHRINK_THRESHOLD_BYTES {
+                self.scratch_onion_accum.clear();
+                self.scratch_onion_accum.shrink_to_fit();
+            }
         }
         let active_pixel_node = scene.active_pixel_node();
         let pixel_key = (scene.scene_uid(), scene.revision, active_pixel_node);
@@ -293,10 +313,11 @@ impl ViewportRenderer {
         }
         if pixel_needs_sync {
             if let Some(canvas) = active_pixel_node.and_then(|id| scene.pixel_canvases.get(&id)) {
-                canvas.composite_viewport_rgba_with_scratch(
+                canvas.composite_viewport_rgba_with_scratches(
                     &scene.palette,
                     &mut self.scratch_pixel_rgba,
                     &mut self.scratch_onion_rgba,
+                    &mut self.scratch_onion_accum,
                 );
                 if self.scratch_pixel_rgba.capacity() > SHRINK_THRESHOLD_BYTES
                     && self.scratch_pixel_rgba.len().saturating_mul(4)
@@ -304,15 +325,15 @@ impl ViewportRenderer {
                 {
                     self.scratch_pixel_rgba.shrink_to_fit();
                 }
-                if !canvas.onion_skin && self.scratch_onion_rgba.capacity() > SHRINK_THRESHOLD_BYTES
-                {
-                    self.scratch_onion_rgba.clear();
-                    self.scratch_onion_rgba.shrink_to_fit();
-                } else if self.scratch_onion_rgba.capacity() > SHRINK_THRESHOLD_BYTES
-                    && self.scratch_onion_rgba.len().saturating_mul(4)
-                        < self.scratch_onion_rgba.capacity()
-                {
-                    self.scratch_onion_rgba.shrink_to_fit();
+                for buf in [&mut self.scratch_onion_rgba, &mut self.scratch_onion_accum] {
+                    if !canvas.onion_skin && buf.capacity() > SHRINK_THRESHOLD_BYTES {
+                        buf.clear();
+                        buf.shrink_to_fit();
+                    } else if buf.capacity() > SHRINK_THRESHOLD_BYTES
+                        && buf.len().saturating_mul(4) < buf.capacity()
+                    {
+                        buf.shrink_to_fit();
+                    }
                 }
                 match self.pixel_pass.upload_canvas(
                     device,
@@ -353,17 +374,75 @@ impl ViewportRenderer {
             .map(|(solver, rig)| solver.skin_matrices(rig));
 
         let is_visible = |node_id: tessel_core::NodeId| -> bool {
-            scene
-                .character_rig
-                .as_ref()
-                .and_then(|r| r.node_visibility.get(&node_id).copied())
-                .unwrap_or_else(|| scene.nodes.get(&node_id).map(|n| n.visible).unwrap_or(true))
+            let mut curr = Some(node_id);
+            let mut visited = 0usize;
+            while let Some(nid) = curr {
+                if visited >= tessel_core::MAX_NODE_HIERARCHY_DEPTH {
+                    break;
+                }
+                visited += 1;
+                let vis = scene
+                    .character_rig
+                    .as_ref()
+                    .and_then(|r| r.node_visibility.get(&nid).copied())
+                    .unwrap_or_else(|| scene.nodes.get(&nid).map(|n| n.visible).unwrap_or(true));
+                if !vis {
+                    return false;
+                }
+                curr = scene.nodes.get(&nid).and_then(|n| n.parent);
+            }
+            true
         };
         let rig_pose_mats = scene
             .character_rig
             .as_ref()
             .filter(|r| !r.node_parent_overrides.is_empty())
             .map(|r| (r.world_pose_matrices(), r.world_rest_matrices()));
+        let effective_node_world = |node_id: tessel_core::NodeId| -> (glam::Mat4, bool) {
+            let Some((world_mats, rest_mats)) = &rig_pose_mats else {
+                return (scene.node_world_matrix(node_id), false);
+            };
+            let Some(rig) = scene.character_rig.as_ref() else {
+                return (scene.node_world_matrix(node_id), false);
+            };
+            let mut chain = Vec::new();
+            let mut curr = Some(node_id);
+            while let Some(nid) = curr {
+                if chain.len() >= tessel_core::MAX_NODE_HIERARCHY_DEPTH || chain.contains(&nid) {
+                    break;
+                }
+                let Some(node) = scene.nodes.get(&nid) else {
+                    break;
+                };
+                chain.push(nid);
+                curr = node.parent;
+            }
+            let mut mat = glam::Mat4::IDENTITY;
+            let mut overridden = false;
+            for nid in chain.into_iter().rev() {
+                if let Some(&ps_key) = rig.node_parent_overrides.get(&nid) {
+                    let base_mat = scene.node_world_matrix(nid);
+                    mat = tessel_core::CharacterRig::compute_node_override_matrix(
+                        ps_key, base_mat, world_mats, rest_mats,
+                    );
+                    overridden = true;
+                } else if let Some(node) = scene.nodes.get(&nid) {
+                    let mut tr = node.transform;
+                    if let Some(delta) = rig.node_transform_overrides.get(&nid) {
+                        tr.translation += delta.translation;
+                        tr.rotation =
+                            tessel_core::safe_quat_normalize(tr.rotation * delta.rotation);
+                        tr.scale *= delta.scale;
+                    }
+                    mat *= glam::Mat4::from_scale_rotation_translation(
+                        tr.scale,
+                        tessel_core::safe_quat_normalize(tr.rotation),
+                        tr.translation,
+                    );
+                }
+            }
+            (mat, overridden)
+        };
 
         self.scratch_vertices.clear();
         self.scratch_indices.clear();
@@ -375,23 +454,8 @@ impl ViewportRenderer {
             if !visible || vol.is_empty() {
                 continue;
             }
-            let base_node_mat = scene.node_world_matrix(*node_id);
-            let parent_override = scene
-                .character_rig
-                .as_ref()
-                .and_then(|r| r.node_parent_overrides.get(node_id).copied());
-            let node_mat = match (parent_override, &rig_pose_mats) {
-                (Some(ps_key), Some((world_mats, rest_mats))) => {
-                    tessel_core::CharacterRig::compute_node_override_matrix(
-                        ps_key,
-                        base_node_mat,
-                        world_mats,
-                        rest_mats,
-                    )
-                }
-                _ => base_node_mat,
-            };
-            let skip_skin = parent_override.is_some()
+            let (node_mat, has_parent_override) = effective_node_world(*node_id);
+            let skip_skin = has_parent_override
                 || !scene
                     .character_rig
                     .as_ref()
@@ -427,6 +491,7 @@ impl ViewportRenderer {
                     ao: v.ao,
                     tangent: [1.0, 0.0, 0.0, 1.0],
                     outline_normal: wn.to_array(),
+                    surface_uv: [0.0, 0.0],
                 }
             };
 
@@ -448,6 +513,7 @@ impl ViewportRenderer {
                 custom_items.push(crate::mesh_pass::CustomMeshUpload {
                     texture: None,
                     normal_map: None,
+                    ao_map: None,
                     matcap_map: None,
                     face_sdf_map: None,
                     hatching_ramp_map: None,
@@ -464,23 +530,8 @@ impl ViewportRenderer {
             if !visible || mesh.faces.is_empty() {
                 continue;
             }
-            let base_node_mat = scene.node_world_matrix(*node_id);
-            let parent_override = scene
-                .character_rig
-                .as_ref()
-                .and_then(|r| r.node_parent_overrides.get(node_id).copied());
-            let node_mat = match (parent_override, &rig_pose_mats) {
-                (Some(ps_key), Some((world_mats, rest_mats))) => {
-                    tessel_core::CharacterRig::compute_node_override_matrix(
-                        ps_key,
-                        base_node_mat,
-                        world_mats,
-                        rest_mats,
-                    )
-                }
-                _ => base_node_mat,
-            };
-            let skip_skin = parent_override.is_some()
+            let (node_mat, has_parent_override) = effective_node_world(*node_id);
+            let skip_skin = has_parent_override
                 || !scene
                     .character_rig
                     .as_ref()
@@ -590,6 +641,7 @@ impl ViewportRenderer {
             let tri = active_mesh.to_triangulated_flat();
             let has_custom = active_mesh.texture.is_some()
                 || active_mesh.normal_map.is_some()
+                || active_mesh.ao_map.is_some()
                 || active_mesh.matcap_map.is_some()
                 || active_mesh.face_sdf_map.is_some()
                 || active_mesh.hatching_ramp_map.is_some()
@@ -630,7 +682,9 @@ impl ViewportRenderer {
                             wt = st;
                         }
                     }
-                    let uv = if active_mesh.texture.is_some() || active_mesh.normal_map.is_some() {
+                    // Keep palette_uv strictly tied to base-color source (`texture` vs 256x1 palette)
+                    // while `surface_uv` always carries 2D atlas UVs for normal/AO/SDF/hatching maps.
+                    let base_uv = if active_mesh.texture.is_some() {
                         v.uv
                     } else {
                         [(f32::from(v.palette_index.get()) + 0.5) / 256.0, 0.5]
@@ -638,16 +692,18 @@ impl ViewportRenderer {
                     t_verts.push(StudioVertex3D {
                         position: wp.to_array(),
                         normal: wn.to_array(),
-                        palette_uv: uv,
+                        palette_uv: base_uv,
                         ao: 1.0,
                         tangent: [wt.x, wt.y, wt.z, v.tangent[3]],
                         outline_normal: wn.to_array(),
+                        surface_uv: v.uv,
                     });
                 }
                 fill_smooth_outline_normals(&mut t_verts);
                 custom_items.push(crate::mesh_pass::CustomMeshUpload {
                     texture: mesh.texture.as_ref(),
                     normal_map: mesh.normal_map.as_ref(),
+                    ao_map: mesh.ao_map.as_ref(),
                     matcap_map: mesh.matcap_map.as_ref(),
                     face_sdf_map: mesh.face_sdf_map.as_ref(),
                     hatching_ramp_map: mesh.hatching_ramp_map.as_ref(),
@@ -691,6 +747,7 @@ impl ViewportRenderer {
                         ao: 1.0,
                         tangent: [1.0, 0.0, 0.0, 1.0],
                         outline_normal: wn.to_array(),
+                        surface_uv: v.uv,
                     });
                 }
                 indices.extend(tri.indices.into_iter().map(|idx| idx + base));
@@ -713,8 +770,10 @@ impl ViewportRenderer {
             }
         }
         self.scene_bounds = (bmin, bmax);
-        self.shadow_pass
-            .update_bounds(queue, &ShadowUniform::from_bounds(bmin, bmax));
+        self.shadow_pass.update_bounds(
+            queue,
+            &ShadowUniform::from_bounds_with_env(bmin, bmax, &scene.environment),
+        );
         self.last_uploaded_revision = scene.revision;
     }
 
@@ -755,6 +814,7 @@ impl ViewportRenderer {
         light_azimuth: f32,
         light_elevation: f32,
     ) {
+        let clear_color = srgb_rgb_to_wgpu_clear_color(scene.environment.background_color);
         match scene.active_mode {
             AppMode::Pixel => {
                 self.pixel_pass
@@ -765,7 +825,7 @@ impl ViewportRenderer {
                         view: &self.color_view,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(VIEWPORT_CLEAR_COLOR),
+                            load: wgpu::LoadOp::Clear(clear_color),
                             store: wgpu::StoreOp::Store,
                         },
                     })],
@@ -781,7 +841,16 @@ impl ViewportRenderer {
                 let aspect = self.size.0 as f32 / self.size.1.max(1) as f32;
                 let uniform = camera_3d.to_uniform(aspect, light_azimuth, light_elevation);
                 self.grid_pass.update_camera(queue, &uniform);
+                self.grid_pass.update_settings(queue, &scene.environment);
                 self.shadow_pass.update_camera(queue, &uniform);
+                self.shadow_pass.update_bounds(
+                    queue,
+                    &ShadowUniform::from_bounds_with_env(
+                        self.scene_bounds.0,
+                        self.scene_bounds.1,
+                        &scene.environment,
+                    ),
+                );
                 self.mesh_pass.update_camera(queue, &uniform);
                 self.overlay_pass.update_camera(queue, &uniform);
 
@@ -798,6 +867,9 @@ impl ViewportRenderer {
                     self.scene_bounds.1,
                     scene.shading_mode,
                     &scene.post_process,
+                    &scene.sumie,
+                    &scene.environment,
+                    &scene.lighting,
                     scene.lookdev_preset,
                 );
 
@@ -815,7 +887,7 @@ impl ViewportRenderer {
                             view: hdr_target,
                             resolve_target,
                             ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(VIEWPORT_CLEAR_COLOR),
+                                load: wgpu::LoadOp::Clear(clear_color),
                                 store: wgpu::StoreOp::Store,
                             },
                         })],
@@ -830,10 +902,12 @@ impl ViewportRenderer {
                         occlusion_query_set: None,
                         timestamp_writes: None,
                     });
-                    if !render_preview {
+                    if !render_preview && scene.environment.show_grid {
                         self.grid_pass.draw(&mut pass);
                     }
-                    self.shadow_pass.draw(&mut pass);
+                    if scene.environment.show_ground_shadow {
+                        self.shadow_pass.draw(&mut pass);
+                    }
                     self.mesh_pass.draw_opaque(&mut pass, scene.shading_mode);
                 }
 

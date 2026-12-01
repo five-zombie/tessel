@@ -10,6 +10,8 @@ struct ShadowUniform {
     center_enabled: vec4<f32>,
     // xy = footprint half-extents (rx, rz), z = asset height, w = shadow opacity
     extents_height_opacity: vec4<f32>,
+    // rgb = studio floor pedestal pool color
+    pedestal_color: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -50,18 +52,22 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     let near_pt = unproject(in.ndc, 0.0);
     let far_pt = unproject(in.ndc, 1.0);
-    let denom = far_pt.y - near_pt.y;
-    if abs(denom) < 0.00001 {
+    let ray_vec = far_pt - near_pt;
+    let ray_len = length(ray_vec);
+    if ray_len < 1e-4 {
+        discard;
+    }
+    if abs(ray_vec.y / ray_len) < 1e-4 {
         discard;
     }
 
     let ground_y = shadow.center_enabled.y;
-    let t = (ground_y - near_pt.y) / denom;
-    if t <= 0.0 {
+    let t = (ground_y - near_pt.y) / ray_vec.y;
+    if t <= 0.0 || t > 1.0 {
         discard;
     }
 
-    let world_pos = near_pt + t * (far_pt - near_pt);
+    let world_pos = near_pt + t * ray_vec;
     let center_xz = shadow.center_enabled.xz;
     let rel = world_pos.xz - center_xz;
     let rx = max(shadow.extents_height_opacity.x, 0.25);
@@ -73,14 +79,15 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let floor_radius = max(rx, rz) * 4.2 + height * 0.75;
     let floor_dist = length(rel) / max(floor_radius, 0.5);
     let floor_falloff = (1.0 - smoothstep(0.0, 1.0, floor_dist));
-    let floor_alpha = floor_falloff * floor_falloff * 0.22;
+    let floor_alpha = floor_falloff * floor_falloff * 0.22 * smoothstep(0.0, 0.05, opacity);
 
     // Tight elliptical contact AO shadow directly under the asset footprint
     let contact_d = length(vec2<f32>(rel.x / (rx * 1.12), rel.y / (rz * 1.12)));
     let contact_shadow = exp(-contact_d * contact_d * 2.4) * 0.70;
 
     // Directional cast shadow projected opposite the studio key light and stretched by sun elevation
-    let light = normalize(camera.light_dir.xyz);
+    let raw_light_len = length(camera.light_dir.xyz);
+    let light = select(vec3<f32>(0.4, 0.8, 0.4), camera.light_dir.xyz / max(raw_light_len, 1e-5), raw_light_len > 1e-5);
     let light_y = max(light.y, 0.18);
     let horiz = light.xz;
     let horiz_len = length(horiz);
@@ -101,8 +108,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     let shadow_mask = clamp(max(contact_shadow, cast_shadow) * opacity, 0.0, 0.92);
 
-    // Blend subtle cool-slate studio pedestal into deep contact shadow
-    let floor_color = vec3<f32>(0.065, 0.075, 0.095);
+    // Blend studio pedestal color into deep contact shadow
+    let floor_color = shadow.pedestal_color.rgb;
     let shadow_color = vec3<f32>(0.001, 0.0015, 0.0025);
     let color = mix(floor_color, shadow_color, shadow_mask);
     let final_alpha = clamp(max(floor_alpha, shadow_mask * 0.88), 0.0, 0.92);

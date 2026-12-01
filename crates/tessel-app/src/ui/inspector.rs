@@ -6,8 +6,9 @@ use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 use tessel_ai::direct::{tool_call_requires_confirmation, DirectAiResponse, PlannedToolCall};
 use tessel_ai::{AiProviderKind, DirectAiConfig};
 use tessel_core::{
-    AppMode, BoneId, Command, FrameIndex, HistoryStack, Keyframe, NodeId, PaletteEntry,
-    PaletteIndex, PostProcessSettings, Rgba8, SceneState, ViewportShadingMode,
+    AppMode, BoneId, CameraBookmark, CollisionHull, Command, EnvironmentSettings, FrameIndex,
+    HistoryStack, Keyframe, LightingSettings, LookDevPreset, NodeId, PaletteEntry, PaletteIndex,
+    PostProcessSettings, Rgba8, SceneState, SumieSettings, ViewportShadingMode,
 };
 
 use super::icons::{self, ToolIcon};
@@ -146,6 +147,33 @@ impl OutlinerRenameState {
     }
 }
 
+/// Mutable camera references passed from `StudioState` into the right sidebar inspector.
+pub struct InspectorCameraRefs<'a> {
+    pub camera_3d: &'a mut tessel_render::OrbitCamera,
+    pub camera_3d_target: &'a mut Option<tessel_render::OrbitCamera>,
+    pub showcase_camera: &'a mut tessel_render::OrbitCamera,
+    pub showcase_camera_target: &'a mut Option<tessel_render::OrbitCamera>,
+}
+
+fn show_inspector_group<R>(
+    ui: &mut egui::Ui,
+    id: &str,
+    title: &str,
+    default_open: bool,
+    add_body: impl FnOnce(&mut egui::Ui) -> R,
+) -> Option<R> {
+    egui::CollapsingHeader::new(
+        RichText::new(title)
+            .strong()
+            .size(12.5)
+            .color(tokens::ON_SURFACE),
+    )
+    .id_salt(id)
+    .default_open(default_open)
+    .show(ui, add_body)
+    .body_returned
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn show_inspector(
     ctx: &egui::Context,
@@ -154,6 +182,7 @@ pub fn show_inspector(
     ai_state: &mut DirectAiUiState,
     allowed_export_dir: &Path,
     settings: &crate::settings::AppSettings,
+    cameras: InspectorCameraRefs<'_>,
     show_viewport_gizmo: &mut bool,
     gizmo_mode: &mut tessel_render::TransformGizmoMode,
     free_view: &mut bool,
@@ -170,46 +199,232 @@ pub fn show_inspector(
         .stroke(Stroke::new(1.0_f32, tokens::OUTLINE_VARIANT));
 
     egui::SidePanel::right("tessel_inspector")
-        .exact_width(256.0)
-        .resizable(false)
+        .default_width(256.0)
+        .width_range(220.0..=420.0)
+        .resizable(true)
         .frame(frame)
         .show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                show_palette_section(ui, scene, history);
-                ui.add_space(10.0);
+                show_inspector_group(ui, "inspector_group_palette", "Palette", true, |ui| {
+                    show_palette_section(ui, scene, history);
+                });
+                ui.add_space(4.0);
                 ui.separator();
-                ui.add_space(8.0);
+                ui.add_space(4.0);
 
                 if scene.active_mode == AppMode::Pixel {
-                    show_pixel_layers_section(ui, scene, history);
-                    ui.add_space(10.0);
+                    show_inspector_group(
+                        ui,
+                        "inspector_group_pixel_layers",
+                        "Pixel Layers",
+                        true,
+                        |ui| {
+                            show_pixel_layers_section(ui, scene, history);
+                        },
+                    );
+                    ui.add_space(4.0);
                     ui.separator();
-                    ui.add_space(8.0);
+                    ui.add_space(4.0);
                 } else if scene.active_mode == AppMode::Character {
-                    rig_io = show_character_rig_section(ui, scene, history);
-                    ui.add_space(10.0);
+                    if let Some(io) = show_inspector_group(
+                        ui,
+                        "inspector_group_character_rig",
+                        "Character Rig",
+                        true,
+                        |ui| show_character_rig_section(ui, scene, history),
+                    ) {
+                        rig_io = io;
+                    }
+                    if scene.character_rig.is_some() {
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        show_inspector_group(
+                            ui,
+                            "inspector_group_s5_rigging_solvers",
+                            "Rigging & Solvers",
+                            false,
+                            |ui| {
+                                super::inspector_s5::show_rigging_and_solvers_section(
+                                    ui, scene, history,
+                                );
+                            },
+                        );
+                    }
+                    ui.add_space(4.0);
                     ui.separator();
-                    ui.add_space(8.0);
+                    ui.add_space(4.0);
+                    show_inspector_group(
+                        ui,
+                        "inspector_group_s5_cloth_secondary",
+                        "Cloth & Secondary Motion",
+                        false,
+                        |ui| {
+                            super::inspector_s5::show_cloth_and_secondary_section(
+                                ui, scene, history,
+                            );
+                        },
+                    );
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(4.0);
                 }
 
-                show_outliner_section(ui, scene, history, outliner_rename);
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(8.0);
-                show_transform_and_lighting_section(
+                show_inspector_group(
                     ui,
-                    scene,
-                    history,
-                    show_viewport_gizmo,
-                    gizmo_mode,
-                    free_view,
-                    render_preview,
-                    interaction_tool,
+                    "inspector_group_outliner",
+                    "Scene Outliner",
+                    true,
+                    |ui| {
+                        show_outliner_section(ui, scene, history, outliner_rename);
+                    },
                 );
-                ui.add_space(10.0);
+                ui.add_space(4.0);
                 ui.separator();
-                ui.add_space(8.0);
-                show_direct_ai_section(ui, scene, history, ai_state, allowed_export_dir, settings);
+                ui.add_space(4.0);
+
+                show_inspector_group(
+                    ui,
+                    "inspector_group_transform",
+                    "Transform & Material",
+                    true,
+                    |ui| {
+                        show_transform_section(
+                            ui,
+                            scene,
+                            history,
+                            show_viewport_gizmo,
+                            gizmo_mode,
+                            free_view,
+                            render_preview,
+                            interaction_tool,
+                        );
+                    },
+                );
+
+                if scene.active_mode == AppMode::Pixel {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    show_inspector_group(
+                        ui,
+                        "inspector_group_pixel_onion_skin",
+                        "Onion Skin",
+                        false,
+                        |ui| {
+                            super::inspector_s4::show_pixel_onion_skin_section(ui, scene, history);
+                        },
+                    );
+                }
+
+                if scene.active_mode == AppMode::LowPoly {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    show_inspector_group(
+                        ui,
+                        "inspector_group_procedural_mesh",
+                        "Procedural Mesh",
+                        false,
+                        |ui| {
+                            super::inspector_s4::show_procedural_mesh_section(ui, scene, history);
+                        },
+                    );
+                    if let Some(lp_id) = scene.active_lowpoly_node() {
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        show_inspector_group(
+                            ui,
+                            "inspector_group_mesh_deformers",
+                            "Deformers & Pipeline",
+                            false,
+                            |ui| {
+                                super::inspector_s4::show_mesh_deformers_and_pipeline_section(
+                                    ui, scene, history, lp_id,
+                                );
+                            },
+                        );
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        show_inspector_group(
+                            ui,
+                            "inspector_group_paint_bake",
+                            "Paint Layers & Bake Maps",
+                            false,
+                            |ui| {
+                                super::inspector_s4::show_paint_layers_and_bake_section(
+                                    ui, scene, history, lp_id,
+                                );
+                            },
+                        );
+                    }
+                }
+
+                if scene.active_mode != AppMode::Pixel {
+                    if scene.shading_mode == ViewportShadingMode::NprSumie {
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        show_inspector_group(
+                            ui,
+                            "inspector_group_sumie_style",
+                            "Sumi-e Style",
+                            true,
+                            |ui| {
+                                show_sumie_style_section(ui, scene, history);
+                            },
+                        );
+                    }
+
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    show_inspector_group(ui, "inspector_group_camera", "Camera", false, |ui| {
+                        show_camera_section(ui, scene, history, cameras);
+                    });
+
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    show_inspector_group(
+                        ui,
+                        "inspector_group_lighting_atmosphere",
+                        "Lighting & Atmosphere",
+                        false,
+                        |ui| {
+                            show_lighting_and_atmosphere_section(ui, scene, history);
+                        },
+                    );
+                }
+
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
+                show_inspector_group(
+                    ui,
+                    "inspector_group_environment_grid",
+                    "Environment & Grid",
+                    false,
+                    |ui| {
+                        show_environment_and_grid_section(ui, scene, history);
+                    },
+                );
+
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
+                show_inspector_group(ui, "inspector_group_direct_ai", "Direct AI", false, |ui| {
+                    show_direct_ai_section(
+                        ui,
+                        scene,
+                        history,
+                        ai_state,
+                        allowed_export_dir,
+                        settings,
+                    );
+                });
             });
         });
     rig_io
@@ -258,16 +473,14 @@ fn show_palette_section(ui: &mut egui::Ui, scene: &mut SceneState, history: &mut
         .map(|(idx, entry)| (*idx, entry.name.clone(), entry.color))
         .collect();
 
-    // Fixed column count derived from the inspector panel geometry
-    // (exact_width 256 minus 2x10 inner margin = 236 content): 7 columns of
-    // 24px cells + 6px gaps = 204px, leaving room for the vertical
-    // scrollbar. A static count (instead of measuring available_width)
-    // avoids a layout feedback loop where the grid forces the panel wider
-    // on the first frame. NOTE: egui Grid does NOT auto-wrap — end_row()
-    // must be called explicitly every COLS cells.
-    const COLS: usize = 7;
+    // Compute column count from available width (24px cell + 6px gap = 30px per column,
+    // leaving 12px slack for the vertical scrollbar) clamped to 5..=14 so resizing the
+    // right sidebar reflows palette swatches smoothly without layout feedback.
+    let cols = (((ui.available_width() - 12.0).max(150.0) + 6.0) / 30.0)
+        .floor()
+        .clamp(5.0, 14.0) as usize;
     egui::Grid::new("palette_swatches")
-        .num_columns(COLS)
+        .num_columns(cols)
         .min_col_width(24.0)
         .spacing(egui::vec2(6.0, 6.0))
         .show(ui, |ui| {
@@ -294,7 +507,7 @@ fn show_palette_section(ui: &mut egui::Ui, scene: &mut SceneState, history: &mut
                 {
                     scene.active_color = idx;
                 }
-                if (i + 1) % COLS == 0 {
+                if (i + 1) % cols == 0 {
                     ui.end_row();
                 }
             }
@@ -592,14 +805,17 @@ fn show_pixel_layers_section(
                     );
                 }
                 let selected = idx == active_layer;
-                if ui.selectable_label(selected, name).clicked() {
-                    if let Some(frame) = scene
-                        .pixel_canvases
-                        .get_mut(&node_id)
-                        .and_then(|c| c.current_frame_mut())
-                    {
-                        frame.active_layer = idx;
-                    }
+                if ui.selectable_label(selected, name).clicked() && !selected {
+                    super::exec_history(
+                        ui.ctx(),
+                        history,
+                        scene,
+                        Command::SetActivePixelLayer {
+                            node_id,
+                            frame: FrameIndex(active_frame),
+                            layer_index: idx,
+                        },
+                    );
                 }
             });
         }
@@ -718,13 +934,7 @@ fn show_character_rig_section(
     history: &mut HistoryStack,
 ) -> super::RigIoRequests {
     let mut rig_io = super::RigIoRequests::default();
-    ui.label(
-        RichText::new("Character Rig")
-            .strong()
-            .size(13.0)
-            .color(tokens::ON_SURFACE),
-    );
-    ui.add_space(4.0);
+    ui.add_space(2.0);
 
     let Some(rig) = &scene.character_rig else {
         ui.label(
@@ -790,12 +1000,9 @@ fn show_character_rig_section(
         .and_then(|bid| bones.iter().find(|b| b.id == bid))
         .or_else(|| bones.first())
         .cloned();
-    let parent_candidates = active_bone
-        .as_ref()
-        .map(|b| valid_bone_parent_candidates(rig, b.id))
-        .unwrap_or_default();
     let active_clip = rig.active_animation;
-    let playback_time = rig.playback_time;
+    let has_clips = !rig.animations.is_empty();
+    let playback_time = rig.active_clip_time();
     let current_binding = scene.selected_node.and_then(|nid| {
         rig.bindings
             .iter()
@@ -1038,21 +1245,30 @@ fn show_character_rig_section(
                     if let Some(rig_ref) = &scene.character_rig {
                         let mut clamped = rig_ref.clone();
                         let bounds = tessel_core::SkinnedBoundsCache::from_scene(scene, rig_ref);
-                        if clamped
-                            .clamp_sub_skeleton_to_floor_with_bounds("", 0.0, bounds.as_ref())
-                            .is_none()
-                        {
-                            super::push_ui_error(ui.ctx(), "Floor clamp found no bones to adjust.");
-                        } else if let Some(root) = clamped.bones.first() {
-                            super::exec_history(
-                                ui.ctx(),
-                                history,
-                                scene,
-                                Command::SetBoneTranslation {
-                                    bone_id: root.id,
-                                    translation: root.pose_local.translation,
-                                },
-                            );
+                        match clamped.clamp_sub_skeleton_to_floor_with_bounds(
+                            "",
+                            0.0,
+                            bounds.as_ref(),
+                        ) {
+                            None => {
+                                super::push_ui_error(
+                                    ui.ctx(),
+                                    "Floor clamp found no bones to adjust.",
+                                );
+                            }
+                            Some((root_id, _, _)) => {
+                                if let Some(root) = clamped.bone(root_id) {
+                                    super::exec_history(
+                                        ui.ctx(),
+                                        history,
+                                        scene,
+                                        Command::SetBoneTranslation {
+                                            bone_id: root_id,
+                                            translation: root.pose_local.translation,
+                                        },
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -1060,10 +1276,12 @@ fn show_character_rig_section(
         });
         ui.horizontal_wrapped(|ui| {
             for bone in &bones {
-                let selected = active_bone.as_ref().is_some_and(|ab| ab.id == bone.id);
-                if ui.selectable_label(selected, &bone.name).clicked() {
-                    scene.selected_bone = Some(bone.id);
-                }
+                ui.push_id(bone.id, |ui| {
+                    let selected = active_bone.as_ref().is_some_and(|ab| ab.id == bone.id);
+                    if ui.selectable_label(selected, &bone.name).clicked() {
+                        scene.selected_bone = Some(bone.id);
+                    }
+                });
             }
         });
         ui.add_space(6.0);
@@ -1170,7 +1388,7 @@ fn show_character_rig_section(
         );
     } else if let Some(ref bone) = active_bone {
         ui.add_space(4.0);
-        let draft_id = egui::Id::new("bone_builder_rename_draft");
+        let draft_id = egui::Id::new(("bone_builder_rename_draft", scene.scene_uid()));
         let mut draft =
             ui.ctx()
                 .data_mut(|d| match d.get_temp::<(BoneId, String, String)>(draft_id) {
@@ -1253,6 +1471,11 @@ fn show_character_rig_section(
                             },
                         );
                     }
+                    let parent_candidates = scene
+                        .character_rig
+                        .as_ref()
+                        .map(|r| valid_bone_parent_candidates(r, bone.id))
+                        .unwrap_or_default();
                     for (cand_id, cand_name) in &parent_candidates {
                         ui.push_id(*cand_id, |ui| {
                             if ui
@@ -1354,18 +1577,20 @@ fn show_character_rig_section(
                     .color(tokens::PRIMARY),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if icons::hud_icon_button(ui, ToolIcon::Keyframe, "Key", false) {
-                    super::exec_history(
-                        ui.ctx(),
-                        history,
-                        scene,
-                        Command::SetAnimationKeyframe {
-                            clip_index: active_clip,
-                            bone_id,
-                            keyframe: Keyframe::rotation_only(playback_time, delta_rot),
-                        },
-                    );
-                }
+                ui.add_enabled_ui(has_clips, |ui| {
+                    if icons::hud_icon_button(ui, ToolIcon::Keyframe, "Key", false) {
+                        super::exec_history(
+                            ui.ctx(),
+                            history,
+                            scene,
+                            Command::SetAnimationKeyframe {
+                                clip_index: active_clip,
+                                bone_id,
+                                keyframe: Keyframe::rotation_only(playback_time, delta_rot),
+                            },
+                        );
+                    }
+                });
                 if icons::hud_icon_button(ui, ToolIcon::Reset, "Reset bone pose", false) {
                     super::exec_history(
                         ui.ctx(),
@@ -1842,141 +2067,157 @@ fn show_outliner_section(
             .as_ref()
             .is_some_and(|(rid, _)| *rid == id);
         let row_width = ui.available_width().max(96.0);
-        ui.allocate_ui_with_layout(
-            egui::vec2(row_width, 24.0),
-            egui::Layout::right_to_left(egui::Align::Center),
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                // Allocate compact right-aligned action buttons first inside a fixed 24px row
-                // so long node names never overlap icons and vertical padding stays tight.
-                if outliner_icon_button(ui, ToolIcon::Close, "Delete node", false, true) {
-                    if outliner_rename
-                        .active
-                        .as_ref()
-                        .is_some_and(|(rid, _)| *rid == id)
+        ui.push_id(id, |ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(row_width, 24.0),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    // Allocate compact right-aligned action buttons first inside a fixed 24px row
+                    // so long node names never overlap icons and vertical padding stays tight.
+                    if outliner_icon_button(ui, ToolIcon::Close, "Delete node", false, true) {
+                        if outliner_rename
+                            .active
+                            .as_ref()
+                            .is_some_and(|(rid, _)| *rid == id)
+                        {
+                            outliner_rename.clear_rename();
+                        }
+                        super::exec_history(ui.ctx(), history, scene, Command::DeleteNode(id));
+                    }
+                    if outliner_text_button(ui, "Dup", "Duplicate node (Ctrl+D)") {
+                        let dup_name =
+                            next_outliner_node_name(scene, &format!("{} Copy", row.name));
+                        super::exec_history(
+                            ui.ctx(),
+                            history,
+                            scene,
+                            Command::DuplicateNode {
+                                node_id: id,
+                                name: Some(dup_name),
+                            },
+                        );
+                    }
+                    if outliner_icon_button(ui, ToolIcon::Pencil, "Rename node", is_renaming, false)
                     {
-                        outliner_rename.clear_rename();
-                    }
-                    super::exec_history(ui.ctx(), history, scene, Command::DeleteNode(id));
-                }
-                if outliner_icon_button(ui, ToolIcon::Pencil, "Rename node", is_renaming, false) {
-                    if is_renaming {
-                        if let Some((prev_id, draft)) = outliner_rename.active.take() {
-                            rename_node_if_changed(scene, history, prev_id, &draft);
+                        if is_renaming {
+                            if let Some((prev_id, draft)) = outliner_rename.active.take() {
+                                rename_node_if_changed(scene, history, prev_id, &draft);
+                            }
+                            outliner_rename.request_focus = false;
+                        } else {
+                            // Commit any in-progress rename on another row before switching.
+                            if let Some((prev_id, prev_draft)) = outliner_rename.active.take() {
+                                rename_node_if_changed(scene, history, prev_id, &prev_draft);
+                            }
+                            outliner_rename.active = Some((id, row.name.clone()));
+                            outliner_rename.request_focus = true;
                         }
-                        outliner_rename.request_focus = false;
+                    }
+                    let (vis_icon, vis_tip) = if row.visible {
+                        (ToolIcon::EyeOpen, "Hide node")
                     } else {
-                        // Commit any in-progress rename on another row before switching.
-                        if let Some((prev_id, prev_draft)) = outliner_rename.active.take() {
-                            rename_node_if_changed(scene, history, prev_id, &prev_draft);
-                        }
-                        outliner_rename.active = Some((id, row.name.clone()));
-                        outliner_rename.request_focus = true;
+                        (ToolIcon::EyeClosed, "Show node")
+                    };
+                    if outliner_icon_button(ui, vis_icon, vis_tip, !row.visible, false) {
+                        super::exec_history(
+                            ui.ctx(),
+                            history,
+                            scene,
+                            Command::SetNodeVisibility {
+                                node_id: id,
+                                visible: !row.visible,
+                            },
+                        );
                     }
-                }
-                let (vis_icon, vis_tip) = if row.visible {
-                    (ToolIcon::EyeOpen, "Hide node")
-                } else {
-                    (ToolIcon::EyeClosed, "Show node")
-                };
-                if outliner_icon_button(ui, vis_icon, vis_tip, !row.visible, false) {
-                    super::exec_history(
-                        ui.ctx(),
-                        history,
-                        scene,
-                        Command::SetNodeVisibility {
-                            node_id: id,
-                            visible: !row.visible,
+
+                    ui.add_space(4.0);
+                    let text_width = ui.available_width().max(24.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(text_width, 22.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_max_width(text_width);
+                            let indent =
+                                (row.depth as f32 * OUTLINER_INDENT_PX).min(MAX_OUTLINER_INDENT_PX);
+                            if indent > 0.0 {
+                                ui.add_space(indent);
+                            }
+                            if row.has_children {
+                                let (glyph, tip) = if row.collapsed {
+                                    ("▸", "Expand children")
+                                } else {
+                                    ("▾", "Collapse children")
+                                };
+                                let toggle_btn = egui::Button::new(
+                                    RichText::new(glyph)
+                                        .size(11.0)
+                                        .color(tokens::ON_SURFACE_VARIANT),
+                                )
+                                .min_size(egui::vec2(14.0, 18.0))
+                                .fill(Color32::TRANSPARENT)
+                                .corner_radius(CornerRadius::same(2));
+                                if ui.add(toggle_btn).on_hover_text(tip).clicked() {
+                                    if row.collapsed {
+                                        outliner_rename.collapsed_nodes.remove(&id);
+                                    } else {
+                                        outliner_rename.collapsed_nodes.insert(id);
+                                    }
+                                }
+                            }
+                            if is_renaming {
+                                if let Some((_, ref mut draft)) = outliner_rename.active {
+                                    let edit_width = ui.available_width().max(24.0);
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(draft)
+                                            .desired_width(edit_width)
+                                            .hint_text("Node name"),
+                                    );
+                                    if outliner_rename.request_focus {
+                                        resp.request_focus();
+                                        outliner_rename.request_focus = false;
+                                    }
+                                    let enter = resp.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                    let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                    if escape {
+                                        outliner_rename.clear_rename();
+                                    } else if enter || resp.lost_focus() {
+                                        let committed = draft.clone();
+                                        rename_node_if_changed(scene, history, id, &committed);
+                                        outliner_rename.clear_rename();
+                                    }
+                                }
+                            } else {
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                let label_text = format!("{} ({:?})", row.name, row.kind);
+                                let text = if row.visible {
+                                    RichText::new(&label_text)
+                                } else {
+                                    RichText::new(&label_text).color(tokens::ON_SURFACE_VARIANT)
+                                };
+                                let resp = ui
+                                    .selectable_label(selected, text)
+                                    .on_hover_text(&label_text);
+                                if resp.clicked() && !selected {
+                                    super::exec_history(
+                                        ui.ctx(),
+                                        history,
+                                        scene,
+                                        Command::SelectNode(Some(id)),
+                                    );
+                                }
+                            }
                         },
                     );
-                }
-
-                ui.add_space(4.0);
-                let text_width = ui.available_width().max(24.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(text_width, 22.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.set_max_width(text_width);
-                        let indent =
-                            (row.depth as f32 * OUTLINER_INDENT_PX).min(MAX_OUTLINER_INDENT_PX);
-                        if indent > 0.0 {
-                            ui.add_space(indent);
-                        }
-                        if row.has_children {
-                            let (glyph, tip) = if row.collapsed {
-                                ("▸", "Expand children")
-                            } else {
-                                ("▾", "Collapse children")
-                            };
-                            let toggle_btn = egui::Button::new(
-                                RichText::new(glyph)
-                                    .size(11.0)
-                                    .color(tokens::ON_SURFACE_VARIANT),
-                            )
-                            .min_size(egui::vec2(14.0, 18.0))
-                            .fill(Color32::TRANSPARENT)
-                            .corner_radius(CornerRadius::same(2));
-                            if ui.add(toggle_btn).on_hover_text(tip).clicked() {
-                                if row.collapsed {
-                                    outliner_rename.collapsed_nodes.remove(&id);
-                                } else {
-                                    outliner_rename.collapsed_nodes.insert(id);
-                                }
-                            }
-                        }
-                        if is_renaming {
-                            if let Some((_, ref mut draft)) = outliner_rename.active {
-                                let edit_width = ui.available_width().max(24.0);
-                                let resp = ui.add(
-                                    egui::TextEdit::singleline(draft)
-                                        .desired_width(edit_width)
-                                        .hint_text("Node name"),
-                                );
-                                if outliner_rename.request_focus {
-                                    resp.request_focus();
-                                    outliner_rename.request_focus = false;
-                                }
-                                let enter = resp.lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                                if escape {
-                                    outliner_rename.clear_rename();
-                                } else if enter || resp.lost_focus() {
-                                    let committed = draft.clone();
-                                    rename_node_if_changed(scene, history, id, &committed);
-                                    outliner_rename.clear_rename();
-                                }
-                            }
-                        } else {
-                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                            let label_text = format!("{} ({:?})", row.name, row.kind);
-                            let text = if row.visible {
-                                RichText::new(&label_text)
-                            } else {
-                                RichText::new(&label_text).color(tokens::ON_SURFACE_VARIANT)
-                            };
-                            let resp = ui
-                                .selectable_label(selected, text)
-                                .on_hover_text(&label_text);
-                            if resp.clicked() && !selected {
-                                super::exec_history(
-                                    ui.ctx(),
-                                    history,
-                                    scene,
-                                    Command::SelectNode(Some(id)),
-                                );
-                            }
-                        }
-                    },
-                );
-            },
-        );
+                },
+            );
+        });
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn show_transform_and_lighting_section(
+fn show_transform_section(
     ui: &mut egui::Ui,
     scene: &mut SceneState,
     history: &mut HistoryStack,
@@ -2023,7 +2264,6 @@ fn show_transform_and_lighting_section(
                 .and_then(|pid| scene.nodes.get(&pid).map(|n| n.name.as_str()))
                 .unwrap_or("None (Root)")
                 .to_string();
-            let parent_candidates = valid_parent_candidates(scene, node_id);
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("Parent")
@@ -2049,6 +2289,7 @@ fn show_transform_and_lighting_section(
                                 },
                             );
                         }
+                        let parent_candidates = valid_parent_candidates(scene, node_id);
                         for (cand_id, cand_name) in &parent_candidates {
                             ui.push_id(*cand_id, |ui| {
                                 if ui
@@ -2250,6 +2491,10 @@ fn show_transform_and_lighting_section(
                     },
                 );
             }
+            if scene.active_mode != AppMode::Pixel {
+                ui.add_space(4.0);
+                super::inspector_s5::show_node_transform_quick_key(ui, scene, history, node_id);
+            }
             ui.add_space(6.0);
         }
     }
@@ -2372,50 +2617,39 @@ fn show_transform_and_lighting_section(
                 }
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    if icons::text_icon_button(ui, "Bake AO", "Bake CPU AO map (v4.2)", false) {
-                        if let Some(mesh) = scene.lowpoly_meshes.get(&node_id) {
-                            if let Ok(baked) = tessel_core::bake_mesh_maps(
-                                mesh,
-                                &tessel_core::BakeParams::default(),
-                            ) {
-                                super::exec_history(
-                                    ui.ctx(),
-                                    history,
-                                    scene,
-                                    Command::SetMeshAoMap {
-                                        node_id,
-                                        ao_map: baked.ao,
-                                    },
-                                );
-                            }
-                        }
+                    let bake_busy = super::inspector_s4::is_async_bake_busy(ui.ctx());
+                    if ui
+                        .add_enabled(
+                            !bake_busy,
+                            egui::Button::new(if bake_busy { "Baking…" } else { "Bake AO" }),
+                        )
+                        .on_hover_text("Bake CPU AO map in background (v4.2)")
+                        .clicked()
+                    {
+                        let params = tessel_core::BakeParams {
+                            maps: vec![tessel_core::BakeMapKind::Ao],
+                            ..tessel_core::BakeParams::default()
+                        };
+                        super::inspector_s4::spawn_async_bake_job(ui.ctx(), scene, node_id, params);
                     }
-                    if icons::text_icon_button(
-                        ui,
-                        "Smart Mat",
-                        "Generate procedural edge-wear/dirt texture (v4.4)",
-                        false,
-                    ) {
-                        if let Some(mesh) = scene.lowpoly_meshes.get(&node_id) {
-                            let base_rgba = scene
-                                .palette
-                                .get(scene.active_color)
-                                .map_or(tessel_core::Rgba8::rgba(180, 180, 180, 255), |e| e.color);
-                            let params = tessel_core::SmartMaterialParams::from_base(base_rgba);
-                            if let Ok(out) =
-                                tessel_core::generate_smart_material_texture(mesh, &params)
-                            {
-                                super::exec_history(
-                                    ui.ctx(),
-                                    history,
-                                    scene,
-                                    Command::SetMeshTexture {
-                                        node_id,
-                                        texture: Some(out.albedo),
-                                    },
-                                );
-                            }
-                        }
+                    if ui
+                        .add_enabled(!bake_busy, egui::Button::new("Smart Mat"))
+                        .on_hover_text(
+                            "Generate procedural edge-wear/dirt texture & AO map in background (v4.4)",
+                        )
+                        .clicked()
+                    {
+                        let base_rgba = scene
+                            .palette
+                            .get(scene.active_color)
+                            .map_or(tessel_core::Rgba8::rgba(180, 180, 180, 255), |e| e.color);
+                        let params = tessel_core::SmartMaterialParams::from_base(base_rgba);
+                        super::inspector_s4::spawn_async_smart_mat_job(
+                            ui.ctx(),
+                            scene,
+                            node_id,
+                            params,
+                        );
                     }
                     if icons::text_icon_button(
                         ui,
@@ -2436,15 +2670,17 @@ fn show_transform_and_lighting_section(
                                 )
                             };
                             ui.ctx().data_mut(|d| {
-                                d.insert_temp(egui::Id::new(("topo_report", node_id)), msg);
+                                d.insert_temp(
+                                    egui::Id::new(("topo_report", scene.scene_uid(), node_id)),
+                                    msg,
+                                );
                             });
                         }
                     }
                 });
-                if let Some(msg) = ui
-                    .ctx()
-                    .data(|d| d.get_temp::<String>(egui::Id::new(("topo_report", node_id))))
-                {
+                if let Some(msg) = ui.ctx().data(|d| {
+                    d.get_temp::<String>(egui::Id::new(("topo_report", scene.scene_uid(), node_id)))
+                }) {
                     ui.label(
                         RichText::new(msg)
                             .size(10.5)
@@ -2504,99 +2740,1049 @@ fn show_transform_and_lighting_section(
                         .size(12.0)
                         .color(tokens::ON_SURFACE),
                 );
+                let can_key_morph = scene
+                    .character_rig
+                    .as_ref()
+                    .is_some_and(|r| !r.animations.is_empty());
                 for (m_name, cur_w) in morph_entries {
-                    let mut w = cur_w;
-                    ui.horizontal(|ui| {
-                        let resp = ui.add(egui::Slider::new(&mut w, 0.0..=1.0).text(&m_name));
-                        if resp.changed() || resp.drag_stopped() {
-                            let target_name = m_name.clone();
-                            super::commit_debounced_command(
-                                ui.ctx(),
-                                egui::Id::new(("morph_weight_debounce", node_id, &m_name)),
-                                history,
-                                scene,
-                                resp.changed(),
-                                resp.dragged(),
-                                resp.drag_stopped(),
-                                |_| {
-                                    Some(Command::SetMorphDefaultWeight {
-                                        node_id,
-                                        name: target_name.clone(),
-                                        weight: cur_w,
-                                    })
-                                },
-                                Command::SetMorphDefaultWeight {
-                                    node_id,
-                                    name: m_name.clone(),
-                                    weight: w,
-                                },
-                            );
-                        }
-                        if ui
-                            .small_button("Key")
-                            .on_hover_text("Keyframe morph weight")
-                            .clicked()
-                        {
-                            if let Some(rig) = &scene.character_rig {
-                                let clip_index = rig.active_animation;
-                                let time_secs = rig.playback_time;
-                                super::exec_history(
+                    ui.push_id(&m_name, |ui| {
+                        let mut w = cur_w;
+                        ui.horizontal(|ui| {
+                            let resp = ui.add(egui::Slider::new(&mut w, 0.0..=1.0).text(&m_name));
+                            if resp.changed() || resp.drag_stopped() {
+                                let target_name = m_name.clone();
+                                super::commit_debounced_command(
                                     ui.ctx(),
+                                    egui::Id::new(("morph_weight_debounce", node_id, &m_name)),
                                     history,
                                     scene,
-                                    Command::SetMorphWeightKeyframe {
-                                        clip_index,
+                                    resp.changed(),
+                                    resp.dragged(),
+                                    resp.drag_stopped(),
+                                    |_| {
+                                        Some(Command::SetMorphDefaultWeight {
+                                            node_id,
+                                            name: target_name.clone(),
+                                            weight: cur_w,
+                                        })
+                                    },
+                                    Command::SetMorphDefaultWeight {
                                         node_id,
-                                        target: m_name.clone(),
-                                        time_secs,
+                                        name: m_name.clone(),
                                         weight: w,
                                     },
                                 );
                             }
-                        }
+                            if ui
+                                .add_enabled(can_key_morph, egui::Button::new("Key").small())
+                                .on_hover_text("Keyframe morph weight")
+                                .clicked()
+                            {
+                                if let Some(rig) = &scene.character_rig {
+                                    let clip_index = rig.active_animation;
+                                    let time_secs = rig.active_clip_time();
+                                    super::exec_history(
+                                        ui.ctx(),
+                                        history,
+                                        scene,
+                                        Command::SetMorphWeightKeyframe {
+                                            clip_index,
+                                            node_id,
+                                            target: m_name.clone(),
+                                            time_secs,
+                                            weight: w,
+                                        },
+                                    );
+                                }
+                            }
+                        });
                     });
                 }
                 ui.add_space(6.0);
             }
+            show_metadata_and_collision_section(ui, scene, history, node_id);
+        }
+    } else {
+        ui.label(
+            RichText::new("No node selected.")
+                .size(11.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+    }
+}
+
+fn show_metadata_and_collision_section(
+    ui: &mut egui::Ui,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+    node_id: NodeId,
+) {
+    egui::CollapsingHeader::new(
+        RichText::new("Metadata & Collision")
+            .strong()
+            .size(12.0)
+            .color(tokens::ON_SURFACE),
+    )
+    .id_salt(("transform_metadata_collision", node_id))
+    .default_open(false)
+    .show(ui, |ui| {
+        ui.label(
+            RichText::new("Node Extras")
+                .size(11.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        let extras = scene.node_extras.get(&node_id).cloned().unwrap_or_default();
+        if extras.is_empty() {
+            ui.label(
+                RichText::new("No custom metadata.")
+                    .size(10.5)
+                    .color(tokens::ON_SURFACE_VARIANT),
+            );
+        } else {
+            let mut remove_key: Option<String> = None;
+            for (k, v) in &extras {
+                ui.push_id(k, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{k}: {v}")).monospace().size(10.5));
+                        if ui.small_button("×").on_hover_text("Remove key").clicked() {
+                            remove_key = Some(k.clone());
+                        }
+                    });
+                });
+            }
+            if let Some(key) = remove_key {
+                let mut next = extras.clone();
+                next.remove(&key);
+                super::exec_history(
+                    ui.ctx(),
+                    history,
+                    scene,
+                    Command::SetNodeExtras {
+                        node_id,
+                        extras: next,
+                    },
+                );
+            }
+        }
+        let draft_id = egui::Id::new(("node_extras_draft", scene.scene_uid(), node_id));
+        let (mut draft_k, mut draft_v) = ui
+            .ctx()
+            .data(|d| d.get_temp::<(String, String)>(draft_id))
+            .unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut draft_k)
+                    .desired_width(68.0)
+                    .hint_text("key"),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut draft_v)
+                    .desired_width(84.0)
+                    .hint_text("value"),
+            );
+            if ui.small_button("Set").clicked() {
+                let k = draft_k.trim().to_string();
+                if !k.is_empty() {
+                    let mut next = extras;
+                    next.insert(k, draft_v.clone());
+                    super::exec_history(
+                        ui.ctx(),
+                        history,
+                        scene,
+                        Command::SetNodeExtras {
+                            node_id,
+                            extras: next,
+                        },
+                    );
+                    draft_k.clear();
+                    draft_v.clear();
+                }
+            }
+        });
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(draft_id, (draft_k, draft_v)));
+
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Collision Hull")
+                .size(11.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        let current_hull = scene.collision_hulls.get(&node_id).cloned();
+        let hull_label = match &current_hull {
+            None => "None",
+            Some(CollisionHull::Box { .. }) => "Box",
+            Some(CollisionHull::Capsule { .. }) => "Capsule",
+            Some(CollisionHull::ConvexHull { .. }) => "Convex Hull",
+        };
+        egui::ComboBox::from_id_salt(("collision_hull_kind", node_id))
+            .width(120.0)
+            .selected_text(hull_label)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(current_hull.is_none(), "None")
+                    .clicked()
+                    && current_hull.is_some()
+                {
+                    super::exec_history(
+                        ui.ctx(),
+                        history,
+                        scene,
+                        Command::SetCollisionHull {
+                            node_id,
+                            hull: None,
+                        },
+                    );
+                }
+                if ui
+                    .selectable_label(
+                        matches!(current_hull, Some(CollisionHull::Box { .. })),
+                        "Box",
+                    )
+                    .clicked()
+                    && !matches!(current_hull, Some(CollisionHull::Box { .. }))
+                {
+                    super::exec_history(
+                        ui.ctx(),
+                        history,
+                        scene,
+                        Command::SetCollisionHull {
+                            node_id,
+                            hull: Some(CollisionHull::Box {
+                                half_extents: [0.5, 0.5, 0.5],
+                                offset: [0.0, 0.0, 0.0],
+                            }),
+                        },
+                    );
+                }
+                if ui
+                    .selectable_label(
+                        matches!(current_hull, Some(CollisionHull::Capsule { .. })),
+                        "Capsule",
+                    )
+                    .clicked()
+                    && !matches!(current_hull, Some(CollisionHull::Capsule { .. }))
+                {
+                    super::exec_history(
+                        ui.ctx(),
+                        history,
+                        scene,
+                        Command::SetCollisionHull {
+                            node_id,
+                            hull: Some(CollisionHull::Capsule {
+                                radius: 0.4,
+                                height: 1.0,
+                                offset: [0.0, 0.5, 0.0],
+                            }),
+                        },
+                    );
+                }
+                if ui
+                    .selectable_label(
+                        matches!(current_hull, Some(CollisionHull::ConvexHull { .. })),
+                        "Convex Hull",
+                    )
+                    .clicked()
+                    && !matches!(current_hull, Some(CollisionHull::ConvexHull { .. }))
+                {
+                    let points = vec![
+                        [-0.5, -0.5, -0.5],
+                        [0.5, -0.5, -0.5],
+                        [0.5, 0.5, -0.5],
+                        [-0.5, 0.5, -0.5],
+                        [-0.5, -0.5, 0.5],
+                        [0.5, -0.5, 0.5],
+                        [0.5, 0.5, 0.5],
+                        [-0.5, 0.5, 0.5],
+                    ];
+                    super::exec_history(
+                        ui.ctx(),
+                        history,
+                        scene,
+                        Command::SetCollisionHull {
+                            node_id,
+                            hull: Some(CollisionHull::ConvexHull { points }),
+                        },
+                    );
+                }
+            });
+
+        match current_hull {
+            Some(CollisionHull::Box {
+                mut half_extents,
+                mut offset,
+            }) => {
+                let mut changed = false;
+                let mut dragging = false;
+                let mut drag_stopped = false;
+                ui.horizontal(|ui| {
+                    ui.label("Half");
+                    for v in &mut half_extents {
+                        let r = ui.add(egui::DragValue::new(v).speed(0.02).range(0.01..=1000.0));
+                        changed |= r.changed();
+                        dragging |= r.dragged();
+                        drag_stopped |= r.drag_stopped();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Offset");
+                    for v in &mut offset {
+                        let r = ui.add(egui::DragValue::new(v).speed(0.02).range(-1000.0..=1000.0));
+                        changed |= r.changed();
+                        dragging |= r.dragged();
+                        drag_stopped |= r.drag_stopped();
+                    }
+                });
+                if (changed || drag_stopped)
+                    && half_extents.iter().all(|v| v.is_finite())
+                    && offset.iter().all(|v| v.is_finite())
+                {
+                    super::commit_debounced_command(
+                        ui.ctx(),
+                        egui::Id::new(("collision_box_debounce", node_id)),
+                        history,
+                        scene,
+                        changed,
+                        dragging,
+                        drag_stopped,
+                        |s| {
+                            Some(Command::SetCollisionHull {
+                                node_id,
+                                hull: s.collision_hulls.get(&node_id).cloned(),
+                            })
+                        },
+                        Command::SetCollisionHull {
+                            node_id,
+                            hull: Some(CollisionHull::Box {
+                                half_extents,
+                                offset,
+                            }),
+                        },
+                    );
+                }
+            }
+            Some(CollisionHull::Capsule {
+                mut radius,
+                mut height,
+                mut offset,
+            }) => {
+                let mut changed = false;
+                let mut dragging = false;
+                let mut drag_stopped = false;
+                ui.horizontal(|ui| {
+                    let r_rad = ui.add(
+                        egui::DragValue::new(&mut radius)
+                            .speed(0.02)
+                            .range(0.01..=1000.0)
+                            .prefix("R "),
+                    );
+                    let r_h = ui.add(
+                        egui::DragValue::new(&mut height)
+                            .speed(0.02)
+                            .range(0.01..=1000.0)
+                            .prefix("H "),
+                    );
+                    changed |= r_rad.changed() || r_h.changed();
+                    dragging |= r_rad.dragged() || r_h.dragged();
+                    drag_stopped |= r_rad.drag_stopped() || r_h.drag_stopped();
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Offset");
+                    for v in &mut offset {
+                        let r = ui.add(egui::DragValue::new(v).speed(0.02).range(-1000.0..=1000.0));
+                        changed |= r.changed();
+                        dragging |= r.dragged();
+                        drag_stopped |= r.drag_stopped();
+                    }
+                });
+                if (changed || drag_stopped)
+                    && radius.is_finite()
+                    && height.is_finite()
+                    && offset.iter().all(|v| v.is_finite())
+                {
+                    super::commit_debounced_command(
+                        ui.ctx(),
+                        egui::Id::new(("collision_capsule_debounce", node_id)),
+                        history,
+                        scene,
+                        changed,
+                        dragging,
+                        drag_stopped,
+                        |s| {
+                            Some(Command::SetCollisionHull {
+                                node_id,
+                                hull: s.collision_hulls.get(&node_id).cloned(),
+                            })
+                        },
+                        Command::SetCollisionHull {
+                            node_id,
+                            hull: Some(CollisionHull::Capsule {
+                                radius,
+                                height,
+                                offset,
+                            }),
+                        },
+                    );
+                }
+            }
+            Some(CollisionHull::ConvexHull { points }) => {
+                ui.label(
+                    RichText::new(format!("{} hull vertices", points.len()))
+                        .size(10.5)
+                        .color(tokens::ON_SURFACE_VARIANT),
+                );
+            }
+            None => {}
+        }
+    });
+}
+
+/// Edits an sRGB `[f32; 3]` (`0.0..=1.0`) color using `egui::Ui::color_edit_button_srgb` so
+/// egui 0.31's linear-RGB `color_edit_button_rgb` never double-gamma-encodes sRGB scene colors.
+fn color_edit_srgb_f32(ui: &mut egui::Ui, rgb: &mut [f32; 3]) -> egui::Response {
+    let mut srgb = [
+        (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+    ];
+    let resp = ui.color_edit_button_srgb(&mut srgb);
+    if resp.changed() {
+        *rgb = [
+            f32::from(srgb[0]) / 255.0,
+            f32::from(srgb[1]) / 255.0,
+            f32::from(srgb[2]) / 255.0,
+        ];
+    }
+    resp
+}
+
+fn show_sumie_style_section(ui: &mut egui::Ui, scene: &mut SceneState, history: &mut HistoryStack) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Ink & Paper")
+                .strong()
+                .size(11.5)
+                .color(tokens::ON_SURFACE),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .small_button("Reset")
+                .on_hover_text("Reset Sumi-e style to defaults")
+                .clicked()
+            {
+                super::exec_history(
+                    ui.ctx(),
+                    history,
+                    scene,
+                    Command::SetSumieSettings(SumieSettings::default()),
+                );
+            }
+        });
+    });
+
+    let mut sumie = scene.sumie;
+    let mut changed = false;
+    let mut dragging = false;
+    let mut drag_stopped = false;
+    let mut track = |r: egui::Response| {
+        changed |= r.changed();
+        dragging |= r.dragged();
+        drag_stopped |= r.drag_stopped();
+    };
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Ink Color")
+                .size(11.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        track(color_edit_srgb_f32(ui, &mut sumie.ink_color));
+    });
+    track(
+        ui.add(
+            egui::Slider::new(&mut sumie.outline_width, 0.0..=0.06)
+                .step_by(0.001)
+                .text("Outline Width"),
+        ),
+    );
+    track(
+        ui.add(
+            egui::Slider::new(&mut sumie.outline_distance_scale, 0.0..=0.5)
+                .step_by(0.005)
+                .text("Outline Dist Scale"),
+        ),
+    );
+    track(ui.add(egui::Slider::new(&mut sumie.paper_grain, 0.0..=0.25).text("Paper Grain")));
+    track(ui.add(egui::Slider::new(&mut sumie.paper_grain_scale, 2.0..=120.0).text("Grain Scale")));
+    track(ui.add(egui::Slider::new(&mut sumie.ink_rim_strength, 0.0..=1.0).text("Ink Rim")));
+    track(ui.add(egui::Slider::new(&mut sumie.ink_rim_power, 0.5..=8.0).text("Rim Power")));
+    track(ui.add(egui::Slider::new(&mut sumie.specular_strength, 0.0..=0.6).text("Specular Step")));
+    let r_lo = ui.add(
+        egui::Slider::new(&mut sumie.band_thresholds[0], 0.0..=1.0)
+            .step_by(0.01)
+            .text("Band Low"),
+    );
+    if r_lo.changed() && sumie.band_thresholds[0] > sumie.band_thresholds[1] {
+        sumie.band_thresholds[1] = sumie.band_thresholds[0];
+    }
+    track(r_lo);
+    let r_hi = ui.add(
+        egui::Slider::new(&mut sumie.band_thresholds[1], 0.0..=1.0)
+            .step_by(0.01)
+            .text("Band High"),
+    );
+    if r_hi.changed() && sumie.band_thresholds[1] < sumie.band_thresholds[0] {
+        sumie.band_thresholds[0] = sumie.band_thresholds[1];
+    }
+    track(r_hi);
+
+    if changed || drag_stopped {
+        super::commit_debounced_command(
+            ui.ctx(),
+            egui::Id::new("sumie_style_debounce"),
+            history,
+            scene,
+            changed,
+            dragging,
+            drag_stopped,
+            |s| Some(Command::SetSumieSettings(s.sumie)),
+            Command::SetSumieSettings(sumie),
+        );
+    }
+}
+
+fn show_camera_section(
+    ui: &mut egui::Ui,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+    cameras: InspectorCameraRefs<'_>,
+) {
+    // 1. Viewport Camera
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Viewport Camera")
+                .strong()
+                .size(11.5)
+                .color(tokens::ON_SURFACE),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .small_button("Reset")
+                .on_hover_text("Reset viewport camera to default")
+                .clicked()
+            {
+                *cameras.camera_3d_target = Some(tessel_render::OrbitCamera::new());
+            }
+            if ui
+                .small_button("Focus")
+                .on_hover_text("Frame selected object or full scene (F)")
+                .clicked()
+            {
+                let mut goal = *cameras.camera_3d;
+                super::viewport::focus_camera_on_selection_or_scene(scene, &mut goal);
+                *cameras.camera_3d_target = Some(goal);
+            }
+        });
+    });
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Projection")
+                .size(11.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        if ui
+            .selectable_label(!cameras.camera_3d.orthographic, "Persp")
+            .clicked()
+        {
+            cameras.camera_3d.set_orthographic(false);
+            *cameras.camera_3d_target = None;
+        }
+        if ui
+            .selectable_label(cameras.camera_3d.orthographic, "Ortho")
+            .clicked()
+        {
+            cameras.camera_3d.set_orthographic(true);
+            *cameras.camera_3d_target = None;
+        }
+    });
+
+    if !cameras.camera_3d.orthographic {
+        let mut fov_deg = cameras
+            .camera_3d
+            .fov_y_radians
+            .to_degrees()
+            .clamp(15.0, 110.0);
+        if ui
+            .add(
+                egui::Slider::new(&mut fov_deg, 15.0..=110.0)
+                    .text("FOV")
+                    .suffix("°"),
+            )
+            .changed()
+            && fov_deg.is_finite()
+        {
+            cameras.camera_3d.fov_y_radians = fov_deg.to_radians();
+            *cameras.camera_3d_target = None;
         }
     }
 
-    if scene.active_mode != AppMode::Pixel {
+    let mut vp_dist = cameras.camera_3d.distance.clamp(
+        tessel_render::MIN_CAMERA_DISTANCE,
+        tessel_render::MAX_CAMERA_DISTANCE,
+    );
+    if ui
+        .add(
+            egui::Slider::new(
+                &mut vp_dist,
+                tessel_render::MIN_CAMERA_DISTANCE..=tessel_render::MAX_CAMERA_DISTANCE,
+            )
+            .logarithmic(true)
+            .text("Distance")
+            .suffix("m"),
+        )
+        .changed()
+    {
+        cameras.camera_3d.set_distance(vp_dist);
+        *cameras.camera_3d_target = None;
+    }
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Target")
+                .size(11.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        let mut t = cameras.camera_3d.target;
+        let rx = ui.add(egui::DragValue::new(&mut t.x).speed(0.1).prefix("X "));
+        let ry = ui.add(egui::DragValue::new(&mut t.y).speed(0.1).prefix("Y "));
+        let rz = ui.add(egui::DragValue::new(&mut t.z).speed(0.1).prefix("Z "));
+        if (rx.changed() || ry.changed() || rz.changed()) && t.is_finite() {
+            cameras.camera_3d.target = t;
+            *cameras.camera_3d_target = None;
+        }
+    });
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+
+    // 2. Scene Camera (Projector)
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Scene Camera")
+                .strong()
+                .size(11.5)
+                .color(tokens::ON_SURFACE),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .small_button("Reset")
+                .on_hover_text("Reset Scene Camera gizmo to default")
+                .clicked()
+            {
+                *cameras.showcase_camera_target =
+                    Some(tessel_render::OrbitCamera::default_showcase());
+            }
+            if ui
+                .small_button("Snap View")
+                .on_hover_text("Align viewport to Scene Camera")
+                .clicked()
+            {
+                *cameras.camera_3d_target = Some(*cameras.showcase_camera);
+            }
+        });
+    });
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Projection")
+                .size(11.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        if ui
+            .selectable_label(!cameras.showcase_camera.orthographic, "Persp")
+            .clicked()
+        {
+            cameras.showcase_camera.set_orthographic(false);
+            *cameras.showcase_camera_target = None;
+        }
+        if ui
+            .selectable_label(cameras.showcase_camera.orthographic, "Ortho")
+            .clicked()
+        {
+            cameras.showcase_camera.set_orthographic(true);
+            *cameras.showcase_camera_target = None;
+        }
+    });
+
+    if !cameras.showcase_camera.orthographic {
+        let mut sc_fov = cameras
+            .showcase_camera
+            .fov_y_radians
+            .to_degrees()
+            .clamp(15.0, 110.0);
+        if ui
+            .add(
+                egui::Slider::new(&mut sc_fov, 15.0..=110.0)
+                    .text("FOV")
+                    .suffix("°"),
+            )
+            .changed()
+            && sc_fov.is_finite()
+        {
+            cameras.showcase_camera.fov_y_radians = sc_fov.to_radians();
+            *cameras.showcase_camera_target = None;
+        }
+    }
+
+    let mut sc_dist = cameras.showcase_camera.distance.clamp(
+        tessel_render::MIN_CAMERA_DISTANCE,
+        tessel_render::MAX_CAMERA_DISTANCE,
+    );
+    if ui
+        .add(
+            egui::Slider::new(
+                &mut sc_dist,
+                tessel_render::MIN_CAMERA_DISTANCE..=tessel_render::MAX_CAMERA_DISTANCE,
+            )
+            .logarithmic(true)
+            .text("Distance")
+            .suffix("m"),
+        )
+        .changed()
+    {
+        cameras.showcase_camera.set_distance(sc_dist);
+        *cameras.showcase_camera_target = None;
+    }
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Target")
+                .size(11.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        let mut t = cameras.showcase_camera.target;
+        let rx = ui.add(egui::DragValue::new(&mut t.x).speed(0.1).prefix("X "));
+        let ry = ui.add(egui::DragValue::new(&mut t.y).speed(0.1).prefix("Y "));
+        let rz = ui.add(egui::DragValue::new(&mut t.z).speed(0.1).prefix("Z "));
+        if (rx.changed() || ry.changed() || rz.changed()) && t.is_finite() {
+            cameras.showcase_camera.target = t;
+            *cameras.showcase_camera_target = None;
+        }
+    });
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+    show_camera_bookmarks_section(ui, scene, history, cameras);
+}
+
+fn show_camera_bookmarks_section(
+    ui: &mut egui::Ui,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+    cameras: InspectorCameraRefs<'_>,
+) {
+    ui.label(
+        RichText::new("Camera Bookmarks")
+            .strong()
+            .size(11.5)
+            .color(tokens::ON_SURFACE),
+    );
+    let draft_id = egui::Id::new(("camera_bookmark_draft_name", scene.scene_uid()));
+    let mut draft_name = ui
+        .ctx()
+        .data(|d| d.get_temp::<String>(draft_id))
+        .unwrap_or_default();
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut draft_name)
+                .desired_width(130.0)
+                .hint_text("Bookmark name"),
+        );
+        if ui
+            .small_button("Save")
+            .on_hover_text("Save current viewport camera as bookmark")
+            .clicked()
+        {
+            let name = if draft_name.trim().is_empty() {
+                format!("View {}", scene.camera_bookmarks.len() + 1)
+            } else {
+                draft_name.trim().to_string()
+            };
+            let bookmark = CameraBookmark {
+                name,
+                target: cameras.camera_3d.target.to_array(),
+                yaw: cameras.camera_3d.yaw,
+                pitch: cameras.camera_3d.pitch,
+                distance: cameras
+                    .camera_3d
+                    .distance
+                    .max(tessel_render::MIN_CAMERA_DISTANCE),
+            };
+            super::exec_history(
+                ui.ctx(),
+                history,
+                scene,
+                Command::SaveCameraBookmark { bookmark },
+            );
+            draft_name.clear();
+        }
+    });
+    ui.ctx().data_mut(|d| d.insert_temp(draft_id, draft_name));
+
+    if scene.camera_bookmarks.is_empty() {
+        ui.label(
+            RichText::new("No saved bookmarks.")
+                .size(10.5)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        return;
+    }
+
+    let mut delete_idx: Option<usize> = None;
+    for (idx, bm) in scene.camera_bookmarks.iter().enumerate() {
+        ui.push_id(idx, |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .button(&bm.name)
+                    .on_hover_text("Jump viewport camera to bookmark")
+                    .clicked()
+                    && bm.target.iter().all(|v| v.is_finite())
+                    && bm.yaw.is_finite()
+                    && bm.pitch.is_finite()
+                    && bm.distance.is_finite()
+                {
+                    let mut goal = *cameras.camera_3d;
+                    goal.target = glam::Vec3::from_array(bm.target);
+                    goal.yaw = bm.yaw;
+                    goal.pitch = bm.pitch;
+                    goal.set_distance(bm.distance.max(tessel_render::MIN_CAMERA_DISTANCE));
+                    *cameras.camera_3d_target = Some(goal);
+                }
+                if ui
+                    .small_button("×")
+                    .on_hover_text("Delete bookmark")
+                    .clicked()
+                {
+                    delete_idx = Some(idx);
+                }
+            });
+        });
+    }
+    if let Some(idx) = delete_idx {
+        super::exec_history(
+            ui.ctx(),
+            history,
+            scene,
+            Command::DeleteCameraBookmark { index: idx },
+        );
+    }
+}
+
+fn lookdev_preset_label(preset: LookDevPreset) -> &'static str {
+    match preset {
+        LookDevPreset::Daylight => "Daylight",
+        LookDevPreset::Night => "Night",
+        LookDevPreset::Indoor => "Indoor",
+        LookDevPreset::Sunset => "Sunset",
+    }
+}
+
+fn show_lighting_and_atmosphere_section(
+    ui: &mut egui::Ui,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+) {
+    if scene.active_mode == AppMode::Pixel {
+        return;
+    }
+    ui.horizontal(|ui| {
         ui.label(
             RichText::new("Studio Lighting")
                 .strong()
-                .size(12.5)
+                .size(11.5)
                 .color(tokens::ON_SURFACE),
         );
-        let mut az_deg = scene.light_azimuth.to_degrees();
-        let mut el_deg = scene.light_elevation.to_degrees();
-        let r_az = ui.add(egui::Slider::new(&mut az_deg, -180.0..=180.0).text("Azimuth"));
-        let r_el = ui.add(egui::Slider::new(&mut el_deg, 5.0..=89.0).text("Elevation"));
-        let changed = r_az.changed() || r_el.changed();
-        let dragging = r_az.dragged() || r_el.dragged();
-        let drag_stopped = r_az.drag_stopped() || r_el.drag_stopped();
-        if changed || drag_stopped {
-            super::commit_debounced_command(
-                ui.ctx(),
-                egui::Id::new("studio_lighting_debounce"),
-                history,
-                scene,
-                changed,
-                dragging,
-                drag_stopped,
-                |s| {
-                    Some(Command::SetLightDirection {
-                        azimuth: s.light_azimuth,
-                        elevation: s.light_elevation,
-                    })
-                },
-                Command::SetLightDirection {
-                    azimuth: az_deg.to_radians(),
-                    elevation: el_deg.to_radians(),
-                },
-            );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .small_button("Reset Light")
+                .on_hover_text("Reset 3-point lighting intensities & key color")
+                .clicked()
+            {
+                super::exec_history(
+                    ui.ctx(),
+                    history,
+                    scene,
+                    Command::SetLightingSettings(LightingSettings::default()),
+                );
+            }
+        });
+    });
+    let mut az_deg = scene.light_azimuth.to_degrees();
+    let mut el_deg = scene.light_elevation.to_degrees();
+    let r_az = ui.add(egui::Slider::new(&mut az_deg, -180.0..=180.0).text("Azimuth"));
+    let r_el = ui.add(egui::Slider::new(&mut el_deg, 5.0..=85.0).text("Elevation"));
+    let changed = r_az.changed() || r_el.changed();
+    let dragging = r_az.dragged() || r_el.dragged();
+    let drag_stopped = r_az.drag_stopped() || r_el.drag_stopped();
+    if changed || drag_stopped {
+        super::commit_debounced_command(
+            ui.ctx(),
+            egui::Id::new("studio_lighting_debounce"),
+            history,
+            scene,
+            changed,
+            dragging,
+            drag_stopped,
+            |s| {
+                Some(Command::SetLightDirection {
+                    azimuth: s.light_azimuth,
+                    elevation: s.light_elevation,
+                })
+            },
+            Command::SetLightDirection {
+                azimuth: az_deg.to_radians(),
+                elevation: el_deg.to_radians(),
+            },
+        );
+    }
+
+    let mut light = scene.lighting;
+    let mut l_changed = false;
+    let mut l_dragging = false;
+    let mut l_stopped = false;
+    let mut track_l = |r: egui::Response| {
+        l_changed |= r.changed();
+        l_dragging |= r.dragged();
+        l_stopped |= r.drag_stopped();
+    };
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Key Color")
+                .size(11.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        let mut key_rgb = [
+            light.key_light_color[0].clamp(0.0, 1.0),
+            light.key_light_color[1].clamp(0.0, 1.0),
+            light.key_light_color[2].clamp(0.0, 1.0),
+        ];
+        let r_col = color_edit_srgb_f32(ui, &mut key_rgb);
+        if r_col.changed() {
+            light.key_light_color = key_rgb;
         }
-        show_post_process_section(ui, scene, history);
+        track_l(r_col);
+    });
+    track_l(
+        ui.add(egui::Slider::new(&mut light.shadow_strength, 0.0..=1.0).text("Shadow Strength")),
+    );
+    track_l(ui.add(egui::Slider::new(&mut light.key_intensity, 0.0..=3.0).text("Key Intensity")));
+    track_l(ui.add(egui::Slider::new(&mut light.ambient_intensity, 0.0..=2.0).text("Ambient")));
+    track_l(ui.add(egui::Slider::new(&mut light.fill_intensity, 0.0..=2.0).text("Fill")));
+    track_l(ui.add(egui::Slider::new(&mut light.rim_intensity, 0.0..=2.0).text("Rim")));
+    if l_changed || l_stopped {
+        super::commit_debounced_command(
+            ui.ctx(),
+            egui::Id::new("studio_lighting_settings_debounce"),
+            history,
+            scene,
+            l_changed,
+            l_dragging,
+            l_stopped,
+            |s| Some(Command::SetLightingSettings(s.lighting)),
+            Command::SetLightingSettings(light),
+        );
+    }
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+    show_post_process_section(ui, scene, history);
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Look-Dev Preset")
+                .size(11.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        egui::ComboBox::from_id_salt("lookdev_preset_combo")
+            .width(108.0)
+            .selected_text(lookdev_preset_label(scene.lookdev_preset))
+            .show_ui(ui, |ui| {
+                for preset in [
+                    LookDevPreset::Daylight,
+                    LookDevPreset::Night,
+                    LookDevPreset::Indoor,
+                    LookDevPreset::Sunset,
+                ] {
+                    if ui
+                        .selectable_label(
+                            scene.lookdev_preset == preset,
+                            lookdev_preset_label(preset),
+                        )
+                        .clicked()
+                        && scene.lookdev_preset != preset
+                    {
+                        super::exec_history(
+                            ui.ctx(),
+                            history,
+                            scene,
+                            Command::SetLookDevPreset { preset },
+                        );
+                    }
+                }
+            });
+    });
+
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new("NPR Look")
+            .strong()
+            .size(11.5)
+            .color(tokens::ON_SURFACE),
+    );
+    let mut npr = scene.npr_look;
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("MSAA")
+                .size(11.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        for samples in [1u32, 4u32] {
+            if ui
+                .selectable_label(npr.msaa_samples == samples, format!("{samples}×"))
+                .clicked()
+                && npr.msaa_samples != samples
+            {
+                let mut next = npr;
+                next.msaa_samples = samples;
+                super::exec_history(
+                    ui.ctx(),
+                    history,
+                    scene,
+                    Command::SetNprLookParams { params: next },
+                );
+            }
+        }
+    });
+    let r_hatch =
+        ui.add(egui::Slider::new(&mut npr.hatching_strength, 0.0..=1.0).text("Hatching Strength"));
+    if r_hatch.changed() || r_hatch.drag_stopped() {
+        super::commit_debounced_command(
+            ui.ctx(),
+            egui::Id::new("npr_look_hatching_debounce"),
+            history,
+            scene,
+            r_hatch.changed(),
+            r_hatch.dragged(),
+            r_hatch.drag_stopped(),
+            |s| Some(Command::SetNprLookParams { params: s.npr_look }),
+            Command::SetNprLookParams { params: npr },
+        );
     }
 }
 
@@ -2605,90 +3791,262 @@ fn show_post_process_section(
     scene: &mut SceneState,
     history: &mut HistoryStack,
 ) {
-    ui.add_space(6.0);
-    egui::CollapsingHeader::new(
-        RichText::new("Post-Processing & Atmosphere")
-            .strong()
-            .size(12.0)
-            .color(tokens::ON_SURFACE),
-    )
-    .id_salt("inspector_post_process")
-    .default_open(false)
-    .show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .small_button("Reset")
-                    .on_hover_text("Reset post-processing & atmosphere")
-                    .clicked()
-                {
-                    super::exec_history(
-                        ui.ctx(),
-                        history,
-                        scene,
-                        Command::SetPostProcess(PostProcessSettings::default()),
-                    );
-                }
-            });
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Post-Processing & Atmosphere")
+                .strong()
+                .size(11.5)
+                .color(tokens::ON_SURFACE),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .small_button("Reset")
+                .on_hover_text("Reset post-processing & atmosphere")
+                .clicked()
+            {
+                super::exec_history(
+                    ui.ctx(),
+                    history,
+                    scene,
+                    Command::SetPostProcess(PostProcessSettings::default()),
+                );
+            }
         });
-        if scene.shading_mode != ViewportShadingMode::Pbr {
+    });
+    if scene.shading_mode != ViewportShadingMode::Pbr {
+        let note = if scene.shading_mode == ViewportShadingMode::NprSumie
+            && scene.post_process.allow_post_process_in_npr
+        {
+            "Bloom, Exposure & ACES active in Sumi-e (opt-in enabled)."
+        } else {
+            "Bloom, Exposure & ACES are bypassed in NPR / analysis modes; Fog applies to PBR & Sumi-e."
+        };
+        ui.label(
+            RichText::new(note)
+                .size(10.5)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+    }
+
+    let mut pp = scene.post_process;
+    let mut changed = false;
+    let mut dragging = false;
+    let mut drag_stopped = false;
+    let mut track = |r: egui::Response| {
+        changed |= r.changed();
+        dragging |= r.dragged();
+        drag_stopped |= r.drag_stopped();
+    };
+
+    track(ui.checkbox(&mut pp.fog_enabled, "Atmospheric Fog"));
+    if pp.fog_enabled {
+        ui.horizontal(|ui| {
             ui.label(
-                RichText::new("Bypassed in NPR / analysis shading modes.")
-                    .size(10.5)
+                RichText::new("Fog Color")
+                    .size(11.0)
                     .color(tokens::ON_SURFACE_VARIANT),
             );
+            track(color_edit_srgb_f32(ui, &mut pp.fog_color));
+        });
+        track(ui.add(egui::Slider::new(&mut pp.fog_density, 0.0..=1.0).text("Density")));
+        track(
+            ui.add(
+                egui::Slider::new(&mut pp.fog_start, 0.0..=5000.0)
+                    .logarithmic(true)
+                    .smallest_positive(0.5)
+                    .text("Start"),
+            ),
+        );
+        track(
+            ui.add(egui::Slider::new(&mut pp.fog_height_falloff, 0.0..=5.0).text("Height Falloff")),
+        );
+    }
+
+    track(ui.checkbox(&mut pp.bloom_enabled, "Bloom"));
+    if pp.bloom_enabled {
+        track(ui.add(egui::Slider::new(&mut pp.bloom_threshold, 0.0..=10.0).text("Threshold")));
+        track(ui.add(egui::Slider::new(&mut pp.bloom_intensity, 0.0..=4.0).text("Intensity")));
+        track(ui.add(egui::Slider::new(&mut pp.bloom_radius, 0.25..=4.0).text("Radius")));
+    }
+
+    track(ui.add(egui::Slider::new(&mut pp.exposure, 0.05..=8.0).text("Exposure")));
+    track(ui.checkbox(&mut pp.aces_enabled, "ACES Tone Mapping"));
+    track(ui.checkbox(
+        &mut pp.allow_post_process_in_npr,
+        "Allow Post-Process in Sumi-e",
+    ));
+
+    if changed || drag_stopped {
+        super::commit_debounced_command(
+            ui.ctx(),
+            egui::Id::new("post_process_debounce"),
+            history,
+            scene,
+            changed,
+            dragging,
+            drag_stopped,
+            |s| Some(Command::SetPostProcess(s.post_process)),
+            Command::SetPostProcess(pp),
+        );
+    }
+}
+
+fn show_environment_and_grid_section(
+    ui: &mut egui::Ui,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Viewport Background")
+                .strong()
+                .size(11.5)
+                .color(tokens::ON_SURFACE),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .small_button("Reset")
+                .on_hover_text("Reset environment, grid, and ground shadow to defaults")
+                .clicked()
+            {
+                super::exec_history(
+                    ui.ctx(),
+                    history,
+                    scene,
+                    Command::SetEnvironmentSettings(EnvironmentSettings::default()),
+                );
+            }
+        });
+    });
+
+    ui.horizontal_wrapped(|ui| {
+        for (label, preset) in [
+            ("Dark Studio", EnvironmentSettings::dark_studio()),
+            ("Neutral Gray", EnvironmentSettings::neutral_gray()),
+            ("Washi Paper", EnvironmentSettings::washi_paper()),
+        ] {
+            if ui.small_button(label).clicked() {
+                let mut next = scene.environment;
+                next.background_color = preset.background_color;
+                next.sky_horizon_color = preset.sky_horizon_color;
+                next.sky_zenith_color = preset.sky_zenith_color;
+                next.grid_color = preset.grid_color;
+                next.grid_opacity = preset.grid_opacity;
+                next.ground_shadow_opacity = preset.ground_shadow_opacity;
+                next.pedestal_color = preset.pedestal_color;
+                super::exec_history(
+                    ui.ctx(),
+                    history,
+                    scene,
+                    Command::SetEnvironmentSettings(next),
+                );
+            }
         }
+    });
 
-        let mut pp = scene.post_process;
-        let mut changed = false;
-        let mut dragging = false;
-        let mut drag_stopped = false;
-        let mut track = |r: egui::Response| {
-            changed |= r.changed();
-            dragging |= r.dragged();
-            drag_stopped |= r.drag_stopped();
-        };
+    let mut env = scene.environment;
+    let mut changed = false;
+    let mut dragging = false;
+    let mut drag_stopped = false;
+    let mut track = |r: egui::Response| {
+        changed |= r.changed();
+        dragging |= r.dragged();
+        drag_stopped |= r.drag_stopped();
+    };
 
-        track(ui.checkbox(&mut pp.bloom_enabled, "Bloom"));
-        if pp.bloom_enabled {
-            track(ui.add(egui::Slider::new(&mut pp.bloom_threshold, 0.0..=10.0).text("Threshold")));
-            track(ui.add(egui::Slider::new(&mut pp.bloom_intensity, 0.0..=4.0).text("Intensity")));
-        }
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Background")
+                .size(11.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        track(color_edit_srgb_f32(ui, &mut env.background_color));
+    });
 
-        track(ui.add(egui::Slider::new(&mut pp.exposure, 0.05..=8.0).text("Exposure")));
-        track(ui.checkbox(&mut pp.aces_enabled, "ACES Tone Mapping"));
+    if scene.active_mode != AppMode::Pixel {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Sky Horizon")
+                    .size(11.0)
+                    .color(tokens::ON_SURFACE_VARIANT),
+            );
+            track(color_edit_srgb_f32(ui, &mut env.sky_horizon_color));
+            ui.label(
+                RichText::new("Zenith")
+                    .size(11.0)
+                    .color(tokens::ON_SURFACE_VARIANT),
+            );
+            track(color_edit_srgb_f32(ui, &mut env.sky_zenith_color));
+        });
 
-        track(ui.checkbox(&mut pp.fog_enabled, "Atmospheric Fog"));
-        if pp.fog_enabled {
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Reference Grid")
+                .strong()
+                .size(11.5)
+                .color(tokens::ON_SURFACE),
+        );
+        track(ui.checkbox(&mut env.show_grid, "Show Grid"));
+        if env.show_grid {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Fog Color")
+                    RichText::new("Grid Color")
                         .size(11.0)
                         .color(tokens::ON_SURFACE_VARIANT),
                 );
-                track(ui.color_edit_button_rgb(&mut pp.fog_color));
+                track(color_edit_srgb_f32(ui, &mut env.grid_color));
             });
-            track(ui.add(egui::Slider::new(&mut pp.fog_density, 0.0..=1.0).text("Density")));
-            track(ui.add(egui::Slider::new(&mut pp.fog_start, 0.0..=500.0).text("Start")));
-            track(ui.add(
-                egui::Slider::new(&mut pp.fog_height_falloff, 0.0..=5.0).text("Height Falloff"),
-            ));
+            track(
+                ui.add(
+                    egui::Slider::new(&mut env.grid_spacing, 0.1..=10.0)
+                        .logarithmic(true)
+                        .text("Spacing")
+                        .suffix("m"),
+                ),
+            );
+            track(ui.add(egui::Slider::new(&mut env.grid_opacity, 0.0..=1.0).text("Opacity")));
         }
 
-        if changed || drag_stopped {
-            super::commit_debounced_command(
-                ui.ctx(),
-                egui::Id::new("post_process_debounce"),
-                history,
-                scene,
-                changed,
-                dragging,
-                drag_stopped,
-                |s| Some(Command::SetPostProcess(s.post_process)),
-                Command::SetPostProcess(pp),
-            );
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Ground Shadow & Pedestal")
+                .strong()
+                .size(11.5)
+                .color(tokens::ON_SURFACE),
+        );
+        track(ui.checkbox(&mut env.show_ground_shadow, "Show Ground Shadow"));
+        if env.show_ground_shadow {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Pedestal")
+                        .size(11.0)
+                        .color(tokens::ON_SURFACE_VARIANT),
+                );
+                track(color_edit_srgb_f32(ui, &mut env.pedestal_color));
+            });
+            track(ui.add(
+                egui::Slider::new(&mut env.ground_shadow_opacity, 0.0..=1.0).text("Shadow Opacity"),
+            ));
         }
-    });
+    }
+
+    if changed || drag_stopped {
+        super::commit_debounced_command(
+            ui.ctx(),
+            egui::Id::new("environment_grid_debounce"),
+            history,
+            scene,
+            changed,
+            dragging,
+            drag_stopped,
+            |s| Some(Command::SetEnvironmentSettings(s.environment)),
+            Command::SetEnvironmentSettings(env),
+        );
+    }
 }
 
 fn apply_provider_selection(
@@ -2711,13 +4069,7 @@ fn show_direct_ai_section(
     allowed_export_dir: &Path,
     settings: &crate::settings::AppSettings,
 ) {
-    ui.label(
-        RichText::new("Direct AI")
-            .strong()
-            .size(13.0)
-            .color(tokens::ON_SURFACE),
-    );
-    ui.add_space(4.0);
+    ui.add_space(2.0);
 
     egui::ScrollArea::horizontal()
         .id_salt("direct_ai_providers")
@@ -3081,7 +4433,7 @@ mod tests {
                         let mut free_view = false;
                         let mut render_preview = false;
                         let mut tool = crate::ui::viewport::ViewportInteractionTool::Select;
-                        show_transform_and_lighting_section(
+                        show_transform_section(
                             ui,
                             &mut scene,
                             &mut history,
@@ -3119,10 +4471,11 @@ mod tests {
     }
 
     fn click_at(ctx: &egui::Context, pos: egui::Pos2, mut draw: impl FnMut(&egui::Context)) {
+        let screen_h = pos.y.max(720.0) + 200.0;
         let press = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(1280.0, 720.0),
+                egui::vec2(1280.0, screen_h),
             )),
             events: vec![
                 egui::Event::PointerMoved(pos),
@@ -3139,7 +4492,7 @@ mod tests {
         let release = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(1280.0, 720.0),
+                egui::vec2(1280.0, screen_h),
             )),
             events: vec![egui::Event::PointerButton {
                 pos,
@@ -3192,7 +4545,7 @@ mod tests {
                             let mut free_view = false;
                             let mut render_preview = false;
                             let mut tool = crate::ui::viewport::ViewportInteractionTool::Select;
-                            show_transform_and_lighting_section(
+                            show_transform_section(
                                 ui,
                                 scene,
                                 history,
@@ -3202,8 +4555,36 @@ mod tests {
                                 &mut render_preview,
                                 &mut tool,
                             );
+                            if scene.active_mode != AppMode::Pixel {
+                                show_inspector_group(
+                                    ui,
+                                    "inspector_group_lighting_atmosphere",
+                                    "Lighting & Atmosphere",
+                                    false,
+                                    |ui| {
+                                        show_lighting_and_atmosphere_section(ui, scene, history);
+                                    },
+                                );
+                            }
                         });
                     });
+            };
+
+        let wait_async_bake =
+            |ctx: &egui::Context, scene: &mut SceneState, history: &mut HistoryStack| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while crate::ui::inspector_s4::is_async_bake_busy(ctx) {
+                    crate::ui::inspector_s4::poll_async_bake_job(ctx, scene, history);
+                    if !crate::ui::inspector_s4::is_async_bake_busy(ctx) {
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "async bake job timed out"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                crate::ui::inspector_s4::poll_async_bake_job(ctx, scene, history);
             };
 
         let out = ctx.run(base_input.clone(), |c| {
@@ -3213,19 +4594,28 @@ mod tests {
         click_at(&ctx, bake_pos, |c| {
             draw_inspector(c, &mut scene, &mut history)
         });
+        wait_async_bake(&ctx, &mut scene, &mut history);
         assert!(scene.lowpoly_meshes[&node_id].ao_map.is_some());
 
-        let smart_pos = find_label_center(&out.shapes, "Smart Mat").unwrap();
+        // Re-render frame so Smart Mat button is enabled again after Bake AO finishes.
+        let out_after_ao = ctx.run(base_input.clone(), |c| {
+            draw_inspector(c, &mut scene, &mut history);
+        });
+        let smart_pos = find_label_center(&out_after_ao.shapes, "Smart Mat").unwrap();
         click_at(&ctx, smart_pos, |c| {
             draw_inspector(c, &mut scene, &mut history);
         });
+        wait_async_bake(&ctx, &mut scene, &mut history);
         assert!(scene.lowpoly_meshes[&node_id].texture.is_some());
+        assert!(scene.lowpoly_meshes[&node_id].ao_map.is_some());
 
         let val_pos = find_label_center(&out.shapes, "Validate").unwrap();
         click_at(&ctx, val_pos, |c| {
             draw_inspector(c, &mut scene, &mut history)
         });
-        let msg = ctx.data(|d| d.get_temp::<String>(egui::Id::new(("topo_report", node_id))));
+        let msg = ctx.data(|d| {
+            d.get_temp::<String>(egui::Id::new(("topo_report", scene.scene_uid(), node_id)))
+        });
         assert!(msg.unwrap().contains("Topology OK"));
 
         // Character Floor clamp click simulation
@@ -3734,7 +5124,7 @@ mod tests {
                         let mut free_view = false;
                         let mut render_preview = false;
                         let mut tool = crate::ui::viewport::ViewportInteractionTool::Select;
-                        show_transform_and_lighting_section(
+                        show_transform_section(
                             ui,
                             scene,
                             history,
@@ -4204,7 +5594,7 @@ mod tests {
                             let mut free_view = false;
                             let mut render_preview = false;
                             let mut tool = crate::ui::viewport::ViewportInteractionTool::Select;
-                            show_transform_and_lighting_section(
+                            show_transform_section(
                                 ui,
                                 scene,
                                 history,
@@ -4214,6 +5604,17 @@ mod tests {
                                 &mut render_preview,
                                 &mut tool,
                             );
+                            if scene.active_mode != AppMode::Pixel {
+                                show_inspector_group(
+                                    ui,
+                                    "inspector_group_lighting_atmosphere",
+                                    "Lighting & Atmosphere",
+                                    false,
+                                    |ui| {
+                                        show_lighting_and_atmosphere_section(ui, scene, history);
+                                    },
+                                );
+                            }
                         });
                     });
             };
@@ -4228,8 +5629,7 @@ mod tests {
                 "expected LowPoly PBR slider `{label}`"
             );
         }
-        let pp_header_pos =
-            find_label_center(&out_lp.shapes, "Post-Processing & Atmosphere").unwrap();
+        let pp_header_pos = find_label_center(&out_lp.shapes, "Lighting & Atmosphere").unwrap();
 
         // Verify Command::SetMeshMaterial updates & undo for the new H1/H4b fields.
         let orig_mat = scene.lowpoly_meshes[&node_id].material;
@@ -4327,17 +5727,552 @@ mod tests {
         assert!(find_label_center(&out_voxel.shapes, "Post-Processing & Atmosphere").is_some());
         assert!(find_label_center(
             &out_voxel.shapes,
-            "Bypassed in NPR / analysis shading modes."
+            "Bloom, Exposure & ACES are bypassed in NPR / analysis modes; Fog applies to PBR & Sumi-e."
         )
         .is_some());
 
-        // 4. Pixel mode hides "Post-Processing & Atmosphere".
+        // 4. Pixel mode hides "Lighting & Atmosphere".
         history
             .execute(&mut scene, Command::SetMode(AppMode::Pixel))
             .unwrap();
         let out_pixel = ctx.run(base_input, |c| {
             draw_inspector(c, &mut scene, &mut history);
         });
-        assert!(find_label_center(&out_pixel.shapes, "Post-Processing & Atmosphere").is_none());
+        assert!(find_label_center(&out_pixel.shapes, "Lighting & Atmosphere").is_none());
+    }
+
+    #[test]
+    fn right_sidebar_groups_are_collapsible_and_expose_camera_and_fog_controls() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        history
+            .execute(
+                &mut scene,
+                Command::CreatePrimitiveMesh {
+                    name: "Box".into(),
+                    kind: tessel_core::PrimitiveKind::Cube,
+                    size: 2.0,
+                    material: PaletteIndex::new(1).unwrap(),
+                },
+            )
+            .unwrap();
+        history
+            .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+            .unwrap();
+
+        let mut ai_state = DirectAiUiState::default();
+        let settings = crate::settings::AppSettings::default();
+        let export_dir = std::path::PathBuf::from("/tmp");
+        let mut camera_3d = tessel_render::OrbitCamera::new();
+        let mut camera_3d_target = None;
+        let mut showcase_camera = tessel_render::OrbitCamera::default_showcase();
+        let mut showcase_camera_target = None;
+        let mut show_gizmo = false;
+        let mut gizmo_mode = tessel_render::TransformGizmoMode::Move;
+        let mut free_view = false;
+        let mut render_preview = false;
+        let mut tool = crate::ui::viewport::ViewportInteractionTool::Select;
+        let mut outliner_rename = OutlinerRenameState::default();
+
+        let ctx = egui::Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.0);
+        let base_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 1600.0),
+            )),
+            ..Default::default()
+        };
+
+        let out = ctx.run(base_input.clone(), |c| {
+            show_inspector(
+                c,
+                &mut scene,
+                &mut history,
+                &mut ai_state,
+                &export_dir,
+                &settings,
+                InspectorCameraRefs {
+                    camera_3d: &mut camera_3d,
+                    camera_3d_target: &mut camera_3d_target,
+                    showcase_camera: &mut showcase_camera,
+                    showcase_camera_target: &mut showcase_camera_target,
+                },
+                &mut show_gizmo,
+                &mut gizmo_mode,
+                &mut free_view,
+                &mut render_preview,
+                &mut tool,
+                &mut outliner_rename,
+            );
+        });
+
+        // All top-level collapsible group headers are visible in 3D mode.
+        for header in [
+            "Palette",
+            "Scene Outliner",
+            "Transform & Material",
+            "Camera",
+            "Lighting & Atmosphere",
+            "Direct AI",
+        ] {
+            assert!(
+                find_label_center(&out.shapes, header).is_some(),
+                "expected collapsible group `{header}` in right sidebar"
+            );
+        }
+
+        // Expanding Camera group reveals Viewport Camera & Scene Camera controls, and Ortho toggles.
+        let cam_header = find_label_center(&out.shapes, "Camera").unwrap();
+        let click_input = |pos: egui::Pos2, pressed: bool| egui::RawInput {
+            screen_rect: base_input.screen_rect,
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        for pressed in [true, false] {
+            let _ = ctx.run(click_input(cam_header, pressed), |c| {
+                show_inspector(
+                    c,
+                    &mut scene,
+                    &mut history,
+                    &mut ai_state,
+                    &export_dir,
+                    &settings,
+                    InspectorCameraRefs {
+                        camera_3d: &mut camera_3d,
+                        camera_3d_target: &mut camera_3d_target,
+                        showcase_camera: &mut showcase_camera,
+                        showcase_camera_target: &mut showcase_camera_target,
+                    },
+                    &mut show_gizmo,
+                    &mut gizmo_mode,
+                    &mut free_view,
+                    &mut render_preview,
+                    &mut tool,
+                    &mut outliner_rename,
+                );
+            });
+        }
+        let out_cam = ctx.run(base_input, |c| {
+            show_inspector(
+                c,
+                &mut scene,
+                &mut history,
+                &mut ai_state,
+                &export_dir,
+                &settings,
+                InspectorCameraRefs {
+                    camera_3d: &mut camera_3d,
+                    camera_3d_target: &mut camera_3d_target,
+                    showcase_camera: &mut showcase_camera,
+                    showcase_camera_target: &mut showcase_camera_target,
+                },
+                &mut show_gizmo,
+                &mut gizmo_mode,
+                &mut free_view,
+                &mut render_preview,
+                &mut tool,
+                &mut outliner_rename,
+            );
+        });
+        for label in [
+            "Viewport Camera",
+            "Scene Camera",
+            "Projection",
+            "Ortho",
+            "Snap View",
+        ] {
+            assert!(
+                find_label_center(&out_cam.shapes, label).is_some(),
+                "expected camera control `{label}` when Camera group is expanded"
+            );
+        }
+    }
+
+    #[test]
+    fn sumie_style_group_appears_only_in_npr_sumie_mode() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        history
+            .execute(&mut scene, Command::SetMode(AppMode::Voxel))
+            .unwrap();
+
+        let mut ai_state = DirectAiUiState::default();
+        let settings = crate::settings::AppSettings::default();
+        let export_dir = std::path::PathBuf::from("/tmp");
+        let mut camera_3d = tessel_render::OrbitCamera::new();
+        let mut camera_3d_target = None;
+        let mut showcase_camera = tessel_render::OrbitCamera::default_showcase();
+        let mut showcase_camera_target = None;
+        let mut show_gizmo = false;
+        let mut gizmo_mode = tessel_render::TransformGizmoMode::Move;
+        let mut free_view = false;
+        let mut render_preview = false;
+        let mut tool = crate::ui::viewport::ViewportInteractionTool::Select;
+        let mut outliner_rename = OutlinerRenameState::default();
+
+        let ctx = egui::Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.0);
+        let base_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 1600.0),
+            )),
+            ..Default::default()
+        };
+
+        // Hidden in PBR mode.
+        let out_pbr = ctx.run(base_input.clone(), |c| {
+            show_inspector(
+                c,
+                &mut scene,
+                &mut history,
+                &mut ai_state,
+                &export_dir,
+                &settings,
+                InspectorCameraRefs {
+                    camera_3d: &mut camera_3d,
+                    camera_3d_target: &mut camera_3d_target,
+                    showcase_camera: &mut showcase_camera,
+                    showcase_camera_target: &mut showcase_camera_target,
+                },
+                &mut show_gizmo,
+                &mut gizmo_mode,
+                &mut free_view,
+                &mut render_preview,
+                &mut tool,
+                &mut outliner_rename,
+            );
+        });
+        assert!(find_label_center(&out_pbr.shapes, "Sumi-e Style").is_none());
+
+        // Visible and expanded in NprSumie mode.
+        history
+            .execute(
+                &mut scene,
+                Command::SetShadingMode(ViewportShadingMode::NprSumie),
+            )
+            .unwrap();
+        let out_sumie = ctx.run(base_input, |c| {
+            show_inspector(
+                c,
+                &mut scene,
+                &mut history,
+                &mut ai_state,
+                &export_dir,
+                &settings,
+                InspectorCameraRefs {
+                    camera_3d: &mut camera_3d,
+                    camera_3d_target: &mut camera_3d_target,
+                    showcase_camera: &mut showcase_camera,
+                    showcase_camera_target: &mut showcase_camera_target,
+                },
+                &mut show_gizmo,
+                &mut gizmo_mode,
+                &mut free_view,
+                &mut render_preview,
+                &mut tool,
+                &mut outliner_rename,
+            );
+        });
+        for label in [
+            "Sumi-e Style",
+            "Ink Color",
+            "Outline Width",
+            "Paper Grain",
+            "Ink Rim",
+            "Specular Step",
+        ] {
+            assert!(
+                find_label_center(&out_sumie.shapes, label).is_some(),
+                "expected Sumi-e control `{label}` in right sidebar"
+            );
+        }
+    }
+
+    #[test]
+    fn s2_controls_render_and_delete_camera_bookmark_is_undoable() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        history
+            .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+            .unwrap();
+        let create_cmd = create_outliner_node_command(&scene);
+        history.execute(&mut scene, create_cmd).unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::SaveCameraBookmark {
+                    bookmark: CameraBookmark {
+                        name: "Hero".into(),
+                        target: [0.0, 0.5, 0.0],
+                        yaw: 0.5,
+                        pitch: 0.3,
+                        distance: 4.0,
+                    },
+                },
+            )
+            .unwrap();
+        assert_eq!(scene.camera_bookmarks.len(), 1);
+        let rev_before = scene.revision;
+        history
+            .execute(&mut scene, Command::DeleteCameraBookmark { index: 0 })
+            .unwrap();
+        assert!(scene.camera_bookmarks.is_empty());
+        assert!(scene.revision > rev_before);
+        history.undo(&mut scene).unwrap();
+        assert_eq!(scene.camera_bookmarks.len(), 1);
+
+        let ctx = egui::Context::default();
+        let base_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 960.0),
+            )),
+            ..Default::default()
+        };
+        let mut ai_state = DirectAiUiState::default();
+        let mut camera_3d = tessel_render::OrbitCamera::new();
+        let mut camera_3d_target = None;
+        let mut showcase_camera = tessel_render::OrbitCamera::new();
+        let mut showcase_camera_target = None;
+        let mut show_gizmo = true;
+        let mut gizmo_mode = tessel_render::TransformGizmoMode::Move;
+        let mut free_view = false;
+        let mut render_preview = false;
+        let mut tool = crate::ui::viewport::ViewportInteractionTool::Select;
+        let mut outliner_rename = OutlinerRenameState::default();
+        let export_dir = std::env::temp_dir();
+        let settings = crate::settings::AppSettings::default();
+
+        let out = ctx.run(base_input, |c| {
+            show_inspector(
+                c,
+                &mut scene,
+                &mut history,
+                &mut ai_state,
+                &export_dir,
+                &settings,
+                InspectorCameraRefs {
+                    camera_3d: &mut camera_3d,
+                    camera_3d_target: &mut camera_3d_target,
+                    showcase_camera: &mut showcase_camera,
+                    showcase_camera_target: &mut showcase_camera_target,
+                },
+                &mut show_gizmo,
+                &mut gizmo_mode,
+                &mut free_view,
+                &mut render_preview,
+                &mut tool,
+                &mut outliner_rename,
+            );
+        });
+        assert!(find_label_center(&out.shapes, "Dup").is_some());
+        assert!(find_label_center(&out.shapes, "Metadata & Collision").is_some());
+    }
+
+    #[test]
+    fn s3_s4_inspector_panels_render_and_trigger_commands() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        history
+            .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+            .unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::CreatePrimitiveMesh {
+                    name: "S4Target".into(),
+                    kind: tessel_core::PrimitiveKind::Cube,
+                    size: 1.0,
+                    material: PaletteIndex::new(3).unwrap(),
+                },
+            )
+            .unwrap();
+        let lp_id = scene.selected_node.unwrap();
+
+        let ctx = egui::Context::default();
+        let base_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 1600.0),
+            )),
+            ..Default::default()
+        };
+
+        let out_env = ctx.run(base_input.clone(), |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                show_environment_and_grid_section(ui, &mut scene, &mut history);
+            });
+        });
+        let washi_pos = find_label_center(&out_env.shapes, "Washi Paper").unwrap();
+        click_at(&ctx, washi_pos, |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                show_environment_and_grid_section(ui, &mut scene, &mut history);
+            });
+        });
+        assert_eq!(
+            scene.environment.background_color,
+            EnvironmentSettings::washi_paper().background_color
+        );
+
+        let out_proc = ctx.run(base_input.clone(), |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                crate::ui::inspector_s4::show_procedural_mesh_section(ui, &mut scene, &mut history);
+            });
+        });
+        for label in ["Lathe", "Loft", "Extruded Polygon", "Curve Tube", "Ribbon"] {
+            assert!(
+                find_label_center(&out_proc.shapes, label).is_some(),
+                "expected S4 procedural generator `{label}`"
+            );
+        }
+
+        let out_def = ctx.run(base_input.clone(), |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                crate::ui::inspector_s4::show_mesh_deformers_and_pipeline_section(
+                    ui,
+                    &mut scene,
+                    &mut history,
+                    lp_id,
+                );
+            });
+        });
+        for label in ["Taper", "Bend", "Set Origin", "Cleanup", "Preflight"] {
+            assert!(
+                find_label_center(&out_def.shapes, label).is_some(),
+                "expected S4 deformer/pipeline control `{label}`"
+            );
+        }
+
+        let out_paint = ctx.run(base_input, |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                crate::ui::inspector_s4::show_paint_layers_and_bake_section(
+                    ui,
+                    &mut scene,
+                    &mut history,
+                    lp_id,
+                );
+            });
+        });
+        assert!(find_label_center(&out_paint.shapes, "3D Paint Layers").is_some());
+        assert!(find_label_center(&out_paint.shapes, "Bake Selected Maps").is_some());
+    }
+
+    #[test]
+    fn s5_character_rigging_solvers_and_cloth_panels_render_and_trigger_commands() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        history
+            .execute(&mut scene, Command::SetMode(AppMode::Character))
+            .unwrap();
+        history
+            .execute(&mut scene, Command::ApplyHumanoidRig)
+            .unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::CreatePrimitiveMesh {
+                    name: "HeroProp".into(),
+                    kind: tessel_core::PrimitiveKind::Cube,
+                    size: 0.4,
+                    material: PaletteIndex::new(2).unwrap(),
+                },
+            )
+            .unwrap();
+        let prop_id = scene.selected_node.unwrap();
+
+        let ctx = egui::Context::default();
+        let base_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 1800.0),
+            )),
+            ..Default::default()
+        };
+
+        let out_solvers = ctx.run(base_input.clone(), |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                crate::ui::inspector_s5::show_rigging_and_solvers_section(
+                    ui,
+                    &mut scene,
+                    &mut history,
+                );
+            });
+        });
+        for label in [
+            "2-Bone IK Solver",
+            "Chain IK Solver (CCD)",
+            "Constraints (0)",
+            "Sockets (0)",
+            "Pose Presets (0)",
+            "Foot Roll",
+        ] {
+            assert!(
+                find_label_center(&out_solvers.shapes, label).is_some(),
+                "expected S5 Rigging & Solvers header `{label}`"
+            );
+        }
+
+        let out_cloth = ctx.run(base_input.clone(), |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                crate::ui::inspector_s5::show_cloth_and_secondary_section(
+                    ui,
+                    &mut scene,
+                    &mut history,
+                );
+            });
+        });
+        for label in [
+            "Cloth Bone Grid",
+            "Cloth Wind Bake",
+            "Bake Spring Bones (0 active)",
+        ] {
+            assert!(
+                find_label_center(&out_cloth.shapes, label).is_some(),
+                "expected S5 Cloth & Secondary header `{label}`"
+            );
+        }
+
+        // Quick non-rig node transform keyframe button executes via Command Bus and is undoable
+        let out_quick = ctx.run(base_input, |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                crate::ui::inspector_s5::show_node_transform_quick_key(
+                    ui,
+                    &mut scene,
+                    &mut history,
+                    prop_id,
+                );
+            });
+        });
+        let btn_pos = find_label_center(&out_quick.shapes, "+ Node Transform Key").unwrap();
+        click_at(&ctx, btn_pos, |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                crate::ui::inspector_s5::show_node_transform_quick_key(
+                    ui,
+                    &mut scene,
+                    &mut history,
+                    prop_id,
+                );
+            });
+        });
+        assert_eq!(
+            scene.character_rig.as_ref().unwrap().animations[0]
+                .node_transform_tracks
+                .len(),
+            1
+        );
+        history.undo(&mut scene).unwrap();
+        assert!(scene.character_rig.as_ref().unwrap().animations[0]
+            .node_transform_tracks
+            .is_empty());
     }
 }

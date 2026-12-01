@@ -93,13 +93,17 @@ pub fn snap_angle_deg(angle_deg: f32, snap_deg: f32) -> f32 {
 }
 
 /// Finds the symmetric Left/Right counterpart bone by standard naming conventions
-/// (`Left*` <-> `Right*`, `*_L` <-> `*_R`, `*.L` <-> `*.R`).
+/// (`Left*` <-> `Right*`, `*_Left*` <-> `*_Right*`, `left_*` <-> `right_*`, `*_L` <-> `*_R`, `*.L` <-> `*.R`).
 pub fn find_mirror_bone(rig: &CharacterRig, bone_id: BoneId) -> Option<BoneId> {
     let name = &rig.bone(bone_id)?.name;
     let mirrored = if let Some(rest) = name.strip_prefix("Left") {
         format!("Right{rest}")
     } else if let Some(rest) = name.strip_prefix("Right") {
         format!("Left{rest}")
+    } else if name.contains("_Left") {
+        name.replacen("_Left", "_Right", 1)
+    } else if name.contains("_Right") {
+        name.replacen("_Right", "_Left", 1)
     } else if let Some(rest) = name.strip_prefix("left_") {
         format!("right_{rest}")
     } else if let Some(rest) = name.strip_prefix("right_") {

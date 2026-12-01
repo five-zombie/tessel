@@ -4,13 +4,14 @@ pub(super) fn character_tools() -> Vec<Value> {
     vec![
         json!({
             "name": "character_create_clip",
-            "description": "Create a new empty animation clip (auto-initializes an empty animation container if no character rig exists yet).",
+            "description": "Create a new empty animation clip (auto-initializes an empty animation container if no character rig exists yet). Pass overwrite=true to replace an existing clip with the same name.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string" },
                     "duration_secs": { "type": "number", "minimum": 0.05, "maximum": 600.0 },
-                    "activate": { "type": "boolean" }
+                    "activate": { "type": "boolean" },
+                    "overwrite": { "type": "boolean", "description": "When true, replaces an existing clip with the same name (default false)" }
                 },
                 "required": ["name"]
             }
@@ -122,7 +123,7 @@ pub(super) fn character_tools() -> Vec<Value> {
         }),
         json!({
             "name": "character_set_clip_layer",
-            "description": "Assign an independent animation clip to a bone prefix (e.g. P1 '' plays Walk while P2 'P2_' plays ShotFall simultaneously). Pass clear=true to remove all clip layers.",
+            "description": "Assign or remove an independent animation clip layer (override or additive with blend weight) on a bone prefix (e.g. P1 '' plays Walk while P2 'P2_' plays ShotFall simultaneously, or additive breathing/aim overlay). Pass remove=true to remove matching layer(s), or clear=true to remove all clip layers.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -130,20 +131,23 @@ pub(super) fn character_tools() -> Vec<Value> {
                     "clip_name": { "type": "string" },
                     "bone_prefix": { "type": "string", "description": "Bone name prefix for this layer (e.g. 'P2_', or '' for base layer)" },
                     "time_offset": { "type": "number", "description": "Optional playback time offset in seconds" },
+                    "blend_mode": { "type": "string", "enum": ["override", "additive"], "description": "Layer blend mode: 'override' (default) replaces matching bones, 'additive' composes deltas on top of active pose" },
+                    "weight": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Layer blend weight in 0.0..=1.0 (default 1.0)" },
+                    "remove": { "type": "boolean", "description": "When true, removes matching layer(s) by bone_prefix (and optional clip_index/clip_name or blend_mode)" },
                     "clear": { "type": "boolean", "description": "When true, clears all clip layers" }
                 }
             }
         }),
         json!({
             "name": "character_bake_clip_layers",
-            "description": "Bake the current multi-character clip_layers composition (including rotations, translations, morph weights, and visibility tracks) into a single permanent AnimationClip ready for .glb export and viewport_render_turntable_gif. Optionally clamps all characters to floor_y at every sampled frame.",
+            "description": "Bake the current multi-character clip_layers composition (including rotations, translations, morph weights, visibility, parent-switch, node transforms, and events) into a single permanent AnimationClip ready for .glb export and viewport_render_turntable_gif. Optionally clamps all characters to floor_y at every sampled frame.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "Name of the baked clip (replaces existing clip with same name)" },
                     "fps": { "type": "number", "minimum": 1, "maximum": 120, "description": "Sampling frame rate (default 24)" },
-                    "duration_secs": { "type": "number", "minimum": 0.05, "description": "Optional duration override in seconds (defaults to max duration across clip layers)" },
-                    "floor_y": { "type": "number", "description": "Optional floor Y height to clamp every character onto at each baked sample" },
+                    "duration_secs": { "type": ["number", "null"], "minimum": 0.05, "maximum": 600.0, "description": "Optional duration override in seconds (defaults to max duration across active clip and layers)" },
+                    "floor_y": { "type": ["number", "null"], "description": "Optional floor Y height to clamp every character onto at each baked sample" },
                     "activate": { "type": "boolean", "description": "Make the baked clip active (default true)" },
                     "clear_layers": { "type": "boolean", "description": "Clear clip_layers after baking (default false)" }
                 },
@@ -152,7 +156,7 @@ pub(super) fn character_tools() -> Vec<Value> {
         }),
         json!({
             "name": "character_solve_chain_ik",
-            "description": "Solve multi-bone chain IK (CCD) for any parent-child chain of 2..=32 bones (tails, spines, tentacles, limbs) so the end bone reaches target [x,y,z].",
+            "description": "Solve multi-bone chain IK (CCD) for any parent-child chain of 2..=32 bones (tails, spines, tentacles, limbs) so the end bone reaches target [x,y,z], with optional max_iterations, tolerance, and world-space pole_vector.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -164,7 +168,8 @@ pub(super) fn character_tools() -> Vec<Value> {
                     },
                     "target": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "max_iterations": { "type": "integer", "minimum": 1, "maximum": 64 },
-                    "tolerance": { "type": "number", "minimum": 0.0001, "maximum": 1.0 }
+                    "tolerance": { "type": "number", "minimum": 0.0001, "maximum": 1.0 },
+                    "pole_vector": { "type": ["array", "null"], "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional world-space direction vector steering intermediate joints' bend plane" }
                 },
                 "required": ["bone_ids", "target"]
             }
@@ -239,12 +244,26 @@ pub(super) fn character_tools() -> Vec<Value> {
                 "properties": {
                     "clip_index": { "type": "integer", "minimum": 0 },
                     "clip_name": { "type": "string" },
-                    "duration_secs": { "type": "number", "minimum": 0.1 },
+                    "duration_secs": { "type": "number", "minimum": 0.05, "maximum": 600.0 },
                     "node_id": { "type": "integer", "minimum": 1 },
-                    "time_secs": { "type": "number", "minimum": 0.0 },
+                    "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 },
                     "bone_id": { "type": ["integer", "null"], "description": "Bone ID to attach to, or null/omitted to detach into world space" },
                     "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "World-space position [x,y,z] when detached (bone_id=null), or local offset when attached" },
                     "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Euler XYZ degrees in world space when detached, or local offset when attached" }
+                },
+                "required": ["node_id", "time_secs"]
+            }
+        }),
+        json!({
+            "name": "character_remove_parent_switch_keyframe",
+            "description": "Remove a parent-switch keyframe matching time_secs (within 1ms) for a node from an animation clip.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" },
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 }
                 },
                 "required": ["node_id", "time_secs"]
             }
@@ -257,12 +276,26 @@ pub(super) fn character_tools() -> Vec<Value> {
                 "properties": {
                     "clip_index": { "type": "integer", "minimum": 0 },
                     "clip_name": { "type": "string" },
-                    "duration_secs": { "type": "number", "minimum": 0.1 },
+                    "duration_secs": { "type": "number", "minimum": 0.05, "maximum": 600.0 },
                     "node_id": { "type": "integer", "minimum": 1 },
-                    "time_secs": { "type": "number", "minimum": 0.0 },
+                    "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 },
                     "visible": { "type": "boolean" }
                 },
                 "required": ["node_id", "time_secs", "visible"]
+            }
+        }),
+        json!({
+            "name": "character_remove_visibility_keyframe",
+            "description": "Remove a visibility keyframe matching time_secs (within 1ms) for a node from an animation clip.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" },
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 }
+                },
+                "required": ["node_id", "time_secs"]
             }
         }),
         json!({
@@ -273,9 +306,9 @@ pub(super) fn character_tools() -> Vec<Value> {
                 "properties": {
                     "clip_index": { "type": "integer", "minimum": 0 },
                     "clip_name": { "type": "string" },
-                    "duration_secs": { "type": "number", "minimum": 0.1 },
+                    "duration_secs": { "type": "number", "minimum": 0.05, "maximum": 600.0 },
                     "bone_id": { "type": "integer", "minimum": 0 },
-                    "time_secs": { "type": "number", "minimum": 0.0 },
+                    "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 },
                     "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "translation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Delta offset [dx, dy, dz] relative to the bone's rest position" },
                     "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
@@ -290,7 +323,7 @@ pub(super) fn character_tools() -> Vec<Value> {
                             "type": "object",
                             "properties": {
                                 "bone_id": { "type": "integer", "minimum": 0 },
-                                "time_secs": { "type": "number", "minimum": 0.0 },
+                                "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 },
                                 "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                                 "translation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Delta offset [dx, dy, dz] relative to the bone's rest position" },
                                 "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
@@ -323,14 +356,14 @@ pub(super) fn character_tools() -> Vec<Value> {
         }),
         json!({
             "name": "character_snapshot_pose_to_keyframe",
-            "description": "Bake/snapshot the current live bone pose (e.g. after character_solve_ik or character_clamp_to_floor) into an animation clip at time_secs as a single atomic transaction. Creates the clip automatically if clip_name is new. Supports optional interpolation ('linear'|'step'|'ease_in'|'ease_out'|'ease_in_out'|'cubic_bezier') and 'bezier': [p1x,p1y,p2x,p2y].",
+            "description": "Bake/snapshot the current live bone pose (translation, rotation, and squash/stretch scale deltas after character_solve_ik, character_set_bone_scale, or character_clamp_to_floor) into an animation clip at time_secs as a single atomic transaction. Creates the clip automatically if clip_name is new. Supports optional interpolation ('linear'|'step'|'ease_in'|'ease_out'|'ease_in_out'|'cubic_bezier') and 'bezier': [p1x,p1y,p2x,p2y].",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "clip_index": { "type": "integer", "minimum": 0 },
                     "clip_name": { "type": "string" },
-                    "duration_secs": { "type": "number", "minimum": 0.1 },
-                    "time_secs": { "type": "number", "minimum": 0.0 },
+                    "duration_secs": { "type": "number", "minimum": 0.05, "maximum": 600.0 },
+                    "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 },
                     "bone_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "description": "Optional subset of bone IDs to snapshot (defaults to all bones in the rig)" },
                     "interpolation": { "type": "string", "enum": ["linear", "step", "ease_in", "ease_out", "ease_in_out", "cubic_bezier"] },
                     "bezier": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 }
@@ -346,11 +379,11 @@ pub(super) fn character_tools() -> Vec<Value> {
                 "properties": {
                     "clip_index": { "type": "integer", "minimum": 0 },
                     "clip_name": { "type": "string" },
-                    "duration_secs": { "type": "number", "minimum": 0.1 },
+                    "duration_secs": { "type": "number", "minimum": 0.05, "maximum": 600.0 },
                     "node_id": { "type": "integer", "minimum": 1 },
                     "target": { "type": "string" },
-                    "time_secs": { "type": "number", "minimum": 0.0 },
-                    "weight": { "type": "number" }
+                    "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 },
+                    "weight": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
                 },
                 "required": ["node_id", "target", "time_secs", "weight"]
             }
@@ -362,11 +395,12 @@ pub(super) fn character_tools() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" },
                     "node_id": { "type": "integer", "minimum": 1 },
                     "target": { "type": "string" },
-                    "time_secs": { "type": "number", "minimum": 0.0 }
+                    "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 }
                 },
-                "required": ["clip_index", "node_id", "target", "time_secs"]
+                "required": ["node_id", "target", "time_secs"]
             }
         }),
         json!({
@@ -387,7 +421,7 @@ pub(super) fn character_tools() -> Vec<Value> {
         }),
         json!({
             "name": "character_inspect_clip",
-            "description": "Inspect an animation clip in full: keyframes per bone channel (time, translation, rotation quat + degrees, scale) and morph weight tracks.",
+            "description": "Inspect an animation clip in full: stepped_fps, bone channels (time, translation, rotation quat + degrees, scale, interpolation), morph_tracks, visibility_tracks, parent_switch_tracks, node_transform_tracks (with interpolation), and events.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -488,25 +522,33 @@ pub(super) fn character_tools() -> Vec<Value> {
                     "height": { "type": "number", "minimum": 0.01 },
                     "axis_u": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "axis_v": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "parent_bone": { "type": "integer", "minimum": 0 },
-                    "bind_node": { "type": "integer", "minimum": 1 }
+                    "pin_top_row": { "type": "boolean", "description": "Pin top row to parent_bone (default true)" },
+                    "parent_bone": { "type": ["integer", "null"], "minimum": 0 },
+                    "bind_node": { "type": ["integer", "null"], "minimum": 1 }
                 }
             }
         }),
         json!({
             "name": "character_bake_cloth_wind",
-            "description": "Deterministically bake kinematic wind/gravity ripple animation for an existing cloth bone grid (by prefix) into a glTF-exportable AnimationClip.",
+            "description": "Deterministically bake kinematic wind/gravity ripple animation for an existing cloth bone grid (by prefix) into a glTF-exportable AnimationClip with configurable stiffness, wave_freq, flutter, IK iterations/tolerance, and keyframe interpolation.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "bone_prefix": { "type": "string", "description": "Prefix used in character_create_bone_grid (e.g. 'Cloth')" },
                     "clip_name": { "type": "string" },
                     "wind_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "wind_strength": { "type": "number" },
-                    "gravity": { "type": "number" },
-                    "turbulence": { "type": "number" },
+                    "wind_strength": { "type": "number", "minimum": -50.0, "maximum": 50.0 },
+                    "gravity": { "type": "number", "minimum": -50.0, "maximum": 50.0 },
+                    "turbulence": { "type": "number", "minimum": 0.0, "maximum": 50.0 },
                     "phase_offset": { "type": "number" },
-                    "duration_secs": { "type": "number", "minimum": 0.1 },
+                    "stiffness": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Fabric stiffness in 0.0..=1.0 (default 0.0; higher reduces deflection)" },
+                    "wave_freq": { "type": "number", "minimum": 0.1, "maximum": 10.0, "description": "Traveling wave cycles per clip duration (default 1.0)" },
+                    "flutter": { "type": "number", "minimum": 0.0, "maximum": 4.0, "description": "Secondary high-frequency flutter multiplier (default 1.0)" },
+                    "ik_iterations": { "type": "integer", "minimum": 1, "maximum": 64, "description": "Per-frame CCD IK max iterations (default 12)" },
+                    "ik_tolerance": { "type": "number", "minimum": 0.0001, "maximum": 1.0, "description": "Per-frame CCD IK tolerance (default 0.001)" },
+                    "interpolation": { "type": "string", "enum": ["linear", "step", "ease_in", "ease_out", "ease_in_out", "cubic_bezier"] },
+                    "bezier": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+                    "duration_secs": { "type": "number", "minimum": 0.1, "maximum": 120.0 },
                     "fps": { "type": "number", "minimum": 1.0, "maximum": 60.0 }
                 },
                 "required": ["bone_prefix"]
@@ -531,7 +573,7 @@ pub(super) fn character_tools() -> Vec<Value> {
         }),
         json!({
             "name": "character_set_bone_scale",
-            "description": "Set a bone's local squash-and-stretch pose scale [sx, sy, sz] (clamped >= 1e-6 anti-zero, v5.5).",
+            "description": "Set a bone's local squash-and-stretch pose scale [sx, sy, sz] (each axis must be > 1e-6 and <= 1000.0, v5.5).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -543,31 +585,43 @@ pub(super) fn character_tools() -> Vec<Value> {
         }),
         json!({
             "name": "character_set_bone_properties",
-            "description": "Configure bone rotation limits (min_deg/max_deg), inherit_rotation, inherit_scale, connected, deform (false excludes helper bones from glTF skinning), spring_stiffness/damping, or lod_level (v5.5-v5.7).",
+            "description": "Configure bone rotation limits (min_deg/max_deg or clear_rotation_limits), inherit_rotation, inherit_scale, connected, deform (false excludes helper bones from glTF skinning), spring_stiffness/damping, lod_level, or physics_collider (v5.5-v5.7).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "bone_id": { "type": "integer", "minimum": 0 },
                     "min_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "max_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "clear_rotation_limits": { "type": "boolean" },
                     "inherit_rotation": { "type": "boolean" },
                     "inherit_scale": { "type": "boolean" },
                     "connected": { "type": "boolean" },
                     "deform": { "type": "boolean" },
                     "spring_stiffness": { "type": "number", "minimum": 0.0, "maximum": 200.0 },
                     "spring_damping": { "type": "number", "minimum": 0.01, "maximum": 50.0 },
-                    "lod_level": { "type": "integer", "minimum": 0, "maximum": 8 }
+                    "lod_level": { "type": "integer", "minimum": 0, "maximum": 8 },
+                    "physics_collider": {
+                        "type": ["object", "null"],
+                        "description": "Optional ragdoll/physics collider metadata: { shape: 'capsule', radius, height } or { shape: 'box', half_extents: [x,y,z] } or null to clear",
+                        "properties": {
+                            "shape": { "type": "string", "enum": ["capsule", "box"] },
+                            "radius": { "type": "number", "minimum": 0.001, "maximum": 1000.0 },
+                            "height": { "type": "number", "minimum": 0.001, "maximum": 1000.0 },
+                            "half_extents": { "type": "array", "items": { "type": "number", "minimum": 0.001, "maximum": 1000.0 }, "minItems": 3, "maxItems": 3 }
+                        }
+                    }
                 },
                 "required": ["bone_id"]
             }
         }),
         json!({
             "name": "character_set_constraint",
-            "description": "Upsert a deterministic rig constraint (ik_fk_blend, look_at, or copy_transform) and evaluate it onto the active rig (v5.6).",
+            "description": "Upsert or remove a deterministic rig constraint (ik_fk_blend, look_at, or copy_transform) and evaluate it onto the active rig (v5.6).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string" },
+                    "remove": { "type": "boolean", "description": "When true, removes the named constraint" },
                     "kind": { "type": "string", "enum": ["ik_fk_blend", "look_at", "copy_transform"] },
                     "bone_id": { "type": "integer", "minimum": 0 },
                     "source_bone_id": { "type": "integer", "minimum": 0 },
@@ -575,32 +629,36 @@ pub(super) fn character_tools() -> Vec<Value> {
                     "mid": { "type": "integer", "minimum": 0 },
                     "end": { "type": "integer", "minimum": 0 },
                     "target": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "up": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "pole": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "weight": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
                 },
-                "required": ["name", "kind"]
+                "required": ["name"]
             }
         }),
         json!({
             "name": "character_set_socket",
-            "description": "Upsert a named attachment socket on a bone with optional local offset position [x,y,z] (exported in glTF extras, v5.6).",
+            "description": "Upsert or remove a named attachment socket on a bone with optional local offset position/rotation_deg/scale (exported in glTF extras, v5.6).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string" },
+                    "remove": { "type": "boolean", "description": "When true, removes the named socket" },
                     "bone_id": { "type": "integer", "minimum": 0 },
-                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
                 },
-                "required": ["name", "bone_id"]
+                "required": ["name"]
             }
         }),
         json!({
             "name": "character_pose_preset",
-            "description": "Save a named pose preset, apply a saved pose (optionally X-flipped), or mirror the current Left<->Right rig pose (v5.5/v5.7).",
+            "description": "Save a named pose preset, apply a saved pose (optionally X-flipped), delete a saved pose, or mirror the current Left<->Right rig pose (v5.5/v5.7).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["save", "apply", "mirror"] },
+                    "action": { "type": "string", "enum": ["save", "apply", "mirror", "delete"] },
                     "name": { "type": "string" },
                     "flipped": { "type": "boolean" },
                     "left_to_right": { "type": "boolean" }
@@ -615,6 +673,7 @@ pub(super) fn character_tools() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" },
                     "fps": { "type": "number", "minimum": 1.0, "maximum": 120.0 }
                 }
             }
@@ -626,11 +685,25 @@ pub(super) fn character_tools() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "clip_index": { "type": "integer", "minimum": 0 },
-                    "time_secs": { "type": "number", "minimum": 0.0 },
+                    "clip_name": { "type": "string" },
+                    "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 },
                     "name": { "type": "string" },
                     "payload": { "type": "string" }
                 },
                 "required": ["time_secs", "name"]
+            }
+        }),
+        json!({
+            "name": "character_remove_event",
+            "description": "Remove a timeline event/notify marker by event_index from an animation clip.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" },
+                    "event_index": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["event_index"]
             }
         }),
         json!({
@@ -645,6 +718,30 @@ pub(super) fn character_tools() -> Vec<Value> {
                     "roll_deg": { "type": "number", "minimum": -60.0, "maximum": 90.0 }
                 },
                 "required": ["heel_id", "ball_id", "toe_id", "roll_deg"]
+            }
+        }),
+        json!({
+            "name": "character_rename_bone",
+            "description": "Rename an existing bone in the active character rig (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bone_id": { "type": "integer", "minimum": 0 },
+                    "name": { "type": "string" }
+                },
+                "required": ["bone_id", "name"]
+            }
+        }),
+        json!({
+            "name": "character_reparent_bone",
+            "description": "Reparent an existing bone in the active character rig (pass parent_bone_id: null to make it a root bone; cycle-checked and undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bone_id": { "type": "integer", "minimum": 0 },
+                    "parent_bone_id": { "type": ["integer", "null"], "minimum": 0 }
+                },
+                "required": ["bone_id"]
             }
         }),
         json!({

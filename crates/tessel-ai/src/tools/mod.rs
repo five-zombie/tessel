@@ -9,7 +9,7 @@ use serde_json::Value;
 
 /// Single source of truth for tool schemas shared by both Direct AI and MCP `tools/list`.
 pub fn tool_definitions() -> Vec<Value> {
-    let mut tools = Vec::with_capacity(160);
+    let mut tools = Vec::with_capacity(180);
     tools.extend(scene::scene_tools());
     tools.extend(voxel::voxel_tools());
     tools.extend(pixel::pixel_tools());
@@ -32,9 +32,9 @@ mod tests {
     use crate::translator::execute_tool_call;
 
     #[test]
-    fn tool_definitions_has_160_unique_tools() {
+    fn tool_definitions_has_180_unique_tools() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 169);
+        assert_eq!(defs.len(), 180);
         let names: HashSet<&str> = defs
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
@@ -634,6 +634,83 @@ mod tests {
         assert!(!scene.post_process.bloom_enabled);
         assert!(!scene.post_process.fog_enabled);
 
+        // 3b. S1 MCP parity tools: scene_set_sumie_settings, character_rename_bone,
+        // character_reparent_bone, and project_new.
+        let sumie_res = execute_tool_call(
+            "scene_set_sumie_settings",
+            &json!({
+                "outline_width": 0.03,
+                "paper_grain": 0.12,
+                "ink_rim_strength": 0.75,
+                "specular_strength": 0.35,
+                "ink_color": [0.1, 0.2, 0.3]
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("scene_set_sumie_settings");
+        assert_eq!(sumie_res["ok"], json!(true));
+        let sumie_summary = crate::translator::scene_summary_json(&scene);
+        assert!((sumie_summary["sumie"]["outline_width"].as_f64().unwrap() - 0.03).abs() < 1e-5);
+        history.undo(&mut scene).expect("undo sumie");
+        assert_eq!(scene.sumie, tessel_core::SumieSettings::default());
+
+        // Bone rename + reparent via MCP.
+        execute_tool_call(
+            "character_add_bone",
+            &json!({ "name": "Root", "position": [0.0, 0.0, 0.0] }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("add root bone");
+        execute_tool_call(
+            "character_add_bone",
+            &json!({ "name": "Child", "position": [0.0, 1.0, 0.0] }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("add child bone");
+        execute_tool_call(
+            "character_rename_bone",
+            &json!({ "bone_id": 1, "name": "Spine" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("rename bone");
+        execute_tool_call(
+            "character_reparent_bone",
+            &json!({ "bone_id": 1, "parent_bone_id": 0 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("reparent bone");
+        let rig = scene.character_rig.as_ref().unwrap();
+        assert_eq!(rig.bones[1].name, "Spine");
+        assert_eq!(rig.bones[1].parent, Some(tessel_core::BoneId(0)));
+
+        // project_new resets scene and undo history.
+        let mut tmp_scene = scene.clone();
+        let mut tmp_hist = HistoryStack::new();
+        let new_res = execute_tool_call(
+            "project_new",
+            &json!({ "mode": "lowpoly" }),
+            &mut tmp_scene,
+            &mut tmp_hist,
+            &export_dir,
+        )
+        .expect("project_new");
+        assert_eq!(new_res["ok"], json!(true));
+        assert_eq!(tmp_scene.active_mode, tessel_core::AppMode::LowPoly);
+        assert!(tmp_scene.nodes.is_empty());
+        assert!(crate::direct::is_destructive_or_file_write_tool(
+            "project_new"
+        ));
+
         // 4. Headless PNG / GIF parity check across PBR HDR, NprSumie bypass, and Pixel bypass.
         if let Ok(mut renderer) = crate::headless::HeadlessRenderer::new(64, 64) {
             let cam = crate::headless::screenshot_camera(&json!({"distance": 2.5})).unwrap();
@@ -699,6 +776,1064 @@ mod tests {
                 "headless Pixel mode must bypass HDR post-process"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&export_dir);
+    }
+
+    #[test]
+    fn s1_mcp_tools_validation_and_edge_cases() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        let export_dir = std::env::temp_dir().join("tessel_s1_edge_cases_test");
+
+        // scene_set_sumie_settings: reject bad types and out-of-range values
+        for bad in [
+            json!({ "reset": "yes" }),
+            json!({ "outline_width": 0.5 }),
+            json!({ "outline_width": -0.01 }),
+            json!({ "paper_grain": 0.5 }),
+            json!({ "ink_rim_strength": 1.5 }),
+            json!({ "specular_strength": 0.9 }),
+            json!({ "ink_color": [0.1, 0.2] }),
+            json!({ "ink_color": [0.1, 0.2, 1.5] }),
+            json!({ "ink_color": [0.1, "bad", 0.3] }),
+        ] {
+            assert!(
+                execute_tool_call(
+                    "scene_set_sumie_settings",
+                    &bad,
+                    &mut scene,
+                    &mut history,
+                    &export_dir
+                )
+                .is_err(),
+                "scene_set_sumie_settings must reject {bad}"
+            );
+        }
+
+        // scene_set_sumie_settings: reset=true combined with partial override
+        execute_tool_call(
+            "scene_set_sumie_settings",
+            &json!({ "outline_width": 0.05, "paper_grain": 0.2 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("set sumie");
+        execute_tool_call(
+            "scene_set_sumie_settings",
+            &json!({ "reset": true, "paper_grain": 0.1 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("reset + override sumie");
+        assert!(
+            (scene.sumie.outline_width - tessel_core::SumieSettings::default().outline_width).abs()
+                < 1e-6
+        );
+        assert!((scene.sumie.paper_grain - 0.1).abs() < 1e-6);
+
+        // character_rename_bone: missing rig, empty/whitespace, trimmed response parity
+        assert!(execute_tool_call(
+            "character_rename_bone",
+            &json!({ "bone_id": 0, "name": "Root" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+
+        execute_tool_call(
+            "character_add_bone",
+            &json!({ "name": "Root", "position": [0.0, 0.0, 0.0] }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("add root");
+        execute_tool_call(
+            "character_add_bone",
+            &json!({ "name": "Child", "parent_bone_id": 0, "position": [0.0, 1.0, 0.0] }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("add child");
+
+        for bad_name in ["", "   "] {
+            assert!(execute_tool_call(
+                "character_rename_bone",
+                &json!({ "bone_id": 1, "name": bad_name }),
+                &mut scene,
+                &mut history,
+                &export_dir,
+            )
+            .is_err());
+        }
+        assert!(execute_tool_call(
+            "character_rename_bone",
+            &json!({ "bone_id": 999, "name": "Ghost" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+        let renamed = execute_tool_call(
+            "character_rename_bone",
+            &json!({ "bone_id": 1, "name": "  Spine  " }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("trimmed rename");
+        assert_eq!(renamed["name"], json!("Spine"));
+        assert_eq!(scene.character_rig.as_ref().unwrap().bones[1].name, "Spine");
+
+        // character_reparent_bone: self-parent, cycle, invalid parent, reparent to root (null & omitted)
+        assert!(execute_tool_call(
+            "character_reparent_bone",
+            &json!({ "bone_id": 0, "parent_bone_id": 0 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+        assert!(execute_tool_call(
+            "character_reparent_bone",
+            &json!({ "bone_id": 0, "parent_bone_id": 1 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+        assert!(execute_tool_call(
+            "character_reparent_bone",
+            &json!({ "bone_id": 1, "parent_bone_id": 999 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+        execute_tool_call(
+            "character_reparent_bone",
+            &json!({ "bone_id": 1, "parent_bone_id": null }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("reparent to root via null");
+        assert_eq!(scene.character_rig.as_ref().unwrap().bones[1].parent, None);
+        execute_tool_call(
+            "character_reparent_bone",
+            &json!({ "bone_id": 1, "parent_bone_id": 0 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("reparent back to 0");
+        execute_tool_call(
+            "character_reparent_bone",
+            &json!({ "bone_id": 1 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("reparent to root via omitted parent_bone_id");
+        assert_eq!(scene.character_rig.as_ref().unwrap().bones[1].parent, None);
+
+        // project_new: reject invalid modes, default omitted mode to Voxel
+        for bad in [json!({ "mode": "invalid" }), json!({ "mode": 123 })] {
+            assert!(
+                execute_tool_call("project_new", &bad, &mut scene, &mut history, &export_dir,)
+                    .is_err()
+            );
+        }
+        let prev_uid = scene.scene_uid();
+        execute_tool_call(
+            "project_new",
+            &json!({}),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("project_new default mode");
+        assert_eq!(scene.active_mode, tessel_core::AppMode::Voxel);
+        assert_ne!(scene.scene_uid(), prev_uid);
+        assert!(scene.nodes.is_empty());
+    }
+
+    #[test]
+    fn phase_s3_and_s4_mcp_tools_roundtrip_validation_and_undo() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        let export_dir = std::env::temp_dir().join("tessel_s3_s4_mcp_test");
+        let _ = std::fs::remove_dir_all(&export_dir);
+        std::fs::create_dir_all(&export_dir).unwrap();
+
+        // S3: scene_set_environment (preset + custom override + undo + reject bad preset)
+        assert!(execute_tool_call(
+            "scene_set_environment",
+            &json!({ "preset": "invalid_preset" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+        let env_res = execute_tool_call(
+            "scene_set_environment",
+            &json!({
+                "preset": "washi_paper",
+                "sky_zenith_color": [0.9, 0.85, 0.8],
+                "ground_shadow_opacity": 0.4
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("scene_set_environment");
+        assert_eq!(env_res["ok"], json!(true));
+        assert!((scene.environment.ground_shadow_opacity - 0.4).abs() < 1e-5);
+        assert_eq!(scene.environment.sky_zenith_color, [0.9, 0.85, 0.8]);
+        history.undo(&mut scene).unwrap();
+        assert_eq!(
+            scene.environment,
+            tessel_core::EnvironmentSettings::default()
+        );
+
+        // S3: viewport_set_grid + undo
+        let grid_res = execute_tool_call(
+            "viewport_set_grid",
+            &json!({
+                "show_grid": false,
+                "grid_spacing": 2.5,
+                "grid_opacity": 0.65,
+                "grid_color": [0.4, 0.5, 0.6]
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("viewport_set_grid");
+        assert_eq!(grid_res["ok"], json!(true));
+        assert!(!scene.environment.show_grid);
+        assert!((scene.environment.grid_spacing - 2.5).abs() < 1e-5);
+        history.undo(&mut scene).unwrap();
+        assert!(scene.environment.show_grid);
+
+        // S3: extended scene_set_lighting (direction + intensities in 1 atomic undo step)
+        assert!(execute_tool_call(
+            "scene_set_lighting",
+            &json!({ "azimuth_deg": "bad" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+        let light_res = execute_tool_call(
+            "scene_set_lighting",
+            &json!({
+                "azimuth_deg": 45.0,
+                "elevation_deg": 60.0,
+                "shadow_strength": 0.8,
+                "key_light_color": [1.0, 0.95, 0.9],
+                "key_intensity": 1.3,
+                "ambient_intensity": 0.8,
+                "fill_intensity": 0.4,
+                "rim_intensity": 0.25
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("scene_set_lighting");
+        assert_eq!(light_res["ok"], json!(true));
+        assert!((scene.lighting.shadow_strength - 0.8).abs() < 1e-5);
+        history.undo(&mut scene).unwrap();
+        assert_eq!(scene.lighting, tessel_core::LightingSettings::default());
+
+        // S3: extended scene_set_sumie_settings & scene_set_post_process
+        assert!(execute_tool_call(
+            "scene_set_sumie_settings",
+            &json!({ "band_thresholds": [0.7, 0.3] }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+        execute_tool_call(
+            "scene_set_sumie_settings",
+            &json!({
+                "band_thresholds": [0.2, 0.65],
+                "paper_grain_scale": 40.0,
+                "ink_rim_power": 3.5,
+                "outline_distance_scale": 0.12
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("scene_set_sumie_settings");
+        assert_eq!(scene.sumie.band_thresholds, [0.2, 0.65]);
+        assert!((scene.sumie.paper_grain_scale - 40.0).abs() < 1e-5);
+
+        execute_tool_call(
+            "scene_set_post_process",
+            &json!({
+                "bloom_enabled": true,
+                "bloom_radius": 2.0,
+                "allow_post_process_in_npr": true
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("scene_set_post_process");
+        assert!((scene.post_process.bloom_radius - 2.0).abs() < 1e-5);
+        assert!(scene.post_process.allow_post_process_in_npr);
+
+        // S4: pixel_set_onion_skin (prev/next colors, opacity, range) + pixel_export_sprite_sheet (padding/columns)
+        let pix = execute_tool_call(
+            "pixel_create_canvas",
+            &json!({ "name": "S4Sprite", "width": 8, "height": 8 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("pixel_create_canvas");
+        let pix_id = pix["node_id"].as_u64().unwrap();
+        execute_tool_call(
+            "pixel_add_frame",
+            &json!({ "node_id": pix_id }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("pixel_add_frame");
+        execute_tool_call(
+            "pixel_set_onion_skin",
+            &json!({
+                "node_id": pix_id,
+                "enabled": true,
+                "prev_color": [50, 100, 250],
+                "next_color": [50, 240, 100],
+                "opacity": 0.45,
+                "prev_frames": 2,
+                "next_frames": 1
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("pixel_set_onion_skin");
+        let canvas = &scene.pixel_canvases[&tessel_core::NodeId(pix_id)];
+        assert!(canvas.onion_skin);
+        assert_eq!(canvas.onion_skin_settings.prev_color, [50, 100, 250]);
+        assert_eq!(canvas.onion_skin_settings.next_frames, 1);
+
+        let sheet = execute_tool_call(
+            "pixel_export_sprite_sheet",
+            &json!({ "node_id": pix_id, "filename": "s4_grid.png", "padding_px": 2, "columns": 1 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("pixel_export_sprite_sheet");
+        assert_eq!(sheet["sheet_width"], json!(8));
+        assert_eq!(sheet["sheet_height"], json!(18));
+
+        // S4: mesh_sculpt_stroke with falloff + mesh_bake_maps with normal + project_export with options
+        let m = execute_tool_call(
+            "mesh_create_primitive",
+            &json!({ "name": "S4Mesh", "kind": "cube", "size": 1.0 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("mesh_create_primitive");
+        let mid = m["node_id"].as_u64().unwrap();
+        execute_tool_call(
+            "mesh_sculpt_stroke",
+            &json!({
+                "node_id": mid,
+                "brush": "inflate",
+                "falloff": "sharp",
+                "center": [0.5, 0.5, 0.5],
+                "radius": 0.8,
+                "strength": 0.4
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("mesh_sculpt_stroke with falloff");
+
+        let bake = execute_tool_call(
+            "mesh_bake_maps",
+            &json!({
+                "node_id": mid,
+                "maps": ["ao", "normal"],
+                "resolution": 64,
+                "samples": 4,
+                "attach_ao": true,
+                "attach_normal": true
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("mesh_bake_maps with normal");
+        assert_eq!(bake["ao_attached"], json!(true));
+        assert_eq!(bake["normal_attached"], json!(true));
+        assert!(scene.lowpoly_meshes[&tessel_core::NodeId(mid)]
+            .normal_map
+            .is_some());
+
+        // Regression CRITICAL-2 + H9: 2048px Normal bake attaches cleanly, and bad types are rejected.
+        let bake_2k = execute_tool_call(
+            "mesh_bake_maps",
+            &json!({
+                "node_id": mid,
+                "maps": ["normal"],
+                "resolution": 2048,
+                "samples": 4,
+                "dilation_px": 2,
+                "attach_normal": true
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("2048px mesh_bake_maps with attach_normal must succeed");
+        assert_eq!(bake_2k["normal_attached"], json!(true));
+        assert_eq!(
+            scene.lowpoly_meshes[&tessel_core::NodeId(mid)]
+                .normal_map
+                .as_ref()
+                .map(|t| t.width),
+            Some(2048)
+        );
+        assert!(execute_tool_call(
+            "mesh_bake_maps",
+            &json!({ "node_id": mid, "resolution": "2048" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+        assert!(execute_tool_call(
+            "mesh_bake_maps",
+            &json!({ "node_id": mid, "resolution": 99999 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+        assert!(execute_tool_call(
+            "pixel_set_onion_skin",
+            &json!({ "node_id": pix_id, "enabled": null }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+        let p_insp = execute_tool_call(
+            "pixel_inspect",
+            &json!({ "node_id": pix_id }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("pixel_inspect exposes onion_skin_settings");
+        assert!(p_insp.get("onion_skin_settings").is_some());
+
+        let exp = execute_tool_call(
+            "project_export",
+            &json!({
+                "filename": "s4_export.glb",
+                "format": "glb",
+                "custom_scale": 2.0,
+                "up_axis": "z_up",
+                "pivot": "bottom_center",
+                "selected_only": true
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("project_export with S4 options");
+        assert!(exp["file_size_bytes"].as_u64().unwrap() > 0);
+
+        // Backward-compatible serde deserialization of partial legacy S3/S4 structs fills defaults.
+        let legacy_pp: tessel_core::PostProcessSettings =
+            serde_json::from_str(r#"{"bloom_enabled":true}"#).unwrap();
+        assert!((legacy_pp.bloom_radius - 1.0).abs() < 1e-6);
+        assert!(!legacy_pp.allow_post_process_in_npr);
+        let legacy_sumie: tessel_core::SumieSettings =
+            serde_json::from_str(r#"{"outline_width":0.02}"#).unwrap();
+        assert_eq!(legacy_sumie.band_thresholds, [0.22, 0.58]);
+        assert!((legacy_sumie.paper_grain_scale - 24.0).abs() < 1e-6);
+        assert!((legacy_sumie.ink_rim_power - 2.8).abs() < 1e-6);
+        assert!((legacy_sumie.outline_distance_scale - 0.08).abs() < 1e-6);
+        let legacy_env: tessel_core::EnvironmentSettings = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(legacy_env, tessel_core::EnvironmentSettings::default());
+        let legacy_light: tessel_core::LightingSettings = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(legacy_light, tessel_core::LightingSettings::default());
+        let legacy_onion: tessel_core::OnionSkinSettings = serde_json::from_str(r#"{}"#).unwrap();
+        assert_eq!(legacy_onion, tessel_core::OnionSkinSettings::default());
+
+        let _ = std::fs::remove_dir_all(&export_dir);
+    }
+
+    #[test]
+    fn phase_s5_character_mcp_parity_and_validation() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        let export_dir = std::env::temp_dir().join("tessel_s5_mcp_parity_test");
+        let _ = std::fs::remove_dir_all(&export_dir);
+
+        // Apply humanoid rig + mesh prop
+        execute_tool_call(
+            "character_apply_biped_rig",
+            &json!({ "preset": "humanoid" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("humanoid rig");
+        let prop = execute_tool_call(
+            "mesh_create_primitive",
+            &json!({ "name": "Prop", "kind": "cube", "size": 0.3 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("prop mesh");
+        let prop_id = prop["node_id"].as_u64().unwrap();
+
+        // 1. Chain IK with pole_vector + strict validation
+        let ik_res = execute_tool_call(
+            "character_solve_chain_ik",
+            &json!({
+                "bone_ids": [0, 1, 2, 3, 4],
+                "target": [0.0, 1.4, 0.35],
+                "max_iterations": 28,
+                "tolerance": 0.002,
+                "pole_vector": [0.0, 0.0, 1.0]
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("chain IK with pole_vector");
+        assert_eq!(ik_res["solved_bones"], json!(4));
+        assert_eq!(ik_res["pole_vector"], json!([0.0, 0.0, 1.0]));
+        assert!(execute_tool_call(
+            "character_solve_chain_ik",
+            &json!({
+                "bone_ids": [0, 1, 2],
+                "target": [0.0, 1.0, 0.0],
+                "max_iterations": 999
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+
+        // 2. Bone properties: limits + clear_rotation_limits + physics_collider
+        execute_tool_call(
+            "character_set_bone_properties",
+            &json!({
+                "bone_id": 1,
+                "min_deg": [-30.0, -45.0, -20.0],
+                "max_deg": [30.0, 45.0, 20.0],
+                "spring_stiffness": 15.0,
+                "spring_damping": 2.5,
+                "lod_level": 1,
+                "physics_collider": { "shape": "capsule", "radius": 0.12, "height": 0.35 }
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("set bone properties with collider");
+        let b1 = scene
+            .character_rig
+            .as_ref()
+            .unwrap()
+            .bone(tessel_core::BoneId(1))
+            .unwrap();
+        assert!(b1.rotation_limits_deg.is_some());
+        assert!(b1.physics_collider.is_some());
+        execute_tool_call(
+            "character_set_bone_properties",
+            &json!({ "bone_id": 1, "clear_rotation_limits": true, "physics_collider": null }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("clear bone limits & collider");
+        let b1_after = scene
+            .character_rig
+            .as_ref()
+            .unwrap()
+            .bone(tessel_core::BoneId(1))
+            .unwrap();
+        assert!(b1_after.rotation_limits_deg.is_none());
+        assert!(b1_after.physics_collider.is_none());
+
+        // 3. Constraint upsert + remove; Socket upsert + remove; Pose preset save/apply/delete
+        execute_tool_call(
+            "character_set_constraint",
+            &json!({ "name": "HeadLook", "kind": "look_at", "bone_id": 4, "target": [0.0, 1.6, 2.0], "up": [0.0, 1.0, 0.0], "weight": 0.8 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("upsert look_at constraint");
+        assert_eq!(scene.character_rig.as_ref().unwrap().constraints.len(), 1);
+        execute_tool_call(
+            "character_set_constraint",
+            &json!({ "name": "HeadLook", "remove": true }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("remove constraint");
+        assert!(scene.character_rig.as_ref().unwrap().constraints.is_empty());
+
+        execute_tool_call(
+            "character_set_socket",
+            &json!({ "name": "HandGrip", "bone_id": 12, "position": [0.0, -0.05, 0.04], "rotation_deg": [0.0, 90.0, 0.0], "scale": [1.0, 1.0, 1.0] }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("upsert socket");
+        assert_eq!(scene.character_rig.as_ref().unwrap().sockets.len(), 1);
+        execute_tool_call(
+            "character_set_socket",
+            &json!({ "name": "HandGrip", "remove": true }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("remove socket");
+        assert!(scene.character_rig.as_ref().unwrap().sockets.is_empty());
+
+        execute_tool_call(
+            "character_pose_preset",
+            &json!({ "action": "save", "name": "Guard" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("save pose preset");
+        assert!(scene
+            .character_rig
+            .as_ref()
+            .unwrap()
+            .pose_library
+            .contains_key("Guard"));
+        execute_tool_call(
+            "character_pose_preset",
+            &json!({ "action": "delete", "name": "Guard" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("delete pose preset");
+        assert!(!scene
+            .character_rig
+            .as_ref()
+            .unwrap()
+            .pose_library
+            .contains_key("Guard"));
+
+        // 4. Cloth grid + dynamic cloth wind bake (stiffness, wave_freq, flutter, interpolation)
+        execute_tool_call(
+            "character_create_bone_grid",
+            &json!({ "prefix": "Cape", "cols": 3, "rows": 3, "parent_bone": 2 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("create cloth bone grid");
+        execute_tool_call(
+            "character_bake_cloth_wind",
+            &json!({
+                "bone_prefix": "Cape",
+                "clip_name": "CapeWave",
+                "stiffness": 0.35,
+                "wave_freq": 2.0,
+                "flutter": 1.4,
+                "ik_iterations": 16,
+                "ik_tolerance": 0.002,
+                "interpolation": "ease_in_out",
+                "duration_secs": 1.0,
+                "fps": 6.0
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("bake cloth wind with S5 params");
+        assert!(execute_tool_call(
+            "character_bake_cloth_wind",
+            &json!({ "bone_prefix": "Cape", "stiffness": 2.5 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+
+        // 5. Additive + Override Clip Layers & Bake + Inspect tracks/events
+        let layer_res = execute_tool_call(
+            "character_set_clip_layer",
+            &json!({ "clip_name": "Walk", "bone_prefix": "", "blend_mode": "additive", "weight": 0.5 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("set additive clip layer");
+        assert_eq!(layer_res["blend_mode"], json!("additive"));
+        assert_eq!(layer_res["weight"], json!(0.5));
+        assert!(execute_tool_call(
+            "character_set_clip_layer",
+            &json!({ "clip_name": "Walk", "weight": 1.5 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+
+        execute_tool_call(
+            "character_set_visibility_keyframe",
+            &json!({ "clip_index": 0, "node_id": prop_id, "time_secs": 0.5, "visible": false }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("vis key");
+        execute_tool_call(
+            "character_set_parent_switch_keyframe",
+            &json!({ "clip_index": 0, "node_id": prop_id, "time_secs": 0.25, "bone_id": 12 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("parent switch key");
+        execute_tool_call(
+            "scene_set_node_keyframe",
+            &json!({ "clip_index": 0, "node_id": prop_id, "time_secs": 0.4, "translation": [0.0, 0.5, 0.0] }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("node transform key");
+        execute_tool_call(
+            "character_add_event",
+            &json!({ "clip_index": 0, "time_secs": 0.6, "name": "FootstepL", "payload": "dirt" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("event key");
+
+        let insp = execute_tool_call(
+            "character_inspect_clip",
+            &json!({ "clip_index": 0 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("inspect clip with S5 tracks");
+        assert_eq!(insp["visibility_tracks"].as_array().unwrap().len(), 1);
+        assert_eq!(insp["parent_switch_tracks"].as_array().unwrap().len(), 1);
+        assert_eq!(insp["node_transform_tracks"].as_array().unwrap().len(), 1);
+        assert_eq!(insp["events"].as_array().unwrap().len(), 1);
+
+        // Backward-compatible serde deserialization of legacy S5 structs missing new fields.
+        let legacy_cloth: tessel_core::ClothWindParams = serde_json::from_str(
+            r#"{
+                "clip_name": "Legacy",
+                "wind_dir": [0.0, 0.0, -1.0],
+                "wind_strength": 0.4,
+                "gravity": 0.1,
+                "turbulence": 0.2,
+                "duration_secs": 1.0,
+                "fps": 6.0
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_cloth.stiffness, 0.0);
+        assert_eq!(legacy_cloth.wave_freq, 1.0);
+        assert_eq!(legacy_cloth.flutter, 1.0);
+        assert_eq!(legacy_cloth.ik_iterations, 12);
+        assert_eq!(
+            legacy_cloth.interpolation,
+            tessel_core::KeyframeInterpolation::Linear
+        );
+        let legacy_layer: tessel_core::ClipLayer =
+            serde_json::from_str(r#"{"clip_index": 1, "bone_prefix": "P2_"}"#).unwrap();
+        assert_eq!(
+            legacy_layer.blend_mode,
+            tessel_core::ClipLayerBlendMode::Override
+        );
+        assert!((legacy_layer.weight - 1.0).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(&export_dir);
+    }
+
+    #[test]
+    fn audit_s5_mcp_removals_atomicity_scale_and_strict_validation() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        let export_dir = std::env::temp_dir().join("tessel_audit_s5_mcp_test");
+        let _ = std::fs::remove_dir_all(&export_dir);
+
+        execute_tool_call(
+            "character_apply_biped_rig",
+            &json!({ "preset": "humanoid" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        let prop = execute_tool_call(
+            "mesh_create_primitive",
+            &json!({ "name": "Prop", "kind": "cube", "size": 0.4 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        let prop_id = prop["node_id"].as_u64().unwrap();
+
+        // 1. Atomic rollback when auto-creating a clip with an invalid target/node_id leaves 0 orphan clips!
+        let clips_before = scene.character_rig.as_ref().unwrap().animations.len();
+        assert!(execute_tool_call(
+            "character_set_visibility_keyframe",
+            &json!({ "clip_name": "ShouldNotExist", "node_id": 99999, "time_secs": 0.5, "visible": false }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+        assert_eq!(
+            scene.character_rig.as_ref().unwrap().animations.len(),
+            clips_before,
+            "failed auto-create visibility keyframe must not leave an orphan clip"
+        );
+        assert!(execute_tool_call(
+            "scene_set_node_keyframe",
+            &json!({ "clip_name": "ShouldNotExist2", "node_id": 99999, "time_secs": 0.2 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+        assert_eq!(
+            scene.character_rig.as_ref().unwrap().animations.len(),
+            clips_before
+        );
+
+        // 2. All 4 new S5 removal MCP tools work + undo cleanly
+        execute_tool_call(
+            "character_set_visibility_keyframe",
+            &json!({ "clip_index": 0, "node_id": prop_id, "time_secs": 0.5, "visible": false }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        execute_tool_call(
+            "character_remove_visibility_keyframe",
+            &json!({ "clip_index": 0, "node_id": prop_id, "time_secs": 0.5 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        assert!(scene.character_rig.as_ref().unwrap().animations[0]
+            .visibility_tracks
+            .is_empty());
+
+        execute_tool_call(
+            "character_set_parent_switch_keyframe",
+            &json!({ "clip_index": 0, "node_id": prop_id, "time_secs": 0.25, "bone_id": 12 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        execute_tool_call(
+            "character_remove_parent_switch_keyframe",
+            &json!({ "clip_index": 0, "node_id": prop_id, "time_secs": 0.25 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        assert!(scene.character_rig.as_ref().unwrap().animations[0]
+            .parent_switch_tracks
+            .is_empty());
+
+        execute_tool_call(
+            "scene_set_node_keyframe",
+            &json!({ "clip_index": 0, "node_id": prop_id, "time_secs": 0.4, "translation": [0.0, 0.5, 0.0], "interpolation": "ease_out" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        let insp = execute_tool_call(
+            "character_inspect_clip",
+            &json!({ "clip_index": 0 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        assert!(insp["node_transform_tracks"][0]["keyframes"][0]
+            .get("interpolation")
+            .is_some());
+        execute_tool_call(
+            "scene_remove_node_keyframe",
+            &json!({ "clip_index": 0, "node_id": prop_id, "time_secs": 0.4 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        assert!(scene.character_rig.as_ref().unwrap().animations[0]
+            .node_transform_tracks
+            .is_empty());
+
+        execute_tool_call(
+            "character_add_event",
+            &json!({ "clip_index": 0, "time_secs": 0.6, "name": "Hit" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        execute_tool_call(
+            "character_remove_event",
+            &json!({ "clip_index": 0, "event_index": 0 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        assert!(scene.character_rig.as_ref().unwrap().animations[0]
+            .events
+            .is_empty());
+
+        // 3. Snapshot preserves bone scale delta & strict validation rejects wrong types
+        execute_tool_call(
+            "character_set_bone_scale",
+            &json!({ "bone_id": 1, "scale": [1.5, 0.75, 1.25] }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        execute_tool_call(
+            "character_snapshot_pose_to_keyframe",
+            &json!({ "clip_name": "ScaleSnap", "time_secs": 0.0, "bone_ids": [1] }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        let snap_clip = scene
+            .character_rig
+            .as_ref()
+            .unwrap()
+            .animations
+            .iter()
+            .find(|c| c.name == "ScaleSnap")
+            .unwrap();
+        assert!((snap_clip.channels[0].keyframes[0].scale.x - 1.5).abs() < 1e-4);
+
+        // Wrong type on bind_node bone_id rejected (no silent unbind)
+        assert!(execute_tool_call(
+            "character_bind_node",
+            &json!({ "node_id": prop_id, "bone_id": "invalid" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+
+        // Conflicting clear_rotation_limits + min_deg rejected, empty update rejected
+        assert!(execute_tool_call(
+            "character_set_bone_properties",
+            &json!({ "bone_id": 1, "clear_rotation_limits": true, "min_deg": [-10, -10, -10], "max_deg": [10, 10, 10] }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+        assert!(execute_tool_call(
+            "character_set_bone_properties",
+            &json!({ "bone_id": 1 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+
+        // Duplicate clip creation rejected without overwrite=true, succeeds with overwrite=true
+        assert!(execute_tool_call(
+            "character_create_clip",
+            &json!({ "name": "ScaleSnap", "duration_secs": 1.0 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+        execute_tool_call(
+            "character_create_clip",
+            &json!({ "name": "ScaleSnap", "duration_secs": 1.5, "overwrite": true }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+
+        // Stepped bake with stepped_fps=null reports actual persisted Some(12.0)
+        let stepped = execute_tool_call(
+            "character_set_clip_stepped_fps",
+            &json!({ "clip_name": "ScaleSnap", "stepped_fps": null, "bake_stepped": true }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        assert_eq!(stepped["stepped_fps"], json!(12.0));
+
+        // Single clip layer remove=true
+        execute_tool_call(
+            "character_set_clip_layer",
+            &json!({ "clip_index": 0, "bone_prefix": "L1", "blend_mode": "additive", "weight": 0.5 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        let rm_layer = execute_tool_call(
+            "character_set_clip_layer",
+            &json!({ "bone_prefix": "L1", "remove": true }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        assert_eq!(rm_layer["removed"], json!(1));
+        assert_eq!(rm_layer["layers"], json!(0));
 
         let _ = std::fs::remove_dir_all(&export_dir);
     }

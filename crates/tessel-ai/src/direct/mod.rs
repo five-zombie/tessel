@@ -106,6 +106,7 @@ pub fn is_destructive_or_file_write_tool(name: &str) -> bool {
         name,
         "scene_clear"
             | "scene_delete_node"
+            | "project_new"
             | "project_save"
             | "project_open"
             | "project_export"

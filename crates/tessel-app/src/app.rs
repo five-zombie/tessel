@@ -13,7 +13,7 @@ use tessel_ai::{dispatch_mcp_message_with_preview, LiveMcpServerHandle};
 use tessel_core::{Command, HistoryStack, PixelCoord, SceneState};
 use tessel_render::{CameraPreset, OrbitCamera, PixelCamera2D, RenderError, ViewportRenderer};
 
-use crate::input::handle_global_shortcuts;
+use crate::input::{handle_global_shortcuts, GlobalShortcutContext};
 use crate::project_files::ProjectFileManager;
 use crate::settings::{
     load_api_key_from_keyring, load_or_create_mcp_token, rotate_mcp_token, AppPaths, AppSettings,
@@ -60,6 +60,7 @@ struct StudioState {
     gadget_visibility: ui::viewport::ViewportGadgetVisibility,
     interaction_tool: ui::viewport::ViewportInteractionTool,
     free_view: bool,
+    pan_view: bool,
     render_preview: bool,
     export_dialog: ui::export_dialog::ExportDialogState,
     settings_dialog: ui::settings_dialog::SettingsDialogState,
@@ -68,6 +69,7 @@ struct StudioState {
     command_palette: ui::command_palette::CommandPaletteState,
     quick_start: ui::quick_start::QuickStartState,
     about_open: bool,
+    shortcuts_open: bool,
     confirm_new_project: bool,
     new_project_kind: NewProjectKind,
     character_origin: NewProjectKind,
@@ -251,6 +253,10 @@ type ImportMeshJobResult = Option<(
     std::path::PathBuf,
     Result<(String, tessel_core::LowPolyMesh), String>,
 )>;
+type ImportVoxJobResult = Option<(
+    std::path::PathBuf,
+    Result<(String, tessel_core::VoxelVolume, tessel_core::Palette), String>,
+)>;
 type OpenProjectJobResult = Option<(std::path::PathBuf, Result<SceneState, String>)>;
 type ImportRigJobResult = Option<(
     std::path::PathBuf,
@@ -261,9 +267,11 @@ type ExportRigJobResult = Option<(std::path::PathBuf, Result<(), String>)>;
 #[derive(Default)]
 struct BackgroundJobs {
     import_mesh: ui::AsyncJobSlot<ImportMeshJobResult>,
+    import_vox: ui::AsyncJobSlot<ImportVoxJobResult>,
     open_project: ui::AsyncJobSlot<OpenProjectJobResult>,
     save_project: ui::AsyncJobSlot<Option<SaveJobOutcome>>,
     turntable_gif: ui::AsyncJobSlot<Result<String, String>>,
+    sprite_sheet: ui::AsyncJobSlot<Result<String, String>>,
     import_rig: ui::AsyncJobSlot<ImportRigJobResult>,
     export_rig: ui::AsyncJobSlot<ExportRigJobResult>,
 }
@@ -271,9 +279,11 @@ struct BackgroundJobs {
 impl BackgroundJobs {
     fn any_busy(&self) -> bool {
         self.import_mesh.is_busy()
+            || self.import_vox.is_busy()
             || self.open_project.is_busy()
             || self.save_project.is_busy()
             || self.turntable_gif.is_busy()
+            || self.sprite_sheet.is_busy()
             || self.import_rig.is_busy()
             || self.export_rig.is_busy()
     }
@@ -281,15 +291,21 @@ impl BackgroundJobs {
 
 fn write_bytes_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
     }
-    let tmp_name = match path.file_name().and_then(|n| n.to_str()) {
-        Some(name) => format!("{name}.tmp"),
-        None => "rig.tesselrig.json.tmp".to_string(),
-    };
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| "Invalid output path (missing filename)".to_string())?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!("{name}.{}.{seq}.tmp", std::process::id());
     let tmp_path = path.with_file_name(tmp_name);
     let write_res = (|| -> std::io::Result<()> {
         let mut file = std::fs::File::create(&tmp_path)?;
@@ -360,6 +376,14 @@ pub fn shortest_angle_delta(from: f32, to: f32) -> f32 {
 
 /// Exponentially eases `current` toward `target`. Returns `true` while still moving.
 pub fn smooth_step_camera(current: &mut OrbitCamera, target: OrbitCamera, dt: f32) -> bool {
+    if !target.target.is_finite()
+        || !target.yaw.is_finite()
+        || !target.pitch.is_finite()
+        || !target.distance.is_finite()
+        || !target.fov_y_radians.is_finite()
+    {
+        return false;
+    }
     let alpha = 1.0 - (-12.0 * dt.clamp(0.001, 0.05)).exp();
     let dyaw = shortest_angle_delta(current.yaw, target.yaw);
     let dpitch = target.pitch - current.pitch;
@@ -367,20 +391,40 @@ pub fn smooth_step_camera(current: &mut OrbitCamera, target: OrbitCamera, dt: f3
     let dtarget = target.target - current.target;
     let dfov = target.fov_y_radians - current.fov_y_radians;
     current.orthographic = target.orthographic;
-    if dtarget.length() < 1e-4
+    let target_eps = 1e-4 * target.target.length().max(1.0);
+    let dist_eps = 1e-4 * target.distance.abs().max(1.0);
+    if dtarget.length() < target_eps
         && dyaw.abs() < 1e-4
         && dpitch.abs() < 1e-4
-        && ddist.abs() < 1e-4
+        && ddist.abs() < dist_eps
         && dfov.abs() < 1e-4
     {
         *current = target;
         return false;
     }
+    let prev = (
+        current.target,
+        current.yaw,
+        current.pitch,
+        current.distance,
+        current.fov_y_radians,
+    );
     current.target = current.target.lerp(target.target, alpha);
     current.yaw += dyaw * alpha;
     current.pitch += dpitch * alpha;
     current.distance += ddist * alpha;
     current.fov_y_radians += dfov * alpha;
+    let next = (
+        current.target,
+        current.yaw,
+        current.pitch,
+        current.distance,
+        current.fov_y_radians,
+    );
+    if next == prev {
+        *current = target;
+        return false;
+    }
     true
 }
 
@@ -406,9 +450,10 @@ pub fn smooth_step_light(
 }
 
 fn select_camera_target(args: &serde_json::Value) -> Result<bool, tessel_ai::AiError> {
-    match args.get("camera").and_then(serde_json::Value::as_str) {
-        None | Some("viewport") => Ok(false),
-        Some("scene") => Ok(true),
+    match args.get("camera") {
+        None | Some(serde_json::Value::Null) => Ok(false),
+        Some(serde_json::Value::String(s)) if s == "viewport" => Ok(false),
+        Some(serde_json::Value::String(s)) if s == "scene" => Ok(true),
         Some(_) => Err(tessel_ai::AiError::InvalidArguments(
             "'camera' must be 'viewport' or 'scene'".into(),
         )),
@@ -418,6 +463,7 @@ fn select_camera_target(args: &serde_json::Value) -> Result<bool, tessel_ai::AiE
 fn handle_camera_tool_call(
     tool_name: &str,
     args: &serde_json::Value,
+    scene: &SceneState,
     viewport_cam: &mut OrbitCamera,
     scene_cam: &mut OrbitCamera,
 ) -> Result<serde_json::Value, tessel_ai::AiError> {
@@ -437,56 +483,89 @@ fn handle_camera_tool_call(
     let cam = if is_scene { scene_cam } else { viewport_cam };
     match tool_name {
         "camera_set_pose" => {
+            let mut next = *cam;
             let mut any = false;
-            if args.get("target").is_some() {
-                cam.target = read_vec3(args, "target")?;
+            if args.get("target").is_some_and(|v| !v.is_null()) {
+                next.target = read_vec3(args, "target")?;
                 any = true;
             }
-            if args.get("yaw_deg").is_some() {
-                cam.yaw = read_finite(args, "yaw_deg")?.to_radians();
+            if args.get("yaw_deg").is_some_and(|v| !v.is_null()) {
+                next.yaw = read_finite(args, "yaw_deg")?.to_radians();
                 any = true;
-            } else if args.get("yaw").is_some() {
-                cam.yaw = read_finite(args, "yaw")?;
+            } else if args.get("yaw").is_some_and(|v| !v.is_null()) {
+                next.yaw = read_finite(args, "yaw")?;
                 any = true;
             }
-            if args.get("pitch_deg").is_some() {
-                cam.pitch = read_finite(args, "pitch_deg")?
+            if args.get("pitch_deg").is_some_and(|v| !v.is_null()) {
+                next.pitch = read_finite(args, "pitch_deg")?
                     .to_radians()
                     .clamp(-1.52, 1.52);
                 any = true;
-            } else if args.get("pitch").is_some() {
-                cam.pitch = read_finite(args, "pitch")?.clamp(-1.52, 1.52);
+            } else if args.get("pitch").is_some_and(|v| !v.is_null()) {
+                next.pitch = read_finite(args, "pitch")?.clamp(-1.52, 1.52);
                 any = true;
             }
-            if args.get("distance").is_some() {
+            if args.get("distance").is_some_and(|v| !v.is_null()) {
                 let d = read_finite(args, "distance")?;
                 if d <= 0.0 {
                     return Err(AiError::InvalidArguments(
                         "'distance' must be a finite number > 0".into(),
                     ));
                 }
-                cam.distance = d.clamp(0.25, 120.0);
+                next.set_distance(d);
                 any = true;
             }
-            if let Some(telephoto) = args.get("telephoto").and_then(serde_json::Value::as_bool) {
-                if telephoto {
-                    cam.set_telephoto();
-                } else {
-                    cam.fov_y_radians = 45.0_f32.to_radians();
+            match args.get("telephoto") {
+                None | Some(serde_json::Value::Null) => {}
+                Some(serde_json::Value::Bool(telephoto)) => {
+                    if *telephoto {
+                        next.set_telephoto();
+                    } else {
+                        next.fov_y_radians = OrbitCamera::DEFAULT_FOV_Y_RADIANS;
+                    }
+                    any = true;
                 }
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'telephoto' must be a boolean".into(),
+                    ));
+                }
+            }
+            if args.get("fov_deg").is_some_and(|v| !v.is_null()) {
+                let fov_deg = read_finite(args, "fov_deg")?;
+                if !(15.0..=110.0).contains(&fov_deg) {
+                    return Err(AiError::InvalidArguments(
+                        "'fov_deg' must be a finite number in 15.0..=110.0".into(),
+                    ));
+                }
+                next.set_fov_degrees(fov_deg);
                 any = true;
             }
-            if let Some(ortho) = args
-                .get("orthographic")
-                .and_then(serde_json::Value::as_bool)
-            {
-                cam.set_orthographic(ortho);
-                any = true;
+            match args.get("orthographic") {
+                None | Some(serde_json::Value::Null) => {}
+                Some(serde_json::Value::Bool(ortho)) => {
+                    next.set_orthographic(*ortho);
+                    any = true;
+                }
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'orthographic' must be a boolean".into(),
+                    ));
+                }
             }
             if !any {
                 return Err(AiError::InvalidArguments(
-                    "camera_set_pose needs at least one of target, yaw_deg/yaw, pitch_deg/pitch, distance, orthographic, telephoto".into(),
+                    "camera_set_pose needs at least one of target, yaw_deg/yaw, pitch_deg/pitch, distance, fov_deg, orthographic, telephoto".into(),
                 ));
+            }
+            *cam = next;
+            Ok(
+                serde_json::json!({ "ok": true, "target_camera": cam_label, "camera": camera_state_json(cam) }),
+            )
+        }
+        "camera_focus" => {
+            if !ui::viewport::focus_camera_on_selection_or_scene(scene, cam) && is_scene {
+                *cam = OrbitCamera::default_showcase();
             }
             Ok(
                 serde_json::json!({ "ok": true, "target_camera": cam_label, "camera": camera_state_json(cam) }),
@@ -514,7 +593,7 @@ fn handle_camera_tool_call(
                         "'distance' must be a finite number > 0".into(),
                     ));
                 }
-                cam.zoom_step((d / cam.distance.max(1e-6)).clamp(0.001, 1000.0));
+                cam.set_distance(d);
             } else {
                 return Err(AiError::InvalidArguments(
                     "camera_zoom needs 'factor' or 'distance'".into(),
@@ -540,7 +619,7 @@ fn handle_camera_tool_call(
         }
         "camera_reset" => {
             if is_scene {
-                *cam = default_showcase_camera();
+                *cam = OrbitCamera::default_showcase();
             } else {
                 cam.reset();
             }
@@ -586,11 +665,15 @@ impl StudioState {
             &serde_json::Value,
         ) -> Result<serde_json::Value, tessel_ai::AiError>,
     ) {
-        let Some(handle) = &self.live_mcp else {
-            return;
+        let pending: Vec<_> = match &self.live_mcp {
+            Some(handle) => std::iter::from_fn(|| handle.rx.try_recv().ok()).collect(),
+            None => return,
         };
+        if pending.is_empty() {
+            return;
+        }
         let mut cached_preview: Option<Option<Vec<u8>>> = None;
-        while let Ok(req) = handle.rx.try_recv() {
+        for req in pending {
             let wants_preview = req
                 .payload
                 .get("params")
@@ -618,7 +701,35 @@ impl StudioState {
             } else {
                 ""
             };
-            let reply = if call_name.starts_with("camera_") {
+            let is_live_intercept = call_name.starts_with("camera_")
+                || call_name == "viewport_set_preview"
+                || call_name == "viewport_screenshot"
+                || call_name == "viewport_render_turntable_gif";
+            let invalid_args_reply = if is_live_intercept {
+                let raw_args = req.payload.get("params").and_then(|p| p.get("arguments"));
+                if !matches!(
+                    raw_args,
+                    None | Some(serde_json::Value::Null) | Some(serde_json::Value::Object(_))
+                ) {
+                    let id = req
+                        .payload
+                        .get("id")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    Some(Some(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": "Invalid params: 'arguments' must be a JSON object" }
+                    })))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let reply = if let Some(err_reply) = invalid_args_reply {
+                err_reply
+            } else if call_name.starts_with("camera_") {
                 let params = req
                     .payload
                     .get("params")
@@ -638,6 +749,7 @@ impl StudioState {
                 let result = match handle_camera_tool_call(
                     call_name,
                     &args,
+                    &self.scene,
                     &mut vp_goal,
                     &mut sc_goal,
                 ) {
@@ -742,13 +854,18 @@ impl StudioState {
                     "result": result,
                 }))
             } else {
-                dispatch_mcp_message_with_preview(
+                let prev_uid = self.scene.scene_uid();
+                let resp = dispatch_mcp_message_with_preview(
                     &req.payload,
                     &mut self.scene,
                     &mut self.history,
                     &self.export_dialog.output_dir,
                     preview_bytes,
-                )
+                );
+                if self.scene.scene_uid() != prev_uid {
+                    self.sync_after_external_scene_replace();
+                }
+                resp
             };
             let _ = req.reply_tx.send(reply);
         }
@@ -793,11 +910,27 @@ impl StudioState {
         }
     }
 
+    /// Reconciles `StudioState` after an external boundary (Live HTTP MCP or Direct AI
+    /// `project_new` / `project_open`) replaced `self.scene` in place.
+    fn sync_after_external_scene_replace(&mut self) {
+        self.project_files.current_path = None;
+        self.project_files
+            .mark_baseline_revision(self.scene.revision);
+        self.scene_generation = self.scene_generation.wrapping_add(1);
+        self.reset_transient_view_state();
+        self.character_origin = infer_canvas_origin(&self.scene);
+        if let Some(kind) = NewProjectKind::from_app_mode(self.scene.active_mode) {
+            self.new_project_kind = kind;
+        }
+        self.project_files.clear_recovery_snapshot();
+        self.quick_start.has_recovery = self.project_files.has_recovery_snapshot();
+    }
+
     /// Resets transient viewport/camera/drag/dialog states whenever a different scene is loaded.
     fn reset_transient_view_state(&mut self) {
         self.camera_3d.reset();
         self.camera_3d_target = None;
-        self.showcase_camera = default_showcase_camera();
+        self.showcase_camera = OrbitCamera::default_showcase();
         self.showcase_camera_target = None;
         self.display_light_azimuth = self.scene.light_azimuth;
         self.display_light_elevation = self.scene.light_elevation;
@@ -811,8 +944,16 @@ impl StudioState {
         self.outliner_rename.clear();
         self.scene_gadget_drag = None;
         self.interaction_tool = ui::viewport::ViewportInteractionTool::Select;
+        self.free_view = true;
+        self.pan_view = false;
         self.render_preview = false;
         self.export_dialog.status_message = None;
+        self.export_dialog.turntable_clip = None;
+        self.shortcuts_open = false;
+        self.about_open = false;
+        self.command_palette.open = false;
+        self.command_palette.query.clear();
+        self.command_palette.selected_index = 0;
         self.confirm_exit = false;
         self.confirm_new_project = false;
         self.pending_new_project = None;
@@ -820,14 +961,21 @@ impl StudioState {
         self.pending_quick_start_confirm = None;
         self.scene.dirty_viewport = true;
     }
-}
 
-fn default_showcase_camera() -> OrbitCamera {
-    let mut cam = OrbitCamera::new();
-    cam.yaw = -0.65;
-    cam.pitch = 0.28;
-    cam.distance = 4.2;
-    cam
+    fn any_blocking_modal_open(&self) -> bool {
+        self.confirm_new_project
+            || self.confirm_exit
+            || self.pending_mode_switch.is_some()
+            || self.pending_quick_start_confirm.is_some()
+            || self.quick_start.open
+            || self.shortcuts_open
+            || self.about_open
+            || self.command_palette.open
+            || self.export_dialog.open
+            || self.settings_dialog.open
+            || self.mcp_dialog.open
+            || self.last_error.is_some()
+    }
 }
 
 impl Default for StudioState {
@@ -886,7 +1034,7 @@ impl Default for StudioState {
             history: HistoryStack::new(),
             camera_3d: OrbitCamera::new(),
             camera_3d_target: None,
-            showcase_camera: default_showcase_camera(),
+            showcase_camera: OrbitCamera::default_showcase(),
             showcase_camera_target: None,
             display_light_azimuth,
             display_light_elevation,
@@ -902,6 +1050,7 @@ impl Default for StudioState {
             gadget_visibility: ui::viewport::ViewportGadgetVisibility::default(),
             interaction_tool: ui::viewport::ViewportInteractionTool::default(),
             free_view: true,
+            pan_view: false,
             render_preview: false,
             export_dialog,
             settings_dialog,
@@ -915,6 +1064,7 @@ impl Default for StudioState {
                 example_thumbs: None,
             },
             about_open: false,
+            shortcuts_open: false,
             confirm_new_project: false,
             new_project_kind: NewProjectKind::default(),
             character_origin: NewProjectKind::default(),
@@ -1134,6 +1284,15 @@ impl GpuState {
         let mut rig_io = ui::RigIoRequests::default();
 
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
+            let scene_uid_key = egui::Id::new("tessel_last_scene_uid");
+            let cur_uid = studio.scene.scene_uid();
+            let prev_uid = ctx.data(|d| d.get_temp::<u64>(scene_uid_key));
+            if prev_uid.is_some_and(|uid| uid != cur_uid) {
+                ui::clear_rig_status(ctx);
+                ui::clear_debounced_commands(ctx);
+            }
+            ctx.data_mut(|d| d.insert_temp(scene_uid_key, cur_uid));
+
             let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.05);
             if let Some(goal) = studio.camera_3d_target {
                 if smooth_step_camera(&mut studio.camera_3d, goal, dt) {
@@ -1166,11 +1325,28 @@ impl GpuState {
             }
 
             let mut requested_mode: Option<tessel_core::AppMode> = None;
-            let modal_blocking_shortcuts = studio.confirm_new_project
+            let modal_blocking_shortcuts = studio.any_blocking_modal_open();
+            let other_modals_blocking_shortcuts_toggle = studio.confirm_new_project
                 || studio.confirm_exit
                 || studio.pending_mode_switch.is_some()
                 || studio.pending_quick_start_confirm.is_some()
                 || studio.quick_start.open
+                || studio.about_open
+                || studio.command_palette.open
+                || studio.export_dialog.open
+                || studio.settings_dialog.open
+                || studio.mcp_dialog.open
+                || studio.last_error.is_some();
+            let other_modals_blocking_palette = studio.confirm_new_project
+                || studio.confirm_exit
+                || studio.pending_mode_switch.is_some()
+                || studio.pending_quick_start_confirm.is_some()
+                || studio.quick_start.open
+                || studio.shortcuts_open
+                || studio.about_open
+                || studio.export_dialog.open
+                || studio.settings_dialog.open
+                || studio.mcp_dialog.open
                 || studio.last_error.is_some();
             let vp_phys = self.viewport_renderer.size();
             let ppp_cur = ctx.pixels_per_point().max(0.5);
@@ -1181,45 +1357,68 @@ impl GpuState {
             {
                 if let Some(err) = handle_global_shortcuts(
                     ctx,
-                    &mut studio.scene,
-                    &mut studio.history,
-                    &mut studio.camera_3d,
-                    &mut studio.camera_2d,
-                    viewport_logical_size,
-                    &mut requested_mode,
+                    GlobalShortcutContext {
+                        scene: &mut studio.scene,
+                        history: &mut studio.history,
+                        camera_3d: &mut studio.camera_3d,
+                        camera_3d_target: &mut studio.camera_3d_target,
+                        camera_2d: &mut studio.camera_2d,
+                        viewport_logical_size,
+                        requested_mode: &mut requested_mode,
+                    },
                 ) {
                     tracing::error!("{err}");
                     studio.last_error = Some(err);
                 }
             }
-            if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::K))
-                && !modal_blocking_shortcuts
+            if !ctx.wants_keyboard_input()
+                && !other_modals_blocking_shortcuts_toggle
+                && studio.gizmo_drag.is_none()
+                && studio.scene_gadget_drag.is_none()
+                && ctx.input(|i| {
+                    !i.modifiers.command
+                        && !i.modifiers.ctrl
+                        && !i.modifiers.alt
+                        && i.events
+                            .iter()
+                            .any(|e| matches!(e, egui::Event::Text(t) if t == "?"))
+                })
+            {
+                studio.shortcuts_open = !studio.shortcuts_open;
+            }
+            if !ctx.wants_keyboard_input()
+                && ctx.input(|i| i.modifiers.command && !i.modifiers.alt && i.key_pressed(egui::Key::K))
+                && !other_modals_blocking_palette
                 && studio.gizmo_drag.is_none()
                 && studio.scene_gadget_drag.is_none()
             {
                 studio.command_palette.open = !studio.command_palette.open;
+                if !studio.command_palette.open {
+                    studio.command_palette.query.clear();
+                    studio.command_palette.selected_index = 0;
+                }
             }
             if !ctx.wants_keyboard_input()
                 && !modal_blocking_shortcuts
                 && studio.gizmo_drag.is_none()
                 && studio.scene_gadget_drag.is_none()
             {
-                if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::E)) {
+                if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::E)) {
                     studio.export_dialog.open = true;
                 }
-                if ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::S))
+                if ctx.input(|i| i.modifiers.command && i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::S))
                 {
                     top_actions.save_as_project = true;
-                } else if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
+                } else if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::S)) {
                     top_actions.save_project = true;
                 }
-                if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O)) {
+                if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::O)) {
                     top_actions.open_project = true;
                 }
-                if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::I)) {
+                if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::I)) {
                     top_actions.import_mesh = true;
                 }
-                if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::N)) {
+                if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::N)) {
                     top_actions.new_project = true;
                 }
             }
@@ -1238,9 +1437,11 @@ impl GpuState {
             top_actions.open_project |= bar.open_project;
             top_actions.new_project |= bar.new_project;
             top_actions.import_mesh |= bar.import_mesh;
+            top_actions.import_vox |= bar.import_vox;
             top_actions.open_settings |= bar.open_settings;
             top_actions.open_welcome |= bar.open_welcome;
             top_actions.open_about |= bar.open_about;
+            top_actions.open_shortcuts |= bar.open_shortcuts;
             if let Some(mode) = bar.request_mode_switch {
                 requested_mode = Some(mode);
             }
@@ -1252,6 +1453,7 @@ impl GpuState {
                 &studio.camera_3d,
                 &studio.camera_2d,
                 studio.free_view,
+                studio.pan_view,
                 studio.project_files.has_unsaved_changes(studio.scene.revision),
             );
             ui::timeline::show_timeline(ctx, &mut studio.scene, &mut studio.history);
@@ -1262,6 +1464,7 @@ impl GpuState {
                 &mut studio.interaction_tool,
                 &mut studio.free_view,
             ));
+            let prev_uid_before_inspector = studio.scene.scene_uid();
             rig_io.merge(ui::inspector::show_inspector(
                 ctx,
                 &mut studio.scene,
@@ -1269,6 +1472,12 @@ impl GpuState {
                 &mut studio.ai_state,
                 &studio.export_dialog.output_dir,
                 &studio.settings,
+                ui::inspector::InspectorCameraRefs {
+                    camera_3d: &mut studio.camera_3d,
+                    camera_3d_target: &mut studio.camera_3d_target,
+                    showcase_camera: &mut studio.showcase_camera,
+                    showcase_camera_target: &mut studio.showcase_camera_target,
+                },
                 &mut studio.show_transform_gizmo,
                 &mut studio.gizmo_mode,
                 &mut studio.free_view,
@@ -1276,6 +1485,9 @@ impl GpuState {
                 &mut studio.interaction_tool,
                 &mut studio.outliner_rename,
             ));
+            if studio.scene.scene_uid() != prev_uid_before_inspector {
+                studio.sync_after_external_scene_replace();
+            }
             let (vp_size, hv, g_axis, p_ghost) = ui::viewport::show_viewport(
                 ctx,
                 self.viewport_texture_id,
@@ -1296,6 +1508,7 @@ impl GpuState {
                 &mut studio.gadget_visibility,
                 &mut studio.interaction_tool,
                 &mut studio.free_view,
+                &mut studio.pan_view,
                 &mut studio.render_preview,
             );
             desired_viewport = vp_size;
@@ -1334,6 +1547,14 @@ impl GpuState {
                 &mut studio.quick_start,
                 &studio.settings.recent_projects,
             );
+            if top_actions.open_shortcuts && !other_modals_blocking_shortcuts_toggle {
+                studio.shortcuts_open = true;
+            }
+            if studio.shortcuts_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                studio.shortcuts_open = false;
+            } else {
+                ui::shortcuts_dialog::show_shortcuts_dialog(ctx, &mut studio.shortcuts_open);
+            }
             ui::quick_start::show_about_dialog(ctx, &mut studio.about_open);
             ui::command_palette::show_command_palette(
                 ctx,
@@ -1342,6 +1563,7 @@ impl GpuState {
                     scene: &mut studio.scene,
                     history: &mut studio.history,
                     camera_3d: &mut studio.camera_3d,
+                    camera_3d_target: &mut studio.camera_3d_target,
                     camera_2d: &mut studio.camera_2d,
                     viewport_logical_size,
                     export_open: &mut studio.export_dialog.open,
@@ -1649,7 +1871,7 @@ impl GpuState {
                                 studio.camera_3d.target = glam::Vec3::from(target);
                                 studio.camera_3d.yaw = yaw_deg.to_radians();
                                 studio.camera_3d.pitch = pitch_deg.to_radians();
-                                studio.camera_3d.distance = distance;
+                                studio.camera_3d.set_distance(distance);
                             }
                             // Keep current_path = None so Ctrl+S always prompts Save As
                             // and never overwrites the original example file.
@@ -1761,6 +1983,66 @@ impl GpuState {
             Ok(None) => {}
             Err(err) => {
                 studio.export_dialog.status_message = Some(Err(err.into()));
+                ui_dirty_post_ui = true;
+            }
+        }
+        match studio.jobs.sprite_sheet.poll() {
+            Ok(Some(Ok(msg))) => {
+                studio.export_dialog.status_message = Some(Ok(msg));
+                ui_dirty_post_ui = true;
+            }
+            Ok(Some(Err(err))) => {
+                studio.export_dialog.status_message = Some(Err(err));
+                ui_dirty_post_ui = true;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                studio.export_dialog.status_message = Some(Err(err.into()));
+                ui_dirty_post_ui = true;
+            }
+        }
+        match studio.jobs.import_vox.poll() {
+            Ok(Some(Some((_path, res)))) => {
+                match res {
+                    Ok((name, vol, vox_palette)) => {
+                        let mut used_indices = std::collections::BTreeSet::new();
+                        for (_, color) in vol.iter_voxels() {
+                            used_indices.insert(color);
+                        }
+                        let mut cmds = Vec::with_capacity(used_indices.len() + 2);
+                        for idx in used_indices {
+                            if let Some(entry) = vox_palette.get(idx) {
+                                cmds.push(Command::SetPaletteEntry {
+                                    index: idx,
+                                    entry: entry.clone(),
+                                });
+                            }
+                        }
+                        cmds.push(Command::ImportVoxelVolume {
+                            name,
+                            volume: Box::new(vol),
+                        });
+                        cmds.push(Command::SetMode(tessel_core::AppMode::Voxel));
+                        if let Err(err) = studio
+                            .history
+                            .execute(&mut studio.scene, Command::Transaction(cmds))
+                        {
+                            let msg = format!("Import .vox failed: {err}");
+                            tracing::error!("{msg}");
+                            studio.last_error = Some(msg);
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format!("Import .vox failed: {err}");
+                        tracing::error!("{msg}");
+                        studio.last_error = Some(msg);
+                    }
+                }
+                ui_dirty_post_ui = true;
+            }
+            Ok(Some(None)) | Ok(None) => {}
+            Err(err) => {
+                studio.last_error = Some(err.into());
                 ui_dirty_post_ui = true;
             }
         }
@@ -1960,6 +2242,58 @@ impl GpuState {
             }
         }
 
+        if let ui::export_dialog::ExportAction::SpriteSheet(target_path, sheet_opts) =
+            &export_action
+        {
+            if studio.jobs.sprite_sheet.is_busy() {
+                studio.export_dialog.status_message =
+                    Some(Err("A sprite sheet export is already in progress.".into()));
+            } else if let Some(pixel_id) = studio.scene.active_pixel_node() {
+                if let Some(canvas) = studio.scene.pixel_canvases.get(&pixel_id).cloned() {
+                    let palette = studio.scene.palette.clone();
+                    let target = target_path.clone();
+                    let opts = *sheet_opts;
+                    studio.export_dialog.status_message =
+                        Some(Ok("Exporting sprite sheet in background...".into()));
+                    studio.jobs.sprite_sheet.spawn(move || {
+                        let (png, meta) = tessel_io::export_sprite_sheet_bytes_with_options(
+                            &canvas, &palette, opts,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        write_bytes_atomic(&target, &png)?;
+                        Ok(format!(
+                            "Saved {} ({} bytes, {} frames {}x{})",
+                            target.display(),
+                            png.len(),
+                            meta.frames.len(),
+                            meta.sheet_width,
+                            meta.sheet_height
+                        ))
+                    });
+                }
+            }
+        }
+        if let ui::export_dialog::ExportAction::ViewportScreenshot(target_path) = &export_action {
+            match self
+                .viewport_renderer
+                .capture_png_bytes(&self.device, &self.queue)
+                .map_err(|e| format!("Viewport screenshot capture failed: {e}"))
+                .and_then(|png| {
+                    write_bytes_atomic(target_path, &png)?;
+                    Ok(png.len())
+                }) {
+                Ok(bytes) => {
+                    studio.export_dialog.status_message = Some(Ok(format!(
+                        "Saved {} ({} bytes)",
+                        target_path.display(),
+                        bytes
+                    )));
+                }
+                Err(err) => {
+                    studio.export_dialog.status_message = Some(Err(err));
+                }
+            }
+        }
         if let ui::export_dialog::ExportAction::TurntableGif(args) = export_action {
             if studio.jobs.turntable_gif.is_busy() {
                 studio.export_dialog.status_message =
@@ -2004,6 +2338,30 @@ impl GpuState {
         }
         if top_actions.open_about {
             studio.about_open = true;
+        }
+        if top_actions.import_vox {
+            studio.jobs.import_vox.spawn(move || {
+                let path = rfd::FileDialog::new()
+                    .add_filter("MagicaVoxel (.vox)", &["vox"])
+                    .pick_file()?;
+                let res = (|| -> Result<(String, tessel_core::VoxelVolume, tessel_core::Palette), String> {
+                    let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+                    if meta.len() > 64 * 1024 * 1024 {
+                        return Err("VOX file exceeds 64 MiB safety limit".into());
+                    }
+                    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                    let (vol, palette) =
+                        tessel_io::import_vox_bytes(&bytes).map_err(|e| e.to_string())?;
+                    let name = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Imported Voxel")
+                        .to_string();
+                    Ok((name, vol, palette))
+                })();
+                Some((path, res))
+            });
         }
         if top_actions.import_mesh {
             let active_color = studio.scene.active_color;
@@ -2493,7 +2851,13 @@ impl ApplicationHandler for TesselApp {
                 );
                 ui::viewport::cancel_scene_gadget_drag(
                     &mut self.studio.scene,
+                    &mut self.studio.showcase_camera,
                     &mut self.studio.scene_gadget_drag,
+                );
+                ui::flush_debounced_commands(
+                    &gpu.egui_ctx,
+                    &mut self.studio.history,
+                    &mut self.studio.scene,
                 );
                 if had_drag {
                     gpu.window.request_redraw();
@@ -2593,14 +2957,17 @@ mod tests {
 
     #[test]
     fn camera_tools_drive_viewport_state() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
         let mut cam = OrbitCamera::new();
-        let mut scene_cam = default_showcase_camera();
+        let mut scene_cam = OrbitCamera::default_showcase();
         assert!((cam.distance - 9.0).abs() < 1e-6);
 
         // Absolute zoom + readback.
         let res = handle_camera_tool_call(
             "camera_zoom",
             &serde_json::json!({ "distance": 3.0 }),
+            &scene,
             &mut cam,
             &mut scene_cam,
         )
@@ -2611,6 +2978,7 @@ mod tests {
         handle_camera_tool_call(
             "camera_zoom",
             &serde_json::json!({ "factor": 0.5 }),
+            &scene,
             &mut cam,
             &mut scene_cam,
         )
@@ -2621,6 +2989,7 @@ mod tests {
         handle_camera_tool_call(
             "camera_look_at",
             &serde_json::json!({ "target": [1.0, 0.5, -2.0] }),
+            &scene,
             &mut cam,
             &mut scene_cam,
         )
@@ -2630,6 +2999,7 @@ mod tests {
         handle_camera_tool_call(
             "camera_orbit",
             &serde_json::json!({ "dx": 40.0, "dy": -15.0 }),
+            &scene,
             &mut cam,
             &mut scene_cam,
         )
@@ -2640,6 +3010,7 @@ mod tests {
         handle_camera_tool_call(
             "camera_pan",
             &serde_json::json!({ "dx": 30.0, "dy": 10.0 }),
+            &scene,
             &mut cam,
             &mut scene_cam,
         )
@@ -2650,6 +3021,7 @@ mod tests {
         handle_camera_tool_call(
             "camera_preset",
             &serde_json::json!({ "name": "front" }),
+            &scene,
             &mut cam,
             &mut scene_cam,
         )
@@ -2658,13 +3030,14 @@ mod tests {
         handle_camera_tool_call(
             "camera_reset",
             &serde_json::json!({}),
+            &scene,
             &mut cam,
             &mut scene_cam,
         )
         .unwrap();
         assert!((cam.distance - 9.0).abs() < 1e-6);
 
-        // Scene/projector camera routing + camera_set_pose.
+        // Scene/projector camera routing + camera_set_pose + fov_deg.
         let pose_res = handle_camera_tool_call(
             "camera_set_pose",
             &serde_json::json!({
@@ -2672,8 +3045,10 @@ mod tests {
                 "target": [0.0, 1.2, 0.0],
                 "yaw_deg": 90.0,
                 "pitch_deg": 20.0,
-                "distance": 5.0
+                "distance": 5.0,
+                "fov_deg": 65.0
             }),
+            &scene,
             &mut cam,
             &mut scene_cam,
         )
@@ -2681,8 +3056,44 @@ mod tests {
         assert_eq!(pose_res["target_camera"], "scene");
         assert!((scene_cam.yaw - 90.0_f32.to_radians()).abs() < 1e-5);
         assert!((scene_cam.distance - 5.0).abs() < 1e-5);
+        assert!((scene_cam.fov_y_radians.to_degrees() - 65.0).abs() < 1e-3);
         // Viewport camera remained untouched.
         assert!((cam.distance - 9.0).abs() < 1e-6);
+
+        // camera_focus frames an off-center object.
+        history
+            .execute(
+                &mut scene,
+                Command::CreatePrimitiveMesh {
+                    name: "OffCenter".into(),
+                    kind: tessel_core::PrimitiveKind::Cube,
+                    size: 4.0,
+                    material: tessel_core::PaletteIndex::new(1).unwrap(),
+                },
+            )
+            .unwrap();
+        let nid = scene.selected_node.unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::SetNodeTransform {
+                    node_id: nid,
+                    transform: tessel_core::Transform {
+                        translation: glam::Vec3::new(30.0, 2.0, -20.0),
+                        ..Default::default()
+                    },
+                },
+            )
+            .unwrap();
+        handle_camera_tool_call(
+            "camera_focus",
+            &serde_json::json!({}),
+            &scene,
+            &mut cam,
+            &mut scene_cam,
+        )
+        .unwrap();
+        assert!((cam.target - glam::Vec3::new(30.0, 4.0, -20.0)).length() < 1.0);
     }
 
     #[test]
@@ -2717,9 +3128,54 @@ mod tests {
     }
 
     #[test]
-    fn camera_tools_reject_bad_input() {
+    fn q1_large_distance_smooth_step_and_zoom_converge_without_spin() {
+        // Verify smooth_step_camera terminates cleanly at MAX_CAMERA_DISTANCE and large target.
+        let mut cur = OrbitCamera::new();
+        let mut goal = OrbitCamera::new();
+        goal.target = glam::Vec3::new(600.0, 0.0, -600.0);
+        goal.set_distance(tessel_render::MAX_CAMERA_DISTANCE);
+        let mut steps = 0usize;
+        while smooth_step_camera(&mut cur, goal, 0.016) && steps < 500 {
+            steps += 1;
+        }
+        assert!(
+            steps < 500,
+            "smooth_step_camera must converge without ULP spin at distance=1000"
+        );
+        assert!((cur.distance - tessel_render::MAX_CAMERA_DISTANCE).abs() < 1e-4);
+        assert!((cur.target - goal.target).length() < 1e-3);
+
+        // Verify camera_zoom absolute distance jumps cleanly across full [0.25, 1000.0] range.
+        let scene = SceneState::new();
         let mut cam = OrbitCamera::new();
-        let mut scene_cam = default_showcase_camera();
+        let mut scene_cam = OrbitCamera::default_showcase();
+        cam.set_distance(tessel_render::MIN_CAMERA_DISTANCE);
+        handle_camera_tool_call(
+            "camera_zoom",
+            &serde_json::json!({ "distance": 1000.0 }),
+            &scene,
+            &mut cam,
+            &mut scene_cam,
+        )
+        .unwrap();
+        assert!((cam.distance - 1000.0).abs() < 1e-4);
+
+        handle_camera_tool_call(
+            "camera_zoom",
+            &serde_json::json!({ "distance": 0.25 }),
+            &scene,
+            &mut cam,
+            &mut scene_cam,
+        )
+        .unwrap();
+        assert!((cam.distance - 0.25).abs() < 1e-4);
+    }
+
+    #[test]
+    fn camera_tools_reject_bad_input() {
+        let scene = SceneState::new();
+        let mut cam = OrbitCamera::new();
+        let mut scene_cam = OrbitCamera::default_showcase();
         for (name, v) in [
             ("camera_zoom", serde_json::json!({})),
             ("camera_zoom", serde_json::json!({ "factor": -1.0 })),
@@ -2736,16 +3192,71 @@ mod tests {
             ("camera_preset", serde_json::json!({})),
             ("camera_set_pose", serde_json::json!({})),
             ("camera_set_pose", serde_json::json!({ "distance": 0.0 })),
+            ("camera_set_pose", serde_json::json!({ "telephoto": "yes" })),
+            ("camera_set_pose", serde_json::json!({ "orthographic": 1 })),
+            ("camera_set_pose", serde_json::json!({ "fov_deg": 5.0 })),
+            ("camera_set_pose", serde_json::json!({ "fov_deg": 150.0 })),
+            (
+                "camera_set_pose",
+                serde_json::json!({ "target": [1.0, 2.0, 3.0], "fov_deg": 5.0 }),
+            ),
             ("camera_get", serde_json::json!({ "camera": "invalid" })),
+            ("camera_get", serde_json::json!({ "camera": 123 })),
+            ("camera_get", serde_json::json!({ "camera": true })),
             ("camera_nope", serde_json::json!({})),
         ] {
             assert!(
-                handle_camera_tool_call(name, &v, &mut cam, &mut scene_cam).is_err(),
+                handle_camera_tool_call(name, &v, &scene, &mut cam, &mut scene_cam).is_err(),
                 "{name} should be rejected"
             );
         }
-        // Failed calls leave the camera untouched.
+        // Failed calls (including partial failures) leave the camera untouched.
         assert!((cam.distance - 9.0).abs() < 1e-6);
+        assert_eq!(cam.target, glam::Vec3::new(0.0, 0.8, 0.0));
+
+        // Null optional fields in camera_set_pose are ignored cleanly; fov_deg overrides telephoto.
+        handle_camera_tool_call(
+            "camera_set_pose",
+            &serde_json::json!({
+                "target": null,
+                "yaw_deg": null,
+                "distance": null,
+                "telephoto": true,
+                "fov_deg": 75.0
+            }),
+            &scene,
+            &mut cam,
+            &mut scene_cam,
+        )
+        .unwrap();
+        assert!((cam.fov_y_radians.to_degrees() - 75.0).abs() < 1e-3);
+
+        // camera_focus on an empty scene resets "scene" camera to OrbitCamera::default_showcase().
+        scene_cam.set_distance(50.0);
+        handle_camera_tool_call(
+            "camera_focus",
+            &serde_json::json!({ "camera": "scene" }),
+            &scene,
+            &mut cam,
+            &mut scene_cam,
+        )
+        .unwrap();
+        let def_sc = OrbitCamera::default_showcase();
+        assert!((scene_cam.distance - def_sc.distance).abs() < 1e-5);
+        assert!((scene_cam.yaw - def_sc.yaw).abs() < 1e-5);
+    }
+
+    #[test]
+    fn external_scene_replace_clears_project_path_and_bumps_generation() {
+        let mut studio = StudioState::default();
+        studio.project_files.current_path = Some(std::path::PathBuf::from("hero.tessel"));
+        studio.camera_3d_target = Some(OrbitCamera::new());
+        let prev_gen = studio.scene_generation;
+        studio.scene = SceneState::new();
+        studio.sync_after_external_scene_replace();
+        assert!(studio.project_files.current_path.is_none());
+        assert_eq!(studio.scene_generation, prev_gen.wrapping_add(1));
+        assert!(studio.camera_3d_target.is_none());
     }
 
     #[test]

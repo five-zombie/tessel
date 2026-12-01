@@ -20,6 +20,8 @@ pub struct VertexSkinWeights {
 #[derive(Debug, Clone)]
 pub struct AutoSkinSolver {
     scale: f32,
+    /// Maps exported vertex coordinates back into original Y-Up unshifted weight-evaluation space.
+    inv_weight_xform: Mat4,
     node_rigid_joint: BTreeMap<NodeId, u16>,
     node_allowed_joints: BTreeMap<NodeId, Vec<u16>>,
     segments: Vec<(Vec3, Vec3)>,
@@ -35,41 +37,83 @@ impl AutoSkinSolver {
     /// Returns `None` when the rig has no bones or when zero bones have `deform == true`
     /// and no valid rigid bindings exist on rigged nodes.
     pub fn from_rig(rig: &CharacterRig, scale: f32) -> Option<Self> {
-        if rig.bones.is_empty() {
+        Self::from_rig_with_export_space(rig, rig, scale, Mat4::IDENTITY)
+    }
+
+    /// Builds a skinning solver whose capsule segments & lateral symmetry evaluate in `weight_rig`'s
+    /// original Y-Up unshifted space (using `inv_weight_xform` to map exported vertices back), while
+    /// `inverse_bind_matrices` are computed from `export_rig` in the final exported coordinate space.
+    pub fn from_rig_with_export_space(
+        weight_rig: &CharacterRig,
+        export_rig: &CharacterRig,
+        scale: f32,
+        inv_weight_xform: Mat4,
+    ) -> Option<Self> {
+        if export_rig.bones.is_empty() || weight_rig.bones.len() != export_rig.bones.len() {
             return None;
         }
-        let has_deform_bone = rig.bones.iter().any(|b| b.deform);
-        let has_valid_binding = rig
-            .bindings
-            .iter()
-            .any(|b| rig.should_skin_node(b.node_id) && rig.bone(b.bone_id).is_some());
+        let has_deform_bone = export_rig.bones.iter().any(|b| b.deform);
+        let has_valid_binding = export_rig.bindings.iter().any(|b| {
+            export_rig.should_skin_node(b.node_id) && export_rig.bone(b.bone_id).is_some()
+        });
         if !has_deform_bone && !has_valid_binding {
             return None;
         }
         let s = scale.max(1e-6);
 
-        let mut world_rest: BTreeMap<BoneId, Mat4> = BTreeMap::new();
-        let mut bone_index_by_id: BTreeMap<BoneId, u16> = BTreeMap::new();
-        for (idx, bone) in rig.bones.iter().enumerate() {
-            let Ok(joint) = u16::try_from(idx) else {
-                break;
+        let compute_world_rest =
+            |rig: &CharacterRig| -> (BTreeMap<BoneId, Mat4>, BTreeMap<BoneId, u16>) {
+                let mut local_by_id: BTreeMap<BoneId, (Option<BoneId>, Mat4)> = BTreeMap::new();
+                let mut bone_index_by_id: BTreeMap<BoneId, u16> = BTreeMap::new();
+                for (idx, bone) in rig.bones.iter().enumerate() {
+                    let Ok(joint) = u16::try_from(idx) else {
+                        break;
+                    };
+                    bone_index_by_id.insert(bone.id, joint);
+                    let local = Mat4::from_scale_rotation_translation(
+                        bone.rest_local.scale,
+                        bone.rest_local.rotation,
+                        bone.rest_local.translation * s,
+                    );
+                    local_by_id.insert(bone.id, (bone.parent, local));
+                }
+                // Resolve world rest matrices regardless of parent/child ordering in `rig.bones`.
+                let mut world_rest: BTreeMap<BoneId, Mat4> = BTreeMap::new();
+                for bone in &rig.bones {
+                    if !bone_index_by_id.contains_key(&bone.id) || world_rest.contains_key(&bone.id)
+                    {
+                        continue;
+                    }
+                    let mut chain = Vec::new();
+                    let mut curr = Some(bone.id);
+                    let mut hops = 0usize;
+                    while let Some(id) = curr {
+                        if hops >= 64 || world_rest.contains_key(&id) || chain.contains(&id) {
+                            break;
+                        }
+                        chain.push(id);
+                        curr = local_by_id.get(&id).and_then(|(p, _)| *p);
+                        hops += 1;
+                    }
+                    for &id in chain.iter().rev() {
+                        if let Some(&(parent_id, local)) = local_by_id.get(&id) {
+                            let mat = match parent_id.and_then(|pid| world_rest.get(&pid)) {
+                                Some(&parent_mat) => parent_mat * local,
+                                None => local,
+                            };
+                            world_rest.insert(id, mat);
+                        }
+                    }
+                }
+                (world_rest, bone_index_by_id)
             };
-            bone_index_by_id.insert(bone.id, joint);
-            let local = Mat4::from_scale_rotation_translation(
-                bone.rest_local.scale,
-                bone.rest_local.rotation,
-                bone.rest_local.translation * s,
-            );
-            let mat = match bone.parent.and_then(|pid| world_rest.get(&pid)) {
-                Some(&parent_mat) => parent_mat * local,
-                None => local,
-            };
-            world_rest.insert(bone.id, mat);
-        }
+
+        let (weight_world_rest, _) = compute_world_rest(weight_rig);
+        let (export_world_rest, bone_index_by_id) = compute_world_rest(export_rig);
 
         let mut children_pos: BTreeMap<BoneId, Vec<Vec3>> = BTreeMap::new();
-        for bone in &rig.bones {
-            if let (Some(pid), Some(mat)) = (bone.parent, world_rest.get(&bone.id)) {
+        for bone in &weight_rig.bones {
+            if let (Some(pid), Some(mat)) = (bone.parent, weight_world_rest.get(&bone.id)) {
                 children_pos
                     .entry(pid)
                     .or_default()
@@ -77,22 +121,25 @@ impl AutoSkinSolver {
             }
         }
 
-        let mut segments = Vec::with_capacity(rig.bones.len());
-        let mut bone_sides = Vec::with_capacity(rig.bones.len());
-        let mut bone_deform = Vec::with_capacity(rig.bones.len());
-        let mut inverse_bind_matrices = Vec::with_capacity(rig.bones.len());
+        let mut segments = Vec::with_capacity(export_rig.bones.len());
+        let mut bone_sides = Vec::with_capacity(export_rig.bones.len());
+        let mut bone_deform = Vec::with_capacity(export_rig.bones.len());
+        let mut inverse_bind_matrices = Vec::with_capacity(export_rig.bones.len());
 
-        for bone in &rig.bones {
-            let Some(&mat) = world_rest.get(&bone.id) else {
+        for bone in &export_rig.bones {
+            let (Some(&w_mat), Some(&e_mat)) = (
+                weight_world_rest.get(&bone.id),
+                export_world_rest.get(&bone.id),
+            ) else {
                 continue;
             };
-            let start = mat.transform_point3(Vec3::ZERO);
+            let start = w_mat.transform_point3(Vec3::ZERO);
             let end = if let Some(kids) = children_pos.get(&bone.id) {
                 let sum = kids.iter().copied().fold(Vec3::ZERO, |acc, p| acc + p);
                 sum / (kids.len() as f32)
             } else if let Some(parent_pos) = bone
                 .parent
-                .and_then(|pid| world_rest.get(&pid))
+                .and_then(|pid| weight_world_rest.get(&pid))
                 .map(|m| m.transform_point3(Vec3::ZERO))
             {
                 let is_whole_leg = bone.name.contains("Leg");
@@ -118,17 +165,17 @@ impl AutoSkinSolver {
             segments.push((start, end));
             bone_sides.push(side);
             bone_deform.push(bone.deform);
-            inverse_bind_matrices.push(mat.inverse().to_cols_array());
+            inverse_bind_matrices.push(e_mat.inverse().to_cols_array());
         }
 
         let mut node_rigid_joint = BTreeMap::new();
-        for binding in &rig.bindings {
+        for binding in &export_rig.bindings {
             if let Some(&joint) = bone_index_by_id.get(&binding.bone_id) {
                 node_rigid_joint.insert(binding.node_id, joint);
             }
         }
         let mut node_allowed_joints = BTreeMap::new();
-        for (&nid, mask) in &rig.node_bone_masks {
+        for (&nid, mask) in &export_rig.node_bone_masks {
             let joints: Vec<u16> = mask
                 .iter()
                 .filter_map(|bid| bone_index_by_id.get(bid).copied())
@@ -140,6 +187,7 @@ impl AutoSkinSolver {
 
         Some(Self {
             scale: s,
+            inv_weight_xform,
             node_rigid_joint,
             node_allowed_joints,
             segments,
@@ -233,6 +281,7 @@ impl AutoSkinSolver {
             };
         }
 
+        let eval_pos = self.inv_weight_xform.transform_point3(world_pos);
         let eps = 0.02 * self.scale;
         let mut top_joints = [0u16; 4];
         let mut top_weights = [0.0f32; 4];
@@ -254,12 +303,12 @@ impl AutoSkinSolver {
             // Prevent cross-side limb bleeding: a vertex clearly on +X ignores -X limb bones and vice versa.
             let side = self.bone_sides.get(idx).copied().unwrap_or(0);
             if side != 0
-                && world_pos.x.abs() > lateral_thresh
-                && (f32::from(side) * world_pos.x) < 0.0
+                && eval_pos.x.abs() > lateral_thresh
+                && (f32::from(side) * eval_pos.x) < 0.0
             {
                 continue;
             }
-            let d = point_to_segment_distance(world_pos, a, b);
+            let d = point_to_segment_distance(eval_pos, a, b);
             let inv = 1.0 / (d + eps);
             let w = inv * inv * inv * inv;
             if w > top_weights[3] {
@@ -293,12 +342,12 @@ impl AutoSkinSolver {
                         let da = self
                             .segments
                             .get(usize::from(a))
-                            .map(|&(sa, sb)| point_to_segment_distance(world_pos, sa, sb))
+                            .map(|&(sa, sb)| point_to_segment_distance(eval_pos, sa, sb))
                             .unwrap_or(f32::INFINITY);
                         let db = self
                             .segments
                             .get(usize::from(b))
-                            .map(|&(sa, sb)| point_to_segment_distance(world_pos, sa, sb))
+                            .map(|&(sa, sb)| point_to_segment_distance(eval_pos, sa, sb))
                             .unwrap_or(f32::INFINITY);
                         da.total_cmp(&db)
                     });

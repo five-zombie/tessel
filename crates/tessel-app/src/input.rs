@@ -60,17 +60,32 @@ pub fn step_pixel_frame(scene: &mut SceneState, history: &mut HistoryStack, delt
         .is_ok()
 }
 
+/// Parameters needed to process global studio keyboard shortcuts.
+pub struct GlobalShortcutContext<'a> {
+    pub scene: &'a mut SceneState,
+    pub history: &'a mut HistoryStack,
+    pub camera_3d: &'a mut OrbitCamera,
+    pub camera_3d_target: &'a mut Option<OrbitCamera>,
+    pub camera_2d: &'a mut PixelCamera2D,
+    pub viewport_logical_size: [f32; 2],
+    pub requested_mode: &'a mut Option<AppMode>,
+}
+
 /// Processes global and contextual studio shortcuts when text inputs do not hold keyboard focus.
 /// Returns a user-facing error message if a command or history operation fails.
 pub fn handle_global_shortcuts(
     ctx: &egui::Context,
-    scene: &mut SceneState,
-    history: &mut HistoryStack,
-    camera_3d: &mut OrbitCamera,
-    camera_2d: &mut PixelCamera2D,
-    viewport_logical_size: [f32; 2],
-    requested_mode: &mut Option<AppMode>,
+    g: GlobalShortcutContext<'_>,
 ) -> Option<String> {
+    let GlobalShortcutContext {
+        scene,
+        history,
+        camera_3d,
+        camera_3d_target,
+        camera_2d,
+        viewport_logical_size,
+        requested_mode,
+    } = g;
     if ctx.wants_keyboard_input() {
         return None;
     }
@@ -79,6 +94,7 @@ pub fn handle_global_shortcuts(
         undo,
         redo,
         duplicate,
+        focus_cam,
         reset_cam,
         delete_selected,
         mode_switch,
@@ -95,19 +111,23 @@ pub fn handle_global_shortcuts(
     ) = ctx.input(|i| {
         let cmd = i.modifiers.command;
         let shift = i.modifiers.shift;
+        let alt = i.modifiers.alt;
+        let plain = !cmd && !alt && !i.modifiers.ctrl && !shift;
 
-        let undo = cmd && !shift && i.key_pressed(egui::Key::Z);
-        let redo =
-            (cmd && shift && i.key_pressed(egui::Key::Z)) || (cmd && i.key_pressed(egui::Key::Y));
-        let duplicate = cmd && !shift && i.key_pressed(egui::Key::D);
-        let reset_cam = !cmd && i.key_pressed(egui::Key::F);
-        let delete_selected = !cmd && i.key_pressed(egui::Key::Delete);
-        let play_toggle = !cmd && i.key_pressed(egui::Key::Space);
-        let step_prev = !cmd && i.key_pressed(egui::Key::ArrowLeft);
-        let step_next = !cmd && i.key_pressed(egui::Key::ArrowRight);
-        let rewind_home = !cmd && i.key_pressed(egui::Key::Home);
+        let undo = cmd && !shift && !alt && i.key_pressed(egui::Key::Z);
+        let redo = cmd
+            && !alt
+            && ((shift && i.key_pressed(egui::Key::Z)) || (!shift && i.key_pressed(egui::Key::Y)));
+        let duplicate = cmd && !shift && !alt && i.key_pressed(egui::Key::D);
+        let focus_cam = plain && i.key_pressed(egui::Key::F);
+        let reset_cam = !cmd && !alt && !i.modifiers.ctrl && shift && i.key_pressed(egui::Key::F);
+        let delete_selected = plain && i.key_pressed(egui::Key::Delete);
+        let play_toggle = plain && i.key_pressed(egui::Key::Space);
+        let step_prev = plain && i.key_pressed(egui::Key::ArrowLeft);
+        let step_next = plain && i.key_pressed(egui::Key::ArrowRight);
+        let rewind_home = plain && i.key_pressed(egui::Key::Home);
 
-        let mode = if !cmd {
+        let mode = if plain {
             if i.key_pressed(egui::Key::Num1) {
                 Some(AppMode::Pixel)
             } else if i.key_pressed(egui::Key::Num2) {
@@ -127,6 +147,7 @@ pub fn handle_global_shortcuts(
             undo,
             redo,
             duplicate,
+            focus_cam,
             reset_cam,
             delete_selected,
             mode,
@@ -134,12 +155,12 @@ pub fn handle_global_shortcuts(
             step_prev,
             step_next,
             rewind_home,
-            !cmd && i.key_pressed(egui::Key::B),
-            !cmd && i.key_pressed(egui::Key::E),
-            !cmd && i.key_pressed(egui::Key::G),
-            !cmd && i.key_pressed(egui::Key::I),
-            !cmd && i.key_pressed(egui::Key::X),
-            !cmd && i.key_pressed(egui::Key::Y),
+            plain && i.key_pressed(egui::Key::B),
+            plain && i.key_pressed(egui::Key::E),
+            plain && i.key_pressed(egui::Key::G),
+            plain && i.key_pressed(egui::Key::I),
+            plain && i.key_pressed(egui::Key::X),
+            plain && i.key_pressed(egui::Key::Y),
         )
     });
 
@@ -183,10 +204,19 @@ pub fn handle_global_shortcuts(
         }
     }
 
-    if reset_cam {
+    if focus_cam {
         match scene.active_mode {
             AppMode::Pixel => camera_2d.fit_active_canvas(viewport_logical_size, scene),
-            _ => camera_3d.reset(),
+            _ => {
+                let mut goal = *camera_3d;
+                crate::ui::viewport::focus_camera_on_selection_or_scene(scene, &mut goal);
+                *camera_3d_target = Some(goal);
+            }
+        }
+    } else if reset_cam {
+        match scene.active_mode {
+            AppMode::Pixel => camera_2d.fit_active_canvas(viewport_logical_size, scene),
+            _ => *camera_3d_target = Some(OrbitCamera::new()),
         }
     }
 
@@ -194,7 +224,9 @@ pub fn handle_global_shortcuts(
         AppMode::Character => {
             if play_toggle {
                 if let Some(rig) = scene.character_rig.as_mut() {
-                    rig.playing = !rig.playing;
+                    if !rig.animations.is_empty() {
+                        rig.playing = !rig.playing;
+                    }
                 }
             }
             if step_prev {
@@ -239,7 +271,26 @@ pub fn handle_global_shortcuts(
                 scene.toggle_pixel_symmetry_y();
             }
         }
-        AppMode::Voxel | AppMode::LowPoly => {}
+        AppMode::Voxel | AppMode::LowPoly => {
+            let has_clips = scene
+                .character_rig
+                .as_ref()
+                .is_some_and(|r| !r.animations.is_empty());
+            if has_clips {
+                if play_toggle {
+                    if let Some(rig) = scene.character_rig.as_mut() {
+                        rig.playing = !rig.playing;
+                    }
+                }
+                if step_prev {
+                    step_character_frame(scene, -1);
+                } else if step_next {
+                    step_character_frame(scene, 1);
+                } else if rewind_home {
+                    rewind_character(scene);
+                }
+            }
+        }
     }
 
     last_err
@@ -294,5 +345,136 @@ mod tests {
 
         assert!(step_pixel_frame(&mut scene, &mut history, -1));
         assert_eq!(scene.pixel_canvases[&node_id].active_frame, 1);
+    }
+
+    #[test]
+    fn focus_f_and_reset_shift_f_respect_modifiers() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        history
+            .execute(
+                &mut scene,
+                Command::CreatePrimitiveMesh {
+                    name: "OffCenter".into(),
+                    kind: tessel_core::PrimitiveKind::Cube,
+                    size: 2.0,
+                    material: tessel_core::PaletteIndex::new(1).unwrap(),
+                },
+            )
+            .unwrap();
+        let nid = scene.selected_node.unwrap();
+        let tx = tessel_core::Transform {
+            translation: glam::Vec3::new(20.0, 0.0, 10.0),
+            ..Default::default()
+        };
+        history
+            .execute(
+                &mut scene,
+                Command::SetNodeTransform {
+                    node_id: nid,
+                    transform: tx,
+                },
+            )
+            .unwrap();
+        scene.active_mode = AppMode::LowPoly;
+
+        let ctx = egui::Context::default();
+        let mut cam3d = OrbitCamera::new();
+        let mut cam2d = PixelCamera2D::new();
+
+        // Alt+F must NOT trigger focus.
+        let mut cam_target = None;
+        let mut req_mode = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                modifiers: egui::Modifiers::ALT,
+                events: vec![egui::Event::Key {
+                    key: egui::Key::F,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::ALT,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                handle_global_shortcuts(
+                    ctx,
+                    GlobalShortcutContext {
+                        scene: &mut scene,
+                        history: &mut history,
+                        camera_3d: &mut cam3d,
+                        camera_3d_target: &mut cam_target,
+                        camera_2d: &mut cam2d,
+                        viewport_logical_size: [800.0, 600.0],
+                        requested_mode: &mut req_mode,
+                    },
+                );
+            },
+        );
+        assert!(cam_target.is_none());
+
+        // Plain F focuses on the off-center object.
+        let _ = ctx.run(
+            egui::RawInput {
+                modifiers: egui::Modifiers::NONE,
+                events: vec![egui::Event::Key {
+                    key: egui::Key::F,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                handle_global_shortcuts(
+                    ctx,
+                    GlobalShortcutContext {
+                        scene: &mut scene,
+                        history: &mut history,
+                        camera_3d: &mut cam3d,
+                        camera_3d_target: &mut cam_target,
+                        camera_2d: &mut cam2d,
+                        viewport_logical_size: [800.0, 600.0],
+                        requested_mode: &mut req_mode,
+                    },
+                );
+            },
+        );
+        let focused = cam_target.expect("F should populate camera_3d_target");
+        assert!((focused.target.x - 20.0).abs() < 0.1);
+
+        // Shift+F resets back to default origin.
+        let mut reset_target = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                modifiers: egui::Modifiers::SHIFT,
+                events: vec![egui::Event::Key {
+                    key: egui::Key::F,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::SHIFT,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                handle_global_shortcuts(
+                    ctx,
+                    GlobalShortcutContext {
+                        scene: &mut scene,
+                        history: &mut history,
+                        camera_3d: &mut cam3d,
+                        camera_3d_target: &mut reset_target,
+                        camera_2d: &mut cam2d,
+                        viewport_logical_size: [800.0, 600.0],
+                        requested_mode: &mut req_mode,
+                    },
+                );
+            },
+        );
+        let reset = reset_target.expect("Shift+F should populate camera_3d_target");
+        assert!((reset.target - OrbitCamera::new().target).length() < 1e-5);
     }
 }

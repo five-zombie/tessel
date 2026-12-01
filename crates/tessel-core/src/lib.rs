@@ -11,16 +11,17 @@ pub use character::{
     apply_foot_roll, apply_stick_gizmo_pose, assign_bone_grid_mask, bake_cloth_grid_animation,
     bake_spring_bones, bone_longitudinal_axis, create_bone_grid, evaluate_rig_constraints,
     find_mirror_bone, mirror_rig_pose, prune_and_normalize_weights, retarget_clip_from_mixamo,
-    snap_angle_deg, solve_chain_ik, solve_for_rig, solve_two_bone_ik, swap_rig_pose_lr,
-    AnimationClip, AnimationEventKey, AutoSkinSolver, Bone, BoneChannel, BoneColliderMeta,
-    BoneConstraint, BoneGridResult, BoneGridSpec, BoneGroup, BoneId, CharacterRig,
-    ClipGroundingRequest, ClipLayer, ClothWindParams, ContactChain, GroundingOptions, Keyframe,
+    safe_decompose_trs, safe_matrix_rotation, safe_quat_normalize, snap_angle_deg, solve_chain_ik,
+    solve_chain_ik_with_pole, solve_for_rig, solve_two_bone_ik, swap_rig_pose_lr, AnimationClip,
+    AnimationEventKey, AutoSkinSolver, Bone, BoneChannel, BoneColliderMeta, BoneConstraint,
+    BoneGridResult, BoneGridSpec, BoneGroup, BoneId, CharacterRig, ClipGroundingRequest, ClipLayer,
+    ClipLayerBlendMode, ClothWindParams, ContactChain, GroundingOptions, Keyframe,
     KeyframeInterpolation, MorphWeightKey, MorphWeightTrack, NodeTransformTrack, ParentSwitchKey,
     ParentSwitchTrack, RigSocket, SampledBonePose, SkinBinding, SkinnedBoundsCache, StickGizmoMode,
     StickGizmoParams, StickGizmoSettings, SurfaceHit, SurfaceSource, SurfaceTarget,
     VertexSkinWeights, VisibilityKey, VisibilityTrack, MIXAMO_TO_TESSEL_MAP,
 };
-pub use command::{Command, HistoryStack, UndoDelta};
+pub use command::{Command, HistoryStack, PropertyPatch, UndoDelta};
 pub use error::CoreError;
 pub use mesh::{
     apply_primitive_anchor, apply_sculpt_stroke, bake_mesh_maps, bake_vertex_animation_texture,
@@ -29,23 +30,25 @@ pub use mesh::{
     evaluate_modifier_stack, extract_rgba_silhouette_and_palette, generate_ribbon_mesh,
     generate_smart_material_texture, normalize_texel_density, pack_orm_texture, paint_mesh_spot_3d,
     preflight_check_scene, sample_trajectory_points, sample_vat_position, unwrap_with_uv_seams,
-    validate_mesh_topology, AlphaMode, BakeMapKind, BakeParams, BakedMaps, CollisionHull, Face,
-    FaceId, ImageSilhouettePalette, LowPolyMesh, MeshBvh, MeshMaterial, MeshModifier,
-    MeshPaintLayer, MeshTexture, MorphTarget, NprTextureSlot, PaintSpot3DParams, PreflightIssue,
-    PreflightReport, PreflightSeverity, PrimitiveAnchor, PrimitiveKind, ProxyCage, RibbonParams,
-    SculptBrushKind, SculptStrokeParams, SmartMaterialOutput, SmartMaterialParams, TerrainParams,
-    TexelDensityReport, TopologyReport, TriVertex, TriangulatedMesh, VatBakeParams, VatBakeResult,
-    VatMetadata, VertexId, DEFAULT_MESH_TEX_SIZE,
+    validate_mesh_topology, with_mesh_tex_decode_budget, AlphaMode, BakeMapKind, BakeParams,
+    BakedMaps, CollisionHull, Face, FaceId, ImageSilhouettePalette, LowPolyMesh, MeshBvh,
+    MeshMaterial, MeshModifier, MeshPaintLayer, MeshTexture, MorphTarget, NprTextureSlot,
+    PaintSpot3DParams, PreflightIssue, PreflightReport, PreflightSeverity, PrimitiveAnchor,
+    PrimitiveKind, ProxyCage, RibbonParams, SculptBrushKind, SculptFalloff, SculptStrokeParams,
+    SmartMaterialOutput, SmartMaterialParams, TerrainParams, TexelDensityReport, TopologyReport,
+    TriVertex, TriangulatedMesh, VatBakeParams, VatBakeResult, VatMetadata, VertexId,
+    DEFAULT_MESH_TEX_SIZE, MAX_MESH_TEX_SIZE,
 };
 pub use palette::{Palette, PaletteEntry, PaletteIndex, Rgba8};
 pub use pixel::{
-    FrameIndex, LayerId, PixelCanvas, PixelCoord, PixelEdit, PixelFrame, PixelLayer, PixelTool,
-    Symmetry2D, MAX_PIXEL_CANVAS_DIM,
+    FrameIndex, LayerId, OnionSkinSettings, PixelCanvas, PixelCoord, PixelEdit, PixelFrame,
+    PixelLayer, PixelTool, Symmetry2D, MAX_PIXEL_CANVAS_DIM,
 };
 pub use scene::{
-    validate_node_name, AppMode, CameraBookmark, LookDevPreset, NodeId, NodeKind, NprLookParams,
-    PostProcessSettings, ReferenceImagePlane, SceneNode, SceneState, Transform,
-    ViewportShadingMode, MAX_NODE_NAME_LEN,
+    validate_node_name, AppMode, CameraBookmark, EnvironmentSettings, LightingSettings,
+    LookDevPreset, NodeId, NodeKind, NprLookParams, PostProcessSettings, ReferenceImagePlane,
+    SceneNode, SceneState, SumieSettings, Transform, ViewportShadingMode, MAX_NODE_HIERARCHY_DEPTH,
+    MAX_NODE_NAME_LEN,
 };
 pub use voxel::{
     greedy_mesh_volume, greedy_mesh_volume_split, ChunkCoord, SplitVoxelMeshOutput, Symmetry3D,

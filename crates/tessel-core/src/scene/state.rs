@@ -10,6 +10,9 @@ use crate::voxel::{Symmetry3D, VoxelTool, VoxelVolume};
 
 use super::nano::{AppMode, NodeId, NodeKind, Transform};
 
+/// Maximum supported parent-child nesting depth for scene nodes.
+pub const MAX_NODE_HIERARCHY_DEPTH: usize = 64;
+
 /// Look-Dev viewport environment lighting preset (`v5.9`, preview-only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,6 +71,9 @@ fn default_bloom_threshold() -> f32 {
 fn default_bloom_intensity() -> f32 {
     0.35
 }
+fn default_bloom_radius() -> f32 {
+    1.0
+}
 fn default_exposure() -> f32 {
     1.0
 }
@@ -84,7 +90,7 @@ fn default_fog_height_falloff() -> f32 {
     0.25
 }
 
-/// Cinematic HDR post-processing & forward atmospheric fog settings (`H1`).
+/// Cinematic HDR post-processing & forward atmospheric fog settings (`H1`, extended in `S3`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PostProcessSettings {
     #[serde(default)]
@@ -93,6 +99,10 @@ pub struct PostProcessSettings {
     pub bloom_threshold: f32,
     #[serde(default = "default_bloom_intensity")]
     pub bloom_intensity: f32,
+    #[serde(default = "default_bloom_radius")]
+    pub bloom_radius: f32,
+    #[serde(default)]
+    pub allow_post_process_in_npr: bool,
     #[serde(default = "default_exposure")]
     pub exposure: f32,
     #[serde(default = "default_pp_true")]
@@ -115,6 +125,8 @@ impl Default for PostProcessSettings {
             bloom_enabled: false,
             bloom_threshold: default_bloom_threshold(),
             bloom_intensity: default_bloom_intensity(),
+            bloom_radius: default_bloom_radius(),
+            allow_post_process_in_npr: false,
             exposure: default_exposure(),
             aces_enabled: true,
             fog_enabled: false,
@@ -131,6 +143,7 @@ impl PostProcessSettings {
     pub fn validated(self) -> Result<Self, crate::error::CoreError> {
         if !self.bloom_threshold.is_finite()
             || !self.bloom_intensity.is_finite()
+            || !self.bloom_radius.is_finite()
             || !self.exposure.is_finite()
             || self.fog_color.iter().any(|c| !c.is_finite())
             || !self.fog_density.is_finite()
@@ -143,6 +156,8 @@ impl PostProcessSettings {
             bloom_enabled: self.bloom_enabled,
             bloom_threshold: self.bloom_threshold.clamp(0.0, 10.0),
             bloom_intensity: self.bloom_intensity.clamp(0.0, 4.0),
+            bloom_radius: self.bloom_radius.clamp(0.25, 4.0),
+            allow_post_process_in_npr: self.allow_post_process_in_npr,
             exposure: self.exposure.clamp(0.05, 8.0),
             aces_enabled: self.aces_enabled,
             fog_enabled: self.fog_enabled,
@@ -152,8 +167,342 @@ impl PostProcessSettings {
                 self.fog_color[2].clamp(0.0, 1.0),
             ],
             fog_density: self.fog_density.clamp(0.0, 1.0),
-            fog_start: self.fog_start.clamp(0.0, 500.0),
+            fog_start: self.fog_start.clamp(0.0, 5000.0),
             fog_height_falloff: self.fog_height_falloff.clamp(0.0, 5.0),
+        })
+    }
+}
+
+fn default_sumie_outline_width() -> f32 {
+    0.014
+}
+fn default_sumie_paper_grain() -> f32 {
+    0.06
+}
+fn default_sumie_ink_rim() -> f32 {
+    0.45
+}
+fn default_sumie_specular() -> f32 {
+    0.22
+}
+fn default_sumie_ink_color() -> [f32; 3] {
+    [0.06, 0.055, 0.07]
+}
+fn default_sumie_band_thresholds() -> [f32; 2] {
+    [0.22, 0.58]
+}
+fn default_sumie_paper_grain_scale() -> f32 {
+    24.0
+}
+fn default_sumie_ink_rim_power() -> f32 {
+    2.8
+}
+fn default_sumie_outline_distance_scale() -> f32 {
+    0.08
+}
+
+/// Customizable NPR Sumi-e ink-wash preview settings (`S1`, extended in `S3`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SumieSettings {
+    #[serde(default = "default_sumie_outline_width")]
+    pub outline_width: f32,
+    #[serde(default = "default_sumie_paper_grain")]
+    pub paper_grain: f32,
+    #[serde(default = "default_sumie_ink_rim")]
+    pub ink_rim_strength: f32,
+    #[serde(default = "default_sumie_specular")]
+    pub specular_strength: f32,
+    #[serde(default = "default_sumie_ink_color")]
+    pub ink_color: [f32; 3],
+    #[serde(default = "default_sumie_band_thresholds")]
+    pub band_thresholds: [f32; 2],
+    #[serde(default = "default_sumie_paper_grain_scale")]
+    pub paper_grain_scale: f32,
+    #[serde(default = "default_sumie_ink_rim_power")]
+    pub ink_rim_power: f32,
+    #[serde(default = "default_sumie_outline_distance_scale")]
+    pub outline_distance_scale: f32,
+}
+
+impl Default for SumieSettings {
+    fn default() -> Self {
+        Self {
+            outline_width: default_sumie_outline_width(),
+            paper_grain: default_sumie_paper_grain(),
+            ink_rim_strength: default_sumie_ink_rim(),
+            specular_strength: default_sumie_specular(),
+            ink_color: default_sumie_ink_color(),
+            band_thresholds: default_sumie_band_thresholds(),
+            paper_grain_scale: default_sumie_paper_grain_scale(),
+            ink_rim_power: default_sumie_ink_rim_power(),
+            outline_distance_scale: default_sumie_outline_distance_scale(),
+        }
+    }
+}
+
+impl SumieSettings {
+    /// Validates finite values and clamps all fields to safe rendering bounds.
+    pub fn validated(self) -> Result<Self, crate::error::CoreError> {
+        if !self.outline_width.is_finite()
+            || !self.paper_grain.is_finite()
+            || !self.ink_rim_strength.is_finite()
+            || !self.specular_strength.is_finite()
+            || self.ink_color.iter().any(|c| !c.is_finite())
+            || self.band_thresholds.iter().any(|t| !t.is_finite())
+            || !self.paper_grain_scale.is_finite()
+            || !self.ink_rim_power.is_finite()
+            || !self.outline_distance_scale.is_finite()
+        {
+            return Err(crate::error::CoreError::OutOfBounds);
+        }
+        let band_lo = self.band_thresholds[0].clamp(0.0, 1.0);
+        let band_hi = self.band_thresholds[1].clamp(band_lo, 1.0);
+        Ok(Self {
+            outline_width: self.outline_width.clamp(0.0, 0.06),
+            paper_grain: self.paper_grain.clamp(0.0, 0.25),
+            ink_rim_strength: self.ink_rim_strength.clamp(0.0, 1.0),
+            specular_strength: self.specular_strength.clamp(0.0, 0.6),
+            ink_color: [
+                self.ink_color[0].clamp(0.0, 1.0),
+                self.ink_color[1].clamp(0.0, 1.0),
+                self.ink_color[2].clamp(0.0, 1.0),
+            ],
+            band_thresholds: [band_lo, band_hi],
+            paper_grain_scale: self.paper_grain_scale.clamp(2.0, 120.0),
+            ink_rim_power: self.ink_rim_power.clamp(0.5, 8.0),
+            outline_distance_scale: self.outline_distance_scale.clamp(0.0, 0.5),
+        })
+    }
+}
+
+fn default_env_true() -> bool {
+    true
+}
+fn default_env_background_color() -> [f32; 3] {
+    [0.0431, 0.0549, 0.0784]
+}
+fn default_env_sky_horizon_color() -> [f32; 3] {
+    [0.05, 0.08, 0.13]
+}
+fn default_env_sky_zenith_color() -> [f32; 3] {
+    [0.45, 0.60, 0.85]
+}
+fn default_env_grid_spacing() -> f32 {
+    1.0
+}
+fn default_env_grid_opacity() -> f32 {
+    1.0
+}
+fn default_env_grid_color() -> [f32; 3] {
+    [0.24, 0.26, 0.31]
+}
+fn default_env_ground_shadow_opacity() -> f32 {
+    0.88
+}
+fn default_env_pedestal_color() -> [f32; 3] {
+    [0.065, 0.075, 0.095]
+}
+
+/// Viewport environment, sky reflection, ground reference grid, and studio ground shadow settings (`S3`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct EnvironmentSettings {
+    /// Viewport background color in sRGB `[r, g, b]` (`0.0..=1.0`, default Dark Studio `#0B0E14`).
+    #[serde(default = "default_env_background_color")]
+    pub background_color: [f32; 3],
+    /// Sky reflection horizon RGB for glass/dielectric Fresnel (`0.0..=1.0`).
+    #[serde(default = "default_env_sky_horizon_color")]
+    pub sky_horizon_color: [f32; 3],
+    /// Sky reflection zenith RGB for glass/dielectric Fresnel (`0.0..=1.0`).
+    #[serde(default = "default_env_sky_zenith_color")]
+    pub sky_zenith_color: [f32; 3],
+    /// Whether the 3D ground reference grid is drawn in edit view.
+    #[serde(default = "default_env_true")]
+    pub show_grid: bool,
+    /// Minor grid spacing in world meters (`0.1..=10.0`, default `1.0`).
+    #[serde(default = "default_env_grid_spacing")]
+    pub grid_spacing: f32,
+    /// Grid line opacity multiplier (`0.0..=1.0`, default `1.0`).
+    #[serde(default = "default_env_grid_opacity")]
+    pub grid_opacity: f32,
+    /// Grid line RGB color (`0.0..=1.0`).
+    #[serde(default = "default_env_grid_color")]
+    pub grid_color: [f32; 3],
+    /// Whether the soft studio ground shadow & pedestal pool is drawn.
+    #[serde(default = "default_env_true")]
+    pub show_ground_shadow: bool,
+    /// Soft ground shadow opacity (`0.0..=1.0`, default `0.88`).
+    #[serde(default = "default_env_ground_shadow_opacity")]
+    pub ground_shadow_opacity: f32,
+    /// Studio ground pedestal pool RGB color (`0.0..=1.0`).
+    #[serde(default = "default_env_pedestal_color")]
+    pub pedestal_color: [f32; 3],
+}
+
+impl Default for EnvironmentSettings {
+    fn default() -> Self {
+        Self::dark_studio()
+    }
+}
+
+impl EnvironmentSettings {
+    /// Dark Studio preset (`#0B0E14`, default Tessel look).
+    pub fn dark_studio() -> Self {
+        Self {
+            background_color: default_env_background_color(),
+            sky_horizon_color: default_env_sky_horizon_color(),
+            sky_zenith_color: default_env_sky_zenith_color(),
+            show_grid: true,
+            grid_spacing: default_env_grid_spacing(),
+            grid_opacity: default_env_grid_opacity(),
+            grid_color: default_env_grid_color(),
+            show_ground_shadow: true,
+            ground_shadow_opacity: default_env_ground_shadow_opacity(),
+            pedestal_color: default_env_pedestal_color(),
+        }
+    }
+
+    /// Neutral Gray studio look-dev preset (`#3D4045`).
+    pub fn neutral_gray() -> Self {
+        Self {
+            background_color: [0.24, 0.25, 0.27],
+            sky_horizon_color: [0.20, 0.21, 0.23],
+            sky_zenith_color: [0.55, 0.58, 0.62],
+            show_grid: true,
+            grid_spacing: default_env_grid_spacing(),
+            grid_opacity: 0.9,
+            grid_color: [0.38, 0.40, 0.44],
+            show_ground_shadow: true,
+            ground_shadow_opacity: 0.72,
+            pedestal_color: [0.12, 0.13, 0.14],
+        }
+    }
+
+    /// Warm Washi Paper preset (`#EDE6D6`, ideal for Sumi-e / NPR ink preview).
+    pub fn washi_paper() -> Self {
+        Self {
+            background_color: [0.93, 0.90, 0.84],
+            sky_horizon_color: [0.82, 0.78, 0.70],
+            sky_zenith_color: [0.96, 0.94, 0.89],
+            show_grid: true,
+            grid_spacing: default_env_grid_spacing(),
+            grid_opacity: 0.75,
+            grid_color: [0.52, 0.49, 0.44],
+            show_ground_shadow: true,
+            ground_shadow_opacity: 0.55,
+            pedestal_color: [0.76, 0.72, 0.65],
+        }
+    }
+
+    /// Validates finite values and clamps all fields to safe rendering bounds.
+    pub fn validated(self) -> Result<Self, crate::error::CoreError> {
+        if self.background_color.iter().any(|c| !c.is_finite())
+            || self.sky_horizon_color.iter().any(|c| !c.is_finite())
+            || self.sky_zenith_color.iter().any(|c| !c.is_finite())
+            || !self.grid_spacing.is_finite()
+            || !self.grid_opacity.is_finite()
+            || self.grid_color.iter().any(|c| !c.is_finite())
+            || !self.ground_shadow_opacity.is_finite()
+            || self.pedestal_color.iter().any(|c| !c.is_finite())
+        {
+            return Err(crate::error::CoreError::OutOfBounds);
+        }
+        let clamp_rgb = |c: [f32; 3]| {
+            [
+                c[0].clamp(0.0, 1.0),
+                c[1].clamp(0.0, 1.0),
+                c[2].clamp(0.0, 1.0),
+            ]
+        };
+        Ok(Self {
+            background_color: clamp_rgb(self.background_color),
+            sky_horizon_color: clamp_rgb(self.sky_horizon_color),
+            sky_zenith_color: clamp_rgb(self.sky_zenith_color),
+            show_grid: self.show_grid,
+            grid_spacing: self.grid_spacing.clamp(0.1, 10.0),
+            grid_opacity: self.grid_opacity.clamp(0.0, 1.0),
+            grid_color: clamp_rgb(self.grid_color),
+            show_ground_shadow: self.show_ground_shadow,
+            ground_shadow_opacity: self.ground_shadow_opacity.clamp(0.0, 1.0),
+            pedestal_color: clamp_rgb(self.pedestal_color),
+        })
+    }
+}
+
+fn default_light_shadow_strength() -> f32 {
+    0.55
+}
+fn default_light_key_color() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+fn default_light_one() -> f32 {
+    1.0
+}
+fn default_light_fill_intensity() -> f32 {
+    0.28
+}
+fn default_light_rim_intensity() -> f32 {
+    0.12
+}
+
+/// Dynamic 3-point studio lighting & directional shadow tuning (`S3`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LightingSettings {
+    /// Directional shadow darkness (`0.0..=1.0`, default `0.55`).
+    #[serde(default = "default_light_shadow_strength")]
+    pub shadow_strength: f32,
+    /// Directional key light sRGB tint (`0.0..=1.0`, default `[1.0, 1.0, 1.0]`; brightness via `key_intensity`).
+    #[serde(default = "default_light_key_color")]
+    pub key_light_color: [f32; 3],
+    /// Key light intensity multiplier (`0.0..=3.0`, default `1.0`).
+    #[serde(default = "default_light_one")]
+    pub key_intensity: f32,
+    /// Ambient hemisphere intensity multiplier (`0.0..=2.0`, default `1.0`).
+    #[serde(default = "default_light_one")]
+    pub ambient_intensity: f32,
+    /// Opposite fill light intensity (`0.0..=2.0`, default `0.28`).
+    #[serde(default = "default_light_fill_intensity")]
+    pub fill_intensity: f32,
+    /// Back-rim highlight intensity (`0.0..=2.0`, default `0.12`).
+    #[serde(default = "default_light_rim_intensity")]
+    pub rim_intensity: f32,
+}
+
+impl Default for LightingSettings {
+    fn default() -> Self {
+        Self {
+            shadow_strength: default_light_shadow_strength(),
+            key_light_color: default_light_key_color(),
+            key_intensity: default_light_one(),
+            ambient_intensity: default_light_one(),
+            fill_intensity: default_light_fill_intensity(),
+            rim_intensity: default_light_rim_intensity(),
+        }
+    }
+}
+
+impl LightingSettings {
+    /// Validates finite values and clamps all fields to safe rendering bounds.
+    pub fn validated(self) -> Result<Self, crate::error::CoreError> {
+        if !self.shadow_strength.is_finite()
+            || self.key_light_color.iter().any(|c| !c.is_finite())
+            || !self.key_intensity.is_finite()
+            || !self.ambient_intensity.is_finite()
+            || !self.fill_intensity.is_finite()
+            || !self.rim_intensity.is_finite()
+        {
+            return Err(crate::error::CoreError::OutOfBounds);
+        }
+        Ok(Self {
+            shadow_strength: self.shadow_strength.clamp(0.0, 1.0),
+            key_light_color: [
+                self.key_light_color[0].clamp(0.0, 1.0),
+                self.key_light_color[1].clamp(0.0, 1.0),
+                self.key_light_color[2].clamp(0.0, 1.0),
+            ],
+            key_intensity: self.key_intensity.clamp(0.0, 3.0),
+            ambient_intensity: self.ambient_intensity.clamp(0.0, 2.0),
+            fill_intensity: self.fill_intensity.clamp(0.0, 2.0),
+            rim_intensity: self.rim_intensity.clamp(0.0, 2.0),
         })
     }
 }
@@ -215,6 +564,8 @@ pub struct SceneState {
     pub pixel_symmetry: Symmetry2D,
     pub voxel_tool: VoxelTool,
     pub voxel_symmetry: Symmetry3D,
+    #[serde(default = "default_voxel_ellipsoid_radius")]
+    pub voxel_ellipsoid_radius: u8,
     #[serde(default)]
     pub lowpoly_paint_mode: bool,
     #[serde(default)]
@@ -225,6 +576,8 @@ pub struct SceneState {
     pub sculpt_mode: bool,
     #[serde(default)]
     pub sculpt_brush: crate::mesh::SculptBrushKind,
+    #[serde(default)]
+    pub sculpt_falloff: crate::mesh::SculptFalloff,
     #[serde(default = "default_sculpt_radius")]
     pub sculpt_radius: f32,
     #[serde(default = "default_sculpt_strength")]
@@ -253,6 +606,12 @@ pub struct SceneState {
     pub npr_look: NprLookParams,
     #[serde(default)]
     pub post_process: PostProcessSettings,
+    #[serde(default)]
+    pub sumie: SumieSettings,
+    #[serde(default)]
+    pub environment: EnvironmentSettings,
+    #[serde(default)]
+    pub lighting: LightingSettings,
     pub nodes: BTreeMap<NodeId, SceneNode>,
     pub pixel_canvases: BTreeMap<NodeId, PixelCanvas>,
     pub voxel_volumes: BTreeMap<NodeId, VoxelVolume>,
@@ -300,6 +659,10 @@ fn default_light_elevation() -> f32 {
     0.92
 }
 
+fn default_voxel_ellipsoid_radius() -> u8 {
+    2
+}
+
 fn default_lowpoly_brush_radius() -> f32 {
     10.0
 }
@@ -335,11 +698,13 @@ impl SceneState {
             pixel_symmetry: Symmetry2D::default(),
             voxel_tool: VoxelTool::Place,
             voxel_symmetry: Symmetry3D::default(),
+            voxel_ellipsoid_radius: default_voxel_ellipsoid_radius(),
             lowpoly_paint_mode: false,
             lowpoly_mirror_x: false,
             lowpoly_brush_radius: default_lowpoly_brush_radius(),
             sculpt_mode: false,
             sculpt_brush: crate::mesh::SculptBrushKind::Smooth,
+            sculpt_falloff: crate::mesh::SculptFalloff::Smooth,
             sculpt_radius: default_sculpt_radius(),
             sculpt_strength: default_sculpt_strength(),
             weight_paint_mode: false,
@@ -354,6 +719,9 @@ impl SceneState {
             mesh_instances: BTreeMap::new(),
             npr_look: NprLookParams::default(),
             post_process: PostProcessSettings::default(),
+            sumie: SumieSettings::default(),
+            environment: EnvironmentSettings::default(),
+            lighting: LightingSettings::default(),
             nodes: BTreeMap::new(),
             pixel_canvases: BTreeMap::new(),
             voxel_volumes: BTreeMap::new(),
@@ -512,7 +880,7 @@ impl SceneState {
         let mut chain = Vec::new();
         let mut curr = Some(id);
         while let Some(nid) = curr {
-            if chain.len() >= 16 || chain.contains(&nid) {
+            if chain.len() >= MAX_NODE_HIERARCHY_DEPTH || chain.contains(&nid) {
                 break;
             }
             let Some(node) = self.nodes.get(&nid) else {
@@ -532,13 +900,14 @@ impl SceneState {
                         .and_then(|r| r.node_transform_overrides.get(&nid))
                     {
                         tr.translation += delta.translation;
-                        tr.rotation = (tr.rotation * delta.rotation).normalize();
+                        tr.rotation =
+                            crate::character::safe_quat_normalize(tr.rotation * delta.rotation);
                         tr.scale *= delta.scale;
                     }
                 }
                 mat *= glam::Mat4::from_scale_rotation_translation(
                     tr.scale,
-                    tr.rotation,
+                    crate::character::safe_quat_normalize(tr.rotation),
                     tr.translation,
                 );
             }

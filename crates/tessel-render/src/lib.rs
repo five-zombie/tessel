@@ -11,7 +11,7 @@ pub mod viewport;
 
 pub use camera::{
     closest_point_on_axis, pick_move_gizmo, CameraPreset, GizmoAxis, OrbitCamera,
-    TransformGizmoMode,
+    TransformGizmoMode, MAX_CAMERA_DISTANCE, MIN_CAMERA_DISTANCE,
 };
 pub use error::RenderError;
 pub use overlay_pass::{PlacementGhost, GIZMO_AXIS_LEN};

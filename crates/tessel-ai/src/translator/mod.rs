@@ -44,6 +44,7 @@ pub fn execute_tool_call(
         || name.starts_with("palette_")
         || name.starts_with("history_")
         || name == "viewport_set_shading_mode"
+        || name == "viewport_set_grid"
         || name == "set_node_transform"
     {
         return scene::execute(name, args, scene, history, allowed_export_dir);
@@ -142,7 +143,10 @@ pub fn scene_summary_json(scene: &SceneState) -> Value {
         "selected_node": scene.selected_node.map(|n| n.0),
         "light_azimuth_deg": scene.light_azimuth.to_degrees(),
         "light_elevation_deg": scene.light_elevation.to_degrees(),
+        "environment": scene.environment,
+        "lighting": scene.lighting,
         "post_process": scene.post_process,
+        "sumie": scene.sumie,
         "has_character_rig": scene.character_rig.is_some(),
         "animations": animations,
         "nodes": nodes

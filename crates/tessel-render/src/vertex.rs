@@ -1,15 +1,43 @@
 use bytemuck::{Pod, Zeroable};
 
-/// GPU vertex layout for static 3D Voxel & Low-Poly geometry (64 bytes, Right-Handed Y-Up).
+/// Converts a single sRGB channel (`0.0..=1.0`) to linear radiance for HDR `Rgba16Float` passes.
+pub(crate) fn srgb_to_linear_f32(c: f32) -> f32 {
+    let s = if c.is_finite() {
+        c.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Converts an sRGB `[r, g, b]` color (`0.0..=1.0`) with finite fallback into linear `[r, g, b]`.
+pub(crate) fn srgb_rgb_to_linear(rgb: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let safe = |v: f32, d: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { d };
+    [
+        srgb_to_linear_f32(safe(rgb[0], fallback[0])),
+        srgb_to_linear_f32(safe(rgb[1], fallback[1])),
+        srgb_to_linear_f32(safe(rgb[2], fallback[2])),
+    ]
+}
+
+/// GPU vertex layout for static 3D Voxel & Low-Poly geometry (72 bytes, Right-Handed Y-Up).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct StudioVertex3D {
     pub position: [f32; 3],
     pub normal: [f32; 3],
+    /// Base color UV: 2D atlas UV when `mesh.texture.is_some()`, else 1D palette LUT UV.
     pub palette_uv: [f32; 2],
     pub ao: f32,
     pub tangent: [f32; 4],
     pub outline_normal: [f32; 3],
+    /// Dedicated 2D mesh surface UV used for normal, AO, Face SDF, and hatching maps
+    /// even when base color comes from the 256x1 palette (`texture == None`).
+    pub surface_uv: [f32; 2],
 }
 
 /// Shared per-frame camera & lighting uniform matching 3D WGSL shaders.
@@ -50,14 +78,15 @@ impl Default for MaterialUniform {
     }
 }
 
-/// Directional shadow-map light projection, NPR viewport shading, look-dev tint, and forward fog params (144 bytes).
+/// Directional shadow-map light projection, NPR viewport shading, look-dev tint, dynamic lighting,
+/// sky reflection, and forward fog params (224 bytes).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct ShadowMapUniform {
     pub light_view_proj: [[f32; 4]; 4],
     /// `[normal_bias, depth_bias, shadow_strength, enabled]`
     pub bias_params: [f32; 4],
-    /// `[shading_mode (0=PBR,1=NPR,2=Silhouette,3=Luminance), outline_width, fog_dist, paper_grain]`
+    /// `[shading_mode (0=PBR,1=NPR,2=Silhouette,3=Luminance), outline_width, ink_rim_strength, paper_grain]`
     pub npr_params: [f32; 4],
     /// `[fog_r, fog_g, fog_b, fog_density]`
     pub fog_color_density: [f32; 4],
@@ -65,6 +94,16 @@ pub struct ShadowMapUniform {
     pub fog_params: [f32; 4],
     /// `[key_tint_r, key_tint_g, key_tint_b, ambient_scale]`
     pub lookdev_tint: [f32; 4],
+    /// `[ink_r, ink_g, ink_b, specular_strength]`
+    pub npr_ink_spec: [f32; 4],
+    /// `[fill_intensity, rim_intensity, key_intensity, 0.0]`
+    pub lighting_params: [f32; 4],
+    /// `[band_low, band_high, paper_grain_scale, ink_rim_power]`
+    pub npr_extra: [f32; 4],
+    /// `[sky_horizon_r, sky_horizon_g, sky_horizon_b, outline_distance_scale]`
+    pub sky_horizon_outline: [f32; 4],
+    /// `[sky_zenith_r, sky_zenith_g, sky_zenith_b, 0.0]`
+    pub sky_zenith: [f32; 4],
 }
 
 impl Default for ShadowMapUniform {
@@ -72,10 +111,15 @@ impl Default for ShadowMapUniform {
         Self {
             light_view_proj: glam::Mat4::IDENTITY.to_cols_array_2d(),
             bias_params: [0.015, 0.0015, 0.55, 0.0],
-            npr_params: [0.0, 0.014, 40.0, 0.06],
+            npr_params: [0.0, 0.014, 0.45, 0.06],
             fog_color_density: [0.08, 0.10, 0.14, 0.02],
             fog_params: [0.0, 8.0, 0.25, 0.0],
             lookdev_tint: [1.0, 1.0, 1.0, 1.0],
+            npr_ink_spec: [0.06, 0.055, 0.07, 0.22],
+            lighting_params: [0.28, 0.12, 1.0, 0.0],
+            npr_extra: [0.22, 0.58, 24.0, 2.8],
+            sky_horizon_outline: [0.05, 0.08, 0.13, 0.08],
+            sky_zenith: [0.45, 0.60, 0.85, 0.0],
         }
     }
 }

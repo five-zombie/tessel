@@ -611,3 +611,167 @@ fn smoke_h3_glass_refraction_split_voxel_and_4x_msaa() {
         "unexpected wgpu validation error on H3 glass/translucent pipeline: {validation_err:?}"
     );
 }
+
+#[test]
+fn smoke_q1_large_scene_distance_grid_and_shadow() {
+    let Some((device, queue, _info)) = request_test_device() else {
+        eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 64, 64);
+    let mut scene = SceneState::new();
+    scene.active_mode = AppMode::LowPoly;
+    tessel_core::Command::CreatePrimitiveMesh {
+        name: "GiantMonolith".into(),
+        kind: tessel_core::PrimitiveKind::Cube,
+        size: 120.0,
+        material: PaletteIndex::new(3).unwrap(),
+    }
+    .apply(&mut scene)
+    .unwrap();
+
+    viewport.sync_scene(&device, &queue, &scene, None, None);
+
+    let mut cam = OrbitCamera::new();
+    cam.target = glam::Vec3::new(0.0, 60.0, 0.0);
+    cam.set_distance(320.0);
+    assert!((cam.distance - 320.0).abs() < 1e-4);
+    let cam_2d = PixelCamera2D::new();
+
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("tessel-smoke-q1-large-scene"),
+    });
+    viewport.render(&queue, &mut enc, &scene, &cam, &cam_2d, 1.0, false);
+    queue.submit(Some(enc.finish()));
+
+    let (w, h, rgba) = viewport
+        .capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+        .expect("Q1 large-scene readback must succeed");
+    assert_eq!((w, h), (64, 64));
+    // Center pixel must hit the 120m cube (far brighter than the dark #0B0E14 clear color).
+    let center_idx = ((h / 2) * w + (w / 2)) as usize * 4;
+    let center_luma = u32::from(rgba[center_idx])
+        + u32::from(rgba[center_idx + 1])
+        + u32::from(rgba[center_idx + 2]);
+    assert!(
+        center_luma > 80,
+        "120m object at distance=320m should not be clipped by far plane (center luma={center_luma})"
+    );
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on Q1 large-scene render: {validation_err:?}"
+    );
+}
+
+#[test]
+fn smoke_s3_dynamic_environment_lighting_grid_and_sumie() {
+    let Some((device, queue, _info)) = request_test_device() else {
+        eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 64, 64);
+    let mut scene = SceneState::new();
+    scene.active_mode = AppMode::LowPoly;
+    tessel_core::Command::CreatePrimitiveMesh {
+        name: "S3Cube".into(),
+        kind: tessel_core::PrimitiveKind::Cube,
+        size: 1.5,
+        material: PaletteIndex::new(3).unwrap(),
+    }
+    .apply(&mut scene)
+    .unwrap();
+    // Attach normal_map + ao_map on untextured palette mesh to exercise dual-UV surface_uv + ao_tex live.
+    let cube_id = scene.selected_node.unwrap();
+    tessel_core::Command::SetMeshNormalMap {
+        node_id: cube_id,
+        normal_map: Some(tessel_core::MeshTexture::solid(
+            16,
+            16,
+            tessel_core::Rgba8::rgba(128, 128, 255, 255),
+        )),
+    }
+    .apply(&mut scene)
+    .unwrap();
+    tessel_core::Command::SetMeshAoMap {
+        node_id: cube_id,
+        ao_map: Some(tessel_core::MeshTexture::solid(
+            16,
+            16,
+            tessel_core::Rgba8::rgba(200, 200, 200, 255),
+        )),
+    }
+    .apply(&mut scene)
+    .unwrap();
+
+    // Washi paper background + custom grid/ground shadow + dynamic 3-point lighting
+    scene.environment = tessel_core::EnvironmentSettings::washi_paper();
+    scene.environment.grid_spacing = 2.0;
+    scene.environment.grid_opacity = 0.6;
+    scene.lighting = tessel_core::LightingSettings {
+        shadow_strength: 0.75,
+        key_light_color: [1.0, 0.98, 0.9],
+        key_intensity: 1.2,
+        ambient_intensity: 0.9,
+        fill_intensity: 0.35,
+        rim_intensity: 0.25,
+    };
+    scene.sumie = tessel_core::SumieSettings {
+        band_thresholds: [0.2, 0.6],
+        paper_grain_scale: 30.0,
+        ink_rim_power: 3.2,
+        outline_distance_scale: 0.1,
+        ..Default::default()
+    };
+    scene.post_process.bloom_enabled = true;
+    scene.post_process.bloom_radius = 1.5;
+    scene.post_process.allow_post_process_in_npr = true;
+    scene.mark_modified();
+
+    viewport.sync_scene(&device, &queue, &scene, None, None);
+
+    let cam = OrbitCamera::new();
+    let cam_2d = PixelCamera2D::new();
+
+    // Render PBR with Washi background — top-left background corner must be bright (Washi paper)
+    let mut enc1 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("tessel-smoke-s3-pbr-washi"),
+    });
+    viewport.render(&queue, &mut enc1, &scene, &cam, &cam_2d, 1.0, false);
+    queue.submit(Some(enc1.finish()));
+    let (w, h, rgba_pbr) = viewport
+        .capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+        .expect("S3 PBR Washi readback must succeed");
+    assert_eq!((w, h), (64, 64));
+    let corner_luma = u32::from(rgba_pbr[0]) + u32::from(rgba_pbr[1]) + u32::from(rgba_pbr[2]);
+    assert!(
+        corner_luma > 350,
+        "Washi paper background corner should be bright (luma={corner_luma})"
+    );
+
+    // Switch to Sumi-e with opt-in bloom + extended Sumi-e shader params
+    scene.shading_mode = tessel_core::ViewportShadingMode::NprSumie;
+    scene.environment.show_grid = false;
+    scene.environment.show_ground_shadow = false;
+    let mut enc2 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("tessel-smoke-s3-npr-sumie"),
+    });
+    viewport.render(&queue, &mut enc2, &scene, &cam, &cam_2d, 1.0, false);
+    queue.submit(Some(enc2.finish()));
+    let _ = viewport
+        .capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+        .expect("S3 NPR Sumi-e readback must succeed");
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on S3 dynamic environment/lighting/sumie render: {validation_err:?}"
+    );
+}

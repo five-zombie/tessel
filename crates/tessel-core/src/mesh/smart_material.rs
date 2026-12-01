@@ -76,7 +76,9 @@ pub fn generate_smart_material_texture(
     params: &SmartMaterialParams,
 ) -> Result<SmartMaterialOutput, CoreError> {
     let bake_params = BakeParams {
-        resolution: params.resolution.clamp(16, 1024),
+        resolution: params
+            .resolution
+            .clamp(16, super::texture::MAX_MESH_TEX_SIZE),
         samples: params.samples.clamp(4, 64),
         max_distance: 0.0,
         bias: 1e-3,

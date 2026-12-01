@@ -4,7 +4,8 @@ use egui::{CornerRadius, RichText};
 use tessel_ai::headless::TurntableArgs;
 use tessel_core::{AppMode, SceneState};
 use tessel_io::{
-    export_scene_to_dir, resolve_safe_export_path, ExportFormat, ExportPreset, IoError,
+    export_scene_to_dir_with_options, resolve_safe_export_path, ExportFormat, ExportOptions,
+    ExportPivot, ExportPreset, ExportUpAxis, GifExportOptions, IoError, SpriteSheetOptions,
 };
 use tessel_render::OrbitCamera;
 
@@ -14,12 +15,31 @@ use super::theme::tokens;
 pub enum ExportAction {
     None,
     TurntableGif(TurntableArgs),
+    ViewportScreenshot(PathBuf),
+    SpriteSheet(PathBuf, SpriteSheetOptions),
+}
+
+fn filename_stem<'a>(filename: &'a str, fallback: &'a str) -> &'a str {
+    std::path::Path::new(filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback)
 }
 
 pub struct ExportDialogState {
     pub open: bool,
     pub format: ExportFormat,
     pub preset: ExportPreset,
+    pub use_custom_scale: bool,
+    pub custom_scale: f32,
+    pub up_axis: ExportUpAxis,
+    pub pivot: ExportPivot,
+    pub selected_only: bool,
+    pub sprite_padding_px: u32,
+    pub sprite_columns: u32,
+    pub gif_quality: u8,
+    pub gif_loop_count: u16,
     pub filename: String,
     pub output_dir: PathBuf,
     pub turntable_size: u32,
@@ -36,6 +56,15 @@ impl Default for ExportDialogState {
             open: false,
             format: ExportFormat::Glb,
             preset: ExportPreset::Godot4,
+            use_custom_scale: false,
+            custom_scale: 1.0,
+            up_axis: ExportUpAxis::YUp,
+            pivot: ExportPivot::Keep,
+            selected_only: false,
+            sprite_padding_px: 0,
+            sprite_columns: 0,
+            gif_quality: GifExportOptions::default().quality,
+            gif_loop_count: 0,
             filename: "asset.glb".into(),
             output_dir: crate::settings::default_export_dir(),
             turntable_size: 320,
@@ -44,6 +73,32 @@ impl Default for ExportDialogState {
             turntable_clip: None,
             status_message: None,
             folder_picker: super::AsyncJobSlot::default(),
+        }
+    }
+}
+
+impl ExportDialogState {
+    pub fn build_export_options(&self) -> ExportOptions {
+        ExportOptions {
+            preset: self.preset,
+            custom_scale: self.use_custom_scale.then(|| {
+                if self.custom_scale.is_finite() {
+                    self.custom_scale.clamp(0.001, 10_000.0)
+                } else {
+                    1.0
+                }
+            }),
+            up_axis: self.up_axis,
+            pivot: self.pivot,
+            selected_only: self.selected_only,
+            sprite_sheet: SpriteSheetOptions {
+                padding_px: self.sprite_padding_px.min(64),
+                columns: (self.sprite_columns > 0).then(|| self.sprite_columns.min(128)),
+            },
+            gif: GifExportOptions {
+                quality: self.gif_quality.clamp(1, 100),
+                loop_count: (self.gif_loop_count > 0).then_some(self.gif_loop_count),
+            },
         }
     }
 }
@@ -71,6 +126,8 @@ pub fn build_turntable_args(
         clip_name: None,
         clip_index: state.turntable_clip,
         camera: *camera,
+        gif_quality: state.gif_quality.clamp(1, 100),
+        gif_loop_count: state.gif_loop_count,
     })
 }
 
@@ -124,12 +181,7 @@ pub fn show_export_dialog(
                         .clicked()
                     {
                         state.format = fmt;
-                        let stem = state
-                            .filename
-                            .split('.')
-                            .next()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("asset");
+                        let stem = filename_stem(&state.filename, "asset");
                         state.filename = format!("{stem}.{}", fmt.extension());
                     }
                 }
@@ -155,6 +207,15 @@ pub fn show_export_dialog(
                 });
                 ui.add(egui::Slider::new(&mut state.turntable_frames, 8..=36).text("Frames"));
                 ui.add(egui::Slider::new(&mut state.turntable_fps, 4..=24).text("FPS"));
+                ui.add(egui::Slider::new(&mut state.gif_quality, 1..=100).text("GIF Quality"));
+                ui.horizontal(|ui| {
+                    ui.label("Loop Count (0 = ∞):");
+                    ui.add(
+                        egui::DragValue::new(&mut state.gif_loop_count)
+                            .range(0..=65535)
+                            .speed(0.2),
+                    );
+                });
                 if let Some(rig) = scene.character_rig.as_ref() {
                     if !rig.animations.is_empty() {
                         if let Some(ci) = state.turntable_clip {
@@ -171,17 +232,25 @@ pub fn show_export_dialog(
                                 state.turntable_clip = None;
                             }
                             for (idx, clip) in rig.animations.iter().enumerate() {
-                                if ui
-                                    .selectable_label(state.turntable_clip == Some(idx), &clip.name)
-                                    .clicked()
-                                {
-                                    state.turntable_clip = Some(idx);
-                                }
+                                ui.push_id(idx, |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            state.turntable_clip == Some(idx),
+                                            &clip.name,
+                                        )
+                                        .clicked()
+                                    {
+                                        state.turntable_clip = Some(idx);
+                                    }
+                                });
                             }
                         });
                     }
                 }
-            } else {
+            } else if matches!(
+                state.format,
+                ExportFormat::Glb | ExportFormat::Obj | ExportFormat::Stl
+            ) {
                 ui.label(
                     RichText::new("Engine Preset")
                         .size(11.5)
@@ -197,6 +266,55 @@ pub fn show_export_dialog(
                         }
                     }
                 });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut state.use_custom_scale, "Custom Scale");
+                    if state.use_custom_scale {
+                        ui.add(
+                            egui::DragValue::new(&mut state.custom_scale)
+                                .speed(0.05)
+                                .range(0.001..=10_000.0)
+                                .suffix("×"),
+                        );
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Up Axis:");
+                    for axis in ExportUpAxis::ALL {
+                        if ui
+                            .selectable_label(state.up_axis == axis, axis.label())
+                            .clicked()
+                        {
+                            state.up_axis = axis;
+                        }
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Pivot:");
+                    for pv in ExportPivot::ALL {
+                        if ui
+                            .selectable_label(state.pivot == pv, pv.label())
+                            .clicked()
+                        {
+                            state.pivot = pv;
+                        }
+                    }
+                });
+                ui.checkbox(&mut state.selected_only, "Selected Node Only");
+            } else if matches!(state.format, ExportFormat::Vox | ExportFormat::Png) {
+                ui.checkbox(&mut state.selected_only, "Selected Node Only");
+            } else if state.format == ExportFormat::Gif {
+                ui.add(egui::Slider::new(&mut state.gif_quality, 1..=100).text("GIF Quality"));
+                ui.horizontal(|ui| {
+                    ui.label("Loop Count (0 = ∞):");
+                    ui.add(
+                        egui::DragValue::new(&mut state.gif_loop_count)
+                            .range(0..=65535)
+                            .speed(0.2),
+                    );
+                });
+                ui.checkbox(&mut state.selected_only, "Selected Node Only");
             }
 
             ui.add_space(8.0);
@@ -262,12 +380,13 @@ pub fn show_export_dialog(
                             }
                         }
                     } else {
-                        match export_scene_to_dir(
+                        let opts = state.build_export_options();
+                        match export_scene_to_dir_with_options(
                             scene,
                             &state.output_dir,
                             &state.filename,
                             state.format,
-                            state.preset,
+                            opts,
                         ) {
                             Ok(report) => {
                                 state.status_message = Some(Ok(format!(
@@ -285,6 +404,72 @@ pub fn show_export_dialog(
                     state.open = false;
                 }
             });
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("Viewport Screenshot (PNG)")
+                    .on_hover_text("Capture current viewport framebuffer as PNG into Output Dir")
+                    .clicked()
+                {
+                    let stem = filename_stem(&state.filename, "viewport");
+                    let shot_name = format!("{stem}_screenshot.png");
+                    match resolve_safe_export_path(&state.output_dir, &shot_name) {
+                        Ok(target_path) => {
+                            action = ExportAction::ViewportScreenshot(target_path);
+                        }
+                        Err(err) => {
+                            state.status_message = Some(Err(err.to_string()));
+                        }
+                    }
+                }
+                if let Some(pixel_id) = scene.active_pixel_node() {
+                    if scene.pixel_canvases.contains_key(&pixel_id)
+                        && ui
+                            .button("Export Sprite Sheet")
+                            .on_hover_text(
+                                "Pack all pixel frames into a PNG sprite sheet (strip or grid with padding)",
+                            )
+                            .clicked()
+                    {
+                        let stem = filename_stem(&state.filename, "sprite");
+                        let sheet_name = format!("{stem}_sheet.png");
+                        match resolve_safe_export_path(&state.output_dir, &sheet_name) {
+                            Ok(target_path) => {
+                                let sheet_opts = state.build_export_options().sprite_sheet;
+                                action = ExportAction::SpriteSheet(target_path, sheet_opts);
+                            }
+                            Err(err) => {
+                                state.status_message = Some(Err(err.to_string()));
+                            }
+                        }
+                    }
+                }
+            });
+            if scene
+                .active_pixel_node()
+                .is_some_and(|id| scene.pixel_canvases.contains_key(&id))
+            {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Sheet:")
+                            .size(10.5)
+                            .color(tokens::ON_SURFACE_VARIANT),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut state.sprite_padding_px)
+                            .range(0..=64)
+                            .prefix("Pad ")
+                            .suffix("px"),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut state.sprite_columns)
+                            .range(0..=128)
+                            .prefix("Cols "),
+                    )
+                    .on_hover_text("0 = single horizontal strip; >=1 = 2D grid columns");
+                });
+            }
 
             if let Some(msg) = &state.status_message {
                 ui.add_space(6.0);
@@ -371,5 +556,13 @@ mod tests {
         if let Some(user_dirs) = directories::UserDirs::new() {
             assert_eq!(dir, user_dirs.home_dir().join("tessel-project"));
         }
+    }
+
+    #[test]
+    fn filename_stem_preserves_multidot_names_and_uses_fallback() {
+        assert_eq!(filename_stem("my.v2.glb", "asset"), "my.v2");
+        assert_eq!(filename_stem("hero.png", "asset"), "hero");
+        assert_eq!(filename_stem("", "viewport"), "viewport");
+        assert_eq!(filename_stem(".hidden", "viewport"), ".hidden");
     }
 }

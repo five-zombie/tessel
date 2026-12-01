@@ -3,7 +3,6 @@ use tessel_core::voxel::greedy_mesh_volume;
 use tessel_core::{AutoSkinSolver, SceneState};
 
 use crate::error::IoError;
-use crate::ExportPreset;
 
 use super::helpers::{
     collect_node_transform_animated, collect_visibility_animated_nodes, is_custom_export_mesh,
@@ -187,19 +186,18 @@ impl CollectedMesh {
 
     pub fn from_scene_untextured(
         scene: &SceneState,
-        preset: ExportPreset,
+        scale: f32,
         skin: Option<&AutoSkinSolver>,
     ) -> Self {
-        Self::from_scene_untextured_filtered(scene, preset, skin, |_| true)
+        Self::from_scene_untextured_filtered(scene, scale, skin, |_| true)
     }
 
     pub fn from_scene_untextured_filtered(
         scene: &SceneState,
-        preset: ExportPreset,
+        scale: f32,
         skin: Option<&AutoSkinSolver>,
         mut include_node: impl FnMut(tessel_core::NodeId) -> bool,
     ) -> Self {
-        let scale = preset.scale_factor();
         let mut positions = Vec::new();
         let mut normals = Vec::new();
         let mut uvs = Vec::new();
@@ -282,9 +280,8 @@ impl CollectedMesh {
         }
     }
 
-    pub fn from_scene(scene: &SceneState, preset: ExportPreset) -> Result<Self, IoError> {
-        let scale = preset.scale_factor();
-        let mut out = Self::from_scene_untextured(scene, preset, None);
+    pub fn from_scene(scene: &SceneState, scale: f32) -> Result<Self, IoError> {
+        let mut out = Self::from_scene_untextured(scene, scale, None);
         let vis_animated = collect_visibility_animated_nodes(scene);
         let node_trs_animated = collect_node_transform_animated(scene);
         for (node_id, mesh) in &scene.lowpoly_meshes {

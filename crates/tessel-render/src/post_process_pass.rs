@@ -349,7 +349,7 @@ impl PostProcessPass {
         self.composite_bg = comp_bg;
     }
 
-    /// Executes Pass 3 (Dual-Kawase Bloom when active in PBR mode) and Pass 4 (HDR -> LDR Composite).
+    /// Executes Pass 3 (Dual-Kawase Bloom when active in PBR or opt-in NPR mode) and Pass 4 (HDR -> LDR Composite).
     pub fn execute(
         &self,
         queue: &wgpu::Queue,
@@ -358,16 +358,30 @@ impl PostProcessPass {
         shading_mode: ViewportShadingMode,
         output_view: &wgpu::TextureView,
     ) {
-        let bypass = shading_mode != ViewportShadingMode::Pbr;
-        let run_bloom = !bypass && settings.bloom_enabled && settings.bloom_intensity > 0.0;
-        let bloom_intensity = if run_bloom {
-            settings.bloom_intensity.clamp(0.0, 4.0)
+        let bypass = match shading_mode {
+            ViewportShadingMode::Pbr => false,
+            ViewportShadingMode::NprSumie => !settings.allow_post_process_in_npr,
+            ViewportShadingMode::SilhouetteCheck | ViewportShadingMode::LuminanceValueCheck => true,
+        };
+        let bloom_intensity =
+            if !bypass && settings.bloom_enabled && settings.bloom_intensity.is_finite() {
+                settings.bloom_intensity.clamp(0.0, 4.0)
+            } else {
+                0.0
+            };
+        let run_bloom = bloom_intensity > 0.0;
+        let bloom_radius = if settings.bloom_radius.is_finite() {
+            settings.bloom_radius.clamp(0.25, 4.0)
         } else {
-            0.0
+            1.0
         };
 
         if run_bloom {
-            let threshold = settings.bloom_threshold.clamp(0.0, 10.0);
+            let threshold = if settings.bloom_threshold.is_finite() {
+                settings.bloom_threshold.clamp(0.0, 10.0)
+            } else {
+                1.0
+            };
             // Pass 3a: Prefilter + 5-level downsample chain (HDR -> mip 0 -> ... -> mip 4)
             for i in 0..BLOOM_MIP_COUNT {
                 let src_size = if i == 0 {
@@ -411,7 +425,7 @@ impl PostProcessPass {
                     params: [
                         1.0 / src_size.0.max(1) as f32,
                         1.0 / src_size.1.max(1) as f32,
-                        1.0,
+                        bloom_radius,
                         0.0,
                     ],
                 };
@@ -442,9 +456,14 @@ impl PostProcessPass {
         }
 
         // Pass 4: Final HDR + Bloom -> Exposure + ACES -> LDR output_view
+        let exposure = if settings.exposure.is_finite() {
+            settings.exposure.clamp(0.05, 8.0)
+        } else {
+            1.0
+        };
         let uniform = PostProcessUniform {
             tone: [
-                settings.exposure.clamp(0.05, 8.0),
+                exposure,
                 bloom_intensity,
                 if settings.aces_enabled { 1.0 } else { 0.0 },
                 if bypass { 1.0 } else { 0.0 },

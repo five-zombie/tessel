@@ -1,5 +1,5 @@
 mod bus;
 mod history;
 
-pub use bus::{Command, UndoDelta};
+pub use bus::{Command, PropertyPatch, UndoDelta};
 pub use history::HistoryStack;

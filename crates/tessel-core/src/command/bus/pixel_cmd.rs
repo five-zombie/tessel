@@ -235,6 +235,29 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 previous_active,
             }
         }
+        Command::SetActivePixelLayer {
+            node_id,
+            frame,
+            layer_index,
+        } => {
+            let canvas = scene
+                .pixel_canvases
+                .get_mut(node_id)
+                .ok_or(CoreError::PixelCanvasNotFound(*node_id))?;
+            let frame_ref = canvas
+                .frame_mut(*frame)
+                .ok_or(CoreError::PixelFrameNotFound(*frame))?;
+            if *layer_index >= frame_ref.layers.len() {
+                return Err(CoreError::OutOfBounds);
+            }
+            let previous_active = frame_ref.active_layer;
+            frame_ref.active_layer = *layer_index;
+            UndoDelta::RestoreActivePixelLayer {
+                node_id: *node_id,
+                frame: *frame,
+                previous_active,
+            }
+        }
         Command::SetPixelFps { node_id, fps } => {
             let canvas = scene
                 .pixel_canvases
@@ -285,6 +308,26 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             UndoDelta::RestorePixelOnionSkin {
                 node_id: *node_id,
                 previous,
+            }
+        }
+        Command::SetPixelOnionSkinSettings {
+            node_id,
+            enabled,
+            settings,
+        } => {
+            let validated = settings.validated()?;
+            let canvas = scene
+                .pixel_canvases
+                .get_mut(node_id)
+                .ok_or(CoreError::PixelCanvasNotFound(*node_id))?;
+            let previous_enabled = canvas.onion_skin;
+            let previous_settings = canvas.onion_skin_settings;
+            canvas.onion_skin = *enabled;
+            canvas.onion_skin_settings = validated;
+            UndoDelta::RestorePixelOnionSkinSettings {
+                node_id: *node_id,
+                previous_enabled,
+                previous_settings,
             }
         }
         _ => return Err(CoreError::OutOfBounds),

@@ -82,17 +82,19 @@ pub fn safe_quat_normalize(q: glam::Quat) -> glam::Quat {
 pub fn parent_world_rotation(scene: &SceneState, parent_id: Option<NodeId>) -> glam::Quat {
     let mut acc = glam::Quat::IDENTITY;
     let mut cur = parent_id;
-    let mut depth = 0usize;
+    let mut visited = [NodeId(0); 16];
+    let mut visited_len = 0usize;
     while let Some(pid) = cur {
-        if depth >= 64 {
+        if visited_len >= 16 || visited[..visited_len].contains(&pid) {
             break;
         }
+        visited[visited_len] = pid;
+        visited_len += 1;
         let Some(node) = scene.nodes.get(&pid) else {
             break;
         };
         acc = safe_quat_normalize(safe_quat_normalize(node.transform.rotation) * acc);
         cur = node.parent;
-        depth += 1;
     }
     acc
 }
@@ -102,15 +104,32 @@ pub fn node_world_rotation(scene: &SceneState, node_id: NodeId) -> glam::Quat {
     parent_world_rotation(scene, Some(node_id))
 }
 
-/// Returns `true` if `node_id` exists, is visible on the node itself, and is not hidden by a
-/// character rig visibility track.
+/// Returns `true` if `node_id` exists, is visible on itself and every ancestor group (up to
+/// 16 hierarchy hops), and is not hidden by a character rig visibility track.
 pub fn node_is_effectively_visible(scene: &SceneState, node_id: NodeId) -> bool {
-    let rig_visible = scene
-        .character_rig
-        .as_ref()
-        .and_then(|r| r.node_visibility.get(&node_id).copied())
-        .unwrap_or(true);
-    rig_visible && scene.nodes.get(&node_id).is_some_and(|n| n.visible)
+    let mut cur = Some(node_id);
+    let mut visited = [NodeId(0); 16];
+    let mut visited_len = 0usize;
+    while let Some(id) = cur {
+        if visited_len >= 16 || visited[..visited_len].contains(&id) {
+            return false;
+        }
+        visited[visited_len] = id;
+        visited_len += 1;
+        let rig_visible = scene
+            .character_rig
+            .as_ref()
+            .and_then(|r| r.node_visibility.get(&id).copied())
+            .unwrap_or(true);
+        let Some(node) = scene.nodes.get(&id) else {
+            return false;
+        };
+        if !rig_visible || !node.visible {
+            return false;
+        }
+        cur = node.parent;
+    }
+    true
 }
 
 fn normalize_zero(v: f32) -> f32 {
@@ -391,7 +410,6 @@ pub fn show_rotate_axis_and_ruler_hud(
         active_drag.is_some_and(|d| d.snap_active) || ui.ctx().input(|i| i.modifiers.shift);
 
     egui::Area::new(egui::Id::new("tessel_rotate_axis_ruler_hud"))
-        .order(egui::Order::Foreground)
         .anchor(
             egui::Align2::RIGHT_BOTTOM,
             egui::vec2(target.x - screen.right(), target.y - screen.bottom()),

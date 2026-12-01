@@ -287,12 +287,20 @@ pub(super) fn execute(
                 match execute_tool_call(sub_name, &sub_args, scene, history, allowed_export_dir) {
                     Ok(val) => {
                         if is_disk_write_tool(sub_name) {
-                            let target = val
-                                .get("path")
-                                .or_else(|| val.get("output_path"))
-                                .and_then(Value::as_str)
-                                .unwrap_or(sub_name);
-                            disk_side_effects.push(format!("{sub_name}({target})"));
+                            if sub_name == "mesh_bake_maps" {
+                                if let Some(files) = val.get("files").and_then(Value::as_object) {
+                                    for p in files.values().filter_map(Value::as_str) {
+                                        disk_side_effects.push(format!("{sub_name}({p})"));
+                                    }
+                                }
+                            } else {
+                                let target = val
+                                    .get("path")
+                                    .or_else(|| val.get("output_path"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(sub_name);
+                                disk_side_effects.push(format!("{sub_name}({target})"));
+                            }
                         }
                         results.push(val);
                     }
@@ -358,68 +366,6 @@ pub(super) fn execute(
             }))
         }
         "scene_set_node_keyframe" => {
-            let parse_interp =
-                |obj: &Value| -> Result<tessel_core::KeyframeInterpolation, AiError> {
-                    match obj
-                    .get("interpolation")
-                    .and_then(Value::as_str)
-                    .unwrap_or("linear")
-                {
-                    "linear" => Ok(tessel_core::KeyframeInterpolation::Linear),
-                    "step" => Ok(tessel_core::KeyframeInterpolation::Step),
-                    "ease_in" => Ok(tessel_core::KeyframeInterpolation::EaseIn),
-                    "ease_out" => Ok(tessel_core::KeyframeInterpolation::EaseOut),
-                    "ease_in_out" => Ok(tessel_core::KeyframeInterpolation::EaseInOut),
-                    "cubic_bezier" => {
-                        let (p1x, p1y, p2x, p2y) = match obj.get("bezier") {
-                            None | Some(Value::Null) => (0.25, 0.1, 0.25, 1.0),
-                            Some(val) => {
-                                let a = val.as_array().ok_or_else(|| {
-                                    AiError::InvalidArguments(
-                                        "'bezier' must be an array of 4 numbers [p1x,p1y,p2x,p2y]"
-                                            .into(),
-                                    )
-                                })?;
-                                if a.len() != 4 {
-                                    return Err(AiError::InvalidArguments(
-                                        "'bezier' must have exactly 4 numbers [p1x,p1y,p2x,p2y]"
-                                            .into(),
-                                    ));
-                                }
-                                let mut pts = [0.0f32; 4];
-                                for (i, item) in a.iter().enumerate() {
-                                    let v = item.as_f64().ok_or_else(|| {
-                                        AiError::InvalidArguments(
-                                            "'bezier' entries must be finite numbers".into(),
-                                        )
-                                    })? as f32;
-                                    if !v.is_finite() {
-                                        return Err(AiError::InvalidArguments(
-                                            "'bezier' entries must be finite numbers".into(),
-                                        ));
-                                    }
-                                    pts[i] = v;
-                                }
-                                (
-                                    pts[0].clamp(0.0, 1.0),
-                                    pts[1].clamp(-1.0, 2.0),
-                                    pts[2].clamp(0.0, 1.0),
-                                    pts[3].clamp(-1.0, 2.0),
-                                )
-                            }
-                        };
-                        Ok(tessel_core::KeyframeInterpolation::CubicBezier {
-                            p1x,
-                            p1y,
-                            p2x,
-                            p2y,
-                        })
-                    }
-                    other => Err(AiError::InvalidArguments(format!(
-                        "unsupported interpolation '{other}'; use linear|step|ease_in|ease_out|ease_in_out|cubic_bezier"
-                    ))),
-                }
-                };
             let parse_entry = |obj: &Value| -> Result<(NodeId, Keyframe), AiError> {
                 let node_id = obj
                     .get("node_id")
@@ -431,14 +377,19 @@ pub(super) fn execute(
                     .and_then(Value::as_f64)
                     .ok_or_else(|| AiError::InvalidArguments("missing 'time_secs'".into()))?
                     as f32;
-                let rotation = if obj.get("rotation_deg").is_some() {
+                if !time_secs.is_finite() || !(0.0..=600.0).contains(&time_secs) {
+                    return Err(AiError::InvalidArguments(
+                        "'time_secs' must be finite in 0.0..=600.0".into(),
+                    ));
+                }
+                let rotation = if obj.get("rotation_deg").is_some_and(|v| !v.is_null()) {
                     parse_rotation_deg(obj)?
                 } else {
                     glam::Quat::IDENTITY
                 };
                 let translation = parse_opt_vec3(obj, "translation")?.unwrap_or(glam::Vec3::ZERO);
                 let scale = parse_opt_vec3(obj, "scale")?.unwrap_or(glam::Vec3::ONE);
-                let interpolation = parse_interp(obj)?;
+                let interpolation = parse_interpolation_strict(obj)?;
                 Ok((
                     node_id,
                     Keyframe {
@@ -476,49 +427,27 @@ pub(super) fn execute(
                 None
             };
 
-            let clip_index = if let Some(idx) = args.get("clip_index").and_then(Value::as_u64) {
-                idx as usize
-            } else if let Some(name) = args.get("clip_name").and_then(Value::as_str) {
-                let existing = scene
-                    .character_rig
-                    .as_ref()
-                    .and_then(|r| r.animations.iter().position(|c| c.name == name));
-                if let Some(i) = existing {
-                    i
-                } else {
-                    let duration_secs = args
-                        .get("duration_secs")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(2.0) as f32;
-                    history.execute(
-                        scene,
-                        Command::AddAnimationClip {
-                            name: name.to_string(),
-                            duration_secs,
-                        },
-                    )?;
-                    scene
-                        .character_rig
-                        .as_ref()
-                        .map_or(0, |r| r.animations.len().saturating_sub(1))
-                }
-            } else {
-                scene
-                    .character_rig
-                    .as_ref()
-                    .map_or(0, |r| r.active_animation)
-            };
+            let max_time = bulk_entries
+                .as_ref()
+                .map(|list| list.iter().map(|(_, k)| k.time_secs).fold(2.0f32, f32::max))
+                .or_else(|| single_entry.as_ref().map(|(_, k)| k.time_secs.max(2.0)))
+                .unwrap_or(2.0);
+            let (clip_index, create_cmd) = plan_clip_index_or_create(args, scene, true, max_time)?;
 
             if let Some(entries) = bulk_entries {
                 let count = entries.len();
-                let cmds: Vec<Command> = entries
-                    .into_iter()
-                    .map(|(node_id, keyframe)| Command::SetNodeTransformKeyframe {
+                let mut cmds =
+                    Vec::with_capacity(entries.len() + usize::from(create_cmd.is_some()));
+                if let Some(cmd) = create_cmd {
+                    cmds.push(cmd);
+                }
+                cmds.extend(entries.into_iter().map(|(node_id, keyframe)| {
+                    Command::SetNodeTransformKeyframe {
                         clip_index,
                         node_id,
                         keyframe,
-                    })
-                    .collect();
+                    }
+                }));
                 history.execute(scene, Command::Transaction(cmds))?;
                 return Ok(json!({
                     "ok": true,
@@ -533,14 +462,16 @@ pub(super) fn execute(
             let time_secs = keyframe.time_secs;
             let translation = keyframe.translation;
             let scale = keyframe.scale;
-            history.execute(
-                scene,
-                Command::SetNodeTransformKeyframe {
-                    clip_index,
-                    node_id,
-                    keyframe,
-                },
-            )?;
+            let key_cmd = Command::SetNodeTransformKeyframe {
+                clip_index,
+                node_id,
+                keyframe,
+            };
+            if let Some(cmd) = create_cmd {
+                history.execute(scene, Command::Transaction(vec![cmd, key_cmd]))?;
+            } else {
+                history.execute(scene, key_cmd)?;
+            }
             Ok(json!({
                 "ok": true,
                 "clip_index": clip_index,
@@ -548,6 +479,41 @@ pub(super) fn execute(
                 "time_secs": time_secs,
                 "translation": translation.to_array(),
                 "scale": scale.to_array()
+            }))
+        }
+        "scene_remove_node_keyframe" => {
+            let clip_index = resolve_clip_index_readonly(args, scene)?;
+            let node_id = args
+                .get("node_id")
+                .and_then(Value::as_u64)
+                .filter(|&n| n >= 1)
+                .map(NodeId)
+                .ok_or_else(|| {
+                    AiError::InvalidArguments("missing positive integer 'node_id'".into())
+                })?;
+            let time_secs = args
+                .get("time_secs")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| AiError::InvalidArguments("missing 'time_secs'".into()))?
+                as f32;
+            if !time_secs.is_finite() || !(0.0..=600.0).contains(&time_secs) {
+                return Err(AiError::InvalidArguments(
+                    "'time_secs' must be finite in 0.0..=600.0".into(),
+                ));
+            }
+            history.execute(
+                scene,
+                Command::RemoveNodeTransformKeyframe {
+                    clip_index,
+                    node_id,
+                    time_secs,
+                },
+            )?;
+            Ok(json!({
+                "ok": true,
+                "clip_index": clip_index,
+                "node_id": node_id.0,
+                "time_secs": time_secs
             }))
         }
         "scene_set_node_transform" | "set_node_transform" => {
@@ -646,21 +612,188 @@ pub(super) fn execute(
             }))
         }
         "scene_set_lighting" => {
-            let azimuth = args
-                .get("azimuth_deg")
-                .and_then(Value::as_f64)
-                .map(|d| (d as f32).to_radians())
-                .unwrap_or(scene.light_azimuth);
-            let elevation = args
-                .get("elevation_deg")
-                .and_then(Value::as_f64)
-                .map(|d| (d as f32).to_radians())
-                .unwrap_or(scene.light_elevation);
-            history.execute(scene, Command::SetLightDirection { azimuth, elevation })?;
+            let reset = read_opt_bool(args, "reset")?.unwrap_or(false);
+            let has_dir = args.get("azimuth_deg").is_some_and(|v| !v.is_null())
+                || args.get("elevation_deg").is_some_and(|v| !v.is_null());
+            let mut cmds = Vec::new();
+            if has_dir {
+                let azimuth = match args.get("azimuth_deg") {
+                    None | Some(Value::Null) => scene.light_azimuth,
+                    Some(v) => {
+                        let d = v.as_f64().ok_or_else(|| {
+                            AiError::InvalidArguments(
+                                "'azimuth_deg' must be a finite number".into(),
+                            )
+                        })? as f32;
+                        if !d.is_finite() {
+                            return Err(AiError::InvalidArguments(
+                                "'azimuth_deg' must be a finite number".into(),
+                            ));
+                        }
+                        d.to_radians()
+                    }
+                };
+                let elevation = match args.get("elevation_deg") {
+                    None | Some(Value::Null) => scene.light_elevation,
+                    Some(v) => {
+                        let d = v.as_f64().ok_or_else(|| {
+                            AiError::InvalidArguments(
+                                "'elevation_deg' must be a finite number in 5.0..=85.0".into(),
+                            )
+                        })? as f32;
+                        if !d.is_finite() || !(5.0..=85.0).contains(&d) {
+                            return Err(AiError::InvalidArguments(
+                                "'elevation_deg' must be a finite number in 5.0..=85.0".into(),
+                            ));
+                        }
+                        d.to_radians()
+                    }
+                };
+                cmds.push(Command::SetLightDirection { azimuth, elevation });
+            }
+
+            let has_lighting_fields = reset
+                || args.get("shadow_strength").is_some_and(|v| !v.is_null())
+                || args.get("key_light_color").is_some_and(|v| !v.is_null())
+                || args.get("key_intensity").is_some_and(|v| !v.is_null())
+                || args.get("ambient_intensity").is_some_and(|v| !v.is_null())
+                || args.get("fill_intensity").is_some_and(|v| !v.is_null())
+                || args.get("rim_intensity").is_some_and(|v| !v.is_null());
+            if has_lighting_fields {
+                let mut lighting = if reset {
+                    tessel_core::LightingSettings::default()
+                } else {
+                    scene.lighting
+                };
+                if let Some(v) = read_opt_bounded_f32(args, "shadow_strength", 0.0, 1.0)? {
+                    lighting.shadow_strength = v;
+                }
+                if let Some(rgb) = read_opt_rgb(args, "key_light_color", 0.0, 1.0)? {
+                    lighting.key_light_color = rgb;
+                }
+                if let Some(v) = read_opt_bounded_f32(args, "key_intensity", 0.0, 3.0)? {
+                    lighting.key_intensity = v;
+                }
+                if let Some(v) = read_opt_bounded_f32(args, "ambient_intensity", 0.0, 2.0)? {
+                    lighting.ambient_intensity = v;
+                }
+                if let Some(v) = read_opt_bounded_f32(args, "fill_intensity", 0.0, 2.0)? {
+                    lighting.fill_intensity = v;
+                }
+                if let Some(v) = read_opt_bounded_f32(args, "rim_intensity", 0.0, 2.0)? {
+                    lighting.rim_intensity = v;
+                }
+                cmds.push(Command::SetLightingSettings(lighting));
+            }
+
+            if cmds.len() == 1 {
+                if let Some(c) = cmds.into_iter().next() {
+                    history.execute(scene, c)?;
+                }
+            } else if !cmds.is_empty() {
+                history.execute(scene, Command::Transaction(cmds))?;
+            }
             Ok(json!({
                 "ok": true,
                 "azimuth_deg": scene.light_azimuth.to_degrees(),
-                "elevation_deg": scene.light_elevation.to_degrees()
+                "elevation_deg": scene.light_elevation.to_degrees(),
+                "lighting": scene.lighting
+            }))
+        }
+        "scene_set_environment" => {
+            let reset = read_opt_bool(args, "reset")?.unwrap_or(false);
+            let mut env = if reset {
+                tessel_core::EnvironmentSettings::default()
+            } else {
+                scene.environment
+            };
+            if let Some(val) = args.get("preset").filter(|v| !v.is_null()) {
+                let p = val
+                    .as_str()
+                    .ok_or_else(|| AiError::InvalidArguments("'preset' must be a string".into()))?;
+                let preset_env = match p {
+                    "dark_studio" => tessel_core::EnvironmentSettings::dark_studio(),
+                    "neutral_gray" => tessel_core::EnvironmentSettings::neutral_gray(),
+                    "washi_paper" => tessel_core::EnvironmentSettings::washi_paper(),
+                    other => {
+                        return Err(AiError::InvalidArguments(format!(
+                            "unsupported environment preset '{other}'; use dark_studio|neutral_gray|washi_paper"
+                        )));
+                    }
+                };
+                // Preserve user's explicit grid/shadow toggles while updating palette/sky/pedestal colors
+                env.background_color = preset_env.background_color;
+                env.sky_horizon_color = preset_env.sky_horizon_color;
+                env.sky_zenith_color = preset_env.sky_zenith_color;
+                env.grid_color = preset_env.grid_color;
+                env.grid_opacity = preset_env.grid_opacity;
+                env.ground_shadow_opacity = preset_env.ground_shadow_opacity;
+                env.pedestal_color = preset_env.pedestal_color;
+            }
+            if let Some(rgb) = read_opt_rgb(args, "background_color", 0.0, 1.0)? {
+                env.background_color = rgb;
+            }
+            if let Some(rgb) = read_opt_rgb(args, "sky_horizon_color", 0.0, 1.0)? {
+                env.sky_horizon_color = rgb;
+            }
+            if let Some(rgb) = read_opt_rgb(args, "sky_zenith_color", 0.0, 1.0)? {
+                env.sky_zenith_color = rgb;
+            }
+            if let Some(v) = read_opt_bool(args, "show_ground_shadow")? {
+                env.show_ground_shadow = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "ground_shadow_opacity", 0.0, 1.0)? {
+                env.ground_shadow_opacity = v;
+            }
+            if let Some(rgb) = read_opt_rgb(args, "pedestal_color", 0.0, 1.0)? {
+                env.pedestal_color = rgb;
+            }
+            history.execute(scene, Command::SetEnvironmentSettings(env))?;
+            Ok(json!({
+                "ok": true,
+                "environment": scene.environment
+            }))
+        }
+        "viewport_set_grid" => {
+            let reset = read_opt_bool(args, "reset")?.unwrap_or(false);
+            let mut env = scene.environment;
+            if reset {
+                let def = tessel_core::EnvironmentSettings::default();
+                env.show_grid = def.show_grid;
+                env.grid_spacing = def.grid_spacing;
+                env.grid_opacity = def.grid_opacity;
+                env.grid_color = def.grid_color;
+                env.show_ground_shadow = def.show_ground_shadow;
+                env.ground_shadow_opacity = def.ground_shadow_opacity;
+                env.pedestal_color = def.pedestal_color;
+            }
+            if let Some(v) = read_opt_bool(args, "show_grid")? {
+                env.show_grid = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "grid_spacing", 0.1, 10.0)? {
+                env.grid_spacing = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "grid_opacity", 0.0, 1.0)? {
+                env.grid_opacity = v;
+            }
+            if let Some(rgb) = read_opt_rgb(args, "grid_color", 0.0, 1.0)? {
+                env.grid_color = rgb;
+            }
+            if let Some(v) = read_opt_bool(args, "show_ground_shadow")? {
+                env.show_ground_shadow = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "ground_shadow_opacity", 0.0, 1.0)? {
+                env.ground_shadow_opacity = v;
+            } else if let Some(v) = read_opt_bounded_f32(args, "shadow_opacity", 0.0, 1.0)? {
+                env.ground_shadow_opacity = v;
+            }
+            if let Some(rgb) = read_opt_rgb(args, "pedestal_color", 0.0, 1.0)? {
+                env.pedestal_color = rgb;
+            }
+            history.execute(scene, Command::SetEnvironmentSettings(env))?;
+            Ok(json!({
+                "ok": true,
+                "environment": scene.environment
             }))
         }
         "viewport_set_shading_mode" => {
@@ -950,81 +1083,40 @@ pub(super) fn execute(
         }
         "scene_set_post_process" => {
             let mut settings = scene.post_process;
-            let read_bool = |key: &str| -> Result<Option<bool>, AiError> {
-                match args.get(key) {
-                    None | Some(Value::Null) => Ok(None),
-                    Some(Value::Bool(b)) => Ok(Some(*b)),
-                    Some(_) => Err(AiError::InvalidArguments(format!(
-                        "'{key}' must be a boolean"
-                    ))),
-                }
-            };
-            let read_bounded = |key: &str, min: f32, max: f32| -> Result<Option<f32>, AiError> {
-                match args.get(key) {
-                    None | Some(Value::Null) => Ok(None),
-                    Some(v) => {
-                        let n = v.as_f64().ok_or_else(|| {
-                            AiError::InvalidArguments(format!("'{key}' must be a finite number"))
-                        })? as f32;
-                        if !n.is_finite() || !(min..=max).contains(&n) {
-                            return Err(AiError::InvalidArguments(format!(
-                                "'{key}' must be a finite number in {min}..={max}"
-                            )));
-                        }
-                        Ok(Some(n))
-                    }
-                }
-            };
-            if let Some(v) = read_bool("bloom_enabled")? {
+            if let Some(v) = read_opt_bool(args, "bloom_enabled")? {
                 settings.bloom_enabled = v;
             }
-            if let Some(v) = read_bounded("bloom_threshold", 0.0, 10.0)? {
+            if let Some(v) = read_opt_bounded_f32(args, "bloom_threshold", 0.0, 10.0)? {
                 settings.bloom_threshold = v;
             }
-            if let Some(v) = read_bounded("bloom_intensity", 0.0, 4.0)? {
+            if let Some(v) = read_opt_bounded_f32(args, "bloom_intensity", 0.0, 4.0)? {
                 settings.bloom_intensity = v;
             }
-            if let Some(v) = read_bounded("exposure", 0.05, 8.0)? {
+            if let Some(v) = read_opt_bounded_f32(args, "bloom_radius", 0.25, 4.0)? {
+                settings.bloom_radius = v;
+            }
+            if let Some(v) = read_opt_bool(args, "allow_post_process_in_npr")? {
+                settings.allow_post_process_in_npr = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "exposure", 0.05, 8.0)? {
                 settings.exposure = v;
             }
-            if let Some(v) = read_bool("aces_enabled")? {
+            if let Some(v) = read_opt_bool(args, "aces_enabled")? {
                 settings.aces_enabled = v;
             }
-            if let Some(v) = read_bool("fog_enabled")? {
+            if let Some(v) = read_opt_bool(args, "fog_enabled")? {
                 settings.fog_enabled = v;
             }
-            if let Some(val) = args.get("fog_color").filter(|v| !v.is_null()) {
-                let arr = val.as_array().ok_or_else(|| {
-                    AiError::InvalidArguments("'fog_color' must be [r, g, b] in 0.0..=1.0".into())
-                })?;
-                if arr.len() != 3 {
-                    return Err(AiError::InvalidArguments(
-                        "'fog_color' must have 3 numbers [r, g, b]".into(),
-                    ));
-                }
-                let mut col = [0.0f32; 3];
-                for (i, item) in arr.iter().enumerate() {
-                    let c = item.as_f64().ok_or_else(|| {
-                        AiError::InvalidArguments(
-                            "'fog_color' entries must be finite numbers".into(),
-                        )
-                    })? as f32;
-                    if !c.is_finite() || !(0.0..=1.0).contains(&c) {
-                        return Err(AiError::InvalidArguments(
-                            "'fog_color' entries must be in 0.0..=1.0".into(),
-                        ));
-                    }
-                    col[i] = c;
-                }
+            if let Some(col) = read_opt_rgb(args, "fog_color", 0.0, 1.0)? {
                 settings.fog_color = col;
             }
-            if let Some(v) = read_bounded("fog_density", 0.0, 1.0)? {
+            if let Some(v) = read_opt_bounded_f32(args, "fog_density", 0.0, 1.0)? {
                 settings.fog_density = v;
             }
-            if let Some(v) = read_bounded("fog_start", 0.0, 500.0)? {
+            if let Some(v) = read_opt_bounded_f32(args, "fog_start", 0.0, 5000.0)? {
                 settings.fog_start = v;
             }
-            if let Some(v) = read_bounded("fog_height_falloff", 0.0, 5.0)? {
+            if let Some(v) = read_opt_bounded_f32(args, "fog_height_falloff", 0.0, 5.0)? {
                 settings.fog_height_falloff = v;
             }
             history.execute(scene, Command::SetPostProcess(settings))?;
@@ -1033,6 +1125,132 @@ pub(super) fn execute(
                 "post_process": scene.post_process
             }))
         }
+        "scene_set_sumie_settings" => {
+            let reset = read_opt_bool(args, "reset")?.unwrap_or(false);
+            let mut settings = if reset {
+                tessel_core::SumieSettings::default()
+            } else {
+                scene.sumie
+            };
+            if let Some(v) = read_opt_bounded_f32(args, "outline_width", 0.0, 0.06)? {
+                settings.outline_width = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "paper_grain", 0.0, 0.25)? {
+                settings.paper_grain = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "paper_grain_scale", 2.0, 120.0)? {
+                settings.paper_grain_scale = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "ink_rim_strength", 0.0, 1.0)? {
+                settings.ink_rim_strength = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "ink_rim_power", 0.5, 8.0)? {
+                settings.ink_rim_power = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "specular_strength", 0.0, 0.6)? {
+                settings.specular_strength = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "outline_distance_scale", 0.0, 0.5)? {
+                settings.outline_distance_scale = v;
+            }
+            if let Some(val) = args.get("band_thresholds").filter(|v| !v.is_null()) {
+                let arr = val.as_array().ok_or_else(|| {
+                    AiError::InvalidArguments(
+                        "'band_thresholds' must be [low, high] in 0.0..=1.0".into(),
+                    )
+                })?;
+                if arr.len() != 2 {
+                    return Err(AiError::InvalidArguments(
+                        "'band_thresholds' must have 2 numbers [low, high]".into(),
+                    ));
+                }
+                let lo = arr[0].as_f64().ok_or_else(|| {
+                    AiError::InvalidArguments("'band_thresholds[0]' must be a finite number".into())
+                })? as f32;
+                let hi = arr[1].as_f64().ok_or_else(|| {
+                    AiError::InvalidArguments("'band_thresholds[1]' must be a finite number".into())
+                })? as f32;
+                if !lo.is_finite()
+                    || !hi.is_finite()
+                    || !(0.0..=1.0).contains(&lo)
+                    || !(0.0..=1.0).contains(&hi)
+                    || lo > hi
+                {
+                    return Err(AiError::InvalidArguments(
+                        "'band_thresholds' must be ascending finite numbers [low, high] in 0.0..=1.0"
+                            .into(),
+                    ));
+                }
+                settings.band_thresholds = [lo, hi];
+            }
+            if let Some(col) = read_opt_rgb(args, "ink_color", 0.0, 1.0)? {
+                settings.ink_color = col;
+            }
+            history.execute(scene, Command::SetSumieSettings(settings))?;
+            Ok(json!({
+                "ok": true,
+                "sumie": scene.sumie
+            }))
+        }
         other => Err(AiError::UnknownTool(other.to_string())),
     }
+}
+
+fn read_opt_bool(args: &Value, key: &str) -> Result<Option<bool>, AiError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(AiError::InvalidArguments(format!(
+            "'{key}' must be a boolean"
+        ))),
+    }
+}
+
+fn read_opt_bounded_f32(
+    args: &Value,
+    key: &str,
+    min: f32,
+    max: f32,
+) -> Result<Option<f32>, AiError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let n = v.as_f64().ok_or_else(|| {
+                AiError::InvalidArguments(format!("'{key}' must be a finite number"))
+            })? as f32;
+            if !n.is_finite() || !(min..=max).contains(&n) {
+                return Err(AiError::InvalidArguments(format!(
+                    "'{key}' must be a finite number in {min}..={max}"
+                )));
+            }
+            Ok(Some(n))
+        }
+    }
+}
+
+fn read_opt_rgb(args: &Value, key: &str, min: f32, max: f32) -> Result<Option<[f32; 3]>, AiError> {
+    let Some(val) = args.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let arr = val.as_array().ok_or_else(|| {
+        AiError::InvalidArguments(format!("'{key}' must be [r, g, b] in {min}..={max}"))
+    })?;
+    if arr.len() != 3 {
+        return Err(AiError::InvalidArguments(format!(
+            "'{key}' must have 3 numbers [r, g, b]"
+        )));
+    }
+    let mut col = [0.0f32; 3];
+    for (i, item) in arr.iter().enumerate() {
+        let c = item.as_f64().ok_or_else(|| {
+            AiError::InvalidArguments(format!("'{key}' entries must be finite numbers"))
+        })? as f32;
+        if !c.is_finite() || !(min..=max).contains(&c) {
+            return Err(AiError::InvalidArguments(format!(
+                "'{key}' entries must be in {min}..={max}"
+            )));
+        }
+        col[i] = c;
+    }
+    Ok(Some(col))
 }

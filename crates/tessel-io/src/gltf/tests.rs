@@ -1144,19 +1144,7 @@ fn e5_gltf_spec_invariants_and_deep_group_hierarchy_beyond_16_levels() {
         .unwrap();
     let mesh_id = scene.selected_node.unwrap();
 
-    // SetNodeParent enforces the 16-hop cycle/depth cap (depth 18 fails closed with OutOfBounds).
-    assert!(matches!(
-        history.execute(
-            &mut scene,
-            Command::SetNodeParent {
-                node_id: mesh_id,
-                parent: Some(groups[17]),
-            },
-        ),
-        Err(tessel_core::CoreError::OutOfBounds)
-    ));
-
-    // Parenting within the 16-hop cap (Group_14, 15 ancestors) succeeds.
+    // Parenting to Group_14 (15 ancestors) succeeds under unified MAX_NODE_HIERARCHY_DEPTH (64).
     history
         .execute(
             &mut scene,
@@ -1166,6 +1154,60 @@ fn e5_gltf_spec_invariants_and_deep_group_hierarchy_beyond_16_levels() {
             },
         )
         .unwrap();
+
+    // Verify exceeding unified MAX_NODE_HIERARCHY_DEPTH (64) fails closed with OutOfBounds
+    // on both CreateGroupNode and SetNodeParent.
+    {
+        let mut deep_scene = SceneState::new();
+        let mut deep_hist = tessel_core::HistoryStack::new();
+        let mut last_g = None;
+        for d in 0..tessel_core::MAX_NODE_HIERARCHY_DEPTH {
+            deep_hist
+                .execute(
+                    &mut deep_scene,
+                    Command::CreateGroupNode {
+                        name: format!("Cap_{d}"),
+                        transform: tessel_core::Transform::default(),
+                        parent: last_g,
+                    },
+                )
+                .unwrap();
+            last_g = deep_scene.selected_node;
+        }
+        assert!(matches!(
+            deep_hist.execute(
+                &mut deep_scene,
+                Command::CreateGroupNode {
+                    name: "CapOverflow".into(),
+                    transform: tessel_core::Transform::default(),
+                    parent: last_g,
+                },
+            ),
+            Err(tessel_core::CoreError::OutOfBounds)
+        ));
+        deep_hist
+            .execute(
+                &mut deep_scene,
+                Command::CreatePrimitiveMesh {
+                    name: "CapMesh".into(),
+                    kind: tessel_core::PrimitiveKind::Cube,
+                    size: 1.0,
+                    material: PaletteIndex::DEFAULT_ACTIVE,
+                },
+            )
+            .unwrap();
+        let cap_mesh = deep_scene.selected_node.unwrap();
+        assert!(matches!(
+            deep_hist.execute(
+                &mut deep_scene,
+                Command::SetNodeParent {
+                    node_id: cap_mesh,
+                    parent: last_g,
+                },
+            ),
+            Err(tessel_core::CoreError::OutOfBounds)
+        ));
+    }
 
     assert!(has_group_ancestor(&scene, mesh_id));
 

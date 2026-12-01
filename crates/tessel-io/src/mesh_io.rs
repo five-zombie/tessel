@@ -12,14 +12,24 @@ use tessel_core::{
 
 use crate::error::IoError;
 use crate::gltf::CollectedMesh;
-use crate::ExportPreset;
+use crate::{prepare_scene_for_export, ExportOptions, ExportPreset};
 
 /// Exports visible scene 3D geometry to Wavefront `.obj` text.
 pub fn export_obj_string(
     scene: &SceneState,
     preset: ExportPreset,
 ) -> Result<(String, usize), IoError> {
-    let mesh = CollectedMesh::from_scene(scene, preset)?;
+    export_obj_string_with_options(scene, ExportOptions::from_preset(preset))
+}
+
+/// Exports scene 3D geometry to Wavefront `.obj` text honoring `ExportOptions` (`S4`).
+pub fn export_obj_string_with_options(
+    scene: &SceneState,
+    opts: ExportOptions,
+) -> Result<(String, usize), IoError> {
+    let scale = opts.effective_scale()?;
+    let prepared = prepare_scene_for_export(scene, &opts)?;
+    let mesh = CollectedMesh::from_scene(prepared.scene.as_ref(), scale)?;
     let mut out = String::from("# Exported by Tessel\no TesselAsset\n");
 
     for p in &mesh.positions {
@@ -46,7 +56,17 @@ pub fn export_stl_bytes(
     scene: &SceneState,
     preset: ExportPreset,
 ) -> Result<(Vec<u8>, usize), IoError> {
-    let mesh = CollectedMesh::from_scene(scene, preset)?;
+    export_stl_bytes_with_options(scene, ExportOptions::from_preset(preset))
+}
+
+/// Exports scene 3D geometry to binary `.stl` honoring `ExportOptions` (`S4`).
+pub fn export_stl_bytes_with_options(
+    scene: &SceneState,
+    opts: ExportOptions,
+) -> Result<(Vec<u8>, usize), IoError> {
+    let scale = opts.effective_scale()?;
+    let prepared = prepare_scene_for_export(scene, &opts)?;
+    let mesh = CollectedMesh::from_scene(prepared.scene.as_ref(), scale)?;
     let tri_count = mesh.indices.len() / 3;
     let mut out = Vec::with_capacity(84 + tri_count * 50);
 
@@ -989,10 +1009,10 @@ pub fn import_mesh_from_path(
 }
 
 /// Loads a custom `.png` or `.jpg`/`.jpeg` texture image (e.g. from Blender, Poly Haven, AmbientCG)
-/// into a `MeshTexture`, downscaling safely if larger than 1024x1024.
+/// into a `MeshTexture`, downscaling safely if larger than `MAX_MESH_TEX_SIZE` (4096x4096).
 const MAX_IMPORT_IMAGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_IMPORT_IMAGE_DIM: u32 = 4096;
-const MAX_IMPORT_IMAGE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_IMPORT_IMAGE_DIM: u32 = tessel_core::MAX_MESH_TEX_SIZE;
+const MAX_IMPORT_IMAGE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
 
 pub fn import_mesh_texture_from_path(path: &Path) -> Result<MeshTexture, IoError> {
     let meta = fs::metadata(path)?;
@@ -1008,8 +1028,8 @@ pub fn import_mesh_texture_from_path(path: &Path) -> Result<MeshTexture, IoError
     limits.max_alloc = Some(MAX_IMPORT_IMAGE_ALLOC_BYTES);
     reader.limits(limits);
     let mut img = reader.decode()?;
-    if img.width() > 1024 || img.height() > 1024 {
-        img = img.thumbnail(1024, 1024);
+    if img.width() > MAX_IMPORT_IMAGE_DIM || img.height() > MAX_IMPORT_IMAGE_DIM {
+        img = img.thumbnail(MAX_IMPORT_IMAGE_DIM, MAX_IMPORT_IMAGE_DIM);
     }
     let rgba = img.to_rgba8();
     let (width, height) = rgba.dimensions();

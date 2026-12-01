@@ -17,6 +17,34 @@ pub(super) fn project_tools() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "viewport_set_grid",
+            "description": "Configure 3D ground reference grid visibility, spacing, opacity, and color, plus optional ground shadow visibility/opacity/pedestal color (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "show_grid": { "type": "boolean" },
+                    "grid_spacing": { "type": "number", "minimum": 0.1, "maximum": 10.0 },
+                    "grid_opacity": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "grid_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3 },
+                    "show_ground_shadow": { "type": "boolean" },
+                    "ground_shadow_opacity": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "shadow_opacity": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Alias for ground_shadow_opacity" },
+                    "pedestal_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3 },
+                    "reset": { "type": "boolean", "description": "Reset grid and ground shadow settings to defaults before applying overrides" }
+                }
+            }
+        }),
+        json!({
+            "name": "project_new",
+            "description": "Reset the active scene and undo history to a fresh empty project (optionally setting the starting mode).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["pixel", "voxel", "lowpoly", "character"] }
+                }
+            }
+        }),
+        json!({
             "name": "project_save",
             "description": "Atomically save the current editable scene (nodes, palette, rig, animations) to a .tessel project archive inside the allowed export directory.",
             "inputSchema": {
@@ -40,13 +68,19 @@ pub(super) fn project_tools() -> Vec<Value> {
         }),
         json!({
             "name": "project_export",
-            "description": "Export the current scene inside the allowed export directory. Format matrix: glb/obj/stl export 3D geometry (Voxel/LowPoly/Character); vox exports the active VoxelVolume; png/gif export ONLY the active PixelCanvas (active frame for png, all frames for gif — fails with EmptyCanvas in 3D-only scenes; use viewport_screenshot for 3D PNG or viewport_render_turntable_gif for 3D GIF).",
+            "description": "Export the current scene inside the allowed export directory. Format matrix: glb/obj/stl export 3D geometry (Voxel/LowPoly/Character) with optional custom_scale, up_axis (y_up/z_up), pivot (keep/bottom_center/center/min_corner), and selected_only; vox exports the active VoxelVolume; png/gif export the active PixelCanvas (gif supports gif_quality 1..=100 and gif_loop_count).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "filename": { "type": "string" },
                     "format": { "type": "string", "enum": ["glb", "obj", "stl", "vox", "png", "gif"] },
-                    "preset": { "type": "string", "enum": ["godot4", "unity", "unreal", "threejs", "print3d"] }
+                    "preset": { "type": "string", "enum": ["godot4", "unity", "unreal", "threejs", "print3d"] },
+                    "custom_scale": { "type": "number", "minimum": 0.001, "maximum": 10000.0 },
+                    "up_axis": { "type": "string", "enum": ["y_up", "z_up"] },
+                    "pivot": { "type": "string", "enum": ["keep", "bottom_center", "center", "min_corner"] },
+                    "selected_only": { "type": "boolean" },
+                    "gif_quality": { "type": "integer", "minimum": 1, "maximum": 100 },
+                    "gif_loop_count": { "type": ["integer", "null"], "minimum": 0, "maximum": 65535 }
                 },
                 "required": ["filename", "format"]
             }
@@ -84,8 +118,19 @@ pub(super) fn project_tools() -> Vec<Value> {
                     "yaw": { "type": "number" },
                     "pitch": { "type": "number" },
                     "distance": { "type": "number", "minimum": 0.25 },
+                    "fov_deg": { "type": "number", "minimum": 15.0, "maximum": 110.0, "description": "Vertical field of view in degrees (15..=110; overrides 'telephoto' when both are provided)" },
                     "orthographic": { "type": "boolean", "description": "Use orthographic projection (flat perspective for NPR/turnarounds)" },
                     "telephoto": { "type": "boolean", "description": "Use narrow 22-degree telephoto FOV (false resets to 45 deg)" }
+                }
+            }
+        }),
+        json!({
+            "name": "camera_focus",
+            "description": "Frame the currently selected node (or full visible scene bounds) by fitting target and distance on the live viewport or scene camera. Requires the live GUI viewport.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "camera": { "type": "string", "enum": ["viewport", "scene"] }
                 }
             }
         }),
@@ -186,6 +231,7 @@ pub(super) fn project_tools() -> Vec<Value> {
                     "yaw": { "type": "number", "description": "Camera yaw in radians (use yaw_deg for degrees)" },
                     "pitch": { "type": "number", "description": "Camera pitch in radians (use pitch_deg for degrees)" },
                     "distance": { "type": "number", "minimum": 0.25 },
+                    "fov_deg": { "type": "number", "minimum": 15.0, "maximum": 110.0, "description": "Vertical field of view in degrees (15..=110; overrides 'telephoto' when both are provided)" },
                     "preview": { "type": "boolean" },
                     "orthographic": { "type": "boolean", "description": "Render with orthographic projection" },
                     "telephoto": { "type": "boolean", "description": "Render with narrow 22-degree telephoto FOV" }
@@ -209,11 +255,14 @@ pub(super) fn project_tools() -> Vec<Value> {
                     "yaw": { "type": "number", "description": "Starting camera yaw in radians (use yaw_deg for degrees)" },
                     "pitch": { "type": "number", "description": "Camera pitch in radians (use pitch_deg for degrees)" },
                     "distance": { "type": "number", "minimum": 0.25 },
+                    "fov_deg": { "type": "number", "minimum": 15.0, "maximum": 110.0, "description": "Vertical field of view in degrees (15..=110; overrides 'telephoto' when both are provided)" },
                     "preview": { "type": "boolean" },
                     "orthographic": { "type": "boolean", "description": "Render turntable with orthographic projection" },
                     "telephoto": { "type": "boolean", "description": "Render turntable with narrow 22-degree telephoto FOV" },
                     "clip_name": { "type": "string" },
-                    "clip_index": { "type": "integer", "minimum": 0 }
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "gif_quality": { "type": "integer", "minimum": 1, "maximum": 100, "description": "GIF quantization quality (1..=100, default 85)" },
+                    "gif_loop_count": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "GIF repeat count (0 = infinite loop, default 0)" }
                 },
                 "required": ["filename"]
             }

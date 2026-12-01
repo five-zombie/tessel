@@ -1,22 +1,362 @@
+use std::cell::Cell;
+
 use glam::Vec3;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::palette::Rgba8;
 
 pub const DEFAULT_MESH_TEX_SIZE: u32 = 256;
+pub const MAX_MESH_TEX_SIZE: u32 = 4096;
+const MAX_MESH_TEX_BYTES: usize = (MAX_MESH_TEX_SIZE as usize) * (MAX_MESH_TEX_SIZE as usize) * 4;
+
+thread_local! {
+    static MESH_TEX_DECODE_BUDGET: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// Executes `f` with a cumulative decoded byte budget across all `MeshTexture`s deserialized on the
+/// current thread, preventing multi-texture RLE OOM amplification bombs during `.tessel` loading.
+pub fn with_mesh_tex_decode_budget<T>(max_bytes: usize, f: impl FnOnce() -> T) -> T {
+    struct ResetGuard(Option<usize>);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            MESH_TEX_DECODE_BUDGET.with(|b| b.set(self.0));
+        }
+    }
+    let prev = MESH_TEX_DECODE_BUDGET.with(|b| b.replace(Some(max_bytes)));
+    let _guard = ResetGuard(prev);
+    f()
+}
+
+fn consume_mesh_tex_budget(bytes: usize) -> Result<(), &'static str> {
+    MESH_TEX_DECODE_BUDGET.with(|cell| {
+        if let Some(remaining) = cell.get() {
+            match remaining.checked_sub(bytes) {
+                Some(next) => {
+                    cell.set(Some(next));
+                    Ok(())
+                }
+                None => Err("total decoded mesh texture bytes across scene exceed budget"),
+            }
+        } else {
+            Ok(())
+        }
+    })
+}
 
 /// Sub-Unit: Per-mesh 2D RGBA texture used for freeform 3D texture painting on `LowPolyMesh`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MeshTexture {
     pub width: u32,
     pub height: u32,
+    #[serde(with = "compact_rgba")]
     pub rgba: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+struct RawMeshTexture {
+    width: u32,
+    height: u32,
+    #[serde(with = "compact_rgba")]
+    rgba: Vec<u8>,
+}
+
+impl<'de> Deserialize<'de> for MeshTexture {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawMeshTexture::deserialize(deserializer)?;
+        if raw.width == 0
+            || raw.height == 0
+            || raw.width > MAX_MESH_TEX_SIZE
+            || raw.height > MAX_MESH_TEX_SIZE
+        {
+            return Err(serde::de::Error::custom(format!(
+                "mesh texture dimensions {}x{} outside 1..={MAX_MESH_TEX_SIZE}",
+                raw.width, raw.height
+            )));
+        }
+        let expected = (raw.width as usize)
+            .checked_mul(raw.height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| serde::de::Error::custom("mesh texture dimension overflow"))?;
+        if raw.rgba.len() != expected {
+            return Err(serde::de::Error::custom(format!(
+                "mesh texture rgba length {} does not match {}x{}x4 ({expected})",
+                raw.rgba.len(),
+                raw.width,
+                raw.height
+            )));
+        }
+        Ok(Self {
+            width: raw.width,
+            height: raw.height,
+            rgba: raw.rgba,
+        })
+    }
+}
+
+/// Compact deterministic serde encoding for `MeshTexture::rgba`:
+/// - Uses RGBA pixel RLE (`{"rle_rgba":[[count,packed_u32],...]}`) when run count is compact (`<= pixels/4`),
+///   compressing uniform/baked/painted 4K maps to kilobytes.
+/// - Falls back to standard Base64 (`{"b64":"..."}`) for high-entropy textures (guaranteed `<= 85.3 MiB` at 4K,
+///   well below `MAX_SCENE_JSON_BYTES = 256 MiB`).
+/// - Deserializes all three formats: `{"rle_rgba":...}`, `{"b64":...}`, and legacy flat JSON byte arrays `[r,g,b,a,...]`.
+mod compact_rgba {
+    use std::fmt;
+
+    use serde::de::{self, MapAccess, SeqAccess, Visitor};
+    use serde::ser::{SerializeMap, SerializeSeq};
+    use serde::{Deserializer, Serialize, Serializer};
+
+    use super::{consume_mesh_tex_budget, MAX_MESH_TEX_BYTES};
+
+    const B64_TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    fn encode_base64(input: &[u8]) -> String {
+        let out_len = input.len().div_ceil(3).saturating_mul(4);
+        let mut out = String::with_capacity(out_len);
+        let mut chunks = input.chunks_exact(3);
+        for chunk in &mut chunks {
+            let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+            out.push(B64_TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(B64_TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(B64_TABLE[((n >> 6) & 63) as usize] as char);
+            out.push(B64_TABLE[(n & 63) as usize] as char);
+        }
+        let rem = chunks.remainder();
+        if rem.len() == 1 {
+            let n = u32::from(rem[0]) << 16;
+            out.push(B64_TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(B64_TABLE[((n >> 12) & 63) as usize] as char);
+            out.push('=');
+            out.push('=');
+        } else if rem.len() == 2 {
+            let n = (u32::from(rem[0]) << 16) | (u32::from(rem[1]) << 8);
+            out.push(B64_TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(B64_TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(B64_TABLE[((n >> 6) & 63) as usize] as char);
+            out.push('=');
+        }
+        out
+    }
+
+    fn b64_val(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some(u32::from(b - b'A')),
+            b'a'..=b'z' => Some(u32::from(b - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(b - b'0') + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+
+    fn decode_base64_bounded(s: &str) -> Result<Vec<u8>, &'static str> {
+        let bytes = s.as_bytes();
+        if !bytes.len().is_multiple_of(4) {
+            return Err("invalid base64 length");
+        }
+        let max_b64_len = MAX_MESH_TEX_BYTES.div_ceil(3).saturating_mul(4);
+        if bytes.len() > max_b64_len {
+            return Err("base64 mesh texture exceeds maximum size");
+        }
+        let est_decoded = (bytes.len() / 4).saturating_mul(3);
+        let pad = if bytes.ends_with(b"==") {
+            2
+        } else if bytes.ends_with(b"=") {
+            1
+        } else {
+            0
+        };
+        let exact_len = est_decoded.saturating_sub(pad);
+        if exact_len > MAX_MESH_TEX_BYTES {
+            return Err("decoded mesh texture exceeds maximum size");
+        }
+        consume_mesh_tex_budget(exact_len)?;
+        let mut out = Vec::with_capacity(exact_len);
+        let mut iter = bytes.chunks_exact(4).peekable();
+        while let Some(chunk) = iter.next() {
+            let is_last = iter.peek().is_none();
+            let a = b64_val(chunk[0]).ok_or("invalid base64 char")?;
+            let b = b64_val(chunk[1]).ok_or("invalid base64 char")?;
+            if chunk[2] == b'=' {
+                if !is_last || chunk[3] != b'=' {
+                    return Err("invalid base64 padding");
+                }
+                let n = (a << 18) | (b << 12);
+                out.push(((n >> 16) & 0xFF) as u8);
+            } else if chunk[3] == b'=' {
+                if !is_last {
+                    return Err("invalid base64 padding");
+                }
+                let c = b64_val(chunk[2]).ok_or("invalid base64 char")?;
+                let n = (a << 18) | (b << 12) | (c << 6);
+                out.push(((n >> 16) & 0xFF) as u8);
+                out.push(((n >> 8) & 0xFF) as u8);
+            } else {
+                let c = b64_val(chunk[2]).ok_or("invalid base64 char")?;
+                let d = b64_val(chunk[3]).ok_or("invalid base64 char")?;
+                let n = (a << 18) | (b << 12) | (c << 6) | d;
+                out.push(((n >> 16) & 0xFF) as u8);
+                out.push(((n >> 8) & 0xFF) as u8);
+                out.push((n & 0xFF) as u8);
+            }
+            if out.len() > MAX_MESH_TEX_BYTES {
+                return Err("decoded mesh texture exceeds maximum size");
+            }
+        }
+        Ok(out)
+    }
+
+    struct RleRgbaRuns<'a>(&'a [[u8; 4]]);
+
+    impl Serialize for RleRgbaRuns<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut seq = serializer.serialize_seq(None)?;
+            let mut iter = self.0.iter();
+            if let Some(&first) = iter.next() {
+                let mut current = u32::from_be_bytes(first);
+                let mut count: u32 = 1;
+                for &px in iter {
+                    let packed = u32::from_be_bytes(px);
+                    if packed == current && count < u32::MAX {
+                        count += 1;
+                    } else {
+                        seq.serialize_element(&(count, current))?;
+                        current = packed;
+                        count = 1;
+                    }
+                }
+                seq.serialize_element(&(count, current))?;
+            }
+            seq.end()
+        }
+    }
+
+    fn count_rle_runs(pixels: &[[u8; 4]], limit: usize) -> Option<usize> {
+        let mut iter = pixels.iter();
+        let first = iter.next()?;
+        let mut current = *first;
+        let mut runs = 1usize;
+        for &px in iter {
+            if px != current {
+                current = px;
+                runs += 1;
+                if runs > limit {
+                    return None;
+                }
+            }
+        }
+        Some(runs)
+    }
+
+    pub fn serialize<S: Serializer>(rgba: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(1))?;
+        if rgba.len().is_multiple_of(4) && !rgba.is_empty() {
+            let pixels = rgba.as_chunks::<4>().0;
+            // Use compact RGBA RLE when run count <= pixels / 4 (saves >60% vs base64).
+            let rle_limit = (pixels.len() / 4).max(16);
+            if count_rle_runs(pixels, rle_limit).is_some() {
+                map.serialize_entry("rle_rgba", &RleRgbaRuns(pixels))?;
+                return map.end();
+            }
+        }
+        let encoded = encode_base64(rgba);
+        map.serialize_entry("b64", &encoded)?;
+        map.end()
+    }
+
+    struct BoundedRleRgba(Vec<u8>);
+
+    impl<'de> serde::Deserialize<'de> for BoundedRleRgba {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct RunsVisitor;
+            impl<'de> Visitor<'de> for RunsVisitor {
+                type Value = BoundedRleRgba;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a sequence of [count, packed_rgba_u32] runs")
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    let mut out = Vec::new();
+                    while let Some((count, packed)) = seq.next_element::<(u32, u32)>()? {
+                        if count == 0 {
+                            return Err(de::Error::custom("RLE rgba run count must be >= 1"));
+                        }
+                        let add_bytes = (count as usize)
+                            .checked_mul(4)
+                            .ok_or_else(|| de::Error::custom("RLE rgba byte overflow"))?;
+                        let next_len = out
+                            .len()
+                            .checked_add(add_bytes)
+                            .filter(|&n| n <= MAX_MESH_TEX_BYTES)
+                            .ok_or_else(|| {
+                                de::Error::custom("RLE rgba texture exceeds maximum size")
+                            })?;
+                        consume_mesh_tex_budget(add_bytes).map_err(de::Error::custom)?;
+                        out.reserve(next_len - out.len());
+                        let bytes = packed.to_be_bytes();
+                        for _ in 0..count {
+                            out.extend_from_slice(&bytes);
+                        }
+                    }
+                    Ok(BoundedRleRgba(out))
+                }
+            }
+            deserializer.deserialize_seq(RunsVisitor)
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        struct RgbaVisitor;
+        impl<'de> Visitor<'de> for RgbaVisitor {
+            type Value = Vec<u8>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(
+                    "an RGBA object {\"rle_rgba\":...} / {\"b64\":...} or legacy byte array",
+                )
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(b) = seq.next_element::<u8>()? {
+                    if out.len() >= MAX_MESH_TEX_BYTES {
+                        return Err(de::Error::custom("mesh texture rgba exceeds maximum size"));
+                    }
+                    consume_mesh_tex_budget(1).map_err(de::Error::custom)?;
+                    out.push(b);
+                }
+                Ok(out)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut decoded: Option<Vec<u8>> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if decoded.is_some() {
+                        return Err(de::Error::custom("duplicate mesh texture data field"));
+                    }
+                    match key.as_str() {
+                        "rle_rgba" => {
+                            let runs: BoundedRleRgba = map.next_value()?;
+                            decoded = Some(runs.0);
+                        }
+                        "b64" => {
+                            let s: String = map.next_value()?;
+                            let bytes = decode_base64_bounded(&s).map_err(de::Error::custom)?;
+                            decoded = Some(bytes);
+                        }
+                        other => {
+                            return Err(de::Error::unknown_field(other, &["rle_rgba", "b64"]));
+                        }
+                    }
+                }
+                decoded.ok_or_else(|| de::Error::missing_field("rle_rgba or b64"))
+            }
+        }
+        deserializer.deserialize_any(RgbaVisitor)
+    }
 }
 
 impl MeshTexture {
     pub fn solid(width: u32, height: u32, color: Rgba8) -> Self {
-        let w = width.clamp(16, 1024);
-        let h = height.clamp(16, 1024);
+        let w = width.clamp(16, MAX_MESH_TEX_SIZE);
+        let h = height.clamp(16, MAX_MESH_TEX_SIZE);
         let pixel_count = (w as usize).saturating_mul(h as usize);
         let mut rgba = Vec::with_capacity(pixel_count * 4);
         for _ in 0..pixel_count {
@@ -95,8 +435,10 @@ impl MeshTexture {
 
     pub fn restore_pixels(&mut self, edits: &[(usize, [u8; 4])]) {
         for &(offset, prev) in edits.iter().rev() {
-            if offset + 4 <= self.rgba.len() {
-                self.rgba[offset..offset + 4].copy_from_slice(&prev);
+            if let Some(end) = offset.checked_add(4) {
+                if end <= self.rgba.len() {
+                    self.rgba[offset..end].copy_from_slice(&prev);
+                }
             }
         }
     }

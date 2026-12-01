@@ -29,7 +29,54 @@ impl SculptBrushKind {
     }
 }
 
-/// Parameters for a single deterministic organic sculpting brush stroke (`M2`).
+/// Radial falloff curve for organic sculpting brushes (`S4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SculptFalloff {
+    /// Smooth quadratic-squared falloff `(1 - d^2/r^2)^2` (default).
+    #[default]
+    Smooth,
+    /// Linear cone falloff `1 - d/r`.
+    Linear,
+    /// Sharp pin-point falloff `(1 - d/r)^3`.
+    Sharp,
+    /// Flat constant falloff `1.0` inside brush radius.
+    Constant,
+}
+
+impl SculptFalloff {
+    pub const ALL: [Self; 4] = [Self::Smooth, Self::Linear, Self::Sharp, Self::Constant];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Smooth => "Smooth",
+            Self::Linear => "Linear",
+            Self::Sharp => "Sharp",
+            Self::Constant => "Constant",
+        }
+    }
+
+    pub fn evaluate(self, dist_sq: f32, radius_sq: f32) -> f32 {
+        if !dist_sq.is_finite() || !radius_sq.is_finite() || radius_sq <= 0.0 {
+            return 0.0;
+        }
+        let t_sq = (dist_sq / radius_sq).clamp(0.0, 1.0);
+        match self {
+            Self::Smooth => {
+                let inv = 1.0 - t_sq;
+                inv * inv
+            }
+            Self::Linear => (1.0 - t_sq.sqrt()).clamp(0.0, 1.0),
+            Self::Sharp => {
+                let inv = (1.0 - t_sq.sqrt()).clamp(0.0, 1.0);
+                inv * inv * inv
+            }
+            Self::Constant => 1.0,
+        }
+    }
+}
+
+/// Parameters for a single deterministic organic sculpting brush stroke (`M2`, extended in `S4`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SculptStrokeParams {
     pub brush: SculptBrushKind,
@@ -39,6 +86,8 @@ pub struct SculptStrokeParams {
     pub radius: f32,
     pub strength: f32,
     pub mirror_x: bool,
+    #[serde(default)]
+    pub falloff: SculptFalloff,
 }
 
 fn build_vertex_adjacency(mesh: &LowPolyMesh) -> Vec<Vec<usize>> {
@@ -64,37 +113,8 @@ fn build_vertex_adjacency(mesh: &LowPolyMesh) -> Vec<Vec<usize>> {
     adj
 }
 
-fn compute_smooth_vertex_normals(mesh: &LowPolyMesh) -> Vec<Vec3> {
-    let mut normals = vec![Vec3::ZERO; mesh.vertices.len()];
-    for face in &mesh.faces {
-        if face.vertices.len() < 3 {
-            continue;
-        }
-        let (Some(&v0), Some(&v1), Some(&v2)) = (
-            mesh.vertices.get(face.vertices[0]),
-            mesh.vertices.get(face.vertices[1]),
-            mesh.vertices.get(face.vertices[2]),
-        ) else {
-            continue;
-        };
-        let n = (v1 - v0).cross(v2 - v0).normalize_or_zero();
-        if n.is_finite() {
-            for &vi in &face.vertices {
-                if let Some(acc) = normals.get_mut(vi) {
-                    *acc += n;
-                }
-            }
-        }
-    }
-    for n in &mut normals {
-        let len = n.length();
-        *n = if len > 1e-6 { *n / len } else { Vec3::Y };
-    }
-    normals
-}
-
-/// Applies one deterministic sculpting brush stroke to `mesh` with smooth cubic falloff
-/// and optional X-mirror symmetry. Returns `(vertex_index, previous_position)` pairs for undo.
+/// Applies one deterministic sculpting brush stroke to `mesh` with configurable radial falloff
+/// (`SculptFalloff`) and optional X-mirror symmetry. Returns `(vertex_index, previous_position)` pairs for undo.
 pub fn apply_sculpt_stroke(
     mesh: &mut LowPolyMesh,
     params: SculptStrokeParams,
@@ -127,7 +147,7 @@ pub fn apply_sculpt_stroke(
         params.brush,
         SculptBrushKind::Inflate | SculptBrushKind::Crease
     ) {
-        Some(compute_smooth_vertex_normals(mesh))
+        Some(super::ops::compute_smooth_vertex_normals(mesh))
     } else {
         None
     };
@@ -156,8 +176,7 @@ pub fn apply_sculpt_stroke(
             if dist_sq >= radius_sq {
                 continue;
             }
-            let t = (dist_sq / radius_sq).clamp(0.0, 1.0);
-            let falloff = (1.0 - t) * (1.0 - t);
+            let falloff = params.falloff.evaluate(dist_sq, radius_sq);
             let w = falloff * strength;
 
             let new_pos = match params.brush {
@@ -234,6 +253,7 @@ mod tests {
                 radius: 0.75,
                 strength: 0.5,
                 mirror_x: true,
+                falloff: SculptFalloff::Smooth,
             },
         );
         assert!(
@@ -251,6 +271,7 @@ mod tests {
                 radius: 0.8,
                 strength: 0.8,
                 mirror_x: false,
+                falloff: SculptFalloff::Linear,
             },
         );
         assert!(!undo_grab.is_empty());
@@ -265,6 +286,7 @@ mod tests {
                 radius: 2.0,
                 strength: 0.5,
                 mirror_x: false,
+                falloff: SculptFalloff::Sharp,
             },
         );
         assert!(!undo_smooth.is_empty());
@@ -279,6 +301,7 @@ mod tests {
                 radius: 1.5,
                 strength: 0.5,
                 mirror_x: false,
+                falloff: SculptFalloff::Constant,
             },
         );
         assert!(!undo_crease.is_empty());

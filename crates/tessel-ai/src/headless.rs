@@ -108,6 +108,8 @@ pub struct TurntableArgs {
     pub clip_name: Option<String>,
     pub clip_index: Option<usize>,
     pub camera: OrbitCamera,
+    pub gif_quality: u8,
+    pub gif_loop_count: u16,
 }
 
 /// Validates `viewport_render_turntable_gif` arguments and output path before GPU allocation.
@@ -125,6 +127,8 @@ pub fn parse_turntable_args(
     let frames = parse_opt_u32_clamped(args, "frames", 16, 4, 36)?;
     let fps = parse_opt_u32_clamped(args, "fps", 12, 2, 30)?;
     let preview = parse_opt_bool_default(args, "preview", true)?;
+    let gif_quality = parse_opt_u32_clamped(args, "gif_quality", 85, 1, 100)? as u8;
+    let gif_loop_count = parse_opt_u32_clamped(args, "gif_loop_count", 0, 0, 65535)? as u16;
     let clip_name = match args.get("clip_name") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.clone()),
@@ -157,6 +161,8 @@ pub fn parse_turntable_args(
         clip_name,
         clip_index,
         camera,
+        gif_quality,
+        gif_loop_count,
     })
 }
 
@@ -168,10 +174,6 @@ pub fn render_turntable_gif_with_renderer(
     scene: &SceneState,
     parsed: &TurntableArgs,
 ) -> Result<Value, AiError> {
-    if let Some(parent) = parsed.target_path.parent() {
-        std::fs::create_dir_all(parent).map_err(tessel_io::IoError::from)?;
-    }
-
     let mut work_scene = scene.clone();
     let active_clip_duration: Option<f32> = work_scene.character_rig.as_mut().and_then(|rig| {
         if let Some(ci) = parsed.clip_index {
@@ -209,11 +211,19 @@ pub fn render_turntable_gif_with_renderer(
             &[],
         )
         .map_err(|e| AiError::InvalidArguments(format!("gif encoder init failed: {e}")))?;
+        let repeat = if parsed.gif_loop_count == 0 {
+            gif::Repeat::Infinite
+        } else {
+            gif::Repeat::Finite(parsed.gif_loop_count)
+        };
         encoder
-            .set_repeat(gif::Repeat::Infinite)
+            .set_repeat(repeat)
             .map_err(|e| AiError::InvalidArguments(format!("gif repeat failed: {e}")))?;
 
         let delay_cs = (100 / parsed.fps).max(3) as u16;
+        // Map user quality 1..=100 -> NeuQuant speed 30..=1 (higher quality = slower/more accurate)
+        let q = parsed.gif_quality.clamp(1, 100);
+        let speed = (30 - ((u32::from(q) - 1) * 29 / 99)) as i32;
         let base_yaw = parsed.camera.yaw;
         for i in 0..parsed.frames {
             let frac = i as f32 / parsed.frames as f32;
@@ -245,7 +255,7 @@ pub fn render_turntable_gif_with_renderer(
             let (w, h, mut rgba) = viewport
                 .capture_rgba_bytes(device, queue)
                 .map_err(|e| AiError::InvalidArguments(format!("turntable capture failed: {e}")))?;
-            let mut frame = gif::Frame::from_rgba_speed(w as u16, h as u16, &mut rgba, 10);
+            let mut frame = gif::Frame::from_rgba_speed(w as u16, h as u16, &mut rgba, speed);
             frame.delay = delay_cs;
             encoder
                 .write_frame(&frame)
@@ -253,6 +263,11 @@ pub fn render_turntable_gif_with_renderer(
         }
     }
 
+    if let Some(parent) = parsed.target_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(tessel_io::IoError::from)?;
+        }
+    }
     let size = gif_bytes.len();
     std::fs::write(&parsed.target_path, gif_bytes).map_err(tessel_io::IoError::from)?;
     Ok(json!({
@@ -373,7 +388,7 @@ impl HeadlessRenderer {
 /// wide default).
 pub fn screenshot_camera(args: &serde_json::Value) -> Result<OrbitCamera, AiError> {
     let mut cam = OrbitCamera::new();
-    cam.distance = 3.0;
+    cam.set_distance(3.0);
     cam.target = glam::Vec3::new(0.0, 0.5, 0.0);
     if let Some(t) = args.get("target").filter(|v| !v.is_null()) {
         let arr = t.as_array().ok_or_else(|| {
@@ -430,10 +445,18 @@ pub fn screenshot_camera(args: &serde_json::Value) -> Result<OrbitCamera, AiErro
                 "screenshot 'distance' must be > 0".into(),
             ));
         }
-        cam.distance = distance.clamp(0.25, 120.0);
+        cam.set_distance(distance);
     }
     if parse_opt_bool_default(args, "telephoto", false)? {
         cam.set_telephoto();
+    }
+    if let Some(fov_deg) = num("fov_deg")? {
+        if !(15.0..=110.0).contains(&fov_deg) {
+            return Err(AiError::InvalidArguments(
+                "screenshot 'fov_deg' must be in 15.0..=110.0".into(),
+            ));
+        }
+        cam.set_fov_degrees(fov_deg);
     }
     if parse_opt_bool_default(args, "orthographic", false)? {
         cam.set_orthographic(true);
@@ -492,9 +515,13 @@ mod tests {
             serde_json::json!({ "target": [0.0, 0.0, f64::NAN] }),
             serde_json::json!({ "distance": -2.0 }),
             serde_json::json!({ "distance": 0.0 }),
+            serde_json::json!({ "fov_deg": 5.0 }),
+            serde_json::json!({ "fov_deg": 140.0 }),
         ] {
             assert!(screenshot_camera(&bad).is_err(), "should reject {bad}");
         }
+        let wide = screenshot_camera(&serde_json::json!({ "fov_deg": 75.0 })).unwrap();
+        assert!((wide.fov_y_radians.to_degrees() - 75.0).abs() < 1e-3);
     }
 
     #[test]

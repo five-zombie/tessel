@@ -141,23 +141,66 @@ pub fn prune_and_normalize_weights(w: &mut VertexSkinWeights) {
     }
 }
 
+/// Safely normalizes a quaternion, falling back to `Quat::IDENTITY` on zero-length or non-finite inputs.
+pub fn safe_quat_normalize(q: Quat) -> Quat {
+    if q.is_finite() && q.length_squared() > 1e-12 {
+        let n = q.normalize();
+        if n.is_finite() {
+            return n;
+        }
+    }
+    Quat::IDENTITY
+}
+
 /// Safely extracts a rotation quaternion from a world transform matrix without panicking on zero scale.
-fn safe_matrix_rotation(m: glam::Mat4) -> Quat {
+pub fn safe_matrix_rotation(m: glam::Mat4) -> Quat {
     let x = m.x_axis.truncate().normalize_or_zero();
     let y = m.y_axis.truncate().normalize_or_zero();
     let z = m.z_axis.truncate().normalize_or_zero();
-    if x.length_squared() < 1e-6 || y.length_squared() < 1e-6 || z.length_squared() < 1e-6 {
+    if !x.is_finite()
+        || !y.is_finite()
+        || !z.is_finite()
+        || x.length_squared() < 1e-6
+        || y.length_squared() < 1e-6
+        || z.length_squared() < 1e-6
+    {
         return Quat::IDENTITY;
     }
     let ortho_y = (y - x * x.dot(y)).normalize_or_zero();
-    if ortho_y.length_squared() < 1e-6 {
+    if !ortho_y.is_finite() || ortho_y.length_squared() < 1e-6 {
         return Quat::IDENTITY;
     }
     let ortho_z = x.cross(ortho_y).normalize_or_zero();
-    if ortho_z.length_squared() < 1e-6 {
+    if !ortho_z.is_finite() || ortho_z.length_squared() < 1e-6 {
         return Quat::IDENTITY;
     }
-    Quat::from_mat3(&glam::Mat3::from_cols(x, ortho_y, ortho_z)).normalize()
+    safe_quat_normalize(Quat::from_mat3(&glam::Mat3::from_cols(x, ortho_y, ortho_z)))
+}
+
+/// Safely decomposes a transform matrix into `(scale, rotation, translation)` without panicking on
+/// singular or zero-scale matrices (unlike `glam::Mat4::to_scale_rotation_translation`).
+pub fn safe_decompose_trs(m: glam::Mat4) -> (Vec3, Quat, Vec3) {
+    let raw_t = m.w_axis.truncate();
+    let translation = if raw_t.is_finite() { raw_t } else { Vec3::ZERO };
+    let x = m.x_axis.truncate();
+    let y = m.y_axis.truncate();
+    let z = m.z_axis.truncate();
+    let sx = x.length();
+    let sy = y.length();
+    let sz = z.length();
+    let det3 = x.dot(y.cross(z));
+    let sz_signed = if det3 < 0.0 { -sz } else { sz };
+    let scale = Vec3::new(
+        if sx.is_finite() { sx } else { 1.0 },
+        if sy.is_finite() { sy } else { 1.0 },
+        if sz_signed.is_finite() {
+            sz_signed
+        } else {
+            1.0
+        },
+    );
+    let rot = safe_matrix_rotation(m);
+    (scale, rot, translation)
 }
 
 /// Evaluates all deterministic rig constraints in order onto the rig's current `pose_local`.
@@ -171,7 +214,7 @@ pub fn evaluate_rig_constraints(rig: &mut CharacterRig) {
                 influence,
                 ..
             } => {
-                if !influence.is_finite() {
+                if !influence.is_finite() || bone_id == source_bone_id {
                     continue;
                 }
                 let w = influence.clamp(0.0, 1.0);
@@ -184,8 +227,14 @@ pub fn evaluate_rig_constraints(rig: &mut CharacterRig) {
                 if let Some(dst) = rig.bone_mut(*bone_id) {
                     dst.pose_local.translation =
                         dst.pose_local.translation.lerp(src.translation, w);
-                    dst.pose_local.rotation = dst.pose_local.rotation.slerp(src.rotation, w);
-                    dst.pose_local.scale = dst.pose_local.scale.lerp(src.scale, w);
+                    dst.pose_local.rotation = dst.clamp_rotation_quat(safe_quat_normalize(
+                        dst.pose_local.rotation.slerp(src.rotation, w),
+                    ));
+                    dst.pose_local.scale = dst
+                        .pose_local
+                        .scale
+                        .lerp(src.scale, w)
+                        .max(Vec3::splat(1e-6));
                 }
             }
             BoneConstraint::LookAt {
@@ -222,18 +271,21 @@ pub fn evaluate_rig_constraints(rig: &mut CharacterRig) {
                     right = alt_up.cross(dir).normalize_or_zero();
                 }
                 let ortho_up = dir.cross(right).normalize_or_zero();
-                let desired_world =
-                    Quat::from_mat3(&glam::Mat3::from_cols(right, ortho_up, dir)).normalize();
+                let desired_world = safe_quat_normalize(Quat::from_mat3(&glam::Mat3::from_cols(
+                    right, ortho_up, dir,
+                )));
                 let parent_rot = rig
                     .bone(*bone_id)
+                    .filter(|b| b.inherit_rotation)
                     .and_then(|b| b.parent)
                     .and_then(|pid| world_mats.get(&pid))
                     .map(|&m| safe_matrix_rotation(m))
                     .unwrap_or(Quat::IDENTITY);
-                let desired_local = (parent_rot.inverse() * desired_world).normalize();
+                let desired_local = safe_quat_normalize(parent_rot.inverse() * desired_world);
                 if let Some(dst) = rig.bone_mut(*bone_id) {
-                    dst.pose_local.rotation =
-                        dst.clamp_rotation_quat(dst.pose_local.rotation.slerp(desired_local, w));
+                    dst.pose_local.rotation = dst.clamp_rotation_quat(safe_quat_normalize(
+                        dst.pose_local.rotation.slerp(desired_local, w),
+                    ));
                 }
             }
             BoneConstraint::IkFkBlend {
@@ -259,12 +311,14 @@ pub fn evaluate_rig_constraints(rig: &mut CharacterRig) {
                     super::ik::solve_for_rig(rig, *root, *mid, *end, *target, effective_pole)
                 {
                     if let Some(b) = rig.bone_mut(*root) {
-                        b.pose_local.rotation =
-                            b.clamp_rotation_quat(b.pose_local.rotation.slerp(r_rot, w));
+                        b.pose_local.rotation = b.clamp_rotation_quat(safe_quat_normalize(
+                            b.pose_local.rotation.slerp(r_rot, w),
+                        ));
                     }
                     if let Some(b) = rig.bone_mut(*mid) {
-                        b.pose_local.rotation =
-                            b.clamp_rotation_quat(b.pose_local.rotation.slerp(m_rot, w));
+                        b.pose_local.rotation = b.clamp_rotation_quat(safe_quat_normalize(
+                            b.pose_local.rotation.slerp(m_rot, w),
+                        ));
                     }
                 }
             }
@@ -273,7 +327,7 @@ pub fn evaluate_rig_constraints(rig: &mut CharacterRig) {
 }
 
 /// Applies single-control reverse foot roll (`roll_deg`: negative rocks onto heel, positive rises onto ball/toe, `v5.7`).
-/// Requires all three bones (`heel_id`, `ball_id`, `toe_id`) to exist in `rig`.
+/// Requires all three bones (`heel_id`, `ball_id`, `toe_id`) to exist in `rig` and be distinct.
 pub fn apply_foot_roll(
     rig: &mut CharacterRig,
     heel_id: BoneId,
@@ -282,6 +336,9 @@ pub fn apply_foot_roll(
     roll_deg: f32,
 ) -> bool {
     if !roll_deg.is_finite()
+        || heel_id == ball_id
+        || ball_id == toe_id
+        || heel_id == toe_id
         || rig.bone(heel_id).is_none()
         || rig.bone(ball_id).is_none()
         || rig.bone(toe_id).is_none()
@@ -302,7 +359,9 @@ pub fn apply_foot_roll(
         (toe_id, toe_pitch),
     ] {
         if let Some(b) = rig.bone_mut(bid) {
-            let q = Quat::from_rotation_x(deg.to_radians());
+            let q = safe_quat_normalize(
+                b.rest_local.rotation * Quat::from_rotation_x(deg.to_radians()),
+            );
             b.pose_local.rotation = b.clamp_rotation_quat(q);
         }
     }
@@ -341,6 +400,7 @@ pub fn bake_spring_bones(rig: &CharacterRig, clip_index: usize, fps: f32) -> Opt
 
     let mut out = base_clip.clone();
     let mut work_rig = rig.clone();
+    work_rig.clip_layers.clear();
     work_rig.active_animation = clip_index;
     work_rig.playback_time = 0.0;
     work_rig.apply_active_animation();
@@ -355,40 +415,57 @@ pub fn bake_spring_bones(rig: &CharacterRig, clip_index: usize, fps: f32) -> Opt
             (bid, (Vec3::new(bx, by, bz), Vec3::ZERO))
         })
         .collect();
-    let mut prev_root_pos: Option<Vec3> = None;
+    let mut prev_bone_pos: BTreeMap<BoneId, Vec3> = BTreeMap::new();
     let mut baked_keys: BTreeMap<BoneId, Vec<Keyframe>> = BTreeMap::new();
 
     for step in 0..=steps {
-        let t = (step as f32 * dt).min(duration);
+        let t = if step == steps {
+            duration
+        } else {
+            (step as f32 * dt).min(duration)
+        };
         work_rig.playback_time = t;
         work_rig.apply_active_animation();
         let world_mats = work_rig.world_pose_matrices();
-        let root_pos = work_rig
-            .bones
-            .first()
-            .and_then(|b| world_mats.get(&b.id))
-            .map(|m| m.w_axis.truncate())
-            .unwrap_or(Vec3::ZERO);
-        let root_vel = prev_root_pos
-            .map(|p| (root_pos - p) / dt.max(1e-4))
-            .unwrap_or(Vec3::ZERO)
-            .clamp(Vec3::splat(-50.0), Vec3::splat(50.0));
-        prev_root_pos = Some(root_pos);
 
         for &(bid, stiffness, damping) in &spring_bones {
-            let (base_rot, anim_trans, anim_scale) = work_rig
-                .bone(bid)
-                .map(|b| {
-                    (
-                        b.pose_local.rotation,
-                        b.pose_local.translation - b.rest_local.translation,
-                        b.pose_local.scale,
-                    )
-                })
-                .unwrap_or((Quat::IDENTITY, Vec3::ZERO, Vec3::ONE));
+            let bone_world_pos = world_mats
+                .get(&bid)
+                .map(|m| m.w_axis.truncate())
+                .filter(|p| p.is_finite())
+                .unwrap_or(Vec3::ZERO);
+            let bone_vel = prev_bone_pos
+                .get(&bid)
+                .map(|&p| (bone_world_pos - p) / dt.max(1e-4))
+                .unwrap_or(Vec3::ZERO)
+                .clamp(Vec3::splat(-50.0), Vec3::splat(50.0));
+            prev_bone_pos.insert(bid, bone_world_pos);
+
+            let Some(bone_snap) = work_rig.bone(bid).cloned() else {
+                continue;
+            };
+            let base_rot = bone_snap.pose_local.rotation;
+            let anim_trans = bone_snap.pose_local.translation - bone_snap.rest_local.translation;
+            let anim_scale = Vec3::new(
+                if bone_snap.rest_local.scale.x.abs() > 1e-6 {
+                    (bone_snap.pose_local.scale.x / bone_snap.rest_local.scale.x).max(1e-6)
+                } else {
+                    1.0
+                },
+                if bone_snap.rest_local.scale.y.abs() > 1e-6 {
+                    (bone_snap.pose_local.scale.y / bone_snap.rest_local.scale.y).max(1e-6)
+                } else {
+                    1.0
+                },
+                if bone_snap.rest_local.scale.z.abs() > 1e-6 {
+                    (bone_snap.pose_local.scale.z / bone_snap.rest_local.scale.z).max(1e-6)
+                } else {
+                    1.0
+                },
+            );
             let (base_x, base_y, base_z) = base_rot.to_euler(EulerRot::XYZ);
             let target = Vec3::new(base_x, base_y, base_z)
-                + Vec3::new(-root_vel.z * 0.05, 0.0, root_vel.x * 0.05);
+                + Vec3::new(-bone_vel.z * 0.05, 0.0, bone_vel.x * 0.05);
             if let Some((cur, vel)) = angle_state.get_mut(&bid) {
                 for _ in 0..substeps {
                     let accel = (target - *cur) * stiffness - *vel * damping;
@@ -398,10 +475,13 @@ pub fn bake_spring_bones(rig: &CharacterRig, clip_index: usize, fps: f32) -> Opt
                         Vec3::splat(std::f32::consts::PI),
                     );
                 }
-                let rot = Quat::from_euler(EulerRot::XYZ, cur.x, cur.y, cur.z);
+                let raw_rot = Quat::from_euler(EulerRot::XYZ, cur.x, cur.y, cur.z);
+                let clamped_rot = bone_snap.clamp_rotation_quat(safe_quat_normalize(raw_rot));
+                let delta_rot =
+                    safe_quat_normalize(bone_snap.rest_local.rotation.inverse() * clamped_rot);
                 baked_keys.entry(bid).or_default().push(Keyframe {
                     time_secs: t,
-                    rotation: rot,
+                    rotation: delta_rot,
                     translation: anim_trans,
                     scale: anim_scale,
                     interpolation: KeyframeInterpolation::Linear,
@@ -465,46 +545,64 @@ pub fn retarget_clip_from_mixamo(
     clip
 }
 
-/// Swaps Left <-> Right bone poses simultaneously across the X plane (true flipped pose paste, `v5.7`).
+fn mirror_transform_x(src: Transform) -> Transform {
+    let (rx, ry, rz) = src.rotation.to_euler(EulerRot::XYZ);
+    Transform {
+        translation: Vec3::new(-src.translation.x, src.translation.y, src.translation.z),
+        rotation: safe_quat_normalize(Quat::from_euler(EulerRot::XYZ, rx, -ry, -rz)),
+        scale: src.scale,
+    }
+}
+
+fn is_left_named_bone(name: &str) -> bool {
+    name.starts_with("Left")
+        || name.contains("_Left")
+        || name.starts_with("left_")
+        || name.ends_with("_L")
+        || name.ends_with(".L")
+}
+
+fn is_right_named_bone(name: &str) -> bool {
+    name.starts_with("Right")
+        || name.contains("_Right")
+        || name.starts_with("right_")
+        || name.ends_with("_R")
+        || name.ends_with(".R")
+}
+
+/// Swaps Left <-> Right bone poses simultaneously across the X plane (and mirrors centerline bones, `v5.7`).
 pub fn swap_rig_pose_lr(rig: &mut CharacterRig) -> usize {
     let snapshot: BTreeMap<BoneId, Transform> =
         rig.bones.iter().map(|b| (b.id, b.pose_local)).collect();
-    let pairs: Vec<(BoneId, BoneId)> = rig
-        .bones
-        .iter()
-        .filter_map(|b| {
-            let right_name = b
-                .name
-                .strip_prefix("Left")
-                .map(|rest| format!("Right{rest}"))
-                .or_else(|| {
-                    b.name
-                        .contains("_Left")
-                        .then(|| b.name.replacen("_Left", "_Right", 1))
-                })?;
-            let right = rig.bones.iter().find(|o| o.name == right_name)?;
-            Some((b.id, right.id))
-        })
-        .collect();
-    let mut swapped = 0;
-    let mirror_t = |src: Transform| -> Transform {
-        let (rx, ry, rz) = src.rotation.to_euler(EulerRot::XYZ);
-        Transform {
-            translation: Vec3::new(-src.translation.x, src.translation.y, src.translation.z),
-            rotation: Quat::from_euler(EulerRot::XYZ, rx, -ry, -rz),
-            scale: src.scale,
+    let mut visited = std::collections::BTreeSet::new();
+    let mut pairs: Vec<(BoneId, BoneId)> = Vec::new();
+    let mut center_bones: Vec<BoneId> = Vec::new();
+
+    for b in &rig.bones {
+        if visited.contains(&b.id) {
+            continue;
         }
-    };
+        if let Some(other_id) = super::gizmo::find_mirror_bone(rig, b.id) {
+            visited.insert(b.id);
+            visited.insert(other_id);
+            pairs.push((b.id, other_id));
+        } else {
+            visited.insert(b.id);
+            center_bones.push(b.id);
+        }
+    }
+
+    let mut swapped = 0;
     for (left_id, right_id) in pairs {
         if let (Some(&lt), Some(&rt)) = (snapshot.get(&left_id), snapshot.get(&right_id)) {
             if let Some(lb) = rig.bone_mut(left_id) {
-                let mt = mirror_t(rt);
+                let mt = mirror_transform_x(rt);
                 lb.pose_local.translation = mt.translation;
                 lb.pose_local.rotation = lb.clamp_rotation_quat(mt.rotation);
                 lb.pose_local.scale = mt.scale;
             }
             if let Some(rb) = rig.bone_mut(right_id) {
-                let mt = mirror_t(lt);
+                let mt = mirror_transform_x(lt);
                 rb.pose_local.translation = mt.translation;
                 rb.pose_local.rotation = rb.clamp_rotation_quat(mt.rotation);
                 rb.pose_local.scale = mt.scale;
@@ -512,53 +610,46 @@ pub fn swap_rig_pose_lr(rig: &mut CharacterRig) -> usize {
             swapped += 1;
         }
     }
+    for bid in center_bones {
+        if let Some(&ct) = snapshot.get(&bid) {
+            if let Some(cb) = rig.bone_mut(bid) {
+                let mt = mirror_transform_x(ct);
+                cb.pose_local.translation = mt.translation;
+                cb.pose_local.rotation = cb.clamp_rotation_quat(mt.rotation);
+                cb.pose_local.scale = mt.scale;
+            }
+        }
+    }
     swapped
 }
 
-/// Mirrors bone poses across the X plane (Left <-> Right) using bone naming conventions (`v5.5` / `v5.7`).
+/// Mirrors bone poses across the X plane (Left <-> Right) using unified bone naming conventions (`v5.5` / `v5.7`).
 pub fn mirror_rig_pose(rig: &mut CharacterRig, left_to_right: bool) -> usize {
     let snapshot: BTreeMap<BoneId, Transform> =
         rig.bones.iter().map(|b| (b.id, b.pose_local)).collect();
     let pairs: Vec<(BoneId, BoneId)> = rig
         .bones
         .iter()
-        .filter_map(|b| {
-            let other_name = if left_to_right {
-                b.name
-                    .strip_prefix("Left")
-                    .map(|rest| format!("Right{rest}"))
-                    .or_else(|| {
-                        b.name
-                            .contains("_Left")
-                            .then(|| b.name.replacen("_Left", "_Right", 1))
-                    })
+        .filter(|b| {
+            if left_to_right {
+                is_left_named_bone(&b.name)
             } else {
-                b.name
-                    .strip_prefix("Right")
-                    .map(|rest| format!("Left{rest}"))
-                    .or_else(|| {
-                        b.name
-                            .contains("_Right")
-                            .then(|| b.name.replacen("_Right", "_Left", 1))
-                    })
-            }?;
-            let dst = rig.bones.iter().find(|o| o.name == other_name)?;
-            Some((b.id, dst.id))
+                is_right_named_bone(&b.name)
+            }
+        })
+        .filter_map(|b| {
+            let dst_id = super::gizmo::find_mirror_bone(rig, b.id)?;
+            Some((b.id, dst_id))
         })
         .collect();
     let mut mirrored = 0;
     for (src_id, dst_id) in pairs {
         if let Some(&src_t) = snapshot.get(&src_id) {
             if let Some(dst) = rig.bone_mut(dst_id) {
-                let (rx, ry, rz) = src_t.rotation.to_euler(EulerRot::XYZ);
-                dst.pose_local.rotation =
-                    dst.clamp_rotation_quat(Quat::from_euler(EulerRot::XYZ, rx, -ry, -rz));
-                dst.pose_local.translation = Vec3::new(
-                    -src_t.translation.x,
-                    src_t.translation.y,
-                    src_t.translation.z,
-                );
-                dst.pose_local.scale = src_t.scale;
+                let mt = mirror_transform_x(src_t);
+                dst.pose_local.rotation = dst.clamp_rotation_quat(mt.rotation);
+                dst.pose_local.translation = mt.translation;
+                dst.pose_local.scale = mt.scale;
                 mirrored += 1;
             }
         }
@@ -646,5 +737,107 @@ mod tests {
             retargeted.channels[0].keyframes[0].translation,
             Vec3::new(0.0, 1.2, 0.0)
         );
+    }
+
+    #[test]
+    fn constraints_audit_regressions_spring_limb_foot_roll_and_zero_scale_decomp() {
+        // Zero-scale singular matrix decomposition must never panic and must return finite TRS
+        let singular = glam::Mat4::from_scale(Vec3::ZERO);
+        let (s, r, t) = safe_decompose_trs(singular);
+        assert!(s.is_finite() && r.is_finite() && t.is_finite());
+        assert!(safe_matrix_rotation(singular).is_finite());
+
+        // Foot roll rejects duplicate bones and preserves rest rotation
+        let mut rig = CharacterRig::humanoid_template();
+        assert!(!apply_foot_roll(
+            &mut rig,
+            BoneId(0),
+            BoneId(0),
+            BoneId(1),
+            30.0
+        ));
+        let rest_q = Quat::from_rotation_y(0.5);
+        rig.bone_mut(BoneId(1)).unwrap().rest_local.rotation = rest_q;
+        assert!(apply_foot_roll(
+            &mut rig,
+            BoneId(0),
+            BoneId(1),
+            BoneId(2),
+            30.0
+        ));
+        let expected_ball =
+            safe_quat_normalize(rest_q * Quat::from_rotation_x(30.0f32.to_radians()));
+        assert!(
+            rig.bone(BoneId(1))
+                .unwrap()
+                .pose_local
+                .rotation
+                .angle_between(expected_ball)
+                < 1e-4
+        );
+
+        // Spring bake drives non-root-moving limb bones (per-bone world velocity)
+        let mut spring_rig = CharacterRig::humanoid_template();
+        let arm_id = spring_rig
+            .bones
+            .iter()
+            .find(|b| b.name == "LeftUpperArm")
+            .unwrap()
+            .id;
+        let hand_id = spring_rig
+            .bones
+            .iter()
+            .find(|b| b.name == "LeftHand")
+            .unwrap()
+            .id;
+        spring_rig.bone_mut(hand_id).unwrap().spring_stiffness = 25.0;
+        spring_rig.bone_mut(hand_id).unwrap().spring_damping = 2.0;
+        let mut swing = AnimationClip::new_empty("ArmSwing", 1.0);
+        swing.upsert_keyframe(arm_id, Keyframe::rotation_only(0.0, Quat::IDENTITY));
+        swing.upsert_keyframe(
+            arm_id,
+            Keyframe::rotation_only(0.5, Quat::from_rotation_x(1.2)),
+        );
+        swing.upsert_keyframe(arm_id, Keyframe::rotation_only(1.0, Quat::IDENTITY));
+        spring_rig.animations = vec![swing];
+        let baked = bake_spring_bones(&spring_rig, 0, 12.0).unwrap();
+        let hand_ch = baked
+            .channels
+            .iter()
+            .find(|c| c.bone_id == hand_id)
+            .unwrap();
+        let max_deflect = hand_ch
+            .keyframes
+            .iter()
+            .map(|k| k.rotation.angle_between(Quat::IDENTITY))
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_deflect > 1e-3,
+            "spring bone on moving limb without root translation must deflect, got {max_deflect}"
+        );
+
+        // Prefixed sub-skeleton mirror (P2_LeftArm <-> P2_RightArm)
+        let mut p2_rig = CharacterRig::default();
+        p2_rig.bones.push(crate::character::Bone::new(
+            BoneId(0),
+            "P2_LeftArm",
+            None,
+            Transform::default(),
+        ));
+        p2_rig.bones.push(crate::character::Bone::new(
+            BoneId(1),
+            "P2_RightArm",
+            None,
+            Transform::default(),
+        ));
+        p2_rig.bone_mut(BoneId(0)).unwrap().pose_local.rotation = Quat::from_rotation_z(0.4);
+        assert_eq!(mirror_rig_pose(&mut p2_rig, true), 1);
+        let (_, _, rz) = p2_rig
+            .bone(BoneId(1))
+            .unwrap()
+            .pose_local
+            .rotation
+            .to_euler(EulerRot::XYZ);
+        assert!((rz + 0.4).abs() < 1e-4);
     }
 }

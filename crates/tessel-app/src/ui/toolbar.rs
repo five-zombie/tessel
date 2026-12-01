@@ -9,6 +9,7 @@ use super::viewport::ViewportInteractionTool;
 use super::AsyncJobSlot;
 
 type TextureLoadResult = Option<(
+    u64,
     NodeId,
     String,
     bool,
@@ -30,11 +31,12 @@ fn poll_texture_load_job(ctx: &egui::Context, scene: &mut SceneState, history: &
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
     }
     match polled {
-        Ok(Some(Some((node_id, node_name, normal, res)))) => {
-            let same_node = scene
-                .nodes
-                .get(&node_id)
-                .is_some_and(|n| n.name == node_name)
+        Ok(Some(Some((orig_scene_uid, node_id, node_name, normal, res)))) => {
+            let same_node = scene.scene_uid() == orig_scene_uid
+                && scene
+                    .nodes
+                    .get(&node_id)
+                    .is_some_and(|n| n.name == node_name)
                 && scene.lowpoly_meshes.contains_key(&node_id);
             if !same_node {
                 super::push_ui_error(
@@ -80,6 +82,7 @@ pub fn show_toolbar(
     free_view: &mut bool,
 ) -> super::RigIoRequests {
     poll_texture_load_job(ctx, scene, history);
+    super::inspector_s4::poll_async_bake_job(ctx, scene, history);
     let mut rig_io = super::RigIoRequests::default();
     let frame = Frame::NONE
         .fill(tokens::SURFACE_LOW)
@@ -204,6 +207,14 @@ pub fn show_toolbar(
                             interaction_tool,
                             free_view,
                         );
+                    }
+                    if scene.voxel_tool == tessel_core::VoxelTool::EllipsoidFill {
+                        ui.add(
+                            egui::DragValue::new(&mut scene.voxel_ellipsoid_radius)
+                                .range(1..=8)
+                                .prefix("R "),
+                        )
+                        .on_hover_text("Ellipsoid fill radius in voxels (1..=8)");
                     }
                     ui.separator();
                     let mirror = [
@@ -499,6 +510,26 @@ pub fn show_toolbar(
                                 egui::Slider::new(&mut scene.sculpt_strength, 0.05..=1.0)
                                     .show_value(false),
                             );
+                            ui.label(
+                                RichText::new("FALLOFF")
+                                    .size(9.5)
+                                    .color(tokens::ON_SURFACE_VARIANT),
+                            );
+                            for curve in tessel_core::SculptFalloff::ALL {
+                                if ui
+                                    .selectable_label(scene.sculpt_falloff == curve, curve.label())
+                                    .clicked()
+                                {
+                                    scene.sculpt_falloff = curve;
+                                }
+                            }
+                            if ui
+                                .selectable_label(scene.lowpoly_mirror_x, "Sym X")
+                                .on_hover_text("Toggle X-mirror symmetry during sculpting")
+                                .clicked()
+                            {
+                                scene.lowpoly_mirror_x = !scene.lowpoly_mirror_x;
+                            }
                         }
                         if ui
                             .button("TD")
@@ -737,10 +768,17 @@ fn fire_toolbar_action(
             let Some(node_name) = scene.nodes.get(&node_id).map(|n| n.name.clone()) else {
                 return rig_io;
             };
+            let scene_uid = scene.scene_uid();
             let (kind, exts) = if normal {
-                ("Normal Map (.png, .jpg)", &["png", "jpg", "jpeg"][..])
+                (
+                    "Normal Map (.png, .jpg, .tga, .tif, .exr)",
+                    &["png", "jpg", "jpeg", "tga", "tif", "tiff", "exr"][..],
+                )
             } else {
-                ("Texture Image (.png, .jpg)", &["png", "jpg", "jpeg"][..])
+                (
+                    "Texture Image (.png, .jpg, .tga, .tif, .exr)",
+                    &["png", "jpg", "jpeg", "tga", "tif", "tiff", "exr"][..],
+                )
             };
             let slot_id = egui::Id::new("toolbar_texture_load_slot");
             let slot = ctx.data_mut(|d| {
@@ -758,7 +796,7 @@ fn fire_toolbar_action(
                 let path = rfd::FileDialog::new().add_filter(kind, exts).pick_file()?;
                 let res =
                     tessel_io::import_mesh_texture_from_path(&path).map_err(|e| e.to_string());
-                Some((node_id, node_name, normal, res))
+                Some((scene_uid, node_id, node_name, normal, res))
             });
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
@@ -930,6 +968,9 @@ fn fire_toolbar_action(
         }
         ToolbarAction::ToggleWeightPaint => {
             scene.weight_paint_mode = !scene.weight_paint_mode;
+            if scene.weight_paint_mode {
+                *free_view = false;
+            }
         }
         ToolbarAction::ClearMeshWeights => {
             if let Some(node_id) = scene.active_lowpoly_node() {

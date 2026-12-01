@@ -12,9 +12,11 @@ pub struct TopBarActions {
     pub open_project: bool,
     pub new_project: bool,
     pub import_mesh: bool,
+    pub import_vox: bool,
     pub open_settings: bool,
     pub open_welcome: bool,
     pub open_about: bool,
+    pub open_shortcuts: bool,
     pub request_mode_switch: Option<AppMode>,
 }
 
@@ -66,14 +68,25 @@ pub fn show_top_bar(
                     },
                 );
                 save_btn.response.on_hover_text("Save / Save As");
-                if icons::hud_icon_button(
-                    ui,
-                    ToolIcon::Import,
-                    "Import 3D Mesh (.obj / .glb)",
-                    false,
-                ) {
-                    actions.import_mesh = true;
-                }
+                let import_btn = ui.menu_button(
+                    RichText::new(ToolIcon::Import.glyph())
+                        .size(16.0)
+                        .color(tokens::ON_SURFACE),
+                    |ui| {
+                        ui.set_min_width(175.0);
+                        if ui.button("Import 3D Mesh (.obj / .glb)").clicked() {
+                            actions.import_mesh = true;
+                            ui.close_menu();
+                        }
+                        if ui.button("Import Voxel (.vox)").clicked() {
+                            actions.import_vox = true;
+                            ui.close_menu();
+                        }
+                    },
+                );
+                import_btn
+                    .response
+                    .on_hover_text("Import (.obj / .glb / .vox)");
                 ui.separator();
 
                 for mode in AppMode::ALL {
@@ -169,6 +182,9 @@ pub fn show_top_bar(
                         },
                     );
                     help_btn.response.on_hover_text("Help (Welcome & About)");
+                    if icons::hud_icon_button(ui, ToolIcon::Keyboard, "Shortcut Keys (?)", false) {
+                        actions.open_shortcuts = true;
+                    }
                     if icons::hud_icon_button(ui, ToolIcon::Settings, "Settings", false) {
                         actions.open_settings = true;
                     }

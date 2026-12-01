@@ -198,6 +198,21 @@ impl UndoDelta {
                     .ok_or(CoreError::PixelCanvasNotFound(*node_id))?;
                 canvas.active_frame = *previous_active;
             }
+            Self::RestoreActivePixelLayer {
+                node_id,
+                frame,
+                previous_active,
+            } => {
+                let canvas = scene
+                    .pixel_canvases
+                    .get_mut(node_id)
+                    .ok_or(CoreError::PixelCanvasNotFound(*node_id))?;
+                let frame_ref = canvas
+                    .frame_mut(*frame)
+                    .ok_or(CoreError::PixelFrameNotFound(*frame))?;
+                frame_ref.active_layer =
+                    (*previous_active).min(frame_ref.layers.len().saturating_sub(1));
+            }
             Self::RestorePixelFps { node_id, previous } => {
                 let canvas = scene
                     .pixel_canvases
@@ -379,6 +394,25 @@ impl UndoDelta {
                 let bone = rig.bone_mut(*bone_id).ok_or(CoreError::OutOfBounds)?;
                 bone.pose_local.translation = *previous;
             }
+            Self::RestoreBoneScale { bone_id, previous } => {
+                let rig = scene
+                    .character_rig
+                    .as_mut()
+                    .ok_or(CoreError::CharacterRigNotFound)?;
+                let bone = rig.bone_mut(*bone_id).ok_or(CoreError::OutOfBounds)?;
+                bone.pose_local.scale = *previous;
+            }
+            Self::RestoreBone { bone_id, previous } => {
+                let rig = scene
+                    .character_rig
+                    .as_mut()
+                    .ok_or(CoreError::CharacterRigNotFound)?;
+                let bone = rig.bone_mut(*bone_id).ok_or(CoreError::OutOfBounds)?;
+                *bone = (**previous).clone();
+            }
+            Self::RestoreSelectedBone(prev) => {
+                scene.selected_bone = *prev;
+            }
             Self::RestoreBoneRestPosition {
                 bone_id,
                 previous_rest,
@@ -472,6 +506,18 @@ impl UndoDelta {
                 if let Some(canvas) = scene.pixel_canvases.get_mut(node_id) {
                     canvas.onion_skin = *previous;
                 }
+            }
+            Self::RestorePixelOnionSkinSettings {
+                node_id,
+                previous_enabled,
+                previous_settings,
+            } => {
+                let canvas = scene
+                    .pixel_canvases
+                    .get_mut(node_id)
+                    .ok_or(CoreError::PixelCanvasNotFound(*node_id))?;
+                canvas.onion_skin = *previous_enabled;
+                canvas.onion_skin_settings = *previous_settings;
             }
             Self::RestoreMeshProxyNormals { node_id, previous } => {
                 if let Some(mesh) = scene.lowpoly_meshes.get_mut(node_id) {
@@ -586,6 +632,15 @@ impl UndoDelta {
             } => {
                 scene.post_process = *previous;
                 scene.npr_look.bloom_strength = *previous_npr_bloom;
+            }
+            Self::RestoreSumieSettings(previous) => {
+                scene.sumie = *previous;
+            }
+            Self::RestoreEnvironmentSettings(previous) => {
+                scene.environment = *previous;
+            }
+            Self::RestoreLightingSettings(previous) => {
+                scene.lighting = *previous;
             }
             Self::RestorePixelCanvas { node_id, previous } => {
                 if !scene.pixel_canvases.contains_key(node_id) {

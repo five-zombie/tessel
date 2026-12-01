@@ -1,16 +1,41 @@
 use tessel_core::{
-    AlphaMode, LookDevPreset, MeshMaterial, MeshTexture, Palette, PaletteIndex,
-    PostProcessSettings, ViewportShadingMode,
+    AlphaMode, EnvironmentSettings, LightingSettings, LookDevPreset, MeshMaterial, MeshTexture,
+    Palette, PaletteIndex, PostProcessSettings, SumieSettings, ViewportShadingMode,
 };
 use wgpu::util::DeviceExt;
 
-use crate::vertex::{CameraUniform, MaterialUniform, ShadowMapUniform, StudioVertex3D};
+use crate::vertex::{
+    srgb_rgb_to_linear, CameraUniform, MaterialUniform, ShadowMapUniform, StudioVertex3D,
+};
 
 const MESH_SHADER_WGSL: &str = include_str!("../../../assets/shaders/mesh_3d.wgsl");
 const GLASS_SHADER_WGSL: &str = include_str!("../../../assets/shaders/glass_3d.wgsl");
 const SHADOW_DEPTH_SHADER_WGSL: &str = include_str!("../../../assets/shaders/shadow_depth.wgsl");
 const OUTLINE_HULL_SHADER_WGSL: &str = include_str!("../../../assets/shaders/outline_hull.wgsl");
 const SHADOW_MAP_SIZE: u32 = 2048;
+
+fn scene_bounds_sphere(min: [f32; 3], max: [f32; 3]) -> (glam::Vec3, f32) {
+    if min.iter().all(|v| v.is_finite())
+        && max.iter().all(|v| v.is_finite())
+        && min[0] <= max[0]
+        && min[1] <= max[1]
+        && min[2] <= max[2]
+    {
+        let mn = glam::Vec3::from_array(min);
+        let mx = glam::Vec3::from_array(max);
+        ((mn + mx) * 0.5, ((mx - mn).length() * 0.5).max(0.25))
+    } else {
+        (glam::Vec3::ZERO, 4.0)
+    }
+}
+
+fn finite_or(val: f32, default: f32) -> f32 {
+    if val.is_finite() {
+        val
+    } else {
+        default
+    }
+}
 
 /// Computes an orthographic directional light view-projection matrix framing `[min, max]`.
 pub fn compute_light_view_proj(light_dir: glam::Vec3, min: [f32; 3], max: [f32; 3]) -> glam::Mat4 {
@@ -20,18 +45,7 @@ pub fn compute_light_view_proj(light_dir: glam::Vec3, min: [f32; 3], max: [f32; 
     } else {
         glam::Vec3::new(0.55, 0.82, 0.45).normalize()
     };
-    let (center, radius) = if min.iter().all(|v| v.is_finite())
-        && max.iter().all(|v| v.is_finite())
-        && min[0] <= max[0]
-        && min[1] <= max[1]
-        && min[2] <= max[2]
-    {
-        let mn = glam::Vec3::from_array(min);
-        let mx = glam::Vec3::from_array(max);
-        ((mn + mx) * 0.5, ((mx - mn).length() * 0.5).max(1.5))
-    } else {
-        (glam::Vec3::ZERO, 4.0)
-    };
+    let (center, radius) = scene_bounds_sphere(min, max);
     let eye = center + key_dir * (radius * 2.5);
     let up = if key_dir.y.abs() > 0.98 {
         glam::Vec3::Z
@@ -47,6 +61,7 @@ pub fn compute_light_view_proj(light_dir: glam::Vec3, min: [f32; 3], max: [f32; 
 pub struct CustomMeshUpload<'a> {
     pub texture: Option<&'a MeshTexture>,
     pub normal_map: Option<&'a MeshTexture>,
+    pub ao_map: Option<&'a MeshTexture>,
     pub matcap_map: Option<&'a MeshTexture>,
     pub face_sdf_map: Option<&'a MeshTexture>,
     pub hatching_ramp_map: Option<&'a MeshTexture>,
@@ -60,6 +75,7 @@ pub struct CustomMeshUpload<'a> {
 struct TexturedMeshDraw {
     _texture: Option<wgpu::Texture>,
     _normal_texture: Option<wgpu::Texture>,
+    _ao_texture: Option<wgpu::Texture>,
     _matcap_texture: Option<wgpu::Texture>,
     _face_sdf_texture: Option<wgpu::Texture>,
     _hatching_texture: Option<wgpu::Texture>,
@@ -309,6 +325,16 @@ impl MeshPass {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -351,6 +377,10 @@ impl MeshPass {
                 wgpu::BindGroupEntry {
                     binding: 8,
                     resource: wgpu::BindingResource::TextureView(&palette_mat_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(&default_white_view),
                 },
             ],
         });
@@ -498,6 +528,11 @@ impl MeshPass {
                     shader_location: 5,
                     format: wgpu::VertexFormat::Float32x3,
                 },
+                wgpu::VertexAttribute {
+                    offset: 64,
+                    shader_location: 6,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
             ],
         };
 
@@ -584,6 +619,11 @@ impl MeshPass {
                     offset: 52,
                     shader_location: 5,
                     format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: 64,
+                    shader_location: 6,
+                    format: wgpu::VertexFormat::Float32x2,
                 },
             ],
         };
@@ -1080,11 +1120,19 @@ impl MeshPass {
                 wgpu::TextureFormat::Rgba8Unorm,
                 item.normal_map,
             );
+            let (gpu_ao_tex, custom_ao_view) = upload_optional_rgba_texture(
+                device,
+                queue,
+                "tessel-lowpoly-ao-tex",
+                wgpu::TextureFormat::Rgba8Unorm,
+                item.ao_map,
+            );
 
             let tex_view_ref = custom_view.as_ref().unwrap_or(&self.palette_view);
             let norm_view_ref = custom_norm_view
                 .as_ref()
                 .unwrap_or(&self.default_normal_view);
+            let ao_view_ref = custom_ao_view.as_ref().unwrap_or(&self.default_white_view);
             let matcap_view_ref = custom_matcap_view
                 .as_ref()
                 .unwrap_or(&self.default_white_view);
@@ -1132,6 +1180,10 @@ impl MeshPass {
                         binding: 8,
                         resource: wgpu::BindingResource::TextureView(&self.palette_mat_view),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: wgpu::BindingResource::TextureView(ao_view_ref),
+                    },
                 ],
             });
             let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1149,6 +1201,7 @@ impl MeshPass {
             self.textured_draws.push(TexturedMeshDraw {
                 _texture: gpu_tex,
                 _normal_texture: gpu_norm_tex,
+                _ao_texture: gpu_ao_tex,
                 _matcap_texture: gpu_matcap_tex,
                 _face_sdf_texture: gpu_sdf_tex,
                 _hatching_texture: gpu_hatch_tex,
@@ -1190,7 +1243,8 @@ impl MeshPass {
     }
 
     /// Renders all shadow-casting 3D meshes into the 2048x2048 directional depth shadow map
-    /// and updates the active NPR/PBR shading mode, forward fog, and look-dev lighting uniform.
+    /// and updates the active NPR/PBR shading mode, forward fog, dynamic lighting, environment sky,
+    /// and look-dev lighting uniform.
     #[allow(clippy::too_many_arguments)]
     pub fn render_shadow_map(
         &self,
@@ -1201,39 +1255,97 @@ impl MeshPass {
         max: [f32; 3],
         shading_mode: ViewportShadingMode,
         post_process: &PostProcessSettings,
+        sumie: &SumieSettings,
+        environment: &EnvironmentSettings,
+        lighting: &LightingSettings,
         lookdev_preset: LookDevPreset,
     ) {
         let has_geo = self.index_count > 0 || self.textured_draws.iter().any(|d| d.cast_shadow);
         let light_vp = compute_light_view_proj(light_dir, min, max);
+        let (_, scene_radius) = scene_bounds_sphere(min, max);
+        let texel_world = (2.5 * scene_radius) / SHADOW_MAP_SIZE as f32;
+        let normal_bias = (texel_world * 1.6).clamp(0.004, 0.75);
+        let depth_span = (scene_radius * 5.5 - 0.05).max(1.0);
+        let depth_bias = ((texel_world * 0.5) / depth_span).clamp(0.00015, 0.0015);
         let mode_id = match shading_mode {
             ViewportShadingMode::Pbr => 0.0,
             ViewportShadingMode::NprSumie => 1.0,
             ViewportShadingMode::SilhouetteCheck => 2.0,
             ViewportShadingMode::LuminanceValueCheck => 3.0,
         };
-        let lookdev_tint = match lookdev_preset {
+        let preset_tint = match lookdev_preset {
             LookDevPreset::Daylight => [1.0, 1.0, 1.0, 1.0],
             LookDevPreset::Night => [0.55, 0.70, 1.05, 0.45],
             LookDevPreset::Indoor => [1.05, 0.96, 0.86, 0.90],
             LookDevPreset::Sunset => [1.18, 0.78, 0.56, 0.82],
         };
+        let key_col = srgb_rgb_to_linear(lighting.key_light_color, [1.0, 1.0, 1.0]);
+        let fog_col = srgb_rgb_to_linear(post_process.fog_color, [0.08, 0.10, 0.14]);
+        let ink_col = srgb_rgb_to_linear(sumie.ink_color, [0.06, 0.055, 0.07]);
+        let sky_hor_col = srgb_rgb_to_linear(environment.sky_horizon_color, [0.05, 0.08, 0.13]);
+        let sky_zen_col = srgb_rgb_to_linear(environment.sky_zenith_color, [0.45, 0.60, 0.85]);
+        let amb_mult = finite_or(lighting.ambient_intensity, 1.0).clamp(0.0, 2.0);
+        let lookdev_tint = [
+            preset_tint[0] * key_col[0],
+            preset_tint[1] * key_col[1],
+            preset_tint[2] * key_col[2],
+            preset_tint[3] * amb_mult,
+        ];
+        let shadow_strength = finite_or(lighting.shadow_strength, 0.55).clamp(0.0, 1.0);
+        let band_lo = finite_or(sumie.band_thresholds[0], 0.22).clamp(0.0, 1.0);
+        let band_hi = finite_or(sumie.band_thresholds[1], 0.58).clamp(band_lo, 1.0);
         let uniform = ShadowMapUniform {
             light_view_proj: light_vp.to_cols_array_2d(),
-            bias_params: [0.015, 0.0015, 0.55, if has_geo { 1.0 } else { 0.0 }],
-            npr_params: [mode_id, 0.014, 40.0, 0.06],
+            bias_params: [
+                normal_bias,
+                depth_bias,
+                shadow_strength,
+                if has_geo { 1.0 } else { 0.0 },
+            ],
+            npr_params: [
+                mode_id,
+                finite_or(sumie.outline_width, 0.014).clamp(0.0, 0.06),
+                finite_or(sumie.ink_rim_strength, 0.45).clamp(0.0, 1.0),
+                finite_or(sumie.paper_grain, 0.06).clamp(0.0, 0.25),
+            ],
             fog_color_density: [
-                post_process.fog_color[0].clamp(0.0, 1.0),
-                post_process.fog_color[1].clamp(0.0, 1.0),
-                post_process.fog_color[2].clamp(0.0, 1.0),
-                post_process.fog_density.clamp(0.0, 1.0),
+                fog_col[0],
+                fog_col[1],
+                fog_col[2],
+                finite_or(post_process.fog_density, 0.02).clamp(0.0, 1.0),
             ],
             fog_params: [
                 if post_process.fog_enabled { 1.0 } else { 0.0 },
-                post_process.fog_start.clamp(0.0, 500.0),
-                post_process.fog_height_falloff.clamp(0.0, 5.0),
+                finite_or(post_process.fog_start, 8.0).clamp(0.0, 5000.0),
+                finite_or(post_process.fog_height_falloff, 0.25).clamp(0.0, 5.0),
                 0.0,
             ],
             lookdev_tint,
+            npr_ink_spec: [
+                ink_col[0],
+                ink_col[1],
+                ink_col[2],
+                finite_or(sumie.specular_strength, 0.22).clamp(0.0, 0.6),
+            ],
+            lighting_params: [
+                finite_or(lighting.fill_intensity, 0.28).clamp(0.0, 2.0),
+                finite_or(lighting.rim_intensity, 0.12).clamp(0.0, 2.0),
+                finite_or(lighting.key_intensity, 1.0).clamp(0.0, 3.0),
+                0.0,
+            ],
+            npr_extra: [
+                band_lo,
+                band_hi,
+                finite_or(sumie.paper_grain_scale, 24.0).clamp(2.0, 120.0),
+                finite_or(sumie.ink_rim_power, 2.8).clamp(0.5, 8.0),
+            ],
+            sky_horizon_outline: [
+                sky_hor_col[0],
+                sky_hor_col[1],
+                sky_hor_col[2],
+                finite_or(sumie.outline_distance_scale, 0.08).clamp(0.0, 0.5),
+            ],
+            sky_zenith: [sky_zen_col[0], sky_zen_col[1], sky_zen_col[2], 0.0],
         };
         queue.write_buffer(&self.shadow_uniform_buffer, 0, bytemuck::bytes_of(&uniform));
 
@@ -1534,6 +1646,25 @@ mod tests {
                     assert!(
                         ndc.x.abs() <= 1.0 && ndc.y.abs() <= 1.0 && (0.0..=1.0).contains(&ndc.z),
                         "corner ({x},{y},{z}) projected outside shadow frustum: {ndc:?}"
+                    );
+                }
+            }
+        }
+
+        // Large-scene bounds (500m wide) must also project cleanly inside the orthographic shadow frustum.
+        let large_vp = compute_light_view_proj(
+            glam::Vec3::new(0.4, 0.85, 0.35),
+            [-250.0, 0.0, -250.0],
+            [250.0, 200.0, 250.0],
+        );
+        for x in [-250.0_f32, 250.0] {
+            for y in [0.0_f32, 200.0] {
+                for z in [-250.0_f32, 250.0] {
+                    let clip = large_vp * glam::Vec4::new(x, y, z, 1.0);
+                    let ndc = clip.truncate() / clip.w;
+                    assert!(
+                        ndc.x.abs() <= 1.0 && ndc.y.abs() <= 1.0 && (0.0..=1.0).contains(&ndc.z),
+                        "large corner ({x},{y},{z}) projected outside shadow frustum: {ndc:?}"
                     );
                 }
             }

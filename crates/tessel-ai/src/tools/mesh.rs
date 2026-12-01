@@ -249,22 +249,23 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_bake_maps",
-            "description": "Deterministically bake CPU surface maps (Ambient Occlusion, Curvature, Thickness) in UV space for a Low-Poly mesh. Optionally saves PNGs to the export directory and attaches the baked AO map to the mesh for glTF occlusionTexture export.",
+            "description": "Deterministically bake CPU surface maps (Ambient Occlusion, Curvature, Thickness, tangent-space Normal) up to 4096px in UV space for a Low-Poly mesh. Optionally saves PNGs to the export directory and attaches baked AO/Normal maps to the mesh.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer" },
                     "maps": {
                         "type": "array",
-                        "items": { "type": "string", "enum": ["ao", "curvature", "thickness"] }
+                        "items": { "type": "string", "enum": ["ao", "curvature", "thickness", "normal"] }
                     },
-                    "resolution": { "type": "integer", "minimum": 16, "maximum": 1024 },
+                    "resolution": { "type": "integer", "minimum": 16, "maximum": 4096 },
                     "samples": { "type": "integer", "minimum": 4, "maximum": 64 },
                     "max_distance": { "type": "number", "minimum": 0.001, "maximum": 100.0 },
                     "bias": { "type": "number", "minimum": 0.00001, "maximum": 1.0 },
                     "dilation_px": { "type": "integer", "minimum": 0, "maximum": 16 },
                     "output_prefix": { "type": "string" },
-                    "attach_ao": { "type": "boolean" }
+                    "attach_ao": { "type": "boolean" },
+                    "attach_normal": { "type": "boolean" }
                 }
             }
         }),
@@ -1035,12 +1036,13 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_sculpt_stroke",
-            "description": "Apply a deterministic organic sculpting brush stroke (smooth, inflate, grab, crease) with falloff radius, strength, and optional mirror_x symmetry (Phase M2).",
+            "description": "Apply a deterministic organic sculpting brush stroke (smooth, inflate, grab, crease) with falloff curve (smooth, linear, sharp, constant), radius, strength, and optional mirror_x symmetry (Phase M2/S4).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer", "minimum": 1 },
                     "brush": { "type": "string", "enum": ["smooth", "inflate", "grab", "crease"] },
+                    "falloff": { "type": "string", "enum": ["smooth", "linear", "sharp", "constant"] },
                     "center": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "normal": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "drag_delta": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },

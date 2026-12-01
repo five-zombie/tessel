@@ -149,11 +149,11 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 if *pid == *node_id || !scene.nodes.contains_key(pid) {
                     return Err(CoreError::OutOfBounds);
                 }
-                // Prevent cycle: walk ancestors of pid
+                // Prevent cycle and enforce max nesting depth (aligned with `compute_node_world_matrix`).
                 let mut curr = Some(*pid);
                 let mut hops = 0usize;
                 while let Some(anc) = curr {
-                    if anc == *node_id || hops >= 16 {
+                    if anc == *node_id || hops + 1 >= crate::scene::MAX_NODE_HIERARCHY_DEPTH {
                         return Err(CoreError::OutOfBounds);
                     }
                     curr = scene.nodes.get(&anc).and_then(|n| n.parent);
@@ -221,6 +221,15 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             if let Some(pid) = *parent {
                 if !scene.nodes.contains_key(&pid) {
                     return Err(CoreError::NodeNotFound(pid));
+                }
+                let mut curr = Some(pid);
+                let mut hops = 0usize;
+                while let Some(anc) = curr {
+                    if hops + 1 >= crate::scene::MAX_NODE_HIERARCHY_DEPTH {
+                        return Err(CoreError::OutOfBounds);
+                    }
+                    curr = scene.nodes.get(&anc).and_then(|n| n.parent);
+                    hops += 1;
                 }
             }
             let (id, previous_selection) =
@@ -436,6 +445,14 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             }
             UndoDelta::RestoreCameraBookmarks(prev)
         }
+        Command::DeleteCameraBookmark { index } => {
+            if *index >= scene.camera_bookmarks.len() {
+                return Err(CoreError::OutOfBounds);
+            }
+            let prev = scene.camera_bookmarks.clone();
+            scene.camera_bookmarks.remove(*index);
+            UndoDelta::RestoreCameraBookmarks(prev)
+        }
         Command::AddReferenceImagePlane { plane } => {
             if plane.name.trim().is_empty()
                 || !plane.position.iter().all(|v| v.is_finite())
@@ -486,6 +503,24 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 previous,
                 previous_npr_bloom,
             }
+        }
+        Command::SetSumieSettings(settings) => {
+            let validated = settings.validated()?;
+            let previous = scene.sumie;
+            scene.sumie = validated;
+            UndoDelta::RestoreSumieSettings(previous)
+        }
+        Command::SetEnvironmentSettings(settings) => {
+            let validated = settings.validated()?;
+            let previous = scene.environment;
+            scene.environment = validated;
+            UndoDelta::RestoreEnvironmentSettings(previous)
+        }
+        Command::SetLightingSettings(settings) => {
+            let validated = settings.validated()?;
+            let previous = scene.lighting;
+            scene.lighting = validated;
+            UndoDelta::RestoreLightingSettings(previous)
         }
         _ => return Err(CoreError::OutOfBounds),
     };
