@@ -255,14 +255,7 @@ pub(super) fn execute(
             }))
         }
         "scene_set_node_tint" => {
-            let node_id = args
-                .get("node_id")
-                .and_then(Value::as_u64)
-                .map(NodeId)
-                .or(scene.selected_node)
-                .ok_or_else(|| {
-                    AiError::InvalidArguments("missing 'node_id' (or select a node)".into())
-                })?;
+            let node_id = resolve_single_node_id(args, "node_id", "node_name", scene, true)?;
             let reset = read_opt_bool(args, "reset")?.unwrap_or(false);
             let next_ov = if reset {
                 None

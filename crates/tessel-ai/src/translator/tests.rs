@@ -6169,3 +6169,136 @@ fn phases_c2a_c3b_d1a_d3a_end_to_end_and_undo() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn x1_node_name_parity_for_prefab_save_and_node_tint() {
+    let mut scene = SceneState::default();
+    let mut history = HistoryStack::default();
+    let dir =
+        std::env::temp_dir().join(format!("tessel_x1_node_name_parity_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let created_a = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "kind": "cube", "name": "TowerAlpha", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let id_a = tessel_core::NodeId(created_a["node_id"].as_u64().unwrap());
+
+    let created_b = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "kind": "cube", "name": "TowerBeta", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let id_b = tessel_core::NodeId(created_b["node_id"].as_u64().unwrap());
+    // Select TowerBeta to verify node_name targets TowerAlpha (not selected_node).
+    scene.selected_node = Some(id_b);
+
+    // 1. scene_set_node_tint via exact node_name targets TowerAlpha
+    let tint_res = execute_tool_call(
+        "scene_set_node_tint",
+        &json!({ "node_name": "TowerAlpha", "color_tint": [1.2, 0.8, 0.5], "roughness_offset": 0.25 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(tint_res["node_id"], id_a.0);
+    assert!(scene.node_material_overrides.contains_key(&id_a));
+    assert!(!scene.node_material_overrides.contains_key(&id_b));
+
+    // 2. scene_set_node_tint via unique glob pattern works
+    let tint_glob = execute_tool_call(
+        "scene_set_node_tint",
+        &json!({ "node_name": "*Alpha", "roughness_offset": -0.2 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(tint_glob["node_id"], id_a.0);
+
+    // 3. scene_set_node_tint rejects ambiguous glob, invalid node_id, and conflicting id+name
+    assert!(execute_tool_call(
+        "scene_set_node_tint",
+        &json!({ "node_name": "Tower*", "color_tint": [1.0, 1.0, 1.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_err());
+    assert!(execute_tool_call(
+        "scene_set_node_tint",
+        &json!({ "node_id": 0, "color_tint": [1.0, 1.0, 1.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_err());
+    assert!(execute_tool_call(
+        "scene_set_node_tint",
+        &json!({ "node_id": "invalid", "color_tint": [1.0, 1.0, 1.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_err());
+    assert!(execute_tool_call(
+        "scene_set_node_tint",
+        &json!({ "node_id": id_b.0, "node_name": "TowerAlpha", "color_tint": [1.0, 1.0, 1.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_err());
+
+    // 4. project_prefab_save via node_name targets TowerAlpha (not selected TowerBeta)
+    let save_res = execute_tool_call(
+        "project_prefab_save",
+        &json!({ "name": "alpha_prefab", "node_name": "TowerAlpha" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(save_res["ok"], true);
+    let saved =
+        tessel_io::load_prefab(&dir.join("prefabs/alpha_prefab.tesselprefab.json")).unwrap();
+    assert_eq!(saved.nodes.len(), 1);
+    assert_eq!(saved.nodes[0].name, "TowerAlpha");
+
+    // 5. project_prefab_save rejects invalid node_id (even with selected_node set) and ambiguous glob
+    assert!(execute_tool_call(
+        "project_prefab_save",
+        &json!({ "name": "bad_id", "node_id": 0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_err());
+    assert!(execute_tool_call(
+        "project_prefab_save",
+        &json!({ "name": "ambiguous", "node_name": "Tower*" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_err());
+    assert!(execute_tool_call(
+        "project_prefab_save",
+        &json!({ "name": "conflict", "node_id": id_b.0, "node_name": "TowerAlpha" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

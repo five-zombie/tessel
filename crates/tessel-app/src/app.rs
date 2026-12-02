@@ -11,10 +11,11 @@ use winit::window::{Window, WindowId};
 
 use tessel_ai::LiveMcpServerHandle;
 use tessel_core::{Command, HistoryStack, PixelCoord, SceneState};
-use tessel_render::{CameraPreset, OrbitCamera, PixelCamera2D, RenderError, ViewportRenderer};
+use tessel_render::{CameraPreset, OrbitCamera, RenderError, ViewportRenderer};
 
 use crate::input::{handle_global_shortcuts, GlobalShortcutContext};
 use crate::mcp_debounce::McpRedrawDebouncer;
+use crate::mcp_render_worker::{McpRenderJob, McpRenderWorker};
 use crate::settings::{
     load_api_key_from_keyring, load_or_create_mcp_token, rotate_mcp_token, AppPaths, AppSettings,
 };
@@ -187,6 +188,8 @@ struct BackgroundJobs {
     import_vox: ui::AsyncJobSlot<ImportVoxJobResult>,
     open_project: ui::AsyncJobSlot<OpenProjectJobResult>,
     save_project: ui::AsyncJobSlot<Option<SaveJobOutcome>>,
+    standard_export: ui::AsyncJobSlot<Result<String, String>>,
+    viewport_screenshot: ui::AsyncJobSlot<Result<String, String>>,
     turntable_gif: ui::AsyncJobSlot<Result<String, String>>,
     sprite_sheet: ui::AsyncJobSlot<Result<String, String>>,
     import_rig: ui::AsyncJobSlot<ImportRigJobResult>,
@@ -199,6 +202,8 @@ impl BackgroundJobs {
             || self.import_vox.is_busy()
             || self.open_project.is_busy()
             || self.save_project.is_busy()
+            || self.standard_export.is_busy()
+            || self.viewport_screenshot.is_busy()
             || self.turntable_gif.is_busy()
             || self.sprite_sheet.is_busy()
             || self.import_rig.is_busy()
@@ -207,8 +212,11 @@ impl BackgroundJobs {
 }
 
 fn write_bytes_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
     if let Some(parent) = path.parent() {
@@ -216,25 +224,58 @@ fn write_bytes_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
     }
+    let parent_dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            std::fs::canonicalize(p).map_err(|e| e.to_string())?
+        }
+        _ => std::fs::canonicalize(".").map_err(|e| e.to_string())?,
+    };
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .filter(|n| !n.is_empty())
         .ok_or_else(|| "Invalid output path (missing filename)".to_string())?;
+    let final_target = parent_dir.join(name);
+    if let Ok(meta) = std::fs::symlink_metadata(&final_target) {
+        if meta.file_type().is_symlink() {
+            return Err("Refusing to overwrite symlink destination".into());
+        }
+        if meta.is_dir() {
+            return Err("Output path is a directory".into());
+        }
+    }
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!("{name}.{}.{seq}.tmp", std::process::id());
-    let tmp_path = path.with_file_name(tmp_name);
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(seq);
+    hasher.write_u32(pid);
+    hasher.write_u128(nanos);
+    let tmp_name = format!(".{name}.{pid}.{seq}.{:016x}.tmp", hasher.finish());
+    let tmp_path = parent_dir.join(tmp_name);
     let write_res = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&tmp_path, path)?;
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&tmp_path, &final_target)?;
         Ok(())
     })();
     if write_res.is_err() {
         let _ = std::fs::remove_file(&tmp_path);
     }
-    write_res.map_err(|e| e.to_string())
+    write_res.map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    if let Ok(dir) = std::fs::File::open(&parent_dir) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 /// Live-viewport camera tools for MCP agents (orbit/zoom/pan/preset/look-at).
@@ -777,54 +818,68 @@ struct McpPollOutcome {
 }
 
 impl StudioState {
-    #[allow(clippy::too_many_arguments)]
     fn poll_live_mcp(
         &mut self,
         now: Instant,
         viewport_size: (u32, u32),
-        mut capture_preview: impl FnMut(
-            &mut SceneState,
-            OrbitCamera,
-            PixelCamera2D,
-            bool,
-            f32,
-            f32,
-            bool,
-        ) -> Option<Vec<u8>>,
-        mut capture_live_rgba: impl FnMut(
-            &mut SceneState,
-            OrbitCamera,
-            PixelCamera2D,
-            bool,
-            f32,
-            f32,
-            bool,
-        ) -> Option<(u32, u32, Vec<u8>)>,
-        mut render_offscreen: impl FnMut(
-            &str,
-            &SceneState,
-            &std::path::Path,
-            &serde_json::Value,
-            &mut tessel_ai::ScreenshotChunkStore,
-            Option<&tessel_io::WorkspaceEntry>,
-            Option<&std::sync::mpsc::SyncSender<tessel_ai::McpProgressUpdate>>,
-            Option<OrbitCamera>,
-            &dyn Fn() -> bool,
-        ) -> Result<serde_json::Value, tessel_ai::AiError>,
+        pixels_per_point: f32,
+        mut dispatch_render: impl FnMut(McpRenderJob),
     ) -> McpPollOutcome {
+        const MAX_MCP_REQS_PER_POLL: usize = 8;
         let mut outcome = McpPollOutcome::default();
         if self.live_mcp.is_none() {
             return outcome;
         }
         let (vp_w, vp_h) = viewport_size;
         let viewport_aspect = vp_w.max(1) as f32 / vp_h.max(1) as f32;
-        let mut cached_preview: Option<Option<Vec<u8>>> = None;
-        loop {
+        let mut processed = 0usize;
+        while processed < MAX_MCP_REQS_PER_POLL {
             let req = match self.live_mcp.as_ref().and_then(|h| h.rx.try_recv().ok()) {
                 Some(r) => r,
                 None => break,
             };
-            if req.is_cancelled() {
+            processed += 1;
+            // Only skip silently if the HTTP client already cancelled; if deadline elapsed while
+            // the HTTP thread is still waiting, let `http.rs` or structured timeout handle it (`F-02`).
+            if req.cancelled.load(Ordering::Acquire) {
+                continue;
+            }
+            if Instant::now() >= req.deadline {
+                let req_id = req
+                    .payload
+                    .get("id")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                let raw_tool_name = req
+                    .payload
+                    .get("params")
+                    .and_then(|p| p.get("name").or_else(|| p.get("uri")))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("mcp");
+                let tool_name: String = raw_tool_name
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(64)
+                    .collect();
+                let tool_name = if tool_name.is_empty() {
+                    "mcp".to_string()
+                } else {
+                    tool_name
+                };
+                let _ = req.reply_tx.send(Some(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32001,
+                        "message": format!("MCP request '{tool_name}' timed out before studio dispatch"),
+                        "data": {
+                            "ok": false,
+                            "code": "TIMEOUT",
+                            "tool": tool_name,
+                            "hint": "Retry shortly or reduce scene/render complexity."
+                        }
+                    }
+                })));
                 continue;
             }
             let method = req
@@ -1028,7 +1083,6 @@ impl StudioState {
                     {
                         self.new_project_kind = kind;
                     }
-                    cached_preview = None;
                     outcome.request_redraw = true;
                     let rel_path = tessel_ai::mcp::workspace::rel_display(&ws.root_dir, &resolved);
                     tracing::info!(
@@ -1103,33 +1157,34 @@ impl StudioState {
                 outcome.request_redraw = true;
             }
 
-            let wants_preview = req
-                .payload
-                .get("params")
-                .and_then(|p| p.get("uri"))
-                .and_then(|u| u.as_str())
-                == Some("tessel://viewport/preview");
-            let preview_bytes = if wants_preview && is_active_tab {
-                let flushed = self.mcp_debouncer.flush();
-                if flushed {
+            let wants_preview = method == "resources/read"
+                && req
+                    .payload
+                    .get("params")
+                    .and_then(|p| p.get("uri"))
+                    .and_then(|u| u.as_str())
+                    == Some("tessel://viewport/preview");
+            if wants_preview && is_active_tab {
+                if self.mcp_debouncer.flush() {
                     outcome.request_redraw = true;
                 }
-                cached_preview
-                    .get_or_insert_with(|| {
-                        capture_preview(
-                            &mut target_tab.scene,
-                            target_tab.camera_3d,
-                            target_tab.camera_2d,
-                            target_tab.render_preview,
-                            target_tab.display_light_azimuth,
-                            target_tab.display_light_elevation,
-                            flushed,
-                        )
-                    })
-                    .as_deref()
-            } else {
-                None
-            };
+                dispatch_render(McpRenderJob::PreviewResource {
+                    req_id,
+                    scene: Box::new(target_tab.scene.clone()),
+                    camera_3d: target_tab.camera_3d_target.unwrap_or(target_tab.camera_3d),
+                    camera_2d: target_tab.camera_2d,
+                    width: vp_w.max(16),
+                    height: vp_h.max(16),
+                    pixels_per_point,
+                    render_preview: target_tab.render_preview,
+                    light_azimuth: target_tab.display_light_azimuth,
+                    light_elevation: target_tab.display_light_elevation,
+                    reply_tx: req.reply_tx,
+                    cancelled: req.cancelled,
+                    deadline: req.deadline,
+                });
+                continue;
+            }
 
             let reply = if is_live_camera {
                 let params = req
@@ -1191,7 +1246,6 @@ impl StudioState {
                         target_tab.render_preview = p;
                         target_tab.scene.dirty_viewport = true;
                         if is_active_tab {
-                            cached_preview = None;
                             outcome.request_redraw = true;
                         }
                         let val = serde_json::json!({ "ok": true, "preview": p });
@@ -1222,31 +1276,41 @@ impl StudioState {
                     .and_then(|p| p.get("arguments"))
                     .cloned()
                     .unwrap_or_else(|| serde_json::json!({}));
-                let result = match target_tab
-                    .mcp_chunk_store
-                    .execute_read_chunk_for_owner(&args, target_ws_id)
-                {
-                    Ok(val) => serde_json::json!({
-                        "content": [{ "type": "text", "text": val.to_string() }],
-                        "isError": false
-                    }),
-                    Err(err) => serde_json::json!({
-                        "content": [{ "type": "text", "text": err.to_structured_json().to_string() }],
-                        "isError": true
-                    }),
+                let locked = match target_tab.mcp_chunk_store.try_lock() {
+                    Ok(guard) => Some(guard),
+                    Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+                    Err(std::sync::TryLockError::WouldBlock) => None,
                 };
-                Some(serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": result,
-                }))
-            } else if is_render_tool {
-                let flushed = if is_active_tab {
-                    self.mcp_debouncer.flush()
+                if let Some(mut store) = locked {
+                    let result = match store.execute_read_chunk_for_owner(&args, target_ws_id) {
+                        Ok(val) => serde_json::json!({
+                            "content": [{ "type": "text", "text": val.to_string() }],
+                            "isError": false
+                        }),
+                        Err(err) => serde_json::json!({
+                            "content": [{ "type": "text", "text": err.to_structured_json().to_string() }],
+                            "isError": true
+                        }),
+                    };
+                    Some(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": result,
+                    }))
                 } else {
-                    false
-                };
-                if flushed {
+                    dispatch_render(McpRenderJob::ReadChunk {
+                        req_id,
+                        args,
+                        chunk_store: Arc::clone(&target_tab.mcp_chunk_store),
+                        owner_ws_id: target_ws_id.map(str::to_string),
+                        reply_tx: req.reply_tx,
+                        cancelled: req.cancelled,
+                        deadline: req.deadline,
+                    });
+                    continue;
+                }
+            } else if is_render_tool {
+                if is_active_tab && self.mcp_debouncer.flush() {
                     outcome.request_redraw = true;
                 }
                 let mut args = req
@@ -1257,127 +1321,60 @@ impl StudioState {
                     .unwrap_or_else(|| serde_json::json!({}));
                 if call_name == "viewport_screenshot" {
                     apply_live_screenshot_preview_default(&mut args, target_tab.render_preview);
-                }
-                let is_cancelled = || req.is_cancelled();
-                let render_res = if call_name == "viewport_screenshot" {
                     match tessel_ai::headless::parse_screenshot_args(&args) {
                         Ok(parsed) => {
-                            let live_fb_eligible = is_active_tab
-                                && parsed.prefers_live_framebuffer_for_scene(&target_tab.scene)
-                                && parsed.preview == target_tab.render_preview
-                                && target_tab.camera_3d_target.is_none()
-                                && vp_w >= 16
-                                && vp_h >= 16
-                                && (target_tab.scene.active_mode != tessel_core::AppMode::Pixel
-                                    || target_tab.scene.active_pixel_node().is_some_and(|pid| {
-                                        target_tab.scene.pixel_canvases.get(&pid).is_some_and(|c| {
-                                            target_tab.last_fitted_pixel_canvas
-                                                == Some((pid, c.width, c.height))
-                                        })
-                                    }));
-                            if live_fb_eligible {
-                                let force_render = flushed || target_tab.scene.dirty_viewport;
-                                if let Some((lw, lh, rgba)) = capture_live_rgba(
-                                    &mut target_tab.scene,
-                                    target_tab.camera_3d,
-                                    target_tab.camera_2d,
-                                    target_tab.render_preview,
-                                    target_tab.display_light_azimuth,
-                                    target_tab.display_light_elevation,
-                                    force_render,
-                                ) {
-                                    tessel_ai::headless::encode_live_framebuffer_mcp_content_for_owner(
-                                        lw,
-                                        lh,
-                                        &rgba,
-                                        &parsed,
-                                        Some(&mut target_tab.mcp_chunk_store),
-                                        target_ws_id,
-                                    )
-                                } else {
-                                    let base_cam = Some(
-                                        target_tab.camera_3d_target.unwrap_or(target_tab.camera_3d),
-                                    );
-                                    render_offscreen(
-                                        call_name,
-                                        &target_tab.scene,
-                                        &effective_export_dir,
-                                        &args,
-                                        &mut target_tab.mcp_chunk_store,
-                                        active_ws_entry.as_ref(),
-                                        req.progress_tx.as_ref(),
-                                        base_cam,
-                                        &is_cancelled,
-                                    )
-                                }
+                            let base_cam = if !parsed.has_camera_override {
+                                Some(target_tab.camera_3d_target.unwrap_or(target_tab.camera_3d))
                             } else {
-                                let base_cam = if !parsed.has_camera_override {
-                                    Some(
-                                        target_tab.camera_3d_target.unwrap_or(target_tab.camera_3d),
-                                    )
-                                } else {
-                                    None
-                                };
-                                render_offscreen(
-                                    call_name,
-                                    &target_tab.scene,
-                                    &effective_export_dir,
-                                    &args,
-                                    &mut target_tab.mcp_chunk_store,
-                                    active_ws_entry.as_ref(),
-                                    req.progress_tx.as_ref(),
-                                    base_cam,
-                                    &is_cancelled,
-                                )
-                            }
+                                None
+                            };
+                            dispatch_render(McpRenderJob::OffscreenRender {
+                                req_id,
+                                tool_name: call_name.to_string(),
+                                scene: Box::new(target_tab.scene.clone()),
+                                export_dir: effective_export_dir,
+                                args,
+                                chunk_store: Arc::clone(&target_tab.mcp_chunk_store),
+                                active_ws: active_ws_entry,
+                                base_cam,
+                                reply_tx: req.reply_tx,
+                                progress_tx: req.progress_tx,
+                                cancelled: req.cancelled,
+                                deadline: req.deadline,
+                            });
                         }
-                        Err(err) => Err(err),
+                        Err(err) => {
+                            let result = serde_json::json!({
+                                "content": [{ "type": "text", "text": err.to_structured_json().to_string() }],
+                                "isError": true
+                            });
+                            let _ = req.reply_tx.send(Some(serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": result,
+                            })));
+                        }
                     }
                 } else {
-                    render_offscreen(
-                        call_name,
-                        &target_tab.scene,
-                        &effective_export_dir,
-                        &args,
-                        &mut target_tab.mcp_chunk_store,
-                        active_ws_entry.as_ref(),
-                        req.progress_tx.as_ref(),
-                        None,
-                        &is_cancelled,
-                    )
-                };
-                let result = match render_res {
-                    Ok(val) => {
-                        let content = if matches!(
-                            call_name,
-                            "viewport_screenshot"
-                                | "viewport_screenshot_grid"
-                                | "viewport_render_bookmarks"
-                        ) {
-                            val
-                        } else {
-                            serde_json::json!([{ "type": "text", "text": val.to_string() }])
-                        };
-                        serde_json::json!({
-                            "content": content,
-                            "isError": false
-                        })
-                    }
-                    Err(err) => serde_json::json!({
-                        "content": [{ "type": "text", "text": err.to_structured_json().to_string() }],
-                        "isError": true
-                    }),
-                };
-                let _ = req.reply_tx.send(Some(serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": result,
-                })));
-                // Yield back to the GUI event loop after 1 heavy render so frames/input stay responsive.
+                    dispatch_render(McpRenderJob::OffscreenRender {
+                        req_id,
+                        tool_name: call_name.to_string(),
+                        scene: Box::new(target_tab.scene.clone()),
+                        export_dir: effective_export_dir,
+                        args,
+                        chunk_store: Arc::clone(&target_tab.mcp_chunk_store),
+                        active_ws: active_ws_entry,
+                        base_cam: None,
+                        reply_tx: req.reply_tx,
+                        progress_tx: req.progress_tx,
+                        cancelled: req.cancelled,
+                        deadline: req.deadline,
+                    });
+                }
                 if is_active_tab {
                     outcome.request_redraw = true;
                 }
-                break;
+                continue;
             } else {
                 let prev_uid = target_tab.scene.scene_uid();
                 let prev_rev = target_tab.scene.revision;
@@ -1389,7 +1386,7 @@ impl StudioState {
                     &mut target_tab.history,
                     &self.export_dialog.output_dir,
                     tessel_ai::McpDispatchOptions {
-                        preview_png: preview_bytes,
+                        preview_png: None,
                         tool_modes: &self.mcp_dialog.tool_modes,
                         workspaces: &self.settings.workspaces,
                         header_workspace_id: req.workspace_id.as_deref(),
@@ -1445,11 +1442,8 @@ impl StudioState {
                     self.quick_start.has_recovery =
                         self.tabs.active().project_files.has_recovery_snapshot();
                 }
-                if mutated && is_active_tab {
-                    cached_preview = None;
-                    if self.mcp_debouncer.record_mutation(now) {
-                        outcome.request_redraw = true;
-                    }
+                if mutated && is_active_tab && self.mcp_debouncer.record_mutation(now) {
+                    outcome.request_redraw = true;
                 }
                 resp
             };
@@ -1716,7 +1710,7 @@ struct GpuState {
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
     viewport_renderer: ViewportRenderer,
-    offscreen_screenshot_renderer: Option<ViewportRenderer>,
+    mcp_render_worker: McpRenderWorker,
     viewport_texture_id: egui::TextureId,
     last_window_title: String,
 }
@@ -1830,6 +1824,9 @@ impl GpuState {
             wgpu::FilterMode::Linear,
         );
 
+        let mcp_render_worker =
+            McpRenderWorker::new(device.clone(), queue.clone(), Arc::clone(&device_lost));
+
         Ok(Self {
             window,
             surface,
@@ -1842,7 +1839,7 @@ impl GpuState {
             egui_state,
             egui_renderer,
             viewport_renderer,
-            offscreen_screenshot_renderer: None,
+            mcp_render_worker,
             viewport_texture_id,
             last_window_title: "Tessel".into(),
         })
@@ -1858,156 +1855,12 @@ impl GpuState {
     }
 
     fn poll_live_mcp(&mut self, studio: &mut StudioState, now: Instant) -> McpPollOutcome {
-        let device = &self.device;
-        let queue = &self.queue;
-        let main_vp = &mut self.viewport_renderer;
-        let offscreen_vp = &mut self.offscreen_screenshot_renderer;
+        let mcp_render_worker = &self.mcp_render_worker;
         let pixels_per_point = self.egui_ctx.pixels_per_point();
-        let (vp_w, vp_h) = main_vp.size();
-        let main_vp_cell = std::cell::RefCell::new(main_vp);
-        let ensure_main_vp_rendered = |scene: &mut SceneState,
-                                       camera_3d: OrbitCamera,
-                                       camera_2d: PixelCamera2D,
-                                       render_preview: bool,
-                                       light_az: f32,
-                                       light_el: f32,
-                                       force_render: bool| {
-            let mut vp = main_vp_cell.borrow_mut();
-            if force_render || scene.dirty_viewport {
-                vp.sync_scene_with_draft(device, queue, scene, None, None, scene.draft_mode);
-                scene.dirty_viewport = false;
-                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("tessel-mcp-preview-flush"),
-                });
-                vp.render_with_options(
-                    queue,
-                    &mut encoder,
-                    scene,
-                    &camera_3d,
-                    &camera_2d,
-                    pixels_per_point,
-                    tessel_render::ViewportRenderOptions {
-                        render_preview,
-                        draft_mode: scene.draft_mode,
-                    },
-                    light_az,
-                    light_el,
-                );
-                queue.submit(std::iter::once(encoder.finish()));
-            }
-        };
-        studio.poll_live_mcp(
-            now,
-            (vp_w, vp_h),
-            |scene, camera_3d, camera_2d, render_preview, light_az, light_el, flushed| {
-                ensure_main_vp_rendered(
-                    scene,
-                    camera_3d,
-                    camera_2d,
-                    render_preview,
-                    light_az,
-                    light_el,
-                    flushed,
-                );
-                main_vp_cell
-                    .borrow()
-                    .capture_png_bytes(device, queue)
-                    .map_err(|err| tracing::warn!("live MCP viewport PNG capture failed: {err}"))
-                    .ok()
-            },
-            |scene, camera_3d, camera_2d, render_preview, light_az, light_el, force_render| {
-                ensure_main_vp_rendered(
-                    scene,
-                    camera_3d,
-                    camera_2d,
-                    render_preview,
-                    light_az,
-                    light_el,
-                    force_render,
-                );
-                main_vp_cell
-                    .borrow()
-                    .capture_rgba_bytes(device, queue)
-                    .map_err(|err| tracing::warn!("live MCP viewport RGBA capture failed: {err}"))
-                    .ok()
-            },
-            |tool,
-             scene,
-             export_dir,
-             args,
-             chunk_store,
-             active_ws,
-             progress_tx,
-             base_cam,
-             is_cancelled| {
-                let vp =
-                    offscreen_vp.get_or_insert_with(|| ViewportRenderer::new(device, 640, 480));
-                let emit_progress = |done: usize, total: usize, msg: &str| {
-                    if let Some(ptx) = progress_tx {
-                        let _ = ptx.try_send(tessel_ai::McpProgressUpdate {
-                            progress: done as f64,
-                            total: Some(total as f64),
-                            message: Some(msg.to_string()),
-                        });
-                    }
-                };
-                let owner_ws = active_ws.map(|w| w.id.as_str());
-                match tool {
-                    "viewport_screenshot" => {
-                        tessel_ai::headless::render_screenshot_mcp_content_with_owner(
-                            vp,
-                            device,
-                            queue,
-                            scene,
-                            args,
-                            Some(chunk_store),
-                            base_cam,
-                            owner_ws,
-                        )
-                    }
-                    "viewport_screenshot_grid" => {
-                        tessel_ai::headless::render_screenshot_grid_mcp_content_cancellable_for_owner(
-                            vp,
-                            device,
-                            queue,
-                            scene,
-                            args,
-                            Some(chunk_store),
-                            owner_ws,
-                            emit_progress,
-                            is_cancelled,
-                        )
-                    }
-                    "viewport_render_bookmarks" => {
-                        tessel_ai::headless::render_bookmarks_mcp_content_cancellable_in_sandbox(
-                            vp,
-                            device,
-                            queue,
-                            scene,
-                            export_dir,
-                            args,
-                            active_ws,
-                            emit_progress,
-                            is_cancelled,
-                        )
-                    }
-                    _ => {
-                        let parsed = tessel_ai::headless::parse_turntable_args_in_sandbox(
-                            export_dir, args, active_ws,
-                        )?;
-                        tessel_ai::headless::render_turntable_gif_with_progress_cancellable(
-                            vp,
-                            device,
-                            queue,
-                            scene,
-                            &parsed,
-                            emit_progress,
-                            is_cancelled,
-                        )
-                    }
-                }
-            },
-        )
+        let viewport_size = self.viewport_renderer.size();
+        studio.poll_live_mcp(now, viewport_size, pixels_per_point, |job| {
+            mcp_render_worker.submit_or_reply_busy(job)
+        })
     }
 
     fn render(&mut self, studio: &mut StudioState) -> Result<RenderOutcome, RenderError> {
@@ -2935,6 +2788,28 @@ impl GpuState {
             }
         }
 
+        match studio.jobs.standard_export.poll() {
+            Ok(Some(res)) => {
+                studio.export_dialog.status_message = Some(res);
+                ui_dirty_post_ui = true;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                studio.export_dialog.status_message = Some(Err(err.into()));
+                ui_dirty_post_ui = true;
+            }
+        }
+        match studio.jobs.viewport_screenshot.poll() {
+            Ok(Some(res)) => {
+                studio.export_dialog.status_message = Some(res);
+                ui_dirty_post_ui = true;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                studio.export_dialog.status_message = Some(Err(err.into()));
+                ui_dirty_post_ui = true;
+            }
+        }
         match studio.jobs.turntable_gif.poll() {
             Ok(Some(res)) => {
                 studio.export_dialog.status_message = Some(res);
@@ -3240,96 +3115,189 @@ impl GpuState {
             }
         }
 
-        if let ui::export_dialog::ExportAction::SpriteSheet(target_path, sheet_opts) =
-            &export_action
-        {
-            if studio.jobs.sprite_sheet.is_busy() {
-                studio.export_dialog.status_message =
-                    Some(Err("A sprite sheet export is already in progress.".into()));
-            } else if let Some(pixel_id) = studio.tabs.active().scene.active_pixel_node() {
-                if let Some(canvas) = studio
-                    .tabs
-                    .active()
-                    .scene
-                    .pixel_canvases
-                    .get(&pixel_id)
-                    .cloned()
-                {
-                    let palette = studio.tabs.active().scene.palette.clone();
-                    let target = target_path.clone();
-                    let opts = *sheet_opts;
+        if !matches!(export_action, ui::export_dialog::ExportAction::None) {
+            ui_dirty_post_ui = true;
+        }
+        match export_action {
+            ui::export_dialog::ExportAction::None => {}
+            ui::export_dialog::ExportAction::StandardExport {
+                output_dir,
+                filename,
+                format,
+                options,
+            } => {
+                if studio.jobs.standard_export.is_busy() {
                     studio.export_dialog.status_message =
-                        Some(Ok("Exporting sprite sheet in background...".into()));
-                    studio.jobs.sprite_sheet.spawn(move || {
-                        let (png, meta) = tessel_io::export_sprite_sheet_bytes_with_options(
-                            &canvas, &palette, opts,
+                        Some(Err("An export is already in progress.".into()));
+                } else {
+                    let scene = studio.tabs.active().scene.clone();
+                    studio.export_dialog.status_message =
+                        Some(Ok("Exporting in background...".into()));
+                    studio.jobs.standard_export.spawn(move || {
+                        std::fs::create_dir_all(&output_dir)
+                            .map_err(|err| format!("Failed to create output dir: {err}"))?;
+                        tessel_io::export_scene_to_dir_with_options(
+                            &scene,
+                            &output_dir,
+                            &filename,
+                            format,
+                            options,
+                        )
+                        .map(|report| {
+                            format!(
+                                "Saved {} ({} bytes, {} tris)",
+                                report.output_path, report.file_size_bytes, report.triangles
+                            )
+                        })
+                        .map_err(|err| err.to_string())
+                    });
+                }
+            }
+            ui::export_dialog::ExportAction::SpriteSheet {
+                output_dir,
+                target_path,
+                options: sheet_opts,
+            } => {
+                if studio.jobs.sprite_sheet.is_busy() {
+                    studio.export_dialog.status_message =
+                        Some(Err("A sprite sheet export is already in progress.".into()));
+                } else if let Some(pixel_id) = studio.tabs.active().scene.active_pixel_node() {
+                    if let Some(canvas) = studio
+                        .tabs
+                        .active()
+                        .scene
+                        .pixel_canvases
+                        .get(&pixel_id)
+                        .cloned()
+                    {
+                        let palette = studio.tabs.active().scene.palette.clone();
+                        studio.export_dialog.status_message =
+                            Some(Ok("Exporting sprite sheet in background...".into()));
+                        studio.jobs.sprite_sheet.spawn(move || {
+                            std::fs::create_dir_all(&output_dir)
+                                .map_err(|err| format!("Failed to create output dir: {err}"))?;
+                            let (png, meta) = tessel_io::export_sprite_sheet_bytes_with_options(
+                                &canvas, &palette, sheet_opts,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            tessel_io::write_sandbox_bytes_atomic(
+                                &output_dir,
+                                &target_path,
+                                &png,
+                                false,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            Ok(format!(
+                                "Saved {} ({} bytes, {} frames {}x{})",
+                                target_path.display(),
+                                png.len(),
+                                meta.frames.len(),
+                                meta.sheet_width,
+                                meta.sheet_height
+                            ))
+                        });
+                    }
+                }
+            }
+            ui::export_dialog::ExportAction::ViewportScreenshot {
+                output_dir,
+                target_path,
+            } => {
+                if studio.jobs.viewport_screenshot.is_busy() {
+                    studio.export_dialog.status_message = Some(Err(
+                        "A viewport screenshot save is already in progress.".into(),
+                    ));
+                } else {
+                    let device = self.device.clone();
+                    let queue = self.queue.clone();
+                    let device_lost = Arc::clone(&self.device_lost);
+                    let (vp_w, vp_h) = self.viewport_renderer.size();
+                    let render_w = vp_w.clamp(16, 4096);
+                    let render_h = vp_h.clamp(16, 4096);
+                    let ppp = full_output.pixels_per_point;
+                    let tab = studio.tabs.active();
+                    let scene = tab.scene.clone();
+                    let camera_3d = tab.camera_3d_target.unwrap_or(tab.camera_3d);
+                    let camera_2d = tab.camera_2d;
+                    let render_preview = tab.render_preview;
+                    let light_az = tab.display_light_azimuth;
+                    let light_el = tab.display_light_elevation;
+                    studio.export_dialog.status_message =
+                        Some(Ok("Saving viewport screenshot in background...".into()));
+                    studio.jobs.viewport_screenshot.spawn(move || {
+                        if device_lost.load(Ordering::Acquire) {
+                            return Err(
+                                "GPU device lost; retry after viewport recovery".to_string()
+                            );
+                        }
+                        std::fs::create_dir_all(&output_dir)
+                            .map_err(|err| format!("Failed to create output dir: {err}"))?;
+                        let mut vp = ViewportRenderer::new(&device, render_w, render_h);
+                        let png = tessel_ai::headless::render_viewport_png_offscreen_cancellable(
+                            &mut vp,
+                            &device,
+                            &queue,
+                            &scene,
+                            &camera_3d,
+                            &camera_2d,
+                            render_w,
+                            render_h,
+                            ppp,
+                            render_preview,
+                            light_az,
+                            light_el,
+                            || device_lost.load(Ordering::Acquire),
+                        )
+                        .map_err(|e| format!("Viewport screenshot failed: {e}"))?;
+                        tessel_io::write_sandbox_bytes_atomic(
+                            &output_dir,
+                            &target_path,
+                            &png,
+                            false,
                         )
                         .map_err(|e| e.to_string())?;
-                        write_bytes_atomic(&target, &png)?;
                         Ok(format!(
-                            "Saved {} ({} bytes, {} frames {}x{})",
-                            target.display(),
-                            png.len(),
-                            meta.frames.len(),
-                            meta.sheet_width,
-                            meta.sheet_height
+                            "Saved {} ({} bytes)",
+                            target_path.display(),
+                            png.len()
                         ))
                     });
                 }
             }
-        }
-        if let ui::export_dialog::ExportAction::ViewportScreenshot(target_path) = &export_action {
-            match self
-                .viewport_renderer
-                .capture_png_bytes(&self.device, &self.queue)
-                .map_err(|e| format!("Viewport screenshot capture failed: {e}"))
-                .and_then(|png| {
-                    write_bytes_atomic(target_path, &png)?;
-                    Ok(png.len())
-                }) {
-                Ok(bytes) => {
-                    studio.export_dialog.status_message = Some(Ok(format!(
-                        "Saved {} ({} bytes)",
-                        target_path.display(),
-                        bytes
-                    )));
-                }
-                Err(err) => {
-                    studio.export_dialog.status_message = Some(Err(err));
-                }
-            }
-        }
-        if let ui::export_dialog::ExportAction::TurntableGif(args) = export_action {
-            if studio.jobs.turntable_gif.is_busy() {
-                studio.export_dialog.status_message =
-                    Some(Err("A turntable GIF render is already in progress.".into()));
-            } else {
-                let device = self.device.clone();
-                let queue = self.queue.clone();
-                let scene = studio.tabs.active().scene.clone();
-                studio.export_dialog.status_message =
-                    Some(Ok("Rendering turntable GIF in background...".into()));
-                studio.jobs.turntable_gif.spawn(move || {
-                    let mut vp = ViewportRenderer::new(&device, args.width, args.height);
-                    tessel_ai::headless::render_turntable_gif_with_renderer(
-                        &mut vp, &device, &queue, &scene, &args,
-                    )
-                    .map(|val| {
-                        let path = val
-                            .get("output_path")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("turntable.gif");
-                        let bytes = val
-                            .get("file_size_bytes")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-                        format!(
-                            "Saved {path} ({bytes} bytes, {} frames @ {} fps)",
-                            args.frames, args.fps
+            ui::export_dialog::ExportAction::TurntableGif(args) => {
+                if studio.jobs.turntable_gif.is_busy() {
+                    studio.export_dialog.status_message =
+                        Some(Err("A turntable GIF render is already in progress.".into()));
+                } else {
+                    let device = self.device.clone();
+                    let queue = self.queue.clone();
+                    let scene = studio.tabs.active().scene.clone();
+                    studio.export_dialog.status_message =
+                        Some(Ok("Rendering turntable GIF in background...".into()));
+                    studio.jobs.turntable_gif.spawn(move || {
+                        std::fs::create_dir_all(&args.allowed_export_dir)
+                            .map_err(|err| format!("Failed to create output dir: {err}"))?;
+                        let mut vp = ViewportRenderer::new(&device, args.width, args.height);
+                        tessel_ai::headless::render_turntable_gif_with_renderer(
+                            &mut vp, &device, &queue, &scene, &args,
                         )
-                    })
-                    .map_err(|e| e.to_string())
-                });
+                        .map(|val| {
+                            let path = val
+                                .get("output_path")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("turntable.gif");
+                            let bytes = val
+                                .get("file_size_bytes")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            format!(
+                                "Saved {path} ({bytes} bytes, {} frames @ {} fps)",
+                                args.frames, args.fps
+                            )
+                        })
+                        .map_err(|e| e.to_string())
+                    });
+                }
             }
         }
 
@@ -3593,8 +3561,13 @@ impl GpuState {
             .iter()
             .filter_map(|t| t.project_files.next_autosave_wakeup(t.scene.revision))
             .min();
-        let next_repaint =
-            compute_next_repaint_delay(egui_repaint, studio.jobs.any_busy(), next_autosave);
+        let any_jobs_busy = studio.jobs.any_busy()
+            || studio
+                .tabs
+                .tabs()
+                .iter()
+                .any(|t| t.project_files.is_autosave_busy());
+        let next_repaint = compute_next_repaint_delay(egui_repaint, any_jobs_busy, next_autosave);
 
         let frame = match self.surface.get_current_texture() {
             Ok(frame) => frame,
@@ -4771,15 +4744,9 @@ mod tests {
 
             // Poll studio main loop until the request arrives and is processed.
             for _ in 0..200 {
-                studio.poll_live_mcp(
-                    Instant::now(),
-                    (640, 480),
-                    |_, _, _, _, _, _, _| None,
-                    |_, _, _, _, _, _, _| None,
-                    |_, _, _, _, _, _, _, _, _| {
-                        Err(tessel_ai::AiError::InvalidArguments("no gpu".into()))
-                    },
-                );
+                studio.poll_live_mcp(Instant::now(), (640, 480), 1.0, |job| {
+                    job.reply_error(tessel_ai::AiError::RendererUnavailable("no gpu".into()));
+                });
                 if client.is_finished() {
                     break;
                 }
@@ -4979,5 +4946,67 @@ mod tests {
         assert_eq!(parse_res(&r_revoked).1["code"], "WORKSPACE_NOT_FOUND");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn poll_live_mcp_dispatches_render_and_contended_read_chunk_without_blocking() {
+        let mut studio = StudioState::default();
+        let handle = LiveMcpServerHandle::start_with_token(0, "tok_x2".into()).unwrap();
+        let port = handle.port;
+        studio.live_mcp = Some(handle);
+
+        // Hold the active tab's chunk store lock to simulate an in-flight offscreen screenshot.
+        let held_store = Arc::clone(&studio.tabs.active().mcp_chunk_store);
+        let held_guard = held_store.lock().unwrap();
+
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "tools/call",
+            "params": {
+                "name": "viewport_screenshot_read_chunk",
+                "arguments": { "job_id": "missing", "chunk_index": 0 }
+            }
+        })
+        .to_string();
+        let client = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok_x2\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            out
+        });
+
+        let mut dispatched: Vec<McpRenderJob> = Vec::new();
+        let start = Instant::now();
+        for _ in 0..100 {
+            studio.poll_live_mcp(Instant::now(), (640, 480), 1.0, |job| dispatched.push(job));
+            if !dispatched.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "poll_live_mcp must not block while mcp_chunk_store is locked"
+        );
+        assert_eq!(dispatched.len(), 1);
+        assert!(matches!(dispatched[0], McpRenderJob::ReadChunk { .. }));
+
+        // Release lock and fulfill the dispatched ReadChunk job.
+        drop(held_guard);
+        dispatched
+            .pop()
+            .unwrap()
+            .reply_error(tessel_ai::AiError::InvalidArguments(
+                "chunk not found".into(),
+            ));
+        let raw = client.join().unwrap();
+        assert!(raw.contains("chunk not found"));
     }
 }

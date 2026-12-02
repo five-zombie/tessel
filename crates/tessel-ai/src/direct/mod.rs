@@ -109,10 +109,18 @@ pub fn is_destructive_or_file_write_tool(name: &str) -> bool {
             | "project_new"
             | "project_save"
             | "project_open"
+            | "project_restore"
             | "project_export"
             | "project_prefab_save"
+            | "project_prefab_load"
+            | "project_prefab_list"
             | "workspace_mkdir"
             | "workspace_move_file"
+            | "workspace_load_to_gui"
+            | "voxel_import"
+            | "mesh_import"
+            | "mesh_load_texture"
+            | "mesh_load_normal_map"
             | "mesh_bake_vat"
             | "mesh_bake_maps"
             | "pixel_export_sprite_sheet"
@@ -123,10 +131,26 @@ pub fn is_destructive_or_file_write_tool(name: &str) -> bool {
     )
 }
 
+fn tool_call_is_conditionally_gated(name: &str, arguments: &Value) -> bool {
+    match name {
+        "mesh_set_npr_slot" => arguments
+            .get("filename")
+            .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty())),
+        // `project_checkpoint` delete is non-undoable; fail closed unless explicitly `save` or `list`.
+        "project_checkpoint" => !matches!(
+            arguments.get("action").and_then(Value::as_str),
+            Some("save" | "list")
+        ),
+        _ => false,
+    }
+}
+
 /// Returns true if a planned Direct AI tool call (including nested calls inside `scene_batch`)
 /// requires explicit user confirmation before execution.
 pub fn tool_call_requires_confirmation(call: &PlannedToolCall) -> bool {
-    if is_destructive_or_file_write_tool(&call.name) {
+    if is_destructive_or_file_write_tool(&call.name)
+        || tool_call_is_conditionally_gated(&call.name, &call.arguments)
+    {
         return true;
     }
     if call.name == "scene_batch" {
@@ -137,7 +161,11 @@ pub fn tool_call_requires_confirmation(call: &PlannedToolCall) -> bool {
             let Some(sub_name) = item.get("name").and_then(Value::as_str) else {
                 return true;
             };
-            if sub_name == "scene_batch" || is_destructive_or_file_write_tool(sub_name) {
+            let sub_args = item.get("arguments").unwrap_or(&Value::Null);
+            if sub_name == "scene_batch"
+                || is_destructive_or_file_write_tool(sub_name)
+                || tool_call_is_conditionally_gated(sub_name, sub_args)
+            {
                 return true;
             }
         }
@@ -797,6 +825,66 @@ mod tests {
 
         assert!(is_destructive_or_file_write_tool("scene_clear"));
         assert!(is_destructive_or_file_write_tool("project_export"));
+        assert!(is_destructive_or_file_write_tool("project_restore"));
+        assert!(is_destructive_or_file_write_tool("project_prefab_load"));
+        assert!(is_destructive_or_file_write_tool("project_prefab_list"));
+        assert!(is_destructive_or_file_write_tool("voxel_import"));
+        assert!(is_destructive_or_file_write_tool("mesh_import"));
+        assert!(is_destructive_or_file_write_tool("mesh_load_texture"));
+        assert!(is_destructive_or_file_write_tool("mesh_load_normal_map"));
+        assert!(is_destructive_or_file_write_tool("workspace_load_to_gui"));
         assert!(!is_destructive_or_file_write_tool("mesh_create_primitive"));
+
+        let npr_with_file = PlannedToolCall {
+            name: "mesh_set_npr_slot".into(),
+            arguments: json!({ "slot": "matcap", "filename": "matcap.png" }),
+        };
+        assert!(tool_call_requires_confirmation(&npr_with_file));
+
+        let npr_without_file = PlannedToolCall {
+            name: "mesh_set_npr_slot".into(),
+            arguments: json!({ "slot": "matcap", "matcap_strength": 0.5 }),
+        };
+        assert!(!tool_call_requires_confirmation(&npr_without_file));
+
+        let batch_import = PlannedToolCall {
+            name: "scene_batch".into(),
+            arguments: json!({
+                "calls": [{ "name": "mesh_import", "arguments": { "filename": "a.glb" } }]
+            }),
+        };
+        assert!(tool_call_requires_confirmation(&batch_import));
+
+        let batch_npr_file = PlannedToolCall {
+            name: "scene_batch".into(),
+            arguments: json!({
+                "calls": [{ "name": "mesh_set_npr_slot", "arguments": { "slot": "matcap", "filename": "m.png" } }]
+            }),
+        };
+        assert!(tool_call_requires_confirmation(&batch_npr_file));
+
+        // project_checkpoint: save/list allowed without confirmation; delete or invalid action gated (F-06).
+        assert!(!tool_call_requires_confirmation(&PlannedToolCall {
+            name: "project_checkpoint".into(),
+            arguments: json!({ "action": "save", "name": "base" }),
+        }));
+        assert!(!tool_call_requires_confirmation(&PlannedToolCall {
+            name: "project_checkpoint".into(),
+            arguments: json!({ "action": "list" }),
+        }));
+        assert!(tool_call_requires_confirmation(&PlannedToolCall {
+            name: "project_checkpoint".into(),
+            arguments: json!({ "action": "delete", "name": "base" }),
+        }));
+        assert!(tool_call_requires_confirmation(&PlannedToolCall {
+            name: "project_checkpoint".into(),
+            arguments: json!({}),
+        }));
+        assert!(tool_call_requires_confirmation(&PlannedToolCall {
+            name: "scene_batch".into(),
+            arguments: json!({
+                "calls": [{ "name": "project_checkpoint", "arguments": { "action": "delete", "name": "base" } }]
+            }),
+        }));
     }
 }

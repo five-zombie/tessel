@@ -4,8 +4,8 @@ use egui::{CornerRadius, RichText};
 use tessel_ai::headless::TurntableArgs;
 use tessel_core::{AppMode, SceneState};
 use tessel_io::{
-    export_scene_to_dir_with_options, resolve_safe_export_path, ExportFormat, ExportOptions,
-    ExportPivot, ExportPreset, ExportUpAxis, GifExportOptions, IoError, SpriteSheetOptions,
+    resolve_safe_export_path, ExportFormat, ExportOptions, ExportPivot, ExportPreset, ExportUpAxis,
+    GifExportOptions, IoError, SpriteSheetOptions,
 };
 use tessel_render::OrbitCamera;
 
@@ -14,9 +14,22 @@ use super::theme::tokens;
 
 pub enum ExportAction {
     None,
+    StandardExport {
+        output_dir: PathBuf,
+        filename: String,
+        format: ExportFormat,
+        options: ExportOptions,
+    },
     TurntableGif(TurntableArgs),
-    ViewportScreenshot(PathBuf),
-    SpriteSheet(PathBuf, SpriteSheetOptions),
+    ViewportScreenshot {
+        output_dir: PathBuf,
+        target_path: PathBuf,
+    },
+    SpriteSheet {
+        output_dir: PathBuf,
+        target_path: PathBuf,
+        options: SpriteSheetOptions,
+    },
 }
 
 fn filename_stem<'a>(filename: &'a str, fallback: &'a str) -> &'a str {
@@ -370,10 +383,7 @@ pub fn show_export_dialog(
                 .fill(tokens::PRIMARY_CONTAINER)
                 .corner_radius(CornerRadius::same(4));
                 if ui.add(export_btn).clicked() {
-                    if let Err(err) = std::fs::create_dir_all(&state.output_dir) {
-                        state.status_message =
-                            Some(Err(format!("Failed to create output dir: {err}")));
-                    } else if turntable_mode {
+                    if turntable_mode {
                         match build_turntable_args(state, camera_3d) {
                             Ok(args) => {
                                 action = ExportAction::TurntableGif(args);
@@ -383,24 +393,12 @@ pub fn show_export_dialog(
                             }
                         }
                     } else {
-                        let opts = state.build_export_options();
-                        match export_scene_to_dir_with_options(
-                            scene,
-                            &state.output_dir,
-                            &state.filename,
-                            state.format,
-                            opts,
-                        ) {
-                            Ok(report) => {
-                                state.status_message = Some(Ok(format!(
-                                    "Saved {} ({} bytes, {} tris)",
-                                    report.output_path, report.file_size_bytes, report.triangles
-                                )));
-                            }
-                            Err(err) => {
-                                state.status_message = Some(Err(err.to_string()));
-                            }
-                        }
+                        action = ExportAction::StandardExport {
+                            output_dir: state.output_dir.clone(),
+                            filename: state.filename.clone(),
+                            format: state.format,
+                            options: state.build_export_options(),
+                        };
                     }
                 }
                 if icons::hud_icon_button(ui, ToolIcon::Close, "Close", false) {
@@ -419,7 +417,10 @@ pub fn show_export_dialog(
                     let shot_name = format!("{stem}_screenshot.png");
                     match resolve_safe_export_path(&state.output_dir, &shot_name) {
                         Ok(target_path) => {
-                            action = ExportAction::ViewportScreenshot(target_path);
+                            action = ExportAction::ViewportScreenshot {
+                                output_dir: state.output_dir.clone(),
+                                target_path,
+                            };
                         }
                         Err(err) => {
                             state.status_message = Some(Err(err.to_string()));
@@ -440,7 +441,11 @@ pub fn show_export_dialog(
                         match resolve_safe_export_path(&state.output_dir, &sheet_name) {
                             Ok(target_path) => {
                                 let sheet_opts = state.build_export_options().sprite_sheet;
-                                action = ExportAction::SpriteSheet(target_path, sheet_opts);
+                                action = ExportAction::SpriteSheet {
+                                    output_dir: state.output_dir.clone(),
+                                    target_path,
+                                    options: sheet_opts,
+                                };
                             }
                             Err(err) => {
                                 state.status_message = Some(Err(err.to_string()));

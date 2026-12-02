@@ -3,7 +3,7 @@
 Indeks rencana pengembangan bertahap untuk **Tessel**:
 
 - [`plan.md`](./plan.md) — Milestone engineering dari Phase 0 (Fondasi Workspace) hingga Phase 7 (v1.0 Foundation).
-- [`tini-plan.md`](./tini-plan.md) — Status baseline workspace terkini (`v5.9`, 174 MCP tools, `v1.0`–`v5.9` + Post-v5.3 Phase A–C + Post-v5.4 Phase F–I + Post-v5.9 Phase J–R + Dynamic Settings Parity **S1** selesai; **S2–S5** `PENDING`).
+- [`tini-plan.md`](./tini-plan.md) — Status baseline workspace terkini (`v5.9`, 206 MCP tools / 201 Direct AI, `v1.0`–`v5.9` + Post-v5.3 Phase A–C + Post-v5.4 Phase F–I + Post-v5.9 Phase J–R + Dynamic Settings Parity **S1–S5** + Phase **W (`W1–W4`)** + Audit v5 Remediation **`X1–X2`: DONE**, **437/437 tests passing**; `X3–X6` `PENDING`).
 - [`post-v5-3-roadmap-plan.md`](./post-v5-3-roadmap-plan.md) — Roadmap terpadu pasca-`v5.3` (`DONE` — Phase A–C & `v5.4` selesai; sisa `E3`/`E4`/`E6`–`E8` & `v5.5`–`v5.9` diselesaikan melalui `post-v5-4-hardening-and-stabilization-plan.md`).
 - [`post-v5-4-hardening-and-stabilization-plan.md`](./post-v5-4-hardening-and-stabilization-plan.md) — Roadmap pasca-`v5.4` (`DONE` — Phase F–I selesai) hasil sintesis seluruh audit, limitasi, dan sisa item `PROPOSED`, dengan evaluasi routing `plan-model-routing-v1`.
 - [`post-v5-9-audit-and-polish-plan.md`](./post-v5-9-audit-and-polish-plan.md) — Roadmap pasca-`v5.9` (`DONE` — Phase J–M selesai) hasil sintesis sisa temuan audit (`full-workspace-audit_v3.md`) dan limitasi opsional (`known-limitations.md`), dengan evaluasi routing `plan-model-routing-v1`.
@@ -16,6 +16,7 @@ Indeks rencana pengembangan bertahap untuk **Tessel**:
 - [`external-tester-audit-plan.md`](./external-tester-audit-plan.md) — Roadmap & Plan **External Tester Audit** (`PENDING` — `T1–T3: hydrogen`, `T4: neon`: penyiapan *tester kit* & *clean-machine packaging*, audit *black-box* GUI lintas 4 mode & *crash recovery*, audit klien MCP eksternal & interop `.glb` lintas engine, serta *triage* & *remediation* lintas crate).
 - [`post-v5-9-external-feedback-plan.md`](./post-v5-9-external-feedback-plan.md) — Indeks **External Feedback (`1.txt`–`9.txt`)** (`DONE` — `A1–A4, B1, B2: DONE`; sisa `B3–D3` dipecah ke 12 tini-plan di bawah).
 - [`post-v5-9-mcp-workspaces-plan.md`](./post-v5-9-mcp-workspaces-plan.md) — Roadmap & Plan **MCP Workspaces** (`PENDING` — `W1, W3a: hydrogen`; `W2, W3b, W4: neon`).
+- [`post-v5-9-audit-v5-remediation-plan.md`](./post-v5-9-audit-v5-remediation-plan.md) — Roadmap & Plan **Full Workspace Audit v5 Remediation** (`PARTIAL` — `X1, X2: DONE` diaudit di [`roasted/phases-x1-x2-audit_v1.md`](../roasted/phases-x1-x2-audit_v1.md); sisa `X3–X4`: `neon`, `X5–X6`: `hydrogen` `PENDING`), hasil kalibrasi [`roasted/full-workspace-audit_v5.md`](../roasted/full-workspace-audit_v5.md) pasca-Phase W.
 - [`post-v5-9-viewport-background-options-plan.md`](./post-v5-9-viewport-background-options-plan.md) — Roadmap & Plan **Viewport Background Options** (`PENDING` — `B1, B2, B4: neon`, `B3: hydrogen`).
 - [`post-v5-9-camera-walk-tool-plan.md`](./post-v5-9-camera-walk-tool-plan.md) — Roadmap & Plan **Camera Walk Tool** (`PENDING` — `CW1–CW2: hydrogen`).
 - **Tini-Plans Pecahan External Feedback (`B3–D3`, `PENDING`)**:

@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use tessel_core::{Command, HistoryStack, SceneState};
 use tessel_io::WorkspaceEntry;
@@ -164,7 +165,7 @@ pub struct TabSession {
     pub scene: SceneState,
     pub history: HistoryStack,
     pub project_files: ProjectFileManager,
-    pub mcp_chunk_store: tessel_ai::ScreenshotChunkStore,
+    pub mcp_chunk_store: Arc<Mutex<tessel_ai::ScreenshotChunkStore>>,
     pub camera_3d: OrbitCamera,
     pub camera_3d_target: Option<OrbitCamera>,
     pub showcase_camera: OrbitCamera,
@@ -199,7 +200,7 @@ impl TabSession {
             scene,
             history,
             project_files,
-            mcp_chunk_store: tessel_ai::ScreenshotChunkStore::new(),
+            mcp_chunk_store: Arc::new(Mutex::new(tessel_ai::ScreenshotChunkStore::new())),
             camera_3d: OrbitCamera::new(),
             camera_3d_target: None,
             showcase_camera: OrbitCamera::default_showcase(),
@@ -261,6 +262,12 @@ impl TabSession {
         self.scene.dirty_viewport = true;
     }
 
+    /// Swaps in a fresh chunk store atomically (wait-free O(1) on the UI thread) so any
+    /// in-flight background MCP render targeting the previous scene cannot resurrect stale chunks.
+    pub fn clear_mcp_chunk_store(&mut self) {
+        self.mcp_chunk_store = Arc::new(Mutex::new(tessel_ai::ScreenshotChunkStore::new()));
+    }
+
     pub fn replace_scene(
         &mut self,
         scene: SceneState,
@@ -270,7 +277,7 @@ impl TabSession {
         self.scene = scene;
         self.history = history;
         self.scene_generation = self.scene_generation.wrapping_add(1);
-        self.mcp_chunk_store.clear();
+        self.clear_mcp_chunk_store();
         self.reset_view_state();
         self.character_origin = infer_canvas_origin(&self.scene);
         if clear_recovery {
@@ -283,7 +290,7 @@ impl TabSession {
         self.project_files
             .mark_baseline_revision(self.scene.revision);
         self.scene_generation = self.scene_generation.wrapping_add(1);
-        self.mcp_chunk_store.clear();
+        self.clear_mcp_chunk_store();
         self.reset_view_state();
         self.character_origin = infer_canvas_origin(&self.scene);
         self.project_files.clear_recovery_snapshot();
@@ -601,7 +608,7 @@ impl TabManager {
         for tab in &mut self.tabs {
             if tab.mcp_scope.matches_mcp_target(Some(workspace_id)) {
                 tab.mcp_scope = TabMcpScope::DetachedLocal;
-                tab.mcp_chunk_store.clear();
+                tab.clear_mcp_chunk_store();
             }
         }
     }

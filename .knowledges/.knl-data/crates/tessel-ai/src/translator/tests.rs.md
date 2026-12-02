@@ -57,3 +57,4 @@
 - `phase_b2_checkpoints_scene_diff_bookmarks_and_mode_scoped_toolsets` (function, line 5521) calls 10 linked, 26 skipped (local-receiver 26)
 - `phase_b2_b3_audit_regressions` (function, line 5673) calls 13 linked, 26 skipped (local-receiver 26)
 - `phases_c2a_c3b_d1a_d3a_end_to_end_and_undo` (function, line 5870) calls 15 linked, 52 skipped (local-receiver 52)
+- `x1_node_name_parity_for_prefab_save_and_node_tint` (function, line 6174) calls 7 linked, 21 skipped (local-receiver 20, external-callee 1)

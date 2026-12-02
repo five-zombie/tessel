@@ -2,6 +2,7 @@ mod app;
 mod icon;
 mod input;
 mod mcp_debounce;
+mod mcp_render_worker;
 mod project_files;
 mod settings;
 mod tabs;

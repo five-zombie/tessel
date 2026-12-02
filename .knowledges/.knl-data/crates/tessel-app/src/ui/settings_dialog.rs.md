@@ -4,4 +4,4 @@
 - `SettingsDialogState` (struct, line 15)
 - `SettingsDialogState.from_settings` (method, line 27) calls 1 linked, 9 skipped (external-callee 2, local-receiver 7)
 - `SettingsDialogContext` (struct, line 47)
-- `show_settings_dialog` (function, line 57) calls 2 linked, 204 skipped (local-receiver 167, external-callee 37)
+- `show_settings_dialog` (function, line 57) calls 2 linked, 203 skipped (local-receiver 166, external-callee 37)

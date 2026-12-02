@@ -8,7 +8,7 @@ use tessel_io::{
     ExportPreset, WorkspaceEntry,
 };
 
-use super::helpers::parse_opt_str;
+use super::helpers::{parse_opt_str, resolve_single_node_id};
 use crate::error::AiError;
 use crate::mcp::workspace::rel_display;
 
@@ -297,14 +297,7 @@ pub(super) fn execute(
                     "'name' must be a plain prefab name without path separators or '..'".into(),
                 ));
             }
-            let node_id = args
-                .get("node_id")
-                .and_then(Value::as_u64)
-                .map(tessel_core::NodeId)
-                .or(scene.selected_node)
-                .ok_or_else(|| {
-                    AiError::InvalidArguments("missing 'node_id' (or select a node)".into())
-                })?;
+            let node_id = resolve_single_node_id(args, "node_id", "node_name", scene, true)?;
             let rel = if trimmed.ends_with(tessel_io::PREFAB_FILE_SUFFIX) {
                 format!("prefabs/{trimmed}")
             } else {

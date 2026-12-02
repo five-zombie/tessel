@@ -55,6 +55,9 @@ pub enum AiError {
         "WORKSPACE_MISMATCH: conflicting workspace_id values between header, params, and arguments"
     )]
     WorkspaceMismatch,
+
+    #[error("renderer unavailable: {0}")]
+    RendererUnavailable(String),
 }
 
 impl AiError {
@@ -74,6 +77,7 @@ impl AiError {
             Self::MissingApiKey => "MISSING_API_KEY",
             Self::ToolLoopLimitReached => "TOOL_LOOP_LIMIT_REACHED",
             Self::Timeout { .. } => "TIMEOUT",
+            Self::RendererUnavailable(_) => "RENDERER_UNAVAILABLE",
             _ => "INTERNAL_ERROR",
         }
     }
@@ -92,6 +96,7 @@ impl AiError {
             "WORKSPACE_REQUIRED" => "Authorize a workspace in Tessel Settings, copy its workspace_id, and send it via X-Tessel-Workspace-Id header or workspace_id argument.",
             "WORKSPACE_NOT_FOUND" => "Verify the workspace_id with the user (copy it from Tessel Settings -> MCP Workspaces).",
             "WORKSPACE_MISMATCH" => "Ensure header X-Tessel-Workspace-Id and body workspace_id match, or omit body workspace_id when the header is set.",
+            "RENDERER_UNAVAILABLE" => "Retry shortly once the renderer is ready or the pending render queue drains.",
             _ => "Inspect the message and retry with valid parameters.",
         }
     }

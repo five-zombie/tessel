@@ -35,6 +35,8 @@ fn handles_node_name_natively(name: &str) -> bool {
             | "scene_ground_node"
             | "scene_align_to_node"
             | "scene_check_overlaps"
+            | "scene_set_node_tint"
+            | "project_prefab_save"
     )
 }
 

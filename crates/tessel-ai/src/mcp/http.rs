@@ -1088,7 +1088,16 @@ fn handle_http_connection(
                     }
                 }
                 let elapsed = started.elapsed();
-                metrics.record_latency(elapsed);
+                if resp
+                    .get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(Value::as_i64)
+                    == Some(-32001)
+                {
+                    metrics.requests_timed_out.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    metrics.record_latency(elapsed);
+                }
                 let elapsed_ms = elapsed.as_millis() as u64;
                 if elapsed_ms >= SLOW_MCP_DISPATCH_MS {
                     tracing::warn!(
@@ -1149,6 +1158,21 @@ fn handle_http_connection(
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if deadline.saturating_duration_since(Instant::now()).is_zero() {
+                    metrics.requests_timed_out.fetch_add(1, Ordering::Relaxed);
+                    let timeout_body =
+                        build_timeout_jsonrpc_error(request_id, &tool_label, timeout).to_string();
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    if use_sse {
+                        if !sse_headers_sent && write_sse_headers(stream).is_err() {
+                            return;
+                        }
+                        let _ = write_sse_message(stream, &timeout_body);
+                    } else {
+                        write_http(stream, "200 OK", &timeout_body);
+                    }
+                    return;
+                }
                 metrics.requests_rejected.fetch_add(1, Ordering::Relaxed);
                 if sse_headers_sent {
                     let err_msg = json!({

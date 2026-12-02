@@ -335,6 +335,33 @@ fn render_and_capture_rgba_with_fallback(
     cam: &OrbitCamera,
     spec: OffscreenCaptureSpec<'_>,
 ) -> Result<(u32, u32, Vec<u8>, bool), AiError> {
+    render_and_capture_rgba_with_fallback_cancellable(
+        viewport,
+        device,
+        queue,
+        scene,
+        cam,
+        spec,
+        || false,
+    )
+}
+
+fn render_and_capture_rgba_with_fallback_cancellable<C: FnMut() -> bool>(
+    viewport: &mut ViewportRenderer,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &SceneState,
+    cam: &OrbitCamera,
+    spec: OffscreenCaptureSpec<'_>,
+    mut is_cancelled: C,
+) -> Result<(u32, u32, Vec<u8>, bool), AiError> {
+    if is_cancelled() {
+        return Err(AiError::Timeout {
+            tool: spec.tool_name.to_string(),
+            timeout_secs: 0,
+            hint: "Caller cancelled or timed out before GPU render started; retry with draft_mode=true or render_scale=0.5.".into(),
+        });
+    }
     let w = spec.width;
     let h = spec.height;
     let preview = spec.preview;
@@ -379,6 +406,12 @@ fn render_and_capture_rgba_with_fallback(
     match run_once(viewport, w, h, draft_mode, !spec.already_synced) {
         Ok((cw, ch, rgba)) => Ok((cw, ch, rgba, false)),
         Err(RenderError::ReadbackTimeout(dur)) => {
+            if is_cancelled() {
+                return Err(timeout_err(
+                    dur,
+                    "Caller cancelled or timed out before 0.5x draft fallback",
+                ));
+            }
             let hw = (w / 2).max(16);
             let hh = (h / 2).max(16);
             if draft_mode && hw == w && hh == h {
@@ -462,6 +495,132 @@ fn finalize_encoded_mcp_content(
             "mimeType": format.mime_type()
         },
     ]))
+}
+
+fn finalize_encoded_mcp_content_locked(
+    spec: EncodedPayloadSpec<'_>,
+    chunk_store: Option<&std::sync::Mutex<ScreenshotChunkStore>>,
+) -> Result<Value, AiError> {
+    if spec.chunked {
+        let mtx = chunk_store.ok_or_else(|| {
+            AiError::InvalidArguments(
+                "chunked screenshot transfer requires an active MCP server chunk store".into(),
+            )
+        })?;
+        let mut guard = mtx.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        finalize_encoded_mcp_content(spec, Some(&mut guard))
+    } else {
+        finalize_encoded_mcp_content(spec, None)
+    }
+}
+
+/// Renders a live-viewport preview PNG offscreen (for `tessel://viewport/preview` or GUI Export
+/// Dialog screenshots) without blocking the GUI main thread.
+#[allow(clippy::too_many_arguments)]
+pub fn render_viewport_png_offscreen_cancellable<C: FnMut() -> bool>(
+    viewport: &mut ViewportRenderer,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &SceneState,
+    camera_3d: &OrbitCamera,
+    camera_2d: &PixelCamera2D,
+    width: u32,
+    height: u32,
+    pixels_per_point: f32,
+    render_preview: bool,
+    light_azimuth: f32,
+    light_elevation: f32,
+    mut is_cancelled: C,
+) -> Result<Vec<u8>, AiError> {
+    if is_cancelled() {
+        return Err(AiError::Timeout {
+            tool: "viewport_preview".into(),
+            timeout_secs: 0,
+            hint: "Caller cancelled or timed out before viewport preview render started.".into(),
+        });
+    }
+    let w = width.clamp(16, 4096);
+    let h = height.clamp(16, 4096);
+    viewport.resize(device, w, h);
+    viewport.sync_scene_with_draft(device, queue, scene, None, None, scene.draft_mode);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("tessel-offscreen-preview"),
+    });
+    viewport.render_with_options(
+        queue,
+        &mut encoder,
+        scene,
+        camera_3d,
+        camera_2d,
+        pixels_per_point.max(0.5),
+        ViewportRenderOptions {
+            render_preview,
+            draft_mode: scene.draft_mode,
+        },
+        light_azimuth,
+        light_elevation,
+    );
+    queue.submit(Some(encoder.finish()));
+    let (cw, ch, rgba) = viewport
+        .capture_rgba_bytes(device, queue)
+        .map_err(|e| match e {
+            RenderError::ReadbackTimeout(dur) => AiError::Timeout {
+                tool: "viewport_preview".into(),
+                timeout_secs: dur.as_secs().max(1),
+                hint: "Viewport GPU readback timed out; retry shortly.".into(),
+            },
+            other => AiError::RendererUnavailable(format!("viewport capture failed: {other}")),
+        })?;
+    if is_cancelled() {
+        return Err(AiError::Timeout {
+            tool: "viewport_preview".into(),
+            timeout_secs: 0,
+            hint: "Caller cancelled or timed out before PNG encoding.".into(),
+        });
+    }
+    encode_rgba_image(cw, ch, &rgba, ImageOutputFormat::Png, 90)
+        .map_err(|e| AiError::InvalidArguments(format!("viewport PNG encode failed: {e}")))
+}
+
+/// Renders `tessel://viewport/preview` offscreen and formats its MCP `resources/read` `result` object.
+#[allow(clippy::too_many_arguments)]
+pub fn render_viewport_preview_mcp_result_cancellable<C: FnMut() -> bool>(
+    viewport: &mut ViewportRenderer,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &SceneState,
+    camera_3d: &OrbitCamera,
+    camera_2d: &PixelCamera2D,
+    width: u32,
+    height: u32,
+    pixels_per_point: f32,
+    render_preview: bool,
+    light_azimuth: f32,
+    light_elevation: f32,
+    is_cancelled: C,
+) -> Result<Value, AiError> {
+    let png = render_viewport_png_offscreen_cancellable(
+        viewport,
+        device,
+        queue,
+        scene,
+        camera_3d,
+        camera_2d,
+        width,
+        height,
+        pixels_per_point,
+        render_preview,
+        light_azimuth,
+        light_elevation,
+        is_cancelled,
+    )?;
+    Ok(json!({
+        "contents": [{
+            "uri": "tessel://viewport/preview",
+            "mimeType": "image/png",
+            "blob": base64::engine::general_purpose::STANDARD.encode(png)
+        }]
+    }))
 }
 
 /// Encodes raw RGBA bytes captured directly from the live GUI viewport framebuffer,
@@ -652,6 +811,89 @@ pub fn render_screenshot_mcp_content_with_owner(
         )
     };
     finalize_encoded_mcp_content(
+        EncodedPayloadSpec {
+            bytes: &encoded,
+            width: cw,
+            height: ch,
+            format: parsed.format,
+            summary_text: summary,
+            chunked: parsed.chunked,
+            chunk_size_bytes: parsed.chunk_size_bytes,
+            owner_workspace_id,
+        },
+        chunk_store,
+    )
+}
+
+/// Cancellable workspace-scoped variant of [`render_screenshot_mcp_content_with_owner`] that
+/// acquires the `chunk_store` mutex strictly around chunk insertion (never across GPU rendering
+/// or image encoding) and checks `is_cancelled` before GPU render, 0.5x fallback, and encoding.
+#[allow(clippy::too_many_arguments)]
+pub fn render_screenshot_mcp_content_cancellable_with_locked_store<C: FnMut() -> bool>(
+    viewport: &mut ViewportRenderer,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &SceneState,
+    args: &Value,
+    chunk_store: Option<&std::sync::Mutex<ScreenshotChunkStore>>,
+    base_camera_override: Option<OrbitCamera>,
+    owner_workspace_id: Option<&str>,
+    mut is_cancelled: C,
+) -> Result<Value, AiError> {
+    let parsed = parse_screenshot_args(args)?;
+    let effective_draft = parsed.effective_draft_mode(scene);
+    let (w, h) = parsed.scaled_dimensions();
+    let cam = resolve_screenshot_camera(scene, args, &parsed, base_camera_override)?;
+    let (cw, ch, rgba, used_fallback) = render_and_capture_rgba_with_fallback_cancellable(
+        viewport,
+        device,
+        queue,
+        scene,
+        &cam,
+        OffscreenCaptureSpec {
+            tool_name: "viewport_screenshot",
+            width: w,
+            height: h,
+            preview: parsed.preview,
+            draft_mode: effective_draft,
+            already_synced: false,
+        },
+        &mut is_cancelled,
+    )?;
+    if is_cancelled() {
+        return Err(AiError::Timeout {
+            tool: "viewport_screenshot".into(),
+            timeout_secs: 0,
+            hint: "Caller cancelled or timed out before screenshot encode; retry with draft_mode=true or render_scale=0.5.".into(),
+        });
+    }
+    let encoded = encode_rgba_image(cw, ch, &rgba, parsed.format, parsed.quality)
+        .map_err(|e| AiError::InvalidArguments(format!("screenshot encode failed: {e}")))?;
+    let fmt_upper = parsed.format.label().to_ascii_uppercase();
+    let mut extras = Vec::new();
+    if effective_draft {
+        extras.push("draft_mode=true");
+    }
+    if used_fallback {
+        extras.push("fallback_half_res=true");
+    }
+    if parsed.format == ImageOutputFormat::Webp {
+        extras.push("webp=lossless");
+    }
+    let summary = if extras.is_empty() && parsed.format == ImageOutputFormat::Png {
+        format!("viewport {cw}x{ch} sRGB PNG")
+    } else {
+        format!(
+            "viewport {cw}x{ch} sRGB {fmt_upper} (quality={}, {})",
+            parsed.quality,
+            if extras.is_empty() {
+                "source=offscreen".to_string()
+            } else {
+                extras.join(", ")
+            }
+        )
+    };
+    finalize_encoded_mcp_content_locked(
         EncodedPayloadSpec {
             bytes: &encoded,
             width: cw,
@@ -943,6 +1185,128 @@ where
     })
     .to_string();
     finalize_encoded_mcp_content(
+        EncodedPayloadSpec {
+            bytes: &encoded,
+            width: grid_w,
+            height: grid_h,
+            format: parsed.format,
+            summary_text: summary,
+            chunked: parsed.chunked,
+            chunk_size_bytes: parsed.chunk_size_bytes,
+            owner_workspace_id,
+        },
+        chunk_store,
+    )
+}
+
+/// Cancellable workspace-scoped variant of [`render_screenshot_grid_mcp_content_cancellable_for_owner`]
+/// that acquires the `chunk_store` mutex strictly around chunk insertion (never across GPU render
+/// or image encoding) and propagates `is_cancelled` through 0.5x fallbacks and encoding.
+#[allow(clippy::too_many_arguments)]
+pub fn render_screenshot_grid_mcp_content_cancellable_with_locked_store<F, C>(
+    viewport: &mut ViewportRenderer,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &SceneState,
+    args: &Value,
+    chunk_store: Option<&std::sync::Mutex<ScreenshotChunkStore>>,
+    owner_workspace_id: Option<&str>,
+    mut on_progress: F,
+    mut is_cancelled: C,
+) -> Result<Value, AiError>
+where
+    F: FnMut(usize, usize, &str),
+    C: FnMut() -> bool,
+{
+    let parsed = parse_screenshot_grid_args(scene, args)?;
+    let rw = ((parsed.cell_width as f32 * parsed.render_scale).round() as u32).clamp(32, 512);
+    let rh = ((parsed.cell_height as f32 * parsed.render_scale).round() as u32).clamp(32, 512);
+    let total = parsed.views.len();
+    let mut cells = Vec::with_capacity(total);
+    let mut labels = Vec::with_capacity(total);
+    let mut any_fallback = false;
+    let mut effective_w = rw;
+    let mut effective_h = rh;
+    let mut effective_draft = parsed.draft_mode;
+
+    if is_cancelled() {
+        return Err(AiError::Timeout {
+            tool: "viewport_screenshot_grid".into(),
+            timeout_secs: 0,
+            hint: "Caller cancelled or timed out before grid render started; retry with draft_mode=true or render_scale=0.5.".into(),
+        });
+    }
+
+    viewport.sync_scene_with_draft(device, queue, scene, None, None, effective_draft);
+
+    for (idx, view) in parsed.views.iter().enumerate() {
+        if is_cancelled() {
+            return Err(AiError::Timeout {
+                tool: "viewport_screenshot_grid".into(),
+                timeout_secs: 0,
+                hint: "Caller cancelled or timed out before grid render finished; retry with draft_mode=true or render_scale=0.5.".into(),
+            });
+        }
+        on_progress(idx, total, &format!("Rendering grid view '{}'", view.label));
+        let (cw, ch, rgba, fb) = render_and_capture_rgba_with_fallback_cancellable(
+            viewport,
+            device,
+            queue,
+            scene,
+            &view.camera,
+            OffscreenCaptureSpec {
+                tool_name: "viewport_screenshot_grid",
+                width: effective_w,
+                height: effective_h,
+                preview: parsed.preview,
+                draft_mode: effective_draft,
+                already_synced: true,
+            },
+            &mut is_cancelled,
+        )?;
+        if fb {
+            any_fallback = true;
+            effective_draft = true;
+            effective_w = (effective_w / 2).max(16);
+            effective_h = (effective_h / 2).max(16);
+        }
+        cells.push((cw, ch, rgba));
+        labels.push(view.label.clone());
+        on_progress(
+            idx + 1,
+            total,
+            &format!("Completed grid view '{}'", view.label),
+        );
+    }
+
+    if is_cancelled() {
+        return Err(AiError::Timeout {
+            tool: "viewport_screenshot_grid".into(),
+            timeout_secs: 0,
+            hint: "Caller cancelled or timed out before grid encode; retry with draft_mode=true or render_scale=0.5.".into(),
+        });
+    }
+
+    let (grid_w, grid_h, grid_rgba) = compose_rgba_grid_2x2(&cells, rw, rh)
+        .map_err(|e| AiError::InvalidArguments(format!("contact sheet compose failed: {e}")))?;
+    let encoded = encode_rgba_image(grid_w, grid_h, &grid_rgba, parsed.format, parsed.quality)
+        .map_err(|e| AiError::InvalidArguments(format!("contact sheet encode failed: {e}")))?;
+    let summary = json!({
+        "ok": true,
+        "kind": "viewport_screenshot_grid",
+        "width": grid_w,
+        "height": grid_h,
+        "cell_width": rw,
+        "cell_height": rh,
+        "format": parsed.format.label(),
+        "quality": parsed.quality,
+        "draft_mode": effective_draft,
+        "fallback_half_res": any_fallback,
+        "layout": ["top_left", "top_right", "bottom_left", "bottom_right"],
+        "views": labels
+    })
+    .to_string();
+    finalize_encoded_mcp_content_locked(
         EncodedPayloadSpec {
             bytes: &encoded,
             width: grid_w,

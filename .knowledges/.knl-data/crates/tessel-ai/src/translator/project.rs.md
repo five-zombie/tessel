@@ -1,5 +1,6 @@
 # crates/tessel-ai/src/translator/project.rs
 
-- imports: 1 exact, 0 lazy (42 specifiers unresolved)
-- `resolve_project_file_path` (function, line 24) calls 2 linked, 10 skipped (local-receiver 7, external-callee 3)
-- `execute` (function, line 48) calls 20 linked, 264 skipped (local-receiver 192, external-callee 72)
+- imports: 2 exact, 0 lazy (18 specifiers unresolved)
+- `parse_required_filename` (function, line 15) calls 0 linked, 9 skipped (local-receiver 4, external-callee 5)
+- `display_sandbox_path` (function, line 25) calls 1 linked, 2 skipped (local-receiver 2)
+- `execute` (function, line 32) calls 28 linked, 219 skipped (local-receiver 152, external-callee 67)
