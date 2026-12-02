@@ -1,0 +1,26 @@
+# crates/tessel-app/src/mcp_render_worker.rs
+
+- imports: 0 exact, 0 lazy (13 specifiers unresolved)
+- `McpRenderJob` (enum, line 16)
+- `McpRenderJob.is_client_cancelled` (method, line 59) calls 0 linked, 1 skipped (local-receiver 1)
+- `McpRenderJob.is_deadline_expired` (method, line 69) calls 0 linked, 1 skipped (external-callee 1)
+- `McpRenderJob.requires_gpu` (method, line 78)
+- `McpRenderJob.tool_label` (method, line 85) calls 0 linked, 1 skipped (local-receiver 1)
+- `McpRenderJob.reply_error` (method, line 94) calls 1 linked, 4 skipped (local-receiver 2, external-callee 2)
+- `McpRenderJob.reply_deadline_timeout` (method, line 127) calls 1 linked, 3 skipped (local-receiver 2, external-callee 1)
+- `format_tool_error_reply` (function, line 158)
+- `format_render_tool_reply` (function, line 172) calls 1 linked, 0 skipped
+- `lock_chunk_store` (function, line 200) calls 0 linked, 3 skipped (local-receiver 3)
+- `execute_read_chunk_job` (function, line 208) calls 2 linked, 4 skipped (local-receiver 3, external-callee 1)
+- `McpRenderWorker` (struct, line 236)
+- `McpRenderWorker.new` (method, line 243) calls 4 linked, 61 skipped (external-callee 15, local-receiver 46)
+- `McpRenderWorker.submit_or_reply_busy` (method, line 464) calls 0 linked, 10 skipped (local-receiver 10)
+- `McpRenderWorker.with_custom_worker` (method, line 487) calls 0 linked, 23 skipped (external-callee 5, local-receiver 18)
+- `McpRenderWorker.drop` (method, line 532) calls 0 linked, 10 skipped (local-receiver 7, external-callee 3)
+- `make_read_chunk_job` (function, line 556) calls 0 linked, 1 skipped (local-receiver 1)
+- `dispatch_read_chunk` (function, line 576) calls 1 linked, 0 skipped
+- `read_chunk_runs_asynchronously_off_calling_thread` (function, line 591) calls 4 linked, 21 skipped (external-callee 10, local-receiver 11)
+- `full_queue_fails_closed_with_renderer_unavailable_without_blocking` (function, line 621) calls 6 linked, 44 skipped (external-callee 22, local-receiver 22)
+- `expired_deadline_replies_with_structured_timeout_instead_of_dropping` (function, line 698) calls 4 linked, 13 skipped (external-callee 9, local-receiver 4)
+- `non_gpu_read_chunk_succeeds_even_when_device_lost` (function, line 722) calls 4 linked, 17 skipped (external-callee 9, local-receiver 8)
+- `cancelled_job_is_skipped_by_worker` (function, line 746) calls 4 linked, 13 skipped (external-callee 11, local-receiver 2)
