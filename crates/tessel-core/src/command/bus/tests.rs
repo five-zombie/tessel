@@ -1759,3 +1759,78 @@ fn b4_environment_background_modes_and_sky_presets_undo_redo() {
     }
     assert!(!history.can_redo());
 }
+
+#[test]
+fn c1a_ibl_and_hemisphere_environment_undo_redo() {
+    use crate::{EnvironmentSettings, HistoryStack};
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let initial = EnvironmentSettings::dark_studio();
+
+    for bad in [
+        EnvironmentSettings {
+            ibl_intensity: f32::NAN,
+            ..initial
+        },
+        EnvironmentSettings {
+            ibl_rotation_deg: f32::INFINITY,
+            ..initial
+        },
+        EnvironmentSettings {
+            hemisphere_sky_color: [0.1, f32::NAN, 0.3],
+            ..initial
+        },
+        EnvironmentSettings {
+            hemisphere_ground_color: [0.1, 0.2, f32::NEG_INFINITY],
+            ..initial
+        },
+        EnvironmentSettings {
+            hemisphere_intensity: f32::NAN,
+            ..initial
+        },
+    ] {
+        assert_eq!(
+            history.execute(&mut scene, Command::SetEnvironmentSettings(bad)),
+            Err(CoreError::OutOfBounds)
+        );
+        assert_eq!(scene.environment, initial);
+        assert!(!history.can_undo());
+    }
+
+    let custom_ibl = EnvironmentSettings {
+        ibl_enabled: true,
+        ibl_intensity: 1.8,
+        ibl_rotation_deg: 135.0,
+        hemisphere_sky_color: [0.9, 0.6, 0.3],
+        hemisphere_ground_color: [0.2, 0.35, 0.5],
+        hemisphere_intensity: 1.4,
+        ..initial
+    };
+    history
+        .execute(&mut scene, Command::SetEnvironmentSettings(custom_ibl))
+        .unwrap();
+    assert_eq!(scene.environment, custom_ibl);
+
+    let disabled_ibl = EnvironmentSettings {
+        ibl_enabled: false,
+        ibl_intensity: 5.0,
+        ibl_rotation_deg: 450.0,
+        hemisphere_intensity: 4.5,
+        ..custom_ibl
+    };
+    history
+        .execute(&mut scene, Command::SetEnvironmentSettings(disabled_ibl))
+        .unwrap();
+    assert!(!scene.environment.ibl_enabled);
+    assert!((scene.environment.ibl_intensity - 3.0).abs() < 1e-6);
+    assert!((scene.environment.ibl_rotation_deg - 360.0).abs() < 1e-6);
+    assert!((scene.environment.hemisphere_intensity - 3.0).abs() < 1e-6);
+
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.environment, custom_ibl);
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.environment, initial);
+    history.redo(&mut scene).unwrap();
+    assert_eq!(scene.environment, custom_ibl);
+}

@@ -324,6 +324,15 @@ fn hash_render_settings(scene: &SceneState) -> u64 {
         e.sky_zenith_color[0],
         e.sky_zenith_color[1],
         e.sky_zenith_color[2],
+        e.ibl_intensity,
+        e.ibl_rotation_deg,
+        e.hemisphere_sky_color[0],
+        e.hemisphere_sky_color[1],
+        e.hemisphere_sky_color[2],
+        e.hemisphere_ground_color[0],
+        e.hemisphere_ground_color[1],
+        e.hemisphere_ground_color[2],
+        e.hemisphere_intensity,
         e.grid_spacing,
         e.grid_opacity,
         e.grid_color[0],
@@ -339,6 +348,7 @@ fn hash_render_settings(scene: &SceneState) -> u64 {
     ] {
         h = fnv1a_f32(h, v);
     }
+    h = fnv1a_step(h, u8::from(e.ibl_enabled));
     h = fnv1a_step(h, u8::from(e.show_grid));
     h = fnv1a_step(h, u8::from(e.show_ground_shadow));
     let l = &scene.lighting;

@@ -1,6 +1,6 @@
 # crates/tessel-core/src/command/bus/tests.rs
 
-- imports: 2 exact, 0 lazy (7 specifiers unresolved)
+- imports: 2 exact, 0 lazy (9 specifiers unresolved)
 - `rename_and_duplicate_enforce_node_name_bounds` (function, line 5) calls 2 linked, 11 skipped (local-receiver 11)
 - `phase_i_audit_rejects_inverted_rotation_limits_and_invalid_constraints` (function, line 91) calls 2 linked, 4 skipped (local-receiver 4)
 - `phase_i_audit_delete_node_cleans_and_restores_metadata` (function, line 137) calls 2 linked, 18 skipped (local-receiver 17, external-callee 1)
@@ -16,3 +16,4 @@
 - `clear_scene_and_apply_rig_templates_clear_and_restore_selected_bone` (function, line 1553) calls 2 linked, 17 skipped (local-receiver 16, external-callee 1)
 - `set_animation_playback_time_undo_redo_and_ephemeral_tick` (function, line 1585) calls 2 linked, 22 skipped (local-receiver 21, external-callee 1)
 - `b4_environment_background_modes_and_sky_presets_undo_redo` (function, line 1651) calls 5 linked, 11 skipped (local-receiver 11)
+- `c1a_ibl_and_hemisphere_environment_undo_redo` (function, line 1764) calls 3 linked, 12 skipped (local-receiver 12)

@@ -261,6 +261,10 @@ pub(crate) fn show_background_controls(
                     next.sky_horizon_color = preset.sky_horizon_color;
                     next.sky_zenith_color = preset.sky_zenith_color;
                     next.sky_sun_glow = preset.sky_sun_glow;
+                    next.ibl_intensity = preset.ibl_intensity;
+                    next.hemisphere_sky_color = preset.hemisphere_sky_color;
+                    next.hemisphere_ground_color = preset.hemisphere_ground_color;
+                    next.hemisphere_intensity = preset.hemisphere_intensity;
                     next.grid_color = preset.grid_color;
                     next.grid_opacity = preset.grid_opacity;
                     next.ground_shadow_opacity = preset.ground_shadow_opacity;

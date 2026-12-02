@@ -288,7 +288,7 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "scene_set_environment",
-            "description": "Configure viewport background mode/colors (or preset dark_studio/slate/neutral_gray/washi_paper), procedural sky preset/horizon/zenith/sun glow, and studio ground shadow settings (undoable).",
+            "description": "Configure viewport background mode/colors (or preset dark_studio/slate/neutral_gray/washi_paper), procedural sky preset/horizon/zenith/sun glow, Sky/HDRI IBL reflections, Hemisphere sky-ground bounce light, and studio ground/directional shadow settings (undoable).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -300,6 +300,12 @@ pub(super) fn scene_tools() -> Vec<Value> {
                     "sky_horizon_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3 },
                     "sky_zenith_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3 },
                     "sky_sun_glow": { "type": "number", "minimum": 0.0, "maximum": 2.0, "description": "Procedural sky sun disc & atmospheric glow intensity (0.0..=2.0, default 0.35)" },
+                    "ibl_enabled": { "type": "boolean", "description": "Enable procedural Sky/HDRI IBL diffuse & specular environment reflections (default true)" },
+                    "ibl_intensity": { "type": "number", "minimum": 0.0, "maximum": 3.0, "description": "Procedural Sky/HDRI IBL intensity multiplier (0.0..=3.0, default 0.45)" },
+                    "ibl_rotation_deg": { "type": "number", "minimum": -360.0, "maximum": 360.0, "description": "Azimuthal Y-axis rotation of the IBL environment map in degrees (-360..=360, default 0.0)" },
+                    "hemisphere_sky_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3, "description": "Hemisphere light upper sky bounce sRGB color [r, g, b] (0.0..=1.0)" },
+                    "hemisphere_ground_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3, "description": "Hemisphere light lower ground bounce sRGB color [r, g, b] (0.0..=1.0)" },
+                    "hemisphere_intensity": { "type": "number", "minimum": 0.0, "maximum": 3.0, "description": "Hemisphere sky-ground bounce intensity multiplier (0.0..=3.0, default 1.0)" },
                     "show_ground_shadow": { "type": "boolean" },
                     "ground_shadow_opacity": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
                     "pedestal_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3 },
@@ -399,11 +405,21 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "scene_set_lookdev",
-            "description": "Configure Look-Dev environment preset (daylight/night/indoor/sunset), save a camera bookmark, or tune NPR look parameters (v5.9/E8).",
+            "description": "Configure Look-Dev environment preset (daylight/night/indoor/sunset), Sky/HDRI IBL reflections & Hemisphere light bounce, save a camera bookmark, or tune NPR look parameters (v5.9/C1a).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "preset": { "type": "string", "enum": ["daylight", "night", "indoor", "sunset"] },
+                    "sky_preset": { "type": "string", "enum": ["morning", "daylight", "afternoon", "sunset", "night", "custom"], "description": "Optional procedural sky/IBL preset synchronizing horizon, zenith, hemisphere, and IBL colors" },
+                    "sky_horizon_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3 },
+                    "sky_zenith_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3 },
+                    "sky_sun_glow": { "type": "number", "minimum": 0.0, "maximum": 2.0 },
+                    "ibl_enabled": { "type": "boolean", "description": "Enable procedural Sky/HDRI IBL diffuse & specular reflections (default true)" },
+                    "ibl_intensity": { "type": "number", "minimum": 0.0, "maximum": 3.0, "description": "Procedural Sky/HDRI IBL intensity multiplier (0.0..=3.0, default 0.45)" },
+                    "ibl_rotation_deg": { "type": "number", "minimum": -360.0, "maximum": 360.0, "description": "Azimuthal Y-axis rotation of the IBL environment map in degrees (-360..=360, default 0.0)" },
+                    "hemisphere_sky_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3, "description": "Hemisphere light upper sky bounce sRGB color [r, g, b] (0.0..=1.0)" },
+                    "hemisphere_ground_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3, "description": "Hemisphere light lower ground bounce sRGB color [r, g, b] (0.0..=1.0)" },
+                    "hemisphere_intensity": { "type": "number", "minimum": 0.0, "maximum": 3.0, "description": "Hemisphere sky-ground bounce intensity multiplier (0.0..=3.0, default 1.0)" },
                     "bookmark_name": { "type": "string" },
                     "target": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "yaw": { "type": "number" },

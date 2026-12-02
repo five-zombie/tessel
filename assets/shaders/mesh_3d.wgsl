@@ -173,7 +173,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
             let rim_intensity = max(shadow_map.lighting_params.y, 0.0);
             let key_intensity = max(shadow_map.lighting_params.z, 0.0);
             let fill = max(dot(n, fill_dir), 0.0) * fill_intensity;
-            let hemi = mix(0.28, 0.46, n.y * 0.5 + 0.5);
+            let hemi_rgb = eval_hemisphere_light(n);
             let rim = pow(1.0 - max(dot(n, view_dir), 0.0), 3.0) * rim_intensity;
 
             let spec_pow = mix(128.0, 4.0, roughness * roughness);
@@ -183,8 +183,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
             let amb_scale = shadow_map.lookdev_tint.w;
             let specular = spec_color * key_tint * key_intensity * pow(max(dot(n, half_vec), 0.0), spec_pow) * spec_strength * shadow_vis;
 
-            let diffuse = base_color * (1.0 - metallic * 0.65) * (vec3<f32>((hemi + fill) * amb_scale) + key_tint * (ndl * 0.68 * key_intensity * shadow_vis));
-            lit = (diffuse + specular) * surface_ao + vec3<f32>(rim * amb_scale) + emissive_rgb;
+            let ibl = eval_pbr_ibl(n, view_dir, key_dir, base_color, metallic, roughness) * amb_scale;
+            let diffuse = base_color * (1.0 - metallic * 0.65) * ((hemi_rgb + vec3<f32>(fill)) * amb_scale + key_tint * (ndl * 0.68 * key_intensity * shadow_vis));
+            lit = (diffuse + specular + ibl) * surface_ao + vec3<f32>(rim * amb_scale) + emissive_rgb;
         }
     }
 

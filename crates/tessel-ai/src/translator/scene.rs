@@ -1293,6 +1293,7 @@ pub(super) fn execute(
                 "background_secondary_color",
                 true,
             )?;
+            let _ = apply_environment_ibl_and_hemisphere_args(args, &mut env)?;
             if let Some(v) = parse_opt_bool_opt(args, "show_ground_shadow")? {
                 env.show_ground_shadow = v;
             }
@@ -1329,6 +1330,10 @@ pub(super) fn execute(
                 env.sky_horizon_color = def.sky_horizon_color;
                 env.sky_zenith_color = def.sky_zenith_color;
                 env.sky_sun_glow = def.sky_sun_glow;
+                env.ibl_intensity = def.ibl_intensity;
+                env.hemisphere_sky_color = def.hemisphere_sky_color;
+                env.hemisphere_ground_color = def.hemisphere_ground_color;
+                env.hemisphere_intensity = def.hemisphere_intensity;
             }
             apply_environment_background_args(
                 args,
@@ -1787,10 +1792,19 @@ pub(super) fn execute(
                 }
                 cmds.push(Command::SetNprLookParams { params });
             }
+            let mut env = scene.environment;
+            let mut env_changed = apply_sky_preset_and_colors(args, &mut env)?;
+            env_changed |= apply_environment_ibl_and_hemisphere_args(args, &mut env)?;
+            if env_changed {
+                cmds.push(Command::SetEnvironmentSettings(env));
+            }
             execute_commands(history, scene, cmds)?;
-            Ok(
-                json!({ "ok": true, "lookdev_preset": scene.lookdev_preset, "bookmarks": scene.camera_bookmarks.len() }),
-            )
+            Ok(json!({
+                "ok": true,
+                "lookdev_preset": scene.lookdev_preset,
+                "bookmarks": scene.camera_bookmarks.len(),
+                "environment": scene.environment
+            }))
         }
         "scene_set_post_process" => {
             let mut settings = scene.post_process;
@@ -2132,6 +2146,10 @@ fn apply_environment_background_args(
         env.sky_horizon_color = preset_env.sky_horizon_color;
         env.sky_zenith_color = preset_env.sky_zenith_color;
         env.sky_sun_glow = preset_env.sky_sun_glow;
+        env.ibl_intensity = preset_env.ibl_intensity;
+        env.hemisphere_sky_color = preset_env.hemisphere_sky_color;
+        env.hemisphere_ground_color = preset_env.hemisphere_ground_color;
+        env.hemisphere_intensity = preset_env.hemisphere_intensity;
         if env.background_mode == tessel_core::ViewportBackgroundMode::Sky {
             env.background_mode = tessel_core::ViewportBackgroundMode::Solid;
         }
@@ -2144,22 +2162,7 @@ fn apply_environment_background_args(
     }
 
     let explicit_sky_preset = if let Some(val) = args.get("sky_preset").filter(|v| !v.is_null()) {
-        let raw = val
-            .as_str()
-            .ok_or_else(|| AiError::InvalidArguments("'sky_preset' must be a string".into()))?;
-        let preset = match raw {
-            "morning" => tessel_core::SkyPreset::Morning,
-            "daylight" => tessel_core::SkyPreset::Daylight,
-            "afternoon" => tessel_core::SkyPreset::Afternoon,
-            "sunset" => tessel_core::SkyPreset::Sunset,
-            "night" => tessel_core::SkyPreset::Night,
-            "custom" => tessel_core::SkyPreset::Custom,
-            other => {
-                return Err(AiError::InvalidArguments(format!(
-                    "unsupported sky_preset '{other}'; use morning|daylight|afternoon|sunset|night|custom"
-                )));
-            }
-        };
+        let preset = parse_sky_preset_value(val)?;
         env.apply_sky_preset(preset);
         Some(preset)
     } else {
@@ -2196,20 +2199,97 @@ fn apply_environment_background_args(
     if let Some(rgb) = read_opt_rgb(args, secondary_color_key, 0.0, 1.0)? {
         env.background_secondary_color = rgb;
     }
+    let _ = apply_sky_color_and_glow_overrides(args, env)?;
+    Ok(())
+}
+
+fn parse_sky_preset_value(val: &Value) -> Result<tessel_core::SkyPreset, AiError> {
+    let raw = val
+        .as_str()
+        .ok_or_else(|| AiError::InvalidArguments("'sky_preset' must be a string".into()))?;
+    match raw {
+        "morning" => Ok(tessel_core::SkyPreset::Morning),
+        "daylight" => Ok(tessel_core::SkyPreset::Daylight),
+        "afternoon" => Ok(tessel_core::SkyPreset::Afternoon),
+        "sunset" => Ok(tessel_core::SkyPreset::Sunset),
+        "night" => Ok(tessel_core::SkyPreset::Night),
+        "custom" => Ok(tessel_core::SkyPreset::Custom),
+        other => Err(AiError::InvalidArguments(format!(
+            "unsupported sky_preset '{other}'; use morning|daylight|afternoon|sunset|night|custom"
+        ))),
+    }
+}
+
+fn apply_sky_color_and_glow_overrides(
+    args: &Value,
+    env: &mut tessel_core::EnvironmentSettings,
+) -> Result<bool, AiError> {
+    let mut changed = false;
     let mut custom_sky_color = false;
     if let Some(rgb) = read_opt_rgb(args, "sky_horizon_color", 0.0, 1.0)? {
         env.sky_horizon_color = rgb;
         custom_sky_color = true;
+        changed = true;
     }
     if let Some(rgb) = read_opt_rgb(args, "sky_zenith_color", 0.0, 1.0)? {
         env.sky_zenith_color = rgb;
         custom_sky_color = true;
+        changed = true;
     }
     if custom_sky_color {
         env.sky_preset = tessel_core::SkyPreset::Custom;
     }
     if let Some(glow) = read_opt_bounded_f32(args, "sky_sun_glow", 0.0, 2.0)? {
         env.sky_sun_glow = glow;
+        changed = true;
     }
-    Ok(())
+    Ok(changed)
+}
+
+fn apply_sky_preset_and_colors(
+    args: &Value,
+    env: &mut tessel_core::EnvironmentSettings,
+) -> Result<bool, AiError> {
+    let mut changed = false;
+    if let Some(val) = args.get("sky_preset").filter(|v| !v.is_null()) {
+        let preset = parse_sky_preset_value(val)?;
+        env.apply_sky_preset(preset);
+        changed = true;
+    }
+    changed |= apply_sky_color_and_glow_overrides(args, env)?;
+    Ok(changed)
+}
+
+/// Applies shared Sky/HDRI IBL & Hemisphere Light arguments for both `scene_set_environment`
+/// and `scene_set_lookdev` (`C1a`).
+fn apply_environment_ibl_and_hemisphere_args(
+    args: &Value,
+    env: &mut tessel_core::EnvironmentSettings,
+) -> Result<bool, AiError> {
+    let mut changed = false;
+    if let Some(enabled) = parse_opt_bool_opt(args, "ibl_enabled")? {
+        env.ibl_enabled = enabled;
+        changed = true;
+    }
+    if let Some(intensity) = read_opt_bounded_f32(args, "ibl_intensity", 0.0, 3.0)? {
+        env.ibl_intensity = intensity;
+        changed = true;
+    }
+    if let Some(rot) = read_opt_bounded_f32(args, "ibl_rotation_deg", -360.0, 360.0)? {
+        env.ibl_rotation_deg = rot;
+        changed = true;
+    }
+    if let Some(rgb) = read_opt_rgb(args, "hemisphere_sky_color", 0.0, 1.0)? {
+        env.hemisphere_sky_color = rgb;
+        changed = true;
+    }
+    if let Some(rgb) = read_opt_rgb(args, "hemisphere_ground_color", 0.0, 1.0)? {
+        env.hemisphere_ground_color = rgb;
+        changed = true;
+    }
+    if let Some(intensity) = read_opt_bounded_f32(args, "hemisphere_intensity", 0.0, 3.0)? {
+        env.hemisphere_intensity = intensity;
+        changed = true;
+    }
+    Ok(changed)
 }

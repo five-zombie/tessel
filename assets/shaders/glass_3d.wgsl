@@ -128,18 +128,15 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
         let key_intensity = max(shadow_map.lighting_params.z, 0.0);
         let ndl = max(dot(n, key_dir), 0.0);
         let shadow_vis = sample_shadow_pcf(in.world_pos, geom_n, ndl, in.clip_pos.xy);
-        let hemi = mix(0.28, 0.46, n.y * 0.5 + 0.5);
-        let opaque_diffuse = base_color * (1.0 - metallic * 0.65) * (vec3<f32>(hemi * amb_scale) + key_tint * (ndl * 0.68 * key_intensity * shadow_vis)) * surface_ao;
+        let hemi_rgb = eval_hemisphere_light(n);
+        let opaque_diffuse = base_color * (1.0 - metallic * 0.65) * (hemi_rgb * amb_scale + key_tint * (ndl * 0.68 * key_intensity * shadow_vis)) * surface_ao;
         let glass_tint = mix(vec3<f32>(1.0), base_color, 0.35 + 0.40 * (1.0 - transmission));
         let transmitted = bg_hdr * glass_tint;
         let body = mix(opaque_diffuse, transmitted, transmission);
 
         let refl_dir = reflect(-view_dir, n);
-        let sky_refl = mix(
-            shadow_map.sky_horizon_outline.rgb,
-            shadow_map.sky_zenith.rgb,
-            clamp(refl_dir.y * 0.5 + 0.5, 0.0, 1.0),
-        ) * key_tint;
+        let ibl_intensity = max(shadow_map.hemi_ground_ibl.w, 0.0);
+        let sky_refl = sample_ibl_env(refl_dir, roughness, key_dir) * amb_scale * ibl_intensity;
         let spec_pow = mix(256.0, 16.0, roughness * roughness);
         let spec_strength = mix(1.35, 0.25, roughness);
         let sun_spec = key_tint * key_intensity * pow(max(dot(n, half_vec), 0.0), spec_pow) * spec_strength * shadow_vis;

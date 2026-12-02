@@ -2509,4 +2509,195 @@ mod tests {
         );
         assert!(!scene.environment.show_ground_shadow);
     }
+
+    #[test]
+    fn c1a_ibl_and_hemisphere_mcp_schema_translator_and_undo_redo() {
+        let defs = tool_definitions();
+
+        for tool_name in ["scene_set_environment", "scene_set_lookdev"] {
+            let def = defs
+                .iter()
+                .find(|t| t.get("name").and_then(|v| v.as_str()) == Some(tool_name))
+                .unwrap_or_else(|| panic!("{tool_name} must be registered"));
+            let props = &def["inputSchema"]["properties"];
+            for key in [
+                "sky_preset",
+                "sky_horizon_color",
+                "sky_zenith_color",
+                "sky_sun_glow",
+                "ibl_enabled",
+                "ibl_intensity",
+                "ibl_rotation_deg",
+                "hemisphere_sky_color",
+                "hemisphere_ground_color",
+                "hemisphere_intensity",
+            ] {
+                assert!(
+                    props.get(key).is_some(),
+                    "{tool_name} schema missing C1a property '{key}'"
+                );
+            }
+        }
+
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        let export_dir = std::env::temp_dir().join("tessel_c1a_ibl_hemi_mcp_test");
+
+        // Invalid C1a arguments must fail cleanly without mutating scene or history.
+        for bad_args in [
+            json!({ "ibl_enabled": "yes" }),
+            json!({ "ibl_intensity": 3.5 }),
+            json!({ "ibl_intensity": -0.1 }),
+            json!({ "ibl_rotation_deg": 400.0 }),
+            json!({ "hemisphere_sky_color": [0.1, 0.2] }),
+            json!({ "hemisphere_ground_color": [0.0, 1.5, 0.0] }),
+            json!({ "hemisphere_intensity": 4.0 }),
+            json!({ "sky_preset": "invalid_sky" }),
+        ] {
+            assert!(
+                execute_tool_call(
+                    "scene_set_lookdev",
+                    &bad_args,
+                    &mut scene,
+                    &mut history,
+                    &export_dir,
+                )
+                .is_err(),
+                "expected invalid scene_set_lookdev args to fail: {bad_args}"
+            );
+            assert!(
+                execute_tool_call(
+                    "scene_set_environment",
+                    &bad_args,
+                    &mut scene,
+                    &mut history,
+                    &export_dir,
+                )
+                .is_err(),
+                "expected invalid scene_set_environment args to fail: {bad_args}"
+            );
+        }
+        assert!(!history.can_undo());
+
+        // `scene_set_lookdev` atomically sets LookDevPreset + Sky/HDRI IBL + Hemisphere Light.
+        let lookdev_res = execute_tool_call(
+            "scene_set_lookdev",
+            &json!({
+                "preset": "sunset",
+                "sky_preset": "sunset",
+                "ibl_enabled": true,
+                "ibl_intensity": 1.35,
+                "ibl_rotation_deg": 90.0,
+                "hemisphere_sky_color": [0.92, 0.55, 0.38],
+                "hemisphere_ground_color": [0.40, 0.24, 0.18],
+                "hemisphere_intensity": 1.25
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        assert_eq!(lookdev_res["ok"], json!(true));
+        assert_eq!(lookdev_res["lookdev_preset"], json!("sunset"));
+        assert_eq!(lookdev_res["environment"]["sky_preset"], json!("sunset"));
+        assert_eq!(scene.lookdev_preset, tessel_core::LookDevPreset::Sunset);
+        assert!(scene.environment.ibl_enabled);
+        assert!((scene.environment.ibl_intensity - 1.35).abs() < 1e-6);
+        assert!((scene.environment.ibl_rotation_deg - 90.0).abs() < 1e-6);
+        assert_eq!(scene.environment.hemisphere_sky_color, [0.92, 0.55, 0.38]);
+        assert_eq!(
+            scene.environment.hemisphere_ground_color,
+            [0.40, 0.24, 0.18]
+        );
+        assert!((scene.environment.hemisphere_intensity - 1.25).abs() < 1e-6);
+
+        // Single Undo reverts BOTH LookDevPreset and EnvironmentSettings from `scene_set_lookdev`.
+        history.undo(&mut scene).unwrap();
+        assert_eq!(scene.lookdev_preset, tessel_core::LookDevPreset::Daylight);
+        assert_eq!(
+            scene.environment,
+            tessel_core::EnvironmentSettings::dark_studio()
+        );
+        history.redo(&mut scene).unwrap();
+        assert_eq!(scene.lookdev_preset, tessel_core::LookDevPreset::Sunset);
+        assert!((scene.environment.ibl_rotation_deg - 90.0).abs() < 1e-6);
+
+        // `scene_set_environment` overrides IBL & Hemisphere directly and resets stale sunset colors on studio preset.
+        let env_res = execute_tool_call(
+            "scene_set_environment",
+            &json!({
+                "ibl_enabled": false,
+                "ibl_intensity": 2.2,
+                "ibl_rotation_deg": -120.0,
+                "hemisphere_sky_color": [0.3, 0.5, 0.9],
+                "hemisphere_ground_color": [0.25, 0.2, 0.15],
+                "hemisphere_intensity": 0.8
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        assert_eq!(env_res["ok"], json!(true));
+        assert!(!scene.environment.ibl_enabled);
+        assert!((scene.environment.ibl_intensity - 2.2).abs() < 1e-6);
+        assert!((scene.environment.ibl_rotation_deg - (-120.0)).abs() < 1e-6);
+        assert_eq!(scene.environment.hemisphere_sky_color, [0.3, 0.5, 0.9]);
+        assert_eq!(scene.environment.hemisphere_ground_color, [0.25, 0.2, 0.15]);
+        assert!((scene.environment.hemisphere_intensity - 0.8).abs() < 1e-6);
+
+        // Switching to a studio preset clears stale sunset/custom hemisphere & IBL intensity.
+        execute_tool_call(
+            "scene_set_environment",
+            &json!({ "preset": "neutral_gray" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        let ng = tessel_core::EnvironmentSettings::neutral_gray();
+        assert_eq!(
+            scene.environment.hemisphere_sky_color,
+            ng.hemisphere_sky_color
+        );
+        assert_eq!(
+            scene.environment.hemisphere_ground_color,
+            ng.hemisphere_ground_color
+        );
+        assert!((scene.environment.ibl_intensity - ng.ibl_intensity).abs() < 1e-6);
+        assert!((scene.environment.hemisphere_intensity - ng.hemisphere_intensity).abs() < 1e-6);
+
+        history.undo(&mut scene).unwrap();
+        assert_eq!(scene.environment.hemisphere_sky_color, [0.3, 0.5, 0.9]);
+
+        // F-01 regression: `viewport_set_background` with `reset: true` after Sunset sky
+        // resets stale Sunset hemisphere & IBL intensity back to Dark Studio defaults.
+        execute_tool_call(
+            "viewport_set_background",
+            &json!({ "sky_preset": "sunset" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        execute_tool_call(
+            "viewport_set_background",
+            &json!({ "reset": true }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        let def = tessel_core::EnvironmentSettings::dark_studio();
+        assert_eq!(
+            scene.environment.hemisphere_sky_color,
+            def.hemisphere_sky_color
+        );
+        assert_eq!(
+            scene.environment.hemisphere_ground_color,
+            def.hemisphere_ground_color
+        );
+        assert!((scene.environment.ibl_intensity - def.ibl_intensity).abs() < 1e-6);
+        assert!((scene.environment.hemisphere_intensity - def.hemisphere_intensity).abs() < 1e-6);
+    }
 }

@@ -317,6 +317,21 @@ fn default_env_shadow_bias() -> f32 {
 fn default_env_shadow_normal_bias() -> f32 {
     1.0
 }
+fn default_env_ibl_intensity() -> f32 {
+    0.45
+}
+fn default_env_ibl_rotation_deg() -> f32 {
+    0.0
+}
+fn default_env_hemisphere_sky_color() -> [f32; 3] {
+    [0.76, 0.84, 0.96]
+}
+fn default_env_hemisphere_ground_color() -> [f32; 3] {
+    [0.54, 0.49, 0.45]
+}
+fn default_env_hemisphere_intensity() -> f32 {
+    1.0
+}
 
 /// Viewport background rendering mode (`B1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -342,7 +357,8 @@ pub enum SkyPreset {
     Custom,
 }
 
-/// Viewport environment, sky background & reflection, ground reference grid, and shadow settings (`S3`, `B1`, `C2a`).
+/// Viewport environment, sky background & IBL reflection, hemisphere light, ground reference grid,
+/// and shadow settings (`S3`, `B1`, `C2a`, `C1a`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct EnvironmentSettings {
     /// Viewport background mode (`Solid`, `Gradient`, `Checkerboard`, `Sky`; default `Solid`).
@@ -366,6 +382,24 @@ pub struct EnvironmentSettings {
     /// Sky reflection & procedural sky zenith RGB (`0.0..=1.0`).
     #[serde(default = "default_env_sky_zenith_color")]
     pub sky_zenith_color: [f32; 3],
+    /// Whether procedural Sky/HDRI IBL diffuse & specular environment reflections are enabled (`C1a`).
+    #[serde(default = "default_env_true")]
+    pub ibl_enabled: bool,
+    /// Procedural Sky/HDRI IBL reflection & ambient irradiance intensity (`0.0..=3.0`, default `0.45`, `C1a`).
+    #[serde(default = "default_env_ibl_intensity")]
+    pub ibl_intensity: f32,
+    /// Azimuthal Y-axis rotation of the procedural Sky/HDRI IBL environment in degrees (`-360.0..=360.0`, default `0.0`, `C1a`).
+    #[serde(default = "default_env_ibl_rotation_deg")]
+    pub ibl_rotation_deg: f32,
+    /// Hemisphere light upper sky bounce color in sRGB `[r, g, b]` (`0.0..=1.0`, `C1a`).
+    #[serde(default = "default_env_hemisphere_sky_color")]
+    pub hemisphere_sky_color: [f32; 3],
+    /// Hemisphere light lower ground bounce color in sRGB `[r, g, b]` (`0.0..=1.0`, `C1a`).
+    #[serde(default = "default_env_hemisphere_ground_color")]
+    pub hemisphere_ground_color: [f32; 3],
+    /// Hemisphere sky-ground bounce intensity multiplier (`0.0..=3.0`, default `1.0`, `C1a`).
+    #[serde(default = "default_env_hemisphere_intensity")]
+    pub hemisphere_intensity: f32,
     /// Whether the 3D ground reference grid is drawn in edit view.
     #[serde(default = "default_env_true")]
     pub show_grid: bool,
@@ -415,6 +449,12 @@ impl EnvironmentSettings {
             sky_sun_glow: default_env_sky_sun_glow(),
             sky_horizon_color: default_env_sky_horizon_color(),
             sky_zenith_color: default_env_sky_zenith_color(),
+            ibl_enabled: true,
+            ibl_intensity: default_env_ibl_intensity(),
+            ibl_rotation_deg: default_env_ibl_rotation_deg(),
+            hemisphere_sky_color: default_env_hemisphere_sky_color(),
+            hemisphere_ground_color: default_env_hemisphere_ground_color(),
+            hemisphere_intensity: default_env_hemisphere_intensity(),
             show_grid: true,
             grid_spacing: default_env_grid_spacing(),
             grid_opacity: default_env_grid_opacity(),
@@ -438,6 +478,12 @@ impl EnvironmentSettings {
             sky_sun_glow: default_env_sky_sun_glow(),
             sky_horizon_color: [0.20, 0.21, 0.23],
             sky_zenith_color: [0.55, 0.58, 0.62],
+            ibl_enabled: true,
+            ibl_intensity: 0.50,
+            ibl_rotation_deg: default_env_ibl_rotation_deg(),
+            hemisphere_sky_color: [0.80, 0.82, 0.86],
+            hemisphere_ground_color: [0.52, 0.51, 0.50],
+            hemisphere_intensity: default_env_hemisphere_intensity(),
             show_grid: true,
             grid_spacing: default_env_grid_spacing(),
             grid_opacity: 0.9,
@@ -461,6 +507,12 @@ impl EnvironmentSettings {
             sky_sun_glow: default_env_sky_sun_glow(),
             sky_horizon_color: [0.82, 0.78, 0.70],
             sky_zenith_color: [0.96, 0.94, 0.89],
+            ibl_enabled: true,
+            ibl_intensity: 0.35,
+            ibl_rotation_deg: default_env_ibl_rotation_deg(),
+            hemisphere_sky_color: [0.96, 0.94, 0.89],
+            hemisphere_ground_color: [0.68, 0.63, 0.55],
+            hemisphere_intensity: default_env_hemisphere_intensity(),
             show_grid: true,
             grid_spacing: default_env_grid_spacing(),
             grid_opacity: 0.75,
@@ -483,7 +535,8 @@ impl EnvironmentSettings {
     }
 
     /// Applies a [`SkyPreset`] to this environment, updating `background_mode`, `sky_preset`,
-    /// `sky_horizon_color`, `sky_zenith_color`, and `sky_sun_glow` (preserving custom colors for `Custom`).
+    /// `sky_horizon_color`, `sky_zenith_color`, `sky_sun_glow`, and harmonious IBL/hemisphere bounce
+    /// colors & intensities (preserving custom values for `Custom`).
     pub fn apply_sky_preset(&mut self, preset: SkyPreset) {
         self.background_mode = ViewportBackgroundMode::Sky;
         self.sky_preset = preset;
@@ -492,26 +545,46 @@ impl EnvironmentSettings {
                 self.sky_horizon_color = [0.95, 0.76, 0.60];
                 self.sky_zenith_color = [0.36, 0.58, 0.86];
                 self.sky_sun_glow = 0.55;
+                self.ibl_intensity = 0.60;
+                self.hemisphere_sky_color = [0.72, 0.82, 0.96];
+                self.hemisphere_ground_color = [0.64, 0.50, 0.40];
+                self.hemisphere_intensity = 1.05;
             }
             SkyPreset::Daylight => {
                 self.sky_horizon_color = [0.72, 0.85, 0.96];
                 self.sky_zenith_color = [0.22, 0.48, 0.86];
                 self.sky_sun_glow = 0.35;
+                self.ibl_intensity = 0.65;
+                self.hemisphere_sky_color = [0.68, 0.82, 0.98];
+                self.hemisphere_ground_color = [0.54, 0.48, 0.41];
+                self.hemisphere_intensity = 1.05;
             }
             SkyPreset::Afternoon => {
                 self.sky_horizon_color = [0.94, 0.80, 0.58];
                 self.sky_zenith_color = [0.28, 0.50, 0.78];
                 self.sky_sun_glow = 0.50;
+                self.ibl_intensity = 0.60;
+                self.hemisphere_sky_color = [0.80, 0.84, 0.92];
+                self.hemisphere_ground_color = [0.62, 0.50, 0.36];
+                self.hemisphere_intensity = 1.0;
             }
             SkyPreset::Sunset => {
                 self.sky_horizon_color = [0.95, 0.44, 0.24];
                 self.sky_zenith_color = [0.16, 0.18, 0.42];
                 self.sky_sun_glow = 0.85;
+                self.ibl_intensity = 0.70;
+                self.hemisphere_sky_color = [0.88, 0.54, 0.44];
+                self.hemisphere_ground_color = [0.46, 0.28, 0.22];
+                self.hemisphere_intensity = 0.95;
             }
             SkyPreset::Night => {
                 self.sky_horizon_color = [0.06, 0.09, 0.18];
                 self.sky_zenith_color = [0.015, 0.025, 0.07];
                 self.sky_sun_glow = 0.12;
+                self.ibl_intensity = 0.40;
+                self.hemisphere_sky_color = [0.26, 0.34, 0.56];
+                self.hemisphere_ground_color = [0.12, 0.14, 0.20];
+                self.hemisphere_intensity = 0.65;
             }
             SkyPreset::Custom => {}
         }
@@ -527,6 +600,11 @@ impl EnvironmentSettings {
             || !self.sky_sun_glow.is_finite()
             || self.sky_horizon_color.iter().any(|c| !c.is_finite())
             || self.sky_zenith_color.iter().any(|c| !c.is_finite())
+            || !self.ibl_intensity.is_finite()
+            || !self.ibl_rotation_deg.is_finite()
+            || self.hemisphere_sky_color.iter().any(|c| !c.is_finite())
+            || self.hemisphere_ground_color.iter().any(|c| !c.is_finite())
+            || !self.hemisphere_intensity.is_finite()
             || !self.grid_spacing.is_finite()
             || !self.grid_opacity.is_finite()
             || self.grid_color.iter().any(|c| !c.is_finite())
@@ -553,6 +631,12 @@ impl EnvironmentSettings {
             sky_sun_glow: self.sky_sun_glow.clamp(0.0, 2.0),
             sky_horizon_color: clamp_rgb(self.sky_horizon_color),
             sky_zenith_color: clamp_rgb(self.sky_zenith_color),
+            ibl_enabled: self.ibl_enabled,
+            ibl_intensity: self.ibl_intensity.clamp(0.0, 3.0),
+            ibl_rotation_deg: self.ibl_rotation_deg.clamp(-360.0, 360.0),
+            hemisphere_sky_color: clamp_rgb(self.hemisphere_sky_color),
+            hemisphere_ground_color: clamp_rgb(self.hemisphere_ground_color),
+            hemisphere_intensity: self.hemisphere_intensity.clamp(0.0, 3.0),
             show_grid: self.show_grid,
             grid_spacing: self.grid_spacing.clamp(0.1, 10.0),
             grid_opacity: self.grid_opacity.clamp(0.0, 1.0),
@@ -1564,5 +1648,98 @@ mod tests {
             (from_partial.sky_sun_glow - EnvironmentSettings::dark_studio().sky_sun_glow).abs()
                 < 1e-6
         );
+        assert_eq!(
+            from_partial.ibl_enabled,
+            EnvironmentSettings::dark_studio().ibl_enabled
+        );
+        assert!(
+            (from_partial.ibl_intensity - EnvironmentSettings::dark_studio().ibl_intensity).abs()
+                < 1e-6
+        );
+        assert!(
+            (from_partial.ibl_rotation_deg - EnvironmentSettings::dark_studio().ibl_rotation_deg)
+                .abs()
+                < 1e-6
+        );
+        assert_eq!(
+            from_partial.hemisphere_sky_color,
+            EnvironmentSettings::dark_studio().hemisphere_sky_color
+        );
+        assert_eq!(
+            from_partial.hemisphere_ground_color,
+            EnvironmentSettings::dark_studio().hemisphere_ground_color
+        );
+        assert!(
+            (from_partial.hemisphere_intensity
+                - EnvironmentSettings::dark_studio().hemisphere_intensity)
+                .abs()
+                < 1e-6
+        );
+    }
+
+    #[test]
+    fn environment_c1a_ibl_hemisphere_validation_clamping_and_presets() {
+        let def = EnvironmentSettings::default();
+        assert!(def.ibl_enabled);
+        assert!((def.ibl_intensity - 0.45).abs() < 1e-6);
+        assert!((def.ibl_rotation_deg - 0.0).abs() < 1e-6);
+        assert!((def.hemisphere_intensity - 1.0).abs() < 1e-6);
+
+        // Non-finite C1a fields must be rejected.
+        for bad in [
+            EnvironmentSettings {
+                ibl_intensity: f32::NAN,
+                ..def
+            },
+            EnvironmentSettings {
+                ibl_rotation_deg: f32::INFINITY,
+                ..def
+            },
+            EnvironmentSettings {
+                hemisphere_sky_color: [f32::NEG_INFINITY, 0.5, 0.5],
+                ..def
+            },
+            EnvironmentSettings {
+                hemisphere_ground_color: [0.5, f32::NAN, 0.5],
+                ..def
+            },
+            EnvironmentSettings {
+                hemisphere_intensity: f32::INFINITY,
+                ..def
+            },
+        ] {
+            assert!(bad.validated().is_err());
+        }
+
+        // Out-of-range finite C1a values must clamp deterministically.
+        let clamped = EnvironmentSettings {
+            ibl_enabled: false,
+            ibl_intensity: 99.0,
+            ibl_rotation_deg: -720.0,
+            hemisphere_sky_color: [-0.2, 1.5, 0.4],
+            hemisphere_ground_color: [2.0, -1.0, 0.3],
+            hemisphere_intensity: -5.0,
+            ..def
+        }
+        .validated()
+        .unwrap();
+        assert!(!clamped.ibl_enabled);
+        assert!((clamped.ibl_intensity - 3.0).abs() < 1e-6);
+        assert!((clamped.ibl_rotation_deg - (-360.0)).abs() < 1e-6);
+        assert_eq!(clamped.hemisphere_sky_color, [0.0, 1.0, 0.4]);
+        assert_eq!(clamped.hemisphere_ground_color, [1.0, 0.0, 0.3]);
+        assert!((clamped.hemisphere_intensity - 0.0).abs() < 1e-6);
+
+        // Sky presets synchronize harmonious hemisphere/IBL values while Custom preserves overrides.
+        let sunset = EnvironmentSettings::from_sky_preset(SkyPreset::Sunset);
+        let night = EnvironmentSettings::from_sky_preset(SkyPreset::Night);
+        assert!(sunset.hemisphere_sky_color[0] > sunset.hemisphere_sky_color[2]);
+        assert!(night.hemisphere_sky_color[2] > night.hemisphere_sky_color[0]);
+        assert!(sunset.ibl_intensity > night.ibl_intensity);
+
+        let mut custom = sunset;
+        custom.hemisphere_sky_color = [0.1, 0.9, 0.2];
+        custom.apply_sky_preset(SkyPreset::Custom);
+        assert_eq!(custom.hemisphere_sky_color, [0.1, 0.9, 0.2]);
     }
 }

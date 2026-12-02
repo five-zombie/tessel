@@ -24,3 +24,4 @@
 - `all_node_id_tools_expose_node_name_and_never_hard_require_node_id` (function, line 2208) calls 1 linked, 8 skipped (local-receiver 8)
 - `b2_parent_node_name_mesh_join_glob_and_a3_draft_mode_mcp_roundtrip` (function, line 2235) calls 8 linked, 12 skipped (local-receiver 12)
 - `b4_viewport_background_mcp_schema_translator_and_undo_redo` (function, line 2307) calls 7 linked, 24 skipped (local-receiver 22, external-callee 2)
+- `c1a_ibl_and_hemisphere_mcp_schema_translator_and_undo_redo` (function, line 2514) calls 10 linked, 20 skipped (local-receiver 19, external-callee 1)

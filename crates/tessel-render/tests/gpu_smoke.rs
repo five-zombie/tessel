@@ -1836,3 +1836,204 @@ fn smoke_b4_viewport_background_modes_3d_and_pixel_fallback() {
         "unexpected wgpu validation error on B4 viewport background smoke test: {validation_err:?}"
     );
 }
+
+#[test]
+fn smoke_c1a_ibl_and_hemisphere_lighting_3d() {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 64, 64);
+    let mut scene = SceneState::new();
+    scene.active_mode = AppMode::LowPoly;
+    let white_idx = PaletteIndex::new(1).unwrap();
+    tessel_core::Command::SetPaletteEntry {
+        index: white_idx,
+        entry: tessel_core::PaletteEntry {
+            name: "NeutralWhite".into(),
+            color: tessel_core::Rgba8::rgba(235, 235, 235, 255),
+            roughness: 0.85,
+            metallic: 0.0,
+            emissive: 0.0,
+            transmission: 0.0,
+            ior: 1.5,
+        },
+    }
+    .apply(&mut scene)
+    .unwrap();
+    tessel_core::Command::CreatePrimitiveMesh {
+        name: "C1aSphere".into(),
+        kind: tessel_core::PrimitiveKind::Sphere,
+        size: 2.0,
+        material: white_idx,
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let sphere_id = scene.selected_node.unwrap();
+
+    // Isolate indirect lighting (key/fill/rim = 0) so Hemisphere & IBL contributions are unambiguous.
+    scene.lighting = tessel_core::LightingSettings {
+        shadow_strength: 0.0,
+        key_light_color: [1.0, 1.0, 1.0],
+        key_intensity: 0.0,
+        ambient_intensity: 1.0,
+        fill_intensity: 0.0,
+        rim_intensity: 0.0,
+    };
+    scene.environment.show_grid = false;
+    scene.environment.show_ground_shadow = false;
+    scene.environment.background_color = [0.0, 0.0, 0.0];
+    scene.post_process.aces_enabled = false;
+    scene.mark_modified();
+
+    let mut cam = OrbitCamera::new();
+    cam.target = glam::Vec3::new(0.0, 1.0, 0.0);
+    cam.distance = 2.8;
+    cam.yaw = 0.0;
+    cam.pitch = 0.2;
+    let cam_2d = PixelCamera2D::new();
+
+    let render_frame = |vp: &mut ViewportRenderer, sc: &SceneState, c: &OrbitCamera| -> Vec<u8> {
+        vp.sync_scene(&device, &queue, sc, None, None);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("tessel-smoke-c1a"),
+        });
+        vp.render(&queue, &mut enc, sc, c, &cam_2d, 1.0, true);
+        queue.submit(Some(enc.finish()));
+        let (w, h, rgba) = vp
+            .capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+            .expect("C1a GPU readback must succeed");
+        assert_eq!((w, h), (64, 64));
+        rgba
+    };
+    let sample_avg_rgb = |rgba: &[u8], y_range: std::ops::Range<usize>| -> [f32; 3] {
+        let mut sum = [0.0f32; 3];
+        let mut count = 0.0f32;
+        for y in y_range {
+            for x in 24..40 {
+                let idx = (y * 64 + x) * 4;
+                sum[0] += f32::from(rgba[idx]);
+                sum[1] += f32::from(rgba[idx + 1]);
+                sum[2] += f32::from(rgba[idx + 2]);
+                count += 1.0;
+            }
+        }
+        [sum[0] / count, sum[1] / count, sum[2] / count]
+    };
+
+    // 1. Hemisphere Light: red sky + green ground bounce (IBL disabled).
+    scene.environment.ibl_enabled = false;
+    scene.environment.hemisphere_sky_color = [1.0, 0.05, 0.05];
+    scene.environment.hemisphere_ground_color = [0.05, 1.0, 0.05];
+    scene.environment.hemisphere_intensity = 1.6;
+    let hemi_red_sky = render_frame(&mut viewport, &scene, &cam);
+    let top_red = sample_avg_rgb(&hemi_red_sky, 16..28);
+    let bot_green = sample_avg_rgb(&hemi_red_sky, 38..50);
+    assert!(
+        top_red[0] > top_red[1] + 20.0 && top_red[0] > top_red[2] + 20.0,
+        "upward hemisphere must be red-dominant (got {top_red:?})"
+    );
+    assert!(
+        bot_green[1] > bot_green[2] + 15.0,
+        "downward hemisphere must pick up green ground bounce (got {bot_green:?})"
+    );
+
+    // Switching hemisphere sky to blue must invalidate frame cache & flip top dominance to blue.
+    let renders_before = viewport.viewport_render_count();
+    scene.environment.hemisphere_sky_color = [0.05, 0.05, 1.0];
+    let hemi_blue_sky = render_frame(&mut viewport, &scene, &cam);
+    assert!(
+        viewport.viewport_render_count() > renders_before,
+        "changing hemisphere_sky_color must invalidate ViewportFrameCacheKey"
+    );
+    let top_blue = sample_avg_rgb(&hemi_blue_sky, 16..28);
+    assert!(
+        top_blue[2] > top_blue[0] + 20.0,
+        "switching hemisphere_sky_color to blue must flip top hemisphere to blue (got {top_blue:?})"
+    );
+
+    // 2. Sky/HDRI IBL on smooth metallic sphere (hemisphere_intensity = 0).
+    tessel_core::Command::SetMeshMaterial {
+        node_id: sphere_id,
+        material: tessel_core::MeshMaterial {
+            metallic: 1.0,
+            roughness: 0.12,
+            ..Default::default()
+        },
+    }
+    .apply(&mut scene)
+    .unwrap();
+    scene.environment.hemisphere_intensity = 0.0;
+    scene.environment.sky_horizon_color = [0.95, 0.55, 0.25];
+    scene.environment.sky_zenith_color = [0.20, 0.55, 0.98];
+    scene.environment.sky_sun_glow = 1.4;
+    scene.environment.ibl_enabled = false;
+    scene.environment.ibl_intensity = 1.6;
+    scene.environment.ibl_rotation_deg = 0.0;
+    let ibl_off = render_frame(&mut viewport, &scene, &cam);
+    let avg_off = sample_avg_rgb(&ibl_off, 20..44);
+    let luma_off = avg_off[0] + avg_off[1] + avg_off[2];
+    assert!(
+        luma_off < 15.0,
+        "metallic sphere with key/fill/rim/hemi/IBL off should be dark (got {avg_off:?})"
+    );
+
+    scene.environment.ibl_enabled = true;
+    let ibl_on_0 = render_frame(&mut viewport, &scene, &cam);
+    let avg_on = sample_avg_rgb(&ibl_on_0, 20..44);
+    let luma_on = avg_on[0] + avg_on[1] + avg_on[2];
+    assert!(
+        luma_on > luma_off + 120.0,
+        "enabling Sky/HDRI IBL must illuminate metallic sphere reflections (off={avg_off:?}, on={avg_on:?})"
+    );
+
+    // Rotating IBL azimuth by 180 deg must invalidate cache and visibly shift reflection pixels.
+    let renders_before_rot = viewport.viewport_render_count();
+    scene.environment.ibl_rotation_deg = 180.0;
+    let ibl_on_180 = render_frame(&mut viewport, &scene, &cam);
+    assert!(
+        viewport.viewport_render_count() > renders_before_rot,
+        "changing ibl_rotation_deg must invalidate ViewportFrameCacheKey"
+    );
+    assert_ne!(
+        ibl_on_0, ibl_on_180,
+        "rotating IBL azimuth by 180 degrees must visibly change metallic reflections"
+    );
+
+    // 3. F-02 regression: refractive glass (`glass_3d.wgsl`) reflects IBL scaled by `amb_scale`
+    //    independent of `key_light_color`, and turns off sky reflection when `ibl_enabled = false`.
+    tessel_core::Command::SetMeshMaterial {
+        node_id: sphere_id,
+        material: tessel_core::MeshMaterial {
+            metallic: 0.0,
+            roughness: 0.08,
+            transmission: 0.9,
+            ior: 1.5,
+            ..Default::default()
+        },
+    }
+    .apply(&mut scene)
+    .unwrap();
+    scene.lighting.key_light_color = [0.0, 0.0, 0.0];
+    scene.lighting.ambient_intensity = 1.0;
+    scene.environment.ibl_enabled = false;
+    let glass_ibl_off = render_frame(&mut viewport, &scene, &cam);
+    scene.environment.ibl_enabled = true;
+    let glass_ibl_on = render_frame(&mut viewport, &scene, &cam);
+    let glass_off_avg = sample_avg_rgb(&glass_ibl_off, 20..44);
+    let glass_on_avg = sample_avg_rgb(&glass_ibl_on, 20..44);
+    assert!(
+        (glass_on_avg[0] + glass_on_avg[1] + glass_on_avg[2])
+            > (glass_off_avg[0] + glass_off_avg[1] + glass_off_avg[2]) + 15.0,
+        "glass IBL reflection must remain active even with dark key_light_color (off={glass_off_avg:?}, on={glass_on_avg:?})"
+    );
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on C1a IBL/Hemisphere smoke test: {validation_err:?}"
+    );
+}

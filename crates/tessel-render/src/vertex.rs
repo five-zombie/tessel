@@ -142,7 +142,7 @@ impl Default for MaterialUniform {
 }
 
 /// Directional shadow-map light projection, NPR viewport shading, look-dev tint, dynamic lighting,
-/// sky reflection, and forward fog params (224 bytes).
+/// sky/IBL reflection, hemisphere bounce, and forward fog params (272 bytes).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct ShadowMapUniform {
@@ -167,10 +167,18 @@ pub struct ShadowMapUniform {
     pub sky_horizon_outline: [f32; 4],
     /// `[sky_zenith_r, sky_zenith_g, sky_zenith_b, shadow_softness]`
     pub sky_zenith: [f32; 4],
+    /// `[hemi_sky_r, hemi_sky_g, hemi_sky_b, hemi_intensity]` (`C1a`)
+    pub hemi_sky: [f32; 4],
+    /// `[hemi_ground_r, hemi_ground_g, hemi_ground_b, ibl_intensity_effective]` (`C1a`)
+    pub hemi_ground_ibl: [f32; 4],
+    /// `[ibl_rot_cos, ibl_rot_sin, sky_sun_glow, 0.0]` (`C1a`)
+    pub ibl_params: [f32; 4],
 }
 
 impl Default for ShadowMapUniform {
     fn default() -> Self {
+        let hemi_sky_lin = srgb_rgb_to_linear([0.76, 0.84, 0.96], [0.76, 0.84, 0.96]);
+        let hemi_ground_lin = srgb_rgb_to_linear([0.54, 0.49, 0.45], [0.54, 0.49, 0.45]);
         Self {
             light_view_proj: glam::Mat4::IDENTITY.to_cols_array_2d(),
             bias_params: [0.015, 0.0015, 0.55, 0.0],
@@ -183,6 +191,14 @@ impl Default for ShadowMapUniform {
             npr_extra: [0.22, 0.58, 24.0, 2.8],
             sky_horizon_outline: [0.05, 0.08, 0.13, 0.08],
             sky_zenith: [0.45, 0.60, 0.85, 1.0],
+            hemi_sky: [hemi_sky_lin[0], hemi_sky_lin[1], hemi_sky_lin[2], 1.0],
+            hemi_ground_ibl: [
+                hemi_ground_lin[0],
+                hemi_ground_lin[1],
+                hemi_ground_lin[2],
+                0.45,
+            ],
+            ibl_params: [1.0, 0.0, 0.35, 0.0],
         }
     }
 }

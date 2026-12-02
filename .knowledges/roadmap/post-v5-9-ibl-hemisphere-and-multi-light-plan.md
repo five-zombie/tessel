@@ -1,6 +1,6 @@
 # Post-v5.9 HDRI IBL, Hemisphere Light & Multi-Light Plan
 
-**Status:** `PENDING` (`C1a–C1b: PENDING`)
+**Status:** `IN_PROGRESS` (`C1a: DONE; C1b: PENDING`)
 
 ## Model Routing
 
@@ -28,14 +28,14 @@ Menghilangkan kesan miniatur/plastik dari satu directional light tunggal dengan 
 
 | Fase | Ruang Lingkup Utama | Crates | Contract Change | `required_model` | `effort` | Status |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **C1a** | Sky/HDRI IBL pada `scene_set_lookdev` & Hemisphere Light (`sky_color`, `ground_color`, `intensity`) | 4 (`core`, `render`, `ai`, `app`) + WGSL | `true` | **`neon`** | **`high`** | `PENDING` |
+| **C1a** | Sky/HDRI IBL pada `scene_set_lookdev` & Hemisphere Light (`sky_color`, `ground_color`, `intensity`) | 4 (`core`, `render`, `ai`, `app`) + WGSL | `true` | **`neon`** | **`high`** | `DONE` |
 | **C1b** | Multi-Light Nodes (`Point`, `Spot`, `Rim`) pada scene state, shader PBR/HDR, MCP tools, & GUI Inspector | 4 (`core`, `render`, `ai`, `app`) + WGSL | `true` | **`neon`** | **`high`** | `PENDING` |
 
 ---
 
 ## 3. Rincian Eksekusi
 
-### Fase C1a — IBL & Hemisphere Light (`PENDING`)
+### Fase C1a — IBL & Hemisphere Light (`DONE`)
 1. Tambah konfigurasi IBL / environment map reflection (serta integrasi dengan `sky_horizon_color`/`sky_zenith_color`) dan parameter Hemisphere Light pada `EnvironmentSettings` di `tessel-core` (`#[serde(default)]`).
 2. Evaluasi IBL diffuse/specular term & hemisphere sky-ground bounce di shader PBR `tessel-render`.
 3. Ekspos parameter pada `scene_set_lookdev` / `scene_set_environment` (`tessel-ai`) dan panel Environment (`tessel-app`).

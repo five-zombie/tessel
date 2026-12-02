@@ -3987,15 +3987,82 @@ fn show_environment_and_grid_section(
                         .size(11.0)
                         .color(tokens::ON_SURFACE_VARIANT),
                 );
-                track(color_edit_srgb_f32(ui, &mut env.sky_horizon_color));
+                let r_hor = color_edit_srgb_f32(ui, &mut env.sky_horizon_color);
+                if r_hor.changed() {
+                    env.sky_preset = tessel_core::SkyPreset::Custom;
+                }
+                track(r_hor);
                 ui.label(
                     RichText::new("Zenith")
                         .size(11.0)
                         .color(tokens::ON_SURFACE_VARIANT),
                 );
-                track(color_edit_srgb_f32(ui, &mut env.sky_zenith_color));
+                let r_zen = color_edit_srgb_f32(ui, &mut env.sky_zenith_color);
+                if r_zen.changed() {
+                    env.sky_preset = tessel_core::SkyPreset::Custom;
+                }
+                track(r_zen);
             });
         }
+
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Sky / HDRI IBL")
+                .strong()
+                .size(11.5)
+                .color(tokens::ON_SURFACE),
+        );
+        track(ui.checkbox(&mut env.ibl_enabled, "Enable Sky/HDRI IBL"));
+        if env.ibl_enabled {
+            track(
+                ui.add(
+                    egui::Slider::new(&mut env.ibl_intensity, 0.0..=3.0)
+                        .step_by(0.05)
+                        .text("IBL Intensity"),
+                ),
+            );
+            track(
+                ui.add(
+                    egui::Slider::new(&mut env.ibl_rotation_deg, -360.0..=360.0)
+                        .step_by(1.0)
+                        .suffix("°")
+                        .text("IBL Rotation"),
+                ),
+            );
+        }
+
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Hemisphere Light")
+                .strong()
+                .size(11.5)
+                .color(tokens::ON_SURFACE),
+        );
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Sky")
+                    .size(11.0)
+                    .color(tokens::ON_SURFACE_VARIANT),
+            );
+            track(color_edit_srgb_f32(ui, &mut env.hemisphere_sky_color));
+            ui.label(
+                RichText::new("Ground")
+                    .size(11.0)
+                    .color(tokens::ON_SURFACE_VARIANT),
+            );
+            track(color_edit_srgb_f32(ui, &mut env.hemisphere_ground_color));
+        });
+        track(
+            ui.add(
+                egui::Slider::new(&mut env.hemisphere_intensity, 0.0..=3.0)
+                    .step_by(0.05)
+                    .text("Bounce Intensity"),
+            ),
+        );
 
         ui.add_space(4.0);
         ui.separator();

@@ -10,4 +10,4 @@
 - `MaterialUniform` (struct, line 116)
 - `MaterialUniform.default` (method, line 132)
 - `ShadowMapUniform` (struct, line 148)
-- `ShadowMapUniform.default` (method, line 173) calls 0 linked, 1 skipped (local-receiver 1)
+- `ShadowMapUniform.default` (method, line 179) calls 2 linked, 1 skipped (local-receiver 1)

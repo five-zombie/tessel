@@ -1330,6 +1330,20 @@ impl MeshPass {
         let ink_col = srgb_rgb_to_linear(sumie.ink_color, [0.06, 0.055, 0.07]);
         let sky_hor_col = srgb_rgb_to_linear(environment.sky_horizon_color, [0.05, 0.08, 0.13]);
         let sky_zen_col = srgb_rgb_to_linear(environment.sky_zenith_color, [0.45, 0.60, 0.85]);
+        let hemi_sky_col = srgb_rgb_to_linear(environment.hemisphere_sky_color, [0.76, 0.84, 0.96]);
+        let hemi_ground_col =
+            srgb_rgb_to_linear(environment.hemisphere_ground_color, [0.54, 0.49, 0.45]);
+        let hemi_intensity = finite_or(environment.hemisphere_intensity, 1.0).clamp(0.0, 3.0);
+        let ibl_intensity = if environment.ibl_enabled {
+            finite_or(environment.ibl_intensity, 0.45).clamp(0.0, 3.0)
+        } else {
+            0.0
+        };
+        let ibl_rot_rad = finite_or(environment.ibl_rotation_deg, 0.0)
+            .clamp(-360.0, 360.0)
+            .to_radians();
+        let (ibl_rot_sin, ibl_rot_cos) = ibl_rot_rad.sin_cos();
+        let sky_sun_glow = finite_or(environment.sky_sun_glow, 0.35).clamp(0.0, 2.0);
         let amb_mult = finite_or(lighting.ambient_intensity, 1.0).clamp(0.0, 2.0);
         let lookdev_tint = [
             preset_tint[0] * key_col[0],
@@ -1405,6 +1419,19 @@ impl MeshPass {
                 sky_zen_col[2],
                 shadow_softness,
             ],
+            hemi_sky: [
+                hemi_sky_col[0],
+                hemi_sky_col[1],
+                hemi_sky_col[2],
+                hemi_intensity,
+            ],
+            hemi_ground_ibl: [
+                hemi_ground_col[0],
+                hemi_ground_col[1],
+                hemi_ground_col[2],
+                ibl_intensity,
+            ],
+            ibl_params: [ibl_rot_cos, ibl_rot_sin, sky_sun_glow, 0.0],
         };
         queue.write_buffer(&self.shadow_uniform_buffer, 0, bytemuck::bytes_of(&uniform));
 

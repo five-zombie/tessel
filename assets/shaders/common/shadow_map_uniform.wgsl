@@ -20,4 +20,10 @@ struct ShadowMapUniform {
     sky_horizon_outline: vec4<f32>,
     /// [sky_zenith_r, sky_zenith_g, sky_zenith_b, shadow_softness]
     sky_zenith: vec4<f32>,
+    /// [hemi_sky_r, hemi_sky_g, hemi_sky_b, hemi_intensity]
+    hemi_sky: vec4<f32>,
+    /// [hemi_ground_r, hemi_ground_g, hemi_ground_b, ibl_intensity_effective]
+    hemi_ground_ibl: vec4<f32>,
+    /// [ibl_rot_cos, ibl_rot_sin, sky_sun_glow, 0.0]
+    ibl_params: vec4<f32>,
 };

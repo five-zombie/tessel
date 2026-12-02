@@ -831,12 +831,51 @@ mod tests {
             assert_eq!(loaded.environment, expected_env);
         }
 
-        // 3. Tampered archive with out-of-range `sky_sun_glow` is deterministically clamped on load.
+        // 3. Tampered archive with out-of-range `sky_sun_glow` & C1a IBL/Hemisphere values
+        //    are deterministically clamped on load.
         let mut tampered_scene = SceneState::new();
         tampered_scene.environment = EnvironmentSettings::from_sky_preset(SkyPreset::Custom);
         let mut tampered_val = serde_json::to_value(&tampered_scene).unwrap();
         tampered_val["environment"]["sky_sun_glow"] = serde_json::json!(99.0);
+        tampered_val["environment"]["ibl_intensity"] = serde_json::json!(99.0);
+        tampered_val["environment"]["ibl_rotation_deg"] = serde_json::json!(900.0);
+        tampered_val["environment"]["hemisphere_intensity"] = serde_json::json!(99.0);
         let clamped_loaded = decode_tessel_project(&pack_archive(&tampered_val)).unwrap();
         assert!((clamped_loaded.environment.sky_sun_glow - 2.0).abs() < 1e-6);
+        assert!((clamped_loaded.environment.ibl_intensity - 3.0).abs() < 1e-6);
+        assert!((clamped_loaded.environment.ibl_rotation_deg - 360.0).abs() < 1e-6);
+        assert!((clamped_loaded.environment.hemisphere_intensity - 3.0).abs() < 1e-6);
+
+        // 4. Legacy archive omitting C1a fields defaults cleanly while modern C1a settings roundtrip.
+        let mut c1a_legacy_val = serde_json::to_value(SceneState::new()).unwrap();
+        let c1a_env_obj = c1a_legacy_val["environment"].as_object_mut().unwrap();
+        for key in [
+            "ibl_enabled",
+            "ibl_intensity",
+            "ibl_rotation_deg",
+            "hemisphere_sky_color",
+            "hemisphere_ground_color",
+            "hemisphere_intensity",
+        ] {
+            c1a_env_obj.remove(key);
+        }
+        let c1a_legacy_loaded = decode_tessel_project(&pack_archive(&c1a_legacy_val)).unwrap();
+        assert_eq!(
+            c1a_legacy_loaded.environment,
+            EnvironmentSettings::dark_studio()
+        );
+
+        let mut custom_c1a = EnvironmentSettings::from_sky_preset(SkyPreset::Sunset);
+        custom_c1a.ibl_enabled = false;
+        custom_c1a.ibl_intensity = 1.75;
+        custom_c1a.ibl_rotation_deg = -135.0;
+        custom_c1a.hemisphere_sky_color = [0.82, 0.45, 0.30];
+        custom_c1a.hemisphere_ground_color = [0.22, 0.30, 0.42];
+        custom_c1a.hemisphere_intensity = 1.6;
+        let mut c1a_scene = SceneState::new();
+        c1a_scene.environment = custom_c1a;
+        let c1a_bytes = encode_tessel_project(&c1a_scene).unwrap();
+        let c1a_loaded = decode_tessel_project(&c1a_bytes).unwrap();
+        assert_eq!(c1a_loaded.environment, custom_c1a);
     }
 }
