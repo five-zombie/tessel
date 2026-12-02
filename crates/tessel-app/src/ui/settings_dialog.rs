@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use egui::RichText;
 use tessel_ai::{AiProviderKind, DirectAiConfig, LiveMcpServerHandle};
+use tessel_io::MAX_ACTIVE_WORKSPACES;
 
 use crate::settings::{
     load_api_key_from_keyring, save_api_key_to_keyring, AppPaths, AppSettings, ProviderProfile,
@@ -19,6 +20,7 @@ pub struct SettingsDialogState {
     pub export_dir_text: String,
     pub status_message: Option<Result<String, String>>,
     pub folder_picker: super::AsyncJobSlot<Option<PathBuf>>,
+    pub workspace_picker: super::AsyncJobSlot<Option<PathBuf>>,
 }
 
 impl SettingsDialogState {
@@ -37,6 +39,7 @@ impl SettingsDialogState {
             export_dir_text: settings.allowed_export_dir.display().to_string(),
             status_message: None,
             folder_picker: super::AsyncJobSlot::default(),
+            workspace_picker: super::AsyncJobSlot::default(),
         }
     }
 }
@@ -68,7 +71,24 @@ pub fn show_settings_dialog(ctx: &egui::Context, d: SettingsDialogContext<'_>) {
         Ok(Some(None)) | Ok(None) => {}
         Err(err) => state.status_message = Some(Err(err.into())),
     }
-    if state.folder_picker.is_busy() {
+    match state.workspace_picker.poll() {
+        Ok(Some(Some(folder))) => match settings.add_workspace(folder) {
+            Ok(entry) => {
+                if let Err(err) = settings.save(paths) {
+                    state.status_message = Some(Err(err.to_string()));
+                } else {
+                    state.status_message = Some(Ok(format!(
+                        "Workspace '{}' added. Copy ID to share with your AI agent.",
+                        entry.name
+                    )));
+                }
+            }
+            Err(err) => state.status_message = Some(Err(err)),
+        },
+        Ok(Some(None)) | Ok(None) => {}
+        Err(err) => state.status_message = Some(Err(err.into())),
+    }
+    if state.folder_picker.is_busy() || state.workspace_picker.is_busy() {
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
     }
 
@@ -87,7 +107,7 @@ pub fn show_settings_dialog(ctx: &egui::Context, d: SettingsDialogContext<'_>) {
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .fixed_size(egui::vec2(470.0, 350.0))
+        .fixed_size(egui::vec2(480.0, 460.0))
         .show(ctx, |ui| {
             ui.label(
                 RichText::new("AI Provider Profiles")
@@ -186,6 +206,94 @@ pub fn show_settings_dialog(ctx: &egui::Context, d: SettingsDialogContext<'_>) {
                     *mcp_dialog_open = true;
                 }
             });
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "MCP Workspaces ({}/{MAX_ACTIVE_WORKSPACES})",
+                        settings.workspaces.len()
+                    ))
+                    .strong()
+                    .size(13.0)
+                    .color(tokens::ON_SURFACE),
+                );
+                let can_add = settings.workspaces.len() < MAX_ACTIVE_WORKSPACES
+                    && !state.workspace_picker.is_busy();
+                ui.add_enabled_ui(can_add, |ui| {
+                    if icons::hud_icon_button(
+                        ui,
+                        ToolIcon::Add,
+                        "Add Workspace Folder (max 3)",
+                        false,
+                    ) {
+                        state
+                            .workspace_picker
+                            .spawn(|| rfd::FileDialog::new().pick_folder());
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            if settings.workspaces.is_empty() {
+                ui.label(
+                    RichText::new("No workspaces authorized. Default export dir remains active.")
+                        .size(11.0)
+                        .color(tokens::ON_SURFACE_VARIANT),
+                );
+            } else {
+                let mut remove_id: Option<String> = None;
+                for ws in &settings.workspaces {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(&ws.name)
+                                .strong()
+                                .size(11.5)
+                                .color(tokens::ON_SURFACE),
+                        )
+                        .on_hover_text(ws.root_dir.display().to_string());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(ws.root_dir.display().to_string())
+                                    .size(10.5)
+                                    .color(tokens::ON_SURFACE_VARIANT),
+                            )
+                            .truncate(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icons::hud_icon_button(
+                                ui,
+                                ToolIcon::Remove,
+                                "Remove Workspace",
+                                false,
+                            ) {
+                                remove_id = Some(ws.id.clone());
+                            }
+                            if icons::hud_icon_button(
+                                ui,
+                                ToolIcon::Copy,
+                                "Copy Workspace ID for AI Agent",
+                                false,
+                            ) {
+                                ui.ctx().copy_text(ws.id.clone());
+                                state.status_message =
+                                    Some(Ok(format!("Copied Workspace ID for '{}'.", ws.name)));
+                            }
+                        });
+                    });
+                }
+                if let Some(id) = remove_id {
+                    if settings.remove_workspace(&id) {
+                        if let Err(err) = settings.save(paths) {
+                            state.status_message = Some(Err(err.to_string()));
+                        } else {
+                            state.status_message = Some(Ok("Workspace removed.".into()));
+                        }
+                    }
+                }
+            }
 
             ui.add_space(12.0);
             ui.horizontal(|ui| {

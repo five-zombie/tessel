@@ -32,6 +32,9 @@ pub enum IoError {
     #[error("export path denied: {0}")]
     ExportPathDenied(String),
 
+    #[error("WORKSPACE_ACCESS_DENIED: {0}")]
+    WorkspaceAccessDenied(String),
+
     #[error("payload exceeds safety limit: {0}")]
     PayloadTooLarge(String),
 }

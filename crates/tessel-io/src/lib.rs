@@ -6,6 +6,7 @@ pub mod rig_io;
 pub mod sprite;
 pub mod vat;
 pub mod vox;
+pub mod workspace;
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -40,6 +41,7 @@ pub use sprite::{
 };
 pub use vat::{export_vat_bundle, VatExportReport};
 pub use vox::{export_vox_bytes, import_vox_bytes};
+pub use workspace::{resolve_workspace_path, WorkspaceEntry, MAX_ACTIVE_WORKSPACES};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

@@ -20,13 +20,20 @@ pub fn compute_scene_triangle_count(scene: &SceneState) -> usize {
 }
 
 /// Returns concise keyboard/mouse shortcut hints tailored to the active mode and navigation state.
-pub fn status_bar_hints(mode: AppMode, free_view: bool, pan_view: bool) -> &'static str {
+pub fn status_bar_hints(
+    mode: AppMode,
+    free_view: bool,
+    pan_view: bool,
+    walk_view: bool,
+) -> &'static str {
     match mode {
         AppMode::Pixel => {
             "LMB: Draw  |  RMB/MMB: Pan  |  Left/Right: Frame  |  B/E/G: Tools  |  ?: Shortcuts"
         }
         AppMode::Character => {
-            if free_view && pan_view {
+            if walk_view {
+                "WASD / Arrows: Walk  |  Shift: Sprint  |  Drag: Look  |  Esc: Exit"
+            } else if free_view && pan_view {
                 "LMB: Pan  |  RMB: Orbit  |  Space: Play/Pause  |  F: Focus  |  ?: Shortcuts"
             } else if free_view {
                 "LMB: Orbit  |  MMB / Shift+RMB: Pan  |  Space: Play/Pause  |  F: Focus  |  ?: Shortcuts"
@@ -35,7 +42,9 @@ pub fn status_bar_hints(mode: AppMode, free_view: bool, pan_view: bool) -> &'sta
             }
         }
         AppMode::Voxel | AppMode::LowPoly => {
-            if free_view && pan_view {
+            if walk_view {
+                "WASD / Arrows: Walk  |  Shift: Sprint  |  Drag: Look  |  Esc: Exit"
+            } else if free_view && pan_view {
                 "LMB: Pan  |  RMB: Orbit  |  Scroll: Zoom  |  F: Focus  |  ?: Shortcuts"
             } else if free_view {
                 "LMB: Orbit  |  MMB / Shift+RMB: Pan  |  Scroll: Zoom  |  F: Focus  |  ?: Shortcuts"
@@ -55,6 +64,7 @@ pub fn show_status_bar(
     camera_2d: &PixelCamera2D,
     free_view: bool,
     pan_view: bool,
+    walk_view: bool,
     unsaved: bool,
 ) {
     let frame = Frame::NONE
@@ -68,7 +78,9 @@ pub fn show_status_bar(
         .show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
                 if scene.active_mode != AppMode::Pixel {
-                    let (badge, color) = if free_view && pan_view {
+                    let (badge, color) = if walk_view {
+                        ("WALK", tokens::PRIMARY)
+                    } else if free_view && pan_view {
                         ("PAN VIEW", tokens::PRIMARY)
                     } else if free_view {
                         ("HANDFREE", tokens::ON_SURFACE_VARIANT)
@@ -80,9 +92,14 @@ pub fn show_status_bar(
                 }
 
                 ui.label(
-                    RichText::new(status_bar_hints(scene.active_mode, free_view, pan_view))
-                        .size(11.0)
-                        .color(tokens::ON_SURFACE_VARIANT),
+                    RichText::new(status_bar_hints(
+                        scene.active_mode,
+                        free_view,
+                        pan_view,
+                        walk_view,
+                    ))
+                    .size(11.0)
+                    .color(tokens::ON_SURFACE_VARIANT),
                 );
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -194,9 +211,12 @@ mod tests {
         let cam3d = OrbitCamera::new();
         let cam2d = PixelCamera2D::new();
 
-        assert!(status_bar_hints(AppMode::Character, true, false).contains("Space: Play/Pause"));
-        assert!(status_bar_hints(AppMode::LowPoly, false, false).contains("Select/Gizmo"));
-        assert!(status_bar_hints(AppMode::LowPoly, true, true).contains("LMB: Pan"));
+        assert!(
+            status_bar_hints(AppMode::Character, true, false, false).contains("Space: Play/Pause")
+        );
+        assert!(status_bar_hints(AppMode::LowPoly, false, false, false).contains("Select/Gizmo"));
+        assert!(status_bar_hints(AppMode::LowPoly, true, true, false).contains("LMB: Pan"));
+        assert!(status_bar_hints(AppMode::LowPoly, true, false, true).contains("WASD / Arrows"));
 
         let ctx = egui::Context::default();
         let raw_input = egui::RawInput {
@@ -207,7 +227,9 @@ mod tests {
             ..Default::default()
         };
         let out = ctx.run(raw_input, |ctx| {
-            show_status_bar(ctx, &scene, &history, &cam3d, &cam2d, false, false, true);
+            show_status_bar(
+                ctx, &scene, &history, &cam3d, &cam2d, false, false, false, true,
+            );
         });
         assert!(!out.shapes.is_empty());
     }

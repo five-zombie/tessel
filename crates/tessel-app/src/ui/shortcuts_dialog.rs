@@ -25,6 +25,10 @@ const SECTIONS: &[ShortcutSection] = &[
                 action: "Pan 3D camera target (LMB directly in Pan View mode)",
             },
             ShortcutEntry {
+                keys: "WASD / Arrows (Walk Mode)",
+                action: "Walk 3D camera horizontally (Shift to sprint, Drag to look, Esc to exit)",
+            },
+            ShortcutEntry {
                 keys: "Scroll Wheel",
                 action: "Zoom 3D camera in / out",
             },

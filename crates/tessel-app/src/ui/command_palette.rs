@@ -23,6 +23,7 @@ enum PaletteAction {
     Redo,
     FocusCamera,
     ResetCamera,
+    ToggleCameraWalk,
     SpawnStarterBipedVoxel,
     NewPixelCanvas,
     NewLowPolyCube,
@@ -153,6 +154,11 @@ const ACTIONS: &[ActionEntry] = &[
         shortcut: "Shift+F",
         action: PaletteAction::ResetCamera,
     },
+    ActionEntry {
+        label: "Toggle Camera Walk Mode (WASD / Arrows)",
+        shortcut: "",
+        action: PaletteAction::ToggleCameraWalk,
+    },
 ];
 
 fn filter_actions(query: &str) -> Vec<&'static ActionEntry> {
@@ -183,6 +189,9 @@ pub struct CommandPaletteContext<'a> {
     pub import_mesh: &'a mut bool,
     pub new_project: &'a mut bool,
     pub requested_mode: &'a mut Option<AppMode>,
+    pub free_view: &'a mut bool,
+    pub pan_view: &'a mut bool,
+    pub walk_view: &'a mut bool,
 }
 
 pub fn show_command_palette(ctx: &egui::Context, c: CommandPaletteContext<'_>) {
@@ -198,6 +207,9 @@ pub fn show_command_palette(ctx: &egui::Context, c: CommandPaletteContext<'_>) {
         import_mesh,
         new_project,
         requested_mode,
+        free_view,
+        pan_view,
+        walk_view,
     } = c;
     if !state.open {
         return;
@@ -304,6 +316,9 @@ pub fn show_command_palette(ctx: &egui::Context, c: CommandPaletteContext<'_>) {
                 import_mesh,
                 new_project,
                 requested_mode,
+                free_view,
+                pan_view,
+                walk_view,
             },
         );
         state.open = false;
@@ -325,6 +340,9 @@ struct CommandPaletteExec<'a> {
     import_mesh: &'a mut bool,
     new_project: &'a mut bool,
     requested_mode: &'a mut Option<AppMode>,
+    free_view: &'a mut bool,
+    pan_view: &'a mut bool,
+    walk_view: &'a mut bool,
 }
 
 fn execute_action(ctx: &egui::Context, action: PaletteAction, e: CommandPaletteExec<'_>) {
@@ -339,6 +357,9 @@ fn execute_action(ctx: &egui::Context, action: PaletteAction, e: CommandPaletteE
         import_mesh,
         new_project,
         requested_mode,
+        free_view,
+        pan_view,
+        walk_view,
     } = e;
     match action {
         PaletteAction::Mode(mode) => {
@@ -373,6 +394,18 @@ fn execute_action(ctx: &egui::Context, action: PaletteAction, e: CommandPaletteE
             AppMode::Pixel => camera_2d.fit_active_canvas(viewport_logical_size, scene),
             _ => *camera_3d_target = Some(OrbitCamera::new()),
         },
+        PaletteAction::ToggleCameraWalk => {
+            if scene.active_mode != AppMode::Pixel {
+                *walk_view = !*walk_view;
+                if *walk_view {
+                    *free_view = true;
+                    *pan_view = false;
+                    scene.lowpoly_paint_mode = false;
+                    scene.sculpt_mode = false;
+                    scene.weight_paint_mode = false;
+                }
+            }
+        }
         PaletteAction::NewPixelCanvas => {
             if scene.active_mode == AppMode::Pixel {
                 super::exec_history(
@@ -580,6 +613,9 @@ mod tests {
         let mut import_mesh = false;
         let mut new_project = false;
         let mut requested_mode = None;
+        let mut free_view = true;
+        let mut pan_view = false;
+        let mut walk_view = false;
 
         let ctx = egui::Context::default();
         execute_action(
@@ -596,6 +632,9 @@ mod tests {
                 import_mesh: &mut import_mesh,
                 new_project: &mut new_project,
                 requested_mode: &mut requested_mode,
+                free_view: &mut free_view,
+                pan_view: &mut pan_view,
+                walk_view: &mut walk_view,
             },
         );
         assert_eq!(scene.active_mode, AppMode::Character);
@@ -618,6 +657,9 @@ mod tests {
                 import_mesh: &mut import_mesh,
                 new_project: &mut new_project,
                 requested_mode: &mut requested_mode,
+                free_view: &mut free_view,
+                pan_view: &mut pan_view,
+                walk_view: &mut walk_view,
             },
         );
         assert!(new_project);
@@ -636,6 +678,9 @@ mod tests {
                 import_mesh: &mut import_mesh,
                 new_project: &mut new_project,
                 requested_mode: &mut requested_mode,
+                free_view: &mut free_view,
+                pan_view: &mut pan_view,
+                walk_view: &mut walk_view,
             },
         );
         assert_eq!(requested_mode, Some(AppMode::Pixel));
@@ -681,9 +726,36 @@ mod tests {
                 import_mesh: &mut import_mesh,
                 new_project: &mut new_project,
                 requested_mode: &mut requested_mode,
+                free_view: &mut free_view,
+                pan_view: &mut pan_view,
+                walk_view: &mut walk_view,
             },
         );
         let goal = cam3d_target.expect("FocusCamera should set camera_3d_target");
         assert!((goal.target.x - 18.0).abs() < 0.1);
+
+        pan_view = true;
+        execute_action(
+            &ctx,
+            PaletteAction::ToggleCameraWalk,
+            CommandPaletteExec {
+                scene: &mut scene,
+                history: &mut history,
+                camera_3d: &mut cam3d,
+                camera_3d_target: &mut cam3d_target,
+                camera_2d: &mut cam2d,
+                viewport_logical_size: [1280.0, 720.0],
+                export_open: &mut export_open,
+                import_mesh: &mut import_mesh,
+                new_project: &mut new_project,
+                requested_mode: &mut requested_mode,
+                free_view: &mut free_view,
+                pan_view: &mut pan_view,
+                walk_view: &mut walk_view,
+            },
+        );
+        assert!(walk_view);
+        assert!(free_view);
+        assert!(!pan_view);
     }
 }

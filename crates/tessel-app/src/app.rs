@@ -62,6 +62,7 @@ struct StudioState {
     interaction_tool: ui::viewport::ViewportInteractionTool,
     free_view: bool,
     pan_view: bool,
+    walk_view: bool,
     render_preview: bool,
     export_dialog: ui::export_dialog::ExportDialogState,
     settings_dialog: ui::settings_dialog::SettingsDialogState,
@@ -1366,6 +1367,7 @@ impl StudioState {
         self.interaction_tool = ui::viewport::ViewportInteractionTool::Select;
         self.free_view = true;
         self.pan_view = false;
+        self.walk_view = false;
         self.render_preview = false;
         self.export_dialog.status_message = None;
         self.export_dialog.turntable_clip = None;
@@ -1472,6 +1474,7 @@ impl Default for StudioState {
             interaction_tool: ui::viewport::ViewportInteractionTool::default(),
             free_view: true,
             pan_view: false,
+            walk_view: false,
             render_preview: false,
             export_dialog,
             settings_dialog,
@@ -1887,6 +1890,44 @@ impl GpuState {
             let vp_phys = self.viewport_renderer.size();
             let ppp_cur = ctx.pixels_per_point().max(0.5);
             let viewport_logical_size = [vp_phys.0 as f32 / ppp_cur, vp_phys.1 as f32 / ppp_cur];
+            if studio.scene.active_mode == tessel_core::AppMode::Pixel {
+                studio.walk_view = false;
+            }
+            if studio.walk_view
+                && studio.scene.active_mode != tessel_core::AppMode::Pixel
+                && !ctx.wants_keyboard_input()
+                && !modal_blocking_shortcuts
+                && studio.gizmo_drag.is_none()
+                && studio.scene_gadget_drag.is_none()
+            {
+                if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    studio.walk_view = false;
+                } else {
+                    let (forward, right, sprint, dt) = ctx.input(|i| {
+                        let mut f = 0.0_f32;
+                        let mut r = 0.0_f32;
+                        if i.key_down(egui::Key::W) || i.key_down(egui::Key::ArrowUp) {
+                            f += 1.0;
+                        }
+                        if i.key_down(egui::Key::S) || i.key_down(egui::Key::ArrowDown) {
+                            f -= 1.0;
+                        }
+                        if i.key_down(egui::Key::D) || i.key_down(egui::Key::ArrowRight) {
+                            r += 1.0;
+                        }
+                        if i.key_down(egui::Key::A) || i.key_down(egui::Key::ArrowLeft) {
+                            r -= 1.0;
+                        }
+                        (f, r, i.modifiers.shift, i.stable_dt.clamp(0.0, 0.1))
+                    });
+                    if forward != 0.0 || right != 0.0 {
+                        let speed = if sprint { 2.5_f32 } else { 1.0_f32 };
+                        studio.camera_3d_target = None;
+                        studio.camera_3d.walk(forward * speed * dt, right * speed * dt);
+                        ctx.request_repaint();
+                    }
+                }
+            }
             if !modal_blocking_shortcuts
                 && studio.gizmo_drag.is_none()
                 && studio.scene_gadget_drag.is_none()
@@ -1990,6 +2031,7 @@ impl GpuState {
                 &studio.camera_2d,
                 studio.free_view,
                 studio.pan_view,
+                studio.walk_view,
                 studio.project_files.has_unsaved_changes(studio.scene.revision),
             );
             ui::timeline::show_timeline(ctx, &mut studio.scene, &mut studio.history);
@@ -2045,6 +2087,7 @@ impl GpuState {
                 &mut studio.interaction_tool,
                 &mut studio.free_view,
                 &mut studio.pan_view,
+                &mut studio.walk_view,
                 &mut studio.render_preview,
             );
             desired_viewport = vp_size;
@@ -2112,6 +2155,9 @@ impl GpuState {
                     import_mesh: &mut top_actions.import_mesh,
                     new_project: &mut top_actions.new_project,
                     requested_mode: &mut requested_mode,
+                    free_view: &mut studio.free_view,
+                    pan_view: &mut studio.pan_view,
+                    walk_view: &mut studio.walk_view,
                 },
             );
             if let Some(current_kind) = NewProjectKind::from_app_mode(studio.scene.active_mode) {

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use tessel_ai::AiProviderKind;
+use tessel_io::{WorkspaceEntry, MAX_ACTIVE_WORKSPACES};
 use thiserror::Error;
 
 const MAX_RECENT_PROJECTS: usize = 6;
@@ -101,6 +102,8 @@ pub struct AppSettings {
     pub provider_profiles: BTreeMap<AiProviderKind, ProviderProfile>,
     pub allowed_export_dir: PathBuf,
     pub recent_projects: Vec<PathBuf>,
+    #[serde(default)]
+    pub workspaces: Vec<WorkspaceEntry>,
 }
 
 impl Default for AppSettings {
@@ -117,6 +120,7 @@ impl Default for AppSettings {
             provider_profiles,
             allowed_export_dir,
             recent_projects: Vec::new(),
+            workspaces: Vec::new(),
         }
     }
 }
@@ -187,6 +191,40 @@ impl AppSettings {
         self.recent_projects.retain(|p| p != &path);
         self.recent_projects.insert(0, path);
         self.recent_projects.truncate(MAX_RECENT_PROJECTS);
+    }
+
+    pub fn add_workspace(&mut self, root_dir: PathBuf) -> Result<WorkspaceEntry, String> {
+        let canon_dir = fs::canonicalize(&root_dir)
+            .map_err(|e| format!("Workspace folder is not accessible: {e}"))?;
+        if self.workspaces.iter().any(|w| w.root_dir == canon_dir) {
+            return Err("Workspace folder is already registered.".into());
+        }
+        if self.workspaces.len() >= MAX_ACTIVE_WORKSPACES {
+            return Err(format!(
+                "Maximum of {MAX_ACTIVE_WORKSPACES} active workspaces reached."
+            ));
+        }
+        let name = canon_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("workspace")
+            .to_string();
+        let raw_token = tessel_ai::mcp::http::generate_local_token();
+        let id = format!("ws_{}", raw_token.trim_start_matches("tsl_"));
+        let entry = WorkspaceEntry {
+            id,
+            name,
+            root_dir: canon_dir,
+        };
+        self.workspaces.push(entry.clone());
+        Ok(entry)
+    }
+
+    pub fn remove_workspace(&mut self, id: &str) -> bool {
+        let before = self.workspaces.len();
+        self.workspaces.retain(|w| w.id != id);
+        self.workspaces.len() != before
     }
 }
 
@@ -377,5 +415,39 @@ mod tests {
         assert!(matches!(err, SettingsError::CreateDir { .. }));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspaces_enforce_max_limit_and_serde_default() {
+        let legacy_json = r#"{
+            "ai_provider": "Ollama",
+            "ai_model": "qwen2.5-coder:7b",
+            "ai_base_url": "http://127.0.0.1:11434",
+            "allowed_export_dir": "/tmp/exports",
+            "recent_projects": []
+        }"#;
+        let mut settings: AppSettings = serde_json::from_str(legacy_json).unwrap();
+        assert!(settings.workspaces.is_empty());
+
+        let base = std::env::temp_dir().join(format!("tessel_ws_limit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        for i in 0..4 {
+            let dir = base.join(format!("ws_{i}"));
+            fs::create_dir_all(&dir).unwrap();
+            let res = settings.add_workspace(dir);
+            if i < MAX_ACTIVE_WORKSPACES {
+                let entry = res.unwrap();
+                assert!(entry.id.starts_with("ws_"));
+            } else {
+                assert!(res.is_err());
+            }
+        }
+        assert_eq!(settings.workspaces.len(), MAX_ACTIVE_WORKSPACES);
+
+        let first_id = settings.workspaces[0].id.clone();
+        assert!(settings.remove_workspace(&first_id));
+        assert_eq!(settings.workspaces.len(), MAX_ACTIVE_WORKSPACES - 1);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -224,6 +224,7 @@ pub fn show_viewport(
     interaction_tool: &mut ViewportInteractionTool,
     free_view: &mut bool,
     pan_view: &mut bool,
+    walk_view: &mut bool,
     render_preview: &mut bool,
 ) -> (
     (u32, u32),
@@ -265,6 +266,7 @@ pub fn show_viewport(
 
         if scene.active_mode == AppMode::Pixel {
             *pan_view = false;
+            *walk_view = false;
             cancel_scene_gadget_drag(scene, showcase_camera, scene_gadget_drag);
             cancel_gizmo_drag(scene, gizmo_drag);
             active_gizmo_axis = None;
@@ -279,6 +281,10 @@ pub fn show_viewport(
             );
         } else {
             if !*free_view {
+                *pan_view = false;
+                *walk_view = false;
+            }
+            if *walk_view {
                 *pan_view = false;
             }
             let scene_bounds = cached_scene_world_bounds(ui.ctx(), scene, gizmo_drag.is_some());
@@ -865,6 +871,7 @@ pub fn show_viewport(
             show_viewport_gizmo,
             free_view,
             pan_view,
+            walk_view,
             render_preview,
             gadget_visibility,
         );
@@ -1660,6 +1667,7 @@ fn show_viewport_hud(
     show_viewport_gizmo: &mut bool,
     free_view: &mut bool,
     pan_view: &mut bool,
+    walk_view: &mut bool,
     render_preview: &mut bool,
     gadget_visibility: &mut ViewportGadgetVisibility,
 ) {
@@ -1808,10 +1816,11 @@ fn show_viewport_hud(
                                 ui,
                                 ToolIcon::Hand,
                                 "Handfree Orbit Mode: drag LMB to orbit camera (objects locked)",
-                                *free_view && !*pan_view,
+                                *free_view && !*pan_view && !*walk_view,
                             ) {
                                 *free_view = true;
                                 *pan_view = false;
+                                *walk_view = false;
                                 *interaction_tool = ViewportInteractionTool::Select;
                                 scene.lowpoly_paint_mode = false;
                                 scene.sculpt_mode = false;
@@ -1821,14 +1830,31 @@ fn show_viewport_hud(
                                 ui,
                                 ToolIcon::Pan,
                                 "Pan View Mode: drag LMB to pan camera (MMB or Shift+RMB anytime)",
-                                *free_view && *pan_view,
+                                *free_view && *pan_view && !*walk_view,
                             ) {
                                 *free_view = true;
                                 *pan_view = true;
+                                *walk_view = false;
                                 *interaction_tool = ViewportInteractionTool::Select;
                                 scene.lowpoly_paint_mode = false;
                                 scene.sculpt_mode = false;
                                 scene.weight_paint_mode = false;
+                            }
+                            if icons::hud_icon_button(
+                                ui,
+                                ToolIcon::Walk,
+                                "Camera Walk Mode: WASD / Arrow keys to walk, Shift to sprint, Drag to look, Esc to exit",
+                                *walk_view,
+                            ) {
+                                *walk_view = !*walk_view;
+                                if *walk_view {
+                                    *free_view = true;
+                                    *pan_view = false;
+                                    *interaction_tool = ViewportInteractionTool::Select;
+                                    scene.lowpoly_paint_mode = false;
+                                    scene.sculpt_mode = false;
+                                    scene.weight_paint_mode = false;
+                                }
                             }
                             if icons::hud_icon_button(
                                 ui,

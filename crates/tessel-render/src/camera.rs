@@ -152,6 +152,18 @@ impl OrbitCamera {
         self.target += (-right * delta_x + up * delta_y) * scale;
     }
 
+    /// Walks the camera target horizontally across the XZ plane (`Y` stays constant)
+    /// relative to the current `yaw`, scaled proportionally to `safe_distance()`.
+    pub fn walk(&mut self, forward_delta: f32, right_delta: f32) {
+        if !forward_delta.is_finite() || !right_delta.is_finite() {
+            return;
+        }
+        let forward = Vec3::new(-self.yaw.sin(), 0.0, -self.yaw.cos()).normalize_or_zero();
+        let right = Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin()).normalize_or_zero();
+        let scale = self.safe_distance().max(1.0);
+        self.target += (forward * forward_delta + right * right_delta) * scale;
+    }
+
     pub fn zoom(&mut self, scroll_delta: f32) {
         if !scroll_delta.is_finite() {
             return;
@@ -671,5 +683,33 @@ mod tests {
             port.recommended_distance,
             land.recommended_distance
         );
+    }
+
+    #[test]
+    fn walk_moves_horizontally_relative_to_yaw_and_ignores_non_finite() {
+        let mut cam = OrbitCamera::new();
+        cam.target = Vec3::new(0.0, 2.5, 0.0);
+        cam.yaw = 0.0;
+        cam.distance = 4.0;
+
+        cam.walk(0.5, 0.0);
+        assert!((cam.target.x - 0.0).abs() < 1e-5);
+        assert!((cam.target.y - 2.5).abs() < 1e-5);
+        assert!((cam.target.z + 2.0).abs() < 1e-5);
+
+        cam.walk(0.0, 0.25);
+        assert!((cam.target.x - 1.0).abs() < 1e-5);
+        assert!((cam.target.y - 2.5).abs() < 1e-5);
+
+        cam.yaw = std::f32::consts::FRAC_PI_2;
+        let prev_x = cam.target.x;
+        cam.walk(0.5, 0.0);
+        assert!((cam.target.x - (prev_x - 2.0)).abs() < 1e-4);
+        assert!((cam.target.y - 2.5).abs() < 1e-5);
+
+        let before = cam.target;
+        cam.walk(f32::NAN, 1.0);
+        cam.walk(1.0, f32::INFINITY);
+        assert_eq!(cam.target, before);
     }
 }
