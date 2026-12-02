@@ -257,8 +257,10 @@ pub(crate) fn show_background_controls(
                     let mut next = scene.environment;
                     next.background_color = preset.background_color;
                     next.background_secondary_color = preset.background_secondary_color;
+                    next.sky_preset = preset.sky_preset;
                     next.sky_horizon_color = preset.sky_horizon_color;
                     next.sky_zenith_color = preset.sky_zenith_color;
+                    next.sky_sun_glow = preset.sky_sun_glow;
                     next.grid_color = preset.grid_color;
                     next.grid_opacity = preset.grid_opacity;
                     next.ground_shadow_opacity = preset.ground_shadow_opacity;

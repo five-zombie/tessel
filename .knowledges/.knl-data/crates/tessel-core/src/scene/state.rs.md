@@ -1,6 +1,6 @@
 # crates/tessel-core/src/scene/state.rs
 
-- imports: 5 exact, 0 lazy (7 specifiers unresolved)
+- imports: 5 exact, 0 lazy (11 specifiers unresolved)
 - `LookDevPreset` (enum, line 19)
 - `CameraBookmark` (struct, line 29)
 - `ReferenceImagePlane` (struct, line 39)
@@ -118,3 +118,4 @@
 - `has_authored_content_detects_pixels_voxels_meshes_and_rig` (function, line 1378) calls 8 linked, 24 skipped (local-receiver 22, external-callee 2)
 - `collect_subtree_postorder_and_world_bounds_respect_hierarchy` (function, line 1427) calls 2 linked, 18 skipped (local-receiver 16, external-callee 2)
 - `environment_b1_c2a_sky_presets_and_validation` (function, line 1499) calls 2 linked, 3 skipped (local-receiver 3)
+- `environment_b4_serde_defaults_backward_compat` (function, line 1530) calls 0 linked, 8 skipped (local-receiver 6, external-callee 2)

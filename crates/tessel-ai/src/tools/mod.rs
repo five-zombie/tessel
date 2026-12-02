@@ -2302,4 +2302,211 @@ mod tests {
         history.undo(&mut scene).unwrap();
         assert!(!scene.draft_mode);
     }
+
+    #[test]
+    fn b4_viewport_background_mcp_schema_translator_and_undo_redo() {
+        let defs = tool_definitions();
+
+        // 1. Verify MCP JSON schema contracts for both `viewport_set_background` and `scene_set_environment`.
+        let vp_bg = defs
+            .iter()
+            .find(|t| t.get("name").and_then(|v| v.as_str()) == Some("viewport_set_background"))
+            .expect("viewport_set_background must be registered");
+        let vp_props = &vp_bg["inputSchema"]["properties"];
+        assert_eq!(
+            vp_props["mode"]["enum"],
+            json!(["solid", "gradient", "checkerboard", "sky"])
+        );
+        assert_eq!(
+            vp_props["preset"]["enum"],
+            json!(["dark_studio", "slate", "neutral_gray", "washi_paper"])
+        );
+        assert_eq!(
+            vp_props["sky_preset"]["enum"],
+            json!([
+                "morning",
+                "daylight",
+                "afternoon",
+                "sunset",
+                "night",
+                "custom"
+            ])
+        );
+        for key in [
+            "color",
+            "secondary_color",
+            "sky_horizon_color",
+            "sky_zenith_color",
+            "sky_sun_glow",
+            "reset",
+        ] {
+            assert!(
+                vp_props.get(key).is_some(),
+                "viewport_set_background schema missing property '{key}'"
+            );
+        }
+
+        let scene_env = defs
+            .iter()
+            .find(|t| t.get("name").and_then(|v| v.as_str()) == Some("scene_set_environment"))
+            .expect("scene_set_environment must be registered");
+        let env_props = &scene_env["inputSchema"]["properties"];
+        assert_eq!(
+            env_props["background_mode"]["enum"],
+            json!(["solid", "gradient", "checkerboard", "sky"])
+        );
+        assert_eq!(
+            env_props["preset"]["enum"],
+            json!(["dark_studio", "slate", "neutral_gray", "washi_paper"])
+        );
+        assert_eq!(
+            env_props["sky_preset"]["enum"],
+            json!([
+                "morning",
+                "daylight",
+                "afternoon",
+                "sunset",
+                "night",
+                "custom"
+            ])
+        );
+        for key in [
+            "background_color",
+            "background_secondary_color",
+            "sky_horizon_color",
+            "sky_zenith_color",
+            "sky_sun_glow",
+            "show_ground_shadow",
+            "ground_shadow_opacity",
+            "pedestal_color",
+            "reset",
+        ] {
+            assert!(
+                env_props.get(key).is_some(),
+                "scene_set_environment schema missing property '{key}'"
+            );
+        }
+
+        // 2. Translator coverage: Solid, Gradient, Checkerboard, all SkyPresets, Custom,
+        //    legacy `scene_set_environment` compatibility, validation rejections, and Undo/Redo.
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        let export_dir = std::env::temp_dir().join("tessel_b4_bg_mcp_test");
+
+        // Invalid RGB lengths / out-of-range values rejected cleanly.
+        for bad_args in [
+            json!({ "color": [0.1, 0.2] }),
+            json!({ "secondary_color": [1.5, 0.0, 0.0] }),
+            json!({ "sky_horizon_color": [-0.1, 0.2, 0.3] }),
+            json!({ "sky_zenith_color": "blue" }),
+            json!({ "preset": "unknown_preset" }),
+        ] {
+            assert!(
+                execute_tool_call(
+                    "viewport_set_background",
+                    &bad_args,
+                    &mut scene,
+                    &mut history,
+                    &export_dir,
+                )
+                .is_err(),
+                "expected invalid viewport_set_background args to fail: {bad_args}"
+            );
+        }
+
+        // Solid with custom color
+        let solid_res = execute_tool_call(
+            "viewport_set_background",
+            &json!({ "mode": "solid", "color": [0.2, 0.3, 0.4] }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        assert_eq!(solid_res["background_mode"], json!("solid"));
+        assert_eq!(scene.environment.background_color, [0.2, 0.3, 0.4]);
+
+        // Checkerboard with explicit primary + secondary colors
+        let check_res = execute_tool_call(
+            "viewport_set_background",
+            &json!({
+                "mode": "checkerboard",
+                "color": [0.15, 0.15, 0.15],
+                "secondary_color": [0.85, 0.85, 0.85]
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        assert_eq!(check_res["background_mode"], json!("checkerboard"));
+        assert_eq!(
+            scene.environment.background_mode,
+            tessel_core::ViewportBackgroundMode::Checkerboard
+        );
+        assert_eq!(
+            scene.environment.background_secondary_color,
+            [0.85, 0.85, 0.85]
+        );
+
+        // `scene_set_environment` sky_preset + custom override + Undo/Redo
+        let env_sunset = execute_tool_call(
+            "scene_set_environment",
+            &json!({ "sky_preset": "sunset" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        assert_eq!(env_sunset["environment"]["background_mode"], json!("sky"));
+        assert_eq!(env_sunset["environment"]["sky_preset"], json!("sunset"));
+        assert_eq!(
+            scene.environment.sky_horizon_color,
+            tessel_core::EnvironmentSettings::from_sky_preset(tessel_core::SkyPreset::Sunset)
+                .sky_horizon_color
+        );
+
+        // Legacy caller using only pre-B2 `scene_set_environment` fields remains backward-compatible.
+        let legacy_call = execute_tool_call(
+            "scene_set_environment",
+            &json!({ "preset": "washi_paper", "show_ground_shadow": false }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        assert_eq!(legacy_call["ok"], json!(true));
+        assert_eq!(
+            scene.environment.background_mode,
+            tessel_core::ViewportBackgroundMode::Solid
+        );
+        assert!(!scene.environment.show_ground_shadow);
+        assert_eq!(
+            scene.environment.background_color,
+            tessel_core::EnvironmentSettings::washi_paper().background_color
+        );
+        assert!(
+            (scene.environment.sky_sun_glow
+                - tessel_core::EnvironmentSettings::washi_paper().sky_sun_glow)
+                .abs()
+                < 1e-6,
+            "applying studio preset after Sunset sky must reset stale sky_sun_glow"
+        );
+
+        // Undo & Redo roundtrip restores Sunset sky and then Washi paper again.
+        history.undo(&mut scene).unwrap();
+        assert_eq!(
+            scene.environment.background_mode,
+            tessel_core::ViewportBackgroundMode::Sky
+        );
+        assert_eq!(scene.environment.sky_preset, tessel_core::SkyPreset::Sunset);
+        assert!(scene.environment.show_ground_shadow);
+
+        history.redo(&mut scene).unwrap();
+        assert_eq!(
+            scene.environment.background_mode,
+            tessel_core::ViewportBackgroundMode::Solid
+        );
+        assert!(!scene.environment.show_ground_shadow);
+    }
 }

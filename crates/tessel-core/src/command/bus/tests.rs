@@ -1646,3 +1646,116 @@ fn set_animation_playback_time_undo_redo_and_ephemeral_tick() {
         assert!(rig.playing);
     }
 }
+
+#[test]
+fn b4_environment_background_modes_and_sky_presets_undo_redo() {
+    use crate::{EnvironmentSettings, HistoryStack, SkyPreset, ViewportBackgroundMode};
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let initial = EnvironmentSettings::dark_studio();
+    assert_eq!(scene.environment, initial);
+
+    // Non-finite values in new B1 fields must be rejected without mutating scene or history.
+    for invalid in [
+        EnvironmentSettings {
+            background_secondary_color: [f32::NAN, 0.1, 0.2],
+            ..initial
+        },
+        EnvironmentSettings {
+            sky_sun_glow: f32::INFINITY,
+            ..initial
+        },
+        EnvironmentSettings {
+            sky_horizon_color: [0.2, f32::NEG_INFINITY, 0.3],
+            ..initial
+        },
+        EnvironmentSettings {
+            sky_zenith_color: [0.2, 0.3, f32::NAN],
+            ..initial
+        },
+    ] {
+        assert_eq!(
+            history.execute(&mut scene, Command::SetEnvironmentSettings(invalid)),
+            Err(CoreError::OutOfBounds)
+        );
+        assert_eq!(scene.environment, initial);
+        assert!(!history.can_undo());
+    }
+
+    // Build deterministic sequence covering Gradient, Checkerboard, all 6 SkyPresets, and clamping.
+    let mut gradient = initial;
+    gradient.background_mode = ViewportBackgroundMode::Gradient;
+    gradient.background_color = [0.1, 0.2, 0.3];
+    gradient.background_secondary_color = [0.4, 0.5, 0.6];
+
+    let mut checker = EnvironmentSettings::neutral_gray();
+    checker.background_mode = ViewportBackgroundMode::Checkerboard;
+    checker.background_secondary_color = [0.6, 0.6, 0.65];
+
+    let mut custom_sky = EnvironmentSettings::from_sky_preset(SkyPreset::Custom);
+    custom_sky.sky_horizon_color = [0.9, 0.45, 0.2];
+    custom_sky.sky_zenith_color = [0.08, 0.12, 0.35];
+    custom_sky.sky_sun_glow = 1.6;
+
+    // Out-of-range finite values are clamped deterministically by `validated()`.
+    let mut unclamped_sky = custom_sky;
+    unclamped_sky.sky_sun_glow = 9.0;
+    unclamped_sky.background_secondary_color = [-0.5, 1.5, 0.5];
+    let clamped_expected = unclamped_sky.validated().unwrap();
+    assert!((clamped_expected.sky_sun_glow - 2.0).abs() < 1e-6);
+    assert_eq!(clamped_expected.background_secondary_color, [0.0, 1.0, 0.5]);
+
+    let sequence = vec![
+        (gradient, gradient),
+        (checker, checker),
+        (
+            EnvironmentSettings::from_sky_preset(SkyPreset::Morning),
+            EnvironmentSettings::from_sky_preset(SkyPreset::Morning),
+        ),
+        (
+            EnvironmentSettings::from_sky_preset(SkyPreset::Daylight),
+            EnvironmentSettings::from_sky_preset(SkyPreset::Daylight),
+        ),
+        (
+            EnvironmentSettings::from_sky_preset(SkyPreset::Afternoon),
+            EnvironmentSettings::from_sky_preset(SkyPreset::Afternoon),
+        ),
+        (
+            EnvironmentSettings::from_sky_preset(SkyPreset::Sunset),
+            EnvironmentSettings::from_sky_preset(SkyPreset::Sunset),
+        ),
+        (
+            EnvironmentSettings::from_sky_preset(SkyPreset::Night),
+            EnvironmentSettings::from_sky_preset(SkyPreset::Night),
+        ),
+        (custom_sky, custom_sky),
+        (unclamped_sky, clamped_expected),
+    ];
+
+    for (input, expected) in &sequence {
+        history
+            .execute(&mut scene, Command::SetEnvironmentSettings(*input))
+            .unwrap();
+        assert_eq!(scene.environment, *expected);
+    }
+
+    // Undo every step back to initial Dark Studio.
+    for idx in (0..sequence.len()).rev() {
+        history.undo(&mut scene).unwrap();
+        let expected_prev = if idx == 0 {
+            initial
+        } else {
+            sequence[idx - 1].1
+        };
+        assert_eq!(scene.environment, expected_prev);
+    }
+    assert!(!history.can_undo());
+
+    // Redo every step forward again.
+    for (_, expected) in &sequence {
+        history.redo(&mut scene).unwrap();
+        assert_eq!(scene.environment, *expected);
+    }
+    assert!(!history.can_redo());
+}

@@ -1,6 +1,6 @@
 # Post-v5.9 Viewport Background Options (GUI & MCP) Plan
 
-**Status:** `PARTIAL` (`B1, B3: DONE; B2, B4: PENDING`)
+**Status:** `DONE` (`B1–B4: DONE` — audited in [`roasted/phases-x4-b2-audit_v1.md`](../roasted/phases-x4-b2-audit_v1.md), [`roasted/phase-b3-viewport-bg-audit_v1.md`](../roasted/phase-b3-viewport-bg-audit_v1.md), dan [`roasted/phase-b4-viewport-bg-audit_v1.md`](../roasted/phase-b4-viewport-bg-audit_v1.md))
 
 > **Boundary dengan Look-Dev IBL**: Plan ini memiliki implementasi pass latar belakang `Sky` (`SkyPreset` Pagi–Malam–Custom & sun glow di viewport). Refleksi ambient HDRI/IBL serta Hemisphere/Point/Spot Lights ditangani terpisah di [`post-v5-9-ibl-hemisphere-and-multi-light-plan.md`](./post-v5-9-ibl-hemisphere-and-multi-light-plan.md).
 
@@ -37,9 +37,9 @@ Hasil inspeksi codebase menunjukkan fondasi warna background sebenarnya sudah te
 | Fase | Ruang Lingkup Utama | Crates | Contract Change | `required_model` | `effort` | Status |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | **B1** | Model `ViewportBackgroundMode` (`Solid`/`Gradient`/`Checkerboard`/`Sky` + `SkyPreset`) & Background Pass `tessel-render` | 2 (`core`, `render`) | `true` | **`neon`** | **`medium`** | `DONE` |
-| **B2** | MCP Tool `viewport_set_background` + Perluasan `scene_set_environment` (termasuk Sky Presets & Custom Colors) | 1 (`ai`) | `true` | **`neon`** | **`low`** | `PENDING` |
-| **B3** | GUI Viewport Quick-Switcher Pill (Solid/Gradient/Checker/Sky + Pagi–Malam–Custom), Inspector Sync & Default Settings | 1 (`app`) | `false` | **`hydrogen`** | **`medium`** | `DONE` |
-| **B4** | Parity & Regression Tests (Undo/Redo, Serde Backward-Compat, Render 3D/Pixel & MCP) | 4 (`core`, `render`, `ai`, `app`) | `false` | **`neon`** | **`low`** | `PENDING` |
+| **B2** | MCP Tool `viewport_set_background` + Perluasan `scene_set_environment` (termasuk Sky Presets & Custom Colors) — audit: [`phases-x4-b2-audit_v1.md`](../roasted/phases-x4-b2-audit_v1.md) | 1 (`ai`) | `true` | **`neon`** | **`low`** | `DONE` |
+| **B3** | GUI Viewport Quick-Switcher Pill (Solid/Gradient/Checker/Sky + Pagi–Malam–Custom), Inspector Sync & Default Settings — audit: [`phase-b3-viewport-bg-audit_v1.md`](../roasted/phase-b3-viewport-bg-audit_v1.md) | 1 (`app`) | `false` | **`hydrogen`** | **`medium`** | `DONE` |
+| **B4** | Parity & Regression Tests (Undo/Redo, Serde Backward-Compat, Render 3D/Pixel & MCP) — audit: [`phase-b4-viewport-bg-audit_v1.md`](../roasted/phase-b4-viewport-bg-audit_v1.md) | 4 (`core`, `render`, `ai`, `app`) | `false` | **`neon`** | **`low`** | `DONE` |
 
 ---
 
@@ -59,7 +59,7 @@ Hasil inspeksi codebase menunjukkan fondasi warna background sebenarnya sudah te
        - `Checkerboard`: pola checkerboard screen-space (berguna untuk Pixel mode / transparansi).
        - `Sky`: procedural sky pada viewport 3D yang memanfaatkan `sky_horizon_color`, `sky_zenith_color`, dan arah matahari (`light_azimuth`, `light_elevation`) + `sky_sun_glow` (di `AppMode::Pixel`, fallback otomatis ke `Solid`/`Checkerboard`).
 
-### Fase B2 — MCP Contract (`PENDING`)
+### Fase B2 — MCP Contract (`DONE`)
 - **Model & Effort**: `required_model: neon` | `effort: low`
 - **Deliverables**:
   1. **`tessel-ai/src/tools/scene.rs` & `translator/scene.rs`**:
@@ -76,7 +76,7 @@ Hasil inspeksi codebase menunjukkan fondasi warna background sebenarnya sudah te
   2. **`crates/tessel-app/src/ui/inspector.rs`**: Sinkronkan bagian Environment dengan opsi `background_mode`, `background_secondary_color`, `sky_preset`, dan `sky_sun_glow`.
   3. **`crates/tessel-app/src/settings.rs` & `ui/settings_dialog.rs`**: Tambah preferensi default viewport background (termasuk mode & preset) di `AppSettings` yang diterapkan saat membuat scene baru (`New Scene`).
 
-### Fase B4 — Verification & Regression Suite (`PENDING`)
+### Fase B4 — Verification & Regression Suite (`DONE`)
 - **Model & Effort**: `required_model: neon` | `effort: low`
 - **Deliverables**:
   1. Unit test serde backward-compatibility di `tessel-core` (file `.tessel` lama tanpa field baru tetap ter-load sebagai `Solid` + `Dark Studio`).

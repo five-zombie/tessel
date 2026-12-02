@@ -2131,6 +2131,7 @@ fn apply_environment_background_args(
         env.sky_preset = preset_env.sky_preset;
         env.sky_horizon_color = preset_env.sky_horizon_color;
         env.sky_zenith_color = preset_env.sky_zenith_color;
+        env.sky_sun_glow = preset_env.sky_sun_glow;
         if env.background_mode == tessel_core::ViewportBackgroundMode::Sky {
             env.background_mode = tessel_core::ViewportBackgroundMode::Solid;
         }

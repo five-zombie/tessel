@@ -734,4 +734,109 @@ mod tests {
             "corrupt rig with self-referencing CopyTransform must be rejected on .tessel load"
         );
     }
+
+    #[test]
+    fn tessel_project_b4_environment_backward_compat_and_roundtrip() {
+        use std::io::Write;
+        use tessel_core::{EnvironmentSettings, SkyPreset, ViewportBackgroundMode};
+
+        // 1. Legacy `.tessel` archive whose `scene.json` lacks all B1 background fields must load
+        //    as `ViewportBackgroundMode::Solid` + `Dark Studio` defaults while preserving legacy fields.
+        let mut legacy_scene = SceneState::new();
+        legacy_scene.environment.show_grid = false;
+        legacy_scene.environment.ground_shadow_opacity = 0.42;
+        let mut scene_val = serde_json::to_value(&legacy_scene).unwrap();
+        let env_obj = scene_val
+            .get_mut("environment")
+            .and_then(|v| v.as_object_mut())
+            .unwrap();
+        for key in [
+            "background_mode",
+            "background_secondary_color",
+            "sky_preset",
+            "sky_sun_glow",
+        ] {
+            assert!(env_obj.remove(key).is_some(), "expected key {key}");
+        }
+        let manifest = ProjectManifest {
+            format: PROJECT_FORMAT_ID.to_string(),
+            schema_version: CURRENT_SCHEMA_VERSION,
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            active_mode: legacy_scene.active_mode,
+            unit_scale: legacy_scene.unit_scale,
+        };
+        let pack_archive = |val: &serde_json::Value| -> Vec<u8> {
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            {
+                let mut zip = zip::ZipWriter::new(&mut cursor);
+                let opts = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated);
+                zip.start_file("manifest.json", opts).unwrap();
+                zip.write_all(&serde_json::to_vec(&manifest).unwrap())
+                    .unwrap();
+                zip.start_file("scene.json", opts).unwrap();
+                zip.write_all(&serde_json::to_vec(val).unwrap()).unwrap();
+                zip.finish().unwrap();
+            }
+            cursor.into_inner()
+        };
+
+        let legacy_loaded = decode_tessel_project(&pack_archive(&scene_val)).unwrap();
+        assert_eq!(
+            legacy_loaded.environment.background_mode,
+            ViewportBackgroundMode::Solid
+        );
+        assert_eq!(
+            legacy_loaded.environment.background_color,
+            EnvironmentSettings::dark_studio().background_color
+        );
+        assert_eq!(
+            legacy_loaded.environment.background_secondary_color,
+            EnvironmentSettings::dark_studio().background_secondary_color
+        );
+        assert_eq!(legacy_loaded.environment.sky_preset, SkyPreset::Daylight);
+        assert!(!legacy_loaded.environment.show_grid);
+        assert!((legacy_loaded.environment.ground_shadow_opacity - 0.42).abs() < 1e-6);
+
+        // Even older archive omitting the entire `environment` block loads cleanly as Dark Studio.
+        scene_val.as_object_mut().unwrap().remove("environment");
+        let oldest_loaded = decode_tessel_project(&pack_archive(&scene_val)).unwrap();
+        assert_eq!(
+            oldest_loaded.environment,
+            EnvironmentSettings::dark_studio()
+        );
+
+        // 2. Roundtrip `.tessel` archives across Gradient, Checkerboard, Sky Sunset, and Sky Custom.
+        let mut grad_env = EnvironmentSettings::dark_studio();
+        grad_env.background_mode = ViewportBackgroundMode::Gradient;
+        grad_env.background_color = [0.12, 0.15, 0.22];
+        grad_env.background_secondary_color = [0.35, 0.42, 0.58];
+
+        let mut checker_env = EnvironmentSettings::neutral_gray();
+        checker_env.background_mode = ViewportBackgroundMode::Checkerboard;
+        checker_env.background_secondary_color = [0.55, 0.57, 0.60];
+
+        let sunset_env = EnvironmentSettings::from_sky_preset(SkyPreset::Sunset);
+
+        let mut custom_sky_env = EnvironmentSettings::from_sky_preset(SkyPreset::Custom);
+        custom_sky_env.sky_horizon_color = [0.88, 0.52, 0.28];
+        custom_sky_env.sky_zenith_color = [0.10, 0.16, 0.44];
+        custom_sky_env.sky_sun_glow = 1.45;
+
+        for expected_env in [grad_env, checker_env, sunset_env, custom_sky_env] {
+            let mut scene = SceneState::new();
+            scene.environment = expected_env;
+            let bytes = encode_tessel_project(&scene).unwrap();
+            let loaded = decode_tessel_project(&bytes).unwrap();
+            assert_eq!(loaded.environment, expected_env);
+        }
+
+        // 3. Tampered archive with out-of-range `sky_sun_glow` is deterministically clamped on load.
+        let mut tampered_scene = SceneState::new();
+        tampered_scene.environment = EnvironmentSettings::from_sky_preset(SkyPreset::Custom);
+        let mut tampered_val = serde_json::to_value(&tampered_scene).unwrap();
+        tampered_val["environment"]["sky_sun_glow"] = serde_json::json!(99.0);
+        let clamped_loaded = decode_tessel_project(&pack_archive(&tampered_val)).unwrap();
+        assert!((clamped_loaded.environment.sky_sun_glow - 2.0).abs() < 1e-6);
+    }
 }

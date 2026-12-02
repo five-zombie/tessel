@@ -1525,4 +1525,44 @@ mod tests {
         };
         assert!(bad.validated().is_err());
     }
+
+    #[test]
+    fn environment_b4_serde_defaults_backward_compat() {
+        use serde::de::value::{BoolDeserializer, Error as ValueError, MapDeserializer};
+        use serde::Deserialize;
+
+        // Legacy payload omitting all B1 fields (`background_mode`, `background_secondary_color`,
+        // `sky_preset`, `sky_sun_glow`, and even `background_color`) must default to Solid + Dark Studio.
+        let empty_de = MapDeserializer::<_, ValueError>::new(std::iter::empty::<(
+            &str,
+            BoolDeserializer<ValueError>,
+        )>());
+        let from_empty = EnvironmentSettings::deserialize(empty_de).unwrap();
+        assert_eq!(from_empty, EnvironmentSettings::dark_studio());
+        assert_eq!(from_empty.background_mode, ViewportBackgroundMode::Solid);
+        assert_eq!(from_empty.sky_preset, SkyPreset::Daylight);
+        assert_eq!(from_empty.background_color, [0.0431, 0.0549, 0.0784]);
+
+        // Legacy payload with only pre-B1 field (`show_grid = false`) preserves legacy field
+        // while backfilling Solid + Dark Studio defaults for all new fields.
+        let partial_de = MapDeserializer::<_, ValueError>::new(
+            [("show_grid", BoolDeserializer::<ValueError>::new(false))].into_iter(),
+        );
+        let from_partial = EnvironmentSettings::deserialize(partial_de).unwrap();
+        assert!(!from_partial.show_grid);
+        assert_eq!(from_partial.background_mode, ViewportBackgroundMode::Solid);
+        assert_eq!(from_partial.sky_preset, SkyPreset::Daylight);
+        assert_eq!(
+            from_partial.background_color,
+            EnvironmentSettings::dark_studio().background_color
+        );
+        assert_eq!(
+            from_partial.background_secondary_color,
+            EnvironmentSettings::dark_studio().background_secondary_color
+        );
+        assert!(
+            (from_partial.sky_sun_glow - EnvironmentSettings::dark_studio().sky_sun_glow).abs()
+                < 1e-6
+        );
+    }
 }

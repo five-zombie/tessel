@@ -15,3 +15,4 @@
 - `smoke_a3_draft_mode_chunk_rebuild_shadow_and_viewport_caching` (function, line 1080) calls 9 linked, 63 skipped (local-receiver 53, external-callee 10)
 - `b1_c2a_c3b_background_soft_shadows_and_node_overrides_gpu_smoke` (function, line 1328) calls 10 linked, 43 skipped (local-receiver 34, external-callee 9)
 - `x3_glass_shadow_softness_parity_and_composed_shaders_gpu_smoke` (function, line 1459) calls 13 linked, 66 skipped (local-receiver 51, external-callee 15)
+- `smoke_b4_viewport_background_modes_3d_and_pixel_fallback` (function, line 1675) calls 10 linked, 51 skipped (local-receiver 28, external-callee 23)

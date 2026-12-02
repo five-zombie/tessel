@@ -1,6 +1,6 @@
 # crates/tessel-io/src/project.rs
 
-- imports: 1 exact, 0 lazy (25 specifiers unresolved)
+- imports: 1 exact, 0 lazy (29 specifiers unresolved)
 - `default_unit_scale` (function, line 15)
 - `ProjectManifest` (struct, line 20)
 - `encode_tessel_project` (function, line 31) calls 1 linked, 0 skipped
@@ -18,3 +18,4 @@
 - `pixel_layer_serde_supports_legacy_flat_array_and_rejects_rle_bombs` (function, line 535) calls 7 linked, 17 skipped (local-receiver 14, external-callee 3)
 - `mesh_texture_4k_compact_roundtrip_legacy_compat_and_validation` (function, line 636) calls 6 linked, 22 skipped (local-receiver 21, external-callee 1)
 - `decode_tessel_project_rejects_corrupt_rig_and_sanitizes_overrides` (function, line 719) calls 2 linked, 9 skipped (local-receiver 9)
+- `tessel_project_b4_environment_backward_compat_and_roundtrip` (function, line 739) calls 13 linked, 41 skipped (local-receiver 35, external-callee 6)

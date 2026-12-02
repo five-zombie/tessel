@@ -1670,3 +1670,169 @@ fn x3_glass_shadow_softness_parity_and_composed_shaders_gpu_smoke() {
         "unexpected wgpu validation error on X3 composed shaders / glass shadow softness test: {validation_err:?}"
     );
 }
+
+#[test]
+fn smoke_b4_viewport_background_modes_3d_and_pixel_fallback() {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping B4 background GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 64, 64);
+    let mut scene = SceneState::new();
+    scene.active_mode = AppMode::LowPoly;
+    scene.environment.show_grid = false;
+    scene.environment.show_ground_shadow = false;
+    scene.post_process.bloom_enabled = false;
+    scene.post_process.fog_enabled = false;
+
+    let mut cam = OrbitCamera::new();
+    cam.distance = 4.0;
+    cam.pitch = 0.05;
+    let cam_2d = PixelCamera2D::new();
+
+    let render_bg = |vp: &mut ViewportRenderer, sc: &SceneState| -> Vec<u8> {
+        vp.sync_scene(&device, &queue, sc, None, None);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("tessel-smoke-b4-bg"),
+        });
+        vp.render(&queue, &mut enc, sc, &cam, &cam_2d, 1.0, false);
+        queue.submit(Some(enc.finish()));
+        vp.capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+            .expect("B4 background RGBA readback must succeed")
+            .2
+    };
+
+    let pixel_rgb = |rgba: &[u8], x: usize, y: usize| -> [u8; 3] {
+        let idx = (y * 64 + x) * 4;
+        [rgba[idx], rgba[idx + 1], rgba[idx + 2]]
+    };
+
+    // 1. 3D Solid mode: bright red vs default dark studio.
+    scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Solid;
+    scene.environment.background_color = [0.85, 0.15, 0.15];
+    let solid_red = render_bg(&mut viewport, &scene);
+    let top_solid = pixel_rgb(&solid_red, 32, 4);
+    let bot_solid = pixel_rgb(&solid_red, 32, 60);
+    assert_eq!(
+        top_solid, bot_solid,
+        "Solid 3D background must be uniform vertically"
+    );
+    assert!(
+        top_solid[0] > top_solid[2].saturating_add(80),
+        "Solid red background should be red-dominant, got {top_solid:?}"
+    );
+
+    // 2. 3D Gradient mode: red bottom -> blue top.
+    scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Gradient;
+    scene.environment.background_color = [0.9, 0.1, 0.1];
+    scene.environment.background_secondary_color = [0.1, 0.1, 0.9];
+    let grad_3d = render_bg(&mut viewport, &scene);
+    let top_grad = pixel_rgb(&grad_3d, 32, 2);
+    let bot_grad = pixel_rgb(&grad_3d, 32, 61);
+    assert!(
+        top_grad[2] > top_grad[0] && bot_grad[0] > bot_grad[2],
+        "Gradient 3D background must transition from red bottom ({bot_grad:?}) to blue top ({top_grad:?})"
+    );
+
+    // 3. 3D Checkerboard mode: adjacent 16px screen-space cells must alternate cleanly.
+    scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Checkerboard;
+    scene.environment.background_color = [0.05, 0.05, 0.05];
+    scene.environment.background_secondary_color = [0.92, 0.92, 0.92];
+    let checker_3d = render_bg(&mut viewport, &scene);
+    let cell_a = pixel_rgb(&checker_3d, 4, 4);
+    let cell_b = pixel_rgb(&checker_3d, 20, 4);
+    let luma_a = u32::from(cell_a[0]) + u32::from(cell_a[1]) + u32::from(cell_a[2]);
+    let luma_b = u32::from(cell_b[0]) + u32::from(cell_b[1]) + u32::from(cell_b[2]);
+    assert!(
+        luma_a.abs_diff(luma_b) > 200,
+        "Checkerboard 3D adjacent 16px cells must contrast strongly (cell_a={cell_a:?}, cell_b={cell_b:?})"
+    );
+
+    // 4. 3D Sky mode: Sunset vs Night vs Custom (plus 4x MSAA validation).
+    scene.environment =
+        tessel_core::EnvironmentSettings::from_sky_preset(tessel_core::SkyPreset::Sunset);
+    scene.environment.show_grid = false;
+    scene.environment.show_ground_shadow = false;
+    let sky_sunset = render_bg(&mut viewport, &scene);
+
+    scene.environment =
+        tessel_core::EnvironmentSettings::from_sky_preset(tessel_core::SkyPreset::Night);
+    scene.environment.show_grid = false;
+    scene.environment.show_ground_shadow = false;
+    let sky_night = render_bg(&mut viewport, &scene);
+
+    let sum_luma = |rgba: &[u8]| -> u64 {
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| u64::from(p[0]) + u64::from(p[1]) + u64::from(p[2]))
+            .sum()
+    };
+    assert!(
+        sum_luma(&sky_sunset) > sum_luma(&sky_night),
+        "Sunset procedural sky must be visibly brighter than Night sky"
+    );
+
+    // Exercise Sky mode under 4x MSAA to verify BackgroundPass MSAA pipeline rebuild.
+    scene.npr_look.msaa_samples = 4;
+    scene.environment =
+        tessel_core::EnvironmentSettings::from_sky_preset(tessel_core::SkyPreset::Custom);
+    scene.environment.sky_horizon_color = [0.9, 0.7, 0.3];
+    scene.environment.sky_zenith_color = [0.1, 0.3, 0.8];
+    scene.environment.sky_sun_glow = 1.2;
+    scene.environment.show_grid = false;
+    scene.environment.show_ground_shadow = false;
+    let sky_custom_msaa = render_bg(&mut viewport, &scene);
+    assert_ne!(sky_custom_msaa, sky_night);
+
+    // 5. 2D Pixel mode: Solid, Gradient, Checkerboard, and Sky -> Solid fallback parity.
+    scene.active_mode = AppMode::Pixel;
+    scene.npr_look.msaa_samples = 1;
+    scene.environment = tessel_core::EnvironmentSettings::dark_studio();
+    scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Solid;
+    scene.environment.background_color = [0.2, 0.7, 0.3];
+    let pixel_solid = render_bg(&mut viewport, &scene);
+
+    scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Gradient;
+    scene.environment.background_color = [0.9, 0.1, 0.1];
+    scene.environment.background_secondary_color = [0.1, 0.1, 0.9];
+    let pixel_grad = render_bg(&mut viewport, &scene);
+    let p_top = pixel_rgb(&pixel_grad, 32, 2);
+    let p_bot = pixel_rgb(&pixel_grad, 32, 61);
+    assert!(
+        p_top[2] > p_top[0] && p_bot[0] > p_bot[2],
+        "Gradient 2D Pixel background must transition red bottom ({p_bot:?}) to blue top ({p_top:?})"
+    );
+
+    scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Checkerboard;
+    scene.environment.background_color = [0.05, 0.05, 0.05];
+    scene.environment.background_secondary_color = [0.92, 0.92, 0.92];
+    let pixel_checker = render_bg(&mut viewport, &scene);
+    let pc_a = pixel_rgb(&pixel_checker, 4, 4);
+    let pc_b = pixel_rgb(&pixel_checker, 20, 4);
+    let pl_a = u32::from(pc_a[0]) + u32::from(pc_a[1]) + u32::from(pc_a[2]);
+    let pl_b = u32::from(pc_b[0]) + u32::from(pc_b[1]) + u32::from(pc_b[2]);
+    assert!(
+        pl_a.abs_diff(pl_b) > 200,
+        "Checkerboard 2D Pixel adjacent 16px cells must contrast strongly (a={pc_a:?}, b={pc_b:?})"
+    );
+
+    // Sky mode in Pixel 2D must fall back cleanly to Solid using `background_color`.
+    scene.environment =
+        tessel_core::EnvironmentSettings::from_sky_preset(tessel_core::SkyPreset::Sunset);
+    scene.environment.background_color = [0.2, 0.7, 0.3];
+    let pixel_sky_fallback = render_bg(&mut viewport, &scene);
+    assert_eq!(
+        pixel_sky_fallback, pixel_solid,
+        "Sky mode in AppMode::Pixel must fall back bit-identically to Solid background_color"
+    );
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on B4 viewport background smoke test: {validation_err:?}"
+    );
+}
