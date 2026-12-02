@@ -396,6 +396,38 @@ impl UndoDelta {
                     }
                 }
             }
+            Self::RestoreAnimationPlayback {
+                previous_active_animation,
+                previous_playback_time,
+                previous_playing,
+                previous_bone_poses,
+                previous_morph_weights,
+                previous_node_visibility,
+                previous_node_parent_overrides,
+                previous_node_transform_overrides,
+            } => {
+                let rig = scene
+                    .character_rig
+                    .as_mut()
+                    .ok_or(CoreError::CharacterRigNotFound)?;
+                rig.active_animation =
+                    (*previous_active_animation).min(rig.animations.len().saturating_sub(1));
+                rig.playback_time = *previous_playback_time;
+                rig.playing = if rig.animations.is_empty() {
+                    false
+                } else {
+                    *previous_playing
+                };
+                for (bone_id, pose) in previous_bone_poses {
+                    if let Some(bone) = rig.bone_mut(*bone_id) {
+                        bone.pose_local = *pose;
+                    }
+                }
+                rig.morph_weights = previous_morph_weights.clone();
+                rig.node_visibility = previous_node_visibility.clone();
+                rig.node_parent_overrides = previous_node_parent_overrides.clone();
+                rig.node_transform_overrides = previous_node_transform_overrides.clone();
+            }
             Self::RestoreBoneName { bone_id, previous } => {
                 let rig = scene
                     .character_rig

@@ -1044,6 +1044,31 @@ impl SceneState {
         self.dirty_viewport = true;
     }
 
+    /// Ephemeral live-playback tick (non-undoable by design): advances `playback_time`
+    /// wrapped within the active clip duration and evaluates the rig pose without
+    /// bumping `revision` or polluting `HistoryStack`. Returns `true` when the viewport
+    /// needs a repaint.
+    pub fn advance_animation_playback(&mut self, dt_secs: f32) -> bool {
+        let Some(rig) = self.character_rig.as_mut() else {
+            return false;
+        };
+        if rig.animations.is_empty() {
+            rig.playing = false;
+            return false;
+        }
+        if !rig.playing || !dt_secs.is_finite() || dt_secs < 0.0 {
+            return false;
+        }
+        let dur = rig
+            .animations
+            .get(rig.active_animation)
+            .map_or(1.0, |c| c.duration_secs.max(0.05));
+        rig.playback_time = (rig.playback_time + dt_secs).rem_euclid(dur);
+        rig.apply_active_animation();
+        self.dirty_viewport = true;
+        true
+    }
+
     pub fn active_pixel_node(&self) -> Option<NodeId> {
         if let Some(id) = self.selected_node {
             if self.pixel_canvases.contains_key(&id) {

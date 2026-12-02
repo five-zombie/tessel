@@ -196,20 +196,9 @@ pub fn show_timeline(ctx: &egui::Context, scene: &mut SceneState, history: &mut 
             .data(|d| d.get_temp::<TimelineViewPrefs>(prefs_id))
             .unwrap_or_default()
             .timescale;
-        if let Some(rig) = scene.character_rig.as_mut() {
-            if rig.animations.is_empty() {
-                rig.playing = false;
-            } else if rig.playing {
-                let dt = ctx.input(|i| i.stable_dt).min(0.05) * timescale;
-                let dur = rig
-                    .animations
-                    .get(rig.active_animation)
-                    .map_or(1.0, |c| c.duration_secs.max(0.05));
-                rig.playback_time = (rig.playback_time + dt).rem_euclid(dur);
-                rig.apply_active_animation();
-                scene.dirty_viewport = true;
-                ctx.request_repaint();
-            }
+        let dt = ctx.input(|i| i.stable_dt).min(0.05) * timescale;
+        if scene.advance_animation_playback(dt) {
+            ctx.request_repaint();
         }
     }
 
@@ -357,9 +346,9 @@ fn bone_name_or(rig: &CharacterRig, id: Option<BoneId>, fallback: &str) -> Strin
 
 #[derive(Default)]
 struct TimelineFrameActions {
-    modified: bool,
     pending_cmds: Vec<Command>,
     pending_dur_edit: Option<(usize, f32, bool, bool, bool)>,
+    pending_scrub: Option<(f32, bool, bool, bool)>,
     request_bake_layers: bool,
     request_clamp_clip: bool,
     jump_to_time: Option<f32>,
@@ -367,7 +356,7 @@ struct TimelineFrameActions {
 
 fn show_timeline_row1(
     ui: &mut egui::Ui,
-    rig: &mut CharacterRig,
+    rig: &CharacterRig,
     selected_bone: Option<BoneId>,
     selected_node: Option<NodeId>,
     prefs: &mut TimelineViewPrefs,
@@ -390,14 +379,23 @@ fn show_timeline_row1(
         };
         ui.add_enabled_ui(has_clips, |ui| {
             if icons::hud_icon_button(ui, play_icon, play_tip, rig.playing) {
-                rig.playing = !rig.playing;
+                actions
+                    .pending_cmds
+                    .push(Command::SetAnimationPlaybackTime {
+                        clip_index: None,
+                        time_secs: rig.playback_time,
+                        playing: Some(!rig.playing),
+                    });
             }
         });
         if icons::hud_icon_button(ui, ToolIcon::Stop, "Stop & Rewind (0.00s)", false) {
-            rig.playing = false;
-            rig.playback_time = 0.0;
-            rig.apply_active_animation();
-            actions.modified = true;
+            actions
+                .pending_cmds
+                .push(Command::SetAnimationPlaybackTime {
+                    clip_index: None,
+                    time_secs: 0.0,
+                    playing: Some(false),
+                });
         }
         ui.separator();
 
@@ -1530,7 +1528,7 @@ fn show_timeline_drawer(
 
 fn show_timeline_canvas(
     ui: &mut egui::Ui,
-    rig: &mut CharacterRig,
+    rig: &CharacterRig,
     selected_bone: Option<BoneId>,
     prefs: TimelineViewPrefs,
     actions: &mut TimelineFrameActions,
@@ -1548,13 +1546,26 @@ fn show_timeline_canvas(
     let track_right = (rect.right() - pad_x).max(track_left + 1.0);
     let track_w = track_right - track_left;
 
-    if response.clicked() || response.dragged() {
-        if let Some(pos) = response.interact_pointer_pos() {
-            rig.playing = false;
-            rig.playback_time = scrub_x_to_time(pos.x, track_left, track_w, duration);
-            rig.apply_active_animation();
-            actions.modified = true;
-        }
+    let interacted = response.clicked() || response.dragged();
+    let scrubbed_time = if interacted {
+        response
+            .interact_pointer_pos()
+            .map(|pos| scrub_x_to_time(pos.x, track_left, track_w, duration))
+    } else if response.drag_stopped() {
+        response
+            .interact_pointer_pos()
+            .map(|pos| scrub_x_to_time(pos.x, track_left, track_w, duration))
+            .or(Some(rig.playback_time))
+    } else {
+        None
+    };
+    if let Some(target_time) = scrubbed_time {
+        actions.pending_scrub = Some((
+            target_time,
+            interacted,
+            response.dragged(),
+            response.drag_stopped(),
+        ));
     }
 
     let painter = ui.painter_at(rect);
@@ -1730,6 +1741,37 @@ fn dispatch_timeline_actions(
     s5: &TimelineS5State,
     actions: TimelineFrameActions,
 ) {
+    if let Some((target_time, changed, dragged, stopped)) = actions.pending_scrub {
+        super::commit_debounced_command(
+            ctx,
+            egui::Id::new("timeline_playhead_scrub_debounce"),
+            history,
+            scene,
+            changed,
+            dragged,
+            stopped,
+            |_| None,
+            Command::SetAnimationPlaybackTime {
+                clip_index: None,
+                time_secs: target_time.max(0.0),
+                playing: Some(false),
+            },
+        );
+    }
+
+    if let Some(jt) = actions.jump_to_time {
+        super::exec_history(
+            ctx,
+            history,
+            scene,
+            Command::SetAnimationPlaybackTime {
+                clip_index: None,
+                time_secs: jt.max(0.0),
+                playing: Some(false),
+            },
+        );
+    }
+
     if let Some((clip_index, dur, changed, dragged, stopped)) = actions.pending_dur_edit {
         super::commit_debounced_command(
             ctx,
@@ -1803,9 +1845,6 @@ fn dispatch_timeline_actions(
                         ctx,
                         "Selected surface node has no mesh faces or voxels to ground against.",
                     );
-                    if actions.modified {
-                        scene.dirty_viewport = true;
-                    }
                     return;
                 }
             }
@@ -1856,10 +1895,6 @@ fn dispatch_timeline_actions(
 
     for cmd in actions.pending_cmds {
         super::exec_history(ctx, history, scene, cmd);
-    }
-
-    if actions.modified {
-        scene.dirty_viewport = true;
     }
 }
 
@@ -1941,7 +1976,7 @@ fn show_character_timeline(
             let selected_bone = scene.selected_bone;
             let selected_node = scene.selected_node;
 
-            if let Some(rig) = scene.character_rig.as_mut() {
+            if let Some(rig) = scene.character_rig.as_ref() {
                 show_timeline_row1(
                     ui,
                     rig,
@@ -1952,19 +1987,7 @@ fn show_character_timeline(
                     &mut actions,
                 );
                 show_timeline_row1b(ui, rig, &mut prefs, &mut s5, &mut actions);
-            }
-
-            if let Some(rig) = scene.character_rig.as_ref() {
                 show_timeline_drawer(ui, scene, rig, &mut s5, &mut actions);
-            }
-
-            if let Some(rig) = scene.character_rig.as_mut() {
-                if let Some(jt) = actions.jump_to_time.take() {
-                    rig.playing = false;
-                    rig.playback_time = jt.max(0.0);
-                    rig.apply_active_animation();
-                    actions.modified = true;
-                }
                 ui.add_space(4.0);
                 show_timeline_canvas(ui, rig, selected_bone, prefs, &mut actions);
             }
@@ -2399,5 +2422,69 @@ mod tests {
             err.is_some(),
             "FloorClamp on empty surface mesh must push UI error instead of silently falling back"
         );
+    }
+
+    #[test]
+    fn timeline_scrub_and_jump_dispatch_through_command_bus() {
+        let ctx = egui::Context::default();
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::default();
+        history
+            .execute(&mut scene, Command::ApplyHumanoidRig)
+            .unwrap();
+        let s5 = TimelineS5State::default();
+        // Manually pose bone 0 without keyframing so we prove scrub-drag Undo restores exact unkeyed pose_local.
+        let bone_id = scene.character_rig.as_ref().unwrap().bones[0].id;
+        history
+            .execute(
+                &mut scene,
+                Command::SetBoneRotation {
+                    bone_id,
+                    rotation: Quat::from_rotation_y(0.55),
+                },
+            )
+            .unwrap();
+        let manual_pose_before = scene.character_rig.as_ref().unwrap().bones[0].pose_local;
+        let base_undo = history.undo_len();
+
+        // Continuous scrub drag collapses into 1 Undo entry.
+        for t in [0.2_f32, 0.5, 0.75] {
+            let actions = TimelineFrameActions {
+                pending_scrub: Some((t, true, true, false)),
+                ..Default::default()
+            };
+            dispatch_timeline_actions(&ctx, &mut scene, &mut history, &s5, actions);
+        }
+        assert_eq!(history.undo_len(), base_undo);
+        assert!((scene.character_rig.as_ref().unwrap().playback_time - 0.75).abs() < 1e-6);
+
+        let stop_actions = TimelineFrameActions {
+            pending_scrub: Some((0.75, false, false, true)),
+            ..Default::default()
+        };
+        dispatch_timeline_actions(&ctx, &mut scene, &mut history, &s5, stop_actions);
+        assert_eq!(history.undo_len(), base_undo + 1);
+        assert!((scene.character_rig.as_ref().unwrap().playback_time - 0.75).abs() < 1e-6);
+
+        // Undo reverts entire scrub drag back to 0.0s AND restores exact manual unkeyed bone pose.
+        history.undo(&mut scene).unwrap();
+        assert!((scene.character_rig.as_ref().unwrap().playback_time - 0.0).abs() < 1e-6);
+        assert_eq!(
+            scene.character_rig.as_ref().unwrap().bones[0].pose_local,
+            manual_pose_before
+        );
+        history.redo(&mut scene).unwrap();
+        assert!((scene.character_rig.as_ref().unwrap().playback_time - 0.75).abs() < 1e-6);
+
+        // Keyframe/event jump goes through Command Bus and is undoable.
+        let jump_actions = TimelineFrameActions {
+            jump_to_time: Some(0.3),
+            ..Default::default()
+        };
+        dispatch_timeline_actions(&ctx, &mut scene, &mut history, &s5, jump_actions);
+        assert_eq!(history.undo_len(), base_undo + 2);
+        assert!((scene.character_rig.as_ref().unwrap().playback_time - 0.3).abs() < 1e-6);
+        history.undo(&mut scene).unwrap();
+        assert!((scene.character_rig.as_ref().unwrap().playback_time - 0.75).abs() < 1e-6);
     }
 }

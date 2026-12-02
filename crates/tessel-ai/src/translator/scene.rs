@@ -1285,38 +1285,14 @@ pub(super) fn execute(
             } else {
                 scene.environment
             };
-            if let Some(val) = args.get("preset").filter(|v| !v.is_null()) {
-                let p = val
-                    .as_str()
-                    .ok_or_else(|| AiError::InvalidArguments("'preset' must be a string".into()))?;
-                let preset_env = match p {
-                    "dark_studio" => tessel_core::EnvironmentSettings::dark_studio(),
-                    "neutral_gray" => tessel_core::EnvironmentSettings::neutral_gray(),
-                    "washi_paper" => tessel_core::EnvironmentSettings::washi_paper(),
-                    other => {
-                        return Err(AiError::InvalidArguments(format!(
-                            "unsupported environment preset '{other}'; use dark_studio|neutral_gray|washi_paper"
-                        )));
-                    }
-                };
-                // Preserve user's explicit grid/shadow toggles while updating palette/sky/pedestal colors
-                env.background_color = preset_env.background_color;
-                env.sky_horizon_color = preset_env.sky_horizon_color;
-                env.sky_zenith_color = preset_env.sky_zenith_color;
-                env.grid_color = preset_env.grid_color;
-                env.grid_opacity = preset_env.grid_opacity;
-                env.ground_shadow_opacity = preset_env.ground_shadow_opacity;
-                env.pedestal_color = preset_env.pedestal_color;
-            }
-            if let Some(rgb) = read_opt_rgb(args, "background_color", 0.0, 1.0)? {
-                env.background_color = rgb;
-            }
-            if let Some(rgb) = read_opt_rgb(args, "sky_horizon_color", 0.0, 1.0)? {
-                env.sky_horizon_color = rgb;
-            }
-            if let Some(rgb) = read_opt_rgb(args, "sky_zenith_color", 0.0, 1.0)? {
-                env.sky_zenith_color = rgb;
-            }
+            apply_environment_background_args(
+                args,
+                &mut env,
+                "background_mode",
+                "background_color",
+                "background_secondary_color",
+                true,
+            )?;
             if let Some(v) = parse_opt_bool_opt(args, "show_ground_shadow")? {
                 env.show_ground_shadow = v;
             }
@@ -1339,6 +1315,39 @@ pub(super) fn execute(
             Ok(json!({
                 "ok": true,
                 "environment": scene.environment
+            }))
+        }
+        "viewport_set_background" => {
+            let reset = parse_opt_bool_opt(args, "reset")?.unwrap_or(false);
+            let mut env = scene.environment;
+            if reset {
+                let def = tessel_core::EnvironmentSettings::default();
+                env.background_mode = def.background_mode;
+                env.background_color = def.background_color;
+                env.background_secondary_color = def.background_secondary_color;
+                env.sky_preset = def.sky_preset;
+                env.sky_horizon_color = def.sky_horizon_color;
+                env.sky_zenith_color = def.sky_zenith_color;
+                env.sky_sun_glow = def.sky_sun_glow;
+            }
+            apply_environment_background_args(
+                args,
+                &mut env,
+                "mode",
+                "color",
+                "secondary_color",
+                false,
+            )?;
+            history.execute(scene, Command::SetEnvironmentSettings(env))?;
+            Ok(json!({
+                "ok": true,
+                "background_mode": scene.environment.background_mode,
+                "background_color": scene.environment.background_color,
+                "background_secondary_color": scene.environment.background_secondary_color,
+                "sky_preset": scene.environment.sky_preset,
+                "sky_horizon_color": scene.environment.sky_horizon_color,
+                "sky_zenith_color": scene.environment.sky_zenith_color,
+                "sky_sun_glow": scene.environment.sky_sun_glow
             }))
         }
         "viewport_set_grid" => {
@@ -2085,4 +2094,121 @@ fn has_coplanar_z_fighting(
         }
     }
     false
+}
+
+/// Applies shared viewport background & sky arguments for both `scene_set_environment`
+/// and `viewport_set_background` (`B2`).
+fn apply_environment_background_args(
+    args: &Value,
+    env: &mut tessel_core::EnvironmentSettings,
+    mode_key: &str,
+    color_key: &str,
+    secondary_color_key: &str,
+    update_studio_grid_and_shadow: bool,
+) -> Result<(), AiError> {
+    if let Some(val) = args.get("preset").filter(|v| !v.is_null()) {
+        let p = val
+            .as_str()
+            .ok_or_else(|| AiError::InvalidArguments("'preset' must be a string".into()))?;
+        let preset_env = match p {
+            "dark_studio" => tessel_core::EnvironmentSettings::dark_studio(),
+            "slate" => {
+                let mut slate = tessel_core::EnvironmentSettings::dark_studio();
+                slate.background_color = [0.11, 0.13, 0.17];
+                slate.background_secondary_color = [0.18, 0.21, 0.27];
+                slate
+            }
+            "neutral_gray" => tessel_core::EnvironmentSettings::neutral_gray(),
+            "washi_paper" => tessel_core::EnvironmentSettings::washi_paper(),
+            other => {
+                return Err(AiError::InvalidArguments(format!(
+                    "unsupported environment preset '{other}'; use dark_studio|slate|neutral_gray|washi_paper"
+                )));
+            }
+        };
+        env.background_color = preset_env.background_color;
+        env.background_secondary_color = preset_env.background_secondary_color;
+        env.sky_preset = preset_env.sky_preset;
+        env.sky_horizon_color = preset_env.sky_horizon_color;
+        env.sky_zenith_color = preset_env.sky_zenith_color;
+        if env.background_mode == tessel_core::ViewportBackgroundMode::Sky {
+            env.background_mode = tessel_core::ViewportBackgroundMode::Solid;
+        }
+        if update_studio_grid_and_shadow {
+            env.grid_color = preset_env.grid_color;
+            env.grid_opacity = preset_env.grid_opacity;
+            env.ground_shadow_opacity = preset_env.ground_shadow_opacity;
+            env.pedestal_color = preset_env.pedestal_color;
+        }
+    }
+
+    let explicit_sky_preset = if let Some(val) = args.get("sky_preset").filter(|v| !v.is_null()) {
+        let raw = val
+            .as_str()
+            .ok_or_else(|| AiError::InvalidArguments("'sky_preset' must be a string".into()))?;
+        let preset = match raw {
+            "morning" => tessel_core::SkyPreset::Morning,
+            "daylight" => tessel_core::SkyPreset::Daylight,
+            "afternoon" => tessel_core::SkyPreset::Afternoon,
+            "sunset" => tessel_core::SkyPreset::Sunset,
+            "night" => tessel_core::SkyPreset::Night,
+            "custom" => tessel_core::SkyPreset::Custom,
+            other => {
+                return Err(AiError::InvalidArguments(format!(
+                    "unsupported sky_preset '{other}'; use morning|daylight|afternoon|sunset|night|custom"
+                )));
+            }
+        };
+        env.apply_sky_preset(preset);
+        Some(preset)
+    } else {
+        None
+    };
+
+    if let Some(val) = args.get(mode_key).filter(|v| !v.is_null()) {
+        let raw = val
+            .as_str()
+            .ok_or_else(|| AiError::InvalidArguments(format!("'{mode_key}' must be a string")))?;
+        let mode = match raw {
+            "solid" => tessel_core::ViewportBackgroundMode::Solid,
+            "gradient" => tessel_core::ViewportBackgroundMode::Gradient,
+            "checkerboard" => tessel_core::ViewportBackgroundMode::Checkerboard,
+            "sky" => tessel_core::ViewportBackgroundMode::Sky,
+            other => {
+                return Err(AiError::InvalidArguments(format!(
+                    "unsupported {mode_key} '{other}'; use solid|gradient|checkerboard|sky"
+                )));
+            }
+        };
+        env.background_mode = mode;
+        if mode == tessel_core::ViewportBackgroundMode::Sky
+            && explicit_sky_preset.is_none()
+            && env.sky_preset != tessel_core::SkyPreset::Custom
+        {
+            env.apply_sky_preset(env.sky_preset);
+        }
+    }
+
+    if let Some(rgb) = read_opt_rgb(args, color_key, 0.0, 1.0)? {
+        env.background_color = rgb;
+    }
+    if let Some(rgb) = read_opt_rgb(args, secondary_color_key, 0.0, 1.0)? {
+        env.background_secondary_color = rgb;
+    }
+    let mut custom_sky_color = false;
+    if let Some(rgb) = read_opt_rgb(args, "sky_horizon_color", 0.0, 1.0)? {
+        env.sky_horizon_color = rgb;
+        custom_sky_color = true;
+    }
+    if let Some(rgb) = read_opt_rgb(args, "sky_zenith_color", 0.0, 1.0)? {
+        env.sky_zenith_color = rgb;
+        custom_sky_color = true;
+    }
+    if custom_sky_color {
+        env.sky_preset = tessel_core::SkyPreset::Custom;
+    }
+    if let Some(glow) = read_opt_bounded_f32(args, "sky_sun_glow", 0.0, 2.0)? {
+        env.sky_sun_glow = glow;
+    }
+    Ok(())
 }

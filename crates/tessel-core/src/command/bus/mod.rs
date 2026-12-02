@@ -920,6 +920,17 @@ pub enum UndoDelta {
         previous: MeshMaterial,
     },
     RestoreCharacterRig(Option<CharacterRig>),
+    RestoreAnimationPlayback {
+        previous_active_animation: usize,
+        previous_playback_time: f32,
+        previous_playing: bool,
+        previous_bone_poses: Vec<(BoneId, Transform)>,
+        previous_morph_weights: std::collections::BTreeMap<(NodeId, String), f32>,
+        previous_node_visibility: std::collections::BTreeMap<NodeId, bool>,
+        previous_node_parent_overrides:
+            std::collections::BTreeMap<NodeId, crate::character::ParentSwitchKey>,
+        previous_node_transform_overrides: std::collections::BTreeMap<NodeId, Keyframe>,
+    },
     RestoreBoneName {
         bone_id: BoneId,
         previous: String,

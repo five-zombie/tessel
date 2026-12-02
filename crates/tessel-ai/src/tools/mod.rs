@@ -191,7 +191,7 @@ fn enrich_workspace_id_schemas(tools: &mut [Value]) {
 
 /// Single source of truth for tool schemas shared by both Direct AI and MCP `tools/list`.
 pub fn tool_definitions() -> Vec<Value> {
-    let mut tools = Vec::with_capacity(206);
+    let mut tools = Vec::with_capacity(207);
     tools.extend(scene::scene_tools());
     tools.extend(voxel::voxel_tools());
     tools.extend(pixel::pixel_tools());
@@ -231,9 +231,9 @@ mod tests {
     use crate::translator::execute_tool_call;
 
     #[test]
-    fn tool_definitions_has_206_unique_tools() {
+    fn tool_definitions_has_207_unique_tools() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 206);
+        assert_eq!(defs.len(), 207);
         let names: HashSet<&str> = defs
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
@@ -1221,6 +1221,171 @@ mod tests {
         assert!((scene.environment.grid_spacing - 2.5).abs() < 1e-5);
         history.undo(&mut scene).unwrap();
         assert!(scene.environment.show_grid);
+
+        // B2: viewport_set_background (modes, studio presets, sky presets, custom colors, reset, undo)
+        assert!(execute_tool_call(
+            "viewport_set_background",
+            &json!({ "mode": "invalid_mode" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+        assert!(execute_tool_call(
+            "viewport_set_background",
+            &json!({ "sky_preset": "midnight" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+        assert!(execute_tool_call(
+            "viewport_set_background",
+            &json!({ "sky_sun_glow": 5.0 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+
+        for (name, expected) in [
+            ("morning", tessel_core::SkyPreset::Morning),
+            ("daylight", tessel_core::SkyPreset::Daylight),
+            ("afternoon", tessel_core::SkyPreset::Afternoon),
+            ("sunset", tessel_core::SkyPreset::Sunset),
+            ("night", tessel_core::SkyPreset::Night),
+            ("custom", tessel_core::SkyPreset::Custom),
+        ] {
+            let res = execute_tool_call(
+                "viewport_set_background",
+                &json!({ "sky_preset": name }),
+                &mut scene,
+                &mut history,
+                &export_dir,
+            )
+            .expect("viewport_set_background sky_preset");
+            assert_eq!(res["ok"], json!(true));
+            assert_eq!(
+                scene.environment.background_mode,
+                tessel_core::ViewportBackgroundMode::Sky
+            );
+            assert_eq!(scene.environment.sky_preset, expected);
+        }
+
+        // Custom sky colors switch sky_preset to Custom and preserve sun glow
+        let custom_sky = execute_tool_call(
+            "viewport_set_background",
+            &json!({
+                "mode": "sky",
+                "sky_horizon_color": [0.8, 0.5, 0.3],
+                "sky_zenith_color": [0.1, 0.2, 0.5],
+                "sky_sun_glow": 1.25
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("viewport_set_background custom sky");
+        assert_eq!(custom_sky["sky_preset"], json!("custom"));
+        assert_eq!(scene.environment.sky_horizon_color, [0.8, 0.5, 0.3]);
+        assert_eq!(scene.environment.sky_zenith_color, [0.1, 0.2, 0.5]);
+        assert!((scene.environment.sky_sun_glow - 1.25).abs() < 1e-5);
+
+        // Gradient + slate preset + custom secondary_color + undo
+        let grad_res = execute_tool_call(
+            "viewport_set_background",
+            &json!({
+                "mode": "gradient",
+                "preset": "slate",
+                "secondary_color": [0.25, 0.3, 0.4]
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("viewport_set_background gradient");
+        assert_eq!(grad_res["background_mode"], json!("gradient"));
+        assert_eq!(scene.environment.background_color, [0.11, 0.13, 0.17]);
+        assert_eq!(
+            scene.environment.background_secondary_color,
+            [0.25, 0.3, 0.4]
+        );
+        history.undo(&mut scene).unwrap();
+        assert_eq!(
+            scene.environment.background_mode,
+            tessel_core::ViewportBackgroundMode::Sky
+        );
+
+        // Applying a studio preset while in Sky mode without explicit mode/sky_preset switches to Solid
+        // and resets stale sky_preset (F-01 regression).
+        execute_tool_call(
+            "viewport_set_background",
+            &json!({ "preset": "washi_paper" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("viewport_set_background preset from sky");
+        assert_eq!(
+            scene.environment.background_mode,
+            tessel_core::ViewportBackgroundMode::Solid
+        );
+        assert_eq!(
+            scene.environment.sky_preset,
+            tessel_core::SkyPreset::Daylight
+        );
+        history.undo(&mut scene).unwrap();
+
+        // Reset restores background fields without clobbering grid settings
+        execute_tool_call(
+            "viewport_set_grid",
+            &json!({ "show_grid": false }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        execute_tool_call(
+            "viewport_set_background",
+            &json!({ "reset": true }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        assert_eq!(
+            scene.environment.background_mode,
+            tessel_core::ViewportBackgroundMode::Solid
+        );
+        assert!(!scene.environment.show_grid);
+        history.undo(&mut scene).unwrap();
+        history.undo(&mut scene).unwrap();
+
+        // B2: scene_set_environment extended fields (background_mode, background_secondary_color, sky_preset, sky_sun_glow)
+        let ext_env = execute_tool_call(
+            "scene_set_environment",
+            &json!({
+                "background_mode": "checkerboard",
+                "background_color": [0.1, 0.1, 0.1],
+                "background_secondary_color": [0.2, 0.2, 0.2],
+                "sky_sun_glow": 0.9
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("scene_set_environment extended");
+        assert_eq!(ext_env["ok"], json!(true));
+        assert_eq!(
+            scene.environment.background_mode,
+            tessel_core::ViewportBackgroundMode::Checkerboard
+        );
+        assert_eq!(
+            scene.environment.background_secondary_color,
+            [0.2, 0.2, 0.2]
+        );
+        assert!((scene.environment.sky_sun_glow - 0.9).abs() < 1e-5);
+        history.undo(&mut scene).unwrap();
 
         // S3: extended scene_set_lighting (direction + intensities in 1 atomic undo step)
         assert!(execute_tool_call(

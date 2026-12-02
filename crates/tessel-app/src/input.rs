@@ -3,32 +3,70 @@ use tessel_render::{OrbitCamera, PixelCamera2D};
 
 const FRAME_STEP_SECS: f32 = 1.0 / 24.0;
 
-pub fn step_character_frame(scene: &mut SceneState, delta_frames: i32) -> bool {
-    let Some(rig) = scene.character_rig.as_mut() else {
+pub fn step_character_frame(
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+    delta_frames: i32,
+) -> bool {
+    let Some((cur_time, duration)) = scene.character_rig.as_ref().map(|rig| {
+        let dur = rig
+            .animations
+            .get(rig.active_animation)
+            .map(|c| c.duration_secs.max(0.05))
+            .unwrap_or(1.0);
+        (rig.playback_time, dur)
+    }) else {
         return false;
     };
-    let duration = rig
-        .animations
-        .get(rig.active_animation)
-        .map(|c| c.duration_secs.max(0.05))
-        .unwrap_or(1.0);
-    rig.playing = false;
-    let next = (rig.playback_time + delta_frames as f32 * FRAME_STEP_SECS).rem_euclid(duration);
-    rig.playback_time = next;
-    rig.apply_active_animation();
-    scene.mark_modified();
-    true
+    let next = (cur_time + delta_frames as f32 * FRAME_STEP_SECS).rem_euclid(duration);
+    history
+        .execute(
+            scene,
+            Command::SetAnimationPlaybackTime {
+                clip_index: None,
+                time_secs: next,
+                playing: Some(false),
+            },
+        )
+        .is_ok()
 }
 
-pub fn rewind_character(scene: &mut SceneState) -> bool {
-    let Some(rig) = scene.character_rig.as_mut() else {
+pub fn rewind_character(scene: &mut SceneState, history: &mut HistoryStack) -> bool {
+    if scene.character_rig.is_none() {
+        return false;
+    }
+    history
+        .execute(
+            scene,
+            Command::SetAnimationPlaybackTime {
+                clip_index: None,
+                time_secs: 0.0,
+                playing: Some(false),
+            },
+        )
+        .is_ok()
+}
+
+pub fn toggle_character_playback(scene: &mut SceneState, history: &mut HistoryStack) -> bool {
+    let Some((cur_time, next_playing)) = scene.character_rig.as_ref().and_then(|rig| {
+        if rig.animations.is_empty() {
+            None
+        } else {
+            Some((rig.playback_time, !rig.playing))
+        }
+    }) else {
         return false;
     };
-    rig.playing = false;
-    rig.playback_time = 0.0;
-    rig.apply_active_animation();
-    scene.mark_modified();
-    true
+    history
+        .execute(
+            scene,
+            Command::SetAnimationPlaybackTime {
+                clip_index: None,
+                time_secs: cur_time,
+                playing: Some(next_playing),
+            },
+        )
+        .is_ok()
 }
 
 pub fn step_pixel_frame(scene: &mut SceneState, history: &mut HistoryStack, delta: isize) -> bool {
@@ -223,18 +261,14 @@ pub fn handle_global_shortcuts(
     match scene.active_mode {
         AppMode::Character => {
             if play_toggle {
-                if let Some(rig) = scene.character_rig.as_mut() {
-                    if !rig.animations.is_empty() {
-                        rig.playing = !rig.playing;
-                    }
-                }
+                toggle_character_playback(scene, history);
             }
             if step_prev {
-                step_character_frame(scene, -1);
+                step_character_frame(scene, history, -1);
             } else if step_next {
-                step_character_frame(scene, 1);
+                step_character_frame(scene, history, 1);
             } else if rewind_home {
-                rewind_character(scene);
+                rewind_character(scene, history);
             }
         }
         AppMode::Pixel => {
@@ -278,16 +312,14 @@ pub fn handle_global_shortcuts(
                 .is_some_and(|r| !r.animations.is_empty());
             if has_clips {
                 if play_toggle {
-                    if let Some(rig) = scene.character_rig.as_mut() {
-                        rig.playing = !rig.playing;
-                    }
+                    toggle_character_playback(scene, history);
                 }
                 if step_prev {
-                    step_character_frame(scene, -1);
+                    step_character_frame(scene, history, -1);
                 } else if step_next {
-                    step_character_frame(scene, 1);
+                    step_character_frame(scene, history, 1);
                 } else if rewind_home {
-                    rewind_character(scene);
+                    rewind_character(scene, history);
                 }
             }
         }
@@ -308,16 +340,32 @@ mod tests {
             .execute(&mut scene, Command::ApplyHumanoidRig)
             .unwrap();
 
-        assert!(step_character_frame(&mut scene, 1));
+        let undo_before = history.undo_len();
+        assert!(step_character_frame(&mut scene, &mut history, 1));
+        assert_eq!(history.undo_len(), undo_before + 1);
         let t1 = scene.character_rig.as_ref().unwrap().playback_time;
         assert!((t1 - FRAME_STEP_SECS).abs() < 1e-4);
 
-        assert!(rewind_character(&mut scene));
+        assert!(rewind_character(&mut scene, &mut history));
+        assert_eq!(history.undo_len(), undo_before + 2);
+        assert!((scene.character_rig.as_ref().unwrap().playback_time - 0.0).abs() < 1e-6);
+
+        // Undo rewind restores stepped playback_time via Command Bus.
+        history.undo(&mut scene).unwrap();
+        assert!((scene.character_rig.as_ref().unwrap().playback_time - t1).abs() < 1e-6);
+        history.redo(&mut scene).unwrap();
         assert!((scene.character_rig.as_ref().unwrap().playback_time - 0.0).abs() < 1e-6);
 
         // Stepping backwards from 0.0 wraps near duration
-        assert!(step_character_frame(&mut scene, -1));
+        assert!(step_character_frame(&mut scene, &mut history, -1));
         assert!(scene.character_rig.as_ref().unwrap().playback_time > 0.5);
+
+        // Play/pause toggle goes through Command Bus and is undoable
+        assert!(!scene.character_rig.as_ref().unwrap().playing);
+        assert!(toggle_character_playback(&mut scene, &mut history));
+        assert!(scene.character_rig.as_ref().unwrap().playing);
+        history.undo(&mut scene).unwrap();
+        assert!(!scene.character_rig.as_ref().unwrap().playing);
     }
 
     #[test]

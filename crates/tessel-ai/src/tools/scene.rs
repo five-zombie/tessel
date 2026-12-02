@@ -288,14 +288,18 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "scene_set_environment",
-            "description": "Configure viewport background color (or preset dark_studio/neutral_gray/washi_paper), glass sky reflection horizon/zenith colors, and studio ground shadow settings (undoable).",
+            "description": "Configure viewport background mode/colors (or preset dark_studio/slate/neutral_gray/washi_paper), procedural sky preset/horizon/zenith/sun glow, and studio ground shadow settings (undoable).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "preset": { "type": "string", "enum": ["dark_studio", "neutral_gray", "washi_paper"] },
+                    "preset": { "type": "string", "enum": ["dark_studio", "slate", "neutral_gray", "washi_paper"] },
+                    "background_mode": { "type": "string", "enum": ["solid", "gradient", "checkerboard", "sky"] },
                     "background_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3 },
+                    "background_secondary_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3 },
+                    "sky_preset": { "type": "string", "enum": ["morning", "daylight", "afternoon", "sunset", "night", "custom"] },
                     "sky_horizon_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3 },
                     "sky_zenith_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3 },
+                    "sky_sun_glow": { "type": "number", "minimum": 0.0, "maximum": 2.0, "description": "Procedural sky sun disc & atmospheric glow intensity (0.0..=2.0, default 0.35)" },
                     "show_ground_shadow": { "type": "boolean" },
                     "ground_shadow_opacity": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
                     "pedestal_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3 },
@@ -303,6 +307,24 @@ pub(super) fn scene_tools() -> Vec<Value> {
                     "shadow_bias": { "type": "number", "minimum": 0.0, "maximum": 0.02, "description": "Additional directional shadow depth bias to prevent shadow acne (default 0.0005)" },
                     "shadow_normal_bias": { "type": "number", "minimum": 0.0, "maximum": 4.0, "description": "Normal-offset shadow bias multiplier to prevent peter-panning (default 1.0)" },
                     "reset": { "type": "boolean", "description": "Reset all environment settings to Dark Studio defaults before applying overrides" }
+                }
+            }
+        }),
+        json!({
+            "name": "viewport_set_background",
+            "description": "Configure viewport background mode (solid/gradient/checkerboard/sky), studio or time-of-day sky presets (morning/daylight/afternoon/sunset/night/custom), primary/secondary colors, sky horizon/zenith colors, and sun glow intensity (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["solid", "gradient", "checkerboard", "sky"] },
+                    "preset": { "type": "string", "enum": ["dark_studio", "slate", "neutral_gray", "washi_paper"] },
+                    "sky_preset": { "type": "string", "enum": ["morning", "daylight", "afternoon", "sunset", "night", "custom"] },
+                    "color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3, "description": "Primary background sRGB color [r, g, b] (0.0..=1.0)" },
+                    "secondary_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3, "description": "Secondary background sRGB color [r, g, b] for gradient top or checkerboard alt (0.0..=1.0)" },
+                    "sky_horizon_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3 },
+                    "sky_zenith_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3 },
+                    "sky_sun_glow": { "type": "number", "minimum": 0.0, "maximum": 2.0, "description": "Procedural sky sun disc & atmospheric glow intensity (0.0..=2.0, default 0.35)" },
+                    "reset": { "type": "boolean", "description": "Reset viewport background fields to Dark Studio defaults before applying overrides" }
                 }
             }
         }),

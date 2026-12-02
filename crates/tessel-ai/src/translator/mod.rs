@@ -147,6 +147,7 @@ pub fn execute_tool_call_with_context(
         || name.starts_with("history_")
         || name == "viewport_set_shading_mode"
         || name == "viewport_set_grid"
+        || name == "viewport_set_background"
         || name == "set_node_transform"
         || name == "camera_list_bookmarks"
     {

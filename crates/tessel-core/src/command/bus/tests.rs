@@ -1580,3 +1580,69 @@ fn clear_scene_and_apply_rig_templates_clear_and_restore_selected_bone() {
     assert!(scene.character_rig.is_some());
     assert_eq!(scene.selected_bone, Some(biped_bone));
 }
+
+#[test]
+fn set_animation_playback_time_undo_redo_and_ephemeral_tick() {
+    let mut scene = SceneState::default();
+    let mut history = crate::HistoryStack::default();
+    history.execute(&mut scene, Command::ApplyBipedRig).unwrap();
+
+    // Manually pose bone 0 without keyframing to confirm Undo restores exact unkeyed pose_local.
+    let bone_id = scene.character_rig.as_ref().unwrap().bones[0].id;
+    let manual_rot = Quat::from_rotation_y(0.65);
+    history
+        .execute(
+            &mut scene,
+            Command::SetBoneRotation {
+                bone_id,
+                rotation: manual_rot,
+            },
+        )
+        .unwrap();
+    let pose_before = scene.character_rig.as_ref().unwrap().bones[0].pose_local;
+
+    history
+        .execute(
+            &mut scene,
+            Command::SetAnimationPlaybackTime {
+                clip_index: None,
+                time_secs: 0.4,
+                playing: Some(true),
+            },
+        )
+        .unwrap();
+    {
+        let rig = scene.character_rig.as_ref().unwrap();
+        assert!((rig.playback_time - 0.4).abs() < 1e-6);
+        assert!(rig.playing);
+    }
+
+    // Ephemeral playback tick advances playback_time and marks viewport dirty without bumping revision.
+    let rev_before = scene.revision;
+    scene.dirty_viewport = false;
+    assert!(scene.advance_animation_playback(0.1));
+    assert_eq!(scene.revision, rev_before);
+    assert!(scene.dirty_viewport);
+    assert!((scene.character_rig.as_ref().unwrap().playback_time - 0.5).abs() < 1e-5);
+
+    // Reject negative or non-finite dt cleanly.
+    assert!(!scene.advance_animation_playback(-0.1));
+    assert!(!scene.advance_animation_playback(f32::NAN));
+
+    // Undo restores exact pre-command playback_time, playing=false, and unkeyed bone pose_local.
+    history.undo(&mut scene).unwrap();
+    {
+        let rig = scene.character_rig.as_ref().unwrap();
+        assert!((rig.playback_time - 0.0).abs() < 1e-6);
+        assert!(!rig.playing);
+        assert_eq!(rig.bones[0].pose_local, pose_before);
+    }
+
+    // Redo reapplies 0.4s and playing=true.
+    history.redo(&mut scene).unwrap();
+    {
+        let rig = scene.character_rig.as_ref().unwrap();
+        assert!((rig.playback_time - 0.4).abs() < 1e-6);
+        assert!(rig.playing);
+    }
+}

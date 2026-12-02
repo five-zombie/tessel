@@ -381,6 +381,7 @@ pub fn redo_history(ctx: &egui::Context, history: &mut HistoryStack, scene: &mut
 #[derive(Clone, Default)]
 struct PendingDebounceEntry {
     restore: Option<Command>,
+    restore_delta: Option<tessel_core::UndoDelta>,
     latest: Option<Command>,
 }
 
@@ -399,6 +400,10 @@ pub fn flush_debounced_commands(
         if let Some(entry) = ctx.data_mut(|d| d.remove_temp::<PendingDebounceEntry>(id)) {
             if let Some(prev) = entry.restore {
                 if let Err(err) = prev.apply(scene) {
+                    push_ui_error(ctx, err);
+                }
+            } else if let Some(delta) = entry.restore_delta {
+                if let Err(err) = delta.revert(scene) {
                     push_ui_error(ctx, err);
                 }
             }
@@ -454,15 +459,28 @@ pub fn commit_debounced_command(
 
     if changed && dragging {
         let existing = ctx.data(|d| d.get_temp::<PendingDebounceEntry>(id));
-        let restore = match existing {
-            Some(entry) => entry.restore,
-            None => restore_cmd(scene),
+        let (restore, existing_delta) = match existing {
+            Some(entry) => (entry.restore, entry.restore_delta),
+            None => (restore_cmd(scene), None),
+        };
+        let applied_delta = match new_cmd.apply(scene) {
+            Ok(d) => Some(d),
+            Err(err) => {
+                push_ui_error(ctx, err);
+                return;
+            }
+        };
+        let restore_delta = if restore.is_some() {
+            None
+        } else {
+            existing_delta.or(applied_delta)
         };
         ctx.data_mut(|d| {
             d.insert_temp(
                 id,
                 PendingDebounceEntry {
                     restore,
+                    restore_delta,
                     latest: Some(new_cmd.clone()),
                 },
             );
@@ -472,9 +490,6 @@ pub fn commit_debounced_command(
                 d.insert_temp(list_id, list);
             }
         });
-        if let Err(err) = new_cmd.apply(scene) {
-            push_ui_error(ctx, err);
-        }
         return;
     }
 
@@ -482,13 +497,15 @@ pub fn commit_debounced_command(
         let drag_entry = ctx.data_mut(|d| d.remove_temp::<PendingDebounceEntry>(id));
         untrack(ctx, id);
         let had_drag_change = drag_entry.is_some();
-        if let Some(PendingDebounceEntry {
-            restore: Some(prev),
-            ..
-        }) = drag_entry
-        {
-            if let Err(err) = prev.apply(scene) {
-                push_ui_error(ctx, err);
+        if let Some(entry) = drag_entry {
+            if let Some(prev) = entry.restore {
+                if let Err(err) = prev.apply(scene) {
+                    push_ui_error(ctx, err);
+                }
+            } else if let Some(delta) = entry.restore_delta {
+                if let Err(err) = delta.revert(scene) {
+                    push_ui_error(ctx, err);
+                }
             }
         }
         if had_drag_change || changed {
@@ -500,13 +517,15 @@ pub fn commit_debounced_command(
     if changed {
         let drag_entry = ctx.data_mut(|d| d.remove_temp::<PendingDebounceEntry>(id));
         untrack(ctx, id);
-        if let Some(PendingDebounceEntry {
-            restore: Some(prev),
-            ..
-        }) = drag_entry
-        {
-            if let Err(err) = prev.apply(scene) {
-                push_ui_error(ctx, err);
+        if let Some(entry) = drag_entry {
+            if let Some(prev) = entry.restore {
+                if let Err(err) = prev.apply(scene) {
+                    push_ui_error(ctx, err);
+                }
+            } else if let Some(delta) = entry.restore_delta {
+                if let Err(err) = delta.revert(scene) {
+                    push_ui_error(ctx, err);
+                }
             }
         }
         exec_history(ctx, history, scene, new_cmd);

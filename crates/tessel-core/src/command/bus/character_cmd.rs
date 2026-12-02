@@ -1175,22 +1175,36 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             if !time_secs.is_finite() || *time_secs < 0.0 {
                 return Err(CoreError::OutOfBounds);
             }
-            let prev = scene.character_rig.clone();
             let rig = scene
                 .character_rig
                 .as_mut()
                 .ok_or(CoreError::CharacterRigNotFound)?;
             if let Some(idx) = *clip_index {
                 if idx >= rig.animations.len() {
-                    scene.character_rig = prev;
                     return Err(CoreError::OutOfBounds);
                 }
+            }
+            let delta = UndoDelta::RestoreAnimationPlayback {
+                previous_active_animation: rig.active_animation,
+                previous_playback_time: rig.playback_time,
+                previous_playing: rig.playing,
+                previous_bone_poses: rig.bones.iter().map(|b| (b.id, b.pose_local)).collect(),
+                previous_morph_weights: rig.morph_weights.clone(),
+                previous_node_visibility: rig.node_visibility.clone(),
+                previous_node_parent_overrides: rig.node_parent_overrides.clone(),
+                previous_node_transform_overrides: rig.node_transform_overrides.clone(),
+            };
+            if let Some(idx) = *clip_index {
                 rig.active_animation = idx;
             }
             rig.playback_time = *time_secs;
-            rig.playing = playing.unwrap_or(false);
+            rig.playing = if rig.animations.is_empty() {
+                false
+            } else {
+                playing.unwrap_or(false)
+            };
             rig.apply_active_animation();
-            UndoDelta::RestoreCharacterRig(prev)
+            delta
         }
         Command::CreateBoneGrid { spec, bind_node } => {
             let previous = scene.character_rig.clone();
