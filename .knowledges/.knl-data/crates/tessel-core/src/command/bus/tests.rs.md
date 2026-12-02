@@ -14,3 +14,4 @@
 - `audit_regressions_dirty_tracker_uid_tiles_depth_join_cap_and_mesh_version` (function, line 1308) calls 15 linked, 51 skipped (local-receiver 47, external-callee 4)
 - `add_pixel_layer_succeeds_at_128_frames` (function, line 1512) calls 3 linked, 9 skipped (local-receiver 9)
 - `clear_scene_and_apply_rig_templates_clear_and_restore_selected_bone` (function, line 1553) calls 2 linked, 17 skipped (local-receiver 16, external-callee 1)
+- `set_animation_playback_time_undo_redo_and_ephemeral_tick` (function, line 1585) calls 2 linked, 22 skipped (local-receiver 21, external-callee 1)
