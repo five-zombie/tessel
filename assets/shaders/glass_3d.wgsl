@@ -140,8 +140,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
         let spec_pow = mix(256.0, 16.0, roughness * roughness);
         let spec_strength = mix(1.35, 0.25, roughness);
         let sun_spec = key_tint * key_intensity * pow(max(dot(n, half_vec), 0.0), spec_pow) * spec_strength * shadow_vis;
+        let multi_glass = eval_multi_lights_glass(in.world_pos, n, view_dir, base_color, metallic, roughness, transmission);
 
-        lit = mix(body, sky_refl + base_color * 0.15, fresnel) + sun_spec + emissive_rgb;
+        lit = mix(body, sky_refl + base_color * 0.15, fresnel) + sun_spec + multi_glass + emissive_rgb;
     }
 
     // Forward Distance & Height Fog (matching mesh_3d.wgsl, 4x MSAA safe)

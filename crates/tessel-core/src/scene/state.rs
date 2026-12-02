@@ -828,6 +828,8 @@ pub struct PrefabSubtreeNode {
     pub collision_hull: Option<crate::mesh::CollisionHull>,
     #[serde(default)]
     pub mesh_instances: Option<Vec<Transform>>,
+    #[serde(default)]
+    pub scene_light: Option<super::light::SceneLight>,
 }
 
 /// Maximum character length allowed for a `SceneNode` name.
@@ -921,6 +923,8 @@ pub struct SceneState {
     pub pixel_canvases: BTreeMap<NodeId, PixelCanvas>,
     pub voxel_volumes: BTreeMap<NodeId, VoxelVolume>,
     pub lowpoly_meshes: BTreeMap<NodeId, LowPolyMesh>,
+    #[serde(default)]
+    pub scene_lights: BTreeMap<NodeId, super::light::SceneLight>,
     pub character_rig: Option<CharacterRig>,
     pub selected_node: Option<NodeId>,
     pub selected_face: Option<FaceId>,
@@ -1033,6 +1037,7 @@ impl SceneState {
             pixel_canvases: BTreeMap::new(),
             voxel_volumes: BTreeMap::new(),
             lowpoly_meshes: BTreeMap::new(),
+            scene_lights: BTreeMap::new(),
             character_rig: None,
             selected_node: None,
             selected_face: None,
@@ -1205,6 +1210,9 @@ impl SceneState {
         {
             return true;
         }
+        if !self.scene_lights.is_empty() {
+            return true;
+        }
         false
     }
 
@@ -1367,7 +1375,7 @@ impl SceneState {
                 }
                 any.then_some((wmin, wmax))
             }
-            NodeKind::PixelCanvas | NodeKind::RigRoot => None,
+            NodeKind::PixelCanvas | NodeKind::RigRoot | NodeKind::Light => None,
         }
     }
 

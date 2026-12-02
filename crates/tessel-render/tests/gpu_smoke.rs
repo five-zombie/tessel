@@ -2037,3 +2037,280 @@ fn smoke_c1a_ibl_and_hemisphere_lighting_3d() {
         "unexpected wgpu validation error on C1a IBL/Hemisphere smoke test: {validation_err:?}"
     );
 }
+
+#[test]
+fn smoke_c1b_multi_light_point_spot_rim_3d() {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 64, 64);
+    let mut scene = SceneState::new();
+    scene.active_mode = AppMode::LowPoly;
+    scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Solid;
+    scene.environment.background_color = [0.0, 0.0, 0.0];
+    scene.environment.show_grid = false;
+    scene.environment.show_ground_shadow = false;
+    scene.environment.ibl_enabled = false;
+    scene.environment.hemisphere_intensity = 0.0;
+    scene.lighting.key_intensity = 0.0;
+    scene.lighting.fill_intensity = 0.0;
+    scene.lighting.rim_intensity = 0.0;
+    scene.lighting.ambient_intensity = 0.0;
+    scene.post_process.aces_enabled = false;
+    scene.post_process.exposure = 1.0;
+
+    let white_idx = PaletteIndex::new(1).unwrap();
+    scene.palette.set(
+        white_idx,
+        tessel_core::PaletteEntry {
+            name: "White".into(),
+            color: tessel_core::Rgba8::rgba(240, 240, 240, 255),
+            roughness: 0.75,
+            metallic: 0.0,
+            emissive: 0.0,
+            transmission: 0.0,
+            ior: 1.5,
+        },
+    );
+    tessel_core::Command::CreatePrimitiveMesh {
+        name: "MultiLightSphere".into(),
+        kind: tessel_core::PrimitiveKind::Sphere,
+        size: 1.8,
+        material: white_idx,
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let sphere_id = scene.selected_node.unwrap();
+    tessel_core::Command::SetMeshSmoothShading {
+        node_id: sphere_id,
+        smooth: true,
+    }
+    .apply(&mut scene)
+    .unwrap();
+
+    let mut cam = OrbitCamera::new();
+    cam.target = glam::Vec3::new(0.0, 0.9, 0.0);
+    cam.distance = 2.6;
+    cam.yaw = 0.0;
+    cam.pitch = 0.0;
+    let cam_2d = PixelCamera2D::new();
+
+    let render_frame = |vp: &mut ViewportRenderer, sc: &SceneState, c: &OrbitCamera| -> Vec<u8> {
+        vp.sync_scene(&device, &queue, sc, None, None);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("tessel-smoke-c1b"),
+        });
+        vp.render(&queue, &mut enc, sc, c, &cam_2d, 1.0, true);
+        queue.submit(Some(enc.finish()));
+        let (_, _, rgba) = vp
+            .capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+            .expect("C1b readback must succeed");
+        rgba
+    };
+
+    let sample_avg_rgb = |rgba: &[u8],
+                          x_range: std::ops::Range<usize>,
+                          y_range: std::ops::Range<usize>|
+     -> [f32; 3] {
+        let mut sum = [0.0f32; 3];
+        let mut count = 0.0f32;
+        for y in y_range {
+            for x in x_range.clone() {
+                let off = (y * 64 + x) * 4;
+                sum[0] += f32::from(rgba[off]);
+                sum[1] += f32::from(rgba[off + 1]);
+                sum[2] += f32::from(rgba[off + 2]);
+                count += 1.0;
+            }
+        }
+        [sum[0] / count, sum[1] / count, sum[2] / count]
+    };
+
+    // 0. Baseline with zero lights must be dark.
+    let dark_rgba = render_frame(&mut viewport, &scene, &cam);
+    let dark_avg = sample_avg_rgb(&dark_rgba, 22..42, 22..42);
+    assert!(
+        dark_avg[0] + dark_avg[1] + dark_avg[2] < 5.0,
+        "dark baseline should be black (got {dark_avg:?})"
+    );
+
+    // 1. Red Point light in front of sphere illuminates it red; moving beyond range drops back to dark.
+    tessel_core::Command::AddLightNode {
+        name: "RedPoint".into(),
+        light: tessel_core::SceneLight {
+            kind: tessel_core::SceneLightKind::Point,
+            color: [1.0, 0.1, 0.1],
+            intensity: 6.0,
+            range: 5.0,
+            ..tessel_core::SceneLight::default()
+        },
+        transform: tessel_core::Transform {
+            translation: glam::Vec3::new(0.0, 0.9, 2.2),
+            ..tessel_core::Transform::default()
+        },
+        parent: None,
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let light_id = scene.selected_node.unwrap();
+    let point_near = render_frame(&mut viewport, &scene, &cam);
+    let point_near_avg = sample_avg_rgb(&point_near, 22..42, 22..42);
+    assert!(
+        point_near_avg[0] > 90.0 && point_near_avg[0] > point_near_avg[1] + 50.0,
+        "red point light must brightly illuminate sphere in red (got {point_near_avg:?})"
+    );
+
+    let renders_before_move = viewport.viewport_render_count();
+    scene.preview_node_transform(
+        light_id,
+        tessel_core::Transform {
+            translation: glam::Vec3::new(0.0, 0.9, 12.0),
+            ..tessel_core::Transform::default()
+        },
+    );
+    let point_far = render_frame(&mut viewport, &scene, &cam);
+    assert!(
+        viewport.viewport_render_count() > renders_before_move,
+        "ephemeral light transform preview must invalidate ViewportFrameCacheKey"
+    );
+    let point_far_avg = sample_avg_rgb(&point_far, 22..42, 22..42);
+    assert!(
+        point_far_avg[0] < 5.0,
+        "point light beyond range must attenuate to zero (got {point_far_avg:?})"
+    );
+
+    // 2. Green Spot light aimed at sphere lights it strongly; aimed away drops back to dark.
+    let aim_at_sphere = tessel_core::quat_from_light_direction(glam::Vec3::NEG_Z).unwrap();
+    tessel_core::Command::SetNodeTransform {
+        node_id: light_id,
+        transform: tessel_core::Transform {
+            translation: glam::Vec3::new(0.0, 0.9, 2.5),
+            rotation: aim_at_sphere,
+            scale: glam::Vec3::ONE,
+        },
+    }
+    .apply(&mut scene)
+    .unwrap();
+    tessel_core::Command::UpdateLightNode {
+        node_id: light_id,
+        light: tessel_core::SceneLight {
+            kind: tessel_core::SceneLightKind::Spot,
+            color: [0.1, 1.0, 0.1],
+            intensity: 8.0,
+            range: 8.0,
+            inner_cone_deg: 15.0,
+            outer_cone_deg: 30.0,
+            enabled: true,
+        },
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let spot_aimed = render_frame(&mut viewport, &scene, &cam);
+    let spot_aimed_avg = sample_avg_rgb(&spot_aimed, 22..42, 22..42);
+    assert!(
+        spot_aimed_avg[1] > 90.0 && spot_aimed_avg[1] > spot_aimed_avg[0] + 50.0,
+        "green spot light aimed at sphere must illuminate it in green (got {spot_aimed_avg:?})"
+    );
+
+    let aim_away = tessel_core::quat_from_light_direction(glam::Vec3::Z).unwrap();
+    tessel_core::Command::SetNodeTransform {
+        node_id: light_id,
+        transform: tessel_core::Transform {
+            translation: glam::Vec3::new(0.0, 0.9, 2.5),
+            rotation: aim_away,
+            scale: glam::Vec3::ONE,
+        },
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let spot_away = render_frame(&mut viewport, &scene, &cam);
+    let spot_away_avg = sample_avg_rgb(&spot_away, 22..42, 22..42);
+    assert!(
+        spot_away_avg[1] < 5.0,
+        "spot light aimed away must drop to zero outside cone (got {spot_away_avg:?})"
+    );
+
+    // 3. Blue Rim light illuminates grazing silhouette edges stronger than the front center.
+    let rim_rot = tessel_core::quat_from_light_direction(glam::Vec3::new(-1.0, 0.0, 0.0)).unwrap();
+    tessel_core::Command::SetNodeTransform {
+        node_id: light_id,
+        transform: tessel_core::Transform {
+            translation: glam::Vec3::new(3.0, 0.9, 0.0),
+            rotation: rim_rot,
+            scale: glam::Vec3::ONE,
+        },
+    }
+    .apply(&mut scene)
+    .unwrap();
+    tessel_core::Command::UpdateLightNode {
+        node_id: light_id,
+        light: tessel_core::SceneLight {
+            kind: tessel_core::SceneLightKind::Rim,
+            color: [0.1, 0.35, 1.0],
+            intensity: 4.0,
+            enabled: true,
+            ..tessel_core::SceneLight::default()
+        },
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let rim_on = render_frame(&mut viewport, &scene, &cam);
+    let center_blue = sample_avg_rgb(&rim_on, 28..36, 28..36)[2];
+    let right_edge_blue = sample_avg_rgb(&rim_on, 46..52, 26..38)[2];
+    assert!(
+        right_edge_blue > center_blue + 25.0,
+        "rim light from +X must highlight right grazing edge brighter than center (edge={right_edge_blue:.1}, center={center_blue:.1})"
+    );
+
+    // 4. Glass material (`glass_3d.wgsl`) with Point light renders cleanly and reflects local light.
+    tessel_core::Command::SetMeshMaterial {
+        node_id: sphere_id,
+        material: tessel_core::MeshMaterial {
+            metallic: 0.0,
+            roughness: 0.12,
+            transmission: 0.85,
+            ior: 1.5,
+            ..Default::default()
+        },
+    }
+    .apply(&mut scene)
+    .unwrap();
+    tessel_core::Command::SetNodeTransform {
+        node_id: light_id,
+        transform: tessel_core::Transform {
+            translation: glam::Vec3::new(0.0, 0.9, 2.2),
+            ..tessel_core::Transform::default()
+        },
+    }
+    .apply(&mut scene)
+    .unwrap();
+    tessel_core::Command::UpdateLightNode {
+        node_id: light_id,
+        light: tessel_core::SceneLight {
+            kind: tessel_core::SceneLightKind::Point,
+            color: [1.0, 0.85, 0.4],
+            intensity: 8.0,
+            range: 6.0,
+            enabled: true,
+            ..tessel_core::SceneLight::default()
+        },
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let glass_lit = render_frame(&mut viewport, &scene, &cam);
+    let glass_avg = sample_avg_rgb(&glass_lit, 24..40, 24..40);
+    assert!(
+        glass_avg[0] > 20.0,
+        "glass sphere must catch local point light highlight (got {glass_avg:?})"
+    );
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on C1b multi-light smoke test: {validation_err:?}"
+    );
+}

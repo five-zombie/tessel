@@ -29,17 +29,30 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             kind,
             transform,
         } => {
+            validate_transform_finite(transform)?;
+            if *kind == NodeKind::Light
+                && scene.scene_lights.len() >= crate::scene::MAX_SCENE_LIGHT_NODES
+            {
+                return Err(CoreError::OutOfBounds);
+            }
             let maybe_canvas = if *kind == NodeKind::PixelCanvas {
                 Some(PixelCanvas::new(32, 32)?)
             } else {
                 None
             };
+            let mut sanitized_transform = *transform;
+            sanitized_transform.rotation =
+                crate::character::safe_quat_normalize(sanitized_transform.rotation);
             let (id, previous_selection) =
-                insert_validated_scene_node(scene, name, *kind, None, *transform)?;
+                insert_validated_scene_node(scene, name, *kind, None, sanitized_transform)?;
             if let Some(canvas) = maybe_canvas {
                 scene.pixel_canvases.insert(id, canvas);
             } else if *kind == NodeKind::VoxelVolume {
                 scene.voxel_volumes.insert(id, VoxelVolume::new());
+            } else if *kind == NodeKind::Light {
+                scene
+                    .scene_lights
+                    .insert(id, crate::scene::SceneLight::default());
             }
             UndoDelta::RemoveNode {
                 id,
@@ -55,6 +68,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             let previous_collision_hull = scene.collision_hulls.remove(id);
             let previous_mesh_instances = scene.mesh_instances.remove(id);
             let previous_material_override = scene.node_material_overrides.remove(id);
+            let previous_light = scene.scene_lights.remove(id);
             let previous_selection = scene.selected_node;
             let previous_selected_face = scene.selected_face;
             if scene.selected_node == Some(*id) {
@@ -113,6 +127,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 previous_collision_hull,
                 previous_mesh_instances,
                 previous_material_override,
+                previous_light,
             }
         }
         Command::SelectNode(target) => {
@@ -243,6 +258,11 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .get(node_id)
                 .ok_or(CoreError::NodeNotFound(*node_id))?
                 .clone();
+            if source.kind == NodeKind::Light
+                && scene.scene_lights.len() >= crate::scene::MAX_SCENE_LIGHT_NODES
+            {
+                return Err(CoreError::OutOfBounds);
+            }
             let next_name = match name {
                 Some(custom) => crate::scene::validate_node_name(custom)?,
                 None => {
@@ -272,6 +292,9 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             }
             if let Some(canvas) = scene.pixel_canvases.get(node_id).cloned() {
                 scene.pixel_canvases.insert(id, canvas);
+            }
+            if let Some(light) = scene.scene_lights.get(node_id).copied() {
+                scene.scene_lights.insert(id, light);
             }
             if let Some(rig) = scene.character_rig.as_mut() {
                 let inherited: Vec<BoneId> = rig
@@ -526,6 +549,54 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             scene.lighting = validated;
             UndoDelta::RestoreLightingSettings(previous)
         }
+        Command::AddLightNode {
+            name,
+            light,
+            transform,
+            parent,
+        } => {
+            if scene.scene_lights.len() >= crate::scene::MAX_SCENE_LIGHT_NODES {
+                return Err(CoreError::OutOfBounds);
+            }
+            validate_transform_finite(transform)?;
+            let validated_light = light.validated()?;
+            if let Some(pid) = *parent {
+                if !scene.nodes.contains_key(&pid) {
+                    return Err(CoreError::NodeNotFound(pid));
+                }
+                let _ = validate_parent_depth(scene, pid, None)?;
+            }
+            let mut sanitized_transform = *transform;
+            sanitized_transform.rotation =
+                crate::character::safe_quat_normalize(sanitized_transform.rotation);
+            let (id, previous_selection) = insert_validated_scene_node(
+                scene,
+                name,
+                NodeKind::Light,
+                *parent,
+                sanitized_transform,
+            )?;
+            scene.scene_lights.insert(id, validated_light);
+            UndoDelta::RemoveNode {
+                id,
+                previous_selection,
+            }
+        }
+        Command::UpdateLightNode { node_id, light } => {
+            let validated_light = light.validated()?;
+            let Some(existing) = scene.scene_lights.get_mut(node_id) else {
+                if scene.nodes.contains_key(node_id) {
+                    return Err(CoreError::LightNotFound(*node_id));
+                }
+                return Err(CoreError::NodeNotFound(*node_id));
+            };
+            let previous = *existing;
+            *existing = validated_light;
+            UndoDelta::RestoreLightNode {
+                node_id: *node_id,
+                previous,
+            }
+        }
         Command::SetNodeMaterialOverride {
             node_id,
             override_data,
@@ -656,6 +727,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             // Pre-validate all node names, local IDs, parent references, and transforms before mutating.
             let mut local_ids = std::collections::BTreeSet::new();
             let mut parent_map = std::collections::BTreeMap::new();
+            let mut incoming_lights = 0usize;
             for entry in nodes {
                 let _ = crate::scene::validate_node_name(&entry.name)?;
                 if !local_ids.insert(entry.local_id) {
@@ -665,7 +737,21 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 if let Some(ov) = entry.material_override {
                     let _ = ov.validated()?;
                 }
+                if let Some(light) = entry.scene_light {
+                    if entry.kind != NodeKind::Light {
+                        return Err(CoreError::OutOfBounds);
+                    }
+                    let _ = light.validated()?;
+                }
+                if entry.kind == NodeKind::Light {
+                    incoming_lights = incoming_lights.saturating_add(1);
+                }
                 parent_map.insert(entry.local_id, entry.parent_local_id);
+            }
+            if scene.scene_lights.len().saturating_add(incoming_lights)
+                > crate::scene::MAX_SCENE_LIGHT_NODES
+            {
+                return Err(CoreError::OutOfBounds);
             }
             // Verify every parent exists and hierarchy is acyclic & within MAX_NODE_HIERARCHY_DEPTH.
             for &lid in &local_ids {
@@ -754,6 +840,10 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 }
                 if let Some(inst) = &entry.mesh_instances {
                     scene.mesh_instances.insert(new_id, inst.clone());
+                }
+                if entry.kind == NodeKind::Light {
+                    let light = entry.scene_light.unwrap_or_default().validated()?;
+                    scene.scene_lights.insert(new_id, light);
                 }
             }
             scene.selected_node = root_id.or_else(|| inserted_ids.first().copied());

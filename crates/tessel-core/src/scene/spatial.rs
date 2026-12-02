@@ -224,7 +224,7 @@ fn subtree_world_bounds_under(
             }
             any.then_some((wmin, wmax))
         }
-        NodeKind::PixelCanvas | NodeKind::RigRoot => None,
+        NodeKind::PixelCanvas | NodeKind::RigRoot | NodeKind::Light => None,
     }
 }
 
@@ -330,7 +330,7 @@ fn accumulate_support_point(
                 );
             }
         }
-        NodeKind::PixelCanvas | NodeKind::RigRoot => {}
+        NodeKind::PixelCanvas | NodeKind::RigRoot | NodeKind::Light => {}
     }
 }
 

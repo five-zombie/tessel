@@ -8,5 +8,5 @@
 - `execute_tool_call_with_context` (function, line 102) calls 1 linked, 35 skipped (local-receiver 20, ambiguous-callee 7, external-callee 8)
 - `SceneInspectOptions` (struct, line 184)
 - `scene_summary_json` (function, line 193) calls 1 linked, 1 skipped (external-callee 1)
-- `scene_summary_json_with_options` (function, line 197) calls 1 linked, 29 skipped (local-receiver 28, external-callee 1)
-- `palette_summary_json` (function, line 359) calls 0 linked, 3 skipped (local-receiver 3)
+- `scene_summary_json_with_options` (function, line 197) calls 1 linked, 31 skipped (local-receiver 30, external-callee 1)
+- `palette_summary_json` (function, line 381) calls 0 linked, 3 skipped (local-receiver 3)

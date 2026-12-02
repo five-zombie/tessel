@@ -26,6 +26,7 @@ fn remove_node_data(scene: &mut SceneState, id: NodeId) {
     scene.collision_hulls.remove(&id);
     scene.mesh_instances.remove(&id);
     scene.node_material_overrides.remove(&id);
+    scene.scene_lights.remove(&id);
     scene.rollback_node_id(id);
 }
 
@@ -59,6 +60,7 @@ impl UndoDelta {
                 previous_collision_hull,
                 previous_mesh_instances,
                 previous_material_override,
+                previous_light,
             } => {
                 if let Some(canvas) = pixel_canvas {
                     scene.pixel_canvases.insert(node.id, (**canvas).clone());
@@ -82,6 +84,9 @@ impl UndoDelta {
                 }
                 if let Some(ov) = previous_material_override {
                     scene.node_material_overrides.insert(restored_id, *ov);
+                }
+                if let Some(light) = previous_light {
+                    scene.scene_lights.insert(restored_id, *light);
                 }
                 for child_id in orphaned_children {
                     if let Some(child) = scene.nodes.get_mut(child_id) {
@@ -702,6 +707,12 @@ impl UndoDelta {
             }
             Self::RestoreLightingSettings(previous) => {
                 scene.lighting = *previous;
+            }
+            Self::RestoreLightNode { node_id, previous } => {
+                if !scene.scene_lights.contains_key(node_id) {
+                    return Err(CoreError::LightNotFound(*node_id));
+                }
+                scene.scene_lights.insert(*node_id, *previous);
             }
             Self::RestoreNodeMaterialOverride { node_id, previous } => match previous {
                 Some(ov) => {

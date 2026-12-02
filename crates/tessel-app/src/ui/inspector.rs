@@ -1974,6 +1974,41 @@ fn create_outliner_group_command(scene: &SceneState) -> Command {
     }
 }
 
+fn create_outliner_light_command(scene: &SceneState, kind: tessel_core::SceneLightKind) -> Command {
+    let parent = scene.selected_node.filter(|id| {
+        scene
+            .nodes
+            .get(id)
+            .is_some_and(|n| n.kind == tessel_core::NodeKind::Group)
+    });
+    let (base_name, pos, aim_target) = match kind {
+        tessel_core::SceneLightKind::Point => ("Point Light", glam::Vec3::new(1.5, 2.5, 1.5), None),
+        tessel_core::SceneLightKind::Spot => (
+            "Spot Light",
+            glam::Vec3::new(0.0, 3.5, 2.5),
+            Some(glam::Vec3::new(0.0, 0.5, 0.0)),
+        ),
+        tessel_core::SceneLightKind::Rim => (
+            "Rim Light",
+            glam::Vec3::new(-2.5, 2.0, -2.5),
+            Some(glam::Vec3::new(0.0, 0.8, 0.0)),
+        ),
+    };
+    let rotation = aim_target
+        .and_then(|target| tessel_core::quat_from_light_direction(target - pos).ok())
+        .unwrap_or(glam::Quat::IDENTITY);
+    Command::AddLightNode {
+        name: next_outliner_node_name(scene, base_name),
+        light: tessel_core::SceneLight::default_for_kind(kind),
+        transform: tessel_core::Transform {
+            translation: pos,
+            rotation,
+            scale: glam::Vec3::ONE,
+        },
+        parent,
+    }
+}
+
 fn outliner_icon_button(
     ui: &mut egui::Ui,
     icon: ToolIcon,
@@ -2090,6 +2125,23 @@ fn show_outliner_section(
             if outliner_icon_button(ui, ToolIcon::Add, add_tooltip, false, false) {
                 let add_cmd = create_outliner_node_command(scene);
                 super::exec_history(ui.ctx(), history, scene, add_cmd);
+            }
+            if scene.active_mode != AppMode::Pixel {
+                let at_light_cap = scene.scene_lights.len() >= tessel_core::MAX_SCENE_LIGHT_NODES;
+                let tip = if at_light_cap {
+                    "Light limit (64) reached"
+                } else {
+                    "Add Point Light"
+                };
+                ui.add_enabled_ui(!at_light_cap, |ui| {
+                    if outliner_text_button(ui, "+ Light", tip) {
+                        let light_cmd = create_outliner_light_command(
+                            scene,
+                            tessel_core::SceneLightKind::Point,
+                        );
+                        super::exec_history(ui.ctx(), history, scene, light_cmd);
+                    }
+                });
             }
             if outliner_text_button(ui, "+ Group", "Add Group") {
                 let group_cmd = create_outliner_group_command(scene);
@@ -2254,7 +2306,16 @@ fn show_outliner_section(
                                 }
                             } else {
                                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                                let label_text = format!("{} ({:?})", row.name, row.kind);
+                                let label_text = if row.kind == tessel_core::NodeKind::Light {
+                                    let kind_label = scene
+                                        .scene_lights
+                                        .get(&id)
+                                        .map(|l| l.kind.label())
+                                        .unwrap_or("Point");
+                                    format!("{} ({kind_label} Light)", row.name)
+                                } else {
+                                    format!("{} ({:?})", row.name, row.kind)
+                                };
                                 let text = if row.visible {
                                     RichText::new(&label_text)
                                 } else {
@@ -2558,6 +2619,7 @@ fn show_transform_section(
             if scene.active_mode != AppMode::Pixel {
                 ui.add_space(4.0);
                 super::inspector_s5::show_node_transform_quick_key(ui, scene, history, node_id);
+                show_selected_light_properties_section(ui, scene, history, node_id);
             }
             ui.add_space(6.0);
         }
@@ -3638,6 +3700,233 @@ fn lookdev_preset_label(preset: LookDevPreset) -> &'static str {
     }
 }
 
+fn show_selected_light_properties_section(
+    ui: &mut egui::Ui,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+    node_id: NodeId,
+) {
+    let Some(mut light) = scene.scene_lights.get(&node_id).copied() else {
+        return;
+    };
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Light Properties")
+                .strong()
+                .size(12.0)
+                .color(tokens::ON_SURFACE),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if icons::hud_icon_button(ui, ToolIcon::Reset, "Reset light properties", false) {
+                super::exec_history(
+                    ui.ctx(),
+                    history,
+                    scene,
+                    Command::UpdateLightNode {
+                        node_id,
+                        light: tessel_core::SceneLight::default_for_kind(light.kind),
+                    },
+                );
+            }
+        });
+    });
+
+    if ui.checkbox(&mut light.enabled, "Enabled").changed() {
+        super::exec_history(
+            ui.ctx(),
+            history,
+            scene,
+            Command::UpdateLightNode { node_id, light },
+        );
+    }
+
+    let mut kind_changed = false;
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Kind")
+                .size(11.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        egui::ComboBox::from_id_salt(("light_kind_combo", node_id))
+            .width(96.0)
+            .selected_text(light.kind.label())
+            .show_ui(ui, |ui| {
+                for candidate in tessel_core::SceneLightKind::ALL {
+                    if ui
+                        .selectable_label(light.kind == candidate, candidate.label())
+                        .clicked()
+                        && light.kind != candidate
+                    {
+                        light.kind = candidate;
+                        kind_changed = true;
+                    }
+                }
+            });
+    });
+    if kind_changed {
+        super::exec_history(
+            ui.ctx(),
+            history,
+            scene,
+            Command::UpdateLightNode { node_id, light },
+        );
+    }
+
+    let mut changed = false;
+    let mut dragging = false;
+    let mut drag_stopped = false;
+    let mut track = |r: egui::Response| {
+        changed |= r.changed();
+        dragging |= r.dragged();
+        drag_stopped |= r.drag_stopped();
+    };
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Color")
+                .size(11.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        let mut rgb = [
+            light.color[0].clamp(0.0, 1.0),
+            light.color[1].clamp(0.0, 1.0),
+            light.color[2].clamp(0.0, 1.0),
+        ];
+        let r_col = color_edit_srgb_f32(ui, &mut rgb);
+        if r_col.changed() {
+            light.color = rgb;
+        }
+        track(r_col);
+    });
+    track(ui.add(egui::Slider::new(&mut light.intensity, 0.0..=50.0).text("Intensity")));
+    if matches!(
+        light.kind,
+        tessel_core::SceneLightKind::Point | tessel_core::SceneLightKind::Spot
+    ) {
+        track(
+            ui.add(
+                egui::Slider::new(&mut light.range, 0.05..=500.0)
+                    .logarithmic(true)
+                    .text("Range (m)"),
+            ),
+        );
+    }
+    if light.kind == tessel_core::SceneLightKind::Spot {
+        let r_inner =
+            ui.add(egui::Slider::new(&mut light.inner_cone_deg, 0.0..=89.0).text("Inner Cone °"));
+        if r_inner.changed() && light.inner_cone_deg > light.outer_cone_deg {
+            light.outer_cone_deg = light.inner_cone_deg.clamp(1.0, 89.5);
+        }
+        track(r_inner);
+        let r_outer =
+            ui.add(egui::Slider::new(&mut light.outer_cone_deg, 1.0..=89.5).text("Outer Cone °"));
+        if r_outer.changed() && light.inner_cone_deg > light.outer_cone_deg {
+            light.inner_cone_deg = light.outer_cone_deg.min(89.0);
+        }
+        track(r_outer);
+    }
+
+    if changed || drag_stopped {
+        super::commit_debounced_command(
+            ui.ctx(),
+            egui::Id::new(("scene_light_props_debounce", node_id)),
+            history,
+            scene,
+            changed,
+            dragging,
+            drag_stopped,
+            |s| {
+                s.scene_lights
+                    .get(&node_id)
+                    .copied()
+                    .map(|l| Command::UpdateLightNode { node_id, light: l })
+            },
+            Command::UpdateLightNode { node_id, light },
+        );
+    }
+}
+
+fn show_scene_lights_subsection(
+    ui: &mut egui::Ui,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+) {
+    let (_, active_count) = tessel_core::select_active_scene_lights(scene);
+    let at_cap = scene.scene_lights.len() >= tessel_core::MAX_SCENE_LIGHT_NODES;
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!(
+                "Scene Lights ({active_count}/{})",
+                tessel_core::MAX_ACTIVE_SCENE_LIGHTS
+            ))
+            .strong()
+            .size(11.5)
+            .color(tokens::ON_SURFACE),
+        );
+    });
+    ui.horizontal(|ui| {
+        ui.add_enabled_ui(!at_cap, |ui| {
+            for (label, kind) in [
+                ("+ Point", tessel_core::SceneLightKind::Point),
+                ("+ Spot", tessel_core::SceneLightKind::Spot),
+                ("+ Rim", tessel_core::SceneLightKind::Rim),
+            ] {
+                if ui.small_button(label).clicked() {
+                    let cmd = create_outliner_light_command(scene, kind);
+                    super::exec_history(ui.ctx(), history, scene, cmd);
+                }
+            }
+        });
+    });
+
+    if scene.scene_lights.is_empty() {
+        ui.label(
+            RichText::new("No local lights. Add Point, Spot, or Rim lights.")
+                .size(10.5)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        return;
+    }
+
+    let entries: Vec<(NodeId, String, tessel_core::SceneLight)> = scene
+        .scene_lights
+        .iter()
+        .filter_map(|(&id, &light)| scene.nodes.get(&id).map(|n| (id, n.name.clone(), light)))
+        .collect();
+
+    for (id, name, mut light) in entries {
+        let selected = scene.selected_node == Some(id);
+        ui.push_id(("scene_light_row", id), |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(&mut light.enabled, "")
+                    .on_hover_text("Toggle light enabled")
+                    .changed()
+                {
+                    super::exec_history(
+                        ui.ctx(),
+                        history,
+                        scene,
+                        Command::UpdateLightNode { node_id: id, light },
+                    );
+                }
+                let row_label = format!("{name} [{}]", light.kind.label());
+                if ui.selectable_label(selected, row_label).clicked() && !selected {
+                    super::exec_history(ui.ctx(), history, scene, Command::SelectNode(Some(id)));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if outliner_icon_button(ui, ToolIcon::Close, "Delete light", false, true) {
+                        super::exec_history(ui.ctx(), history, scene, Command::DeleteNode(id));
+                    }
+                });
+            });
+        });
+    }
+}
+
 fn show_lighting_and_atmosphere_section(
     ui: &mut egui::Ui,
     scene: &mut SceneState,
@@ -3743,6 +4032,11 @@ fn show_lighting_and_atmosphere_section(
             Command::SetLightingSettings(light),
         );
     }
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+    show_scene_lights_subsection(ui, scene, history);
+
     ui.add_space(6.0);
     ui.separator();
     ui.add_space(4.0);
@@ -6408,5 +6702,85 @@ mod tests {
         assert!(scene.character_rig.as_ref().unwrap().animations[0]
             .node_transform_tracks
             .is_empty());
+    }
+
+    #[test]
+    fn c1b_scene_lights_outliner_and_inspector_controls() {
+        let ctx = egui::Context::default();
+        let mut scene = SceneState::new();
+        scene.active_mode = AppMode::LowPoly;
+        let mut history = HistoryStack::new();
+        let mut outliner_rename = OutlinerRenameState::default();
+
+        let base_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(420.0, 900.0),
+            )),
+            ..Default::default()
+        };
+
+        // 1. Outliner "+ Light" adds a Point Light node via Command Bus.
+        let out = ctx.run(base_input.clone(), |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                show_outliner_section(ui, &mut scene, &mut history, &mut outliner_rename);
+            });
+        });
+        let add_light_pos = find_label_center(&out.shapes, "+ Light")
+            .expect("3D outliner must show + Light button");
+        click_at(&ctx, add_light_pos, |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                show_outliner_section(ui, &mut scene, &mut history, &mut outliner_rename);
+            });
+        });
+        assert_eq!(scene.scene_lights.len(), 1);
+        let pt_id = scene.selected_node.unwrap();
+        assert_eq!(
+            scene.scene_lights[&pt_id].kind,
+            tessel_core::SceneLightKind::Point
+        );
+
+        // 2. Lighting & Atmosphere "+ Spot" and "+ Rim" quick buttons create Spot and Rim lights.
+        let out_lights = ctx.run(base_input.clone(), |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                show_scene_lights_subsection(ui, &mut scene, &mut history);
+            });
+        });
+        let add_spot_pos = find_label_center(&out_lights.shapes, "+ Spot")
+            .expect("Scene Lights subsection must show + Spot");
+        click_at(&ctx, add_spot_pos, |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                show_scene_lights_subsection(ui, &mut scene, &mut history);
+            });
+        });
+        let spot_id = scene.selected_node.unwrap();
+        assert_eq!(
+            scene.scene_lights[&spot_id].kind,
+            tessel_core::SceneLightKind::Spot
+        );
+
+        // 3. Selected Spot Light displays Light Properties (Intensity, Range, Inner/Outer Cone).
+        let out_props = ctx.run(base_input, |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                show_selected_light_properties_section(ui, &mut scene, &mut history, spot_id);
+            });
+        });
+        for expected in [
+            "Light Properties",
+            "Intensity",
+            "Range (m)",
+            "Inner Cone °",
+            "Outer Cone °",
+        ] {
+            assert!(
+                find_label_center(&out_props.shapes, expected).is_some(),
+                "expected selected Spot light inspector control `{expected}`"
+            );
+        }
+
+        // Undo removes Spot Light cleanly.
+        history.undo(&mut scene).unwrap();
+        assert_eq!(scene.scene_lights.len(), 1);
+        assert!(!scene.scene_lights.contains_key(&spot_id));
     }
 }

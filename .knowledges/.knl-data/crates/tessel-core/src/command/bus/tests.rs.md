@@ -17,3 +17,4 @@
 - `set_animation_playback_time_undo_redo_and_ephemeral_tick` (function, line 1585) calls 2 linked, 22 skipped (local-receiver 21, external-callee 1)
 - `b4_environment_background_modes_and_sky_presets_undo_redo` (function, line 1651) calls 5 linked, 11 skipped (local-receiver 11)
 - `c1a_ibl_and_hemisphere_environment_undo_redo` (function, line 1764) calls 3 linked, 12 skipped (local-receiver 12)
+- `c1b_scene_light_commands_lifecycle_undo_redo_and_limits` (function, line 1839) calls 6 linked, 29 skipped (local-receiver 28, external-callee 1)

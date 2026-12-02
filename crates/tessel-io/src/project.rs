@@ -157,6 +157,55 @@ fn validate_loaded_scene(scene: &mut SceneState) -> Result<(), IoError> {
         .validated()
         .map_err(|e| IoError::InvalidFormat(format!("invalid lighting settings: {e}")))?;
 
+    if scene.scene_lights.len() > tessel_core::MAX_SCENE_LIGHT_NODES {
+        return Err(IoError::PayloadTooLarge(format!(
+            "scene light count {} exceeds limit {}",
+            scene.scene_lights.len(),
+            tessel_core::MAX_SCENE_LIGHT_NODES
+        )));
+    }
+    for (&nid, light) in &mut scene.scene_lights {
+        let Some(node) = scene.nodes.get(&nid) else {
+            return Err(IoError::InvalidFormat(format!(
+                "orphan scene light entry references missing node {}",
+                nid.0
+            )));
+        };
+        if node.kind != tessel_core::NodeKind::Light {
+            return Err(IoError::InvalidFormat(format!(
+                "scene light entry {} attached to non-light node kind {:?}",
+                nid.0, node.kind
+            )));
+        }
+        *light = light
+            .validated()
+            .map_err(|e| IoError::InvalidFormat(format!("invalid scene light {}: {e}", nid.0)))?;
+    }
+    let missing_light_nodes: Vec<tessel_core::NodeId> = scene
+        .nodes
+        .iter()
+        .filter_map(|(&nid, n)| {
+            (n.kind == tessel_core::NodeKind::Light && !scene.scene_lights.contains_key(&nid))
+                .then_some(nid)
+        })
+        .collect();
+    if scene
+        .scene_lights
+        .len()
+        .saturating_add(missing_light_nodes.len())
+        > tessel_core::MAX_SCENE_LIGHT_NODES
+    {
+        return Err(IoError::PayloadTooLarge(format!(
+            "scene light count exceeds limit {}",
+            tessel_core::MAX_SCENE_LIGHT_NODES
+        )));
+    }
+    for nid in missing_light_nodes {
+        scene
+            .scene_lights
+            .insert(nid, tessel_core::SceneLight::default());
+    }
+
     if let Some(rig) = scene.character_rig.as_mut() {
         rig.validate_and_sanitize()
             .map_err(|e| IoError::InvalidFormat(format!("invalid character rig: {e}")))?;
@@ -877,5 +926,63 @@ mod tests {
         let c1a_bytes = encode_tessel_project(&c1a_scene).unwrap();
         let c1a_loaded = decode_tessel_project(&c1a_bytes).unwrap();
         assert_eq!(c1a_loaded.environment, custom_c1a);
+
+        // 5. C1b: legacy archive omitting `scene_lights` loads cleanly; roundtrip preserves Point/Spot/Rim lights;
+        //    tampered out-of-range light values clamp cleanly; orphan light entry fails closed.
+        let mut c1b_legacy_val = serde_json::to_value(SceneState::new()).unwrap();
+        c1b_legacy_val
+            .as_object_mut()
+            .unwrap()
+            .remove("scene_lights");
+        let c1b_legacy_loaded = decode_tessel_project(&pack_archive(&c1b_legacy_val)).unwrap();
+        assert!(c1b_legacy_loaded.scene_lights.is_empty());
+
+        let mut c1b_scene = SceneState::new();
+        let mut c1b_hist = tessel_core::HistoryStack::new();
+        let spot_light = tessel_core::SceneLight {
+            kind: tessel_core::SceneLightKind::Spot,
+            color: [1.0, 0.75, 0.4],
+            intensity: 8.5,
+            range: 24.0,
+            inner_cone_deg: 15.0,
+            outer_cone_deg: 32.0,
+            enabled: true,
+        };
+        c1b_hist
+            .execute(
+                &mut c1b_scene,
+                tessel_core::Command::AddLightNode {
+                    name: "StreetLamp".into(),
+                    light: spot_light,
+                    transform: tessel_core::Transform {
+                        translation: glam::Vec3::new(2.0, 4.0, -1.0),
+                        ..tessel_core::Transform::default()
+                    },
+                    parent: None,
+                },
+            )
+            .unwrap();
+        let lid = c1b_scene.selected_node.unwrap();
+        let c1b_bytes = encode_tessel_project(&c1b_scene).unwrap();
+        let c1b_loaded = decode_tessel_project(&c1b_bytes).unwrap();
+        assert_eq!(c1b_loaded.scene_lights.get(&lid), Some(&spot_light));
+
+        let mut tampered_light_val = serde_json::to_value(&c1b_scene).unwrap();
+        let key = lid.0.to_string();
+        tampered_light_val["scene_lights"][&key]["intensity"] = serde_json::json!(999.0);
+        tampered_light_val["scene_lights"][&key]["inner_cone_deg"] = serde_json::json!(80.0);
+        tampered_light_val["scene_lights"][&key]["outer_cone_deg"] = serde_json::json!(25.0);
+        let clamped_light_loaded =
+            decode_tessel_project(&pack_archive(&tampered_light_val)).unwrap();
+        let cl = clamped_light_loaded.scene_lights[&lid];
+        assert!((cl.intensity - 50.0).abs() < 1e-6);
+        assert!((cl.outer_cone_deg - 25.0).abs() < 1e-6);
+        assert!((cl.inner_cone_deg - 25.0).abs() < 1e-6);
+
+        let mut orphan_light_val = serde_json::to_value(SceneState::new()).unwrap();
+        orphan_light_val["scene_lights"] = serde_json::json!({
+            "999": { "kind": "point", "intensity": 3.0 }
+        });
+        assert!(decode_tessel_project(&pack_archive(&orphan_light_val)).is_err());
     }
 }

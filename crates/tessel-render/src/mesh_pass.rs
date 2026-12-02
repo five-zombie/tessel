@@ -9,7 +9,8 @@ use wgpu::util::DeviceExt;
 
 use crate::shaders;
 use crate::vertex::{
-    finite_or, srgb_rgb_to_linear, CameraUniform, MaterialUniform, ShadowMapUniform, StudioVertex3D,
+    finite_or, srgb_rgb_to_linear, CameraUniform, MaterialUniform, SceneLightsUniform,
+    ShadowMapUniform, StudioVertex3D,
 };
 
 const SHADOW_MAP_SIZE: u32 = 2048;
@@ -125,6 +126,7 @@ pub struct MeshPass {
     _shadow_depth_texture: wgpu::Texture,
     shadow_depth_view: wgpu::TextureView,
     shadow_uniform_buffer: wgpu::Buffer,
+    scene_lights_buffer: wgpu::Buffer,
     shadow_depth_bg: wgpu::BindGroup,
     shadow_sample_bg: wgpu::BindGroup,
     vertex_buffer: Option<wgpu::Buffer>,
@@ -429,6 +431,11 @@ impl MeshPass {
             contents: bytemuck::bytes_of(&ShadowMapUniform::default()),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let scene_lights_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("tessel-scene-lights-uniform"),
+            contents: bytemuck::bytes_of(&SceneLightsUniform::default()),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
 
         let shadow_depth_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("tessel-shadow-depth-bgl"),
@@ -481,6 +488,16 @@ impl MeshPass {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let shadow_sample_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -498,6 +515,10 @@ impl MeshPass {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: scene_lights_buffer.as_entire_binding(),
                 },
             ],
         });
@@ -788,6 +809,7 @@ impl MeshPass {
             _shadow_depth_texture: shadow_depth_texture,
             shadow_depth_view,
             shadow_uniform_buffer,
+            scene_lights_buffer,
             shadow_depth_bg,
             shadow_sample_bg,
             vertex_buffer: None,
@@ -1496,6 +1518,12 @@ impl MeshPass {
             pass.set_index_buffer(draw.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..draw.index_count, 0, 0..1);
         }
+    }
+
+    /// Uploads active scene lights (`Point`, `Spot`, `Rim`) into the GPU multi-light uniform buffer (`C1b`).
+    pub fn update_scene_lights(&self, queue: &wgpu::Queue, scene: &tessel_core::SceneState) {
+        let uniform = SceneLightsUniform::from_scene(scene);
+        queue.write_buffer(&self.scene_lights_buffer, 0, bytemuck::bytes_of(&uniform));
     }
 
     /// Pass 2: Draws all opaque and alpha-mask 3D geometry plus NPR inverted-hull outlines.

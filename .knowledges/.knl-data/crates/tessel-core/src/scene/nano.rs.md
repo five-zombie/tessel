@@ -5,5 +5,5 @@
 - `AppMode` (enum, line 10)
 - `AppMode.label` (method, line 21)
 - `NodeKind` (enum, line 33)
-- `Transform` (struct, line 43)
-- `Transform.default` (method, line 50)
+- `Transform` (struct, line 44)
+- `Transform.default` (method, line 51)

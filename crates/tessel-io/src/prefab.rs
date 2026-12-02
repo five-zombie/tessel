@@ -87,6 +87,7 @@ pub fn extract_prefab_from_scene(
             extras: scene.node_extras.get(nid).cloned(),
             collision_hull: scene.collision_hulls.get(nid).cloned(),
             mesh_instances: scene.mesh_instances.get(nid).cloned(),
+            scene_light: scene.scene_lights.get(nid).copied(),
         });
     }
 
@@ -118,7 +119,7 @@ pub fn decode_prefab_json(bytes: &[u8]) -> Result<PrefabFile, IoError> {
             MAX_PREFAB_FILE_BYTES
         )));
     }
-    let prefab: PrefabFile = serde_json::from_slice(bytes)?;
+    let mut prefab: PrefabFile = serde_json::from_slice(bytes)?;
     if prefab.schema_version != PREFAB_SCHEMA_VERSION {
         return Err(IoError::UnsupportedSchemaVersion(prefab.schema_version));
     }
@@ -129,14 +130,35 @@ pub fn decode_prefab_json(bytes: &[u8]) -> Result<PrefabFile, IoError> {
     }
     let mut ids = BTreeSet::new();
     let mut parents = BTreeMap::new();
-    for node in &prefab.nodes {
+    let mut light_count = 0usize;
+    for node in &mut prefab.nodes {
         if !ids.insert(node.local_id) {
             return Err(IoError::InvalidFormat(format!(
                 "duplicate local_id {} in prefab",
                 node.local_id
             )));
         }
+        if let Some(light) = node.scene_light.as_mut() {
+            if node.kind != tessel_core::NodeKind::Light {
+                return Err(IoError::InvalidFormat(format!(
+                    "prefab node {} carries scene_light payload on non-light kind {:?}",
+                    node.local_id, node.kind
+                )));
+            }
+            *light = light.validated().map_err(|e| {
+                IoError::InvalidFormat(format!("invalid prefab scene_light {}: {e}", node.local_id))
+            })?;
+        }
+        if node.kind == tessel_core::NodeKind::Light {
+            light_count = light_count.saturating_add(1);
+        }
         parents.insert(node.local_id, node.parent_local_id);
+    }
+    if light_count > tessel_core::MAX_SCENE_LIGHT_NODES {
+        return Err(IoError::PayloadTooLarge(format!(
+            "prefab light node count {light_count} exceeds limit {}",
+            tessel_core::MAX_SCENE_LIGHT_NODES
+        )));
     }
     for &lid in &ids {
         let mut curr = parents.get(&lid).copied().flatten();
@@ -209,4 +231,95 @@ pub fn list_prefabs_in_dir(dir: &Path) -> Result<Vec<String>, IoError> {
     }
     out.sort();
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tessel_core::{Command, HistoryStack, NodeKind, SceneLight, SceneLightKind, Transform};
+
+    #[test]
+    fn c1b_prefab_light_roundtrip_and_mismatched_light_rejection() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        history
+            .execute(
+                &mut scene,
+                Command::CreateGroupNode {
+                    name: "LampPost".into(),
+                    transform: Transform::default(),
+                    parent: None,
+                },
+            )
+            .unwrap();
+        let group_id = scene.selected_node.unwrap();
+        let spot = SceneLight {
+            kind: SceneLightKind::Spot,
+            color: [1.0, 0.8, 0.45],
+            intensity: 9.0,
+            range: 18.0,
+            inner_cone_deg: 16.0,
+            outer_cone_deg: 30.0,
+            enabled: true,
+        };
+        history
+            .execute(
+                &mut scene,
+                Command::AddLightNode {
+                    name: "Bulb".into(),
+                    light: spot,
+                    transform: Transform {
+                        translation: glam::Vec3::new(0.0, 3.0, 0.0),
+                        ..Transform::default()
+                    },
+                    parent: Some(group_id),
+                },
+            )
+            .unwrap();
+
+        let prefab = extract_prefab_from_scene(&scene, group_id, "LampPost").unwrap();
+        let bytes = encode_prefab_json(&prefab).unwrap();
+        let decoded = decode_prefab_json(&bytes).unwrap();
+        let light_entry = decoded
+            .nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::Light)
+            .expect("prefab must contain light child");
+        assert_eq!(light_entry.scene_light, Some(spot));
+
+        // Instantiating prefab into a fresh scene restores the light node and payload.
+        let mut fresh = SceneState::new();
+        let mut fresh_hist = HistoryStack::new();
+        fresh_hist
+            .execute(
+                &mut fresh,
+                Command::InsertPrefabSubtree {
+                    nodes: decoded.nodes.clone(),
+                    palette_entries: decoded.palette_entries.into_iter().collect(),
+                    root_transform: None,
+                    overwrite_palette: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(fresh.scene_lights.len(), 1);
+        assert_eq!(fresh.scene_lights.values().next(), Some(&spot));
+
+        // F-01: tampered prefab attaching `scene_light` to a non-Light node must fail closed
+        // in both `decode_prefab_json` and `Command::InsertPrefabSubtree`.
+        let mut tampered = prefab.clone();
+        tampered.nodes[0].scene_light = Some(spot);
+        let tampered_bytes = encode_prefab_json(&tampered).unwrap();
+        assert!(decode_prefab_json(&tampered_bytes).is_err());
+        assert!(fresh_hist
+            .execute(
+                &mut fresh,
+                Command::InsertPrefabSubtree {
+                    nodes: tampered.nodes,
+                    palette_entries: Vec::new(),
+                    root_transform: None,
+                    overwrite_palette: false,
+                },
+            )
+            .is_err());
+    }
 }

@@ -34,7 +34,7 @@
   - `post-v5-9-camera-walk-tool-plan.md`: Roadmap & Plan **Camera Walk Tool** (`DONE`).
   - **Tini-Plans Pecahan External Feedback**:
     - `post-v5-9-mcp-timeout-sse-and-chunked-screenshot-plan.md` (`DONE` — `B3a–B3b: DONE`)
-    - `post-v5-9-ibl-hemisphere-and-multi-light-plan.md` (`C1a: DONE; C1b: PENDING`)
+    - `post-v5-9-ibl-hemisphere-and-multi-light-plan.md` (`C1a: DONE; C1b: DONE`)
     - `post-v5-9-realtime-ssao-plan.md` (`C1c: PENDING`)
     - `post-v5-9-soft-shadows-sss-and-dissolve-plan.md` (`C2a: DONE; C2b: PENDING`)
     - `post-v5-9-post-process-grading-dof-and-reflections-plan.md` (`C2c–C2d: PENDING`)
@@ -46,6 +46,6 @@
     - `post-v5-9-auto-unwrap-gi-bake-and-polyguard-plan.md` (`D2c–D2d: PENDING`)
     - `post-v5-9-glb-handoff-lods-atlas-and-prefabs-plan.md` (`D3a: DONE; D3b: PENDING`)
 - **`futures/`** — Milestone pasca-v1.0 (`v1.1`–`v5.9` selesai).
-- **`roasted/`** — Artefak audit teknis, evaluasi studio, penutupan gap MCP, termasuk laporan audit komprehensif terbaru [`roasted/phase-c1a-ibl-hemisphere-audit_v1.md`](./roasted/phase-c1a-ibl-hemisphere-audit_v1.md), [`roasted/phase-b4-viewport-bg-audit_v1.md`](./roasted/phase-b4-viewport-bg-audit_v1.md), [`roasted/phases-x4-b2-audit_v1.md`](./roasted/phases-x4-b2-audit_v1.md), [`roasted/phase-x5a-audit_v1.md`](./roasted/phase-x5a-audit_v1.md), [`roasted/phase-b3-viewport-bg-audit_v1.md`](./roasted/phase-b3-viewport-bg-audit_v1.md), [`roasted/phases-x5b-x5c-x6-audit_v1.md`](./roasted/phases-x5b-x5c-x6-audit_v1.md), [`roasted/phase-x3-audit_v1.md`](./roasted/phase-x3-audit_v1.md), [`roasted/phases-x1-x2-audit_v1.md`](./roasted/phases-x1-x2-audit_v1.md), [`roasted/phase-w-mcp-workspaces-audit_v1.md`](./roasted/phase-w-mcp-workspaces-audit_v1.md), [`roasted/phases-t4-a2-a3-b1-b2-audit_v1.md`](./roasted/phases-t4-a2-a3-b1-b2-audit_v1.md), dan [`roasted/phases-b1-b3a-c2a-c3b-d1a-d3a-audit_v1.md`](./roasted/phases-b1-b3a-c2a-c3b-d1a-d3a-audit_v1.md).
+- **`roasted/`** — Artefak audit teknis, evaluasi studio, penutupan gap MCP, termasuk laporan audit komprehensif terbaru [`roasted/phase-c1b-multi-light-audit_v1.md`](./roasted/phase-c1b-multi-light-audit_v1.md), [`roasted/phase-c1a-ibl-hemisphere-audit_v1.md`](./roasted/phase-c1a-ibl-hemisphere-audit_v1.md), [`roasted/phase-b4-viewport-bg-audit_v1.md`](./roasted/phase-b4-viewport-bg-audit_v1.md), [`roasted/phases-x4-b2-audit_v1.md`](./roasted/phases-x4-b2-audit_v1.md), [`roasted/phase-x5a-audit_v1.md`](./roasted/phase-x5a-audit_v1.md), [`roasted/phase-b3-viewport-bg-audit_v1.md`](./roasted/phase-b3-viewport-bg-audit_v1.md), [`roasted/phases-x5b-x5c-x6-audit_v1.md`](./roasted/phases-x5b-x5c-x6-audit_v1.md), [`roasted/phase-x3-audit_v1.md`](./roasted/phase-x3-audit_v1.md), [`roasted/phases-x1-x2-audit_v1.md`](./roasted/phase-x1-x2-audit_v1.md), [`roasted/phase-w-mcp-workspaces-audit_v1.md`](./roasted/phase-w-mcp-workspaces-audit_v1.md), [`roasted/phases-t4-a2-a3-b1-b2-audit_v1.md`](./roasted/phases-t4-a2-a3-b1-b2-audit_v1.md), dan [`roasted/phases-b1-b3a-c2a-c3b-d1a-d3a-audit_v1.md`](./roasted/phases-b1-b3a-c2a-c3b-d1a-d3a-audit_v1.md).
 - **`features/`** — Spesifikasi detail & rencana implementasi per domain fitur.
 - **`design/`** — Design system & referensi visual UI (**Tactile Precision Studio**).

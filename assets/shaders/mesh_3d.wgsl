@@ -185,7 +185,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
 
             let ibl = eval_pbr_ibl(n, view_dir, key_dir, base_color, metallic, roughness) * amb_scale;
             let diffuse = base_color * (1.0 - metallic * 0.65) * ((hemi_rgb + vec3<f32>(fill)) * amb_scale + key_tint * (ndl * 0.68 * key_intensity * shadow_vis));
-            lit = (diffuse + specular + ibl) * surface_ao + vec3<f32>(rim * amb_scale) + emissive_rgb;
+            let multi_light = eval_multi_lights(in.world_pos, n, view_dir, base_color, metallic, roughness);
+            lit = (diffuse + specular + ibl + multi_light) * surface_ao + vec3<f32>(rim * amb_scale) + emissive_rgb;
         }
     }
 

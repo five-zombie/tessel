@@ -347,6 +347,85 @@ impl OverlayPass {
         }
 
         if scene.active_mode != AppMode::Pixel {
+            for (&light_id, light) in &scene.scene_lights {
+                if !tessel_core::is_light_node_effectively_visible(scene, light_id) {
+                    continue;
+                }
+                let world_mat = tessel_core::light_node_world_matrix(scene, light_id);
+                let pos = world_mat.transform_point3(Vec3::ZERO);
+                if !pos.is_finite() {
+                    continue;
+                }
+                let is_selected = scene.selected_node == Some(light_id);
+                let alpha = if !light.enabled {
+                    0.35
+                } else if is_selected {
+                    1.0
+                } else {
+                    0.85
+                };
+                let col = if is_selected {
+                    [
+                        (light.color[0] * 0.65 + 0.35).clamp(0.0, 1.0),
+                        (light.color[1] * 0.65 + 0.35).clamp(0.0, 1.0),
+                        (light.color[2] * 0.65 + 0.35).clamp(0.0, 1.0),
+                        alpha,
+                    ]
+                } else {
+                    [
+                        light.color[0].clamp(0.15, 1.0),
+                        light.color[1].clamp(0.15, 1.0),
+                        light.color[2].clamp(0.15, 1.0),
+                        alpha,
+                    ]
+                };
+                let r = if is_selected { 0.18 } else { 0.12 };
+                let pts = [
+                    pos + Vec3::X * r,
+                    pos - Vec3::X * r,
+                    pos + Vec3::Y * r,
+                    pos - Vec3::Y * r,
+                    pos + Vec3::Z * r,
+                    pos - Vec3::Z * r,
+                ];
+                for &tip in &[pts[2], pts[3]] {
+                    for &ring in &[pts[0], pts[1], pts[4], pts[5]] {
+                        push_line(&mut lines, tip, ring, col);
+                    }
+                }
+                push_line(&mut lines, pts[0], pts[4], col);
+                push_line(&mut lines, pts[4], pts[1], col);
+                push_line(&mut lines, pts[1], pts[5], col);
+                push_line(&mut lines, pts[5], pts[0], col);
+
+                if matches!(
+                    light.kind,
+                    tessel_core::SceneLightKind::Spot | tessel_core::SceneLightKind::Rim
+                ) {
+                    let dir = tessel_core::light_direction_from_world_matrix(world_mat);
+                    let arrow_len = if is_selected { 0.75 } else { 0.50 };
+                    push_line(&mut lines, pos, pos + dir * arrow_len, col);
+                    if light.kind == tessel_core::SceneLightKind::Spot {
+                        let ref_up = if dir.y.abs() > 0.95 { Vec3::X } else { Vec3::Y };
+                        let right = ref_up.cross(dir).normalize_or_zero();
+                        let up = dir.cross(right).normalize_or_zero();
+                        let cone_len = arrow_len * 0.85;
+                        let cone_rad =
+                            cone_len * light.outer_cone_deg.clamp(1.0, 75.0).to_radians().tan();
+                        let center = pos + dir * cone_len;
+                        let ring_pts = [
+                            center + right * cone_rad,
+                            center + up * cone_rad,
+                            center - right * cone_rad,
+                            center - up * cone_rad,
+                        ];
+                        for i in 0..4 {
+                            push_line(&mut lines, pos, ring_pts[i], col);
+                            push_line(&mut lines, ring_pts[i], ring_pts[(i + 1) % 4], col);
+                        }
+                    }
+                }
+            }
             if let Some(ghost) = placement_ghost {
                 let p = Vec3::from_array(ghost.position);
                 let he = Vec3::from_array(ghost.half_extents).max(Vec3::splat(0.05));

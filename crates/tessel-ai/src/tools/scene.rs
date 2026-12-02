@@ -287,6 +287,66 @@ pub(super) fn scene_tools() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "scene_add_light",
+            "description": "Add a local/accent light node ('point', 'spot', or 'rim') to the scene graph with physical attenuation, color/intensity, optional aiming via direction/target/rotation_deg, and optional parenting (undoable; up to 64 scene light nodes, top 16 active in shader).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Display name for the light node (defaults to 'Point Light', 'Spot Light', or 'Rim Light')" },
+                    "kind": { "type": "string", "enum": ["point", "spot", "rim"], "description": "Light type: omnidirectional 'point', directional cone 'spot', or directional grazing 'rim' (default 'point')" },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Local position [x, y, z] in meters (default [0, 2, 0])" },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Local Euler XYZ rotation in degrees (spot/rim emit along local -Z)" },
+                    "direction": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "World-space emission direction vector [dx, dy, dz] for spot/rim (alternative to rotation_deg/target)" },
+                    "target": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "World-space target point [tx, ty, tz] to aim the light toward from its position (alternative to rotation_deg/direction)" },
+                    "color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3, "description": "Light sRGB color [r, g, b] in 0.0..=1.0 (default [1, 1, 1])" },
+                    "hex": { "type": "string", "description": "Optional '#RRGGBB' sRGB hex color alternative to 'color'" },
+                    "intensity": { "type": "number", "minimum": 0.0, "maximum": 50.0, "description": "Light radiance intensity (0.0..=50.0)" },
+                    "range": { "type": "number", "minimum": 0.05, "maximum": 500.0, "description": "Attenuation cutoff radius in meters for 'point' and 'spot' lights (0.05..=500.0)" },
+                    "inner_cone_deg": { "type": "number", "minimum": 0.0, "maximum": 89.0, "description": "Inner full-brightness half-cone angle in degrees for 'spot' lights (<= outer_cone_deg)" },
+                    "outer_cone_deg": { "type": "number", "minimum": 1.0, "maximum": 89.5, "description": "Outer cutoff half-cone angle in degrees for 'spot' lights (1.0..=89.5)" },
+                    "enabled": { "type": "boolean", "description": "Whether this light emits radiance (default true)" },
+                    "parent_node_id": { "type": ["integer", "null"], "minimum": 1 },
+                    "parent_node_name": { "type": "string", "description": "Optional parent node name or unique glob pattern alternative to parent_node_id" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_update_light",
+            "description": "Update an existing scene light node's kind, color/hex, intensity, range, cone angles, enabled/visible flags, or transform/aiming (position, rotation_deg, direction, target) by node_id or node_name in 1 atomic undoable step.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "node_name": { "type": "string", "description": "Exact name or unique glob pattern of the target light node" },
+                    "kind": { "type": "string", "enum": ["point", "spot", "rim"] },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "direction": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "target": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3 },
+                    "hex": { "type": "string", "description": "Optional '#RRGGBB' sRGB hex color alternative to 'color'" },
+                    "intensity": { "type": "number", "minimum": 0.0, "maximum": 50.0 },
+                    "range": { "type": "number", "minimum": 0.05, "maximum": 500.0 },
+                    "inner_cone_deg": { "type": "number", "minimum": 0.0, "maximum": 89.0 },
+                    "outer_cone_deg": { "type": "number", "minimum": 1.0, "maximum": 89.5 },
+                    "enabled": { "type": "boolean" },
+                    "visible": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_list_lights",
+            "description": "List scene light nodes (point/spot/rim) with world position, world direction, attenuation/cone parameters, visibility, and shader active slot status (bounded top 16 active lights). Supports optional kind, enabled_only, and name_glob filters.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["point", "spot", "rim"], "description": "Optional filter by light kind" },
+                    "enabled_only": { "type": "boolean", "description": "When true, returns only lights that are enabled and effectively visible (default false)" },
+                    "name_glob": { "type": "string", "description": "Optional exact name or glob pattern (* and ?) filter" }
+                }
+            }
+        }),
+        json!({
             "name": "scene_set_environment",
             "description": "Configure viewport background mode/colors (or preset dark_studio/slate/neutral_gray/washi_paper), procedural sky preset/horizon/zenith/sun glow, Sky/HDRI IBL reflections, Hemisphere sky-ground bounce light, and studio ground/directional shadow settings (undoable).",
             "inputSchema": {

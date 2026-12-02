@@ -401,6 +401,29 @@ fn hash_render_settings(scene: &SceneState) -> u64 {
         h = fnv1a_f32(h, v);
     }
     h = fnv1a_step(h, scene.lookdev_preset as u8);
+    let (active_lights, light_count) = tessel_core::select_active_scene_lights(scene);
+    h = fnv1a_u64(h, light_count as u64);
+    for entry in active_lights.iter().take(light_count).flatten() {
+        h = fnv1a_u64(h, entry.node_id.0);
+        h = fnv1a_step(h, entry.light.kind as u8);
+        for v in [
+            entry.world_position.x,
+            entry.world_position.y,
+            entry.world_position.z,
+            entry.world_direction.x,
+            entry.world_direction.y,
+            entry.world_direction.z,
+            entry.light.color[0],
+            entry.light.color[1],
+            entry.light.color[2],
+            entry.light.intensity,
+            entry.light.range,
+            entry.light.inner_cone_deg,
+            entry.light.outer_cone_deg,
+        ] {
+            h = fnv1a_f32(h, v);
+        }
+    }
     h
 }
 
@@ -1722,6 +1745,7 @@ impl ViewportRenderer {
                     uniform.light_dir[1],
                     uniform.light_dir[2],
                 );
+                self.mesh_pass.update_scene_lights(queue, scene);
                 self.mesh_pass.render_shadow_map_with_options(
                     queue,
                     encoder,

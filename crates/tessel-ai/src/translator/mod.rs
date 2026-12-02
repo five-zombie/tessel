@@ -250,6 +250,13 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
                             .get(&n.id)
                             .map_or(0, |c| c.frames.len()));
                     }
+                    tessel_core::NodeKind::Light => {
+                        if let Some(light) = scene.scene_lights.get(&n.id) {
+                            obj["light_kind"] = json!(light.kind.as_str());
+                            obj["intensity"] = json!(light.intensity);
+                            obj["enabled"] = json!(light.enabled);
+                        }
+                    }
                     _ => {}
                 }
                 return obj;
@@ -280,6 +287,21 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
                         .get(&n.id)
                         .map_or(0, |c| c.frames.len());
                     json!({ "frames": frames })
+                }
+                tessel_core::NodeKind::Light => {
+                    if let Some(light) = scene.scene_lights.get(&n.id) {
+                        json!({
+                            "light_kind": light.kind.as_str(),
+                            "color": light.color,
+                            "intensity": light.intensity,
+                            "range": light.range,
+                            "inner_cone_deg": light.inner_cone_deg,
+                            "outer_cone_deg": light.outer_cone_deg,
+                            "enabled": light.enabled
+                        })
+                    } else {
+                        json!({})
+                    }
                 }
                 _ => json!({}),
             };

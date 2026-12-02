@@ -23,6 +23,9 @@ pub enum CoreError {
     #[error("low-poly mesh not found for node {0:?}")]
     LowPolyMeshNotFound(NodeId),
 
+    #[error("scene light not found for node {0:?}")]
+    LightNotFound(NodeId),
+
     #[error("character rig is not initialized")]
     CharacterRigNotFound,
 

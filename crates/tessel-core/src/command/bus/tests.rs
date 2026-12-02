@@ -1834,3 +1834,157 @@ fn c1a_ibl_and_hemisphere_environment_undo_redo() {
     history.redo(&mut scene).unwrap();
     assert_eq!(scene.environment, custom_ibl);
 }
+
+#[test]
+fn c1b_scene_light_commands_lifecycle_undo_redo_and_limits() {
+    use crate::scene::{SceneLight, SceneLightKind, MAX_SCENE_LIGHT_NODES};
+
+    let mut scene = SceneState::default();
+    let mut history = crate::HistoryStack::default();
+
+    // Non-finite light or transform must fail closed with zero state mutation.
+    assert_eq!(
+        history.execute(
+            &mut scene,
+            Command::AddLightNode {
+                name: "Bad".into(),
+                light: SceneLight {
+                    intensity: f32::NAN,
+                    ..SceneLight::default()
+                },
+                transform: Transform::default(),
+                parent: None,
+            },
+        ),
+        Err(CoreError::OutOfBounds)
+    );
+    assert!(scene.nodes.is_empty());
+    assert!(scene.scene_lights.is_empty());
+
+    // Add a Spot light and verify validation + node creation.
+    let spot = SceneLight {
+        kind: SceneLightKind::Spot,
+        color: [1.0, 0.85, 0.6],
+        intensity: 6.0,
+        range: 18.0,
+        inner_cone_deg: 25.0,
+        outer_cone_deg: 40.0,
+        enabled: true,
+    };
+    history
+        .execute(
+            &mut scene,
+            Command::AddLightNode {
+                name: "Lantern Spot".into(),
+                light: spot,
+                transform: Transform {
+                    translation: glam::Vec3::new(1.0, 3.0, 2.0),
+                    ..Transform::default()
+                },
+                parent: None,
+            },
+        )
+        .unwrap();
+    let light_id = scene.selected_node.unwrap();
+    assert_eq!(scene.nodes[&light_id].kind, NodeKind::Light);
+    assert_eq!(scene.scene_lights[&light_id], spot);
+
+    // Update light -> Undo -> Redo.
+    let updated = SceneLight {
+        kind: SceneLightKind::Rim,
+        color: [0.3, 0.6, 1.0],
+        intensity: 2.5,
+        enabled: false,
+        ..spot
+    };
+    history
+        .execute(
+            &mut scene,
+            Command::UpdateLightNode {
+                node_id: light_id,
+                light: updated,
+            },
+        )
+        .unwrap();
+    assert_eq!(scene.scene_lights[&light_id], updated);
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.scene_lights[&light_id], spot);
+    history.redo(&mut scene).unwrap();
+    assert_eq!(scene.scene_lights[&light_id], updated);
+
+    // Duplicate light node preserves SceneLight payload.
+    history
+        .execute(
+            &mut scene,
+            Command::DuplicateNode {
+                node_id: light_id,
+                name: Some("Lantern Rim Copy".into()),
+            },
+        )
+        .unwrap();
+    let copy_id = scene.selected_node.unwrap();
+    assert_eq!(scene.nodes[&copy_id].kind, NodeKind::Light);
+    assert_eq!(scene.scene_lights[&copy_id], updated);
+
+    // Delete light node -> Undo restores both SceneNode and SceneLight payload.
+    history
+        .execute(&mut scene, Command::DeleteNode(light_id))
+        .unwrap();
+    assert!(!scene.nodes.contains_key(&light_id));
+    assert!(!scene.scene_lights.contains_key(&light_id));
+    history.undo(&mut scene).unwrap();
+    assert!(scene.nodes.contains_key(&light_id));
+    assert_eq!(scene.scene_lights[&light_id], updated);
+
+    // UpdateLightNode on non-light node fails with LightNotFound.
+    history
+        .execute(
+            &mut scene,
+            Command::CreateGroupNode {
+                name: "Folder".into(),
+                transform: Transform::default(),
+                parent: None,
+            },
+        )
+        .unwrap();
+    let group_id = scene.selected_node.unwrap();
+    assert_eq!(
+        history.execute(
+            &mut scene,
+            Command::UpdateLightNode {
+                node_id: group_id,
+                light: SceneLight::default(),
+            },
+        ),
+        Err(CoreError::LightNotFound(group_id))
+    );
+
+    // Fill up to MAX_SCENE_LIGHT_NODES and verify cap enforcement.
+    while scene.scene_lights.len() < MAX_SCENE_LIGHT_NODES {
+        let idx = scene.scene_lights.len() + 1;
+        history
+            .execute(
+                &mut scene,
+                Command::AddLightNode {
+                    name: format!("L{idx}"),
+                    light: SceneLight::default(),
+                    transform: Transform::default(),
+                    parent: None,
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(scene.scene_lights.len(), MAX_SCENE_LIGHT_NODES);
+    assert_eq!(
+        history.execute(
+            &mut scene,
+            Command::AddLightNode {
+                name: "Overflow".into(),
+                light: SceneLight::default(),
+                transform: Transform::default(),
+                parent: None,
+            },
+        ),
+        Err(CoreError::OutOfBounds)
+    );
+}

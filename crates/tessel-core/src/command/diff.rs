@@ -78,11 +78,14 @@ impl SceneDiffSnapshot {
     pub fn capture(scene: &SceneState) -> Self {
         let mut nodes = BTreeMap::new();
         for (&id, node) in &scene.nodes {
-            let (vertices, faces, material_sig) =
+            let (vertices, faces, mut material_sig) =
                 scene.lowpoly_meshes.get(&id).map_or((0, 0, 0), |m| {
                     let sig = compute_mesh_material_sig(m);
                     (m.vertices.len(), m.faces.len(), sig)
                 });
+            if let Some(light) = scene.scene_lights.get(&id) {
+                material_sig = compute_scene_light_sig(light);
+            }
             let voxels = scene.voxel_volumes.get(&id).map_or(0, |v| v.voxel_count());
             let frames = scene.pixel_canvases.get(&id).map_or(0, |c| c.frames.len());
             nodes.insert(
@@ -112,6 +115,24 @@ impl SceneDiffSnapshot {
             nodes,
         }
     }
+}
+
+fn compute_scene_light_sig(light: &crate::scene::SceneLight) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mix = |acc: &mut u64, v: u64| {
+        *acc ^= v;
+        *acc = acc.wrapping_mul(0x100000001b3);
+    };
+    mix(&mut h, light.kind as u64);
+    mix(&mut h, u64::from(light.enabled));
+    for c in light.color {
+        mix(&mut h, u64::from(c.to_bits()));
+    }
+    mix(&mut h, u64::from(light.intensity.to_bits()));
+    mix(&mut h, u64::from(light.range.to_bits()));
+    mix(&mut h, u64::from(light.inner_cone_deg.to_bits()));
+    mix(&mut h, u64::from(light.outer_cone_deg.to_bits()));
+    h
 }
 
 fn compute_mesh_material_sig(mesh: &crate::mesh::LowPolyMesh) -> u64 {

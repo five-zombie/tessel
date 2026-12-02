@@ -191,7 +191,7 @@ fn enrich_workspace_id_schemas(tools: &mut [Value]) {
 
 /// Single source of truth for tool schemas shared by both Direct AI and MCP `tools/list`.
 pub fn tool_definitions() -> Vec<Value> {
-    let mut tools = Vec::with_capacity(207);
+    let mut tools = Vec::with_capacity(210);
     tools.extend(scene::scene_tools());
     tools.extend(voxel::voxel_tools());
     tools.extend(pixel::pixel_tools());
@@ -231,9 +231,9 @@ mod tests {
     use crate::translator::execute_tool_call;
 
     #[test]
-    fn tool_definitions_has_207_unique_tools() {
+    fn tool_definitions_has_210_unique_tools() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 207);
+        assert_eq!(defs.len(), 210);
         let names: HashSet<&str> = defs
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
@@ -2699,5 +2699,221 @@ mod tests {
         );
         assert!((scene.environment.ibl_intensity - def.ibl_intensity).abs() < 1e-6);
         assert!((scene.environment.hemisphere_intensity - def.hemisphere_intensity).abs() < 1e-6);
+    }
+
+    #[test]
+    fn c1b_multi_light_mcp_schema_translator_aiming_and_undo_redo() {
+        let defs = tool_definitions();
+        for tool_name in ["scene_add_light", "scene_update_light", "scene_list_lights"] {
+            assert!(
+                defs.iter()
+                    .any(|t| t.get("name").and_then(|v| v.as_str()) == Some(tool_name)),
+                "missing expected C1b MCP tool '{tool_name}'"
+            );
+        }
+
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        let export_dir = std::env::temp_dir().join("tessel_c1b_multi_light_mcp_test");
+
+        // 1. Add a warm Spot light aimed at origin using `target` + `hex`.
+        let add_res = execute_tool_call(
+            "scene_add_light",
+            &json!({
+                "name": "StreetLamp",
+                "kind": "spot",
+                "position": [0.0, 4.0, 0.0],
+                "target": [0.0, 0.0, 0.0],
+                "hex": "#ffaa44",
+                "intensity": 7.5,
+                "range": 16.0,
+                "inner_cone_deg": 18.0,
+                "outer_cone_deg": 32.0
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        assert_eq!(add_res["ok"], json!(true));
+        let lamp_id = tessel_core::NodeId(add_res["node_id"].as_u64().unwrap());
+        assert_eq!(add_res["kind"], json!("spot"));
+        let wdir = add_res["world_direction"].as_array().unwrap();
+        assert!(
+            (wdir[1].as_f64().unwrap() - (-1.0)).abs() < 1e-4,
+            "spot aimed from [0,4,0] to [0,0,0] must point along -Y (got {wdir:?})"
+        );
+        assert_eq!(
+            scene.scene_lights[&lamp_id].kind,
+            tessel_core::SceneLightKind::Spot
+        );
+        assert!((scene.scene_lights[&lamp_id].intensity - 7.5).abs() < 1e-5);
+
+        // 2. Add a Rim light via `direction`.
+        let rim_res = execute_tool_call(
+            "scene_add_light",
+            &json!({
+                "name": "BlueRim",
+                "kind": "rim",
+                "position": [3.0, 2.0, -3.0],
+                "direction": [-1.0, 0.0, 1.0],
+                "color": [0.2, 0.5, 1.0],
+                "intensity": 2.2
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        let rim_id = tessel_core::NodeId(rim_res["node_id"].as_u64().unwrap());
+        assert_eq!(
+            scene.scene_lights[&rim_id].kind,
+            tessel_core::SceneLightKind::Rim
+        );
+
+        // 3. `scene_update_light` by `node_name` updates properties + position + visibility atomically (1 Undo step).
+        let upd_res = execute_tool_call(
+            "scene_update_light",
+            &json!({
+                "node_name": "StreetLamp",
+                "kind": "point",
+                "position": [1.0, 3.0, 2.0],
+                "intensity": 12.0,
+                "range": 22.0,
+                "enabled": false,
+                "visible": false
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        assert_eq!(upd_res["kind"], json!("point"));
+        assert_eq!(upd_res["enabled"], json!(false));
+        assert_eq!(upd_res["visible"], json!(false));
+        assert_eq!(upd_res["active_in_shader"], json!(false));
+        assert_eq!(
+            scene.scene_lights[&lamp_id].kind,
+            tessel_core::SceneLightKind::Point
+        );
+        assert!(!scene.nodes[&lamp_id].visible);
+
+        // Single Undo reverts light fields, transform, and visibility together.
+        history.undo(&mut scene).unwrap();
+        assert_eq!(
+            scene.scene_lights[&lamp_id].kind,
+            tessel_core::SceneLightKind::Spot
+        );
+        assert!(scene.scene_lights[&lamp_id].enabled);
+        assert!(scene.nodes[&lamp_id].visible);
+        assert!((scene.nodes[&lamp_id].transform.translation.y - 4.0).abs() < 1e-5);
+        history.redo(&mut scene).unwrap();
+        assert_eq!(
+            scene.scene_lights[&lamp_id].kind,
+            tessel_core::SceneLightKind::Point
+        );
+
+        // 4. `scene_list_lights` filters by kind, enabled_only, and name_glob.
+        let list_all = execute_tool_call(
+            "scene_list_lights",
+            &json!({}),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        assert_eq!(list_all["count"], json!(2));
+        assert_eq!(list_all["active_in_shader_count"], json!(1));
+        assert_eq!(list_all["max_active_lights"], json!(16));
+
+        let list_enabled = execute_tool_call(
+            "scene_list_lights",
+            &json!({ "enabled_only": true, "kind": "rim", "name_glob": "Blue*" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        assert_eq!(list_enabled["count"], json!(1));
+        assert_eq!(list_enabled["lights"][0]["name"], json!("BlueRim"));
+
+        // 5. Validation rejections fail closed cleanly.
+        for bad_add in [
+            json!({ "kind": "laser" }),
+            json!({ "color": [1.0, 0.0, 0.0], "hex": "#ff0000" }),
+            json!({ "hex": "notahex" }),
+            json!({ "direction": [0.0, 0.0, 0.0] }),
+            json!({ "position": [1.0, 2.0, 3.0], "target": [1.0, 2.0, 3.0] }),
+            json!({ "direction": [0.0, -1.0, 0.0], "target": [0.0, 0.0, 0.0] }),
+            json!({ "inner_cone_deg": 50.0, "outer_cone_deg": 20.0 }),
+            json!({ "intensity": 99.0 }),
+        ] {
+            assert!(
+                execute_tool_call(
+                    "scene_add_light",
+                    &bad_add,
+                    &mut scene,
+                    &mut history,
+                    &export_dir
+                )
+                .is_err(),
+                "expected invalid scene_add_light args to fail: {bad_add}"
+            );
+        }
+
+        // Updating a non-light node fails closed.
+        let grp = execute_tool_call(
+            "scene_create_group",
+            &json!({ "name": "NotALight" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        assert!(execute_tool_call(
+            "scene_update_light",
+            &json!({ "node_id": grp["node_id"], "intensity": 5.0 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+
+        // 6. `scene_batch` chaining (`scene_add_light` -> "$0.node_id" -> `scene_update_light`)
+        //    and consistent `active_in_shader_count` response envelope across all 3 tools.
+        let batch_res = execute_tool_call(
+            "scene_batch",
+            &json!({
+                "calls": [
+                    {
+                        "name": "scene_add_light",
+                        "arguments": {
+                            "name": "BatchSpot",
+                            "kind": "spot",
+                            "position": [0.0, 5.0, 0.0],
+                            "target": [0.0, 0.0, 0.0],
+                            "intensity": 6.0
+                        }
+                    },
+                    {
+                        "name": "scene_update_light",
+                        "arguments": {
+                            "node_id": "$0.node_id",
+                            "intensity": 9.5,
+                            "outer_cone_deg": 42.0
+                        }
+                    }
+                ]
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        assert_eq!(batch_res["ok"], json!(true));
+        let chained_id = tessel_core::NodeId(batch_res["results"][0]["node_id"].as_u64().unwrap());
+        assert_eq!(batch_res["results"][1]["active_in_shader_count"], json!(2));
+        assert!((scene.scene_lights[&chained_id].intensity - 9.5).abs() < 1e-5);
+        assert!((scene.scene_lights[&chained_id].outer_cone_deg - 42.0).abs() < 1e-5);
     }
 }

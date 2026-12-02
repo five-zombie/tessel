@@ -1,6 +1,6 @@
 # Post-v5.9 HDRI IBL, Hemisphere Light & Multi-Light Plan
 
-**Status:** `IN_PROGRESS` (`C1a: DONE; C1b: PENDING`)
+**Status:** `DONE` (`C1a: DONE; C1b: DONE`)
 
 ## Model Routing
 
@@ -29,7 +29,7 @@ Menghilangkan kesan miniatur/plastik dari satu directional light tunggal dengan 
 | Fase | Ruang Lingkup Utama | Crates | Contract Change | `required_model` | `effort` | Status |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | **C1a** | Sky/HDRI IBL pada `scene_set_lookdev` & Hemisphere Light (`sky_color`, `ground_color`, `intensity`) | 4 (`core`, `render`, `ai`, `app`) + WGSL | `true` | **`neon`** | **`high`** | `DONE` |
-| **C1b** | Multi-Light Nodes (`Point`, `Spot`, `Rim`) pada scene state, shader PBR/HDR, MCP tools, & GUI Inspector | 4 (`core`, `render`, `ai`, `app`) + WGSL | `true` | **`neon`** | **`high`** | `PENDING` |
+| **C1b** | Multi-Light Nodes (`Point`, `Spot`, `Rim`) pada scene state, shader PBR/HDR, MCP tools (`scene_add_light`, `scene_update_light`, `scene_list_lights`), & GUI Inspector | 4 (`core`, `render`, `ai`, `app`) + WGSL | `true` | **`neon`** | **`high`** | `DONE` |
 
 ---
 
@@ -40,7 +40,7 @@ Menghilangkan kesan miniatur/plastik dari satu directional light tunggal dengan 
 2. Evaluasi IBL diffuse/specular term & hemisphere sky-ground bounce di shader PBR `tessel-render`.
 3. Ekspos parameter pada `scene_set_lookdev` / `scene_set_environment` (`tessel-ai`) dan panel Environment (`tessel-app`).
 
-### Fase C1b — Point, Spot & Rim Lights (`PENDING`)
+### Fase C1b — Point, Spot & Rim Lights (`DONE`)
 1. Tambah model light node (`Point`, `Spot` dengan `range`, `inner_cone_deg`, `outer_cone_deg`, `color`, `intensity`) di `tessel-core` via `Command`.
 2. Tambah uniform buffer multi-light & attenuasi fisik pada shader `tessel-render` (bounded max active lights).
 3. Tambah MCP tools (`scene_add_light`, `scene_update_light`, `scene_list_lights`) dan kontrol GUI outliner/inspector.

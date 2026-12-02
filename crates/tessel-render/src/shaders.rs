@@ -12,6 +12,7 @@ const MESH_BINDINGS_AND_SHADOW_WGSL: &str =
     include_str!("../../../assets/shaders/common/mesh_bindings_and_shadow.wgsl");
 const IBL_AND_HEMISPHERE_WGSL: &str =
     include_str!("../../../assets/shaders/common/ibl_and_hemisphere.wgsl");
+const MULTI_LIGHT_WGSL: &str = include_str!("../../../assets/shaders/common/multi_light.wgsl");
 
 const MESH_3D_BODY_WGSL: &str = include_str!("../../../assets/shaders/mesh_3d.wgsl");
 const GLASS_3D_BODY_WGSL: &str = include_str!("../../../assets/shaders/glass_3d.wgsl");
@@ -45,6 +46,7 @@ pub(crate) fn mesh_3d_wgsl() -> String {
         SHADOW_MAP_UNIFORM_WGSL,
         MESH_BINDINGS_AND_SHADOW_WGSL,
         IBL_AND_HEMISPHERE_WGSL,
+        MULTI_LIGHT_WGSL,
         MESH_3D_BODY_WGSL,
     ])
 }
@@ -55,6 +57,7 @@ pub(crate) fn glass_3d_wgsl() -> String {
         SHADOW_MAP_UNIFORM_WGSL,
         MESH_BINDINGS_AND_SHADOW_WGSL,
         IBL_AND_HEMISPHERE_WGSL,
+        MULTI_LIGHT_WGSL,
         GLASS_3D_BODY_WGSL,
     ])
 }
@@ -211,6 +214,16 @@ mod tests {
                 1,
                 "{name} must share a single sample_ibl_env definition"
             );
+            assert_eq!(
+                src.matches("struct SceneLightsUniform").count(),
+                1,
+                "{name} must contain exactly one SceneLightsUniform"
+            );
+            assert_eq!(
+                src.matches("fn eval_multi_lights(").count(),
+                1,
+                "{name} must share a single eval_multi_lights definition"
+            );
         }
 
         assert!(
@@ -259,6 +272,14 @@ mod tests {
                 !body.contains("fn sample_ibl_env("),
                 "{name} must not duplicate sample_ibl_env"
             );
+            assert!(
+                !body.contains("struct SceneLightsUniform"),
+                "{name} must not duplicate SceneLightsUniform"
+            );
+            assert!(
+                !body.contains("fn eval_multi_lights("),
+                "{name} must not duplicate eval_multi_lights"
+            );
         }
     }
 
@@ -273,6 +294,25 @@ mod tests {
             size % 16,
             0,
             "ShadowMapUniform size must be 16-byte aligned"
+        );
+    }
+
+    #[test]
+    fn scene_lights_uniform_layout_matches_wgsl_size_and_alignment() {
+        let light_size = std::mem::size_of::<crate::vertex::GpuSceneLight>();
+        let uniform_size = std::mem::size_of::<crate::vertex::SceneLightsUniform>();
+        assert_eq!(
+            light_size, 64,
+            "GpuSceneLight must match 64-byte WGSL layout"
+        );
+        assert_eq!(
+            uniform_size, 1040,
+            "SceneLightsUniform must match 1040-byte WGSL layout (16 + 16*64)"
+        );
+        assert_eq!(
+            uniform_size % 16,
+            0,
+            "SceneLightsUniform size must be 16-byte aligned"
         );
     }
 }

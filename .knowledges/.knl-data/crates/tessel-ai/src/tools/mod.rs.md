@@ -11,7 +11,7 @@
 - `enrich_workspace_id_schemas` (function, line 171) calls 0 linked, 8 skipped (local-receiver 8)
 - `tool_definitions` (function, line 193) calls 8 linked, 7 skipped (local-receiver 7)
 - `tool_definitions_for_modes` (function, line 207) calls 2 linked, 11 skipped (local-receiver 11)
-- `tool_definitions_has_207_unique_tools` (function, line 234) calls 1 linked, 6 skipped (local-receiver 6)
+- `tool_definitions_has_210_unique_tools` (function, line 234) calls 1 linked, 6 skipped (local-receiver 6)
 - `mcp_schema_to_handler_parity_for_all_tools` (function, line 247) calls 7 linked, 16 skipped (local-receiver 16)
 - `phase_l_and_m_mcp_tools_roundtrip_and_undo` (function, line 316) calls 8 linked, 14 skipped (local-receiver 14)
 - `g1_character_set_node_skinned_roundtrip_and_inspect_weights` (function, line 416) calls 7 linked, 12 skipped (local-receiver 12)
@@ -25,3 +25,4 @@
 - `b2_parent_node_name_mesh_join_glob_and_a3_draft_mode_mcp_roundtrip` (function, line 2235) calls 8 linked, 12 skipped (local-receiver 12)
 - `b4_viewport_background_mcp_schema_translator_and_undo_redo` (function, line 2307) calls 7 linked, 24 skipped (local-receiver 22, external-callee 2)
 - `c1a_ibl_and_hemisphere_mcp_schema_translator_and_undo_redo` (function, line 2514) calls 10 linked, 20 skipped (local-receiver 19, external-callee 1)
+- `c1b_multi_light_mcp_schema_translator_aiming_and_undo_redo` (function, line 2705) calls 10 linked, 24 skipped (local-receiver 24)

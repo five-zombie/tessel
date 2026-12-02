@@ -121,7 +121,8 @@
       "order": 6,
       "meta": "Laporan audit, gap analysis, dan evaluasi arsitektur",
       "docs": {
-        "phase-c1a-ibl-hemisphere-audit_v1.md": { "title": "Phase C1a Audit: Sky/HDRI IBL & Hemisphere Light v1", "order": 1 },
+        "phase-c1b-multi-light-audit_v1.md": { "title": "Phase C1b Audit: Point, Spot & Rim Light Nodes v1", "order": 1 },
+        "phase-c1a-ibl-hemisphere-audit_v1.md": { "title": "Phase C1a Audit: Sky/HDRI IBL & Hemisphere Light v1", "order": 2 },
         "phase-b4-viewport-bg-audit_v1.md": { "title": "Phase B4 Audit: Viewport Background Options Parity & Regression Suite v1", "order": 2 },
         "phases-x4-b2-audit_v1.md": { "title": "Phases X4 & B2 Audit: Character Timeline Command Bus & MCP Viewport Background v1", "order": 3 },
         "phase-x5a-audit_v1.md": { "title": "Phase X5a Audit: tessel-core Minor Bug Fixes v1", "order": 4 },

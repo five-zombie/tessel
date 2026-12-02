@@ -54,13 +54,16 @@ pub use pixel::{
 pub use scene::{
     check_scene_overlaps, compute_align_to_node_transform, compute_ground_node_transform,
     compute_ground_node_transform_cached, compute_snap_to_surface_transform, is_ancestor_or_self,
-    is_node_effectively_visible, node_world_bounds_with_override, raycast_scene,
-    scene_visible_world_bounds, validate_node_name, world_delta_to_local_translation, AlignSide,
-    AppMode, CameraBookmark, EnvironmentSettings, LightingSettings, LookDevPreset, NodeId,
-    NodeKind, NodeMaterialOverride, NprLookParams, PostProcessSettings, PrefabSubtreeNode,
-    ReferenceImagePlane, SceneNode, SceneOverlapPair, SceneRayHit, SceneRaycastCache, SceneState,
-    SkyPreset, SumieSettings, Transform, ViewportBackgroundMode, ViewportShadingMode,
-    MAX_NODE_HIERARCHY_DEPTH, MAX_NODE_NAME_LEN,
+    is_light_node_effectively_visible, is_node_effectively_visible,
+    light_direction_from_world_matrix, light_node_world_matrix, node_world_bounds_with_override,
+    quat_from_light_direction, raycast_scene, scene_visible_world_bounds,
+    select_active_scene_lights, validate_node_name, world_delta_to_local_translation,
+    ActiveSceneLight, AlignSide, AppMode, CameraBookmark, EnvironmentSettings, LightingSettings,
+    LookDevPreset, NodeId, NodeKind, NodeMaterialOverride, NprLookParams, PostProcessSettings,
+    PrefabSubtreeNode, ReferenceImagePlane, SceneLight, SceneLightKind, SceneNode,
+    SceneOverlapPair, SceneRayHit, SceneRaycastCache, SceneState, SkyPreset, SumieSettings,
+    Transform, ViewportBackgroundMode, ViewportShadingMode, MAX_ACTIVE_SCENE_LIGHTS,
+    MAX_NODE_HIERARCHY_DEPTH, MAX_NODE_NAME_LEN, MAX_SCENE_LIGHT_NODES,
 };
 pub use voxel::{
     greedy_mesh_chunk_split, greedy_mesh_volume, greedy_mesh_volume_split, ChunkCoord,

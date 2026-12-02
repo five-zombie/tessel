@@ -1278,6 +1278,186 @@ pub(super) fn execute(
                 "lighting": scene.lighting
             }))
         }
+        "scene_add_light" => {
+            if scene.scene_lights.len() >= tessel_core::MAX_SCENE_LIGHT_NODES {
+                return Err(AiError::InvalidArguments(format!(
+                    "scene light limit ({}) reached; delete an unused light first",
+                    tessel_core::MAX_SCENE_LIGHT_NODES
+                )));
+            }
+            let kind = match args.get("kind") {
+                None | Some(Value::Null) => tessel_core::SceneLightKind::Point,
+                Some(v) => parse_scene_light_kind_value(v)?,
+            };
+            let mut light = tessel_core::SceneLight::default_for_kind(kind);
+            apply_scene_light_args(args, &mut light)?;
+
+            let name = match args.get("name") {
+                None | Some(Value::Null) => match kind {
+                    tessel_core::SceneLightKind::Point => "Point Light".to_string(),
+                    tessel_core::SceneLightKind::Spot => "Spot Light".to_string(),
+                    tessel_core::SceneLightKind::Rim => "Rim Light".to_string(),
+                },
+                Some(Value::String(s)) => s.clone(),
+                Some(_) => {
+                    return Err(AiError::InvalidArguments("'name' must be a string".into()));
+                }
+            };
+            let parent =
+                resolve_optional_single_node_id(args, "parent_node_id", "parent_node_name", scene)?;
+            let parent_mat = parent
+                .map(|pid| scene.node_world_matrix(pid))
+                .unwrap_or(glam::Mat4::IDENTITY);
+            let translation =
+                parse_opt_vec3(args, "position")?.unwrap_or(glam::Vec3::new(0.0, 2.0, 0.0));
+            let rotation = parse_opt_light_local_rotation(args, translation, parent_mat)?
+                .unwrap_or(glam::Quat::IDENTITY);
+            let transform = tessel_core::Transform {
+                translation,
+                rotation,
+                scale: glam::Vec3::ONE,
+            };
+
+            history.execute(
+                scene,
+                Command::AddLightNode {
+                    name,
+                    light,
+                    transform,
+                    parent,
+                },
+            )?;
+            let id = scene.selected_node.ok_or_else(|| {
+                AiError::InvalidArguments("light creation produced no node".into())
+            })?;
+            let mut out = scene_light_entry_json(scene, id, None);
+            let (_, active_count) = tessel_core::select_active_scene_lights(scene);
+            out["ok"] = json!(true);
+            out["active_in_shader_count"] = json!(active_count);
+            out["max_active_lights"] = json!(tessel_core::MAX_ACTIVE_SCENE_LIGHTS);
+            Ok(out)
+        }
+        "scene_update_light" => {
+            let node_id = resolve_single_node_id(args, "node_id", "node_name", scene, false)?;
+            let existing_light = *scene.scene_lights.get(&node_id).ok_or_else(|| {
+                AiError::InvalidArguments(format!("node {} is not a scene light node", node_id.0))
+            })?;
+            let existing_node = scene
+                .nodes
+                .get(&node_id)
+                .ok_or_else(|| AiError::InvalidArguments(format!("node {} not found", node_id.0)))?
+                .clone();
+
+            let mut updated_light = existing_light;
+            if let Some(v) = args.get("kind").filter(|v| !v.is_null()) {
+                updated_light.kind = parse_scene_light_kind_value(v)?;
+            }
+            let light_fields_changed = args.get("kind").is_some_and(|v| !v.is_null())
+                | apply_scene_light_args(args, &mut updated_light)?;
+
+            let mut next_transform = existing_node.transform;
+            let mut transform_changed = false;
+            if let Some(pos) = parse_opt_vec3(args, "position")? {
+                next_transform.translation = pos;
+                transform_changed = true;
+            }
+            let parent_mat = existing_node
+                .parent
+                .map(|pid| scene.node_world_matrix(pid))
+                .unwrap_or(glam::Mat4::IDENTITY);
+            if let Some(rot) =
+                parse_opt_light_local_rotation(args, next_transform.translation, parent_mat)?
+            {
+                next_transform.rotation = rot;
+                transform_changed = true;
+            }
+
+            let visible_override = parse_opt_bool_opt(args, "visible")?;
+
+            let mut cmds = Vec::new();
+            if light_fields_changed {
+                cmds.push(Command::UpdateLightNode {
+                    node_id,
+                    light: updated_light,
+                });
+            }
+            if transform_changed {
+                cmds.push(Command::SetNodeTransform {
+                    node_id,
+                    transform: next_transform,
+                });
+            }
+            if let Some(visible) = visible_override {
+                cmds.push(Command::SetNodeVisibility { node_id, visible });
+            }
+            execute_commands(history, scene, cmds)?;
+
+            let mut out = scene_light_entry_json(scene, node_id, None);
+            let (_, active_count) = tessel_core::select_active_scene_lights(scene);
+            out["ok"] = json!(true);
+            out["active_in_shader_count"] = json!(active_count);
+            out["max_active_lights"] = json!(tessel_core::MAX_ACTIVE_SCENE_LIGHTS);
+            Ok(out)
+        }
+        "scene_list_lights" => {
+            let kind_filter = match args.get("kind") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(parse_scene_light_kind_value(v)?),
+            };
+            let enabled_only = parse_opt_bool_opt(args, "enabled_only")?.unwrap_or(false);
+            let name_glob = parse_opt_str(args, "name_glob")?;
+
+            let (active_slots, active_count) = tessel_core::select_active_scene_lights(scene);
+            let active_ids: std::collections::BTreeSet<NodeId> = active_slots
+                .iter()
+                .take(active_count)
+                .flatten()
+                .map(|entry| entry.node_id)
+                .collect();
+
+            let mut lights = Vec::new();
+            for (&node_id, light) in &scene.scene_lights {
+                let Some(node) = scene.nodes.get(&node_id) else {
+                    continue;
+                };
+                if let Some(expected_kind) = kind_filter {
+                    if light.kind != expected_kind {
+                        continue;
+                    }
+                }
+                if enabled_only
+                    && (!light.enabled
+                        || !tessel_core::is_light_node_effectively_visible(scene, node_id))
+                {
+                    continue;
+                }
+                if let Some(pat) = name_glob {
+                    let matched = if pat.contains('*') || pat.contains('?') {
+                        super::glob_match(pat, &node.name)
+                    } else {
+                        node.name == pat
+                    };
+                    if !matched {
+                        continue;
+                    }
+                }
+                lights.push(scene_light_entry_json(
+                    scene,
+                    node_id,
+                    Some(active_ids.contains(&node_id)),
+                ));
+            }
+
+            Ok(json!({
+                "ok": true,
+                "count": lights.len(),
+                "total_lights": scene.scene_lights.len(),
+                "active_in_shader_count": active_count,
+                "max_active_lights": tessel_core::MAX_ACTIVE_SCENE_LIGHTS,
+                "max_scene_lights": tessel_core::MAX_SCENE_LIGHT_NODES,
+                "lights": lights
+            }))
+        }
         "scene_set_environment" => {
             let reset = parse_opt_bool_opt(args, "reset")?.unwrap_or(false);
             let mut env = if reset {
@@ -2292,4 +2472,202 @@ fn apply_environment_ibl_and_hemisphere_args(
         changed = true;
     }
     Ok(changed)
+}
+
+fn parse_scene_light_kind_value(val: &Value) -> Result<tessel_core::SceneLightKind, AiError> {
+    let raw = val.as_str().ok_or_else(|| {
+        AiError::InvalidArguments("'kind' must be 'point', 'spot', or 'rim'".into())
+    })?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "point" => Ok(tessel_core::SceneLightKind::Point),
+        "spot" => Ok(tessel_core::SceneLightKind::Spot),
+        "rim" => Ok(tessel_core::SceneLightKind::Rim),
+        _ => Err(AiError::InvalidArguments(format!(
+            "unsupported light kind '{raw}'; expected 'point', 'spot', or 'rim'"
+        ))),
+    }
+}
+
+fn parse_hex_srgb_rgb(raw: &str) -> Result<[f32; 3], AiError> {
+    let hex = raw.trim().trim_start_matches('#');
+    if hex.len() != 6 || !hex.is_ascii() {
+        return Err(AiError::InvalidArguments(
+            "'hex' must be 6 ASCII hex digits '#RRGGBB'".into(),
+        ));
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16)
+        .map_err(|_| AiError::InvalidArguments("invalid hex red component".into()))?;
+    let g = u8::from_str_radix(&hex[2..4], 16)
+        .map_err(|_| AiError::InvalidArguments("invalid hex green component".into()))?;
+    let b = u8::from_str_radix(&hex[4..6], 16)
+        .map_err(|_| AiError::InvalidArguments("invalid hex blue component".into()))?;
+    Ok([
+        f32::from(r) / 255.0,
+        f32::from(g) / 255.0,
+        f32::from(b) / 255.0,
+    ])
+}
+
+fn apply_scene_light_args(
+    args: &Value,
+    light: &mut tessel_core::SceneLight,
+) -> Result<bool, AiError> {
+    let mut changed = false;
+    let has_color = args.get("color").is_some_and(|v| !v.is_null());
+    let has_hex = args.get("hex").is_some_and(|v| !v.is_null());
+    if has_color && has_hex {
+        return Err(AiError::InvalidArguments(
+            "specify either 'color' or 'hex', not both".into(),
+        ));
+    }
+    if let Some(rgb) = read_opt_rgb(args, "color", 0.0, 1.0)? {
+        light.color = rgb;
+        changed = true;
+    } else if has_hex {
+        let hex_str = args
+            .get("hex")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AiError::InvalidArguments("'hex' must be a string '#RRGGBB'".into()))?;
+        light.color = parse_hex_srgb_rgb(hex_str)?;
+        changed = true;
+    }
+    if let Some(v) = read_opt_bounded_f32(args, "intensity", 0.0, 50.0)? {
+        light.intensity = v;
+        changed = true;
+    }
+    if let Some(v) = read_opt_bounded_f32(args, "range", 0.05, 500.0)? {
+        light.range = v;
+        changed = true;
+    }
+    let explicit_outer = read_opt_bounded_f32(args, "outer_cone_deg", 1.0, 89.5)?;
+    let explicit_inner = read_opt_bounded_f32(args, "inner_cone_deg", 0.0, 89.0)?;
+    if let Some(outer) = explicit_outer {
+        light.outer_cone_deg = outer;
+        changed = true;
+    }
+    if let Some(inner) = explicit_inner {
+        if inner > light.outer_cone_deg {
+            return Err(AiError::InvalidArguments(
+                "'inner_cone_deg' must be <= 'outer_cone_deg'".into(),
+            ));
+        }
+        light.inner_cone_deg = inner;
+        changed = true;
+    } else if explicit_outer.is_some() && light.inner_cone_deg > light.outer_cone_deg {
+        light.inner_cone_deg = light.outer_cone_deg.min(89.0);
+    }
+    if let Some(enabled) = parse_opt_bool_opt(args, "enabled")? {
+        light.enabled = enabled;
+        changed = true;
+    }
+    Ok(changed)
+}
+
+fn parse_opt_light_local_rotation(
+    args: &Value,
+    local_pos: glam::Vec3,
+    parent_mat: glam::Mat4,
+) -> Result<Option<glam::Quat>, AiError> {
+    let has_rot = args.get("rotation_deg").is_some_and(|v| !v.is_null());
+    let has_dir = args.get("direction").is_some_and(|v| !v.is_null());
+    let has_target = args.get("target").is_some_and(|v| !v.is_null());
+    let mode_count = usize::from(has_rot) + usize::from(has_dir) + usize::from(has_target);
+    if mode_count > 1 {
+        return Err(AiError::InvalidArguments(
+            "specify at most one of 'rotation_deg', 'direction', or 'target'".into(),
+        ));
+    }
+    if has_rot {
+        return Ok(Some(parse_rotation_deg(args)?));
+    }
+    if has_dir {
+        let world_dir = parse_opt_vec3(args, "direction")?
+            .ok_or_else(|| AiError::InvalidArguments("'direction' must be [dx, dy, dz]".into()))?;
+        if world_dir.length_squared() <= 1e-8 {
+            return Err(AiError::InvalidArguments(
+                "'direction' must be a non-zero finite vector".into(),
+            ));
+        }
+        let parent_rot = tessel_core::safe_matrix_rotation(parent_mat);
+        let local_dir = parent_rot.inverse() * world_dir;
+        let q = tessel_core::quat_from_light_direction(local_dir).map_err(|_| {
+            AiError::InvalidArguments("'direction' must be a non-zero finite vector".into())
+        })?;
+        return Ok(Some(q));
+    }
+    if has_target {
+        let target = parse_opt_vec3(args, "target")?
+            .ok_or_else(|| AiError::InvalidArguments("'target' must be [tx, ty, tz]".into()))?;
+        let world_pos = parent_mat.transform_point3(local_pos);
+        let world_dir = target - world_pos;
+        if world_dir.length_squared() <= 1e-8 {
+            return Err(AiError::InvalidArguments(
+                "'target' must be distinct from the light's world position".into(),
+            ));
+        }
+        let parent_rot = tessel_core::safe_matrix_rotation(parent_mat);
+        let local_dir = parent_rot.inverse() * world_dir;
+        let q = tessel_core::quat_from_light_direction(local_dir).map_err(|_| {
+            AiError::InvalidArguments("'target' must produce a valid aiming direction".into())
+        })?;
+        return Ok(Some(q));
+    }
+    Ok(None)
+}
+
+fn scene_light_entry_json(
+    scene: &SceneState,
+    node_id: NodeId,
+    precomputed_active_in_shader: Option<bool>,
+) -> Value {
+    let node = scene.nodes.get(&node_id);
+    let light = scene
+        .scene_lights
+        .get(&node_id)
+        .copied()
+        .unwrap_or_default();
+    let world_mat = tessel_core::light_node_world_matrix(scene, node_id);
+    let world_pos = world_mat.transform_point3(glam::Vec3::ZERO);
+    let world_dir = tessel_core::light_direction_from_world_matrix(world_mat);
+    let (pos, rot_deg, name, visible, parent) = match node {
+        Some(n) => {
+            let (rx, ry, rz) = n.transform.rotation.to_euler(glam::EulerRot::XYZ);
+            (
+                n.transform.translation.to_array(),
+                [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()],
+                n.name.as_str(),
+                n.visible,
+                n.parent.map(|p| p.0),
+            )
+        }
+        None => ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], "", false, None),
+    };
+    let effectively_visible = tessel_core::is_light_node_effectively_visible(scene, node_id);
+    let active_in_shader = precomputed_active_in_shader.unwrap_or_else(|| {
+        let (slots, count) = tessel_core::select_active_scene_lights(scene);
+        slots
+            .iter()
+            .take(count)
+            .flatten()
+            .any(|e| e.node_id == node_id)
+    });
+    json!({
+        "node_id": node_id.0,
+        "name": name,
+        "kind": light.kind.as_str(),
+        "enabled": light.enabled,
+        "visible": visible,
+        "effectively_visible": effectively_visible,
+        "active_in_shader": active_in_shader,
+        "parent": parent,
+        "position": pos,
+        "rotation_deg": rot_deg,
+        "world_position": world_pos.to_array(),
+        "world_direction": world_dir.to_array(),
+        "color": light.color,
+        "intensity": light.intensity,
+        "range": light.range,
+        "inner_cone_deg": light.inner_cone_deg,
+        "outer_cone_deg": light.outer_cone_deg
+    })
 }

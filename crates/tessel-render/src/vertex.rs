@@ -202,3 +202,74 @@ impl Default for ShadowMapUniform {
         }
     }
 }
+
+/// GPU layout for one active scene light (`Point`, `Spot`, or `Rim`) matching `multi_light.wgsl` (64 bytes).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub struct GpuSceneLight {
+    /// `[world_pos_x, world_pos_y, world_pos_z, range]`
+    pub pos_range: [f32; 4],
+    /// `[world_dir_x, world_dir_y, world_dir_z, kind (0=Point, 1=Spot, 2=Rim)]`
+    pub dir_kind: [f32; 4],
+    /// `[linear_r, linear_g, linear_b, intensity]`
+    pub color_intensity: [f32; 4],
+    /// `[cos_inner_cone, cos_outer_cone, 0.0, 0.0]`
+    pub cone_params: [f32; 4],
+}
+
+/// Bounded multi-light uniform buffer matching `SceneLightsUniform` in `multi_light.wgsl` (1040 bytes).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub struct SceneLightsUniform {
+    /// `[active_count (0..=16), 0, 0, 0]`
+    pub header: [u32; 4],
+    pub lights: [GpuSceneLight; tessel_core::MAX_ACTIVE_SCENE_LIGHTS],
+}
+
+impl Default for SceneLightsUniform {
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}
+
+impl SceneLightsUniform {
+    /// Packs up to `MAX_ACTIVE_SCENE_LIGHTS` active visible scene lights without heap allocations.
+    pub fn from_scene(scene: &tessel_core::SceneState) -> Self {
+        let mut out = Self::default();
+        let (active, count) = tessel_core::select_active_scene_lights(scene);
+        out.header[0] = count as u32;
+        for (idx, maybe_entry) in active.iter().take(count).enumerate() {
+            if let Some(entry) = maybe_entry {
+                let lin = srgb_rgb_to_linear(entry.light.color, [1.0, 1.0, 1.0]);
+                let outer_rad = entry.light.outer_cone_deg.clamp(1.0, 89.5).to_radians();
+                let inner_rad = entry
+                    .light
+                    .inner_cone_deg
+                    .clamp(0.0, entry.light.outer_cone_deg.min(89.0))
+                    .to_radians();
+                out.lights[idx] = GpuSceneLight {
+                    pos_range: [
+                        entry.world_position.x,
+                        entry.world_position.y,
+                        entry.world_position.z,
+                        finite_or(entry.light.range, 10.0).clamp(0.05, 500.0),
+                    ],
+                    dir_kind: [
+                        entry.world_direction.x,
+                        entry.world_direction.y,
+                        entry.world_direction.z,
+                        entry.light.kind.gpu_kind_id(),
+                    ],
+                    color_intensity: [
+                        lin[0],
+                        lin[1],
+                        lin[2],
+                        finite_or(entry.light.intensity, 0.0).clamp(0.0, 50.0),
+                    ],
+                    cone_params: [inner_rad.cos(), outer_rad.cos(), 0.0, 0.0],
+                };
+            }
+        }
+        out
+    }
+}

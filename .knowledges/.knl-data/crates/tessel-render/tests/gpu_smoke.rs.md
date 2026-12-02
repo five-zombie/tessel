@@ -17,3 +17,4 @@
 - `x3_glass_shadow_softness_parity_and_composed_shaders_gpu_smoke` (function, line 1459) calls 13 linked, 66 skipped (local-receiver 51, external-callee 15)
 - `smoke_b4_viewport_background_modes_3d_and_pixel_fallback` (function, line 1675) calls 10 linked, 51 skipped (local-receiver 28, external-callee 23)
 - `smoke_c1a_ibl_and_hemisphere_lighting_3d` (function, line 1841) calls 7 linked, 48 skipped (local-receiver 30, external-callee 18)
+- `smoke_c1b_multi_light_point_spot_rim_3d` (function, line 2042) calls 13 linked, 78 skipped (local-receiver 52, external-callee 26)

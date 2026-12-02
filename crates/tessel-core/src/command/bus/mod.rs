@@ -746,6 +746,18 @@ pub enum Command {
     SetSumieSettings(crate::scene::SumieSettings),
     SetEnvironmentSettings(crate::scene::EnvironmentSettings),
     SetLightingSettings(crate::scene::LightingSettings),
+    /// Adds a local/accent light node (`Point`, `Spot`, or `Rim`) to the scene graph (`C1b`).
+    AddLightNode {
+        name: String,
+        light: crate::scene::SceneLight,
+        transform: Transform,
+        parent: Option<NodeId>,
+    },
+    /// Updates light parameters of an existing `NodeKind::Light` node (`C1b`).
+    UpdateLightNode {
+        node_id: NodeId,
+        light: crate::scene::SceneLight,
+    },
     /// Paints a directional/vertical vertex-color gradient across a `LowPolyMesh` (`C3b`).
     PaintMeshGradient {
         node_id: NodeId,
@@ -797,6 +809,7 @@ pub enum UndoDelta {
         previous_collision_hull: Option<crate::mesh::CollisionHull>,
         previous_mesh_instances: Option<Vec<Transform>>,
         previous_material_override: Option<crate::scene::NodeMaterialOverride>,
+        previous_light: Option<crate::scene::SceneLight>,
     },
     RestoreSelection(Option<NodeId>),
     RestoreNodeTransform {
@@ -1043,6 +1056,10 @@ pub enum UndoDelta {
     RestoreSumieSettings(crate::scene::SumieSettings),
     RestoreEnvironmentSettings(crate::scene::EnvironmentSettings),
     RestoreLightingSettings(crate::scene::LightingSettings),
+    RestoreLightNode {
+        node_id: NodeId,
+        previous: crate::scene::SceneLight,
+    },
     RestoreNodeMaterialOverride {
         node_id: NodeId,
         previous: Option<crate::scene::NodeMaterialOverride>,
@@ -1121,6 +1138,8 @@ impl Command {
             | Self::SetSumieSettings(..)
             | Self::SetEnvironmentSettings(..)
             | Self::SetLightingSettings(..)
+            | Self::AddLightNode { .. }
+            | Self::UpdateLightNode { .. }
             | Self::SetNodeMaterialOverride { .. }
             | Self::RemapPaletteIndex { .. }
             | Self::PruneUnusedPalette

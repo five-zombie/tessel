@@ -11,3 +11,7 @@
 - `MaterialUniform.default` (method, line 132)
 - `ShadowMapUniform` (struct, line 148)
 - `ShadowMapUniform.default` (method, line 179) calls 2 linked, 1 skipped (local-receiver 1)
+- `GpuSceneLight` (struct, line 209)
+- `SceneLightsUniform` (struct, line 223)
+- `SceneLightsUniform.default` (method, line 230) calls 0 linked, 1 skipped (local-receiver 1)
+- `SceneLightsUniform.from_scene` (method, line 237) calls 3 linked, 15 skipped (local-receiver 15)
