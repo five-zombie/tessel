@@ -44,6 +44,17 @@ pub enum AiError {
         timeout_secs: u64,
         hint: String,
     },
+
+    #[error("WORKSPACE_REQUIRED: a valid workspace_id (header X-Tessel-Workspace-Id or body workspace_id) is required for this tool")]
+    WorkspaceRequired,
+
+    #[error("WORKSPACE_NOT_FOUND: workspace_id is not registered or was revoked")]
+    WorkspaceNotFound,
+
+    #[error(
+        "WORKSPACE_MISMATCH: conflicting workspace_id values between header, params, and arguments"
+    )]
+    WorkspaceMismatch,
 }
 
 impl AiError {
@@ -53,6 +64,10 @@ impl AiError {
             Self::Core(CoreError::InvalidPaletteIndex) => "INVALID_PALETTE_INDEX",
             Self::Core(CoreError::OutOfBounds) | Self::OutOfBounds => "OUT_OF_BOUNDS",
             Self::Io(IoError::ExportPathDenied(_)) => "EXPORT_PATH_DENIED",
+            Self::Io(IoError::WorkspaceAccessDenied(_)) => "WORKSPACE_ACCESS_DENIED",
+            Self::WorkspaceRequired => "WORKSPACE_REQUIRED",
+            Self::WorkspaceNotFound => "WORKSPACE_NOT_FOUND",
+            Self::WorkspaceMismatch => "WORKSPACE_MISMATCH",
             Self::BatchLimitExceeded => "BATCH_LIMIT_EXCEEDED",
             Self::UnknownTool(_) => "UNKNOWN_TOOL",
             Self::InvalidArguments(_) => "INVALID_ARGUMENTS",
@@ -73,15 +88,20 @@ impl AiError {
             "OUT_OF_BOUNDS" => "Keep voxel coordinates within [-256, 256].",
             "BATCH_LIMIT_EXCEEDED" => "Split large fills into smaller boxes under 50,000 voxels.",
             "EXPORT_PATH_DENIED" => "Provide a relative filename without '..' traversal.",
+            "WORKSPACE_ACCESS_DENIED" => "Provide a relative path strictly inside the authorized workspace directory without '..' or symlink escapes.",
+            "WORKSPACE_REQUIRED" => "Authorize a workspace in Tessel Settings, copy its workspace_id, and send it via X-Tessel-Workspace-Id header or workspace_id argument.",
+            "WORKSPACE_NOT_FOUND" => "Verify the workspace_id with the user (copy it from Tessel Settings -> MCP Workspaces).",
+            "WORKSPACE_MISMATCH" => "Ensure header X-Tessel-Workspace-Id and body workspace_id match, or omit body workspace_id when the header is set.",
             _ => "Inspect the message and retry with valid parameters.",
         }
     }
 
     pub fn to_structured_json(&self) -> Value {
+        let safe_msg = crate::observability::redact_sensitive_text(&self.to_string());
         json!({
             "ok": false,
             "code": self.structured_code(),
-            "message": self.to_string(),
+            "message": safe_msg,
             "hint": self.hint(),
         })
     }

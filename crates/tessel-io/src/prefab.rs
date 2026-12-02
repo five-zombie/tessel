@@ -175,29 +175,47 @@ pub fn decode_prefab_json(bytes: &[u8]) -> Result<PrefabFile, IoError> {
     Ok(prefab)
 }
 
-/// Atomically writes a [`PrefabFile`] to `path` using a unique sibling temp file + rename.
+/// Atomically writes a [`PrefabFile`] to `path` using a unique sibling temp file (`create_new`) + rename.
 pub fn save_prefab_atomic(path: &Path, prefab: &PrefabFile) -> Result<(), IoError> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
     }
-    let bytes = encode_prefab_json(prefab)?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
+    let parent_dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => fs::canonicalize(p)?,
+        _ => fs::canonicalize(".")?,
+    };
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
         .unwrap_or("prefab");
-    let tmp_path = path.with_file_name(format!(".{file_name}.{pid}.{seq}.tmp"));
-    if let Err(err) = fs::write(&tmp_path, bytes) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
+    let final_target = parent_dir.join(file_name);
+    if let Ok(meta) = fs::symlink_metadata(&final_target) {
+        if meta.file_type().is_symlink() {
+            return Err(IoError::ExportPathDenied(
+                "cannot overwrite symlink destination".into(),
+            ));
+        }
     }
-    if let Err(err) = fs::rename(&tmp_path, path) {
+    let bytes = encode_prefab_json(prefab)?;
+    let tmp_path = parent_dir.join(format!(".{file_name}.tmp.{}", crate::unique_temp_suffix()));
+    let write_res: Result<(), IoError> = (|| {
+        use std::io::Write as _;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp_path, &final_target)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
+        return Err(err);
     }
     Ok(())
 }
@@ -216,14 +234,28 @@ pub fn load_prefab(path: &Path) -> Result<PrefabFile, IoError> {
     decode_prefab_json(&buf)
 }
 
-/// Lists all `*.tesselprefab.json` files inside `dir`, sorted deterministically by filename.
+/// Lists all non-symlink `*.tesselprefab.json` files inside `dir`, sorted deterministically by filename.
 pub fn list_prefabs_in_dir(dir: &Path) -> Result<Vec<String>, IoError> {
-    if !dir.exists() {
+    let Ok(dir_meta) = fs::symlink_metadata(dir) else {
+        return Ok(Vec::new());
+    };
+    if dir_meta.file_type().is_symlink() {
+        return Err(IoError::ExportPathDenied(
+            "prefabs directory cannot be a symlink".into(),
+        ));
+    }
+    if !dir_meta.is_dir() {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
         let fname = entry.file_name();
         let Some(name_str) = fname.to_str() else {
             continue;

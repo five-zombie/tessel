@@ -1,0 +1,774 @@
+use std::path::{Path, PathBuf};
+
+use tessel_core::{Command, HistoryStack, SceneState};
+use tessel_io::WorkspaceEntry;
+use tessel_render::{OrbitCamera, PixelCamera2D};
+
+use crate::project_files::ProjectFileManager;
+
+/// Maximum number of simultaneously open GUI editor tabs (`W3b`).
+pub const MAX_OPEN_TABS: usize = 16;
+
+/// Opaque identifier for an editor tab session in `TabManager`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TabId(pub u64);
+
+/// Explicit MCP ownership scope of a [`TabSession`] (`SEC-06`).
+///
+/// Revoking a workspace transitions its tabs to [`TabMcpScope::DetachedLocal`] so they keep
+/// their unsaved edits in the GUI while remaining strictly unreachable by unauthenticated/default
+/// (`workspace_id = None`) MCP clients.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TabMcpScope {
+    /// Default un-scoped tab reachable when MCP omits `workspace_id`.
+    Default,
+    /// Tab strictly bound to an authorized workspace ID.
+    Workspace(String),
+    /// Local GUI-only tab detached from a revoked workspace; never targetable by MCP.
+    DetachedLocal,
+}
+
+impl TabMcpScope {
+    pub fn from_workspace_opt(ws: Option<String>) -> Self {
+        match ws {
+            Some(id) => Self::Workspace(id),
+            None => Self::Default,
+        }
+    }
+
+    pub fn workspace_id(&self) -> Option<&str> {
+        match self {
+            Self::Workspace(id) => Some(id.as_str()),
+            Self::Default | Self::DetachedLocal => None,
+        }
+    }
+
+    pub fn matches_mcp_target(&self, workspace_id: Option<&str>) -> bool {
+        match (self, workspace_id) {
+            (Self::Default, None) => true,
+            (Self::Workspace(id), Some(req)) => {
+                tessel_ai::mcp::workspace::constant_time_eq(id.as_bytes(), req.as_bytes())
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Resolves which authorized workspace (if any) contains `path` by canonical path containment (`F-01`, `SEC-06`).
+pub fn workspace_for_path(path: &Path, workspaces: &[WorkspaceEntry]) -> Option<String> {
+    let canon = std::fs::canonicalize(path).ok().or_else(|| {
+        let parent = path.parent().and_then(|p| std::fs::canonicalize(p).ok())?;
+        Some(parent.join(path.file_name()?))
+    })?;
+    for ws in workspaces {
+        let root = std::fs::canonicalize(&ws.root_dir).unwrap_or_else(|_| ws.root_dir.clone());
+        if canon.starts_with(&root) {
+            return Some(ws.id.clone());
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NewProjectKind {
+    Pixel,
+    #[default]
+    Voxel,
+    LowPoly,
+}
+
+impl NewProjectKind {
+    pub const ALL: [Self; 3] = [Self::Pixel, Self::Voxel, Self::LowPoly];
+
+    pub fn from_app_mode(mode: tessel_core::AppMode) -> Option<Self> {
+        match mode {
+            tessel_core::AppMode::Pixel => Some(Self::Pixel),
+            tessel_core::AppMode::Voxel => Some(Self::Voxel),
+            tessel_core::AppMode::LowPoly => Some(Self::LowPoly),
+            tessel_core::AppMode::Character => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pixel => "Pixel",
+            Self::Voxel => "Voxel",
+            Self::LowPoly => "Low-Poly",
+        }
+    }
+}
+
+pub fn infer_canvas_origin(scene: &SceneState) -> NewProjectKind {
+    if let Some(kind) = NewProjectKind::from_app_mode(scene.active_mode) {
+        return kind;
+    }
+    if !scene.lowpoly_meshes.is_empty() {
+        NewProjectKind::LowPoly
+    } else if scene.active_voxel_node().is_some() {
+        NewProjectKind::Voxel
+    } else if scene.active_pixel_node().is_some() {
+        NewProjectKind::Pixel
+    } else {
+        NewProjectKind::LowPoly
+    }
+}
+
+pub fn create_project_scene(kind: NewProjectKind) -> Result<(SceneState, HistoryStack), String> {
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let cmd = match kind {
+        NewProjectKind::Pixel => Command::Transaction(vec![
+            Command::CreatePixelCanvas {
+                name: "Sprite 32x32".into(),
+                width: 32,
+                height: 32,
+            },
+            Command::SetMode(tessel_core::AppMode::Pixel),
+        ]),
+        NewProjectKind::Voxel => Command::Transaction(vec![
+            Command::CreateVoxelVolume {
+                name: "Voxel Volume".into(),
+            },
+            Command::SetMode(tessel_core::AppMode::Voxel),
+        ]),
+        NewProjectKind::LowPoly => Command::SetMode(tessel_core::AppMode::LowPoly),
+    };
+    history
+        .execute(&mut scene, cmd)
+        .map_err(|e| format!("Failed to initialize {} project: {e}", kind.label()))?;
+    Ok((scene, HistoryStack::new()))
+}
+
+pub fn create_character_project_scene() -> Result<(SceneState, HistoryStack), String> {
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    history
+        .execute(
+            &mut scene,
+            Command::Transaction(vec![
+                Command::ApplyBipedRig,
+                Command::SetMode(tessel_core::AppMode::Character),
+            ]),
+        )
+        .map_err(|e| format!("Failed to initialize Character project: {e}"))?;
+    Ok((scene, HistoryStack::new()))
+}
+
+/// Isolated per-tab editor document session (`W3b` multi-tab refactor).
+///
+/// Each tab owns its own `SceneState`, `HistoryStack`, file path & dirty tracking (via
+/// `ProjectFileManager`), MCP ownership scope (`mcp_scope`), chunked screenshot store, and cameras.
+pub struct TabSession {
+    pub tab_id: TabId,
+    pub mcp_scope: TabMcpScope,
+    pub scene: SceneState,
+    pub history: HistoryStack,
+    pub project_files: ProjectFileManager,
+    pub mcp_chunk_store: tessel_ai::ScreenshotChunkStore,
+    pub camera_3d: OrbitCamera,
+    pub camera_3d_target: Option<OrbitCamera>,
+    pub showcase_camera: OrbitCamera,
+    pub showcase_camera_target: Option<OrbitCamera>,
+    pub display_light_azimuth: f32,
+    pub display_light_elevation: f32,
+    pub camera_2d: PixelCamera2D,
+    pub last_fitted_pixel_canvas: Option<(tessel_core::NodeId, u32, u32)>,
+    pub render_preview: bool,
+    pub character_origin: NewProjectKind,
+    pub scene_generation: u64,
+}
+
+impl TabSession {
+    pub fn new(
+        tab_id: TabId,
+        workspace_id: Option<String>,
+        scene: SceneState,
+        history: HistoryStack,
+        file_path: Option<PathBuf>,
+        recovery_path: PathBuf,
+    ) -> Self {
+        let mut project_files = ProjectFileManager::with_recovery_path(recovery_path);
+        project_files.current_path = file_path;
+        project_files.mark_baseline_revision(scene.revision);
+        let display_light_azimuth = scene.light_azimuth;
+        let display_light_elevation = scene.light_elevation;
+        let character_origin = infer_canvas_origin(&scene);
+        Self {
+            tab_id,
+            mcp_scope: TabMcpScope::from_workspace_opt(workspace_id),
+            scene,
+            history,
+            project_files,
+            mcp_chunk_store: tessel_ai::ScreenshotChunkStore::new(),
+            camera_3d: OrbitCamera::new(),
+            camera_3d_target: None,
+            showcase_camera: OrbitCamera::default_showcase(),
+            showcase_camera_target: None,
+            display_light_azimuth,
+            display_light_elevation,
+            camera_2d: PixelCamera2D::new(),
+            last_fitted_pixel_canvas: None,
+            render_preview: false,
+            character_origin,
+            scene_generation: 0,
+        }
+    }
+
+    pub fn workspace_id(&self) -> Option<&str> {
+        self.mcp_scope.workspace_id()
+    }
+
+    pub fn file_path(&self) -> Option<&Path> {
+        self.project_files.current_path.as_deref()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.project_files.has_unsaved_changes(self.scene.revision)
+    }
+
+    pub fn set_file_path(&mut self, path: Option<PathBuf>) {
+        self.project_files.current_path = path;
+    }
+
+    pub fn finish_open(&mut self, path: PathBuf, loaded_revision: u64) {
+        self.project_files.finish_open(path, loaded_revision);
+    }
+
+    pub fn finish_save(&mut self, path: PathBuf, saved_revision: u64) {
+        self.project_files.finish_save(path, saved_revision);
+    }
+
+    pub fn title(&self) -> String {
+        self.project_files
+            .current_path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("Untitled")
+            .to_string()
+    }
+
+    pub fn reset_view_state(&mut self) {
+        self.camera_3d.reset();
+        self.camera_3d_target = None;
+        self.showcase_camera = OrbitCamera::default_showcase();
+        self.showcase_camera_target = None;
+        self.display_light_azimuth = self.scene.light_azimuth;
+        self.display_light_elevation = self.scene.light_elevation;
+        self.camera_2d.reset();
+        self.last_fitted_pixel_canvas = None;
+        self.render_preview = false;
+        self.scene.dirty_viewport = true;
+    }
+
+    pub fn replace_scene(
+        &mut self,
+        scene: SceneState,
+        history: HistoryStack,
+        clear_recovery: bool,
+    ) {
+        self.scene = scene;
+        self.history = history;
+        self.scene_generation = self.scene_generation.wrapping_add(1);
+        self.mcp_chunk_store.clear();
+        self.reset_view_state();
+        self.character_origin = infer_canvas_origin(&self.scene);
+        if clear_recovery {
+            self.project_files.clear_recovery_snapshot();
+        }
+    }
+
+    pub fn sync_after_external_scene_replace(&mut self) {
+        self.set_file_path(None);
+        self.project_files
+            .mark_baseline_revision(self.scene.revision);
+        self.scene_generation = self.scene_generation.wrapping_add(1);
+        self.mcp_chunk_store.clear();
+        self.reset_view_state();
+        self.character_origin = infer_canvas_origin(&self.scene);
+        self.project_files.clear_recovery_snapshot();
+    }
+}
+
+/// Manages open [`TabSession`] instances, enforcing non-empty invariant, tab caps,
+/// and strict workspace ownership isolation across GUI and MCP operations.
+pub struct TabManager {
+    tabs: Vec<TabSession>,
+    active_index: usize,
+    next_tab_id: u64,
+    recovery_path: PathBuf,
+}
+
+impl TabManager {
+    pub fn new(initial: TabSession, recovery_path: PathBuf) -> Self {
+        let next_tab_id = initial.tab_id.0.saturating_add(1).max(2);
+        Self {
+            tabs: vec![initial],
+            active_index: 0,
+            next_tab_id,
+            recovery_path,
+        }
+    }
+
+    fn alloc_id(&mut self) -> TabId {
+        let id = TabId(self.next_tab_id);
+        self.next_tab_id = self.next_tab_id.saturating_add(1);
+        id
+    }
+
+    fn tab_recovery_path(&self, tab_id: TabId) -> PathBuf {
+        let dir = self
+            .recovery_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        dir.join(format!("tab_{}.tessel", tab_id.0))
+    }
+
+    pub fn tabs(&self) -> &[TabSession] {
+        &self.tabs
+    }
+
+    pub fn tabs_mut(&mut self) -> &mut [TabSession] {
+        &mut self.tabs
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.tabs.len()
+    }
+
+    pub fn active(&self) -> &TabSession {
+        &self.tabs[self.active_index]
+    }
+
+    pub fn active_mut(&mut self) -> &mut TabSession {
+        &mut self.tabs[self.active_index]
+    }
+
+    pub fn active_id(&self) -> TabId {
+        self.tabs[self.active_index].tab_id
+    }
+
+    pub fn by_id(&self, id: TabId) -> Option<&TabSession> {
+        self.tabs.iter().find(|t| t.tab_id == id)
+    }
+
+    pub fn by_id_mut(&mut self, id: TabId) -> Option<&mut TabSession> {
+        self.tabs.iter_mut().find(|t| t.tab_id == id)
+    }
+
+    pub fn any_dirty(&self) -> bool {
+        self.tabs.iter().any(TabSession::is_dirty)
+    }
+
+    pub fn first_dirty_id(&self) -> Option<TabId> {
+        self.tabs.iter().find(|t| t.is_dirty()).map(|t| t.tab_id)
+    }
+
+    pub fn dirty_titles(&self) -> Vec<String> {
+        self.tabs
+            .iter()
+            .filter(|t| t.is_dirty())
+            .map(TabSession::title)
+            .collect()
+    }
+
+    /// Switches active tab by `id` and forces `dirty_viewport = true` so `ViewportRenderer`
+    /// synchronizes cleanly to the newly selected scene.
+    pub fn select_tab(&mut self, id: TabId) -> bool {
+        let Some(idx) = self.tabs.iter().position(|t| t.tab_id == id) else {
+            return false;
+        };
+        if idx == self.active_index {
+            return false;
+        }
+        self.active_index = idx;
+        self.tabs[idx].scene.dirty_viewport = true;
+        true
+    }
+
+    /// Opens a fresh tab (bounded by `MAX_OPEN_TABS`) and activates it.
+    pub fn open_new_tab(
+        &mut self,
+        workspace_id: Option<String>,
+        scene: SceneState,
+        history: HistoryStack,
+        file_path: Option<PathBuf>,
+    ) -> Result<TabId, String> {
+        if self.tabs.len() >= MAX_OPEN_TABS {
+            return Err(format!(
+                "Maximum of {MAX_OPEN_TABS} open tabs reached. Close an existing tab first."
+            ));
+        }
+        let tab_id = self.alloc_id();
+        let rec_path = self.tab_recovery_path(tab_id);
+        let mut session =
+            TabSession::new(tab_id, workspace_id, scene, history, file_path, rec_path);
+        session.scene.dirty_viewport = true;
+        self.tabs.push(session);
+        self.active_index = self.tabs.len() - 1;
+        Ok(tab_id)
+    }
+
+    /// Opens a `.tessel` file in the GUI:
+    /// - If already open (matching canonical path and scope): focuses it; reloads from disk ONLY if
+    ///   it has no unsaved edits (`F-01`) so unsaved work is never clobbered.
+    /// - Reuses the active tab if it is a clean, empty untitled tab with matching scope.
+    /// - Otherwise opens the file in a brand-new tab (VS Code style).
+    pub fn open_file_in_tab(
+        &mut self,
+        workspace_id: Option<String>,
+        path: PathBuf,
+        scene: SceneState,
+    ) -> Result<TabId, String> {
+        let canon_path = std::fs::canonicalize(&path).unwrap_or(path);
+        let desired_scope = TabMcpScope::from_workspace_opt(workspace_id.clone());
+        if let Some(idx) = self.tabs.iter().position(|t| {
+            t.mcp_scope == desired_scope
+                && t.file_path()
+                    .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+                    .as_deref()
+                    == Some(canon_path.as_path())
+        }) {
+            if !self.tabs[idx].is_dirty() {
+                let rev = scene.revision;
+                self.tabs[idx].replace_scene(scene, HistoryStack::new(), false);
+                self.tabs[idx].finish_open(canon_path, rev);
+            } else {
+                self.tabs[idx].scene.dirty_viewport = true;
+            }
+            self.active_index = idx;
+            return Ok(self.tabs[idx].tab_id);
+        }
+
+        let reuse_active = {
+            let active = self.active();
+            active.mcp_scope == desired_scope
+                && active.project_files.current_path.is_none()
+                && !active.is_dirty()
+                && !active.scene.has_authored_content()
+        };
+
+        if reuse_active {
+            let rev = scene.revision;
+            let active = self.active_mut();
+            active.replace_scene(scene, HistoryStack::new(), false);
+            active.finish_open(canon_path, rev);
+            return Ok(active.tab_id);
+        }
+
+        let rev = scene.revision;
+        let tab_id = self.open_new_tab(
+            workspace_id,
+            scene,
+            HistoryStack::new(),
+            Some(canon_path.clone()),
+        )?;
+        if let Some(tab) = self.by_id_mut(tab_id) {
+            tab.finish_open(canon_path, rev);
+        }
+        Ok(tab_id)
+    }
+
+    /// Workspace-scoped GUI load (`workspace_load_to_gui`):
+    /// Opens/displays `scene` from `path` strictly in a tab belonging to `workspace_id`,
+    /// NEVER modifying or hijacking tabs belonging to `None` or any other `workspace_id`.
+    pub fn load_workspace_file_to_gui(
+        &mut self,
+        workspace_id: &str,
+        path: PathBuf,
+        scene: SceneState,
+        force_new_tab: bool,
+    ) -> Result<TabId, String> {
+        let canon_path = std::fs::canonicalize(&path).unwrap_or(path);
+        let rev = scene.revision;
+        if !force_new_tab {
+            // 1. Reuse existing tab for this exact workspace + canonical file path.
+            if let Some(idx) = self.tabs.iter().position(|t| {
+                t.mcp_scope.matches_mcp_target(Some(workspace_id))
+                    && t.file_path()
+                        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+                        .as_deref()
+                        == Some(canon_path.as_path())
+            }) {
+                self.tabs[idx].replace_scene(scene, HistoryStack::new(), false);
+                self.tabs[idx].finish_open(canon_path, rev);
+                self.active_index = idx;
+                return Ok(self.tabs[idx].tab_id);
+            }
+            // 2. Reuse a clean existing tab belonging exclusively to this workspace.
+            if let Some(idx) = self
+                .tabs
+                .iter()
+                .position(|t| t.mcp_scope.matches_mcp_target(Some(workspace_id)) && !t.is_dirty())
+            {
+                self.tabs[idx].replace_scene(scene, HistoryStack::new(), false);
+                self.tabs[idx].finish_open(canon_path, rev);
+                self.active_index = idx;
+                return Ok(self.tabs[idx].tab_id);
+            }
+        }
+        // 3. Open a brand-new tab owned exclusively by `workspace_id` and activate it.
+        let tab_id = self.open_new_tab(
+            Some(workspace_id.to_string()),
+            scene,
+            HistoryStack::new(),
+            Some(canon_path.clone()),
+        )?;
+        if let Some(tab) = self.by_id_mut(tab_id) {
+            tab.finish_open(canon_path, rev);
+        }
+        Ok(tab_id)
+    }
+
+    /// Resolves the isolated target tab for an MCP request scoped to `workspace_id`.
+    ///
+    /// Returns `(tab, is_active, created_new_tab)`:
+    /// - If the currently active tab matches `workspace_id`, returns `(active_tab, true, false)`.
+    /// - Otherwise, locates an existing tab matching `workspace_id` and returns `(tab, false, false)`.
+    /// - Detached local tabs (`TabMcpScope::DetachedLocal`) are NEVER matched (`SEC-06`).
+    /// - If none exists, creates a background tab owned by `workspace_id` WITHOUT stealing
+    ///   active GUI focus, and returns `(tab, false, true)`.
+    pub fn resolve_mcp_target_tab_mut(
+        &mut self,
+        workspace_id: Option<&str>,
+    ) -> Result<(&mut TabSession, bool, bool), String> {
+        if self.tabs[self.active_index]
+            .mcp_scope
+            .matches_mcp_target(workspace_id)
+        {
+            return Ok((&mut self.tabs[self.active_index], true, false));
+        }
+        if let Some(idx) = self
+            .tabs
+            .iter()
+            .position(|t| t.mcp_scope.matches_mcp_target(workspace_id))
+        {
+            return Ok((&mut self.tabs[idx], false, false));
+        }
+        if self.tabs.len() >= MAX_OPEN_TABS {
+            return Err(format!(
+                "Maximum of {MAX_OPEN_TABS} open tabs reached; cannot allocate isolated workspace tab."
+            ));
+        }
+        let tab_id = self.alloc_id();
+        let rec_path = self.tab_recovery_path(tab_id);
+        let session = TabSession::new(
+            tab_id,
+            workspace_id.map(str::to_string),
+            SceneState::new(),
+            HistoryStack::new(),
+            None,
+            rec_path,
+        );
+        self.tabs.push(session);
+        let idx = self.tabs.len() - 1;
+        Ok((&mut self.tabs[idx], false, true))
+    }
+
+    /// Closes tab `id`, clearing its per-tab recovery snapshot. If it is the last remaining tab,
+    /// replaces it with a fresh untitled tab so `tabs` is never empty.
+    pub fn close_tab(&mut self, id: TabId) -> bool {
+        let Some(idx) = self.tabs.iter().position(|t| t.tab_id == id) else {
+            return false;
+        };
+        self.tabs[idx].project_files.clear_recovery_snapshot();
+        if self.tabs.len() == 1 {
+            let (scene, history) = create_project_scene(NewProjectKind::Voxel)
+                .unwrap_or_else(|_| (SceneState::new(), HistoryStack::new()));
+            let next_id = self.alloc_id();
+            let rec_path = self.tab_recovery_path(next_id);
+            let mut fresh = TabSession::new(next_id, None, scene, history, None, rec_path);
+            fresh.scene.dirty_viewport = true;
+            self.tabs[0] = fresh;
+            self.active_index = 0;
+            return true;
+        }
+        self.tabs.remove(idx);
+        if self.active_index >= self.tabs.len() {
+            self.active_index = self.tabs.len() - 1;
+        } else if idx < self.active_index {
+            self.active_index -= 1;
+        }
+        self.tabs[self.active_index].scene.dirty_viewport = true;
+        true
+    }
+
+    /// Detaches any open tabs bound to a revoked workspace ID into [`TabMcpScope::DetachedLocal`]
+    /// and purges their chunk stores so they keep unsaved edits without leaking to default MCP (`SEC-01`, `SEC-06`).
+    pub fn detach_workspace(&mut self, workspace_id: &str) {
+        for tab in &mut self.tabs {
+            if tab.mcp_scope.matches_mcp_target(Some(workspace_id)) {
+                tab.mcp_scope = TabMcpScope::DetachedLocal;
+                tab.mcp_chunk_store.clear();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_manager() -> TabManager {
+        let rec = std::env::temp_dir().join("tessel_tab_unit_recovery.tessel");
+        let initial = TabSession::new(
+            TabId(1),
+            None,
+            SceneState::new(),
+            HistoryStack::new(),
+            None,
+            rec.clone(),
+        );
+        TabManager::new(initial, rec)
+    }
+
+    #[test]
+    fn tab_switching_preserves_independent_scenes_and_marks_dirty_viewport() {
+        let mut mgr = make_manager();
+        let tab1_id = mgr.active_id();
+
+        let mut scene2 = SceneState::new();
+        scene2.mark_modified();
+        let tab2_id = mgr
+            .open_new_tab(
+                Some("ws_a".into()),
+                scene2,
+                HistoryStack::new(),
+                Some(PathBuf::from("/tmp/a.tessel")),
+            )
+            .unwrap();
+        assert_eq!(mgr.active_id(), tab2_id);
+        assert_eq!(mgr.len(), 2);
+
+        // Switching back to tab1 marks tab1 dirty_viewport = true so ViewportRenderer resyncs
+        mgr.by_id_mut(tab1_id).unwrap().scene.dirty_viewport = false;
+        assert!(mgr.select_tab(tab1_id));
+        assert_eq!(mgr.active_id(), tab1_id);
+        assert!(mgr.active().scene.dirty_viewport);
+        assert_eq!(mgr.active().workspace_id(), None);
+
+        // Switching back to tab2 preserves its workspace ownership and file path
+        assert!(mgr.select_tab(tab2_id));
+        assert_eq!(mgr.active().workspace_id(), Some("ws_a"));
+        assert_eq!(mgr.active().title(), "a.tessel");
+    }
+
+    #[test]
+    fn load_workspace_file_to_gui_never_hijacks_other_workspace_tabs() {
+        let mut mgr = make_manager();
+        // Create a dirty tab owned by ws_b
+        let mut scene_b = SceneState::new();
+        scene_b.mark_modified();
+        let tab_b = mgr
+            .open_new_tab(
+                Some("ws_b".into()),
+                scene_b,
+                HistoryStack::new(),
+                Some(PathBuf::from("/tmp/ws_b/hero.tessel")),
+            )
+            .unwrap();
+        mgr.by_id_mut(tab_b).unwrap().scene.mark_modified();
+        assert!(mgr.by_id(tab_b).unwrap().is_dirty());
+        let uid_b = mgr.by_id(tab_b).unwrap().scene.scene_uid();
+
+        // ws_a loads its own file -> must open a ws_a tab without modifying ws_b's tab!
+        let mut scene_a = SceneState::new();
+        scene_a.mark_modified();
+        let uid_a = scene_a.scene_uid();
+        let tab_a = mgr
+            .load_workspace_file_to_gui(
+                "ws_a",
+                PathBuf::from("/tmp/ws_a/crate.tessel"),
+                scene_a,
+                false,
+            )
+            .unwrap();
+        assert_ne!(tab_a, tab_b);
+        assert_eq!(mgr.active_id(), tab_a);
+        assert_eq!(mgr.active().workspace_id(), Some("ws_a"));
+        assert_eq!(mgr.active().scene.scene_uid(), uid_a);
+
+        // ws_b's tab is 100% untouched (same scene_uid, same file_path, still dirty!)
+        let b_after = mgr.by_id(tab_b).unwrap();
+        assert_eq!(b_after.workspace_id(), Some("ws_b"));
+        assert_eq!(b_after.scene.scene_uid(), uid_b);
+        assert!(b_after.is_dirty());
+
+        // Detaching ws_b transitions it to DetachedLocal (never exposed to default None MCP!)
+        mgr.detach_workspace("ws_b");
+        assert_eq!(
+            mgr.by_id(tab_b).unwrap().mcp_scope,
+            TabMcpScope::DetachedLocal
+        );
+        assert_eq!(mgr.by_id(tab_b).unwrap().workspace_id(), None);
+        assert!(mgr.by_id(tab_b).unwrap().is_dirty());
+    }
+
+    #[test]
+    fn close_last_tab_preserves_non_empty_invariant() {
+        let mut mgr = make_manager();
+        let only_id = mgr.active_id();
+        assert!(mgr.close_tab(only_id));
+        assert_eq!(mgr.len(), 1);
+        assert_ne!(mgr.active_id(), only_id);
+    }
+
+    #[test]
+    fn detached_local_never_matches_default_mcp_and_dirty_open_does_not_clobber() {
+        let mut mgr = make_manager();
+        // Close default tab by replacing with a workspace tab after opening it
+        let mut ws_scene = SceneState::new();
+        ws_scene.mark_modified();
+        let ws_tab = mgr
+            .open_new_tab(
+                Some("ws_secret".into()),
+                ws_scene,
+                HistoryStack::new(),
+                None,
+            )
+            .unwrap();
+        // Close initial default tab so ONLY the workspace tab remains
+        let default_id = mgr.tabs()[0].tab_id;
+        assert!(mgr.close_tab(default_id));
+        assert_eq!(mgr.active_id(), ws_tab);
+
+        // Detach ws_secret -> tab becomes DetachedLocal (SEC-06)
+        mgr.detach_workspace("ws_secret");
+        assert_eq!(
+            mgr.by_id(ws_tab).unwrap().mcp_scope,
+            TabMcpScope::DetachedLocal
+        );
+
+        // Default (None) MCP request MUST allocate a fresh Default tab instead of reusing DetachedLocal!
+        let (target, is_active, created) = mgr.resolve_mcp_target_tab_mut(None).unwrap();
+        assert!(!is_active);
+        assert!(created);
+        assert_ne!(target.tab_id, ws_tab);
+        assert_eq!(target.mcp_scope, TabMcpScope::Default);
+
+        // F-01: Re-opening a file that is already open and dirty focuses without overwriting unsaved edits
+        let tmp_file =
+            std::env::temp_dir().join(format!("tessel_dirty_reopen_{}.tessel", std::process::id()));
+        std::fs::write(&tmp_file, b"{}").unwrap();
+        let mut edited = SceneState::new();
+        edited.mark_modified();
+        let opened_id = mgr
+            .open_file_in_tab(None, tmp_file.clone(), edited)
+            .unwrap();
+        mgr.by_id_mut(opened_id).unwrap().scene.mark_modified();
+        assert!(mgr.by_id(opened_id).unwrap().is_dirty());
+        let uid_before = mgr.by_id(opened_id).unwrap().scene.scene_uid();
+
+        let disk_scene = SceneState::new();
+        let reopened_id = mgr
+            .open_file_in_tab(None, tmp_file.clone(), disk_scene)
+            .unwrap();
+        assert_eq!(reopened_id, opened_id);
+        assert_eq!(mgr.by_id(opened_id).unwrap().scene.scene_uid(), uid_before);
+        assert!(mgr.by_id(opened_id).unwrap().is_dirty());
+
+        let _ = std::fs::remove_file(&tmp_file);
+    }
+}

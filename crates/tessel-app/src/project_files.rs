@@ -104,13 +104,6 @@ impl ProjectFileManager {
         Some(debounce_rem.max(interval_rem))
     }
 
-    pub fn load_from_path(&mut self, path: PathBuf) -> Result<SceneState, String> {
-        let loaded = load_tessel_project(&path).map_err(|e| e.to_string())?;
-        self.current_path = Some(path);
-        self.mark_baseline_revision(loaded.revision);
-        Ok(loaded)
-    }
-
     pub fn finish_save(&mut self, path: PathBuf, saved_revision: u64) {
         self.current_path = Some(path);
         self.last_saved_revision = saved_revision;

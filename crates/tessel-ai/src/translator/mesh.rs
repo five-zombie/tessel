@@ -26,7 +26,9 @@ pub(super) fn execute(
     scene: &mut SceneState,
     history: &mut HistoryStack,
     allowed_export_dir: &Path,
+    active_workspace: Option<&tessel_io::WorkspaceEntry>,
 ) -> Result<Value, AiError> {
+    let is_ws = active_workspace.is_some();
     match name {
         "mesh_create_primitive" => {
             let kind_str = args.get("kind").and_then(Value::as_str).unwrap_or("cube");
@@ -963,7 +965,7 @@ pub(super) fn execute(
                 .get("filename")
                 .and_then(Value::as_str)
                 .ok_or_else(|| AiError::InvalidArguments("missing 'filename'".into()))?;
-            let target = resolve_safe_export_path(allowed_export_dir, filename)?;
+            let target = tessel_io::resolve_sandbox_file_path(allowed_export_dir, filename, is_ws)?;
             let material = parse_palette_index(args, 4)?;
             let target_height = match args.get("target_height").filter(|v| !v.is_null()) {
                 None => None,
@@ -1260,7 +1262,7 @@ pub(super) fn execute(
                 .get("filename")
                 .and_then(Value::as_str)
                 .ok_or_else(|| AiError::InvalidArguments("missing 'filename'".into()))?;
-            let target = resolve_safe_export_path(allowed_export_dir, filename)?;
+            let target = tessel_io::resolve_sandbox_file_path(allowed_export_dir, filename, is_ws)?;
             let tex = import_mesh_texture_from_path(&target)?;
             let (w, h) = (tex.width, tex.height);
             history.execute(
@@ -1283,7 +1285,7 @@ pub(super) fn execute(
                 .get("filename")
                 .and_then(Value::as_str)
                 .ok_or_else(|| AiError::InvalidArguments("missing 'filename'".into()))?;
-            let target = resolve_safe_export_path(allowed_export_dir, filename)?;
+            let target = tessel_io::resolve_sandbox_file_path(allowed_export_dir, filename, is_ws)?;
             let tex = import_mesh_texture_from_path(&target)?;
             let (w, h) = (tex.width, tex.height);
             history.execute(
@@ -1328,7 +1330,8 @@ pub(super) fn execute(
                     },
                 )?;
             } else if let Some(filename) = args.get("filename").and_then(Value::as_str) {
-                let target = resolve_safe_export_path(allowed_export_dir, filename)?;
+                let target =
+                    tessel_io::resolve_sandbox_file_path(allowed_export_dir, filename, is_ws)?;
                 let tex = import_mesh_texture_from_path(&target)?;
                 loaded_dims = Some((tex.width, tex.height));
                 history.execute(
@@ -1858,7 +1861,8 @@ pub(super) fn execute(
                 for (suffix, maybe_tex) in candidates {
                     if let Some(tex) = maybe_tex {
                         let rel = format!("{prefix}_{suffix}.png");
-                        let target = resolve_safe_export_path(allowed_export_dir, &rel)?;
+                        let target =
+                            tessel_io::resolve_sandbox_file_path(allowed_export_dir, &rel, is_ws)?;
                         let png = export_mesh_texture_png_bytes(tex)?;
                         pending_writes.push((suffix, target, png));
                     }
@@ -1898,26 +1902,23 @@ pub(super) fn execute(
             let mut files = serde_json::Map::new();
             let mut written_paths: Vec<std::path::PathBuf> = Vec::new();
             for (suffix, target, png) in pending_writes {
-                let write_res: Result<(), String> = (|| {
-                    if let Some(parent) = target.parent() {
-                        std::fs::create_dir_all(parent)
-                            .map_err(|e| format!("failed to create export directory: {e}"))?;
-                    }
-                    std::fs::write(&target, png).map_err(|e| {
-                        format!("failed to write baked map '{}': {e}", target.display())
-                    })
-                })();
-                if let Err(msg) = write_res {
+                let write_res =
+                    tessel_io::write_sandbox_bytes_atomic(allowed_export_dir, &target, &png, is_ws);
+                if let Err(err) = write_res {
                     for p in &written_paths {
                         let _ = std::fs::remove_file(p);
                     }
                     if executed_attach {
                         let _ = history.undo(scene);
                     }
-                    return Err(AiError::InvalidArguments(msg));
+                    return Err(err.into());
                 }
                 written_paths.push(target.clone());
-                files.insert(suffix.into(), json!(target.display().to_string()));
+                let out_path = match active_workspace {
+                    Some(ws) => crate::mcp::workspace::rel_display(&ws.root_dir, &target),
+                    None => target.display().to_string(),
+                };
+                files.insert(suffix.into(), json!(out_path));
             }
 
             Ok(json!({
@@ -4102,7 +4103,7 @@ pub(super) fn execute(
                     "'max_frames' must be in 1..=512".into(),
                 ));
             }
-            let report = tessel_io::export_vat_bundle(
+            let mut report = tessel_io::export_vat_bundle_in_sandbox(
                 scene,
                 &tessel_core::VatBakeParams {
                     node_id,
@@ -4112,7 +4113,22 @@ pub(super) fn execute(
                 },
                 allowed_export_dir,
                 stem,
+                is_ws,
             )?;
+            if let Some(ws) = active_workspace {
+                report.position_png_path = crate::mcp::workspace::rel_display(
+                    &ws.root_dir,
+                    std::path::Path::new(&report.position_png_path),
+                );
+                report.normal_png_path = crate::mcp::workspace::rel_display(
+                    &ws.root_dir,
+                    std::path::Path::new(&report.normal_png_path),
+                );
+                report.metadata_json_path = crate::mcp::workspace::rel_display(
+                    &ws.root_dir,
+                    std::path::Path::new(&report.metadata_json_path),
+                );
+            }
             Ok(json!({ "ok": true, "report": report }))
         }
         "mesh_create_ribbon" => {

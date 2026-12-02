@@ -1,25 +1,14 @@
-#![allow(unused_imports, unused_variables)]
-
 use std::path::Path;
 
 use serde_json::{json, Value};
-use tessel_core::voxel::ops as voxel_ops;
 use tessel_core::{
-    apply_primitive_anchor, bake_mesh_maps, generate_smart_material_texture, AppMode, BakeMapKind,
-    BakeParams, BoneId, Command, FrameIndex, HistoryStack, Keyframe, LayerId, NodeId, PaletteEntry,
-    PaletteIndex, PixelCoord, PixelEdit, PrimitiveAnchor, PrimitiveKind, Rgba8, SceneState,
-    SmartMaterialParams, VoxelCoord,
-};
-use tessel_io::{
-    export_mesh_texture_png_bytes, export_scene_to_dir, export_sprite_sheet_bytes,
-    import_mesh_from_path, import_mesh_texture_from_path, load_tessel_project,
-    resolve_safe_export_path, save_tessel_project_atomic, ExportFormat, ExportPreset,
+    AppMode, Command, HistoryStack, Keyframe, NodeId, PaletteEntry, PaletteIndex, Rgba8, SceneState,
 };
 
 use super::helpers::*;
 use super::{
-    execute_tool_call_with_modes, palette_summary_json, scene_summary_json,
-    scene_summary_json_with_options, SceneInspectOptions,
+    execute_tool_call_with_context, palette_summary_json, scene_summary_json_with_options,
+    SceneInspectOptions,
 };
 use crate::error::AiError;
 use crate::tools::ToolMode;
@@ -31,6 +20,7 @@ pub(super) fn execute(
     history: &mut HistoryStack,
     allowed_export_dir: &Path,
     tool_modes: &[ToolMode],
+    active_workspace: Option<&tessel_io::WorkspaceEntry>,
 ) -> Result<Value, AiError> {
     match name {
         "scene_set_mode" => {
@@ -86,11 +76,20 @@ pub(super) fn execute(
                 name_glob,
                 summary_only,
             };
-            let mut out = json!({
-                "ok": true,
-                "export_dir": canonical_export_dir_string(allowed_export_dir),
-                "scene": scene_summary_json_with_options(scene, opts),
-            });
+            let mut out = if let Some(ws) = active_workspace {
+                json!({
+                    "ok": true,
+                    "export_dir": ".",
+                    "workspace_name": ws.name,
+                    "scene": scene_summary_json_with_options(scene, opts),
+                })
+            } else {
+                json!({
+                    "ok": true,
+                    "export_dir": canonical_export_dir_string(allowed_export_dir),
+                    "scene": scene_summary_json_with_options(scene, opts),
+                })
+            };
             if include_palette {
                 out["palette"] = palette_summary_json(scene)["colors"].clone();
             }
@@ -493,6 +492,20 @@ pub(super) fn execute(
                     }
                     continue;
                 }
+                if sub_name == "workspace_load_to_gui" {
+                    if let Err(e) = abort_or_record(
+                        idx,
+                        sub_name,
+                        "workspace_load_to_gui cannot be invoked inside scene_batch; call it directly".into(),
+                        &disk_side_effects,
+                        &mut results,
+                        &mut errors,
+                    ) {
+                        batch_err = Some(e);
+                        break;
+                    }
+                    continue;
+                }
                 if let Err(mode_err) = crate::mcp::check_tool_mode_allowed(sub_name, tool_modes) {
                     if let Err(e) = abort_or_record(
                         idx,
@@ -542,7 +555,162 @@ pub(super) fn execute(
                         continue;
                     }
                 };
+                if let Some(sub_ws_val) = sub_args.get("workspace_id").filter(|v| !v.is_null()) {
+                    let sub_ws_err: Option<AiError> = match sub_ws_val.as_str() {
+                        Some(sub_ws) => {
+                            let trimmed = sub_ws.trim();
+                            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                                Some(AiError::InvalidArguments(
+                                    "'workspace_id' must be a non-empty string without control characters".into(),
+                                ))
+                            } else {
+                                let matches = match active_workspace {
+                                    Some(ws) => crate::mcp::workspace::constant_time_eq(
+                                        trimmed.as_bytes(),
+                                        ws.id.as_bytes(),
+                                    ),
+                                    None => false,
+                                };
+                                (!matches).then_some(AiError::WorkspaceMismatch)
+                            }
+                        }
+                        None => Some(AiError::InvalidArguments(
+                            "'workspace_id' must be a string".into(),
+                        )),
+                    };
+                    if let Some(ws_err) = sub_ws_err {
+                        if continue_on_error {
+                            let _ = abort_or_record(
+                                idx,
+                                sub_name,
+                                ws_err.to_string(),
+                                &disk_side_effects,
+                                &mut results,
+                                &mut errors,
+                            );
+                        } else {
+                            batch_err = Some(ws_err);
+                            break;
+                        }
+                        continue;
+                    }
+                }
                 if dry_run && is_disk_write_tool(sub_name) {
+                    // Validate workspace auth & sandbox paths even during dry_run so security denials are never bypassed (SEC-10).
+                    let dry_check: Result<(), AiError> = (|| {
+                        let is_ws = active_workspace.is_some();
+                        match sub_name {
+                            "workspace_mkdir" => {
+                                let ws = active_workspace.ok_or(AiError::WorkspaceRequired)?;
+                                let path = sub_args
+                                    .get("path")
+                                    .and_then(Value::as_str)
+                                    .ok_or_else(|| {
+                                        AiError::InvalidArguments("missing string 'path'".into())
+                                    })?;
+                                let _ = tessel_io::resolve_workspace_path(&ws.root_dir, path)?;
+                            }
+                            "workspace_move_file" => {
+                                let ws = active_workspace.ok_or(AiError::WorkspaceRequired)?;
+                                let from = sub_args
+                                    .get("from")
+                                    .and_then(Value::as_str)
+                                    .ok_or_else(|| {
+                                        AiError::InvalidArguments("missing string 'from'".into())
+                                    })?;
+                                let to = sub_args.get("to").and_then(Value::as_str).ok_or_else(
+                                    || AiError::InvalidArguments("missing string 'to'".into()),
+                                )?;
+                                let _ = tessel_io::resolve_workspace_path(&ws.root_dir, from)?;
+                                let _ = tessel_io::resolve_workspace_path(&ws.root_dir, to)?;
+                            }
+                            "project_save"
+                            | "project_export"
+                            | "pixel_export_sprite_sheet"
+                            | "character_export_rig"
+                            | "viewport_render_turntable_gif" => {
+                                if let Some(filename) =
+                                    sub_args.get("filename").and_then(Value::as_str)
+                                {
+                                    let _ = tessel_io::resolve_sandbox_file_path(
+                                        allowed_export_dir,
+                                        filename,
+                                        is_ws,
+                                    )?;
+                                }
+                            }
+                            "project_prefab_save" => {
+                                if let Some(raw_name) = sub_args.get("name").and_then(Value::as_str)
+                                {
+                                    let trimmed = raw_name.trim();
+                                    let rel = if trimmed.ends_with(tessel_io::PREFAB_FILE_SUFFIX) {
+                                        format!("prefabs/{trimmed}")
+                                    } else {
+                                        format!(
+                                            "prefabs/{trimmed}{}",
+                                            tessel_io::PREFAB_FILE_SUFFIX
+                                        )
+                                    };
+                                    let _ = tessel_io::resolve_sandbox_file_path(
+                                        allowed_export_dir,
+                                        &rel,
+                                        is_ws,
+                                    )?;
+                                }
+                            }
+                            "mesh_bake_maps" => {
+                                if let Some(prefix) =
+                                    sub_args.get("output_prefix").and_then(Value::as_str)
+                                {
+                                    let _ = tessel_io::resolve_sandbox_file_path(
+                                        allowed_export_dir,
+                                        &format!("{prefix}_albedo.png"),
+                                        is_ws,
+                                    )?;
+                                }
+                            }
+                            "mesh_bake_vat" => {
+                                if let Some(stem) =
+                                    sub_args.get("output_stem").and_then(Value::as_str)
+                                {
+                                    let _ = tessel_io::resolve_sandbox_file_path(
+                                        allowed_export_dir,
+                                        &format!("{stem}_vat.json"),
+                                        is_ws,
+                                    )?;
+                                }
+                            }
+                            "viewport_render_bookmarks" => {
+                                if let Some(prefix) =
+                                    sub_args.get("output_prefix").and_then(Value::as_str)
+                                {
+                                    let _ = tessel_io::resolve_sandbox_file_path(
+                                        allowed_export_dir,
+                                        &format!("{prefix}_bookmark.png"),
+                                        is_ws,
+                                    )?;
+                                }
+                            }
+                            _ => {}
+                        }
+                        Ok(())
+                    })();
+                    if let Err(err) = dry_check {
+                        if continue_on_error {
+                            let _ = abort_or_record(
+                                idx,
+                                sub_name,
+                                err.to_string(),
+                                &disk_side_effects,
+                                &mut results,
+                                &mut errors,
+                            );
+                        } else {
+                            batch_err = Some(err);
+                            break;
+                        }
+                        continue;
+                    }
                     results.push(json!({
                         "ok": true,
                         "dry_run_skipped": true,
@@ -551,13 +719,14 @@ pub(super) fn execute(
                     succeeded += 1;
                     continue;
                 }
-                match execute_tool_call_with_modes(
+                match execute_tool_call_with_context(
                     sub_name,
                     &sub_args,
                     work_scene,
                     work_history,
                     allowed_export_dir,
                     tool_modes,
+                    active_workspace,
                 ) {
                     Ok(val) => {
                         if !dry_run && is_disk_write_tool(sub_name) {
@@ -580,6 +749,18 @@ pub(super) fn execute(
                         succeeded += 1;
                     }
                     Err(err) => {
+                        let preserve_variant = matches!(
+                            err,
+                            AiError::WorkspaceRequired
+                                | AiError::WorkspaceNotFound
+                                | AiError::WorkspaceMismatch
+                                | AiError::Io(tessel_io::IoError::WorkspaceAccessDenied(_))
+                                | AiError::Io(tessel_io::IoError::ExportPathDenied(_))
+                        );
+                        if !continue_on_error && preserve_variant {
+                            batch_err = Some(err);
+                            break;
+                        }
                         if let Err(e) = abort_or_record(
                             idx,
                             sub_name,

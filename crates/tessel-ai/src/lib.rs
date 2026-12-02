@@ -17,8 +17,9 @@ pub use direct::{AiProviderKind, DirectAiConfig};
 pub use error::AiError;
 pub use mcp::{
     check_tool_mode_allowed, dispatch_mcp_message, dispatch_mcp_message_with_options,
-    dispatch_mcp_message_with_preview, LiveMcpRequest, LiveMcpServerHandle, McpDispatchOptions,
-    McpProgressUpdate, McpServer,
+    dispatch_mcp_message_with_preview, extract_body_workspace_id, resolve_workspace,
+    validate_workspace_load_path, LiveMcpRequest, LiveMcpServerHandle, McpDispatchOptions,
+    McpProgressUpdate, McpServer, WORKSPACE_ID_HEADER,
 };
 pub use observability::{redact_header_value, redact_sensitive_text, LogDecision, LogRateLimiter};
 pub use tools::{parse_tool_modes, tool_definitions, tool_definitions_for_modes, ToolMode};

@@ -419,6 +419,7 @@ struct EncodedPayloadSpec<'a> {
     summary_text: String,
     chunked: bool,
     chunk_size_bytes: usize,
+    owner_workspace_id: Option<&'a str>,
 }
 
 fn finalize_encoded_mcp_content(
@@ -433,6 +434,7 @@ fn finalize_encoded_mcp_content(
         summary_text,
         chunked,
         chunk_size_bytes,
+        owner_workspace_id,
     } = spec;
     if chunked {
         let store = chunk_store.ok_or_else(|| {
@@ -440,13 +442,14 @@ fn finalize_encoded_mcp_content(
                 "chunked screenshot transfer requires an active MCP server chunk store".into(),
             )
         })?;
-        let mut desc = store.insert_image(
+        let mut desc = store.insert_image_for_owner(
             bytes,
             format.mime_type(),
             format.label(),
             width,
             height,
             chunk_size_bytes,
+            owner_workspace_id,
         )?;
         desc["summary"] = json!(summary_text);
         return Ok(json!([{ "type": "text", "text": desc.to_string() }]));
@@ -470,6 +473,19 @@ pub fn encode_live_framebuffer_mcp_content(
     src_rgba: &[u8],
     parsed: &ScreenshotArgs,
     chunk_store: Option<&mut ScreenshotChunkStore>,
+) -> Result<Value, AiError> {
+    encode_live_framebuffer_mcp_content_for_owner(src_w, src_h, src_rgba, parsed, chunk_store, None)
+}
+
+/// Workspace-scoped variant of [`encode_live_framebuffer_mcp_content`] tagging any chunked
+/// screenshot job with `owner_workspace_id` (`SEC-01`).
+pub fn encode_live_framebuffer_mcp_content_for_owner(
+    src_w: u32,
+    src_h: u32,
+    src_rgba: &[u8],
+    parsed: &ScreenshotArgs,
+    chunk_store: Option<&mut ScreenshotChunkStore>,
+    owner_workspace_id: Option<&str>,
 ) -> Result<Value, AiError> {
     let sw = src_w.max(1) as f32;
     let sh = src_h.max(1) as f32;
@@ -515,6 +531,7 @@ pub fn encode_live_framebuffer_mcp_content(
             summary_text: summary,
             chunked: parsed.chunked,
             chunk_size_bytes: parsed.chunk_size_bytes,
+            owner_workspace_id,
         },
         chunk_store,
     )
@@ -563,6 +580,31 @@ pub fn render_screenshot_mcp_content_with_options(
     args: &Value,
     chunk_store: Option<&mut ScreenshotChunkStore>,
     base_camera_override: Option<OrbitCamera>,
+) -> Result<Value, AiError> {
+    render_screenshot_mcp_content_with_owner(
+        viewport,
+        device,
+        queue,
+        scene,
+        args,
+        chunk_store,
+        base_camera_override,
+        None,
+    )
+}
+
+/// Workspace-scoped variant of [`render_screenshot_mcp_content_with_options`] tagging any chunked
+/// screenshot job with `owner_workspace_id` (`SEC-01`).
+#[allow(clippy::too_many_arguments)]
+pub fn render_screenshot_mcp_content_with_owner(
+    viewport: &mut ViewportRenderer,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &SceneState,
+    args: &Value,
+    chunk_store: Option<&mut ScreenshotChunkStore>,
+    base_camera_override: Option<OrbitCamera>,
+    owner_workspace_id: Option<&str>,
 ) -> Result<Value, AiError> {
     let parsed = parse_screenshot_args(args)?;
     let effective_draft = parsed.effective_draft_mode(scene);
@@ -618,6 +660,7 @@ pub fn render_screenshot_mcp_content_with_options(
             summary_text: summary,
             chunked: parsed.chunked,
             chunk_size_bytes: parsed.chunk_size_bytes,
+            owner_workspace_id,
         },
         chunk_store,
     )
@@ -789,6 +832,37 @@ pub fn render_screenshot_grid_mcp_content_cancellable<F, C>(
     scene: &SceneState,
     args: &Value,
     chunk_store: Option<&mut ScreenshotChunkStore>,
+    on_progress: F,
+    is_cancelled: C,
+) -> Result<Value, AiError>
+where
+    F: FnMut(usize, usize, &str),
+    C: FnMut() -> bool,
+{
+    render_screenshot_grid_mcp_content_cancellable_for_owner(
+        viewport,
+        device,
+        queue,
+        scene,
+        args,
+        chunk_store,
+        None,
+        on_progress,
+        is_cancelled,
+    )
+}
+
+/// Workspace-scoped cancellable variant of [`render_screenshot_grid_mcp_content`] tagging any
+/// chunked job with `owner_workspace_id` (`SEC-01`).
+#[allow(clippy::too_many_arguments)]
+pub fn render_screenshot_grid_mcp_content_cancellable_for_owner<F, C>(
+    viewport: &mut ViewportRenderer,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &SceneState,
+    args: &Value,
+    chunk_store: Option<&mut ScreenshotChunkStore>,
+    owner_workspace_id: Option<&str>,
     mut on_progress: F,
     mut is_cancelled: C,
 ) -> Result<Value, AiError>
@@ -877,6 +951,7 @@ where
             summary_text: summary,
             chunked: parsed.chunked,
             chunk_size_bytes: parsed.chunk_size_bytes,
+            owner_workspace_id,
         },
         chunk_store,
     )
@@ -930,6 +1005,17 @@ pub fn parse_render_bookmarks_args(
     scene: &SceneState,
     allowed_export_dir: &std::path::Path,
     args: &Value,
+) -> Result<RenderBookmarksArgs, AiError> {
+    parse_render_bookmarks_args_in_sandbox(scene, allowed_export_dir, args, false)
+}
+
+/// Workspace-aware variant of [`parse_render_bookmarks_args`] mapping path escapes to
+/// `IoError::WorkspaceAccessDenied` when `is_workspace` is `true` (`SEC-07`).
+pub fn parse_render_bookmarks_args_in_sandbox(
+    scene: &SceneState,
+    allowed_export_dir: &std::path::Path,
+    args: &Value,
+    is_workspace: bool,
 ) -> Result<RenderBookmarksArgs, AiError> {
     if scene.camera_bookmarks.is_empty() {
         return Err(AiError::InvalidArguments(
@@ -1038,9 +1124,10 @@ pub fn parse_render_bookmarks_args(
                 format!("{base_stem}_{}", *count)
             };
             let rel_name = format!("{pfx}_{unique_stem}.{}", format.extension());
-            Some(tessel_io::resolve_safe_export_path(
+            Some(tessel_io::resolve_sandbox_file_path(
                 allowed_export_dir,
                 &rel_name,
+                is_workspace,
             )?)
         } else {
             None
@@ -1080,13 +1167,14 @@ pub fn render_bookmarks_mcp_content<F>(
 where
     F: FnMut(usize, usize, &str),
 {
-    render_bookmarks_mcp_content_cancellable(
+    render_bookmarks_mcp_content_cancellable_in_sandbox(
         viewport,
         device,
         queue,
         scene,
         allowed_export_dir,
         args,
+        None,
         on_progress,
         || false,
     )
@@ -1101,6 +1189,37 @@ pub fn render_bookmarks_mcp_content_cancellable<F, C>(
     scene: &SceneState,
     allowed_export_dir: &std::path::Path,
     args: &Value,
+    on_progress: F,
+    is_cancelled: C,
+) -> Result<Value, AiError>
+where
+    F: FnMut(usize, usize, &str),
+    C: FnMut() -> bool,
+{
+    render_bookmarks_mcp_content_cancellable_in_sandbox(
+        viewport,
+        device,
+        queue,
+        scene,
+        allowed_export_dir,
+        args,
+        None,
+        on_progress,
+        is_cancelled,
+    )
+}
+
+/// Workspace-scoped cancellable variant of [`render_bookmarks_mcp_content`] that uses atomic
+/// symlink-safe sandbox writes and scrubs host root paths when `active_workspace` is `Some`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_bookmarks_mcp_content_cancellable_in_sandbox<F, C>(
+    viewport: &mut ViewportRenderer,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &SceneState,
+    allowed_export_dir: &std::path::Path,
+    args: &Value,
+    active_workspace: Option<&tessel_io::WorkspaceEntry>,
     mut on_progress: F,
     mut is_cancelled: C,
 ) -> Result<Value, AiError>
@@ -1108,7 +1227,11 @@ where
     F: FnMut(usize, usize, &str),
     C: FnMut() -> bool,
 {
-    let parsed = parse_render_bookmarks_args(scene, allowed_export_dir, args)?;
+    let is_ws = active_workspace.is_some();
+    let effective_dir = active_workspace
+        .map(|ws| ws.root_dir.as_path())
+        .unwrap_or(allowed_export_dir);
+    let parsed = parse_render_bookmarks_args_in_sandbox(scene, effective_dir, args, is_ws)?;
     let rw = ((parsed.width as f32 * parsed.render_scale).round() as u32).clamp(16, 1024);
     let rh = ((parsed.height as f32 * parsed.render_scale).round() as u32).clamp(16, 1024);
     let total = parsed.items.len();
@@ -1156,8 +1279,11 @@ where
 
         let mut output_path_str: Option<String> = None;
         if let Some(ref target) = item.output_path {
-            tessel_io::write_export_bytes_atomic(allowed_export_dir, target, &encoded)?;
-            output_path_str = Some(target.display().to_string());
+            tessel_io::write_sandbox_bytes_atomic(effective_dir, target, &encoded, is_ws)?;
+            output_path_str = Some(match active_workspace {
+                Some(ws) => crate::mcp::workspace::rel_display(&ws.root_dir, target),
+                None => target.display().to_string(),
+            });
         }
 
         if parsed.include_images {
@@ -1207,6 +1333,8 @@ where
 pub struct TurntableArgs {
     pub allowed_export_dir: std::path::PathBuf,
     pub target_path: std::path::PathBuf,
+    pub is_workspace: bool,
+    pub workspace_root: Option<std::path::PathBuf>,
     pub width: u32,
     pub height: u32,
     pub frames: u32,
@@ -1224,11 +1352,25 @@ pub fn parse_turntable_args(
     allowed_export_dir: &std::path::Path,
     args: &Value,
 ) -> Result<TurntableArgs, AiError> {
+    parse_turntable_args_in_sandbox(allowed_export_dir, args, None)
+}
+
+/// Workspace-aware variant of [`parse_turntable_args`] mapping escapes to
+/// `WORKSPACE_ACCESS_DENIED` and scrubbing host root paths in workspace mode (`SEC-05`, `SEC-07`).
+pub fn parse_turntable_args_in_sandbox(
+    allowed_export_dir: &std::path::Path,
+    args: &Value,
+    active_workspace: Option<&tessel_io::WorkspaceEntry>,
+) -> Result<TurntableArgs, AiError> {
     let filename = args
         .get("filename")
         .and_then(Value::as_str)
         .ok_or_else(|| AiError::InvalidArguments("missing 'filename'".into()))?;
-    let target_path = tessel_io::resolve_safe_export_path(allowed_export_dir, filename)?;
+    let is_workspace = active_workspace.is_some();
+    let effective_dir = active_workspace
+        .map(|ws| ws.root_dir.as_path())
+        .unwrap_or(allowed_export_dir);
+    let target_path = tessel_io::resolve_sandbox_file_path(effective_dir, filename, is_workspace)?;
     let width = parse_opt_u32_clamped(args, "width", 320, 64, 512)?;
     let height = parse_opt_u32_clamped(args, "height", 320, 64, 512)?;
     let frames = parse_opt_u32_clamped(args, "frames", 16, 4, 36)?;
@@ -1259,8 +1401,10 @@ pub fn parse_turntable_args(
     };
     let camera = screenshot_camera(args)?;
     Ok(TurntableArgs {
-        allowed_export_dir: allowed_export_dir.to_path_buf(),
+        allowed_export_dir: effective_dir.to_path_buf(),
         target_path,
+        is_workspace,
+        workspace_root: active_workspace.map(|ws| ws.root_dir.clone()),
         width,
         height,
         frames,
@@ -1442,14 +1586,19 @@ where
     }
 
     let size = gif_bytes.len();
-    tessel_io::write_export_bytes_atomic(
+    tessel_io::write_sandbox_bytes_atomic(
         &parsed.allowed_export_dir,
         &parsed.target_path,
         &gif_bytes,
+        parsed.is_workspace,
     )?;
+    let out_path = match parsed.workspace_root.as_deref() {
+        Some(ws_root) => crate::mcp::workspace::rel_display(ws_root, &parsed.target_path),
+        None => parsed.target_path.display().to_string(),
+    };
     Ok(json!({
         "ok": true,
-        "output_path": parsed.target_path.display().to_string(),
+        "output_path": out_path,
         "file_size_bytes": size,
         "width": parsed.width,
         "height": parsed.height,
@@ -1482,13 +1631,26 @@ impl HeadlessRenderer {
         args: &Value,
         chunk_store: Option<&mut ScreenshotChunkStore>,
     ) -> Result<Value, AiError> {
-        render_screenshot_mcp_content_with_store(
+        self.render_screenshot_content_for_owner(scene, args, chunk_store, None)
+    }
+
+    /// Workspace-scoped variant of [`Self::render_screenshot_content`] (`SEC-01`).
+    pub fn render_screenshot_content_for_owner(
+        &mut self,
+        scene: &SceneState,
+        args: &Value,
+        chunk_store: Option<&mut ScreenshotChunkStore>,
+        owner_workspace_id: Option<&str>,
+    ) -> Result<Value, AiError> {
+        render_screenshot_mcp_content_with_owner(
             &mut self.viewport,
             &self.device,
             &self.queue,
             scene,
             args,
             chunk_store,
+            None,
+            owner_workspace_id,
         )
     }
 
@@ -1499,14 +1661,27 @@ impl HeadlessRenderer {
         args: &Value,
         chunk_store: Option<&mut ScreenshotChunkStore>,
     ) -> Result<Value, AiError> {
-        render_screenshot_grid_mcp_content(
+        self.render_screenshot_grid_content_for_owner(scene, args, chunk_store, None)
+    }
+
+    /// Workspace-scoped variant of [`Self::render_screenshot_grid_content`] (`SEC-01`).
+    pub fn render_screenshot_grid_content_for_owner(
+        &mut self,
+        scene: &SceneState,
+        args: &Value,
+        chunk_store: Option<&mut ScreenshotChunkStore>,
+        owner_workspace_id: Option<&str>,
+    ) -> Result<Value, AiError> {
+        render_screenshot_grid_mcp_content_cancellable_for_owner(
             &mut self.viewport,
             &self.device,
             &self.queue,
             scene,
             args,
             chunk_store,
+            owner_workspace_id,
             |_, _, _| {},
+            || false,
         )
     }
 
@@ -1517,14 +1692,27 @@ impl HeadlessRenderer {
         allowed_export_dir: &std::path::Path,
         args: &Value,
     ) -> Result<Value, AiError> {
-        render_bookmarks_mcp_content(
+        self.render_bookmarks_content_in_sandbox(scene, allowed_export_dir, args, None)
+    }
+
+    /// Workspace-scoped variant of [`Self::render_bookmarks_content`] (`SEC-02`, `SEC-05`, `SEC-07`).
+    pub fn render_bookmarks_content_in_sandbox(
+        &mut self,
+        scene: &SceneState,
+        allowed_export_dir: &std::path::Path,
+        args: &Value,
+        active_workspace: Option<&tessel_io::WorkspaceEntry>,
+    ) -> Result<Value, AiError> {
+        render_bookmarks_mcp_content_cancellable_in_sandbox(
             &mut self.viewport,
             &self.device,
             &self.queue,
             scene,
             allowed_export_dir,
             args,
+            active_workspace,
             |_, _, _| {},
+            || false,
         )
     }
 }

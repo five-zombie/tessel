@@ -44,9 +44,13 @@ pub use sprite::{
     export_png_bytes, export_sprite_sheet_bytes, export_sprite_sheet_bytes_with_options,
     GifExportOptions, SpriteSheetMetadata, SpriteSheetOptions,
 };
-pub use vat::{export_vat_bundle, VatExportReport};
+pub use vat::{export_vat_bundle, export_vat_bundle_in_sandbox, VatExportReport};
 pub use vox::{export_vox_bytes, import_vox_bytes};
-pub use workspace::{resolve_workspace_path, WorkspaceEntry, MAX_ACTIVE_WORKSPACES};
+pub use workspace::{
+    create_workspace_dir, list_workspace_files, move_workspace_file, resolve_sandbox_file_path,
+    resolve_workspace_path, WorkspaceEntry, WorkspaceFileEntry, MAX_ACTIVE_WORKSPACES,
+    MAX_WORKSPACE_LIST_ENTRIES,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -537,18 +541,24 @@ pub struct ExportReport {
     pub triangles: usize,
 }
 
-/// Validates that `filename` is a safe relative path without parent traversal (`..`)
-/// or symlink escapes outside `allowed_dir`, preventing arbitrary OS file writes from MCP or UI.
+/// Validates that `filename` is a safe relative path without parent traversal (`..`),
+/// control characters, or symlink escapes outside `allowed_dir`, preventing arbitrary OS file writes.
 pub fn resolve_safe_export_path(allowed_dir: &Path, filename: &str) -> Result<PathBuf, IoError> {
-    if filename.trim().is_empty() {
+    let trimmed = filename.trim();
+    if trimmed.is_empty() {
         return Err(IoError::ExportPathDenied("empty filename".into()));
     }
-    if filename.contains('\0') || filename.contains('\\') {
+    if filename.chars().any(char::is_control) || filename.contains('\\') {
         return Err(IoError::ExportPathDenied(
             "filename contains forbidden control or separator character".into(),
         ));
     }
-    let candidate = Path::new(filename);
+    if trimmed.ends_with('/') {
+        return Err(IoError::ExportPathDenied(
+            "export target must be a file path, not a directory".into(),
+        ));
+    }
+    let candidate = Path::new(trimmed);
     let joined = if candidate.is_absolute() {
         for comp in candidate.components() {
             if matches!(comp, Component::ParentDir) {
@@ -598,8 +608,9 @@ pub fn resolve_safe_export_path(allowed_dir: &Path, filename: &str) -> Result<Pa
                     IoError::ExportPathDenied("symlink target outside allowed directory".into())
                 })?;
                 if !canon_probe.starts_with(&canon_allowed) {
+                    let safe_name = workspace::sanitize_log_path(trimmed);
                     tracing::warn!(
-                        filename,
+                        filename = %safe_name,
                         "Blocked export path escaping allowed directory via symlink"
                     );
                     return Err(IoError::ExportPathDenied(
@@ -620,6 +631,22 @@ pub fn resolve_safe_export_path(allowed_dir: &Path, filename: &str) -> Result<Pa
     Ok(joined)
 }
 
+pub(crate) fn unique_temp_suffix() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut h = RandomState::new().build_hasher();
+    h.write_u64(seq);
+    h.write_u32(pid);
+    h.write_u128(nanos);
+    format!("{pid}.{seq}.{:016x}", h.finish())
+}
+
 /// Atomically writes `bytes` to `target` inside `allowed_dir`, creating parent directories and
 /// re-verifying canonical parent containment after directory creation to defeat symlink TOCTOU.
 pub fn write_export_bytes_atomic(
@@ -627,35 +654,93 @@ pub fn write_export_bytes_atomic(
     target: &Path,
     bytes: &[u8],
 ) -> Result<(), IoError> {
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-        let canon_allowed = fs::canonicalize(allowed_dir).map_err(|_| {
-            IoError::ExportPathDenied("allowed export root cannot be canonicalized".into())
-        })?;
-        let canon_parent = fs::canonicalize(parent).map_err(|_| {
-            IoError::ExportPathDenied("export parent directory cannot be canonicalized".into())
-        })?;
-        if !canon_parent.starts_with(&canon_allowed) {
-            return Err(IoError::ExportPathDenied(
-                "export directory escapes allowed root".into(),
-            ));
+    write_sandbox_bytes_atomic(allowed_dir, target, bytes, false)
+}
+
+/// Atomically writes `bytes` to `target` strictly inside `root_dir`, rejecting symlink ancestors,
+/// symlink/directory targets, and temp-file symlink clobbering (`create_new(true)` + random suffix).
+pub fn write_sandbox_bytes_atomic(
+    root_dir: &Path,
+    target: &Path,
+    bytes: &[u8],
+    is_workspace: bool,
+) -> Result<(), IoError> {
+    let deny = |msg: &str| {
+        if is_workspace {
+            IoError::WorkspaceAccessDenied(msg.into())
+        } else {
+            IoError::ExportPathDenied(msg.into())
+        }
+    };
+
+    // Pre-verify existing ancestors before creating directories so `create_dir_all` cannot
+    // traverse through a symlink placed inside `root_dir`.
+    if let Ok(canon_root) = fs::canonicalize(root_dir) {
+        let mut probe = target;
+        loop {
+            if probe.exists() || probe.symlink_metadata().is_ok() {
+                if let Ok(meta) = fs::symlink_metadata(probe) {
+                    if meta.file_type().is_symlink() {
+                        return Err(deny("symlink target or ancestor is not allowed"));
+                    }
+                }
+                let canon_probe = fs::canonicalize(probe)
+                    .map_err(|_| deny("target ancestor cannot be canonicalized"))?;
+                if !canon_probe.starts_with(&canon_root) {
+                    return Err(deny("target path escapes root directory"));
+                }
+                break;
+            }
+            let Some(parent) = probe.parent() else {
+                break;
+            };
+            if parent == root_dir || parent == canon_root || parent.as_os_str().is_empty() {
+                break;
+            }
+            probe = parent;
         }
     }
-    static EXPORT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = EXPORT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let pid = std::process::id();
+
+    let parent = target
+        .parent()
+        .ok_or_else(|| deny("target path has no parent directory"))?;
+    fs::create_dir_all(parent)?;
+    let canon_root = fs::canonicalize(root_dir)
+        .map_err(|_| deny("allowed root directory cannot be canonicalized"))?;
+    let canon_parent = fs::canonicalize(parent)
+        .map_err(|_| deny("target parent directory cannot be canonicalized"))?;
+    if !canon_parent.starts_with(&canon_root) {
+        return Err(deny("target directory escapes allowed root"));
+    }
+
     let file_name = target
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("export");
-    let tmp_path = target.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| deny("target path has invalid filename"))?;
+    let final_target = canon_parent.join(file_name);
+    if let Ok(meta) = fs::symlink_metadata(&final_target) {
+        if meta.file_type().is_symlink() {
+            return Err(deny("cannot overwrite symlink destination"));
+        }
+        if meta.is_dir() {
+            return Err(IoError::InvalidFormat(
+                "target path is a directory, expected a file".into(),
+            ));
+        }
+    }
+
+    let tmp_path = canon_parent.join(format!(".{file_name}.tmp.{}", unique_temp_suffix()));
     let write_res: Result<(), IoError> = (|| {
         use std::io::Write as _;
-        let mut f = fs::File::create(&tmp_path)?;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&tmp_path, target)?;
+        fs::rename(&tmp_path, &final_target)?;
         Ok(())
     })();
     if let Err(err) = write_res {
@@ -690,7 +775,20 @@ pub fn export_scene_to_dir_with_options(
     format: ExportFormat,
     opts: ExportOptions,
 ) -> Result<ExportReport, IoError> {
-    let target = resolve_safe_export_path(allowed_dir, filename)?;
+    export_scene_to_dir_in_sandbox(scene, allowed_dir, filename, format, opts, false)
+}
+
+/// Exports the current scene in `format` inside `root_dir` using sandboxed atomic writes.
+/// Maps path containment errors to `IoError::WorkspaceAccessDenied` when `is_workspace` is `true`.
+pub fn export_scene_to_dir_in_sandbox(
+    scene: &SceneState,
+    root_dir: &Path,
+    filename: &str,
+    format: ExportFormat,
+    opts: ExportOptions,
+    is_workspace: bool,
+) -> Result<ExportReport, IoError> {
+    let target = resolve_sandbox_file_path(root_dir, filename, is_workspace)?;
 
     let (bytes, triangles) = match format {
         ExportFormat::Glb => export_glb_bytes_with_options(scene, opts)?,
@@ -752,7 +850,7 @@ pub fn export_scene_to_dir_with_options(
         }
     };
 
-    write_export_bytes_atomic(allowed_dir, &target, &bytes)?;
+    write_sandbox_bytes_atomic(root_dir, &target, &bytes, is_workspace)?;
     let size = bytes.len();
     tracing::info!(
         format = ?format,

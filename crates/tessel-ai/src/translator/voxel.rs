@@ -26,6 +26,7 @@ pub(super) fn execute(
     scene: &mut SceneState,
     history: &mut HistoryStack,
     allowed_export_dir: &Path,
+    active_workspace: Option<&tessel_io::WorkspaceEntry>,
 ) -> Result<Value, AiError> {
     match name {
         "voxel_create_volume" => {
@@ -59,7 +60,11 @@ pub(super) fn execute(
                 .get("filename")
                 .and_then(Value::as_str)
                 .ok_or_else(|| AiError::InvalidArguments("missing 'filename'".into()))?;
-            let path = resolve_safe_export_path(allowed_export_dir, filename)?;
+            let path = tessel_io::resolve_sandbox_file_path(
+                allowed_export_dir,
+                filename,
+                active_workspace.is_some(),
+            )?;
             let meta = std::fs::metadata(&path).map_err(tessel_io::IoError::from)?;
             if meta.len() > 64 * 1024 * 1024 {
                 return Err(AiError::InvalidArguments(

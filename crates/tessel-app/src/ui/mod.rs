@@ -10,6 +10,7 @@ pub mod rotate_gizmo;
 pub mod settings_dialog;
 pub mod shortcuts_dialog;
 pub mod status_bar;
+pub mod tab_bar;
 pub mod theme;
 pub mod timeline;
 pub mod toolbar;

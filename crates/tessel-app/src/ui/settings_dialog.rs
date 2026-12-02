@@ -54,7 +54,8 @@ pub struct SettingsDialogContext<'a> {
     pub mcp_dialog_open: &'a mut bool,
 }
 
-pub fn show_settings_dialog(ctx: &egui::Context, d: SettingsDialogContext<'_>) {
+pub fn show_settings_dialog(ctx: &egui::Context, d: SettingsDialogContext<'_>) -> Option<String> {
+    let mut removed_workspace_id: Option<String> = None;
     let SettingsDialogContext {
         state,
         settings,
@@ -75,7 +76,10 @@ pub fn show_settings_dialog(ctx: &egui::Context, d: SettingsDialogContext<'_>) {
         Ok(Some(Some(folder))) => match settings.add_workspace(folder) {
             Ok(entry) => {
                 if let Err(err) = settings.save(paths) {
-                    state.status_message = Some(Err(err.to_string()));
+                    settings.remove_workspace(&entry.id);
+                    state.status_message = Some(Err(format!(
+                        "Failed to save settings; workspace not added: {err}"
+                    )));
                 } else {
                     state.status_message = Some(Ok(format!(
                         "Workspace '{}' added. Copy ID to share with your AI agent.",
@@ -93,12 +97,12 @@ pub fn show_settings_dialog(ctx: &egui::Context, d: SettingsDialogContext<'_>) {
     }
 
     if !state.open {
-        return;
+        return None;
     }
 
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         state.open = false;
-        return;
+        return None;
     }
 
     let mut open = state.open;
@@ -277,7 +281,7 @@ pub fn show_settings_dialog(ctx: &egui::Context, d: SettingsDialogContext<'_>) {
                                 "Copy Workspace ID for AI Agent",
                                 false,
                             ) {
-                                ui.ctx().copy_text(ws.id.clone());
+                                super::mcp_dialog::copy_text_reliable(ui.ctx(), &ws.id);
                                 state.status_message =
                                     Some(Ok(format!("Copied Workspace ID for '{}'.", ws.name)));
                             }
@@ -285,10 +289,15 @@ pub fn show_settings_dialog(ctx: &egui::Context, d: SettingsDialogContext<'_>) {
                     });
                 }
                 if let Some(id) = remove_id {
+                    let prev_workspaces = settings.workspaces.clone();
                     if settings.remove_workspace(&id) {
                         if let Err(err) = settings.save(paths) {
-                            state.status_message = Some(Err(err.to_string()));
+                            settings.workspaces = prev_workspaces;
+                            state.status_message = Some(Err(format!(
+                                "Failed to save settings; workspace removal rolled back: {err}"
+                            )));
                         } else {
+                            removed_workspace_id = Some(id);
                             state.status_message = Some(Ok("Workspace removed.".into()));
                         }
                     }
@@ -366,4 +375,5 @@ pub fn show_settings_dialog(ctx: &egui::Context, d: SettingsDialogContext<'_>) {
         });
 
     state.open = open && state.open;
+    removed_workspace_id
 }

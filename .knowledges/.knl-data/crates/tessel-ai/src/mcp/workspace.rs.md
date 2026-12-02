@@ -1,0 +1,16 @@
+# crates/tessel-ai/src/mcp/workspace.rs
+
+- imports: 2 exact, 0 lazy (17 specifiers unresolved)
+- `constant_time_eq` (function, line 16) calls 0 linked, 5 skipped (local-receiver 5)
+- `validate_workspace_id_token` (function, line 27) calls 0 linked, 11 skipped (local-receiver 6, external-callee 5)
+- `parse_optional_ws_id_value` (function, line 42) calls 1 linked, 4 skipped (external-callee 3, local-receiver 1)
+- `extract_body_workspace_id` (function, line 57) calls 2 linked, 18 skipped (local-receiver 9, ambiguous-callee 1, external-callee 8)
+- `resolve_workspace` (function, line 88) calls 2 linked, 16 skipped (external-callee 8, ambiguous-callee 2, local-receiver 6)
+- `validate_workspace_load_path` (function, line 129) calls 1 linked, 38 skipped (local-receiver 21, external-callee 17)
+- `rel_display` (function, line 178) calls 0 linked, 9 skipped (local-receiver 8, external-callee 1)
+- `execute_workspace_tool` (function, line 196) calls 4 linked, 53 skipped (external-callee 23, local-receiver 30)
+- `make_temp_dir` (function, line 327) calls 0 linked, 5 skipped (local-receiver 3, external-callee 2)
+- `parse_tool_payload` (function, line 334) calls 0 linked, 6 skipped (local-receiver 6)
+- `w4_undefined_workspace_keeps_default_export_and_blocks_workspace_tools` (function, line 342) calls 11 linked, 10 skipped (local-receiver 8, external-callee 2)
+- `w4_header_vs_body_mismatch_unknown_and_scoped_organize_roundtrip` (function, line 457) calls 21 linked, 29 skipped (local-receiver 18, external-callee 11)
+- `w4_path_traversal_and_symlink_escape_return_workspace_access_denied` (function, line 696) calls 8 linked, 20 skipped (local-receiver 13, external-callee 7)

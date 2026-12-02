@@ -15,9 +15,12 @@ use tessel_render::{CameraPreset, OrbitCamera, PixelCamera2D, RenderError, Viewp
 
 use crate::input::{handle_global_shortcuts, GlobalShortcutContext};
 use crate::mcp_debounce::McpRedrawDebouncer;
-use crate::project_files::ProjectFileManager;
 use crate::settings::{
     load_api_key_from_keyring, load_or_create_mcp_token, rotate_mcp_token, AppPaths, AppSettings,
+};
+use crate::tabs::{
+    create_character_project_scene, create_project_scene, NewProjectKind, TabId, TabManager,
+    TabSession,
 };
 use crate::ui;
 
@@ -41,16 +44,7 @@ pub fn run() -> Result<(), AppError> {
 }
 
 struct StudioState {
-    scene: SceneState,
-    history: HistoryStack,
-    camera_3d: OrbitCamera,
-    camera_3d_target: Option<OrbitCamera>,
-    showcase_camera: OrbitCamera,
-    showcase_camera_target: Option<OrbitCamera>,
-    display_light_azimuth: f32,
-    display_light_elevation: f32,
-    camera_2d: PixelCamera2D,
-    last_fitted_pixel_canvas: Option<(tessel_core::NodeId, u32, u32)>,
+    tabs: TabManager,
     pixel_drag_start: Option<PixelCoord>,
     gizmo_drag: Option<ui::viewport::GizmoDragState>,
     gizmo_mode: tessel_render::TransformGizmoMode,
@@ -63,7 +57,6 @@ struct StudioState {
     free_view: bool,
     pan_view: bool,
     walk_view: bool,
-    render_preview: bool,
     export_dialog: ui::export_dialog::ExportDialogState,
     settings_dialog: ui::settings_dialog::SettingsDialogState,
     mcp_dialog: ui::mcp_dialog::McpDialogState,
@@ -74,92 +67,20 @@ struct StudioState {
     shortcuts_open: bool,
     confirm_new_project: bool,
     new_project_kind: NewProjectKind,
-    character_origin: NewProjectKind,
     pending_new_project: Option<NewProjectKind>,
     pending_mode_switch: Option<PendingModeSwitch>,
     pending_quick_start_confirm: Option<ui::quick_start::QuickStartAction>,
-    scene_generation: u64,
+    pending_close_tab: Option<TabId>,
     confirm_exit: bool,
+    pending_save_and_quit: bool,
     quit_confirmed: bool,
     last_error: Option<String>,
-    project_files: ProjectFileManager,
     paths: AppPaths,
     settings: AppSettings,
     mcp_token: String,
     live_mcp: Option<LiveMcpServerHandle>,
     mcp_debouncer: McpRedrawDebouncer,
-    mcp_chunk_store: tessel_ai::ScreenshotChunkStore,
     jobs: BackgroundJobs,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum NewProjectKind {
-    Pixel,
-    #[default]
-    Voxel,
-    LowPoly,
-}
-
-impl NewProjectKind {
-    const ALL: [Self; 3] = [Self::Pixel, Self::Voxel, Self::LowPoly];
-
-    fn from_app_mode(mode: tessel_core::AppMode) -> Option<Self> {
-        match mode {
-            tessel_core::AppMode::Pixel => Some(Self::Pixel),
-            tessel_core::AppMode::Voxel => Some(Self::Voxel),
-            tessel_core::AppMode::LowPoly => Some(Self::LowPoly),
-            tessel_core::AppMode::Character => None,
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Pixel => "Pixel",
-            Self::Voxel => "Voxel",
-            Self::LowPoly => "Low-Poly",
-        }
-    }
-}
-
-fn create_project_scene(kind: NewProjectKind) -> Result<(SceneState, HistoryStack), String> {
-    let mut scene = SceneState::new();
-    let mut history = HistoryStack::new();
-    let cmd = match kind {
-        NewProjectKind::Pixel => Command::Transaction(vec![
-            Command::CreatePixelCanvas {
-                name: "Sprite 32x32".into(),
-                width: 32,
-                height: 32,
-            },
-            Command::SetMode(tessel_core::AppMode::Pixel),
-        ]),
-        NewProjectKind::Voxel => Command::Transaction(vec![
-            Command::CreateVoxelVolume {
-                name: "Voxel Volume".into(),
-            },
-            Command::SetMode(tessel_core::AppMode::Voxel),
-        ]),
-        NewProjectKind::LowPoly => Command::SetMode(tessel_core::AppMode::LowPoly),
-    };
-    history
-        .execute(&mut scene, cmd)
-        .map_err(|e| format!("Failed to initialize {} project: {e}", kind.label()))?;
-    Ok((scene, HistoryStack::new()))
-}
-
-fn create_character_project_scene() -> Result<(SceneState, HistoryStack), String> {
-    let mut scene = SceneState::new();
-    let mut history = HistoryStack::new();
-    history
-        .execute(
-            &mut scene,
-            Command::Transaction(vec![
-                Command::ApplyBipedRig,
-                Command::SetMode(tessel_core::AppMode::Character),
-            ]),
-        )
-        .map_err(|e| format!("Failed to initialize Character project: {e}"))?;
-    Ok((scene, HistoryStack::new()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,21 +90,6 @@ struct PendingModeSwitch {
 
 fn is_canvas_mode(mode: tessel_core::AppMode) -> bool {
     NewProjectKind::from_app_mode(mode).is_some()
-}
-
-fn infer_canvas_origin(scene: &SceneState) -> NewProjectKind {
-    if let Some(kind) = NewProjectKind::from_app_mode(scene.active_mode) {
-        return kind;
-    }
-    if !scene.lowpoly_meshes.is_empty() {
-        NewProjectKind::LowPoly
-    } else if scene.active_voxel_node().is_some() {
-        NewProjectKind::Voxel
-    } else if scene.active_pixel_node().is_some() {
-        NewProjectKind::Pixel
-    } else {
-        NewProjectKind::LowPoly
-    }
 }
 
 fn should_confirm_discard(
@@ -242,6 +148,7 @@ fn request_mode_switch(
 
 enum SaveJobOutcome {
     Saved {
+        tab_id: TabId,
         path: std::path::PathBuf,
         revision: u64,
         generation: u64,
@@ -254,15 +161,21 @@ enum SaveJobOutcome {
 }
 
 type ImportMeshJobResult = Option<(
+    TabId,
+    u64,
     std::path::PathBuf,
     Result<(String, tessel_core::LowPolyMesh), String>,
 )>;
 type ImportVoxJobResult = Option<(
+    TabId,
+    u64,
     std::path::PathBuf,
     Result<(String, tessel_core::VoxelVolume, tessel_core::Palette), String>,
 )>;
 type OpenProjectJobResult = Option<(std::path::PathBuf, Result<SceneState, String>)>;
 type ImportRigJobResult = Option<(
+    TabId,
+    u64,
     std::path::PathBuf,
     Result<tessel_core::CharacterRig, String>,
 )>;
@@ -893,6 +806,7 @@ impl StudioState {
             &std::path::Path,
             &serde_json::Value,
             &mut tessel_ai::ScreenshotChunkStore,
+            Option<&tessel_io::WorkspaceEntry>,
             Option<&std::sync::mpsc::SyncSender<tessel_ai::McpProgressUpdate>>,
             Option<OrbitCamera>,
             &dyn Fn() -> bool,
@@ -913,38 +827,17 @@ impl StudioState {
             if req.is_cancelled() {
                 continue;
             }
-            let wants_preview = req
-                .payload
-                .get("params")
-                .and_then(|p| p.get("uri"))
-                .and_then(|u| u.as_str())
-                == Some("tessel://viewport/preview");
-            let preview_bytes = if wants_preview {
-                let flushed = self.mcp_debouncer.flush();
-                if flushed {
-                    outcome.request_redraw = true;
-                }
-                cached_preview
-                    .get_or_insert_with(|| {
-                        capture_preview(
-                            &mut self.scene,
-                            self.camera_3d,
-                            self.camera_2d,
-                            self.render_preview,
-                            self.display_light_azimuth,
-                            self.display_light_elevation,
-                            flushed,
-                        )
-                    })
-                    .as_deref()
-            } else {
-                None
-            };
-            let is_tools_call = req
+            let method = req
                 .payload
                 .get("method")
                 .and_then(serde_json::Value::as_str)
-                == Some("tools/call");
+                .unwrap_or("");
+            // Short-circuit MCP notifications immediately without allocating any tab (`F-02`, `API-02`).
+            if method.starts_with("notifications/") {
+                let _ = req.reply_tx.send(None);
+                continue;
+            }
+            let is_tools_call = method == "tools/call";
             let call_name = if is_tools_call {
                 req.payload
                     .get("params")
@@ -954,6 +847,91 @@ impl StudioState {
             } else {
                 ""
             };
+            let req_id = req
+                .payload
+                .get("id")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+
+            // Resolve optional workspace_id (HTTP header X-Tessel-Workspace-Id + body).
+            // Fail closed on unknown workspace ID or header/body mismatch.
+            let active_ws_entry = match tessel_ai::extract_body_workspace_id(&req.payload).and_then(
+                |body_ws| {
+                    tessel_ai::resolve_workspace(
+                        req.workspace_id.as_deref(),
+                        body_ws.as_deref(),
+                        &self.settings.workspaces,
+                    )
+                },
+            ) {
+                Ok(ws_opt) => ws_opt.cloned(),
+                Err(err) => {
+                    tessel_ai::mcp::log_workspace_auth_failure(&err);
+                    let err_reply = if is_tools_call {
+                        Some(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "content": [{ "type": "text", "text": err.to_structured_json().to_string() }],
+                                "isError": true
+                            }
+                        }))
+                    } else {
+                        Some(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32002,
+                                "message": err.to_string(),
+                                "data": err.to_structured_json()
+                            }
+                        }))
+                    };
+                    let _ = req.reply_tx.send(err_reply);
+                    continue;
+                }
+            };
+
+            // Stateless / filesystem-only MCP methods never need a GUI tab (`F-02`, `API-02`).
+            let is_stateless_mcp = matches!(
+                method,
+                "initialize" | "tools/list" | "resources/list" | "prompts/list" | "prompts/get"
+            ) || (!is_tools_call && method != "resources/read")
+                || (method == "resources/read"
+                    && req
+                        .payload
+                        .get("params")
+                        .and_then(|p| p.get("uri"))
+                        .and_then(serde_json::Value::as_str)
+                        == Some("tessel://recipes/scene_batch"))
+                || (is_tools_call
+                    && matches!(
+                        call_name,
+                        "workspace_verify"
+                            | "workspace_mkdir"
+                            | "workspace_move_file"
+                            | "workspace_list_files"
+                    ));
+            if is_stateless_mcp {
+                let mut dummy_scene = SceneState::new();
+                let mut dummy_history = HistoryStack::new();
+                let resp = tessel_ai::dispatch_mcp_message_with_options(
+                    &req.payload,
+                    &mut dummy_scene,
+                    &mut dummy_history,
+                    &self.export_dialog.output_dir,
+                    tessel_ai::McpDispatchOptions {
+                        preview_png: None,
+                        tool_modes: &self.mcp_dialog.tool_modes,
+                        workspaces: &self.settings.workspaces,
+                        header_workspace_id: req.workspace_id.as_deref(),
+                        is_background_tab: false,
+                    },
+                );
+                let _ = req.reply_tx.send(resp);
+                continue;
+            }
+
             let is_live_camera =
                 call_name.starts_with("camera_") && call_name != "camera_list_bookmarks";
             let is_render_tool = matches!(
@@ -963,28 +941,24 @@ impl StudioState {
                     | "viewport_render_bookmarks"
                     | "viewport_render_turntable_gif"
             );
+            let is_workspace_gui_load = call_name == "workspace_load_to_gui";
             let is_live_intercept = is_live_camera
                 || call_name == "viewport_set_preview"
                 || call_name == "viewport_screenshot_read_chunk"
-                || is_render_tool;
+                || is_render_tool
+                || is_workspace_gui_load;
+
             let mode_denied_reply = if is_live_intercept {
                 match tessel_ai::check_tool_mode_allowed(call_name, &self.mcp_dialog.tool_modes) {
                     Ok(()) => None,
-                    Err(err) => {
-                        let id = req
-                            .payload
-                            .get("id")
-                            .cloned()
-                            .unwrap_or(serde_json::Value::Null);
-                        Some(Some(serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
-                                "content": [{ "type": "text", "text": err.to_structured_json().to_string() }],
-                                "isError": true
-                            }
-                        })))
-                    }
+                    Err(err) => Some(Some(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{ "type": "text", "text": err.to_structured_json().to_string() }],
+                            "isError": true
+                        }
+                    }))),
                 }
             } else {
                 None
@@ -995,14 +969,9 @@ impl StudioState {
                     raw_args,
                     None | Some(serde_json::Value::Null) | Some(serde_json::Value::Object(_))
                 ) {
-                    let id = req
-                        .payload
-                        .get("id")
-                        .cloned()
-                        .unwrap_or(serde_json::Value::Null);
                     Some(Some(serde_json::json!({
                         "jsonrpc": "2.0",
-                        "id": id,
+                        "id": req_id,
                         "error": { "code": -32602, "message": "Invalid params: 'arguments' must be a JSON object" }
                     })))
                 } else {
@@ -1011,29 +980,175 @@ impl StudioState {
             } else {
                 None
             };
-            let reply = if let Some(err_reply) = mode_denied_reply.or(invalid_args_reply) {
-                err_reply
-            } else if is_live_camera {
+
+            if let Some(err_reply) = mode_denied_reply.or(invalid_args_reply) {
+                let _ = req.reply_tx.send(err_reply);
+                continue;
+            }
+
+            if is_workspace_gui_load {
+                let args = req
+                    .payload
+                    .get("params")
+                    .and_then(|p| p.get("arguments"))
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let load_res = (|| -> Result<serde_json::Value, tessel_ai::AiError> {
+                    let ws = active_ws_entry
+                        .as_ref()
+                        .ok_or(tessel_ai::AiError::WorkspaceRequired)?;
+                    let raw_path = args
+                        .get("path")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| {
+                            tessel_ai::AiError::InvalidArguments("missing string 'path'".into())
+                        })?;
+                    let new_tab = match args.get("new_tab") {
+                        None | Some(serde_json::Value::Null) => false,
+                        Some(serde_json::Value::Bool(b)) => *b,
+                        Some(_) => {
+                            return Err(tessel_ai::AiError::InvalidArguments(
+                                "'new_tab' must be a boolean".into(),
+                            ));
+                        }
+                    };
+                    let resolved = tessel_ai::validate_workspace_load_path(ws, raw_path)?;
+                    let loaded = tessel_io::load_tessel_project(&resolved)?;
+                    let node_count = loaded.nodes.len();
+                    let has_rig = loaded.character_rig.is_some();
+                    self.finalize_active_tab_interactions(None);
+                    let tab_id = self
+                        .tabs
+                        .load_workspace_file_to_gui(&ws.id, resolved.clone(), loaded, new_tab)
+                        .map_err(tessel_ai::AiError::InvalidArguments)?;
+                    self.quick_start.open = false;
+                    self.reset_transient_ui_state();
+                    if let Some(kind) =
+                        NewProjectKind::from_app_mode(self.tabs.active().scene.active_mode)
+                    {
+                        self.new_project_kind = kind;
+                    }
+                    cached_preview = None;
+                    outcome.request_redraw = true;
+                    let rel_path = tessel_ai::mcp::workspace::rel_display(&ws.root_dir, &resolved);
+                    tracing::info!(
+                        action = "workspace_load_to_gui",
+                        workspace_name = %ws.name,
+                        tab_id = tab_id.0,
+                        "Loaded workspace project into GUI tab"
+                    );
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "tab_id": tab_id.0,
+                        "workspace_name": ws.name,
+                        "path": rel_path,
+                        "node_count": node_count,
+                        "has_character_rig": has_rig
+                    }))
+                })();
+                let result = match load_res {
+                    Ok(val) => serde_json::json!({
+                        "content": [{ "type": "text", "text": val.to_string() }],
+                        "isError": false
+                    }),
+                    Err(err) => {
+                        tessel_ai::mcp::log_workspace_auth_failure(&err);
+                        serde_json::json!({
+                            "content": [{ "type": "text", "text": err.to_structured_json().to_string() }],
+                            "isError": true
+                        })
+                    }
+                };
+                let _ = req.reply_tx.send(Some(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": result,
+                })));
+                continue;
+            }
+
+            let effective_export_dir = active_ws_entry
+                .as_ref()
+                .map(|w| w.root_dir.clone())
+                .unwrap_or_else(|| self.export_dialog.output_dir.clone());
+            let target_ws_id = active_ws_entry.as_ref().map(|w| w.id.as_str());
+            let (target_tab, is_active_tab, created_new_tab) = match self
+                .tabs
+                .resolve_mcp_target_tab_mut(target_ws_id)
+            {
+                Ok(triple) => triple,
+                Err(msg) => {
+                    let err_reply = if is_tools_call {
+                        let err = tessel_ai::AiError::InvalidArguments(msg);
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "content": [{ "type": "text", "text": err.to_structured_json().to_string() }],
+                                "isError": true
+                            }
+                        })
+                    } else {
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": { "code": -32003, "message": msg }
+                        })
+                    };
+                    let _ = req.reply_tx.send(Some(err_reply));
+                    continue;
+                }
+            };
+            if created_new_tab {
+                outcome.request_redraw = true;
+            }
+
+            let wants_preview = req
+                .payload
+                .get("params")
+                .and_then(|p| p.get("uri"))
+                .and_then(|u| u.as_str())
+                == Some("tessel://viewport/preview");
+            let preview_bytes = if wants_preview && is_active_tab {
+                let flushed = self.mcp_debouncer.flush();
+                if flushed {
+                    outcome.request_redraw = true;
+                }
+                cached_preview
+                    .get_or_insert_with(|| {
+                        capture_preview(
+                            &mut target_tab.scene,
+                            target_tab.camera_3d,
+                            target_tab.camera_2d,
+                            target_tab.render_preview,
+                            target_tab.display_light_azimuth,
+                            target_tab.display_light_elevation,
+                            flushed,
+                        )
+                    })
+                    .as_deref()
+            } else {
+                None
+            };
+
+            let reply = if is_live_camera {
                 let params = req
                     .payload
                     .get("params")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null);
-                let id = req
-                    .payload
-                    .get("id")
                     .cloned()
                     .unwrap_or(serde_json::Value::Null);
                 let args = params
                     .get("arguments")
                     .cloned()
                     .unwrap_or(serde_json::Value::Null);
-                let mut vp_goal = self.camera_3d_target.unwrap_or(self.camera_3d);
-                let mut sc_goal = self.showcase_camera_target.unwrap_or(self.showcase_camera);
+                let mut vp_goal = target_tab.camera_3d_target.unwrap_or(target_tab.camera_3d);
+                let mut sc_goal = target_tab
+                    .showcase_camera_target
+                    .unwrap_or(target_tab.showcase_camera);
                 let result = match handle_camera_tool_call_with_aspect(
                     call_name,
                     &args,
-                    &self.scene,
+                    &target_tab.scene,
                     &mut vp_goal,
                     &mut sc_goal,
                     viewport_aspect,
@@ -1041,11 +1156,13 @@ impl StudioState {
                     Ok(val) => {
                         if call_name != "camera_get" {
                             if select_camera_target(&args).unwrap_or(false) {
-                                self.showcase_camera_target = Some(sc_goal);
+                                target_tab.showcase_camera_target = Some(sc_goal);
                             } else {
-                                self.camera_3d_target = Some(vp_goal);
+                                target_tab.camera_3d_target = Some(vp_goal);
                             }
-                            outcome.request_redraw = true;
+                            if is_active_tab {
+                                outcome.request_redraw = true;
+                            }
                         }
                         serde_json::json!({
                             "content": [{ "type": "text", "text": val.to_string() }],
@@ -1059,15 +1176,10 @@ impl StudioState {
                 };
                 Some(serde_json::json!({
                     "jsonrpc": "2.0",
-                    "id": id,
+                    "id": req_id,
                     "result": result,
                 }))
             } else if call_name == "viewport_set_preview" {
-                let id = req
-                    .payload
-                    .get("id")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null);
                 let preview = req
                     .payload
                     .get("params")
@@ -1076,10 +1188,12 @@ impl StudioState {
                     .and_then(serde_json::Value::as_bool);
                 let result = match preview {
                     Some(p) => {
-                        self.render_preview = p;
-                        self.scene.dirty_viewport = true;
-                        cached_preview = None;
-                        outcome.request_redraw = true;
+                        target_tab.render_preview = p;
+                        target_tab.scene.dirty_viewport = true;
+                        if is_active_tab {
+                            cached_preview = None;
+                            outcome.request_redraw = true;
+                        }
                         let val = serde_json::json!({ "ok": true, "preview": p });
                         serde_json::json!({
                             "content": [{ "type": "text", "text": val.to_string() }],
@@ -1098,22 +1212,20 @@ impl StudioState {
                 };
                 Some(serde_json::json!({
                     "jsonrpc": "2.0",
-                    "id": id,
+                    "id": req_id,
                     "result": result,
                 }))
             } else if call_name == "viewport_screenshot_read_chunk" {
-                let id = req
-                    .payload
-                    .get("id")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null);
                 let args = req
                     .payload
                     .get("params")
                     .and_then(|p| p.get("arguments"))
                     .cloned()
                     .unwrap_or_else(|| serde_json::json!({}));
-                let result = match self.mcp_chunk_store.execute_read_chunk(&args) {
+                let result = match target_tab
+                    .mcp_chunk_store
+                    .execute_read_chunk_for_owner(&args, target_ws_id)
+                {
                     Ok(val) => serde_json::json!({
                         "content": [{ "type": "text", "text": val.to_string() }],
                         "isError": false
@@ -1125,19 +1237,18 @@ impl StudioState {
                 };
                 Some(serde_json::json!({
                     "jsonrpc": "2.0",
-                    "id": id,
+                    "id": req_id,
                     "result": result,
                 }))
             } else if is_render_tool {
-                let flushed = self.mcp_debouncer.flush();
+                let flushed = if is_active_tab {
+                    self.mcp_debouncer.flush()
+                } else {
+                    false
+                };
                 if flushed {
                     outcome.request_redraw = true;
                 }
-                let id = req
-                    .payload
-                    .get("id")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null);
                 let mut args = req
                     .payload
                     .get("params")
@@ -1145,52 +1256,55 @@ impl StudioState {
                     .cloned()
                     .unwrap_or_else(|| serde_json::json!({}));
                 if call_name == "viewport_screenshot" {
-                    apply_live_screenshot_preview_default(&mut args, self.render_preview);
+                    apply_live_screenshot_preview_default(&mut args, target_tab.render_preview);
                 }
                 let is_cancelled = || req.is_cancelled();
                 let render_res = if call_name == "viewport_screenshot" {
                     match tessel_ai::headless::parse_screenshot_args(&args) {
                         Ok(parsed) => {
-                            let live_fb_eligible = parsed
-                                .prefers_live_framebuffer_for_scene(&self.scene)
-                                && parsed.preview == self.render_preview
-                                && self.camera_3d_target.is_none()
+                            let live_fb_eligible = is_active_tab
+                                && parsed.prefers_live_framebuffer_for_scene(&target_tab.scene)
+                                && parsed.preview == target_tab.render_preview
+                                && target_tab.camera_3d_target.is_none()
                                 && vp_w >= 16
                                 && vp_h >= 16
-                                && (self.scene.active_mode != tessel_core::AppMode::Pixel
-                                    || self.scene.active_pixel_node().is_some_and(|pid| {
-                                        self.scene.pixel_canvases.get(&pid).is_some_and(|c| {
-                                            self.last_fitted_pixel_canvas
+                                && (target_tab.scene.active_mode != tessel_core::AppMode::Pixel
+                                    || target_tab.scene.active_pixel_node().is_some_and(|pid| {
+                                        target_tab.scene.pixel_canvases.get(&pid).is_some_and(|c| {
+                                            target_tab.last_fitted_pixel_canvas
                                                 == Some((pid, c.width, c.height))
                                         })
                                     }));
                             if live_fb_eligible {
-                                let force_render = flushed || self.scene.dirty_viewport;
+                                let force_render = flushed || target_tab.scene.dirty_viewport;
                                 if let Some((lw, lh, rgba)) = capture_live_rgba(
-                                    &mut self.scene,
-                                    self.camera_3d,
-                                    self.camera_2d,
-                                    self.render_preview,
-                                    self.display_light_azimuth,
-                                    self.display_light_elevation,
+                                    &mut target_tab.scene,
+                                    target_tab.camera_3d,
+                                    target_tab.camera_2d,
+                                    target_tab.render_preview,
+                                    target_tab.display_light_azimuth,
+                                    target_tab.display_light_elevation,
                                     force_render,
                                 ) {
-                                    tessel_ai::headless::encode_live_framebuffer_mcp_content(
+                                    tessel_ai::headless::encode_live_framebuffer_mcp_content_for_owner(
                                         lw,
                                         lh,
                                         &rgba,
                                         &parsed,
-                                        Some(&mut self.mcp_chunk_store),
+                                        Some(&mut target_tab.mcp_chunk_store),
+                                        target_ws_id,
                                     )
                                 } else {
-                                    let base_cam =
-                                        Some(self.camera_3d_target.unwrap_or(self.camera_3d));
+                                    let base_cam = Some(
+                                        target_tab.camera_3d_target.unwrap_or(target_tab.camera_3d),
+                                    );
                                     render_offscreen(
                                         call_name,
-                                        &self.scene,
-                                        &self.export_dialog.output_dir,
+                                        &target_tab.scene,
+                                        &effective_export_dir,
                                         &args,
-                                        &mut self.mcp_chunk_store,
+                                        &mut target_tab.mcp_chunk_store,
+                                        active_ws_entry.as_ref(),
                                         req.progress_tx.as_ref(),
                                         base_cam,
                                         &is_cancelled,
@@ -1198,16 +1312,19 @@ impl StudioState {
                                 }
                             } else {
                                 let base_cam = if !parsed.has_camera_override {
-                                    Some(self.camera_3d_target.unwrap_or(self.camera_3d))
+                                    Some(
+                                        target_tab.camera_3d_target.unwrap_or(target_tab.camera_3d),
+                                    )
                                 } else {
                                     None
                                 };
                                 render_offscreen(
                                     call_name,
-                                    &self.scene,
-                                    &self.export_dialog.output_dir,
+                                    &target_tab.scene,
+                                    &effective_export_dir,
                                     &args,
-                                    &mut self.mcp_chunk_store,
+                                    &mut target_tab.mcp_chunk_store,
+                                    active_ws_entry.as_ref(),
                                     req.progress_tx.as_ref(),
                                     base_cam,
                                     &is_cancelled,
@@ -1219,10 +1336,11 @@ impl StudioState {
                 } else {
                     render_offscreen(
                         call_name,
-                        &self.scene,
-                        &self.export_dialog.output_dir,
+                        &target_tab.scene,
+                        &effective_export_dir,
                         &args,
-                        &mut self.mcp_chunk_store,
+                        &mut target_tab.mcp_chunk_store,
+                        active_ws_entry.as_ref(),
                         req.progress_tx.as_ref(),
                         None,
                         &is_cancelled,
@@ -1252,33 +1370,82 @@ impl StudioState {
                 };
                 let _ = req.reply_tx.send(Some(serde_json::json!({
                     "jsonrpc": "2.0",
-                    "id": id,
+                    "id": req_id,
                     "result": result,
                 })));
                 // Yield back to the GUI event loop after 1 heavy render so frames/input stay responsive.
-                outcome.request_redraw = true;
+                if is_active_tab {
+                    outcome.request_redraw = true;
+                }
                 break;
             } else {
-                let prev_uid = self.scene.scene_uid();
-                let prev_rev = self.scene.revision;
-                let prev_dirty = self.scene.dirty_viewport;
+                let prev_uid = target_tab.scene.scene_uid();
+                let prev_rev = target_tab.scene.revision;
+                let prev_dirty = target_tab.scene.dirty_viewport;
+                let prev_tab_dirty = target_tab.is_dirty();
                 let resp = tessel_ai::dispatch_mcp_message_with_options(
                     &req.payload,
-                    &mut self.scene,
-                    &mut self.history,
+                    &mut target_tab.scene,
+                    &mut target_tab.history,
                     &self.export_dialog.output_dir,
                     tessel_ai::McpDispatchOptions {
                         preview_png: preview_bytes,
                         tool_modes: &self.mcp_dialog.tool_modes,
+                        workspaces: &self.settings.workspaces,
+                        header_workspace_id: req.workspace_id.as_deref(),
+                        is_background_tab: !is_active_tab,
                     },
                 );
-                if self.scene.scene_uid() != prev_uid {
-                    self.sync_after_external_scene_replace();
+                let tool_succeeded = resp
+                    .as_ref()
+                    .and_then(|r| r.get("result"))
+                    .and_then(|r| r.get("isError"))
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(false);
+                let scene_replaced = target_tab.scene.scene_uid() != prev_uid;
+                if scene_replaced {
+                    target_tab.sync_after_external_scene_replace();
                 }
-                let mutated = self.scene.revision != prev_rev
-                    || self.scene.scene_uid() != prev_uid
-                    || (!prev_dirty && self.scene.dirty_viewport);
-                if mutated {
+                // Synchronize tab file_path / clean revision when MCP invokes project_save or project_open (`F-06`).
+                if tool_succeeded && matches!(call_name, "project_save" | "project_open") {
+                    if let Some(fname) = req
+                        .payload
+                        .get("params")
+                        .and_then(|p| p.get("arguments"))
+                        .and_then(|a| a.get("filename"))
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        if let Ok(resolved) = tessel_io::resolve_sandbox_file_path(
+                            &effective_export_dir,
+                            fname,
+                            active_ws_entry.is_some(),
+                        ) {
+                            let rev = target_tab.scene.revision;
+                            if call_name == "project_save" {
+                                target_tab.finish_save(resolved, rev);
+                            } else {
+                                target_tab.finish_open(resolved, rev);
+                            }
+                            outcome.request_redraw = true;
+                        }
+                    }
+                }
+                let mutated = target_tab.scene.revision != prev_rev
+                    || scene_replaced
+                    || (!prev_dirty && target_tab.scene.dirty_viewport);
+                let active_mode_after = target_tab.scene.active_mode;
+                if target_tab.is_dirty() != prev_tab_dirty {
+                    outcome.request_redraw = true;
+                }
+                if scene_replaced && is_active_tab {
+                    self.reset_transient_ui_state();
+                    if let Some(kind) = NewProjectKind::from_app_mode(active_mode_after) {
+                        self.new_project_kind = kind;
+                    }
+                    self.quick_start.has_recovery =
+                        self.tabs.active().project_files.has_recovery_snapshot();
+                }
+                if mutated && is_active_tab {
                     cached_preview = None;
                     if self.mcp_debouncer.record_mutation(now) {
                         outcome.request_redraw = true;
@@ -1312,51 +1479,85 @@ impl StudioState {
         }
     }
 
-    /// Single authoritative scene replacement boundary: increments `scene_generation` to invalidate
-    /// in-flight async save jobs, resets transient viewport/UI state, syncs `new_project_kind`,
-    /// and optionally clears any stale autosave recovery snapshot.
+    /// Single authoritative scene replacement boundary on the active tab: increments
+    /// `scene_generation` to invalidate in-flight async save jobs, resets transient viewport/UI
+    /// state, syncs `new_project_kind`, and optionally clears any stale autosave recovery snapshot.
     fn replace_scene(&mut self, scene: SceneState, history: HistoryStack, clear_recovery: bool) {
-        self.scene = scene;
-        self.history = history;
-        self.scene_generation = self.scene_generation.wrapping_add(1);
-        self.reset_transient_view_state();
-        let origin = infer_canvas_origin(&self.scene);
-        self.character_origin = origin;
-        if let Some(kind) = NewProjectKind::from_app_mode(self.scene.active_mode) {
+        self.tabs
+            .active_mut()
+            .replace_scene(scene, history, clear_recovery);
+        self.reset_transient_ui_state();
+        if let Some(kind) = NewProjectKind::from_app_mode(self.tabs.active().scene.active_mode) {
             self.new_project_kind = kind;
         }
         if clear_recovery {
-            self.project_files.clear_recovery_snapshot();
-            self.quick_start.has_recovery = self.project_files.has_recovery_snapshot();
+            self.quick_start.has_recovery =
+                self.tabs.active().project_files.has_recovery_snapshot();
         }
     }
 
-    /// Reconciles `StudioState` after an external boundary (Live HTTP MCP or Direct AI
-    /// `project_new` / `project_open`) replaced `self.scene` in place.
+    /// Reconciles active tab after an external boundary (Live HTTP MCP or Direct AI
+    /// `project_new` / `project_open`) replaced its scene in place.
     fn sync_after_external_scene_replace(&mut self) {
-        self.project_files.current_path = None;
-        self.project_files
-            .mark_baseline_revision(self.scene.revision);
-        self.scene_generation = self.scene_generation.wrapping_add(1);
-        self.reset_transient_view_state();
-        self.character_origin = infer_canvas_origin(&self.scene);
-        if let Some(kind) = NewProjectKind::from_app_mode(self.scene.active_mode) {
+        self.tabs.active_mut().sync_after_external_scene_replace();
+        self.reset_transient_ui_state();
+        if let Some(kind) = NewProjectKind::from_app_mode(self.tabs.active().scene.active_mode) {
             self.new_project_kind = kind;
         }
-        self.project_files.clear_recovery_snapshot();
-        self.quick_start.has_recovery = self.project_files.has_recovery_snapshot();
+        self.quick_start.has_recovery = self.tabs.active().project_files.has_recovery_snapshot();
     }
 
-    /// Resets transient viewport/camera/drag/dialog states whenever a different scene is loaded.
-    fn reset_transient_view_state(&mut self) {
-        self.camera_3d.reset();
-        self.camera_3d_target = None;
-        self.showcase_camera = OrbitCamera::default_showcase();
-        self.showcase_camera_target = None;
-        self.display_light_azimuth = self.scene.light_azimuth;
-        self.display_light_elevation = self.scene.light_elevation;
-        self.camera_2d.reset();
-        self.last_fitted_pixel_canvas = None;
+    /// Cancels in-progress viewport drags and flushes debounced commands on the outgoing active tab
+    /// before switching or closing tabs so no drag/edit leaks across tabs (`F-03`).
+    fn finalize_active_tab_interactions(&mut self, ctx: Option<&egui::Context>) {
+        let tab = self.tabs.active_mut();
+        ui::viewport::cancel_gizmo_drag(&mut tab.scene, &mut self.gizmo_drag);
+        ui::viewport::cancel_scene_gadget_drag(
+            &mut tab.scene,
+            &mut tab.showcase_camera,
+            &mut self.scene_gadget_drag,
+        );
+        self.pixel_drag_start = None;
+        if let Some(egui_ctx) = ctx {
+            ui::flush_debounced_commands(egui_ctx, &mut tab.history, &mut tab.scene);
+        }
+    }
+
+    /// Closes tab `id`, finalizing active drags only if `id` is active and cancelling any bound
+    /// Direct AI task (`F-03`, `F-06`).
+    fn close_tab_cleanly(&mut self, id: TabId, ctx: Option<&egui::Context>) {
+        let was_active = self.tabs.active_id() == id;
+        if was_active {
+            self.finalize_active_tab_interactions(ctx);
+        }
+        self.ai_state.cancel_if_bound_to_tab(id);
+        if self.tabs.close_tab(id) && was_active {
+            self.reset_transient_ui_state();
+            if let Some(kind) = NewProjectKind::from_app_mode(self.tabs.active().scene.active_mode)
+            {
+                self.new_project_kind = kind;
+            }
+        }
+    }
+
+    /// Switches to tab `id`, finalizing outgoing drags and resetting transient overlays (`F-03`).
+    fn switch_to_tab(&mut self, id: TabId, ctx: Option<&egui::Context>) -> bool {
+        if self.tabs.active_id() == id {
+            return false;
+        }
+        self.finalize_active_tab_interactions(ctx);
+        if !self.tabs.select_tab(id) {
+            return false;
+        }
+        self.reset_transient_ui_state();
+        if let Some(kind) = NewProjectKind::from_app_mode(self.tabs.active().scene.active_mode) {
+            self.new_project_kind = kind;
+        }
+        true
+    }
+
+    /// Resets transient interaction/drag/dialog states whenever switching tabs or loading a scene.
+    fn reset_transient_ui_state(&mut self) {
         self.pixel_drag_start = None;
         self.gizmo_drag = None;
         self.gizmo_mode = tessel_render::TransformGizmoMode::Move;
@@ -1368,7 +1569,6 @@ impl StudioState {
         self.free_view = true;
         self.pan_view = false;
         self.walk_view = false;
-        self.render_preview = false;
         self.export_dialog.status_message = None;
         self.export_dialog.turntable_clip = None;
         self.shortcuts_open = false;
@@ -1381,8 +1581,7 @@ impl StudioState {
         self.pending_new_project = None;
         self.pending_mode_switch = None;
         self.pending_quick_start_confirm = None;
-        self.mcp_chunk_store.clear();
-        self.scene.dirty_viewport = true;
+        self.pending_close_tab = None;
     }
 
     fn any_blocking_modal_open(&self) -> bool {
@@ -1390,6 +1589,7 @@ impl StudioState {
             || self.confirm_exit
             || self.pending_mode_switch.is_some()
             || self.pending_quick_start_confirm.is_some()
+            || self.pending_close_tab.is_some()
             || self.quick_start.open
             || self.shortcuts_open
             || self.about_open
@@ -1406,8 +1606,6 @@ impl Default for StudioState {
         let paths = AppPaths::resolve();
         let settings = AppSettings::load(&paths);
         let mcp_token = load_or_create_mcp_token(&paths);
-        let mut project_files = ProjectFileManager::with_recovery_path(paths.recovery_file.clone());
-        let has_recovery = project_files.has_recovery_snapshot();
 
         let mut scene = SceneState::new();
         let mut startup_error: Option<String> = None;
@@ -1433,8 +1631,18 @@ impl Default for StudioState {
                 startup_error = Some(format!("Startup starter voxel fill failed: {err}"));
             }
         }
-        project_files.mark_baseline_revision(scene.revision);
-        project_files.set_autosave_paused(has_recovery);
+
+        let mut initial_tab = TabSession::new(
+            TabId(1),
+            None,
+            scene,
+            HistoryStack::new(),
+            None,
+            paths.recovery_file.clone(),
+        );
+        let has_recovery = initial_tab.project_files.has_recovery_snapshot();
+        initial_tab.project_files.set_autosave_paused(has_recovery);
+        let tabs = TabManager::new(initial_tab, paths.recovery_file.clone());
 
         let export_dialog = ui::export_dialog::ExportDialogState {
             output_dir: settings.allowed_export_dir.clone(),
@@ -1449,20 +1657,8 @@ impl Default for StudioState {
         ai_state.config.base_url = active_profile.base_url;
         ai_state.config.api_key = load_api_key_from_keyring(settings.ai_provider);
 
-        let display_light_azimuth = scene.light_azimuth;
-        let display_light_elevation = scene.light_elevation;
-
         Self {
-            scene,
-            history: HistoryStack::new(),
-            camera_3d: OrbitCamera::new(),
-            camera_3d_target: None,
-            showcase_camera: OrbitCamera::default_showcase(),
-            showcase_camera_target: None,
-            display_light_azimuth,
-            display_light_elevation,
-            camera_2d: PixelCamera2D::new(),
-            last_fitted_pixel_canvas: None,
+            tabs,
             pixel_drag_start: None,
             gizmo_drag: None,
             gizmo_mode: tessel_render::TransformGizmoMode::Move,
@@ -1475,7 +1671,6 @@ impl Default for StudioState {
             free_view: true,
             pan_view: false,
             walk_view: false,
-            render_preview: false,
             export_dialog,
             settings_dialog,
             mcp_dialog: ui::mcp_dialog::McpDialogState::default(),
@@ -1491,21 +1686,19 @@ impl Default for StudioState {
             shortcuts_open: false,
             confirm_new_project: false,
             new_project_kind: NewProjectKind::default(),
-            character_origin: NewProjectKind::default(),
             pending_new_project: None,
             pending_mode_switch: None,
             pending_quick_start_confirm: None,
-            scene_generation: 0,
+            pending_close_tab: None,
             confirm_exit: false,
+            pending_save_and_quit: false,
             quit_confirmed: false,
             last_error: startup_error,
-            project_files,
             paths,
             settings,
             mcp_token,
             live_mcp: None,
             mcp_debouncer: McpRedrawDebouncer::default(),
-            mcp_chunk_store: tessel_ai::ScreenshotChunkStore::new(),
             jobs: BackgroundJobs::default(),
         }
     }
@@ -1738,7 +1931,15 @@ impl GpuState {
                     .map_err(|err| tracing::warn!("live MCP viewport RGBA capture failed: {err}"))
                     .ok()
             },
-            |tool, scene, export_dir, args, chunk_store, progress_tx, base_cam, is_cancelled| {
+            |tool,
+             scene,
+             export_dir,
+             args,
+             chunk_store,
+             active_ws,
+             progress_tx,
+             base_cam,
+             is_cancelled| {
                 let vp =
                     offscreen_vp.get_or_insert_with(|| ViewportRenderer::new(device, 640, 480));
                 let emit_progress = |done: usize, total: usize, msg: &str| {
@@ -1750,9 +1951,10 @@ impl GpuState {
                         });
                     }
                 };
+                let owner_ws = active_ws.map(|w| w.id.as_str());
                 match tool {
                     "viewport_screenshot" => {
-                        tessel_ai::headless::render_screenshot_mcp_content_with_options(
+                        tessel_ai::headless::render_screenshot_mcp_content_with_owner(
                             vp,
                             device,
                             queue,
@@ -1760,34 +1962,39 @@ impl GpuState {
                             args,
                             Some(chunk_store),
                             base_cam,
+                            owner_ws,
                         )
                     }
                     "viewport_screenshot_grid" => {
-                        tessel_ai::headless::render_screenshot_grid_mcp_content_cancellable(
+                        tessel_ai::headless::render_screenshot_grid_mcp_content_cancellable_for_owner(
                             vp,
                             device,
                             queue,
                             scene,
                             args,
                             Some(chunk_store),
+                            owner_ws,
                             emit_progress,
                             is_cancelled,
                         )
                     }
                     "viewport_render_bookmarks" => {
-                        tessel_ai::headless::render_bookmarks_mcp_content_cancellable(
+                        tessel_ai::headless::render_bookmarks_mcp_content_cancellable_in_sandbox(
                             vp,
                             device,
                             queue,
                             scene,
                             export_dir,
                             args,
+                            active_ws,
                             emit_progress,
                             is_cancelled,
                         )
                     }
                     _ => {
-                        let parsed = tessel_ai::headless::parse_turntable_args(export_dir, args)?;
+                        let parsed = tessel_ai::headless::parse_turntable_args_in_sandbox(
+                            export_dir, args, active_ws,
+                        )?;
                         tessel_ai::headless::render_turntable_gif_with_progress_cancellable(
                             vp,
                             device,
@@ -1817,14 +2024,16 @@ impl GpuState {
         let mut top_actions = ui::top_bar::TopBarActions::default();
         let mut toggle_mcp_server = false;
         let mut rotate_mcp = false;
-        let mut save_and_quit = false;
+        let mut save_and_quit = std::mem::take(&mut studio.pending_save_and_quit);
         let mut quick_action_confirmed = false;
         let mut export_action = ui::export_dialog::ExportAction::None;
         let mut rig_io = ui::RigIoRequests::default();
+        let mut tab_bar_actions = ui::tab_bar::TabBarActions::default();
+        let mut removed_workspace_id: Option<String> = None;
 
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
             let scene_uid_key = egui::Id::new("tessel_last_scene_uid");
-            let cur_uid = studio.scene.scene_uid();
+            let cur_uid = studio.tabs.active().scene.scene_uid();
             let prev_uid = ctx.data(|d| d.get_temp::<u64>(scene_uid_key));
             if prev_uid.is_some_and(|uid| uid != cur_uid) {
                 ui::clear_rig_status(ctx);
@@ -1833,34 +2042,37 @@ impl GpuState {
             ctx.data_mut(|d| d.insert_temp(scene_uid_key, cur_uid));
 
             let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.05);
-            if let Some(goal) = studio.camera_3d_target {
-                if smooth_step_camera(&mut studio.camera_3d, goal, dt) {
-                    ctx.request_repaint();
-                } else {
-                    studio.camera_3d_target = None;
+            {
+                let tab = studio.tabs.active_mut();
+                if let Some(goal) = tab.camera_3d_target {
+                    if smooth_step_camera(&mut tab.camera_3d, goal, dt) {
+                        ctx.request_repaint();
+                    } else {
+                        tab.camera_3d_target = None;
+                    }
                 }
-            }
-            if let Some(goal) = studio.showcase_camera_target {
-                if smooth_step_camera(&mut studio.showcase_camera, goal, dt) {
-                    ctx.request_repaint();
-                } else {
-                    studio.showcase_camera_target = None;
+                if let Some(goal) = tab.showcase_camera_target {
+                    if smooth_step_camera(&mut tab.showcase_camera, goal, dt) {
+                        ctx.request_repaint();
+                    } else {
+                        tab.showcase_camera_target = None;
+                    }
                 }
-            }
-            if matches!(
-                studio.scene_gadget_drag,
-                Some(ui::viewport::SceneGadgetDrag::Sun { .. })
-            ) {
-                studio.display_light_azimuth = studio.scene.light_azimuth;
-                studio.display_light_elevation = studio.scene.light_elevation;
-            } else if smooth_step_light(
-                &mut studio.display_light_azimuth,
-                &mut studio.display_light_elevation,
-                studio.scene.light_azimuth,
-                studio.scene.light_elevation,
-                dt,
-            ) {
-                ctx.request_repaint();
+                if matches!(
+                    studio.scene_gadget_drag,
+                    Some(ui::viewport::SceneGadgetDrag::Sun { .. })
+                ) {
+                    tab.display_light_azimuth = tab.scene.light_azimuth;
+                    tab.display_light_elevation = tab.scene.light_elevation;
+                } else if smooth_step_light(
+                    &mut tab.display_light_azimuth,
+                    &mut tab.display_light_elevation,
+                    tab.scene.light_azimuth,
+                    tab.scene.light_elevation,
+                    dt,
+                ) {
+                    ctx.request_repaint();
+                }
             }
 
             let mut requested_mode: Option<tessel_core::AppMode> = None;
@@ -1869,6 +2081,7 @@ impl GpuState {
                 || studio.confirm_exit
                 || studio.pending_mode_switch.is_some()
                 || studio.pending_quick_start_confirm.is_some()
+                || studio.pending_close_tab.is_some()
                 || studio.quick_start.open
                 || studio.about_open
                 || studio.command_palette.open
@@ -1880,6 +2093,7 @@ impl GpuState {
                 || studio.confirm_exit
                 || studio.pending_mode_switch.is_some()
                 || studio.pending_quick_start_confirm.is_some()
+                || studio.pending_close_tab.is_some()
                 || studio.quick_start.open
                 || studio.shortcuts_open
                 || studio.about_open
@@ -1890,11 +2104,11 @@ impl GpuState {
             let vp_phys = self.viewport_renderer.size();
             let ppp_cur = ctx.pixels_per_point().max(0.5);
             let viewport_logical_size = [vp_phys.0 as f32 / ppp_cur, vp_phys.1 as f32 / ppp_cur];
-            if studio.scene.active_mode == tessel_core::AppMode::Pixel {
+            if studio.tabs.active().scene.active_mode == tessel_core::AppMode::Pixel {
                 studio.walk_view = false;
             }
             if studio.walk_view
-                && studio.scene.active_mode != tessel_core::AppMode::Pixel
+                && studio.tabs.active().scene.active_mode != tessel_core::AppMode::Pixel
                 && !ctx.wants_keyboard_input()
                 && !modal_blocking_shortcuts
                 && studio.gizmo_drag.is_none()
@@ -1922,8 +2136,9 @@ impl GpuState {
                     });
                     if forward != 0.0 || right != 0.0 {
                         let speed = if sprint { 2.5_f32 } else { 1.0_f32 };
-                        studio.camera_3d_target = None;
-                        studio.camera_3d.walk(forward * speed * dt, right * speed * dt);
+                        let tab = studio.tabs.active_mut();
+                        tab.camera_3d_target = None;
+                        tab.camera_3d.walk(forward * speed * dt, right * speed * dt);
                         ctx.request_repaint();
                     }
                 }
@@ -1932,14 +2147,15 @@ impl GpuState {
                 && studio.gizmo_drag.is_none()
                 && studio.scene_gadget_drag.is_none()
             {
+                let tab = studio.tabs.active_mut();
                 if let Some(err) = handle_global_shortcuts(
                     ctx,
                     GlobalShortcutContext {
-                        scene: &mut studio.scene,
-                        history: &mut studio.history,
-                        camera_3d: &mut studio.camera_3d,
-                        camera_3d_target: &mut studio.camera_3d_target,
-                        camera_2d: &mut studio.camera_2d,
+                        scene: &mut tab.scene,
+                        history: &mut tab.history,
+                        camera_3d: &mut tab.camera_3d,
+                        camera_3d_target: &mut tab.camera_3d_target,
+                        camera_2d: &mut tab.camera_2d,
                         viewport_logical_size,
                         requested_mode: &mut requested_mode,
                     },
@@ -2000,14 +2216,17 @@ impl GpuState {
                 }
             }
             let mcp_port = studio.live_mcp.as_ref().map(|h| h.port);
-            let bar = ui::top_bar::show_top_bar(
-                ctx,
-                &mut studio.scene,
-                &mut studio.history,
-                self.software_fallback,
-                &mut studio.export_dialog.open,
-                mcp_port,
-            );
+            let bar = {
+                let tab = studio.tabs.active_mut();
+                ui::top_bar::show_top_bar(
+                    ctx,
+                    &mut tab.scene,
+                    &mut tab.history,
+                    self.software_fallback,
+                    &mut studio.export_dialog.open,
+                    mcp_port,
+                )
+            };
             top_actions.open_mcp |= bar.open_mcp;
             top_actions.save_project |= bar.save_project;
             top_actions.save_as_project |= bar.save_as_project;
@@ -2023,84 +2242,115 @@ impl GpuState {
                 requested_mode = Some(mode);
             }
 
-            ui::status_bar::show_status_bar(
+            tab_bar_actions = ui::tab_bar::show_tab_bar(
                 ctx,
-                &studio.scene,
-                &studio.history,
-                &studio.camera_3d,
-                &studio.camera_2d,
-                studio.free_view,
-                studio.pan_view,
-                studio.walk_view,
-                studio.project_files.has_unsaved_changes(studio.scene.revision),
+                studio.tabs.tabs(),
+                studio.tabs.active_id(),
+                &studio.settings.workspaces,
             );
-            ui::timeline::show_timeline(ctx, &mut studio.scene, &mut studio.history);
-            rig_io.merge(ui::toolbar::show_toolbar(
-                ctx,
-                &mut studio.scene,
-                &mut studio.history,
-                &mut studio.interaction_tool,
-                &mut studio.free_view,
-            ));
-            let prev_uid_before_inspector = studio.scene.scene_uid();
-            rig_io.merge(ui::inspector::show_inspector(
-                ctx,
-                &mut studio.scene,
-                &mut studio.history,
-                &mut studio.ai_state,
-                &studio.export_dialog.output_dir,
-                &studio.settings,
-                ui::inspector::InspectorCameraRefs {
-                    camera_3d: &mut studio.camera_3d,
-                    camera_3d_target: &mut studio.camera_3d_target,
-                    showcase_camera: &mut studio.showcase_camera,
-                    showcase_camera_target: &mut studio.showcase_camera_target,
-                },
-                &mut studio.show_transform_gizmo,
-                &mut studio.gizmo_mode,
-                &mut studio.free_view,
-                &mut studio.render_preview,
-                &mut studio.interaction_tool,
-                &mut studio.outliner_rename,
-            ));
-            if studio.scene.scene_uid() != prev_uid_before_inspector {
+
+            {
+                let tab = studio.tabs.active();
+                ui::status_bar::show_status_bar(
+                    ctx,
+                    &tab.scene,
+                    &tab.history,
+                    &tab.camera_3d,
+                    &tab.camera_2d,
+                    studio.free_view,
+                    studio.pan_view,
+                    studio.walk_view,
+                    tab.is_dirty(),
+                );
+            }
+            {
+                let tab = studio.tabs.active_mut();
+                ui::timeline::show_timeline(ctx, &mut tab.scene, &mut tab.history);
+                rig_io.merge(ui::toolbar::show_toolbar(
+                    ctx,
+                    &mut tab.scene,
+                    &mut tab.history,
+                    &mut studio.interaction_tool,
+                    &mut studio.free_view,
+                ));
+            }
+            let prev_uid_before_inspector = studio.tabs.active().scene.scene_uid();
+            {
+                let active_tab_id = studio.tabs.active_id();
+                let tab = studio.tabs.active_mut();
+                rig_io.merge(ui::inspector::show_inspector(
+                    ctx,
+                    active_tab_id,
+                    &mut tab.scene,
+                    &mut tab.history,
+                    &mut studio.ai_state,
+                    &studio.export_dialog.output_dir,
+                    &studio.settings,
+                    ui::inspector::InspectorCameraRefs {
+                        camera_3d: &mut tab.camera_3d,
+                        camera_3d_target: &mut tab.camera_3d_target,
+                        showcase_camera: &mut tab.showcase_camera,
+                        showcase_camera_target: &mut tab.showcase_camera_target,
+                    },
+                    &mut studio.show_transform_gizmo,
+                    &mut studio.gizmo_mode,
+                    &mut studio.free_view,
+                    &mut tab.render_preview,
+                    &mut studio.interaction_tool,
+                    &mut studio.outliner_rename,
+                ));
+            }
+            if studio.tabs.active().scene.scene_uid() != prev_uid_before_inspector {
                 studio.sync_after_external_scene_replace();
             }
-            let (vp_size, hv, g_axis, p_ghost) = ui::viewport::show_viewport(
-                ctx,
-                self.viewport_texture_id,
-                &mut studio.scene,
-                &mut studio.history,
-                &mut studio.camera_3d,
-                &mut studio.camera_3d_target,
-                &mut studio.showcase_camera,
-                &mut studio.showcase_camera_target,
-                (studio.display_light_azimuth, studio.display_light_elevation),
-                &mut studio.camera_2d,
-                &mut studio.pixel_drag_start,
-                &mut studio.gizmo_drag,
-                &mut studio.gizmo_mode,
-                &mut studio.rotate_axis_mode,
-                &mut studio.show_transform_gizmo,
-                &mut studio.scene_gadget_drag,
-                &mut studio.gadget_visibility,
-                &mut studio.interaction_tool,
-                &mut studio.free_view,
-                &mut studio.pan_view,
-                &mut studio.walk_view,
-                &mut studio.render_preview,
-            );
+            if let Some(saved_path) = studio.ai_state.last_saved_path.take() {
+                let tab = studio.tabs.active_mut();
+                let rev = tab.scene.revision;
+                tab.finish_save(saved_path, rev);
+            }
+            if let Some(opened_path) = studio.ai_state.last_opened_path.take() {
+                let tab = studio.tabs.active_mut();
+                let rev = tab.scene.revision;
+                tab.finish_open(opened_path, rev);
+            }
+            let (vp_size, hv, g_axis, p_ghost) = {
+                let tab = studio.tabs.active_mut();
+                ui::viewport::show_viewport(
+                    ctx,
+                    self.viewport_texture_id,
+                    &mut tab.scene,
+                    &mut tab.history,
+                    &mut tab.camera_3d,
+                    &mut tab.camera_3d_target,
+                    &mut tab.showcase_camera,
+                    &mut tab.showcase_camera_target,
+                    (tab.display_light_azimuth, tab.display_light_elevation),
+                    &mut tab.camera_2d,
+                    &mut studio.pixel_drag_start,
+                    &mut studio.gizmo_drag,
+                    &mut studio.gizmo_mode,
+                    &mut studio.rotate_axis_mode,
+                    &mut studio.show_transform_gizmo,
+                    &mut studio.scene_gadget_drag,
+                    &mut studio.gadget_visibility,
+                    &mut studio.interaction_tool,
+                    &mut studio.free_view,
+                    &mut studio.pan_view,
+                    &mut studio.walk_view,
+                    &mut tab.render_preview,
+                )
+            };
             desired_viewport = vp_size;
             hover_voxel = hv;
             active_gizmo_axis = g_axis;
             placement_ghost = p_ghost;
             export_action = ui::export_dialog::show_export_dialog(
                 ctx,
-                &studio.scene,
-                &studio.camera_3d,
+                &studio.tabs.active().scene,
+                &studio.tabs.active().camera_3d,
                 &mut studio.export_dialog,
             );
-            ui::settings_dialog::show_settings_dialog(
+            removed_workspace_id = ui::settings_dialog::show_settings_dialog(
                 ctx,
                 ui::settings_dialog::SettingsDialogContext {
                     state: &mut studio.settings_dialog,
@@ -2141,37 +2391,41 @@ impl GpuState {
                 ui::shortcuts_dialog::show_shortcuts_dialog(ctx, &mut studio.shortcuts_open);
             }
             ui::quick_start::show_about_dialog(ctx, &mut studio.about_open);
-            ui::command_palette::show_command_palette(
-                ctx,
-                ui::command_palette::CommandPaletteContext {
-                    state: &mut studio.command_palette,
-                    scene: &mut studio.scene,
-                    history: &mut studio.history,
-                    camera_3d: &mut studio.camera_3d,
-                    camera_3d_target: &mut studio.camera_3d_target,
-                    camera_2d: &mut studio.camera_2d,
-                    viewport_logical_size,
-                    export_open: &mut studio.export_dialog.open,
-                    import_mesh: &mut top_actions.import_mesh,
-                    new_project: &mut top_actions.new_project,
-                    requested_mode: &mut requested_mode,
-                    free_view: &mut studio.free_view,
-                    pan_view: &mut studio.pan_view,
-                    walk_view: &mut studio.walk_view,
-                },
-            );
-            if let Some(current_kind) = NewProjectKind::from_app_mode(studio.scene.active_mode) {
-                studio.character_origin = current_kind;
+            {
+                let tab = studio.tabs.active_mut();
+                ui::command_palette::show_command_palette(
+                    ctx,
+                    ui::command_palette::CommandPaletteContext {
+                        state: &mut studio.command_palette,
+                        scene: &mut tab.scene,
+                        history: &mut tab.history,
+                        camera_3d: &mut tab.camera_3d,
+                        camera_3d_target: &mut tab.camera_3d_target,
+                        camera_2d: &mut tab.camera_2d,
+                        viewport_logical_size,
+                        export_open: &mut studio.export_dialog.open,
+                        import_mesh: &mut top_actions.import_mesh,
+                        new_project: &mut top_actions.new_project,
+                        requested_mode: &mut requested_mode,
+                        free_view: &mut studio.free_view,
+                        pan_view: &mut studio.pan_view,
+                        walk_view: &mut studio.walk_view,
+                    },
+                );
+            }
+            if let Some(current_kind) =
+                NewProjectKind::from_app_mode(studio.tabs.active().scene.active_mode)
+            {
+                studio.tabs.active_mut().character_origin = current_kind;
             }
             if let Some(target_mode) = requested_mode {
-                let has_unsaved = studio
-                    .project_files
-                    .has_unsaved_changes(studio.scene.revision);
-                let has_saved_file = studio.project_files.current_path.is_some();
+                let tab = studio.tabs.active_mut();
+                let has_unsaved = tab.is_dirty();
+                let has_saved_file = tab.project_files.current_path.is_some();
                 if let Err(err) = request_mode_switch(
-                    &mut studio.scene,
-                    &mut studio.history,
-                    &mut studio.character_origin,
+                    &mut tab.scene,
+                    &mut tab.history,
+                    &mut tab.character_origin,
                     &mut studio.pending_mode_switch,
                     &mut studio.pending_new_project,
                     has_unsaved,
@@ -2190,9 +2444,7 @@ impl GpuState {
                     let mut keep_open = true;
                     let target_kind = pending.target_kind;
                     let mode_label = target_kind.label();
-                    let has_unsaved = studio
-                        .project_files
-                        .has_unsaved_changes(studio.scene.revision);
+                    let has_unsaved = studio.tabs.active().is_dirty();
                     egui::Window::new(format!("Switch to {mode_label} (New Project)"))
                         .open(&mut open)
                         .collapsible(false)
@@ -2253,9 +2505,7 @@ impl GpuState {
                     studio.confirm_new_project = false;
                 } else {
                     let mut open = studio.confirm_new_project;
-                    let has_unsaved = studio
-                        .project_files
-                        .has_unsaved_changes(studio.scene.revision);
+                    let has_unsaved = studio.tabs.active().is_dirty();
                     egui::Window::new("New Project")
                         .open(&mut open)
                         .collapsible(false)
@@ -2309,24 +2559,80 @@ impl GpuState {
                     studio.confirm_new_project = open && studio.confirm_new_project;
                 }
             }
+            if let Some(close_id) = studio.pending_close_tab.take() {
+                if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    // Dismiss without closing tab.
+                } else {
+                    let mut open = true;
+                    let mut keep_open = true;
+                    let tab_title = studio
+                        .tabs
+                        .by_id(close_id)
+                        .map(TabSession::title)
+                        .unwrap_or_else(|| "Untitled".into());
+                    egui::Window::new("Close Unsaved Tab?")
+                        .open(&mut open)
+                        .collapsible(false)
+                        .resizable(false)
+                        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                        .fixed_size(egui::vec2(380.0, 130.0))
+                        .show(ctx, |ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Tab '{tab_title}' has unsaved changes. Discard changes and close this tab?"
+                                ))
+                                .size(12.0)
+                                .color(ui::theme::tokens::ON_SURFACE),
+                            );
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                let discard_btn = egui::Button::new(
+                                    egui::RichText::new("Discard & Close")
+                                        .strong()
+                                        .color(ui::theme::tokens::ON_PRIMARY),
+                                )
+                                .fill(ui::theme::tokens::ERROR)
+                                .corner_radius(egui::CornerRadius::same(4));
+                                if ui.add(discard_btn).clicked() {
+                                    studio.close_tab_cleanly(close_id, Some(ctx));
+                                    keep_open = false;
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    keep_open = false;
+                                }
+                            });
+                        });
+                    if open && keep_open {
+                        studio.pending_close_tab = Some(close_id);
+                    }
+                }
+            }
             if studio.confirm_exit {
                 if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                     studio.confirm_exit = false;
                 } else {
                     let mut open = studio.confirm_exit;
+                    let dirty_titles = studio.tabs.dirty_titles();
+                    let exit_msg = if dirty_titles.len() <= 1 {
+                        "You have unsaved changes in this project. Would you like to save before closing Tessel?".to_string()
+                    } else {
+                        format!(
+                            "You have unsaved changes in {} open tabs ({}). Save each dirty tab before closing Tessel?",
+                            dirty_titles.len(),
+                            dirty_titles.join(", ")
+                        )
+                    };
                     egui::Window::new("Unsaved Changes")
                         .open(&mut open)
                         .collapsible(false)
                         .resizable(false)
                         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                        .fixed_size(egui::vec2(380.0, 125.0))
+                        .fixed_size(egui::vec2(400.0, 145.0))
                         .show(ctx, |ui| {
                             ui.label(
-                                egui::RichText::new(
-                                    "You have unsaved changes in this project. Would you like to save before closing Tessel?",
-                                )
-                                .size(12.0)
-                                .color(ui::theme::tokens::ON_SURFACE),
+                                egui::RichText::new(exit_msg)
+                                    .size(12.0)
+                                    .color(ui::theme::tokens::ON_SURFACE),
                             );
                             ui.add_space(12.0);
                             ui.horizontal(|ui| {
@@ -2338,7 +2644,12 @@ impl GpuState {
                                 .fill(ui::theme::tokens::PRIMARY_CONTAINER)
                                 .corner_radius(egui::CornerRadius::same(4));
                                 if ui.add(save_btn).clicked() {
-                                    save_and_quit = true;
+                                    if let Some(dirty_id) = studio.tabs.first_dirty_id() {
+                                        studio.switch_to_tab(dirty_id, Some(ctx));
+                                        save_and_quit = true;
+                                    } else {
+                                        studio.quit_confirmed = true;
+                                    }
                                     studio.confirm_exit = false;
                                 }
                                 let discard_btn = egui::Button::new(
@@ -2434,14 +2745,55 @@ impl GpuState {
         });
 
         let mut ui_dirty_post_ui = false;
+        if let Some(removed_ws) = removed_workspace_id {
+            studio.tabs.detach_workspace(&removed_ws);
+            ui_dirty_post_ui = true;
+        }
+        if let Some(sel_id) = tab_bar_actions.select_tab {
+            if studio.switch_to_tab(sel_id, Some(&self.egui_ctx)) {
+                ui_dirty_post_ui = true;
+            }
+        }
+        if let Some(close_id) = tab_bar_actions.close_tab {
+            let is_dirty = studio
+                .tabs
+                .by_id(close_id)
+                .is_some_and(TabSession::is_dirty);
+            if is_dirty {
+                studio.pending_close_tab = Some(close_id);
+            } else {
+                studio.close_tab_cleanly(close_id, Some(&self.egui_ctx));
+            }
+            ui_dirty_post_ui = true;
+        }
+        if let Some(ws_opt) = tab_bar_actions.new_tab {
+            match create_project_scene(studio.new_project_kind) {
+                Ok((next_scene, next_history)) => {
+                    studio.finalize_active_tab_interactions(Some(&self.egui_ctx));
+                    match studio
+                        .tabs
+                        .open_new_tab(ws_opt, next_scene, next_history, None)
+                    {
+                        Ok(_) => {
+                            studio.reset_transient_ui_state();
+                        }
+                        Err(err) => {
+                            studio.last_error = Some(err);
+                        }
+                    }
+                }
+                Err(err) => {
+                    studio.last_error = Some(err);
+                }
+            }
+            ui_dirty_post_ui = true;
+        }
+
         let quick_action_needs_confirm = matches!(
             quick_action,
             ui::quick_start::QuickStartAction::OpenExample(_)
                 | ui::quick_start::QuickStartAction::RecoverSession
-                | ui::quick_start::QuickStartAction::OpenRecent(_)
-        ) && studio
-            .project_files
-            .has_unsaved_changes(studio.scene.revision)
+        ) && studio.tabs.active().is_dirty()
             && !quick_action_confirmed;
 
         if quick_action_needs_confirm {
@@ -2453,20 +2805,19 @@ impl GpuState {
                     match example.load_copy() {
                         Ok(loaded) => {
                             studio.replace_scene(loaded, HistoryStack::new(), false);
+                            let tab = studio.tabs.active_mut();
                             if let Some((target, yaw_deg, pitch_deg, distance)) =
                                 example.camera_pose()
                             {
-                                studio.camera_3d.target = glam::Vec3::from(target);
-                                studio.camera_3d.yaw = yaw_deg.to_radians();
-                                studio.camera_3d.pitch = pitch_deg.to_radians();
-                                studio.camera_3d.set_distance(distance);
+                                tab.camera_3d.target = glam::Vec3::from(target);
+                                tab.camera_3d.yaw = yaw_deg.to_radians();
+                                tab.camera_3d.pitch = pitch_deg.to_radians();
+                                tab.camera_3d.set_distance(distance);
                             }
                             // Keep current_path = None so Ctrl+S always prompts Save As
                             // and never overwrites the original example file.
-                            studio.project_files.current_path = None;
-                            studio
-                                .project_files
-                                .mark_baseline_revision(studio.scene.revision);
+                            tab.set_file_path(None);
+                            tab.project_files.mark_baseline_revision(tab.scene.revision);
                             ui_dirty_post_ui = true;
                         }
                         Err(err) => {
@@ -2477,11 +2828,16 @@ impl GpuState {
                     }
                 }
                 ui::quick_start::QuickStartAction::RecoverSession => {
-                    match studio.project_files.load_recovery_snapshot() {
+                    match studio
+                        .tabs
+                        .active_mut()
+                        .project_files
+                        .load_recovery_snapshot()
+                    {
                         Ok(loaded) => {
                             studio.replace_scene(loaded, HistoryStack::new(), false);
                             studio.quick_start.has_recovery =
-                                studio.project_files.has_recovery_snapshot();
+                                studio.tabs.active().project_files.has_recovery_snapshot();
                             ui_dirty_post_ui = true;
                         }
                         Err(err) => {
@@ -2492,13 +2848,29 @@ impl GpuState {
                     }
                 }
                 ui::quick_start::QuickStartAction::OpenRecent(path) => {
-                    match studio.project_files.load_from_path(path.clone()) {
+                    match tessel_io::load_tessel_project(&path).map_err(|e| e.to_string()) {
                         Ok(loaded) => {
-                            studio.replace_scene(loaded, HistoryStack::new(), false);
-                            studio.settings.record_recent_project(path);
-                            if let Err(err) = studio.settings.save(&studio.paths) {
-                                tracing::error!("{err}");
-                                studio.last_error = Some(err.to_string());
+                            studio.finalize_active_tab_interactions(Some(&self.egui_ctx));
+                            let ws_id =
+                                crate::tabs::workspace_for_path(&path, &studio.settings.workspaces);
+                            match studio.tabs.open_file_in_tab(ws_id, path.clone(), loaded) {
+                                Ok(_) => {
+                                    studio.quick_start.open = false;
+                                    studio.reset_transient_ui_state();
+                                    if let Some(kind) = NewProjectKind::from_app_mode(
+                                        studio.tabs.active().scene.active_mode,
+                                    ) {
+                                        studio.new_project_kind = kind;
+                                    }
+                                    studio.settings.record_recent_project(path);
+                                    if let Err(err) = studio.settings.save(&studio.paths) {
+                                        tracing::error!("{err}");
+                                        studio.last_error = Some(err.to_string());
+                                    }
+                                }
+                                Err(err) => {
+                                    studio.last_error = Some(err);
+                                }
                             }
                             ui_dirty_post_ui = true;
                         }
@@ -2516,10 +2888,9 @@ impl GpuState {
                         ui::quick_start::QuickStartAction::NewPixel => NewProjectKind::Pixel,
                         _ => NewProjectKind::Voxel,
                     };
-                    let has_unsaved = studio
-                        .project_files
-                        .has_unsaved_changes(studio.scene.revision);
-                    let has_saved_file = studio.project_files.current_path.is_some();
+                    let tab = studio.tabs.active();
+                    let has_unsaved = tab.is_dirty();
+                    let has_saved_file = tab.project_files.current_path.is_some();
                     if has_unsaved || has_saved_file {
                         studio.pending_mode_switch = Some(PendingModeSwitch { target_kind });
                         ui_dirty_post_ui = true;
@@ -2528,18 +2899,16 @@ impl GpuState {
                     }
                 }
                 ui::quick_start::QuickStartAction::NewCharacter => {
-                    let has_unsaved = studio
-                        .project_files
-                        .has_unsaved_changes(studio.scene.revision);
-                    let has_saved_file = studio.project_files.current_path.is_some();
+                    let tab = studio.tabs.active();
+                    let has_unsaved = tab.is_dirty();
+                    let has_saved_file = tab.project_files.current_path.is_some();
                     if !has_unsaved && !has_saved_file {
                         match create_character_project_scene() {
                             Ok((next_scene, next_history)) => {
                                 studio.replace_scene(next_scene, next_history, true);
-                                studio.project_files.current_path = None;
-                                studio
-                                    .project_files
-                                    .mark_baseline_revision(studio.scene.revision);
+                                let t = studio.tabs.active_mut();
+                                t.set_file_path(None);
+                                t.project_files.mark_baseline_revision(t.scene.revision);
                                 ui_dirty_post_ui = true;
                             }
                             Err(err) => {
@@ -2548,15 +2917,18 @@ impl GpuState {
                                 ui_dirty_post_ui = true;
                             }
                         }
-                    } else if let Err(err) = ui::quick_start::apply_quick_start_preset(
-                        &quick_action,
-                        &mut studio.scene,
-                        &mut studio.history,
-                    ) {
-                        studio.last_error = Some(err);
-                        ui_dirty_post_ui = true;
                     } else {
-                        ui_dirty_post_ui = true;
+                        let tab = studio.tabs.active_mut();
+                        if let Err(err) = ui::quick_start::apply_quick_start_preset(
+                            &quick_action,
+                            &mut tab.scene,
+                            &mut tab.history,
+                        ) {
+                            studio.last_error = Some(err);
+                            ui_dirty_post_ui = true;
+                        } else {
+                            ui_dirty_post_ui = true;
+                        }
                     }
                 }
                 ui::quick_start::QuickStartAction::None => {}
@@ -2590,7 +2962,7 @@ impl GpuState {
             }
         }
         match studio.jobs.import_vox.poll() {
-            Ok(Some(Some((_path, res)))) => {
+            Ok(Some(Some((origin_tab_id, origin_gen, _path, res)))) => {
                 match res {
                     Ok((name, vol, vox_palette)) => {
                         let mut used_indices = std::collections::BTreeSet::new();
@@ -2611,13 +2983,19 @@ impl GpuState {
                             volume: Box::new(vol),
                         });
                         cmds.push(Command::SetMode(tessel_core::AppMode::Voxel));
-                        if let Err(err) = studio
-                            .history
-                            .execute(&mut studio.scene, Command::Transaction(cmds))
+                        if let Some(tab) = studio
+                            .tabs
+                            .by_id_mut(origin_tab_id)
+                            .filter(|t| t.scene_generation == origin_gen)
                         {
-                            let msg = format!("Import .vox failed: {err}");
-                            tracing::error!("{msg}");
-                            studio.last_error = Some(msg);
+                            if let Err(err) = tab
+                                .history
+                                .execute(&mut tab.scene, Command::Transaction(cmds))
+                            {
+                                let msg = format!("Import .vox failed: {err}");
+                                tracing::error!("{msg}");
+                                studio.last_error = Some(msg);
+                            }
                         }
                     }
                     Err(err) => {
@@ -2635,22 +3013,28 @@ impl GpuState {
             }
         }
         match studio.jobs.import_mesh.poll() {
-            Ok(Some(Some((_path, res)))) => {
+            Ok(Some(Some((origin_tab_id, origin_gen, _path, res)))) => {
                 match res {
                     Ok((name, mesh)) => {
-                        if let Err(err) = studio.history.execute(
-                            &mut studio.scene,
-                            Command::Transaction(vec![
-                                Command::ImportLowPolyMesh {
-                                    name,
-                                    mesh: Box::new(mesh),
-                                },
-                                Command::SetMode(tessel_core::AppMode::LowPoly),
-                            ]),
-                        ) {
-                            let msg = format!("Import 3D mesh failed: {err}");
-                            tracing::error!("{msg}");
-                            studio.last_error = Some(msg);
+                        if let Some(tab) = studio
+                            .tabs
+                            .by_id_mut(origin_tab_id)
+                            .filter(|t| t.scene_generation == origin_gen)
+                        {
+                            if let Err(err) = tab.history.execute(
+                                &mut tab.scene,
+                                Command::Transaction(vec![
+                                    Command::ImportLowPolyMesh {
+                                        name,
+                                        mesh: Box::new(mesh),
+                                    },
+                                    Command::SetMode(tessel_core::AppMode::LowPoly),
+                                ]),
+                            ) {
+                                let msg = format!("Import 3D mesh failed: {err}");
+                                tracing::error!("{msg}");
+                                studio.last_error = Some(msg);
+                            }
                         }
                     }
                     Err(err) => {
@@ -2671,13 +3055,27 @@ impl GpuState {
             Ok(Some(Some((path, res)))) => {
                 match res {
                     Ok(loaded) => {
-                        let rev = loaded.revision;
-                        studio.replace_scene(loaded, HistoryStack::new(), false);
-                        studio.project_files.finish_open(path.clone(), rev);
-                        studio.settings.record_recent_project(path);
-                        if let Err(err) = studio.settings.save(&studio.paths) {
-                            tracing::error!("{err}");
-                            studio.last_error = Some(err.to_string());
+                        studio.finalize_active_tab_interactions(Some(&self.egui_ctx));
+                        let ws_id =
+                            crate::tabs::workspace_for_path(&path, &studio.settings.workspaces);
+                        match studio.tabs.open_file_in_tab(ws_id, path.clone(), loaded) {
+                            Ok(_) => {
+                                studio.quick_start.open = false;
+                                studio.reset_transient_ui_state();
+                                if let Some(kind) = NewProjectKind::from_app_mode(
+                                    studio.tabs.active().scene.active_mode,
+                                ) {
+                                    studio.new_project_kind = kind;
+                                }
+                                studio.settings.record_recent_project(path);
+                                if let Err(err) = studio.settings.save(&studio.paths) {
+                                    tracing::error!("{err}");
+                                    studio.last_error = Some(err.to_string());
+                                }
+                            }
+                            Err(err) => {
+                                studio.last_error = Some(err);
+                            }
                         }
                     }
                     Err(err) => {
@@ -2696,6 +3094,7 @@ impl GpuState {
         }
         match studio.jobs.save_project.poll() {
             Ok(Some(Some(SaveJobOutcome::Saved {
+                tab_id,
                 path,
                 revision,
                 generation,
@@ -2704,31 +3103,37 @@ impl GpuState {
             }))) => {
                 match result {
                     Ok(()) => {
-                        let same_gen = generation == studio.scene_generation;
-                        let up_to_date = same_gen && studio.scene.revision == revision;
-                        if same_gen {
-                            if up_to_date {
-                                studio.project_files.finish_save(path.clone(), revision);
-                                studio.quick_start.has_recovery =
-                                    studio.project_files.has_recovery_snapshot();
-                            } else {
-                                studio.project_files.current_path = Some(path.clone());
-                            }
-                            studio.settings.record_recent_project(path);
-                            if let Err(err) = studio.settings.save(&studio.paths) {
-                                tracing::error!("{err}");
-                                studio.last_error = Some(err.to_string());
+                        let mut up_to_date = false;
+                        if let Some(tab) = studio.tabs.by_id_mut(tab_id) {
+                            let same_gen = generation == tab.scene_generation;
+                            up_to_date = same_gen && tab.scene.revision == revision;
+                            if same_gen {
+                                if up_to_date {
+                                    tab.finish_save(path.clone(), revision);
+                                    studio.quick_start.has_recovery =
+                                        tab.project_files.has_recovery_snapshot();
+                                } else {
+                                    tab.set_file_path(Some(path.clone()));
+                                }
+                                studio.settings.record_recent_project(path);
+                                if let Err(err) = studio.settings.save(&studio.paths) {
+                                    tracing::error!("{err}");
+                                    studio.last_error = Some(err.to_string());
+                                }
                             }
                         }
                         if save_and_quit {
-                            if up_to_date {
-                                studio.quit_confirmed = true;
-                            } else {
+                            if !up_to_date {
                                 studio.confirm_exit = true;
                                 studio.last_error = Some(
                                     "Scene was modified while saving; please save again before quitting."
                                         .into(),
                                 );
+                            } else if let Some(next_dirty) = studio.tabs.first_dirty_id() {
+                                studio.switch_to_tab(next_dirty, Some(&self.egui_ctx));
+                                studio.pending_save_and_quit = true;
+                            } else {
+                                studio.quit_confirmed = true;
                             }
                         }
                     }
@@ -2756,38 +3161,43 @@ impl GpuState {
             }
         }
         match studio.jobs.import_rig.poll() {
-            Ok(Some(Some((path, res)))) => {
+            Ok(Some(Some((origin_tab_id, origin_gen, path, res)))) => {
                 match res {
                     Ok(rig) => {
                         let bone_count = rig.bones.len();
                         let first_bone = rig.bones.first().map(|b| b.id);
-                        if let Err(err) = studio.history.execute(
-                            &mut studio.scene,
-                            Command::SetCharacterRig { rig: Some(rig) },
-                        ) {
-                            let msg = format!("Import rig failed: {err}");
-                            tracing::error!("{msg}");
-                            studio.last_error = Some(msg);
-                        } else {
-                            if studio.scene.selected_bone.is_none_or(|bid| {
-                                studio
-                                    .scene
-                                    .character_rig
-                                    .as_ref()
-                                    .is_none_or(|r| r.bone(bid).is_none())
-                            }) {
-                                studio.scene.selected_bone = first_bone;
+                        if let Some(tab) = studio
+                            .tabs
+                            .by_id_mut(origin_tab_id)
+                            .filter(|t| t.scene_generation == origin_gen)
+                        {
+                            if let Err(err) = tab.history.execute(
+                                &mut tab.scene,
+                                Command::SetCharacterRig { rig: Some(rig) },
+                            ) {
+                                let msg = format!("Import rig failed: {err}");
+                                tracing::error!("{msg}");
+                                studio.last_error = Some(msg);
+                            } else {
+                                if tab.scene.selected_bone.is_none_or(|bid| {
+                                    tab.scene
+                                        .character_rig
+                                        .as_ref()
+                                        .is_none_or(|r| r.bone(bid).is_none())
+                                }) {
+                                    tab.scene.selected_bone = first_bone;
+                                }
+                                let file_label =
+                                    path.file_name().and_then(|n| n.to_str()).unwrap_or("rig");
+                                ui::set_rig_status(
+                                    &self.egui_ctx,
+                                    format!("Imported '{file_label}' ({bone_count} bones)"),
+                                );
+                                tracing::info!(
+                                    "Imported character rig from {} ({bone_count} bones)",
+                                    path.display()
+                                );
                             }
-                            let file_label =
-                                path.file_name().and_then(|n| n.to_str()).unwrap_or("rig");
-                            ui::set_rig_status(
-                                &self.egui_ctx,
-                                format!("Imported '{file_label}' ({bone_count} bones)"),
-                            );
-                            tracing::info!(
-                                "Imported character rig from {} ({bone_count} bones)",
-                                path.display()
-                            );
                         }
                     }
                     Err(err) => {
@@ -2836,9 +3246,16 @@ impl GpuState {
             if studio.jobs.sprite_sheet.is_busy() {
                 studio.export_dialog.status_message =
                     Some(Err("A sprite sheet export is already in progress.".into()));
-            } else if let Some(pixel_id) = studio.scene.active_pixel_node() {
-                if let Some(canvas) = studio.scene.pixel_canvases.get(&pixel_id).cloned() {
-                    let palette = studio.scene.palette.clone();
+            } else if let Some(pixel_id) = studio.tabs.active().scene.active_pixel_node() {
+                if let Some(canvas) = studio
+                    .tabs
+                    .active()
+                    .scene
+                    .pixel_canvases
+                    .get(&pixel_id)
+                    .cloned()
+                {
+                    let palette = studio.tabs.active().scene.palette.clone();
                     let target = target_path.clone();
                     let opts = *sheet_opts;
                     studio.export_dialog.status_message =
@@ -2889,7 +3306,7 @@ impl GpuState {
             } else {
                 let device = self.device.clone();
                 let queue = self.queue.clone();
-                let scene = studio.scene.clone();
+                let scene = studio.tabs.active().scene.clone();
                 studio.export_dialog.status_message =
                     Some(Ok("Rendering turntable GIF in background...".into()));
                 studio.jobs.turntable_gif.spawn(move || {
@@ -2921,13 +3338,16 @@ impl GpuState {
         }
         if top_actions.open_welcome {
             studio.quick_start.error_message = None;
-            studio.quick_start.has_recovery = studio.project_files.has_recovery_snapshot();
+            studio.quick_start.has_recovery =
+                studio.tabs.active().project_files.has_recovery_snapshot();
             studio.quick_start.open = true;
         }
         if top_actions.open_about {
             studio.about_open = true;
         }
         if top_actions.import_vox {
+            let origin_tab_id = studio.tabs.active_id();
+            let origin_gen = studio.tabs.active().scene_generation;
             studio.jobs.import_vox.spawn(move || {
                 let path = rfd::FileDialog::new()
                     .add_filter("MagicaVoxel (.vox)", &["vox"])
@@ -2948,18 +3368,20 @@ impl GpuState {
                         .to_string();
                     Ok((name, vol, palette))
                 })();
-                Some((path, res))
+                Some((origin_tab_id, origin_gen, path, res))
             });
         }
         if top_actions.import_mesh {
-            let active_color = studio.scene.active_color;
+            let origin_tab_id = studio.tabs.active_id();
+            let origin_gen = studio.tabs.active().scene_generation;
+            let active_color = studio.tabs.active().scene.active_color;
             studio.jobs.import_mesh.spawn(move || {
                 let path = rfd::FileDialog::new()
                     .add_filter("3D Mesh (.obj, .glb)", &["obj", "glb"])
                     .pick_file()?;
                 let res = tessel_io::import_mesh_from_path(&path, active_color)
                     .map_err(|e| e.to_string());
-                Some((path, res))
+                Some((origin_tab_id, origin_gen, path, res))
             });
         }
         if top_actions.open_mcp {
@@ -2990,13 +3412,15 @@ impl GpuState {
                     .map_err(|err| tracing::warn!("project thumbnail PNG capture failed: {err}"))
                     .ok();
                 let force_save_as = top_actions.save_as_project && !save_and_quit;
+                let active_tab = studio.tabs.active();
+                let tab_id = active_tab.tab_id;
                 let current_path = if force_save_as {
                     None
                 } else {
-                    studio.project_files.current_path.clone()
+                    active_tab.project_files.current_path.clone()
                 };
-                let scene_snapshot = studio.scene.clone();
-                let generation = studio.scene_generation;
+                let scene_snapshot = active_tab.scene.clone();
+                let generation = active_tab.scene_generation;
                 studio.jobs.save_project.spawn(move || {
                     let target = match current_path {
                         Some(p) => Some(p),
@@ -3016,6 +3440,7 @@ impl GpuState {
                     )
                     .map_err(|e| e.to_string());
                     Some(SaveJobOutcome::Saved {
+                        tab_id,
                         path,
                         revision,
                         generation,
@@ -3039,7 +3464,9 @@ impl GpuState {
                 studio.last_error = Some("A rig import dialog is already open.".into());
                 ui_dirty_post_ui = true;
             } else {
-                studio.jobs.import_rig.spawn(|| {
+                let origin_tab_id = studio.tabs.active_id();
+                let origin_gen = studio.tabs.active().scene_generation;
+                studio.jobs.import_rig.spawn(move || {
                     let path = rfd::FileDialog::new()
                         .add_filter(
                             "Rig Template / GLB (*.tesselrig.json, *.json, *.glb)",
@@ -3047,7 +3474,7 @@ impl GpuState {
                         )
                         .pick_file()?;
                     let res = tessel_io::import_rig_from_path(&path).map_err(|e| e.to_string());
-                    Some((path, res))
+                    Some((origin_tab_id, origin_gen, path, res))
                 });
             }
         }
@@ -3055,7 +3482,7 @@ impl GpuState {
             if studio.jobs.export_rig.is_busy() {
                 studio.last_error = Some("A rig export dialog is already open.".into());
                 ui_dirty_post_ui = true;
-            } else if let Some(rig) = studio.scene.character_rig.clone() {
+            } else if let Some(rig) = studio.tabs.active().scene.character_rig.clone() {
                 studio.jobs.export_rig.spawn(move || {
                     let path = rfd::FileDialog::new()
                         .add_filter("Tessel Rig Template (*.tesselrig.json)", &["json"])
@@ -3081,10 +3508,9 @@ impl GpuState {
             match create_project_scene(kind) {
                 Ok((next_scene, next_history)) => {
                     studio.replace_scene(next_scene, next_history, true);
-                    studio.project_files.current_path = None;
-                    studio
-                        .project_files
-                        .mark_baseline_revision(studio.scene.revision);
+                    let tab = studio.tabs.active_mut();
+                    tab.set_file_path(None);
+                    tab.project_files.mark_baseline_revision(tab.scene.revision);
                     ui_dirty_post_ui = true;
                 }
                 Err(err) => {
@@ -3099,10 +3525,8 @@ impl GpuState {
         }
 
         let desired_title = format_window_title(
-            studio.project_files.current_path.as_deref(),
-            studio
-                .project_files
-                .has_unsaved_changes(studio.scene.revision),
+            studio.tabs.active().project_files.current_path.as_deref(),
+            studio.tabs.active().is_dirty(),
         );
         if desired_title != self.last_window_title {
             self.window.set_title(&desired_title);
@@ -3124,31 +3548,35 @@ impl GpuState {
             );
         }
 
-        studio
-            .project_files
-            .set_autosave_paused(studio.quick_start.open && studio.quick_start.has_recovery);
-        studio.project_files.tick_autosave(&studio.scene);
+        let autosave_paused = studio.quick_start.open && studio.quick_start.has_recovery;
+        for tab in studio.tabs.tabs_mut() {
+            tab.project_files.set_autosave_paused(autosave_paused);
+            tab.project_files.tick_autosave(&tab.scene);
+        }
 
         let show_3d_gizmo = ui::viewport::is_transform_gizmo_enabled(
-            &studio.scene,
+            &studio.tabs.active().scene,
             studio.interaction_tool,
             studio.free_view,
-            studio.render_preview,
+            studio.tabs.active().render_preview,
             studio.show_transform_gizmo,
         );
         self.viewport_renderer.set_gizmo_mode(studio.gizmo_mode);
         self.viewport_renderer.set_show_gizmo(show_3d_gizmo);
         self.viewport_renderer.set_placement_ghost(placement_ghost);
         studio.mcp_debouncer.flush();
-        self.viewport_renderer.sync_scene_with_draft(
-            &self.device,
-            &self.queue,
-            &studio.scene,
-            hover_voxel,
-            active_gizmo_axis,
-            studio.scene.draft_mode,
-        );
-        studio.scene.dirty_viewport = false;
+        {
+            let tab = studio.tabs.active_mut();
+            self.viewport_renderer.sync_scene_with_draft(
+                &self.device,
+                &self.queue,
+                &tab.scene,
+                hover_voxel,
+                active_gizmo_axis,
+                tab.scene.draft_mode,
+            );
+            tab.scene.dirty_viewport = false;
+        }
 
         let egui_repaint = if ui_dirty_post_ui {
             Duration::ZERO
@@ -3159,13 +3587,14 @@ impl GpuState {
                 .map(|v| v.repaint_delay)
                 .unwrap_or(Duration::MAX)
         };
-        let next_repaint = compute_next_repaint_delay(
-            egui_repaint,
-            studio.jobs.any_busy(),
-            studio
-                .project_files
-                .next_autosave_wakeup(studio.scene.revision),
-        );
+        let next_autosave = studio
+            .tabs
+            .tabs()
+            .iter()
+            .filter_map(|t| t.project_files.next_autosave_wakeup(t.scene.revision))
+            .min();
+        let next_repaint =
+            compute_next_repaint_delay(egui_repaint, studio.jobs.any_busy(), next_autosave);
 
         let frame = match self.surface.get_current_texture() {
             Ok(frame) => frame,
@@ -3188,47 +3617,49 @@ impl GpuState {
             });
 
         let pixels_per_point = full_output.pixels_per_point;
-        if studio.scene.active_mode == tessel_core::AppMode::Pixel {
-            let active_key = studio.scene.active_pixel_node().and_then(|nid| {
-                studio
-                    .scene
-                    .pixel_canvases
-                    .get(&nid)
-                    .map(|c| (nid, c.width, c.height))
-            });
-            if active_key != studio.last_fitted_pixel_canvas {
-                if let Some((_nid, cw, ch)) = active_key {
-                    let ppp = pixels_per_point.max(0.5);
-                    let logical_vp = [
-                        desired_viewport.0 as f32 / ppp,
-                        desired_viewport.1 as f32 / ppp,
-                    ];
-                    if logical_vp[0] > 1.0 && logical_vp[1] > 1.0 {
-                        studio.camera_2d.fit_canvas(logical_vp, (cw, ch));
-                        studio.last_fitted_pixel_canvas = active_key;
-                        self.egui_ctx.request_repaint();
+        {
+            let tab = studio.tabs.active_mut();
+            if tab.scene.active_mode == tessel_core::AppMode::Pixel {
+                let active_key = tab.scene.active_pixel_node().and_then(|nid| {
+                    tab.scene
+                        .pixel_canvases
+                        .get(&nid)
+                        .map(|c| (nid, c.width, c.height))
+                });
+                if active_key != tab.last_fitted_pixel_canvas {
+                    if let Some((_nid, cw, ch)) = active_key {
+                        let ppp = pixels_per_point.max(0.5);
+                        let logical_vp = [
+                            desired_viewport.0 as f32 / ppp,
+                            desired_viewport.1 as f32 / ppp,
+                        ];
+                        if logical_vp[0] > 1.0 && logical_vp[1] > 1.0 {
+                            tab.camera_2d.fit_canvas(logical_vp, (cw, ch));
+                            tab.last_fitted_pixel_canvas = active_key;
+                            self.egui_ctx.request_repaint();
+                        }
+                    } else {
+                        tab.last_fitted_pixel_canvas = None;
                     }
-                } else {
-                    studio.last_fitted_pixel_canvas = None;
                 }
+            } else {
+                tab.last_fitted_pixel_canvas = None;
             }
-        } else {
-            studio.last_fitted_pixel_canvas = None;
+            self.viewport_renderer.render_with_options(
+                &self.queue,
+                &mut encoder,
+                &tab.scene,
+                &tab.camera_3d,
+                &tab.camera_2d,
+                pixels_per_point,
+                tessel_render::ViewportRenderOptions {
+                    render_preview: tab.render_preview,
+                    draft_mode: tab.scene.draft_mode,
+                },
+                tab.display_light_azimuth,
+                tab.display_light_elevation,
+            );
         }
-        self.viewport_renderer.render_with_options(
-            &self.queue,
-            &mut encoder,
-            &studio.scene,
-            &studio.camera_3d,
-            &studio.camera_2d,
-            pixels_per_point,
-            tessel_render::ViewportRenderOptions {
-                render_preview: studio.render_preview,
-                draft_mode: studio.scene.draft_mode,
-            },
-            studio.display_light_azimuth,
-            studio.display_light_elevation,
-        );
 
         let screen_descriptor = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [self.surface_config.width, self.surface_config.height],
@@ -3436,12 +3867,7 @@ impl ApplicationHandler for TesselApp {
 
         match event {
             WindowEvent::CloseRequested => {
-                if self
-                    .studio
-                    .project_files
-                    .has_unsaved_changes(self.studio.scene.revision)
-                    && !self.studio.quit_confirmed
-                {
+                if self.studio.tabs.any_dirty() && !self.studio.quit_confirmed {
                     self.studio.confirm_exit = true;
                     gpu.window.request_redraw();
                 } else {
@@ -3451,20 +3877,14 @@ impl ApplicationHandler for TesselApp {
             WindowEvent::Focused(false) => {
                 let had_drag =
                     self.studio.gizmo_drag.is_some() || self.studio.scene_gadget_drag.is_some();
-                ui::viewport::cancel_gizmo_drag(
-                    &mut self.studio.scene,
-                    &mut self.studio.gizmo_drag,
-                );
+                let tab = self.studio.tabs.active_mut();
+                ui::viewport::cancel_gizmo_drag(&mut tab.scene, &mut self.studio.gizmo_drag);
                 ui::viewport::cancel_scene_gadget_drag(
-                    &mut self.studio.scene,
-                    &mut self.studio.showcase_camera,
+                    &mut tab.scene,
+                    &mut tab.showcase_camera,
                     &mut self.studio.scene_gadget_drag,
                 );
-                ui::flush_debounced_commands(
-                    &gpu.egui_ctx,
-                    &mut self.studio.history,
-                    &mut self.studio.scene,
-                );
+                ui::flush_debounced_commands(&gpu.egui_ctx, &mut tab.history, &mut tab.scene);
                 if had_drag {
                     gpu.window.request_redraw();
                 }
@@ -3896,14 +4316,21 @@ mod tests {
     #[test]
     fn external_scene_replace_clears_project_path_and_bumps_generation() {
         let mut studio = StudioState::default();
-        studio.project_files.current_path = Some(std::path::PathBuf::from("hero.tessel"));
-        studio.camera_3d_target = Some(OrbitCamera::new());
-        let prev_gen = studio.scene_generation;
-        studio.scene = SceneState::new();
+        studio
+            .tabs
+            .active_mut()
+            .set_file_path(Some(std::path::PathBuf::from("hero.tessel")));
+        studio.tabs.active_mut().camera_3d_target = Some(OrbitCamera::new());
+        let prev_gen = studio.tabs.active().scene_generation;
+        studio.tabs.active_mut().scene = SceneState::new();
         studio.sync_after_external_scene_replace();
-        assert!(studio.project_files.current_path.is_none());
-        assert_eq!(studio.scene_generation, prev_gen.wrapping_add(1));
-        assert!(studio.camera_3d_target.is_none());
+        assert!(studio.tabs.active().project_files.current_path.is_none());
+        assert!(studio.tabs.active().file_path().is_none());
+        assert_eq!(
+            studio.tabs.active().scene_generation,
+            prev_gen.wrapping_add(1)
+        );
+        assert!(studio.tabs.active().camera_3d_target.is_none());
     }
 
     #[test]
@@ -4115,19 +4542,24 @@ mod tests {
         let mut studio = StudioState::default();
         let tmp_recovery = std::env::temp_dir().join("tessel_replace_scene_recovery_test.tessel");
         let _ = std::fs::write(&tmp_recovery, b"stale-autosave");
-        studio.project_files = ProjectFileManager::with_recovery_path(tmp_recovery.clone());
-        studio.quick_start.has_recovery = studio.project_files.has_recovery_snapshot();
+        studio.tabs.active_mut().project_files =
+            crate::project_files::ProjectFileManager::with_recovery_path(tmp_recovery.clone());
+        studio.quick_start.has_recovery =
+            studio.tabs.active().project_files.has_recovery_snapshot();
         assert!(studio.quick_start.has_recovery);
 
-        studio.render_preview = true;
+        studio.tabs.active_mut().render_preview = true;
         studio.new_project_kind = NewProjectKind::Voxel;
-        let prev_gen = studio.scene_generation;
+        let prev_gen = studio.tabs.active().scene_generation;
 
         let (next_scene, next_history) = create_project_scene(NewProjectKind::LowPoly).unwrap();
         studio.replace_scene(next_scene, next_history, true);
 
-        assert_eq!(studio.scene_generation, prev_gen.wrapping_add(1));
-        assert!(!studio.render_preview);
+        assert_eq!(
+            studio.tabs.active().scene_generation,
+            prev_gen.wrapping_add(1)
+        );
+        assert!(!studio.tabs.active().render_preview);
         assert_eq!(studio.new_project_kind, NewProjectKind::LowPoly);
         assert!(!tmp_recovery.exists());
         assert!(!studio.quick_start.has_recovery);
@@ -4254,5 +4686,298 @@ mod tests {
             &mut sc_cam,
         )
         .is_err());
+    }
+
+    #[test]
+    fn w4_live_mcp_multi_workspace_isolation_load_to_gui_and_limit() {
+        use std::io::{Read as _, Write as _};
+
+        let base = std::env::temp_dir().join(format!("tessel_w4_app_live_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let default_exports = base.join("exports");
+        let ws_a_dir = base.join("ws_a");
+        let ws_b_dir = base.join("ws_b");
+        let ws_c_dir = base.join("ws_c");
+        let ws_d_dir = base.join("ws_d");
+        for d in [&default_exports, &ws_a_dir, &ws_b_dir, &ws_c_dir, &ws_d_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        // Save a distinct .tessel file inside ws_a and ws_b
+        let mut saved_a = SceneState::new();
+        (Command::CreatePrimitiveMesh {
+            name: "AlphaAsset".into(),
+            kind: tessel_core::PrimitiveKind::Cube,
+            size: 1.0,
+            material: tessel_core::PaletteIndex::DEFAULT_ACTIVE,
+        })
+        .apply(&mut saved_a)
+        .unwrap();
+        tessel_io::save_tessel_project_atomic(&ws_a_dir.join("alpha.tessel"), &saved_a).unwrap();
+
+        let mut saved_b = SceneState::new();
+        (Command::CreatePrimitiveMesh {
+            name: "BetaAsset".into(),
+            kind: tessel_core::PrimitiveKind::Sphere,
+            size: 1.0,
+            material: tessel_core::PaletteIndex::DEFAULT_ACTIVE,
+        })
+        .apply(&mut saved_b)
+        .unwrap();
+        tessel_io::save_tessel_project_atomic(&ws_b_dir.join("beta.tessel"), &saved_b).unwrap();
+
+        let mut studio = StudioState::default();
+        studio.export_dialog.output_dir = default_exports.clone();
+        studio.settings.allowed_export_dir = default_exports.clone();
+        studio.settings.workspaces.clear();
+
+        // Enforce GUI max 3 active workspaces
+        let ws_a = studio.settings.add_workspace(ws_a_dir.clone()).unwrap();
+        let ws_b = studio.settings.add_workspace(ws_b_dir.clone()).unwrap();
+        let _ws_c = studio.settings.add_workspace(ws_c_dir.clone()).unwrap();
+        assert!(studio.settings.add_workspace(ws_d_dir.clone()).is_err());
+        assert_eq!(
+            studio.settings.workspaces.len(),
+            tessel_io::MAX_ACTIVE_WORKSPACES
+        );
+
+        let handle = LiveMcpServerHandle::start_with_token(0, "tsl_w4_live_test".into()).unwrap();
+        let port = handle.port;
+        let token = handle.token.clone();
+        studio.live_mcp = Some(handle);
+
+        let send_http = |studio: &mut StudioState,
+                         header_ws: Option<&str>,
+                         body: serde_json::Value|
+         -> serde_json::Value {
+            let addr = format!("127.0.0.1:{port}");
+            let tok = token.clone();
+            let hdr_ws = header_ws.map(str::to_string);
+            let body_str = body.to_string();
+            let client = std::thread::spawn(move || {
+                let mut s = std::net::TcpStream::connect(&addr).unwrap();
+                let ws_line = hdr_ws
+                    .map(|id| format!("X-Tessel-Workspace-Id: {id}\r\n"))
+                    .unwrap_or_default();
+                let req = format!(
+                    "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {tok}\r\n{ws_line}Content-Length: {}\r\n\r\n{body_str}",
+                    body_str.len()
+                );
+                s.write_all(req.as_bytes()).unwrap();
+                let mut out = String::new();
+                s.read_to_string(&mut out).unwrap();
+                out
+            });
+
+            // Poll studio main loop until the request arrives and is processed.
+            for _ in 0..200 {
+                studio.poll_live_mcp(
+                    Instant::now(),
+                    (640, 480),
+                    |_, _, _, _, _, _, _| None,
+                    |_, _, _, _, _, _, _| None,
+                    |_, _, _, _, _, _, _, _, _| {
+                        Err(tessel_ai::AiError::InvalidArguments("no gpu".into()))
+                    },
+                );
+                if client.is_finished() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let raw = client.join().unwrap();
+            let body_part = raw.split("\r\n\r\n").nth(1).unwrap();
+            serde_json::from_str(body_part).unwrap()
+        };
+
+        let parse_res = |resp: &serde_json::Value| -> (bool, serde_json::Value) {
+            let is_err = resp["result"]["isError"].as_bool().unwrap();
+            let txt = resp["result"]["content"][0]["text"].as_str().unwrap();
+            (is_err, serde_json::from_str(txt).unwrap())
+        };
+
+        // 1. Undefined workspace: workspace_load_to_gui is denied (WORKSPACE_REQUIRED),
+        //    while default project_export writes to default_exports.
+        let r_req = send_http(
+            &mut studio,
+            None,
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "workspace_load_to_gui", "arguments": { "path": "alpha.tessel" } }
+            }),
+        );
+        assert_eq!(parse_res(&r_req).1["code"], "WORKSPACE_REQUIRED");
+
+        let r_def_exp = send_http(
+            &mut studio,
+            None,
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "project_export", "arguments": { "filename": "starter.glb", "format": "glb" } }
+            }),
+        );
+        assert!(!parse_res(&r_def_exp).0);
+        assert!(default_exports.join("starter.glb").exists());
+
+        // 1b. F-02 / API-02: Stateless MCP calls (initialize, workspace_verify) MUST NOT spawn phantom tabs
+        let tabs_before_stateless = studio.tabs.len();
+        let r_init = send_http(
+            &mut studio,
+            Some(&ws_a.id),
+            serde_json::json!({ "jsonrpc": "2.0", "id": 101, "method": "initialize" }),
+        );
+        assert_eq!(r_init["result"]["export_dir"], ".");
+        let r_ver = send_http(
+            &mut studio,
+            Some(&ws_a.id),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 102, "method": "tools/call",
+                "params": { "name": "workspace_verify", "arguments": {} }
+            }),
+        );
+        assert!(!parse_res(&r_ver).0);
+        assert!(parse_res(&r_ver).1.get("workspace_id").is_none());
+        assert_eq!(
+            studio.tabs.len(),
+            tabs_before_stateless,
+            "stateless workspace calls must not spawn phantom tabs"
+        );
+
+        // 2. ws_a mutates its isolated tab & loads alpha.tessel to GUI
+        let r_load_a = send_http(
+            &mut studio,
+            Some(&ws_a.id),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "workspace_load_to_gui", "arguments": { "path": "alpha.tessel" } }
+            }),
+        );
+        let (is_err, val_a) = parse_res(&r_load_a);
+        assert!(!is_err, "ws_a load_to_gui failed: {val_a}");
+        assert!(val_a.get("workspace_id").is_none());
+        assert_eq!(val_a["path"], "alpha.tessel");
+        assert!(!studio.quick_start.open);
+        let tab_a_id = TabId(val_a["tab_id"].as_u64().unwrap());
+        assert_eq!(studio.tabs.active_id(), tab_a_id);
+        assert!(studio
+            .tabs
+            .by_id(tab_a_id)
+            .unwrap()
+            .scene
+            .nodes
+            .values()
+            .any(|n| n.name == "AlphaAsset"));
+
+        // 2b. F-06: project_save via MCP updates tab file_path and clears dirty state
+        let r_save_a = send_http(
+            &mut studio,
+            Some(&ws_a.id),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 103, "method": "tools/call",
+                "params": { "name": "project_save", "arguments": { "filename": "alpha_saved.tessel" } }
+            }),
+        );
+        let (save_err, save_val) = parse_res(&r_save_a);
+        assert!(!save_err, "project_save failed: {save_val}");
+        assert_eq!(save_val["output_path"], "alpha_saved.tessel");
+        assert!(!studio.tabs.by_id(tab_a_id).unwrap().is_dirty());
+        assert_eq!(
+            studio.tabs.by_id(tab_a_id).unwrap().title(),
+            "alpha_saved.tessel"
+        );
+
+        // 3. ws_b mutates its own isolated tab via mesh_create_primitive -> MUST NOT touch tab_a!
+        let r_b_mut = send_http(
+            &mut studio,
+            Some(&ws_b.id),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "mesh_create_primitive", "arguments": { "name": "OnlyInBeta", "kind": "cube" } }
+            }),
+        );
+        assert!(!parse_res(&r_b_mut).0);
+        // Active tab is still tab_a and does NOT contain OnlyInBeta!
+        assert_eq!(studio.tabs.active_id(), tab_a_id);
+
+        // 3b. F-09: tessel://viewport/preview on background ws_b tab returns accurate guidance
+        let r_bg_prev = send_http(
+            &mut studio,
+            Some(&ws_b.id),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 104, "method": "resources/read",
+                "params": { "uri": "tessel://viewport/preview" }
+            }),
+        );
+        assert!(
+            r_bg_prev["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("background workspace tabs"),
+            "unexpected background preview error: {r_bg_prev}"
+        );
+        assert!(!studio
+            .tabs
+            .by_id(tab_a_id)
+            .unwrap()
+            .scene
+            .nodes
+            .values()
+            .any(|n| n.name == "OnlyInBeta"));
+
+        // 4. ws_b loads beta.tessel into ws_b's tab -> tab_a stays 100% intact!
+        let r_load_b = send_http(
+            &mut studio,
+            Some(&ws_b.id),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "workspace_load_to_gui", "arguments": { "path": "beta.tessel" } }
+            }),
+        );
+        let (is_err, val_b) = parse_res(&r_load_b);
+        assert!(!is_err, "ws_b load_to_gui failed: {val_b}");
+        let tab_b_id = TabId(val_b["tab_id"].as_u64().unwrap());
+        assert_ne!(tab_a_id, tab_b_id);
+        assert!(studio
+            .tabs
+            .by_id(tab_b_id)
+            .unwrap()
+            .scene
+            .nodes
+            .values()
+            .any(|n| n.name == "BetaAsset"));
+        assert!(studio
+            .tabs
+            .by_id(tab_a_id)
+            .unwrap()
+            .scene
+            .nodes
+            .values()
+            .any(|n| n.name == "AlphaAsset"));
+
+        // 5. Cross-workspace traversal via workspace_load_to_gui is denied (WORKSPACE_ACCESS_DENIED)
+        let r_escape = send_http(
+            &mut studio,
+            Some(&ws_a.id),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": { "name": "workspace_load_to_gui", "arguments": { "path": "../ws_b/beta.tessel" } }
+            }),
+        );
+        assert_eq!(parse_res(&r_escape).1["code"], "WORKSPACE_ACCESS_DENIED");
+
+        // 6. Revoking ws_a immediately rejects further requests with WORKSPACE_NOT_FOUND
+        assert!(studio.settings.remove_workspace(&ws_a.id));
+        studio.tabs.detach_workspace(&ws_a.id);
+        let r_revoked = send_http(
+            &mut studio,
+            Some(&ws_a.id),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": { "name": "workspace_verify", "arguments": {} }
+            }),
+        );
+        assert_eq!(parse_res(&r_revoked).1["code"], "WORKSPACE_NOT_FOUND");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

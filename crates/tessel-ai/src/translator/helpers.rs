@@ -203,6 +203,9 @@ pub(super) fn is_disk_write_tool(name: &str) -> bool {
         name,
         "project_save"
             | "project_export"
+            | "project_prefab_save"
+            | "workspace_mkdir"
+            | "workspace_move_file"
             | "character_export_rig"
             | "mesh_bake_vat"
             | "mesh_bake_maps"

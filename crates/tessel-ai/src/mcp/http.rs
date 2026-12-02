@@ -108,6 +108,8 @@ impl Drop for CancelOnDrop {
 /// Message sent from the local loopback MCP HTTP server to the live GUI main thread.
 pub struct LiveMcpRequest {
     pub payload: Value,
+    /// Optional opaque workspace ID extracted from the `X-Tessel-Workspace-Id` HTTP header.
+    pub workspace_id: Option<String>,
     pub reply_tx: mpsc::Sender<Option<Value>>,
     pub progress_tx: Option<mpsc::SyncSender<McpProgressUpdate>>,
     pub cancelled: Arc<AtomicBool>,
@@ -583,8 +585,25 @@ fn handle_http_connection(
         Ok(_) => {}
     }
 
-    let is_health = request_line.starts_with("GET /health ");
-    let is_mcp = request_line.starts_with("POST /mcp ");
+    let req_parts: Vec<&str> = request_line
+        .trim_end_matches(['\r', '\n'])
+        .split(' ')
+        .collect();
+    let valid_http_version = req_parts
+        .get(2)
+        .is_some_and(|v| matches!(*v, "HTTP/1.1" | "HTTP/1.0"));
+    if req_parts.len() != 3 || !valid_http_version {
+        metrics.requests_rejected.fetch_add(1, Ordering::Relaxed);
+        write_http(
+            stream,
+            "400 Bad Request",
+            r#"{"error":"malformed HTTP request line"}"#,
+        );
+        return;
+    }
+    let is_http_1_1 = req_parts[2] == "HTTP/1.1";
+    let is_health = req_parts[0] == "GET" && req_parts[1] == "/health";
+    let is_mcp = req_parts[0] == "POST" && req_parts[1] == "/mcp";
     if !is_health && !is_mcp {
         metrics.requests_rejected.fetch_add(1, Ordering::Relaxed);
         write_http(
@@ -601,8 +620,12 @@ fn handle_http_connection(
     let mut content_length: Option<usize> = None;
     let mut bad_framing = false;
     let mut authorized = false;
+    let mut seen_auth = false;
+    let mut seen_host = false;
+    let mut seen_origin = false;
     let mut bad_host_or_origin = false;
     let mut accepts_sse = false;
+    let mut workspace_id_header: Option<String> = None;
     let mut header_count: usize = 0;
     let mut header = String::new();
     loop {
@@ -628,6 +651,11 @@ fn handle_http_connection(
                 );
                 return;
             }
+        }
+        // Reject RFC 7230 obs-fold continuation lines BEFORE trimming whitespace (SEC-09).
+        if header.starts_with(' ') || header.starts_with('\t') {
+            bad_framing = true;
+            continue;
         }
         let trimmed = header.trim();
         if trimmed.is_empty() {
@@ -662,18 +690,47 @@ fn handle_http_connection(
             }
         } else if k.eq_ignore_ascii_case("transfer-encoding") {
             bad_framing = true;
-        } else if k.eq_ignore_ascii_case("authorization")
-            && !expected_auth.is_empty()
-            && constant_time_eq(v.trim().as_bytes(), expected_auth.as_bytes())
-        {
-            authorized = true;
-        } else if (k.eq_ignore_ascii_case("host") && !is_loopback_host(v))
-            || (k.eq_ignore_ascii_case("origin") && !is_loopback_origin(v))
-        {
-            bad_host_or_origin = true;
+        } else if k.eq_ignore_ascii_case("authorization") {
+            if seen_auth {
+                bad_framing = true;
+            } else {
+                seen_auth = true;
+                if !expected_auth.is_empty()
+                    && constant_time_eq(v.trim().as_bytes(), expected_auth.as_bytes())
+                {
+                    authorized = true;
+                }
+            }
+        } else if k.eq_ignore_ascii_case("host") {
+            if seen_host {
+                bad_framing = true;
+            } else {
+                seen_host = true;
+                if !is_loopback_host(v) {
+                    bad_host_or_origin = true;
+                }
+            }
+        } else if k.eq_ignore_ascii_case("origin") {
+            if seen_origin {
+                bad_framing = true;
+            } else {
+                seen_origin = true;
+                if !is_loopback_origin(v) {
+                    bad_host_or_origin = true;
+                }
+            }
         } else if k.eq_ignore_ascii_case("accept") && header_accepts_sse(v) {
             accepts_sse = true;
+        } else if k.eq_ignore_ascii_case(super::workspace::WORKSPACE_ID_HEADER) {
+            if workspace_id_header.is_some() {
+                bad_framing = true;
+            } else {
+                workspace_id_header = Some(v.trim().to_string());
+            }
         }
+    }
+    if is_http_1_1 && !seen_host {
+        bad_framing = true;
     }
 
     if bad_host_or_origin {
@@ -847,6 +904,7 @@ fn handle_http_connection(
     };
     match tx.try_send(LiveMcpRequest {
         payload,
+        workspace_id: workspace_id_header,
         reply_tx,
         progress_tx,
         cancelled,
@@ -1165,7 +1223,7 @@ mod tests {
             let mut s2 = std::net::TcpStream::connect(&addr_c).unwrap();
             let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
             let req2 = format!(
-                "POST /mcp HTTP/1.1\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}",
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             );
             s2.write_all(req2.as_bytes()).unwrap();
@@ -1524,5 +1582,77 @@ mod tests {
             held.is_cancelled(),
             "timed-out request must signal cancellation"
         );
+    }
+
+    #[test]
+    fn http_extracts_workspace_id_header_and_rejects_duplicate_headers() {
+        let handle = LiveMcpServerHandle::start(0).unwrap();
+        let addr = format!("127.0.0.1:{}", handle.port);
+        let token = handle.token.clone();
+
+        // 1. Single X-Tessel-Workspace-Id header is captured on LiveMcpRequest
+        let addr_c = addr.clone();
+        let tok_c = token.clone();
+        let t = std::thread::spawn(move || {
+            let mut s = std::net::TcpStream::connect(&addr_c).unwrap();
+            let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"workspace_verify","arguments":{}}}"#;
+            let req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {tok_c}\r\nX-Tessel-Workspace-Id: ws_alpha_123\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out
+        });
+        let live_req = handle.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(live_req.workspace_id.as_deref(), Some("ws_alpha_123"));
+        live_req
+            .reply_tx
+            .send(Some(json!({"jsonrpc":"2.0","id":1,"result":{"ok":true}})))
+            .unwrap();
+        let resp = t.join().unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "got: {resp}");
+
+        // 2. Duplicate X-Tessel-Workspace-Id header is rejected with 400 Bad Request
+        let mut s_dup = std::net::TcpStream::connect(&addr).unwrap();
+        let body = r#"{"jsonrpc":"2.0","id":2,"method":"initialize"}"#;
+        let dup_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nX-Tessel-Workspace-Id: ws_a\r\nX-Tessel-Workspace-Id: ws_b\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        s_dup.write_all(dup_req.as_bytes()).unwrap();
+        let mut out_dup = String::new();
+        s_dup.read_to_string(&mut out_dup).unwrap();
+        assert!(out_dup.starts_with("HTTP/1.1 400"), "got: {out_dup}");
+
+        // 3. SEC-09 hardening: obs-fold, duplicate Authorization/Host, bad HTTP version, missing HTTP/1.1 Host -> 400
+        let malformed_cases = [
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n continued-obs-fold\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+            format!(
+                "POST /mcp HTTP/9.9\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+            format!(
+                "POST /mcp HTTP/1.1\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+        ];
+        for raw in malformed_cases {
+            let mut s = std::net::TcpStream::connect(&addr).unwrap();
+            s.write_all(raw.as_bytes()).unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            assert!(
+                out.starts_with("HTTP/1.1 400"),
+                "expected 400 for malformed request, got: {out}"
+            );
+        }
     }
 }

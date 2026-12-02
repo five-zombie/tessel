@@ -36,11 +36,39 @@ pub struct DirectAiUiState {
     pub prompt: String,
     pub pending: Option<mpsc::Receiver<Result<DirectAiResponse, String>>>,
     pub cancel_handle: Option<tokio::task::AbortHandle>,
+    pub origin_tab_id: Option<crate::tabs::TabId>,
     pub pending_confirm_calls: Vec<PlannedToolCall>,
     pub last_result: Option<Result<String, String>>,
+    pub last_saved_path: Option<std::path::PathBuf>,
+    pub last_opened_path: Option<std::path::PathBuf>,
 }
 
 impl DirectAiUiState {
+    /// Cancels any in-flight or pending confirmation Direct AI task bound to `closed_tab_id` (`F-06`).
+    pub fn cancel_if_bound_to_tab(&mut self, closed_tab_id: crate::tabs::TabId) {
+        if self.origin_tab_id == Some(closed_tab_id) {
+            if let Some(handle) = self.cancel_handle.take() {
+                handle.abort();
+            }
+            self.pending = None;
+            self.pending_confirm_calls.clear();
+            self.origin_tab_id = None;
+        }
+    }
+
+    pub fn poll_response_for_tab(
+        &mut self,
+        active_tab_id: crate::tabs::TabId,
+        scene: &mut SceneState,
+        history: &mut HistoryStack,
+        allowed_export_dir: &Path,
+    ) {
+        if self.origin_tab_id.is_some_and(|id| id != active_tab_id) {
+            return;
+        }
+        self.poll_response(scene, history, allowed_export_dir);
+    }
+
     pub fn poll_response(
         &mut self,
         scene: &mut SceneState,
@@ -77,9 +105,23 @@ impl DirectAiUiState {
                         history,
                         allowed_export_dir,
                     ) {
-                        Ok(_) => summary_lines.push(format!("[OK] {}", call.name)),
+                        Ok(val) => {
+                            if call.name == "project_save" {
+                                if let Some(p) = val.get("output_path").and_then(|v| v.as_str()) {
+                                    self.last_saved_path = Some(std::path::PathBuf::from(p));
+                                }
+                            } else if call.name == "project_open" {
+                                if let Some(p) = val.get("path").and_then(|v| v.as_str()) {
+                                    self.last_opened_path = Some(std::path::PathBuf::from(p));
+                                }
+                            }
+                            summary_lines.push(format!("[OK] {}", call.name));
+                        }
                         Err(err) => summary_lines.push(format!("[ERR] {}: {err}", call.name)),
                     }
+                }
+                if self.pending_confirm_calls.is_empty() {
+                    self.origin_tab_id = None;
                 }
                 let mut combined = String::new();
                 if !summary_lines.is_empty() {
@@ -95,6 +137,7 @@ impl DirectAiUiState {
                 self.last_result = Some(Ok(combined));
             }
             Err(err) => {
+                self.origin_tab_id = None;
                 self.last_result = Some(Err(err));
             }
         }
@@ -107,6 +150,7 @@ impl DirectAiUiState {
         allowed_export_dir: &Path,
     ) {
         let calls = std::mem::take(&mut self.pending_confirm_calls);
+        self.origin_tab_id = None;
         let mut lines = Vec::new();
         for call in &calls {
             match tessel_ai::translator::execute_tool_call(
@@ -116,7 +160,18 @@ impl DirectAiUiState {
                 history,
                 allowed_export_dir,
             ) {
-                Ok(_) => lines.push(format!("[APPROVED OK] {}", call.name)),
+                Ok(val) => {
+                    if call.name == "project_save" {
+                        if let Some(p) = val.get("output_path").and_then(|v| v.as_str()) {
+                            self.last_saved_path = Some(std::path::PathBuf::from(p));
+                        }
+                    } else if call.name == "project_open" {
+                        if let Some(p) = val.get("path").and_then(|v| v.as_str()) {
+                            self.last_opened_path = Some(std::path::PathBuf::from(p));
+                        }
+                    }
+                    lines.push(format!("[APPROVED OK] {}", call.name));
+                }
                 Err(err) => lines.push(format!("[APPROVED ERR] {}: {err}", call.name)),
             }
         }
@@ -177,6 +232,7 @@ fn show_inspector_group<R>(
 #[allow(clippy::too_many_arguments)]
 pub fn show_inspector(
     ctx: &egui::Context,
+    active_tab_id: crate::tabs::TabId,
     scene: &mut SceneState,
     history: &mut HistoryStack,
     ai_state: &mut DirectAiUiState,
@@ -190,7 +246,7 @@ pub fn show_inspector(
     interaction_tool: &mut super::viewport::ViewportInteractionTool,
     outliner_rename: &mut OutlinerRenameState,
 ) -> super::RigIoRequests {
-    ai_state.poll_response(scene, history, allowed_export_dir);
+    ai_state.poll_response_for_tab(active_tab_id, scene, history, allowed_export_dir);
     let mut rig_io = super::RigIoRequests::default();
 
     let frame = Frame::NONE
@@ -418,6 +474,7 @@ pub fn show_inspector(
                 show_inspector_group(ui, "inspector_group_direct_ai", "Direct AI", false, |ui| {
                     show_direct_ai_section(
                         ui,
+                        active_tab_id,
                         scene,
                         history,
                         ai_state,
@@ -4098,6 +4155,7 @@ fn apply_provider_selection(
 
 fn show_direct_ai_section(
     ui: &mut egui::Ui,
+    active_tab_id: crate::tabs::TabId,
     scene: &mut SceneState,
     history: &mut HistoryStack,
     ai_state: &mut DirectAiUiState,
@@ -4175,6 +4233,7 @@ fn show_direct_ai_section(
                         let _ = tx.send(res);
                     });
                     ai_state.cancel_handle = Some(handle.abort_handle());
+                    ai_state.origin_tab_id = Some(active_tab_id);
                     ai_state.pending = Some(rx);
                 }
                 Err(err) => {
@@ -4187,6 +4246,7 @@ fn show_direct_ai_section(
                 handle.abort();
             }
             ai_state.pending = None;
+            ai_state.origin_tab_id = None;
             ai_state.last_result = Some(Err("Direct AI request cancelled".into()));
         }
     });
@@ -4210,12 +4270,23 @@ fn show_direct_ai_section(
             .size(11.0)
             .color(tokens::ERROR),
         );
+        let wrong_tab = ai_state.origin_tab_id.is_some_and(|id| id != active_tab_id);
+        if wrong_tab {
+            ui.label(
+                RichText::new("Switch back to the originating tab to approve or reject.")
+                    .size(10.5)
+                    .color(tokens::ON_SURFACE_VARIANT),
+            );
+        }
         ui.horizontal(|ui| {
-            if ui.small_button("Approve").clicked() {
-                ai_state.approve_pending_confirm_calls(scene, history, allowed_export_dir);
-            }
+            ui.add_enabled_ui(!wrong_tab, |ui| {
+                if ui.small_button("Approve").clicked() {
+                    ai_state.approve_pending_confirm_calls(scene, history, allowed_export_dir);
+                }
+            });
             if ui.small_button("Reject").clicked() {
                 ai_state.pending_confirm_calls.clear();
+                ai_state.origin_tab_id = None;
                 ai_state.last_result =
                     Some(Ok("Rejected pending destructive/file tool calls.".into()));
             }
@@ -5822,6 +5893,7 @@ mod tests {
         let out = ctx.run(base_input.clone(), |c| {
             show_inspector(
                 c,
+                crate::tabs::TabId(1),
                 &mut scene,
                 &mut history,
                 &mut ai_state,
@@ -5876,6 +5948,7 @@ mod tests {
             let _ = ctx.run(click_input(cam_header, pressed), |c| {
                 show_inspector(
                     c,
+                    crate::tabs::TabId(1),
                     &mut scene,
                     &mut history,
                     &mut ai_state,
@@ -5899,6 +5972,7 @@ mod tests {
         let out_cam = ctx.run(base_input, |c| {
             show_inspector(
                 c,
+                crate::tabs::TabId(1),
                 &mut scene,
                 &mut history,
                 &mut ai_state,
@@ -5968,6 +6042,7 @@ mod tests {
         let out_pbr = ctx.run(base_input.clone(), |c| {
             show_inspector(
                 c,
+                crate::tabs::TabId(1),
                 &mut scene,
                 &mut history,
                 &mut ai_state,
@@ -5999,6 +6074,7 @@ mod tests {
         let out_sumie = ctx.run(base_input, |c| {
             show_inspector(
                 c,
+                crate::tabs::TabId(1),
                 &mut scene,
                 &mut history,
                 &mut ai_state,
@@ -6091,6 +6167,7 @@ mod tests {
         let out = ctx.run(base_input, |c| {
             show_inspector(
                 c,
+                crate::tabs::TabId(1),
                 &mut scene,
                 &mut history,
                 &mut ai_state,

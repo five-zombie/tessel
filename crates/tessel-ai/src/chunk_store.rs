@@ -8,6 +8,8 @@ use crate::error::AiError;
 
 /// Maximum number of active chunked screenshot jobs kept in memory at once.
 pub const MAX_CHUNK_JOBS: usize = 16;
+/// Maximum number of active chunked screenshot jobs retained per workspace/owner.
+pub const MAX_CHUNK_JOBS_PER_OWNER: usize = 4;
 /// Maximum raw image payload size allowed in the chunk store (8 MiB).
 pub const MAX_CHUNK_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum aggregate base64 bytes retained across all jobs in memory (32 MiB).
@@ -24,6 +26,7 @@ pub const CHUNK_JOB_TTL: Duration = Duration::from_secs(300);
 #[derive(Debug, Clone)]
 struct ChunkedImageJob {
     job_id: String,
+    owner_workspace_id: Option<String>,
     mime_type: String,
     format: String,
     width: u32,
@@ -87,6 +90,22 @@ impl ScreenshotChunkStore {
         self.jobs.clear();
     }
 
+    /// Evicts all active chunked screenshot jobs belonging to `workspace_id` (e.g. on revocation).
+    pub fn purge_owner(&mut self, workspace_id: &str) {
+        self.jobs
+            .retain(|_, job| job.owner_workspace_id.as_deref() != Some(workspace_id));
+    }
+
+    fn owner_matches(job_owner: Option<&str>, caller_owner: Option<&str>) -> bool {
+        match (job_owner, caller_owner) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                crate::mcp::workspace::constant_time_eq(a.as_bytes(), b.as_bytes())
+            }
+            _ => false,
+        }
+    }
+
     fn generate_job_id(seq: u64) -> String {
         let mut rand_bytes = [0u8; 8];
         if getrandom::fill(&mut rand_bytes).is_err() {
@@ -107,7 +126,7 @@ impl ScreenshotChunkStore {
         format!("shot_{seq:06}_{suffix}")
     }
 
-    /// Stores encoded image bytes for chunked retrieval and returns the MCP job descriptor JSON.
+    /// Stores encoded image bytes for chunked retrieval (default unscoped owner).
     pub fn insert_image(
         &mut self,
         bytes: &[u8],
@@ -116,6 +135,22 @@ impl ScreenshotChunkStore {
         width: u32,
         height: u32,
         chunk_size: usize,
+    ) -> Result<Value, AiError> {
+        self.insert_image_for_owner(bytes, mime_type, format, width, height, chunk_size, None)
+    }
+
+    /// Stores encoded image bytes scoped to `owner_workspace_id`, enforcing a per-owner job quota
+    /// so one workspace cannot evict another workspace's active jobs (`SEC-01`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_image_for_owner(
+        &mut self,
+        bytes: &[u8],
+        mime_type: &str,
+        format: &str,
+        width: u32,
+        height: u32,
+        chunk_size: usize,
+        owner_workspace_id: Option<&str>,
     ) -> Result<Value, AiError> {
         if bytes.len() > MAX_CHUNK_PAYLOAD_BYTES {
             return Err(AiError::InvalidArguments(format!(
@@ -127,6 +162,30 @@ impl ScreenshotChunkStore {
         self.purge_expired(now);
         let base64_data = base64::engine::general_purpose::STANDARD.encode(bytes);
         let total_base64_len = base64_data.len();
+
+        // Enforce per-owner quota first so one workspace evicts its own oldest jobs before touching global pool.
+        while self
+            .jobs
+            .values()
+            .filter(|j| Self::owner_matches(j.owner_workspace_id.as_deref(), owner_workspace_id))
+            .count()
+            >= MAX_CHUNK_JOBS_PER_OWNER
+        {
+            if let Some(oldest_id) = self
+                .jobs
+                .iter()
+                .filter(|(_, j)| {
+                    Self::owner_matches(j.owner_workspace_id.as_deref(), owner_workspace_id)
+                })
+                .min_by_key(|(_, j)| j.seq)
+                .map(|(k, _)| k.clone())
+            {
+                self.jobs.remove(&oldest_id);
+            } else {
+                break;
+            }
+        }
+
         while !self.jobs.is_empty()
             && (self.jobs.len() >= MAX_CHUNK_JOBS
                 || self.total_stored_bytes().saturating_add(total_base64_len)
@@ -149,6 +208,7 @@ impl ScreenshotChunkStore {
         let job_id = Self::generate_job_id(seq);
         let job = ChunkedImageJob {
             job_id: job_id.clone(),
+            owner_workspace_id: owner_workspace_id.map(str::to_string),
             mime_type: mime_type.to_string(),
             format: format.to_string(),
             width,
@@ -177,8 +237,19 @@ impl ScreenshotChunkStore {
         }))
     }
 
-    /// Reads chunk `chunk_index` for `job_id`.
+    /// Reads chunk `chunk_index` for `job_id` (default unscoped owner).
     pub fn read_chunk(&mut self, job_id: &str, chunk_index: usize) -> Result<Value, AiError> {
+        self.read_chunk_for_owner(job_id, chunk_index, None)
+    }
+
+    /// Reads chunk `chunk_index` for `job_id`, enforcing exact `owner_workspace_id` isolation
+    /// with an identical not-found error to avoid leaking job ID existence across workspaces.
+    pub fn read_chunk_for_owner(
+        &mut self,
+        job_id: &str,
+        chunk_index: usize,
+        caller_workspace_id: Option<&str>,
+    ) -> Result<Value, AiError> {
         let now = Instant::now();
         self.purge_expired(now);
         let trimmed = job_id.trim();
@@ -187,11 +258,15 @@ impl ScreenshotChunkStore {
             .filter(|c| !c.is_control())
             .take(64)
             .collect();
-        let job = self.jobs.get(trimmed).ok_or_else(|| {
-            AiError::InvalidArguments(format!(
-                "screenshot chunk job '{safe_id}' not found or expired; re-run viewport_screenshot with chunked=true"
-            ))
-        })?;
+        let job = self
+            .jobs
+            .get(trimmed)
+            .filter(|j| Self::owner_matches(j.owner_workspace_id.as_deref(), caller_workspace_id))
+            .ok_or_else(|| {
+                AiError::InvalidArguments(format!(
+                    "screenshot chunk job '{safe_id}' not found or expired; re-run viewport_screenshot with chunked=true"
+                ))
+            })?;
         let total_chunks = job.total_chunks();
         if chunk_index >= total_chunks {
             return Err(AiError::InvalidArguments(format!(
@@ -223,8 +298,17 @@ impl ScreenshotChunkStore {
         }))
     }
 
-    /// Parses and executes `viewport_screenshot_read_chunk` arguments against this store.
+    /// Parses and executes `viewport_screenshot_read_chunk` arguments (default unscoped owner).
     pub fn execute_read_chunk(&mut self, args: &Value) -> Result<Value, AiError> {
+        self.execute_read_chunk_for_owner(args, None)
+    }
+
+    /// Parses and executes `viewport_screenshot_read_chunk` arguments scoped to `caller_workspace_id`.
+    pub fn execute_read_chunk_for_owner(
+        &mut self,
+        args: &Value,
+        caller_workspace_id: Option<&str>,
+    ) -> Result<Value, AiError> {
         let job_id = args
             .get("job_id")
             .and_then(Value::as_str)
@@ -237,7 +321,7 @@ impl ScreenshotChunkStore {
             })?;
         let chunk_index = usize::try_from(raw_idx)
             .map_err(|_| AiError::InvalidArguments("'chunk_index' out of range".into()))?;
-        self.read_chunk(job_id, chunk_index)
+        self.read_chunk_for_owner(job_id, chunk_index, caller_workspace_id)
     }
 
     pub fn active_jobs(&self) -> usize {
@@ -280,7 +364,8 @@ mod tests {
     fn chunk_store_evicts_oldest_at_capacity_and_expires_ttl() {
         let mut store = ScreenshotChunkStore::new();
         let mut first_id = String::new();
-        for i in 0..=MAX_CHUNK_JOBS {
+        // Per-owner cap evicts oldest job for a single owner at MAX_CHUNK_JOBS_PER_OWNER
+        for i in 0..=MAX_CHUNK_JOBS_PER_OWNER {
             let d = store
                 .insert_image(&[i as u8; 16], "image/png", "png", 16, 16, 4096)
                 .unwrap();
@@ -288,8 +373,33 @@ mod tests {
                 first_id = d["job_id"].as_str().unwrap().to_string();
             }
         }
-        assert_eq!(store.active_jobs(), MAX_CHUNK_JOBS);
+        assert_eq!(store.active_jobs(), MAX_CHUNK_JOBS_PER_OWNER);
         assert!(store.read_chunk(&first_id, 0).is_err());
+
+        // Global cap evicts oldest across distinct owners at MAX_CHUNK_JOBS
+        let mut multi_store = ScreenshotChunkStore::new();
+        let mut oldest_global = String::new();
+        for i in 0..=MAX_CHUNK_JOBS {
+            let owner = format!("ws_owner_{i}");
+            let d = multi_store
+                .insert_image_for_owner(
+                    &[i as u8; 16],
+                    "image/png",
+                    "png",
+                    16,
+                    16,
+                    4096,
+                    Some(&owner),
+                )
+                .unwrap();
+            if i == 0 {
+                oldest_global = d["job_id"].as_str().unwrap().to_string();
+            }
+        }
+        assert_eq!(multi_store.active_jobs(), MAX_CHUNK_JOBS);
+        assert!(multi_store
+            .read_chunk_for_owner(&oldest_global, 0, Some("ws_owner_0"))
+            .is_err());
 
         // Zero TTL expires immediately on next read
         let mut short = ScreenshotChunkStore::with_ttl(Duration::ZERO);
@@ -318,5 +428,47 @@ mod tests {
         assert!(big_store.read_chunk(&ids[0], 0).is_err());
         big_store.clear();
         assert_eq!(big_store.active_jobs(), 0);
+    }
+
+    #[test]
+    fn chunk_store_enforces_workspace_owner_isolation_and_per_owner_quota() {
+        let mut store = ScreenshotChunkStore::new();
+        let d_a = store
+            .insert_image_for_owner(
+                b"alpha-img",
+                "image/png",
+                "png",
+                8,
+                8,
+                4096,
+                Some("ws_alpha"),
+            )
+            .unwrap();
+        let id_a = d_a["job_id"].as_str().unwrap().to_string();
+
+        // Owner reads cleanly; other workspace and default (None) caller cannot see it (SEC-01)
+        assert!(store
+            .read_chunk_for_owner(&id_a, 0, Some("ws_alpha"))
+            .is_ok());
+        assert!(store
+            .read_chunk_for_owner(&id_a, 0, Some("ws_beta"))
+            .is_err());
+        assert!(store.read_chunk_for_owner(&id_a, 0, None).is_err());
+
+        // Per-owner quota caps ws_beta without evicting ws_alpha's job
+        for i in 0..8u8 {
+            store
+                .insert_image_for_owner(&[i; 16], "image/png", "png", 8, 8, 4096, Some("ws_beta"))
+                .unwrap();
+        }
+        assert!(store
+            .read_chunk_for_owner(&id_a, 0, Some("ws_alpha"))
+            .is_ok());
+
+        // purge_owner drops all jobs belonging to ws_alpha
+        store.purge_owner("ws_alpha");
+        assert!(store
+            .read_chunk_for_owner(&id_a, 0, Some("ws_alpha"))
+            .is_err());
     }
 }

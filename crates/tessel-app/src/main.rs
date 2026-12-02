@@ -4,6 +4,7 @@ mod input;
 mod mcp_debounce;
 mod project_files;
 mod settings;
+mod tabs;
 mod ui;
 
 use std::fs;
@@ -37,7 +38,15 @@ fn main() {
             );
             return;
         }
-        let mut server = tessel_ai::McpServer::with_tool_modes(cli.export_dir, cli.tool_modes);
+        let paths = AppPaths::resolve();
+        let loader_paths = paths.clone();
+        let workspaces = settings::AppSettings::load(&paths).workspaces;
+        let mut server = tessel_ai::McpServer::with_tool_modes_and_workspaces(
+            cli.export_dir,
+            cli.tool_modes,
+            workspaces,
+        )
+        .with_workspace_loader(move || settings::AppSettings::load(&loader_paths).workspaces);
         if let Err(err) = server.run_stdio() {
             eprintln!("Tessel MCP server error: {err}");
             std::process::exit(1);

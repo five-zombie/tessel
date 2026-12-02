@@ -26,6 +26,7 @@ pub(super) fn execute(
     scene: &mut SceneState,
     history: &mut HistoryStack,
     allowed_export_dir: &Path,
+    active_workspace: Option<&tessel_io::WorkspaceEntry>,
 ) -> Result<Value, AiError> {
     match name {
         "pixel_create_canvas" => {
@@ -830,14 +831,16 @@ pub(super) fn execute(
                     columns,
                 },
             )?;
-            let target = resolve_safe_export_path(allowed_export_dir, filename)?;
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(tessel_io::IoError::from)?;
-            }
-            std::fs::write(&target, &bytes).map_err(tessel_io::IoError::from)?;
+            let is_ws = active_workspace.is_some();
+            let target = tessel_io::resolve_sandbox_file_path(allowed_export_dir, filename, is_ws)?;
+            tessel_io::write_sandbox_bytes_atomic(allowed_export_dir, &target, &bytes, is_ws)?;
+            let out_path = match active_workspace {
+                Some(ws) => crate::mcp::workspace::rel_display(&ws.root_dir, &target),
+                None => target.display().to_string(),
+            };
             Ok(json!({
                 "ok": true,
-                "output_path": target.display().to_string(),
+                "output_path": out_path,
                 "file_size_bytes": bytes.len(),
                 "sheet_width": meta.sheet_width,
                 "sheet_height": meta.sheet_height,

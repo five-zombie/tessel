@@ -49,29 +49,31 @@ pub(super) fn project_tools() -> Vec<Value> {
         }),
         json!({
             "name": "project_save",
-            "description": "Atomically save the current editable scene (nodes, palette, rig, animations) to a .tessel project archive inside the allowed export directory.",
+            "description": "Atomically save the current editable scene (nodes, palette, rig, animations) to a .tessel project archive inside the allowed export directory (or active authorized workspace root when workspace_id / X-Tessel-Workspace-Id is supplied).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "filename": { "type": "string" }
+                    "filename": { "type": "string" },
+                    "workspace_id": { "type": "string", "description": "Optional authorized workspace ID (optional when X-Tessel-Workspace-Id HTTP header is provided)" }
                 },
                 "required": ["filename"]
             }
         }),
         json!({
             "name": "project_open",
-            "description": "Load an editable .tessel project archive from the allowed export directory, replacing the active scene and resetting undo history.",
+            "description": "Load an editable .tessel project archive from the allowed export directory (or active authorized workspace root), replacing the active scene and resetting undo history.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "filename": { "type": "string" }
+                    "filename": { "type": "string" },
+                    "workspace_id": { "type": "string", "description": "Optional authorized workspace ID (optional when X-Tessel-Workspace-Id HTTP header is provided)" }
                 },
                 "required": ["filename"]
             }
         }),
         json!({
             "name": "project_export",
-            "description": "Export the current scene inside the allowed export directory. Format matrix: glb/obj/stl export 3D geometry (Voxel/LowPoly/Character) with optional custom_scale, up_axis (y_up/z_up), pivot (keep/bottom_center/center/min_corner), and selected_only; vox exports the active VoxelVolume; png/gif export the active PixelCanvas (gif supports gif_quality 1..=100 and gif_loop_count).",
+            "description": "Export the current scene inside the allowed export directory (or active authorized workspace root when workspace_id / X-Tessel-Workspace-Id is supplied). Format matrix: glb/obj/stl export 3D geometry (Voxel/LowPoly/Character) with optional custom_scale, up_axis (y_up/z_up), pivot (keep/bottom_center/center/min_corner), and selected_only; vox exports the active VoxelVolume; png/gif export the active PixelCanvas (gif supports gif_quality 1..=100 and gif_loop_count).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -83,7 +85,8 @@ pub(super) fn project_tools() -> Vec<Value> {
                     "pivot": { "type": "string", "enum": ["keep", "bottom_center", "center", "min_corner"] },
                     "selected_only": { "type": "boolean" },
                     "gif_quality": { "type": "integer", "minimum": 1, "maximum": 100 },
-                    "gif_loop_count": { "type": ["integer", "null"], "minimum": 0, "maximum": 65535 }
+                    "gif_loop_count": { "type": ["integer", "null"], "minimum": 0, "maximum": 65535 },
+                    "workspace_id": { "type": "string", "description": "Optional authorized workspace ID (optional when X-Tessel-Workspace-Id HTTP header is provided)" }
                 },
                 "required": ["filename", "format"]
             }
@@ -343,7 +346,7 @@ pub(super) fn project_tools() -> Vec<Value> {
         }),
         json!({
             "name": "viewport_render_bookmarks",
-            "description": "Batch-render all saved camera bookmarks (or a subset via bookmark_names) in one call. Optionally writes images safely inside exports/ using 'prefix' and/or returns inline MCP image blocks.",
+            "description": "Batch-render all saved camera bookmarks (or a subset via bookmark_names) in one call. Optionally writes images safely inside exports/ (or active workspace root) using 'prefix' and/or returns inline MCP image blocks.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -355,7 +358,7 @@ pub(super) fn project_tools() -> Vec<Value> {
                     "quality": { "type": "integer", "minimum": 1, "maximum": 100 },
                     "render_scale": { "type": "number", "minimum": 0.25, "maximum": 1.0 },
                     "draft_mode": { "type": "boolean" },
-                    "prefix": { "type": "string", "minLength": 1, "description": "Optional non-empty relative filename prefix inside exports/ (e.g. 'shots/scene' -> 'shots/scene_<bookmark>.png'); colliding sanitized names receive _2/_3 suffixes" },
+                    "prefix": { "type": "string", "minLength": 1, "description": "Optional non-empty relative filename prefix inside exports/ or active workspace root (e.g. 'shots/scene' -> 'shots/scene_<bookmark>.png'); colliding sanitized names receive _2/_3 suffixes" },
                     "include_images": { "type": "boolean", "description": "Include inline base64 image blocks (max 4 bookmarks and 8 MiB combined; defaults to true when prefix is omitted and <= 4 bookmarks; required true if prefix is omitted)" }
                 }
             }
@@ -374,11 +377,11 @@ pub(super) fn project_tools() -> Vec<Value> {
         }),
         json!({
             "name": "viewport_render_turntable_gif",
-            "description": "Render a 360-degree 3D turntable animated .gif (optionally playing clip_name/clip_index across the loop) and save it inside the allowed export directory (relative filename or absolute path inside exports/). Prefer yaw_deg/pitch_deg (degrees); yaw/pitch are in radians.",
+            "description": "Render a 360-degree 3D turntable animated .gif (optionally playing clip_name/clip_index across the loop) and save it inside the allowed export directory (or active authorized workspace root). Prefer yaw_deg/pitch_deg (degrees); yaw/pitch are in radians.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "filename": { "type": "string", "description": "Relative filename inside exports/ (e.g. 'turntable.gif')" },
+                    "filename": { "type": "string", "description": "Relative filename inside exports/ or active workspace root (e.g. 'turntable.gif')" },
                     "width": { "type": "integer", "minimum": 64, "maximum": 512 },
                     "height": { "type": "integer", "minimum": 64, "maximum": 512 },
                     "frames": { "type": "integer", "minimum": 4, "maximum": 36 },
@@ -403,7 +406,7 @@ pub(super) fn project_tools() -> Vec<Value> {
         }),
         json!({
             "name": "project_prefab_save",
-            "description": "Save a scene node and its entire descendant subtree (meshes, voxels, pixels, overrides, extras, and used palette entries) as a reusable local .tesselprefab.json file inside exports/prefabs/.",
+            "description": "Save a scene node and its entire descendant subtree (meshes, voxels, pixels, overrides, extras, and used palette entries) as a reusable local .tesselprefab.json file inside exports/prefabs/ (or <workspace>/prefabs/ when workspace_id is active).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -416,11 +419,11 @@ pub(super) fn project_tools() -> Vec<Value> {
         }),
         json!({
             "name": "project_prefab_load",
-            "description": "Load a local .tesselprefab.json prefab into the active scene as a fresh node subtree (undoable), with optional root position, rotation_deg, scale, and overwrite_palette.",
+            "description": "Load a local .tesselprefab.json prefab from exports/ (or active workspace root) into the active scene as a fresh node subtree (undoable), with optional root position, rotation_deg, scale, and overwrite_palette.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "minLength": 1, "description": "Prefab name (loads prefabs/<name>.tesselprefab.json) or relative path inside exports/" },
+                    "name": { "type": "string", "minLength": 1, "description": "Prefab name (loads prefabs/<name>.tesselprefab.json) or relative path inside exports/ or workspace root" },
                     "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
@@ -431,10 +434,72 @@ pub(super) fn project_tools() -> Vec<Value> {
         }),
         json!({
             "name": "project_prefab_list",
-            "description": "List all saved local .tesselprefab.json prefabs in exports/prefabs/.",
+            "description": "List all saved local .tesselprefab.json prefabs in exports/prefabs/ (or <workspace>/prefabs/ when workspace_id is active).",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
+            }
+        }),
+        json!({
+            "name": "workspace_verify",
+            "description": "Verify an opaque workspace_id (passed via X-Tessel-Workspace-Id HTTP header or workspace_id argument) and return its validity and workspace name. Blind ID model: never lists other workspaces.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace_id": { "type": "string", "description": "Opaque workspace ID provided by the user (optional when X-Tessel-Workspace-Id header is sent)" }
+                }
+            }
+        }),
+        json!({
+            "name": "workspace_mkdir",
+            "description": "Create a subdirectory strictly inside the authorized workspace root. Requires a valid workspace_id (header or body); rejected with WORKSPACE_REQUIRED in default mode.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "minLength": 1, "description": "Relative subdirectory path to create inside the workspace root" },
+                    "workspace_id": { "type": "string", "description": "Opaque workspace ID (optional when X-Tessel-Workspace-Id header is sent)" }
+                },
+                "required": ["path"]
+            }
+        }),
+        json!({
+            "name": "workspace_move_file",
+            "description": "Move or rename a file or directory strictly within the authorized workspace root. Requires a valid workspace_id (header or body); rejected with WORKSPACE_REQUIRED in default mode.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "from": { "type": "string", "minLength": 1, "description": "Relative source path inside the workspace root" },
+                    "to": { "type": "string", "minLength": 1, "description": "Relative destination path inside the workspace root" },
+                    "overwrite": { "type": "boolean", "description": "Allow replacing an existing non-symlink file at destination (default false)" },
+                    "workspace_id": { "type": "string", "description": "Opaque workspace ID (optional when X-Tessel-Workspace-Id header is sent)" }
+                },
+                "required": ["from", "to"]
+            }
+        }),
+        json!({
+            "name": "workspace_list_files",
+            "description": "List files and subdirectories strictly inside the authorized workspace root (deterministic, non-symlink, bounded). Requires a valid workspace_id (header or body); rejected with WORKSPACE_REQUIRED in default mode.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Relative subdirectory inside workspace (default '.')" },
+                    "recursive": { "type": "boolean", "description": "Recursively list subdirectories up to depth 8 (default false)" },
+                    "max_entries": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum entries to return (default 1000)" },
+                    "workspace_id": { "type": "string", "description": "Opaque workspace ID (optional when X-Tessel-Workspace-Id header is sent)" }
+                }
+            }
+        }),
+        json!({
+            "name": "workspace_load_to_gui",
+            "description": "Open and display a .tessel project file from the authorized workspace in a GUI tab scoped exclusively to that workspace_id (never touches other workspace tabs). Requires live GUI and valid workspace_id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "minLength": 1, "description": "Relative path to a .tessel file inside the workspace root" },
+                    "new_tab": { "type": "boolean", "description": "Open in a fresh tab owned by this workspace even when an existing clean workspace tab is open (default false)" },
+                    "workspace_id": { "type": "string", "description": "Opaque workspace ID (optional when X-Tessel-Workspace-Id header is sent)" }
+                },
+                "required": ["path"]
             }
         }),
     ]

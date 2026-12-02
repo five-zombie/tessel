@@ -44,7 +44,7 @@ impl ToolMode {
             "character" | "rig" | "anim" | "animation" => Some(vec![Self::Character]),
             "camera" => Some(vec![Self::Camera]),
             "viewport" | "render" => Some(vec![Self::Viewport]),
-            "project" | "io" | "export" => Some(vec![Self::Project]),
+            "project" | "io" | "export" | "workspace" => Some(vec![Self::Project]),
             _ => None,
         }
     }
@@ -105,7 +105,7 @@ pub fn tool_mode_for_name(name: &str) -> ToolMode {
         ToolMode::Camera
     } else if name.starts_with("viewport_") {
         ToolMode::Viewport
-    } else if name.starts_with("project_") {
+    } else if name.starts_with("project_") || name.starts_with("workspace_") {
         ToolMode::Project
     } else {
         ToolMode::Scene
@@ -165,9 +165,33 @@ fn enrich_node_name_schemas(tools: &mut [Value]) {
     }
 }
 
+/// Enriches every MCP tool schema with the optional `workspace_id` argument so strict JSON-Schema
+/// MCP clients can target an authorized workspace via body/arguments (required in stdio mode)
+/// in addition to the `X-Tessel-Workspace-Id` HTTP header (`API-01`).
+fn enrich_workspace_id_schemas(tools: &mut [Value]) {
+    for tool in tools {
+        let Some(props) = tool
+            .get_mut("inputSchema")
+            .and_then(Value::as_object_mut)
+            .and_then(|s| s.get_mut("properties"))
+            .and_then(Value::as_object_mut)
+        else {
+            continue;
+        };
+        props
+            .entry("workspace_id".to_string())
+            .or_insert_with(|| {
+                serde_json::json!({
+                    "type": "string",
+                    "description": "Optional authorized workspace ID (optional when X-Tessel-Workspace-Id HTTP header is provided)"
+                })
+            });
+    }
+}
+
 /// Single source of truth for tool schemas shared by both Direct AI and MCP `tools/list`.
 pub fn tool_definitions() -> Vec<Value> {
-    let mut tools = Vec::with_capacity(196);
+    let mut tools = Vec::with_capacity(206);
     tools.extend(scene::scene_tools());
     tools.extend(voxel::voxel_tools());
     tools.extend(pixel::pixel_tools());
@@ -175,6 +199,7 @@ pub fn tool_definitions() -> Vec<Value> {
     tools.extend(character::character_tools());
     tools.extend(project::project_tools());
     enrich_node_name_schemas(&mut tools);
+    enrich_workspace_id_schemas(&mut tools);
     tools
 }
 
@@ -206,14 +231,16 @@ mod tests {
     use crate::translator::execute_tool_call;
 
     #[test]
-    fn tool_definitions_has_201_unique_tools() {
+    fn tool_definitions_has_206_unique_tools() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 201);
+        assert_eq!(defs.len(), 206);
         let names: HashSet<&str> = defs
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
             .collect();
         assert_eq!(names.len(), defs.len());
+        // Blind ID security invariant: workspace_list must never exist.
+        assert!(!names.contains("workspace_list"));
     }
 
     #[test]

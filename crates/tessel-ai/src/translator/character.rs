@@ -26,7 +26,9 @@ pub(super) fn execute(
     scene: &mut SceneState,
     history: &mut HistoryStack,
     allowed_export_dir: &Path,
+    active_workspace: Option<&tessel_io::WorkspaceEntry>,
 ) -> Result<Value, AiError> {
+    let is_ws = active_workspace.is_some();
     match name {
         "character_create_clip" | "scene_create_clip" => {
             let name = args
@@ -2783,10 +2785,6 @@ pub(super) fn execute(
             Ok(json!({ "ok": true, "roll_deg": roll_deg }))
         }
         "character_export_rig" => {
-            use std::io::Write;
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static RIG_EXPORT_NONCE: AtomicU64 = AtomicU64::new(0);
-
             let filename = args
                 .get("filename")
                 .and_then(Value::as_str)
@@ -2800,7 +2798,7 @@ pub(super) fn execute(
             std::fs::create_dir_all(allowed_export_dir).map_err(tessel_io::IoError::from)?;
             let canon_allowed =
                 std::fs::canonicalize(allowed_export_dir).map_err(tessel_io::IoError::from)?;
-            let target = resolve_safe_export_path(allowed_export_dir, filename)?;
+            let target = tessel_io::resolve_sandbox_file_path(allowed_export_dir, filename, is_ws)?;
             if target.is_dir()
                 || target == allowed_export_dir
                 || target == canon_allowed
@@ -2842,51 +2840,14 @@ pub(super) fn execute(
                 }
             };
             let bytes = tessel_io::export_rig_json_bytes(rig, template_name)?;
-            let Some(parent) = target.parent() else {
-                return Err(AiError::InvalidArguments(
-                    "'filename' must have a valid parent directory".into(),
-                ));
+            tessel_io::write_sandbox_bytes_atomic(allowed_export_dir, &target, &bytes, is_ws)?;
+            let out_path = match active_workspace {
+                Some(ws) => crate::mcp::workspace::rel_display(&ws.root_dir, &target),
+                None => target.display().to_string(),
             };
-            std::fs::create_dir_all(parent).map_err(tessel_io::IoError::from)?;
-            let canon_parent = std::fs::canonicalize(parent).map_err(tessel_io::IoError::from)?;
-            if !canon_parent.starts_with(&canon_allowed) {
-                return Err(tessel_io::IoError::ExportPathDenied(
-                    "resolved export directory escapes allowed export directory".into(),
-                )
-                .into());
-            }
-            let Some(file_name) = target.file_name().and_then(|s| s.to_str()) else {
-                return Err(AiError::InvalidArguments(
-                    "'filename' must contain a valid UTF-8 file name".into(),
-                ));
-            };
-            let final_target = canon_parent.join(file_name);
-            if final_target.is_dir() {
-                return Err(AiError::InvalidArguments(
-                    "'filename' points to a directory, expected a file path".into(),
-                ));
-            }
-            let nonce = RIG_EXPORT_NONCE.fetch_add(1, Ordering::Relaxed);
-            let tmp_name = format!(".{file_name}.tmp.{}.{nonce}", std::process::id());
-            let tmp_path = canon_parent.join(tmp_name);
-            {
-                let mut file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&tmp_path)
-                    .map_err(tessel_io::IoError::from)?;
-                if let Err(err) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    return Err(tessel_io::IoError::from(err).into());
-                }
-            }
-            if let Err(err) = std::fs::rename(&tmp_path, &final_target) {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(tessel_io::IoError::from(err).into());
-            }
             Ok(json!({
                 "ok": true,
-                "output_path": final_target.display().to_string(),
+                "output_path": out_path,
                 "file_size_bytes": bytes.len(),
                 "bone_count": rig.bones.len(),
                 "animation_count": rig.animations.len()
@@ -2900,7 +2861,7 @@ pub(super) fn execute(
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| AiError::InvalidArguments("missing non-empty 'filename'".into()))?;
             let preserve_unrigged = parse_opt_bool_default(args, "preserve_unrigged", true)?;
-            let target = resolve_safe_export_path(allowed_export_dir, filename)?;
+            let target = tessel_io::resolve_sandbox_file_path(allowed_export_dir, filename, is_ws)?;
             let mut imported = tessel_io::import_rig_from_path(&target)?;
             if preserve_unrigged {
                 if let Some(existing) = scene.character_rig.as_ref() {
@@ -2921,9 +2882,13 @@ pub(super) fn execute(
                     rig: Some(imported),
                 },
             )?;
+            let out_path = match active_workspace {
+                Some(ws) => crate::mcp::workspace::rel_display(&ws.root_dir, &target),
+                None => target.display().to_string(),
+            };
             Ok(json!({
                 "ok": true,
-                "path": target.display().to_string(),
+                "path": out_path,
                 "bone_count": bone_count,
                 "animation_count": animation_count,
                 "bones": bone_names

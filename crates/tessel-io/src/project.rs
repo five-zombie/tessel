@@ -288,21 +288,39 @@ pub fn save_tessel_project_with_thumbnail(
             fs::create_dir_all(parent)?;
         }
     }
-    static PROJECT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = PROJECT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let pid = std::process::id();
+    let parent_dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => fs::canonicalize(p)?,
+        _ => fs::canonicalize(".")?,
+    };
     let stem = path
         .file_name()
         .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
         .unwrap_or("project.tessel");
-    let tmp_path = path.with_file_name(format!(".{stem}.tmp.{pid}.{seq}"));
+    let final_target = parent_dir.join(stem);
+    if let Ok(meta) = fs::symlink_metadata(&final_target) {
+        if meta.file_type().is_symlink() {
+            return Err(IoError::ExportPathDenied(
+                "cannot overwrite symlink destination".into(),
+            ));
+        }
+        if meta.is_dir() {
+            return Err(IoError::InvalidFormat(
+                "target path is a directory, expected a .tessel file".into(),
+            ));
+        }
+    }
+    let tmp_path = parent_dir.join(format!(".{stem}.tmp.{}", crate::unique_temp_suffix()));
     let write_res: Result<(), IoError> = (|| {
         {
-            let mut file = fs::File::create(&tmp_path)?;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
         }
-        fs::rename(&tmp_path, path)?;
+        fs::rename(&tmp_path, &final_target)?;
         Ok(())
     })();
     if let Err(err) = write_res {
@@ -310,15 +328,8 @@ pub fn save_tessel_project_with_thumbnail(
         return Err(err);
     }
     #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        let dir_path = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
-        if let Ok(dir) = fs::File::open(dir_path) {
-            let _ = dir.sync_all();
-        }
+    if let Ok(dir) = fs::File::open(&parent_dir) {
+        let _ = dir.sync_all();
     }
     Ok(())
 }

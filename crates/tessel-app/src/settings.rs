@@ -149,6 +149,7 @@ impl AppSettings {
                         profile.base_url = provider.default_base_url().into();
                     }
                 }
+                loaded.workspaces = sanitize_loaded_workspaces(loaded.workspaces);
                 loaded
             }
             Err(err) => {
@@ -164,15 +165,39 @@ impl AppSettings {
     }
 
     pub fn save(&self, paths: &AppPaths) -> Result<(), SettingsError> {
+        use std::io::Write;
         fs::create_dir_all(&paths.config_dir).map_err(|source| SettingsError::CreateDir {
             path: paths.config_dir.clone(),
             source,
         })?;
         let json = serde_json::to_string_pretty(self)?;
-        fs::write(&paths.settings_file, json).map_err(|source| SettingsError::Write {
-            path: paths.settings_file.clone(),
-            source,
-        })?;
+        static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = paths
+            .config_dir
+            .join(format!(".settings.json.tmp.{}.{seq}", std::process::id()));
+        let write_res: std::io::Result<()> = (|| {
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp_path)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, &paths.settings_file)?;
+            Ok(())
+        })();
+        if let Err(source) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(SettingsError::Write {
+                path: paths.settings_file.clone(),
+                source,
+            });
+        }
         Ok(())
     }
 
@@ -188,6 +213,7 @@ impl AppSettings {
     }
 
     pub fn record_recent_project(&mut self, path: PathBuf) {
+        let path = fs::canonicalize(&path).unwrap_or(path);
         self.recent_projects.retain(|p| p != &path);
         self.recent_projects.insert(0, path);
         self.recent_projects.truncate(MAX_RECENT_PROJECTS);
@@ -196,6 +222,9 @@ impl AppSettings {
     pub fn add_workspace(&mut self, root_dir: PathBuf) -> Result<WorkspaceEntry, String> {
         let canon_dir = fs::canonicalize(&root_dir)
             .map_err(|e| format!("Workspace folder is not accessible: {e}"))?;
+        if !canon_dir.is_dir() {
+            return Err("Workspace path must be an existing directory.".into());
+        }
         if self.workspaces.iter().any(|w| w.root_dir == canon_dir) {
             return Err("Workspace folder is already registered.".into());
         }
@@ -218,14 +247,86 @@ impl AppSettings {
             root_dir: canon_dir,
         };
         self.workspaces.push(entry.clone());
+        tracing::info!(
+            action = "workspace_add",
+            workspace_name = %entry.name,
+            "Authorized MCP workspace"
+        );
         Ok(entry)
     }
 
     pub fn remove_workspace(&mut self, id: &str) -> bool {
+        let removed_name = self
+            .workspaces
+            .iter()
+            .find(|w| w.id == id)
+            .map(|w| w.name.clone());
         let before = self.workspaces.len();
         self.workspaces.retain(|w| w.id != id);
-        self.workspaces.len() != before
+        let removed = self.workspaces.len() != before;
+        if let Some(name) = removed_name {
+            tracing::info!(
+                action = "workspace_remove",
+                workspace_name = %name,
+                "Revoked MCP workspace"
+            );
+        }
+        removed
     }
+}
+
+fn sanitize_loaded_workspaces(raw: Vec<WorkspaceEntry>) -> Vec<WorkspaceEntry> {
+    let mut seen_ids = std::collections::BTreeSet::new();
+    let mut seen_dirs = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    let mut dropped = 0usize;
+    for ws in raw {
+        let id = ws.id.trim().to_string();
+        if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) {
+            dropped += 1;
+            continue;
+        }
+        let Ok(canon_dir) = fs::canonicalize(&ws.root_dir) else {
+            dropped += 1;
+            continue;
+        };
+        if !canon_dir.is_dir() {
+            dropped += 1;
+            continue;
+        }
+        if !seen_ids.insert(id.clone()) || !seen_dirs.insert(canon_dir.clone()) {
+            dropped += 1;
+            continue;
+        }
+        if out.len() >= MAX_ACTIVE_WORKSPACES {
+            dropped += 1;
+            continue;
+        }
+        let clean_name = ws.name.trim();
+        let name = if clean_name.is_empty() || clean_name.chars().any(char::is_control) {
+            canon_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("workspace")
+                .to_string()
+        } else {
+            clean_name.to_string()
+        };
+        out.push(WorkspaceEntry {
+            id,
+            name,
+            root_dir: canon_dir,
+        });
+    }
+    if dropped > 0 {
+        tracing::warn!(
+            dropped,
+            kept = out.len(),
+            "Filtered invalid, duplicate, or excess workspaces from settings.json"
+        );
+    }
+    out
 }
 
 fn keyring_account(provider: AiProviderKind) -> &'static str {
@@ -447,6 +548,61 @@ mod tests {
         let first_id = settings.workspaces[0].id.clone();
         assert!(settings.remove_workspace(&first_id));
         assert_eq!(settings.workspaces.len(), MAX_ACTIVE_WORKSPACES - 1);
+
+        // F-08 / SEC-11: non-directory file rejected by add_workspace
+        let regular_file = base.join("not_a_folder.txt");
+        fs::write(&regular_file, b"file").unwrap();
+        assert!(settings.add_workspace(regular_file.clone()).is_err());
+
+        // F-08 / SEC-11: AppSettings::load filters invalid, duplicate, non-dir, and excess workspaces
+        let cfg_dir = base.join("cfg");
+        let paths = AppPaths {
+            config_dir: cfg_dir.clone(),
+            settings_file: cfg_dir.join("settings.json"),
+            recovery_file: base.join("autosave.tessel"),
+            log_file: base.join("tessel.log"),
+        };
+        let ws0 = base.join("ws_0");
+        let ws1 = base.join("ws_1");
+        let ws2 = base.join("ws_2");
+        let ws3 = base.join("ws_3");
+        let crafted = serde_json::json!({
+            "ai_provider": "Ollama",
+            "ai_model": "qwen2.5-coder:7b",
+            "ai_base_url": "http://127.0.0.1:11434",
+            "allowed_export_dir": "/tmp/exports",
+            "recent_projects": [],
+            "workspaces": [
+                { "id": "", "name": "empty", "root_dir": ws0 },
+                { "id": "ws_file", "name": "file", "root_dir": regular_file },
+                { "id": "ws_good_0", "name": "g0", "root_dir": ws0 },
+                { "id": "ws_good_0", "name": "dup_id", "root_dir": ws1 },
+                { "id": "ws_dup_dir", "name": "dup_dir", "root_dir": ws0 },
+                { "id": "ws_good_1", "name": "g1", "root_dir": ws1 },
+                { "id": "ws_good_2", "name": "g2", "root_dir": ws2 },
+                { "id": "ws_excess_3", "name": "g3", "root_dir": ws3 }
+            ]
+        });
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(&paths.settings_file, crafted.to_string()).unwrap();
+        let loaded = AppSettings::load(&paths);
+        assert_eq!(loaded.workspaces.len(), MAX_ACTIVE_WORKSPACES);
+        assert_eq!(loaded.workspaces[0].id, "ws_good_0");
+        assert_eq!(loaded.workspaces[1].id, "ws_good_1");
+        assert_eq!(loaded.workspaces[2].id, "ws_good_2");
+
+        // SEC-04 / F-08: atomic save succeeds and preserves 0o600 permissions on Unix
+        loaded.save(&paths).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&paths.settings_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -84,9 +84,37 @@ pub fn execute_tool_call_with_modes(
     allowed_export_dir: &Path,
     tool_modes: &[crate::tools::ToolMode],
 ) -> Result<Value, AiError> {
+    execute_tool_call_with_context(
+        name,
+        args,
+        scene,
+        history,
+        allowed_export_dir,
+        tool_modes,
+        None,
+    )
+}
+
+/// Translates an AI / MCP tool invocation with active `tool_modes` and optional authorized
+/// workspace context (`W2`).
+pub fn execute_tool_call_with_context(
+    name: &str,
+    args: &Value,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+    allowed_export_dir: &Path,
+    tool_modes: &[crate::tools::ToolMode],
+    active_workspace: Option<&tessel_io::WorkspaceEntry>,
+) -> Result<Value, AiError> {
+    let effective_dir = active_workspace
+        .map(|ws| ws.root_dir.as_path())
+        .unwrap_or(allowed_export_dir);
     let resolved_buf = maybe_resolve_node_name_arg(name, args, scene)?;
     let args = resolved_buf.as_ref().unwrap_or(args);
 
+    if name.starts_with("workspace_") {
+        return crate::mcp::workspace::execute_workspace_tool(name, args, active_workspace);
+    }
     if matches!(
         name,
         "scene_raycast"
@@ -95,22 +123,22 @@ pub fn execute_tool_call_with_modes(
             | "scene_align_to_node"
             | "scene_check_overlaps"
     ) {
-        return spatial::execute(name, args, scene, history, allowed_export_dir);
+        return spatial::execute(name, args, scene, history, effective_dir);
     }
     if name.starts_with("voxel_") {
-        return voxel::execute(name, args, scene, history, allowed_export_dir);
+        return voxel::execute(name, args, scene, history, effective_dir, active_workspace);
     }
     if name.starts_with("pixel_") {
-        return pixel::execute(name, args, scene, history, allowed_export_dir);
+        return pixel::execute(name, args, scene, history, effective_dir, active_workspace);
     }
     if name.starts_with("mesh_") {
-        return mesh::execute(name, args, scene, history, allowed_export_dir);
+        return mesh::execute(name, args, scene, history, effective_dir, active_workspace);
     }
     if name.starts_with("character_") || name == "scene_create_clip" {
-        return character::execute(name, args, scene, history, allowed_export_dir);
+        return character::execute(name, args, scene, history, effective_dir, active_workspace);
     }
     if name.starts_with("project_") {
-        return project::execute(name, args, scene, history, allowed_export_dir);
+        return project::execute(name, args, scene, history, effective_dir, active_workspace);
     }
     if name.starts_with("scene_")
         || name.starts_with("palette_")
@@ -120,7 +148,15 @@ pub fn execute_tool_call_with_modes(
         || name == "set_node_transform"
         || name == "camera_list_bookmarks"
     {
-        return scene::execute(name, args, scene, history, allowed_export_dir, tool_modes);
+        return scene::execute(
+            name,
+            args,
+            scene,
+            history,
+            effective_dir,
+            tool_modes,
+            active_workspace,
+        );
     }
     match name {
         other if other.starts_with("camera_") => Err(AiError::InvalidArguments(

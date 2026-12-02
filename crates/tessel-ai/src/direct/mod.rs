@@ -110,10 +110,14 @@ pub fn is_destructive_or_file_write_tool(name: &str) -> bool {
             | "project_save"
             | "project_open"
             | "project_export"
+            | "project_prefab_save"
+            | "workspace_mkdir"
+            | "workspace_move_file"
             | "mesh_bake_vat"
             | "mesh_bake_maps"
             | "pixel_export_sprite_sheet"
             | "viewport_render_turntable_gif"
+            | "viewport_render_bookmarks"
             | "character_export_rig"
             | "character_import_rig"
     )
@@ -156,8 +160,19 @@ pub fn build_system_prompt(scene: &SceneState) -> String {
     )
 }
 
-fn openai_tools_payload() -> Vec<Value> {
+fn direct_ai_tool_definitions() -> Vec<Value> {
     tool_definitions()
+        .into_iter()
+        .filter(|t| {
+            t.get("name")
+                .and_then(Value::as_str)
+                .is_none_or(|n| !n.starts_with("workspace_"))
+        })
+        .collect()
+}
+
+fn openai_tools_payload() -> Vec<Value> {
+    direct_ai_tool_definitions()
         .into_iter()
         .map(|t| {
             json!({
@@ -173,7 +188,7 @@ fn openai_tools_payload() -> Vec<Value> {
 }
 
 fn gemini_tools_payload() -> Vec<Value> {
-    tool_definitions()
+    direct_ai_tool_definitions()
         .into_iter()
         .map(|t| {
             json!({
@@ -186,7 +201,7 @@ fn gemini_tools_payload() -> Vec<Value> {
 }
 
 fn anthropic_tools_payload() -> Vec<Value> {
-    tool_definitions()
+    direct_ai_tool_definitions()
         .into_iter()
         .map(|t| {
             json!({

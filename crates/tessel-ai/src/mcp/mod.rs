@@ -1,22 +1,30 @@
 pub mod http;
+pub mod workspace;
 
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use base64::Engine as _;
 use serde_json::{json, Value};
 use tessel_core::{HistoryStack, SceneState};
+use tessel_io::WorkspaceEntry;
 
 use crate::chunk_store::ScreenshotChunkStore;
 use crate::tools::{
     parse_tool_modes, tool_definitions, tool_definitions_for_modes, tool_mode_for_name, ToolMode,
 };
 use crate::translator::{
-    canonical_export_dir_string, execute_tool_call_with_modes, palette_summary_json,
+    canonical_export_dir_string, execute_tool_call_with_context, palette_summary_json,
     scene_summary_json,
 };
 
 pub use http::{LiveMcpRequest, LiveMcpServerHandle, McpProgressUpdate};
+pub use workspace::{
+    extract_body_workspace_id, resolve_workspace, validate_workspace_load_path, WORKSPACE_ID_HEADER,
+};
 
 const MCP_SERVER_INSTRUCTIONS: &str = "\
 Tessel is a 3D & 2D asset creation studio (Pixel, Voxel, Low-Poly, Character) using a Right-Handed +Y Up, +Z Front coordinate system (1 voxel = 0.1m; Left = +X, Right = -X).
@@ -26,13 +34,38 @@ Recommended workflow:
 3. Low-Poly mode: build rotational shapes (helmets, visors, boots, domes) with `mesh_create_lathe` (`profile`, `segments`, `angle_deg`, `cap_ends`), build flat/extruded silhouettes (neckties, armor plates, buckles, weapons) with `mesh_create_extruded_polygon` (`points`, `depth`), build tapered organic shapes (torsos, limbs, backpacks, stocks) with `mesh_create_loft` (`sections`, `cap_ends`), generate low-poly heightmap/fBm terrains with `mesh_create_terrain` (`width`, `depth`, `subdiv_x`, `subdiv_z`, `height_scale`, `heights`, `palette_bands`), create bespoke geometry via `mesh_create_raw` (`vertices`, `faces` with per-face `palette_index` & optional `uvs`), compose primitives via `mesh_create_primitive` (`cube`, `plane`, `cylinder`, `cone`, `sphere`, `torus`, `capsule`; `size` accepts scalar >= 0.005 or `[sx, sy, sz]`; `anchor`: `\"bottom\"` default, `\"center\"`, or `\"top\"`), generate curved straps/cables with `mesh_create_curve_tube`, join parts with `mesh_join`, bake transforms before mirroring/bending via `mesh_apply_transform`, mirror symmetrically with `mesh_mirror`, collapse center seams with `mesh_weld_vertices`, fix inside-out faces with `mesh_flip_normals`, deform with `mesh_taper` / `mesh_bend`, shift pivots with `mesh_set_origin`, subdivide locally with `mesh_subdivide_face`, paint per-face colors with `mesh_set_face_material`, batch-update vertices with `mesh_set_vertices`, inspect with `mesh_inspect`, bevel/inset/extrude (`mesh_inset_face`, `mesh_extrude_face`, `mesh_bevel`), sculpt (`mesh_translate_face`, `mesh_move_vertices`, `mesh_set_vertex`), author blend shapes (`mesh_morph_delta` with `vertex_ids` or spatial `bounds_min`/`bounds_max`), project UVs (`mesh_project_uvs`), bake CPU AO/Curvature/Thickness maps (`mesh_bake_maps`, auto-attaches glTF `occlusionTexture`), generate procedural wear/dirt textures (`mesh_fill_smart_material`), manage non-destructive paint layers (`mesh_layer_add`, `mesh_layer_set`, `mesh_layer_delete`, `mesh_layer_list`), paint 3D textures (`mesh_fill_texture`, `mesh_paint_spot` with `mirror_x: true`, `across_seams: true`, `radius_world`, and `camera_pos` visibility culling, `mesh_paint_line`, `mesh_paint_rect`, `mesh_load_texture` & `mesh_load_normal_map` supporting `.png`/`.jpg`/`.tga`/`.tiff`/`.exr`), author NPR data (`mesh_set_vertex_colors` for `COLOR_0`, `mesh_set_crease_edges`, `mesh_validate_topology`), tune PBR/NPR (`mesh_set_material` with `cast_shadow`, `receive_shadow`, `alpha_mode`, `alpha_cutoff`, `unlit`), and smooth (`mesh_smooth_subdivide`, `mesh_set_shading`).
 4. Character & Prop Rigging mode: call `character_apply_biped_rig` (`preset: \"starter\"` 7-bone or `preset: \"humanoid\"` 19-bone with built-in Idle & Walk; Left=+X, Right=-X; pass `append: true`, `prefix`, `offset`, `yaw_deg`, `include_default_clips: true` for multi-character scenes), edit bones (`character_add_bone`, `character_rename_bone`, `character_reparent_bone`, `character_set_bone_rest_position`), isolate limbs (`character_set_node_bone_mask`), bind rigid gear (`character_bind_node`), inspect weights (`character_inspect_weights`), pose (`character_set_bone_pose` with `rotation_deg` and/or `translation`, `character_clamp_to_floor` with `surface_node_ids`, `solve_foot_ik`, `align_foot_normal`, `pelvis_tilt`, `step_up_clearance`, `contact_chains`, `character_solve_ik` (`pole_target`, `end_world_rotation_deg`) for 2-bone analytic IK, `character_solve_chain_ik` for 2..=32 multi-bone CCD chains), bake live/IK poses into keyframes (`character_snapshot_pose_to_keyframe` with `interpolation` including `cubic_bezier`), configure stepped playback FPS (`character_set_clip_stepped_fps`), clamp in-between clip frames to floor or terrain (`character_clamp_clip_to_floor`), layer per-character clips (`character_set_clip_layer`) and bake them into one exportable clip (`character_bake_clip_layers`), dynamically switch/detach props or drop weapons mid-clip (`character_set_parent_switch_keyframe`), toggle prop/muzzle visibility over time (`character_set_visibility_keyframe`), scrub live animations (`character_set_playback_time`, `character_reset_pose`), author keyframes (`character_set_keyframe`), and animate blend shapes (`character_set_morph_weight`). Both live viewport rendering and `viewport_screenshot` deform meshes in real time.
 5. Spatial layout, checkpoints & visual verification: use `node_name` (exact or glob like `\"Tree_*\"`) across scene/transform/spatial tools; use `space: \"local\"` + `delta_*` on `scene_set_node_transform`; ground, snap, align, raycast, and check overlaps with `scene_raycast`, `scene_snap_to_surface`, `scene_ground_node`, `scene_align_to_node`, and `scene_check_overlaps`; bookmark states and diff changes with `project_checkpoint`, `project_restore`, and `scene_diff`. Verify visually with `viewport_set_shading_mode` (`pbr` | `npr_sumie` | `silhouette_check` | `luminance_value_check`, plus optional `draft_mode`), `scene_set_sumie_settings`, `viewport_screenshot` (`format`: `png|jpeg|webp`, `quality`, `render_scale`, `draft_mode`, `bookmark_name`, `chunked: true` + `viewport_screenshot_read_chunk`), `viewport_screenshot_grid` (2×2 multi-angle contact sheet), `viewport_render_bookmarks`, or `viewport_render_turntable_gif`. Filter tool schemas with `tessel mcp --modes <scene,lowpoly,...>` or `tools/list` `modes`. Manage projects with `project_new` / `project_save` / `project_open` (`.tessel`) and export with `project_export` (`.glb`/`.obj`/`.stl` for 3D; `.vox` for active `VoxelVolume`; `.png`/`.gif` for active `PixelCanvas` ONLY).
-6. Live GUI viewport only: frame subjects smoothly with `camera_get`, `camera_set_pose`, `camera_list_bookmarks`, `camera_apply_bookmark`, `camera_focus`, `camera_look_at`, `camera_zoom`, `camera_orbit`, `camera_pan`, `camera_preset`, `camera_reset` (pass `camera: \"viewport\" | \"scene\"`), and `viewport_set_preview`.";
+6. Live GUI viewport only: frame subjects smoothly with `camera_get`, `camera_set_pose`, `camera_list_bookmarks`, `camera_apply_bookmark`, `camera_focus`, `camera_look_at`, `camera_zoom`, `camera_orbit`, `camera_pan`, `camera_preset`, `camera_reset` (pass `camera: \"viewport\" | \"scene\"`), and `viewport_set_preview`.
+7. Sandboxed MCP Workspaces (optional): when the user provides an opaque `workspace_id`, pass it via the `X-Tessel-Workspace-Id` HTTP header (making body `workspace_id` optional) or in tool arguments. Valid workspaces redirect `project_save`/`project_export` into the workspace root and unlock `workspace_verify`, `workspace_mkdir`, `workspace_move_file`, `workspace_list_files`, and `workspace_load_to_gui` (GUI tab scoped exclusively to that workspace). Without a `workspace_id`, default `exports/` mode applies and workspace organize/load tools return `WORKSPACE_REQUIRED`.";
 
-/// Optional dispatch configuration for MCP message handling (preview PNG & mode-scoped toolsets).
+/// Optional dispatch configuration for MCP message handling (preview PNG, mode-scoped toolsets, and workspaces).
 #[derive(Debug, Default)]
 pub struct McpDispatchOptions<'a> {
     pub preview_png: Option<&'a [u8]>,
     pub tool_modes: &'a [ToolMode],
+    pub workspaces: &'a [WorkspaceEntry],
+    pub header_workspace_id: Option<&'a str>,
+    pub is_background_tab: bool,
+}
+
+/// Emits a rate-limited `tracing::warn!` on workspace authentication/authorization failures
+/// without ever logging raw workspace tokens (`OBS-01`).
+pub fn log_workspace_auth_failure(err: &crate::error::AiError) {
+    let key: &'static str = match err {
+        crate::error::AiError::WorkspaceNotFound => "workspace_not_found",
+        crate::error::AiError::WorkspaceMismatch => "workspace_mismatch",
+        crate::error::AiError::WorkspaceRequired => "workspace_required",
+        _ => return,
+    };
+    static AUTH_LIMITER: OnceLock<crate::observability::LogRateLimiter> = OnceLock::new();
+    let limiter = AUTH_LIMITER
+        .get_or_init(|| crate::observability::LogRateLimiter::new(Duration::from_secs(60), 10));
+    if let crate::observability::LogDecision::Emit { suppressed } = limiter.check(key) {
+        tracing::warn!(
+            reason = key,
+            suppressed,
+            "MCP workspace authorization rejected"
+        );
+    }
 }
 
 /// Validates that `tool_name` is permitted under the active `tool_modes` filter (`B2`).
@@ -92,6 +125,9 @@ pub fn dispatch_mcp_message_with_preview(
         McpDispatchOptions {
             preview_png,
             tool_modes: &[],
+            workspaces: &[],
+            header_workspace_id: None,
+            is_background_tab: false,
         },
     )
 }
@@ -113,26 +149,62 @@ pub fn dispatch_mcp_message_with_options(
         return None;
     }
 
+    let resolved_workspace = if method != "tools/call" {
+        match extract_body_workspace_id(request).and_then(|body_ws| {
+            resolve_workspace(
+                options.header_workspace_id,
+                body_ws.as_deref(),
+                options.workspaces,
+            )
+        }) {
+            Ok(ws) => ws,
+            Err(err) => {
+                log_workspace_auth_failure(&err);
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id.unwrap_or(Value::Null),
+                    "error": {
+                        "code": -32002,
+                        "message": err.to_string(),
+                        "data": err.to_structured_json()
+                    }
+                }));
+            }
+        }
+    } else {
+        None
+    };
+
     let result = match method {
-        "initialize" => Ok(json!({
-            "protocolVersion": "2024-11-05",
-            "capabilities": {
-                "tools": { "listChanged": false },
-                "resources": {},
-                "prompts": {}
-            },
-            "serverInfo": {
-                "name": "tessel-mcp",
-                "version": env!("CARGO_PKG_VERSION")
-            },
-            "export_dir": canonical_export_dir_string(allowed_export_dir),
-            "active_tool_modes": if options.tool_modes.is_empty() {
-                ToolMode::ALL.iter().map(|m| m.as_str()).collect::<Vec<_>>()
-            } else {
-                options.tool_modes.iter().map(|m| m.as_str()).collect::<Vec<_>>()
-            },
-            "instructions": MCP_SERVER_INSTRUCTIONS
-        })),
+        "initialize" => {
+            let mut init_obj = json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": {
+                    "tools": { "listChanged": false },
+                    "resources": {},
+                    "prompts": {}
+                },
+                "serverInfo": {
+                    "name": "tessel-mcp",
+                    "version": env!("CARGO_PKG_VERSION")
+                },
+                "export_dir": if resolved_workspace.is_some() {
+                    ".".to_string()
+                } else {
+                    canonical_export_dir_string(allowed_export_dir)
+                },
+                "active_tool_modes": if options.tool_modes.is_empty() {
+                    ToolMode::ALL.iter().map(|m| m.as_str()).collect::<Vec<_>>()
+                } else {
+                    options.tool_modes.iter().map(|m| m.as_str()).collect::<Vec<_>>()
+                },
+                "instructions": MCP_SERVER_INSTRUCTIONS
+            });
+            if let Some(ws) = resolved_workspace {
+                init_obj["workspace_name"] = json!(ws.name);
+            }
+            Ok(init_obj)
+        }
         "tools/list" => {
             let requested_modes: Result<Option<Vec<ToolMode>>, (i64, String)> = match params
                 .get("modes")
@@ -193,6 +265,26 @@ pub fn dispatch_mcp_message_with_options(
         }
         "tools/call" => {
             let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let active_workspace = match extract_body_workspace_id(request).and_then(|body_ws| {
+                resolve_workspace(
+                    options.header_workspace_id,
+                    body_ws.as_deref(),
+                    options.workspaces,
+                )
+            }) {
+                Ok(ws) => ws,
+                Err(err) => {
+                    log_workspace_auth_failure(&err);
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap_or(Value::Null),
+                        "result": {
+                            "content": [{ "type": "text", "text": err.to_structured_json().to_string() }],
+                            "isError": true
+                        }
+                    }));
+                }
+            };
             if let Err(err) = check_tool_mode_allowed(tool_name, options.tool_modes) {
                 return Some(json!({
                     "jsonrpc": "2.0",
@@ -214,20 +306,22 @@ pub fn dispatch_mcp_message_with_options(
                     }));
                 }
             };
+            let safe_tool = crate::observability::sanitize_log_label(tool_name, 64);
             let started = std::time::Instant::now();
-            match execute_tool_call_with_modes(
+            match execute_tool_call_with_context(
                 tool_name,
                 &args,
                 scene,
                 history,
                 allowed_export_dir,
                 options.tool_modes,
+                active_workspace,
             ) {
                 Ok(val) => {
                     let elapsed_ms = started.elapsed().as_millis() as u64;
                     if elapsed_ms >= 100 {
                         tracing::info!(
-                            tool = tool_name,
+                            tool = %safe_tool,
                             elapsed_ms,
                             slow = true,
                             is_error = false,
@@ -235,7 +329,7 @@ pub fn dispatch_mcp_message_with_options(
                         );
                     } else {
                         tracing::debug!(
-                            tool = tool_name,
+                            tool = %safe_tool,
                             elapsed_ms,
                             is_error = false,
                             "MCP tool call succeeded"
@@ -247,9 +341,10 @@ pub fn dispatch_mcp_message_with_options(
                     }))
                 }
                 Err(err) => {
+                    log_workspace_auth_failure(&err);
                     let safe_err = crate::observability::redact_sensitive_text(&err.to_string());
                     tracing::warn!(
-                        tool = tool_name,
+                        tool = %safe_tool,
                         elapsed_ms = started.elapsed().as_millis() as u64,
                         error = %safe_err,
                         "MCP tool call failed"
@@ -312,7 +407,12 @@ pub fn dispatch_mcp_message_with_options(
                     })),
                     None => Err((
                         -32603,
-                        "viewport preview is only available when the Tessel GUI is running".into(),
+                        if options.is_background_tab {
+                            "viewport preview is only available for the active GUI tab; use viewport_screenshot for background workspace tabs".into()
+                        } else {
+                            "viewport preview is only available when the Tessel GUI is running"
+                                .into()
+                        },
                     )),
                 },
                 "tessel://recipes/scene_batch" => Ok(json!({
@@ -526,7 +626,10 @@ pub struct McpServer {
     pub history: HistoryStack,
     pub allowed_export_dir: PathBuf,
     pub tool_modes: Vec<ToolMode>,
+    pub workspaces: Vec<WorkspaceEntry>,
     pub chunk_store: ScreenshotChunkStore,
+    workspace_sessions: BTreeMap<String, (SceneState, HistoryStack)>,
+    workspace_loader: Option<Box<dyn Fn() -> Vec<WorkspaceEntry> + Send>>,
     headless: Option<crate::headless::HeadlessRenderer>,
 }
 
@@ -536,19 +639,96 @@ impl McpServer {
     }
 
     pub fn with_tool_modes(allowed_export_dir: PathBuf, tool_modes: Vec<ToolMode>) -> Self {
+        Self::with_tool_modes_and_workspaces(allowed_export_dir, tool_modes, Vec::new())
+    }
+
+    pub fn with_tool_modes_and_workspaces(
+        allowed_export_dir: PathBuf,
+        tool_modes: Vec<ToolMode>,
+        workspaces: Vec<WorkspaceEntry>,
+    ) -> Self {
         Self {
             scene: SceneState::new(),
             history: HistoryStack::new(),
             allowed_export_dir,
             tool_modes,
+            workspaces,
             chunk_store: ScreenshotChunkStore::new(),
+            workspace_sessions: BTreeMap::new(),
+            workspace_loader: None,
             headless: None,
         }
     }
 
+    /// Registers a callback invoked before each request to reload authorized workspaces from disk
+    /// so workspace additions/revocations made in the GUI take effect live (`F-12`).
+    pub fn with_workspace_loader(
+        mut self,
+        loader: impl Fn() -> Vec<WorkspaceEntry> + Send + 'static,
+    ) -> Self {
+        self.workspace_loader = Some(Box::new(loader));
+        self
+    }
+
+    fn refresh_workspaces(&mut self) {
+        let Some(ref loader) = self.workspace_loader else {
+            return;
+        };
+        let fresh = loader();
+        let active_ids: std::collections::BTreeSet<&str> =
+            fresh.iter().map(|w| w.id.as_str()).collect();
+        let removed: Vec<String> = self
+            .workspace_sessions
+            .keys()
+            .filter(|id| !active_ids.contains(id.as_str()))
+            .cloned()
+            .collect();
+        for id in removed {
+            self.workspace_sessions.remove(&id);
+            self.chunk_store.purge_owner(&id);
+        }
+        self.workspaces = fresh;
+    }
+
     /// Processes a single JSON-RPC 2.0 request and returns an optional response (`None` for notifications).
     pub fn handle_message(&mut self, request: &Value) -> Option<Value> {
-        if request.get("method").and_then(Value::as_str) == Some("tools/call") {
+        let method = request.get("method").and_then(Value::as_str).unwrap_or("");
+        if method.starts_with("notifications/") {
+            return None;
+        }
+        self.refresh_workspaces();
+
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let active_workspace: Option<WorkspaceEntry> = match extract_body_workspace_id(request)
+            .and_then(|b| resolve_workspace(None, b.as_deref(), &self.workspaces))
+        {
+            Ok(ws) => ws.cloned(),
+            Err(err) => {
+                log_workspace_auth_failure(&err);
+                return if method == "tools/call" {
+                    Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": err.to_structured_json().to_string() }],
+                            "isError": true
+                        }
+                    }))
+                } else {
+                    Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32002,
+                            "message": err.to_string(),
+                            "data": err.to_structured_json()
+                        }
+                    }))
+                };
+            }
+        };
+
+        if method == "tools/call" {
             let name_opt = request
                 .get("params")
                 .and_then(|p| p.get("name"))
@@ -563,7 +743,6 @@ impl McpServer {
                         | "viewport_render_turntable_gif"
                 ) {
                     if let Err(err) = check_tool_mode_allowed(name, &self.tool_modes) {
-                        let id = request.get("id").cloned().unwrap_or(Value::Null);
                         return Some(json!({
                             "jsonrpc": "2.0",
                             "id": id,
@@ -573,35 +752,80 @@ impl McpServer {
                             }
                         }));
                     }
+                    let effective_dir = active_workspace
+                        .as_ref()
+                        .map(|ws| ws.root_dir.clone())
+                        .unwrap_or_else(|| self.allowed_export_dir.clone());
+                    let ws_ref = active_workspace.as_ref();
+                    match name {
+                        "viewport_screenshot" => {
+                            return Some(self.call_viewport_screenshot(request, ws_ref));
+                        }
+                        "viewport_screenshot_grid" => {
+                            return Some(self.call_viewport_screenshot_grid(request, ws_ref));
+                        }
+                        "viewport_render_bookmarks" => {
+                            return Some(self.call_viewport_render_bookmarks(
+                                request,
+                                &effective_dir,
+                                ws_ref,
+                            ));
+                        }
+                        "viewport_screenshot_read_chunk" => {
+                            return Some(self.call_viewport_screenshot_read_chunk(request, ws_ref));
+                        }
+                        "viewport_render_turntable_gif" => {
+                            return Some(self.call_viewport_turntable_gif(
+                                request,
+                                &effective_dir,
+                                ws_ref,
+                            ));
+                        }
+                        _ => {}
+                    }
                 }
-            }
-            match name_opt {
-                Some("viewport_screenshot") => return Some(self.call_viewport_screenshot(request)),
-                Some("viewport_screenshot_grid") => {
-                    return Some(self.call_viewport_screenshot_grid(request));
-                }
-                Some("viewport_render_bookmarks") => {
-                    return Some(self.call_viewport_render_bookmarks(request));
-                }
-                Some("viewport_screenshot_read_chunk") => {
-                    return Some(self.call_viewport_screenshot_read_chunk(request));
-                }
-                Some("viewport_render_turntable_gif") => {
-                    return Some(self.call_viewport_turntable_gif(request));
-                }
-                _ => {}
             }
         }
-        dispatch_mcp_message_with_options(
-            request,
-            &mut self.scene,
-            &mut self.history,
-            &self.allowed_export_dir,
-            McpDispatchOptions {
-                preview_png: None,
-                tool_modes: &self.tool_modes,
-            },
-        )
+        let options = McpDispatchOptions {
+            preview_png: None,
+            tool_modes: &self.tool_modes,
+            workspaces: &self.workspaces,
+            header_workspace_id: None,
+            is_background_tab: false,
+        };
+        if let Some(ws) = active_workspace.as_ref() {
+            let (ws_scene, ws_history) = self
+                .workspace_sessions
+                .entry(ws.id.clone())
+                .or_insert_with(|| (SceneState::new(), HistoryStack::new()));
+            dispatch_mcp_message_with_options(
+                request,
+                ws_scene,
+                ws_history,
+                &self.allowed_export_dir,
+                options,
+            )
+        } else {
+            dispatch_mcp_message_with_options(
+                request,
+                &mut self.scene,
+                &mut self.history,
+                &self.allowed_export_dir,
+                options,
+            )
+        }
+    }
+
+    fn scene_for_workspace(&mut self, active_workspace: Option<&WorkspaceEntry>) -> &SceneState {
+        if let Some(ws) = active_workspace {
+            let (scene, _) = self
+                .workspace_sessions
+                .entry(ws.id.clone())
+                .or_insert_with(|| (SceneState::new(), HistoryStack::new()));
+            scene
+        } else {
+            &self.scene
+        }
     }
 
     fn extract_tool_args(request: &Value) -> Result<Value, Value> {
@@ -637,63 +861,93 @@ impl McpServer {
 
     /// Renders the current scene offscreen (headless GPU) and returns the encoded image
     /// (PNG/JPEG/WebP, quality, render_scale, draft_mode, 0.5x fallback, or chunked job).
-    fn call_viewport_screenshot(&mut self, request: &Value) -> Value {
+    fn call_viewport_screenshot(
+        &mut self,
+        request: &Value,
+        active_workspace: Option<&WorkspaceEntry>,
+    ) -> Value {
         use crate::error::AiError;
         let id = request.get("id").cloned().unwrap_or(Value::Null);
         let args = match Self::extract_tool_args(request) {
             Ok(a) => a,
             Err(err_resp) => return err_resp,
         };
+        let owner_ws = active_workspace.map(|w| w.id.as_str());
+        let scene_snapshot = self.scene_for_workspace(active_workspace).clone();
         let result = (|| -> Result<Value, AiError> {
             // Validate arguments and bookmark resolution before initializing GPU.
             let parsed = crate::headless::parse_screenshot_args(&args)?;
-            let _ = crate::headless::resolve_screenshot_camera(&self.scene, &args, &parsed, None)?;
+            let _ =
+                crate::headless::resolve_screenshot_camera(&scene_snapshot, &args, &parsed, None)?;
             let renderer = match self.headless.as_mut() {
                 Some(r) => r,
                 None => self
                     .headless
                     .insert(crate::headless::HeadlessRenderer::new(640, 480)?),
             };
-            renderer.render_screenshot_content(&self.scene, &args, Some(&mut self.chunk_store))
+            renderer.render_screenshot_content_for_owner(
+                &scene_snapshot,
+                &args,
+                Some(&mut self.chunk_store),
+                owner_ws,
+            )
         })();
         Self::wrap_content_result(id, result)
     }
 
     /// Renders a 2×2 multi-angle contact sheet offscreen.
-    fn call_viewport_screenshot_grid(&mut self, request: &Value) -> Value {
+    fn call_viewport_screenshot_grid(
+        &mut self,
+        request: &Value,
+        active_workspace: Option<&WorkspaceEntry>,
+    ) -> Value {
         use crate::error::AiError;
         let id = request.get("id").cloned().unwrap_or(Value::Null);
         let args = match Self::extract_tool_args(request) {
             Ok(a) => a,
             Err(err_resp) => return err_resp,
         };
+        let owner_ws = active_workspace.map(|w| w.id.as_str());
+        let scene_snapshot = self.scene_for_workspace(active_workspace).clone();
         let result = (|| -> Result<Value, AiError> {
-            let _ = crate::headless::parse_screenshot_grid_args(&self.scene, &args)?;
+            let _ = crate::headless::parse_screenshot_grid_args(&scene_snapshot, &args)?;
             let renderer = match self.headless.as_mut() {
                 Some(r) => r,
                 None => self
                     .headless
                     .insert(crate::headless::HeadlessRenderer::new(640, 480)?),
             };
-            renderer.render_screenshot_grid_content(&self.scene, &args, Some(&mut self.chunk_store))
+            renderer.render_screenshot_grid_content_for_owner(
+                &scene_snapshot,
+                &args,
+                Some(&mut self.chunk_store),
+                owner_ws,
+            )
         })();
         Self::wrap_content_result(id, result)
     }
 
     /// Batch-renders saved camera bookmarks offscreen.
-    fn call_viewport_render_bookmarks(&mut self, request: &Value) -> Value {
+    fn call_viewport_render_bookmarks(
+        &mut self,
+        request: &Value,
+        export_dir: &std::path::Path,
+        active_workspace: Option<&WorkspaceEntry>,
+    ) -> Value {
         use crate::error::AiError;
         let id = request.get("id").cloned().unwrap_or(Value::Null);
         let args = match Self::extract_tool_args(request) {
             Ok(a) => a,
             Err(err_resp) => return err_resp,
         };
+        let scene_snapshot = self.scene_for_workspace(active_workspace).clone();
         let result = (|| -> Result<Value, AiError> {
             // Validate all bookmark args and pre-resolve export paths before touching any GPU.
-            let _ = crate::headless::parse_render_bookmarks_args(
-                &self.scene,
-                &self.allowed_export_dir,
+            let _ = crate::headless::parse_render_bookmarks_args_in_sandbox(
+                &scene_snapshot,
+                export_dir,
                 &args,
+                active_workspace.is_some(),
             )?;
             let renderer = match self.headless.as_mut() {
                 Some(r) => r,
@@ -701,19 +955,32 @@ impl McpServer {
                     .headless
                     .insert(crate::headless::HeadlessRenderer::new(512, 384)?),
             };
-            renderer.render_bookmarks_content(&self.scene, &self.allowed_export_dir, &args)
+            renderer.render_bookmarks_content_in_sandbox(
+                &scene_snapshot,
+                export_dir,
+                &args,
+                active_workspace,
+            )
         })();
         Self::wrap_content_result(id, result)
     }
 
     /// Reads one base64 chunk of a chunked screenshot job (no GPU needed).
-    fn call_viewport_screenshot_read_chunk(&mut self, request: &Value) -> Value {
+    fn call_viewport_screenshot_read_chunk(
+        &mut self,
+        request: &Value,
+        active_workspace: Option<&WorkspaceEntry>,
+    ) -> Value {
         let id = request.get("id").cloned().unwrap_or(Value::Null);
         let args = match Self::extract_tool_args(request) {
             Ok(a) => a,
             Err(err_resp) => return err_resp,
         };
-        match self.chunk_store.execute_read_chunk(&args) {
+        let owner_ws = active_workspace.map(|w| w.id.as_str());
+        match self
+            .chunk_store
+            .execute_read_chunk_for_owner(&args, owner_ws)
+        {
             Ok(val) => json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -733,23 +1000,26 @@ impl McpServer {
         }
     }
 
-    /// Renders a 360-degree animated turntable GIF offscreen and saves it inside `allowed_export_dir`.
-    fn call_viewport_turntable_gif(&mut self, request: &Value) -> Value {
+    /// Renders a 360-degree animated turntable GIF offscreen and saves it inside `export_dir`.
+    fn call_viewport_turntable_gif(
+        &mut self,
+        request: &Value,
+        export_dir: &std::path::Path,
+        active_workspace: Option<&WorkspaceEntry>,
+    ) -> Value {
         use crate::error::AiError;
         let id = request.get("id").cloned().unwrap_or(Value::Null);
-        let args = match request.get("params").and_then(|p| p.get("arguments")) {
-            None | Some(Value::Null) => json!({}),
-            Some(v) if v.is_object() => v.clone(),
-            Some(_) => {
-                return json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32602, "message": "'arguments' must be a JSON object" }
-                });
-            }
+        let args = match Self::extract_tool_args(request) {
+            Ok(a) => a,
+            Err(err_resp) => return err_resp,
         };
+        let scene_snapshot = self.scene_for_workspace(active_workspace).clone();
         let result = (|| -> Result<Value, AiError> {
-            let parsed = crate::headless::parse_turntable_args(&self.allowed_export_dir, &args)?;
+            let parsed = crate::headless::parse_turntable_args_in_sandbox(
+                export_dir,
+                &args,
+                active_workspace,
+            )?;
             if self.headless.is_none() {
                 self.headless = Some(crate::headless::HeadlessRenderer::new(320, 320)?);
             }
@@ -758,7 +1028,7 @@ impl McpServer {
                     "headless renderer unavailable".into(),
                 ));
             };
-            renderer.render_turntable_gif(&self.scene, &parsed)
+            renderer.render_turntable_gif(&scene_snapshot, &parsed)
         })();
         match result {
             Ok(val) => json!({

@@ -134,10 +134,21 @@ fn direct_ai_e2e_openai_tool_calls_execute_and_undo_on_scene() {
         .contains("authorization: bearer sk-e2e-test-key"));
     let sent_body: Value = serde_json::from_str(&req.body).expect("valid JSON request body");
     assert_eq!(sent_body["model"], "gpt-4o-mini");
-    assert_eq!(
-        sent_body["tools"].as_array().unwrap().len(),
-        tessel_ai::tool_definitions().len()
-    );
+    let expected_direct_tools = tessel_ai::tool_definitions()
+        .into_iter()
+        .filter(|t| {
+            !t.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n.starts_with("workspace_"))
+        })
+        .count();
+    let sent_tools = sent_body["tools"].as_array().unwrap();
+    assert_eq!(sent_tools.len(), expected_direct_tools);
+    assert!(sent_tools.iter().all(|t| {
+        !t["function"]["name"]
+            .as_str()
+            .is_some_and(|n| n.starts_with("workspace_"))
+    }));
 
     assert_eq!(resp.tool_calls.len(), 2);
     for call in &resp.tool_calls {

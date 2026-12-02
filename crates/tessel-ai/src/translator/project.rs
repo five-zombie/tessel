@@ -1,24 +1,33 @@
-#![allow(unused_imports, unused_variables)]
-
 use std::path::Path;
 
 use serde_json::{json, Value};
-use tessel_core::voxel::ops as voxel_ops;
-use tessel_core::{
-    apply_primitive_anchor, bake_mesh_maps, generate_smart_material_texture, AppMode, BakeMapKind,
-    BakeParams, BoneId, Command, FrameIndex, HistoryStack, Keyframe, LayerId, NodeId, PaletteEntry,
-    PaletteIndex, PixelCoord, PixelEdit, PrimitiveAnchor, PrimitiveKind, Rgba8, SceneState,
-    SmartMaterialParams, VoxelCoord,
-};
+use tessel_core::{AppMode, Command, HistoryStack, SceneState};
 use tessel_io::{
-    export_mesh_texture_png_bytes, export_scene_to_dir, export_sprite_sheet_bytes,
-    import_mesh_from_path, import_mesh_texture_from_path, load_tessel_project,
-    resolve_safe_export_path, save_tessel_project_atomic, ExportFormat, ExportPreset,
+    encode_tessel_project, export_scene_to_dir_in_sandbox, load_tessel_project,
+    resolve_sandbox_file_path, resolve_workspace_path, write_sandbox_bytes_atomic, ExportFormat,
+    ExportPreset, WorkspaceEntry,
 };
 
-use super::helpers::*;
-use super::{execute_tool_call, palette_summary_json, scene_summary_json};
+use super::helpers::parse_opt_str;
 use crate::error::AiError;
+use crate::mcp::workspace::rel_display;
+
+fn parse_required_filename(args: &Value) -> Result<&str, AiError> {
+    match args.get("filename") {
+        None | Some(Value::Null) => Err(AiError::InvalidArguments("missing 'filename'".into())),
+        Some(Value::String(s)) => Ok(s.as_str()),
+        Some(_) => Err(AiError::InvalidArguments(
+            "'filename' must be a string".into(),
+        )),
+    }
+}
+
+fn display_sandbox_path(target: &Path, active_workspace: Option<&WorkspaceEntry>) -> String {
+    match active_workspace {
+        Some(ws) => rel_display(&ws.root_dir, target),
+        None => target.display().to_string(),
+    }
+}
 
 pub(super) fn execute(
     name: &str,
@@ -26,7 +35,9 @@ pub(super) fn execute(
     scene: &mut SceneState,
     history: &mut HistoryStack,
     allowed_export_dir: &Path,
+    active_workspace: Option<&WorkspaceEntry>,
 ) -> Result<Value, AiError> {
+    let is_ws = active_workspace.is_some();
     match name {
         "project_new" => {
             let mode = match args.get("mode") {
@@ -61,28 +72,19 @@ pub(super) fn execute(
             }))
         }
         "project_save" => {
-            let filename = args
-                .get("filename")
-                .and_then(Value::as_str)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'filename'".into()))?;
-            let target = resolve_safe_export_path(allowed_export_dir, filename)?;
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(tessel_io::IoError::from)?;
-            }
-            save_tessel_project_atomic(&target, scene)?;
-            let size = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+            let filename = parse_required_filename(args)?;
+            let target = resolve_sandbox_file_path(allowed_export_dir, filename, is_ws)?;
+            let bytes = encode_tessel_project(scene)?;
+            write_sandbox_bytes_atomic(allowed_export_dir, &target, &bytes, is_ws)?;
             Ok(json!({
                 "ok": true,
-                "output_path": target.display().to_string(),
-                "file_size_bytes": size
+                "output_path": display_sandbox_path(&target, active_workspace),
+                "file_size_bytes": bytes.len()
             }))
         }
         "project_open" => {
-            let filename = args
-                .get("filename")
-                .and_then(Value::as_str)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'filename'".into()))?;
-            let target = resolve_safe_export_path(allowed_export_dir, filename)?;
+            let filename = parse_required_filename(args)?;
+            let target = resolve_sandbox_file_path(allowed_export_dir, filename, is_ws)?;
             let mut loaded = load_tessel_project(&target)?;
             loaded.mark_modified();
             let node_count = loaded.nodes.len();
@@ -92,16 +94,13 @@ pub(super) fn execute(
             history.record_diff_snapshot(scene);
             Ok(json!({
                 "ok": true,
-                "path": target.display().to_string(),
+                "path": display_sandbox_path(&target, active_workspace),
                 "node_count": node_count,
                 "has_character_rig": has_rig
             }))
         }
         "project_export" => {
-            let filename = args
-                .get("filename")
-                .and_then(Value::as_str)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'filename'".into()))?;
+            let filename = parse_required_filename(args)?;
             let format: ExportFormat = serde_json::from_value(
                 args.get("format")
                     .cloned()
@@ -190,13 +189,18 @@ pub(super) fn execute(
                     loop_count: gif_loop_count,
                 },
             };
-            let report = tessel_io::export_scene_to_dir_with_options(
+            let mut report = export_scene_to_dir_in_sandbox(
                 scene,
                 allowed_export_dir,
                 filename,
                 format,
                 opts,
+                is_ws,
             )?;
+            if let Some(ws) = active_workspace {
+                report.output_path =
+                    rel_display(&ws.root_dir, std::path::Path::new(&report.output_path));
+            }
             Ok(serde_json::to_value(report)?)
         }
         "project_checkpoint" => {
@@ -306,17 +310,17 @@ pub(super) fn execute(
             } else {
                 format!("prefabs/{trimmed}{}", tessel_io::PREFAB_FILE_SUFFIX)
             };
-            let target = resolve_safe_export_path(allowed_export_dir, &rel)?;
+            let target = resolve_sandbox_file_path(allowed_export_dir, &rel, is_ws)?;
             let prefab = tessel_io::extract_prefab_from_scene(scene, node_id, trimmed)
                 .map_err(|e| AiError::InvalidArguments(e.to_string()))?;
             let node_count = prefab.nodes.len();
             let palette_count = prefab.palette_entries.len();
-            tessel_io::save_prefab_atomic(&target, &prefab)
-                .map_err(|e| AiError::InvalidArguments(e.to_string()))?;
+            let bytes = tessel_io::encode_prefab_json(&prefab)?;
+            write_sandbox_bytes_atomic(allowed_export_dir, &target, &bytes, is_ws)?;
             Ok(json!({
                 "ok": true,
                 "name": prefab.name,
-                "path": target.display().to_string(),
+                "path": display_sandbox_path(&target, active_workspace),
                 "node_count": node_count,
                 "palette_count": palette_count
             }))
@@ -342,7 +346,7 @@ pub(super) fn execute(
             } else {
                 format!("prefabs/{trimmed}{}", tessel_io::PREFAB_FILE_SUFFIX)
             };
-            let target = resolve_safe_export_path(allowed_export_dir, &rel)?;
+            let target = resolve_sandbox_file_path(allowed_export_dir, &rel, is_ws)?;
             let prefab = tessel_io::load_prefab(&target)
                 .map_err(|e| AiError::InvalidArguments(e.to_string()))?;
             let overwrite_palette = args
@@ -433,9 +437,17 @@ pub(super) fn execute(
             }))
         }
         "project_prefab_list" => {
-            let prefabs_dir = allowed_export_dir.join("prefabs");
-            let files = tessel_io::list_prefabs_in_dir(&prefabs_dir)
-                .map_err(|e| AiError::InvalidArguments(e.to_string()))?;
+            let prefabs_dir = if let Some(ws) = active_workspace {
+                resolve_workspace_path(&ws.root_dir, "prefabs")?
+            } else {
+                allowed_export_dir.join("prefabs")
+            };
+            let files = tessel_io::list_prefabs_in_dir(&prefabs_dir).map_err(|e| match e {
+                tessel_io::IoError::ExportPathDenied(msg) if is_ws => {
+                    AiError::Io(tessel_io::IoError::WorkspaceAccessDenied(msg))
+                }
+                other => AiError::Io(other),
+            })?;
             let names: Vec<String> = files
                 .iter()
                 .map(|f| {

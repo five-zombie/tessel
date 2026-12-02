@@ -8,10 +8,10 @@
 - `LogRateLimiter.check_at` (method, line 41) calls 0 linked, 13 skipped (local-receiver 13)
 - `LogRateLimiter.check` (method, line 75) calls 1 linked, 1 skipped (external-callee 1)
 - `redact_header_value` (function, line 81) calls 1 linked, 3 skipped (local-receiver 3)
-- `redact_sensitive_text` (function, line 94) calls 8 linked, 0 skipped
-- `redact_header_inline` (function, line 106) calls 0 linked, 16 skipped (local-receiver 16)
-- `redact_query_param` (function, line 135) calls 0 linked, 17 skipped (local-receiver 17)
-- `is_token_char` (function, line 169) calls 0 linked, 1 skipped (local-receiver 1)
-- `redact_prefixed_tokens` (function, line 173) calls 1 linked, 18 skipped (local-receiver 18)
-- `redacts_headers_tokens_and_query_keys` (function, line 222) calls 1 linked, 0 skipped
-- `rate_limiter_suppresses_storms_and_reports_count_on_next_window` (function, line 245) calls 1 linked, 3 skipped (external-callee 3)
+- `redact_sensitive_text` (function, line 99) calls 10 linked, 0 skipped
+- `redact_header_inline` (function, line 113) calls 0 linked, 16 skipped (local-receiver 16)
+- `redact_query_param` (function, line 142) calls 0 linked, 17 skipped (local-receiver 17)
+- `is_token_char` (function, line 176) calls 0 linked, 1 skipped (local-receiver 1)
+- `redact_prefixed_tokens` (function, line 180) calls 1 linked, 18 skipped (local-receiver 18)
+- `redacts_headers_tokens_and_query_keys` (function, line 229) calls 1 linked, 0 skipped
+- `rate_limiter_suppresses_storms_and_reports_count_on_next_window` (function, line 257) calls 1 linked, 3 skipped (external-callee 3)

@@ -17,7 +17,7 @@
   - `plan-model-routing-rule.md`: Executable rule penentuan model (`Neon` vs `Hydrogen`) dan schema attachment untuk dokumen plan.
 - **`roadmap/`** — Rencana implementasi bertahap:
   - `plan.md`: Rencana eksekusi milestone Phase 0–7 (v1.0 Foundation).
-  - `tini-plan.md`: Status baseline workspace terkini (`v5.9`, 201 MCP tools, `v1.0`–`v5.9` + Post-v5.3 Phase A–C + Post-v5.4 Phase F–I + Post-v5.9 Phase J–R + Dynamic Settings Parity `S1–S5` + Completed Sub-Phases **B1, B3a, C2a, C3b, D1a, D3a: DONE**).
+  - `tini-plan.md`: Status baseline workspace terkini (`v5.9`, 206 MCP tools / 201 Direct AI, `v1.0`–`v5.9` + Post-v5.3 Phase A–C + Post-v5.4 Phase F–I + Post-v5.9 Phase J–R + Dynamic Settings Parity `S1–S5` + Completed Sub-Phases **B1, B3a, C2a, C3b, D1a, D3a: DONE** + **Phase W (`W1–W4`): DONE**, 428/428 tests passing).
   - `post-v5-3-roadmap-plan.md`: Roadmap terpadu pasca-`v5.3` (`DONE`).
   - `post-v5-4-hardening-and-stabilization-plan.md`: Roadmap pasca-`v5.4` (`DONE`).
   - `post-v5-9-audit-and-polish-plan.md`: Roadmap pasca-`v5.9` (`DONE`).
@@ -28,7 +28,7 @@
   - `post-v5-9-dynamic-settings-and-gui-mcp-parity-plan.md`: Roadmap pasca-`v5.9` (`DONE`).
   - `external-tester-audit-plan.md`: Roadmap & Plan **External Tester Audit** (`DONE` — T1–T4 selesai, 405/405 tests passing, 9/9 `verify_t3.py` passing, merujuk ke `roasted/phases-t4-a2-a3-b1-b2-audit_v1.md`).
   - `post-v5-9-external-feedback-plan.md`: Indeks **External Feedback (`1.txt`–`9.txt`)** (`DONE` — `A1–A4, B1, B2: DONE`; `B3–D3` dipecah ke 12 tini-plan).
-  - `post-v5-9-mcp-workspaces-plan.md`: Roadmap & Plan **MCP Workspaces** (`PARTIAL` — `W1, W3a: DONE; W2, W3b, W4: PENDING`).
+  - `post-v5-9-mcp-workspaces-plan.md`: Roadmap & Plan **MCP Workspaces** (`DONE` — `W1–W4` selesai & diaudit di `roasted/phase-w-mcp-workspaces-audit_v1.md`, 428/428 tests passing).
   - `post-v5-9-viewport-background-options-plan.md`: Roadmap & Plan **Viewport Background Options** (`PARTIAL` — `B1: DONE; B2–B4: PENDING`).
   - `post-v5-9-camera-walk-tool-plan.md`: Roadmap & Plan **Camera Walk Tool** (`DONE`).
   - **Tini-Plans Pecahan External Feedback**:
@@ -45,6 +45,6 @@
     - `post-v5-9-auto-unwrap-gi-bake-and-polyguard-plan.md` (`D2c–D2d: PENDING`)
     - `post-v5-9-glb-handoff-lods-atlas-and-prefabs-plan.md` (`D3a: DONE; D3b: PENDING`)
 - **`futures/`** — Milestone pasca-v1.0 (`v1.1`–`v5.9` selesai).
-- **`roasted/`** — Artefak audit teknis, evaluasi studio, penutupan gap MCP, termasuk laporan audit komprehensif terbaru [`roasted/phases-t4-a2-a3-b1-b2-audit_v1.md`](./roasted/phases-t4-a2-a3-b1-b2-audit_v1.md) dan [`roasted/phases-b1-b3a-c2a-c3b-d1a-d3a-audit_v1.md`](./roasted/phases-b1-b3a-c2a-c3b-d1a-d3a-audit_v1.md).
+- **`roasted/`** — Artefak audit teknis, evaluasi studio, penutupan gap MCP, termasuk laporan audit komprehensif terbaru [`roasted/phase-w-mcp-workspaces-audit_v1.md`](./roasted/phase-w-mcp-workspaces-audit_v1.md), [`roasted/phases-t4-a2-a3-b1-b2-audit_v1.md`](./roasted/phases-t4-a2-a3-b1-b2-audit_v1.md), dan [`roasted/phases-b1-b3a-c2a-c3b-d1a-d3a-audit_v1.md`](./roasted/phases-b1-b3a-c2a-c3b-d1a-d3a-audit_v1.md).
 - **`features/`** — Spesifikasi detail & rencana implementasi per domain fitur.
 - **`design/`** — Design system & referensi visual UI (**Tactile Precision Studio**).

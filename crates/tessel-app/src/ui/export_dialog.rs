@@ -119,6 +119,8 @@ pub fn build_turntable_args(
     Ok(TurntableArgs {
         allowed_export_dir: state.output_dir.clone(),
         target_path,
+        is_workspace: false,
+        workspace_root: None,
         width: size,
         height: size,
         frames: state.turntable_frames.clamp(4, 36),

@@ -120,7 +120,9 @@
       "order": 6,
       "meta": "Laporan audit, gap analysis, dan evaluasi arsitektur",
       "docs": {
-        "external-tester-audit_v1.md": { "title": "External Tester Audit v1 (T1–T3)", "order": 1 },
+        "phase-w-mcp-workspaces-audit_v1.md": { "title": "Phase W Audit: Sandboxed MCP Workspaces & Multi-Tab GUI v1", "order": 1 },
+        "full-workspace-audit_v5.md": { "title": "Full Workspace Audit v5 (Calibrated)", "order": 1 },
+        "external-tester-audit_v1.md": { "title": "External Tester Audit v1 (T1–T3)", "order": 2 },
         "external-feedback-a1-a4_v1.md": { "title": "External Feedback A1 & A4 Audit v1", "order": 1 },
         "phases-t4-a2-a3-b1-b2-audit_v1.md": { "title": "Phases T4, A2, A3, B1, B2 Audit & Verification Report v1", "order": 1 },
         "raw-workspace-audit_v1.md": { "title": "Raw Workspace Audit v1", "order": 1 },

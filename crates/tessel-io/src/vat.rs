@@ -1,4 +1,3 @@
-use std::fs;
 use std::io::Cursor;
 use std::path::Path;
 
@@ -7,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use tessel_core::{bake_vertex_animation_texture, SceneState, VatBakeParams, VatMetadata};
 
 use crate::error::IoError;
-use crate::resolve_safe_export_path;
+use crate::{resolve_sandbox_file_path, write_sandbox_bytes_atomic};
 
 /// Report returned after baking and exporting a Vertex Animation Texture (VAT) bundle.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,21 +33,36 @@ pub fn export_vat_bundle(
     allowed_dir: &Path,
     stem: &str,
 ) -> Result<VatExportReport, IoError> {
+    export_vat_bundle_in_sandbox(scene, params, allowed_dir, stem, false)
+}
+
+/// Bakes and atomically writes a VAT bundle strictly inside `root_dir`, mapping path escapes
+/// to `IoError::WorkspaceAccessDenied` when `is_workspace` is `true`.
+pub fn export_vat_bundle_in_sandbox(
+    scene: &SceneState,
+    params: &VatBakeParams,
+    root_dir: &Path,
+    stem: &str,
+    is_workspace: bool,
+) -> Result<VatExportReport, IoError> {
     let clean_stem = stem
         .trim()
         .trim_end_matches(".png")
         .trim_end_matches(".json");
     if clean_stem.is_empty() {
-        return Err(IoError::ExportPathDenied("empty VAT stem".into()));
+        return Err(if is_workspace {
+            IoError::WorkspaceAccessDenied("empty VAT stem".into())
+        } else {
+            IoError::ExportPathDenied("empty VAT stem".into())
+        });
     }
 
-    let pos_path = resolve_safe_export_path(allowed_dir, &format!("{clean_stem}_vat_pos.png"))?;
-    let nrm_path = resolve_safe_export_path(allowed_dir, &format!("{clean_stem}_vat_nrm.png"))?;
-    let meta_path = resolve_safe_export_path(allowed_dir, &format!("{clean_stem}_vat.json"))?;
-
-    if let Some(parent) = pos_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let pos_path =
+        resolve_sandbox_file_path(root_dir, &format!("{clean_stem}_vat_pos.png"), is_workspace)?;
+    let nrm_path =
+        resolve_sandbox_file_path(root_dir, &format!("{clean_stem}_vat_nrm.png"), is_workspace)?;
+    let meta_path =
+        resolve_sandbox_file_path(root_dir, &format!("{clean_stem}_vat.json"), is_workspace)?;
 
     let baked = bake_vertex_animation_texture(scene, params)
         .map_err(|e| IoError::InvalidFormat(e.to_string()))?;
@@ -64,9 +78,9 @@ pub fn export_vat_bundle(
     )?;
     let meta_json = serde_json::to_string_pretty(&baked.metadata)?;
 
-    fs::write(&pos_path, pos_png)?;
-    fs::write(&nrm_path, nrm_png)?;
-    fs::write(&meta_path, meta_json)?;
+    write_sandbox_bytes_atomic(root_dir, &pos_path, &pos_png, is_workspace)?;
+    write_sandbox_bytes_atomic(root_dir, &nrm_path, &nrm_png, is_workspace)?;
+    write_sandbox_bytes_atomic(root_dir, &meta_path, meta_json.as_bytes(), is_workspace)?;
 
     Ok(VatExportReport {
         position_png_path: pos_path.display().to_string(),
@@ -78,6 +92,8 @@ pub fn export_vat_bundle(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use tessel_core::{Command, PaletteIndex, PrimitiveKind};
 

@@ -1,6 +1,6 @@
 # Post-v5.9 MCP Workspaces, GUI Multi-Tab & Sandboxed Organize Plan
 
-**Status:** `PARTIAL` (`W1, W3a: DONE`; `W2, W3b, W4: PENDING`)
+**Status:** `DONE` (`W1, W2, W3a, W3b, W4: DONE` — diaudit penuh di [`roasted/phase-w-mcp-workspaces-audit_v1.md`](../roasted/phase-w-mcp-workspaces-audit_v1.md), 30/30 temuan diselesaikan)
 
 ## Model Routing
 
@@ -41,10 +41,10 @@ Menambahkan sistem **MCP Workspaces** agar user dapat memberikan akses folder te
 | Fase | Ruang Lingkup Utama | Crates | Contract Change | `required_model` | `effort` |
 | :--- | :--- | :---: | :---: | :---: | :---: |
 | **W1** | Workspace Registry (`settings.json`) & Path Sandbox (`canonicalize` + anti-escape) | 1 (`io`) | `false` | **`hydrogen`** | **`medium`** (`DONE`) |
-| **W2** | MCP `workspace_id` Header/Body Resolver, `workspace_verify`, Organize Tools & Default Guard | 2 (`io`, `ai`) | `true` | **`neon`** | **`high`** |
+| **W2** | MCP `workspace_id` Header/Body Resolver, `workspace_verify`, Organize Tools & Default Guard | 2 (`io`, `ai`) | `true` | **`neon`** | **`high`** (`DONE`) |
 | **W3a** | GUI Workspace Manager (`rfd` folder picker, opaque `workspace_id`, Copy ID, maks 3 workspace aktif) | 1 (`app`) | `false` | **`hydrogen`** | **`low`** (`DONE`) |
-| **W3b** | VS Code-Style Multi-Tab `TabSession` Refactor (`tessel-app`) & Workspace-Scoped `workspace_load_to_gui` | 3 (`core`, `ai`, `app`) | `true` | **`neon`** | **`high`** |
-| **W4** | Security, Isolation (`undefined` vs `workspace_id`), & Multi-Tab Regression Tests | 3 (`io`, `ai`, `app`) | `false` | **`neon`** | **`medium`** |
+| **W3b** | VS Code-Style Multi-Tab `TabSession` Refactor (`tessel-app`) & Workspace-Scoped `workspace_load_to_gui` | 3 (`core`, `ai`, `app`) | `true` | **`neon`** | **`high`** (`DONE`) |
+| **W4** | Security, Isolation (`undefined` vs `workspace_id`), & Multi-Tab Regression Tests | 3 (`io`, `ai`, `app`) | `false` | **`neon`** | **`medium`** (`DONE`) |
 
 ---
 
@@ -56,7 +56,7 @@ Menambahkan sistem **MCP Workspaces** agar user dapat memberikan akses folder te
   1. Tambah `WorkspaceEntry { id, name, root_dir }` pada konfigurasi `settings.json` (`#[serde(default)]`, tanpa menyentuh `allowed_export_dir` default).
   2. Tambah helper sandbox `resolve_workspace_path(root_dir, target_path)` di `tessel-io` yang memverifikasi `canonicalize`, menolak `..` traversal & symlink escape (`WORKSPACE_ACCESS_DENIED`), serta mendukung pembuatan subdirektori dan pemindahan file yang tetap berada di dalam `root_dir`.
 
-### Fase W2 — MCP `workspace_id` Contract & Organize Tools (`PENDING`)
+### Fase W2 — MCP `workspace_id` Contract & Organize Tools (`DONE`)
 - **Model & Effort**: `required_model: neon` | `effort: high`
 - **Deliverables**:
   1. **Header & Body Resolver (`tessel-ai/src/mcp/http.rs`, `mod.rs`)**: Baca `X-Tessel-Workspace-Id` dari HTTP header; jadikan `workspace_id` di body/arguments opsional bila header terisi, tolak bila header dan body bertentangan.
@@ -71,26 +71,26 @@ Menambahkan sistem **MCP Workspaces** agar user dapat memberikan akses folder te
   1. Pemilihan folder via native dialog (`rfd`) di `tessel-app`, generate opaque `workspace_id`, simpan ke `AppSettings.workspaces`.
   2. Tombol **Copy ID** di panel/bar workspace untuk diberikan user ke agent AI, dan penegakan batas maksimal `3` workspace aktif.
 
-### Fase W3b — VS Code-Style Multi-Tab `TabSession` & Scoped GUI Load (`PENDING`)
+### Fase W3b — VS Code-Style Multi-Tab `TabSession` & Scoped GUI Load (`DONE`)
 - **Model & Effort**: `required_model: neon` | `effort: high`
 - **Deliverables**:
-  1. **Tab Bar ala VS Code (`tessel-app`)**: Refactor state editor tunggal menjadi `TabSession` (`tab_id`, `workspace_id`, `scene: SceneState`, `history: HistoryStack`, `file_path`, `dirty`). Mendukung pindah tab antar workspace/file, membuka file lain ke tab baru, dan sinkronisasi `ViewportRenderer::sync_scene` saat tab aktif berubah.
-  2. **Workspace-Scoped GUI Load**: `workspace_load_to_gui` hanya membuka/menampilkan `.tessel` pada tab milik `workspace_id` pengirim, tanpa menyentuh atau membajak tab workspace lain.
+  1. **Tab Bar ala VS Code (`tessel-app`)**: Refactor state editor tunggal menjadi `TabManager` (maks 16 tab, `TabSession` dengan `tab_id`, `TabMcpScope::{Default, Workspace(String), DetachedLocal}`, `SceneState`, `HistoryStack`, `ProjectFileManager`, `ScreenshotChunkStore`, kamera, serta file crash-recovery per tab `tab_<id>.tessel`) dan multi-tab `Save & Quit` chaining.
+  2. **Workspace-Scoped GUI Load**: `workspace_load_to_gui` hanya membuka/menampilkan `.tessel` pada tab milik `workspace_id` pengirim, tanpa menyentuh atau membajak tab workspace lain; tab yang workspace-nya dicabut otomatis beralih ke `DetachedLocal`.
 
-### Fase W4 — Security & Isolation Test Suite (`PENDING`)
+### Fase W4 — Security & Isolation Test Suite (`DONE`)
 - **Model & Effort**: `required_model: neon` | `effort: medium`
 - **Deliverables**:
   1. Uji `undefined workspace`: `project_export` ke `exports/` sukses; `workspace_mkdir`/`move`/`load_to_gui` ditolak `WORKSPACE_REQUIRED`.
-  2. Uji header `X-Tessel-Workspace-Id` vs body vs mismatch vs ID tidak dikenal (`WORKSPACE_NOT_FOUND`).
-  3. Uji *path traversal* (`..`) & symlink escape ditolak (`WORKSPACE_ACCESS_DENIED`).
-  4. Uji batas `3` workspace aktif di GUI, tab switching, serta isolasi mutasi antar `workspace_id`.
+  2. Uji header `X-Tessel-Workspace-Id` vs body vs mismatch (`WORKSPACE_MISMATCH`) vs ID tidak dikenal (`WORKSPACE_NOT_FOUND`), plus `stdio` per-workspace isolation & dynamic `settings.json` reload.
+  3. Uji *path traversal* (`..`), *symlink escape*, dan kontrol karakter ditolak (`WORKSPACE_ACCESS_DENIED`), `0o600` `settings.json` atomik, serta 206 MCP tools / 201 Direct AI parity.
+  4. Uji batas `3` workspace aktif di GUI, tab switching, `TabMcpScope::DetachedLocal` revoke isolation, serta isolasi mutasi antar `workspace_id`.
 
 ---
 
-## 4. Verification Gates (Wajib Lulus di Akhir Fase W4)
+## 4. Verification Gates (Lulus di Akhir Fase W4 & Audit v1)
 
-1. `cargo fmt --check`
-2. `cargo clippy --workspace --all-targets -- -D warnings`
-3. `cargo test --workspace`
-4. `cargo tree -p tessel-core` (verifikasi *headless invariant*)
-5. `knl-view sources sync`
+1. `cargo fmt --check` — **PASS**
+2. `cargo clippy --workspace --all-targets -- -D warnings` — **PASS (0 warnings)**
+3. `cargo test --workspace` — **PASS (428 passed; 0 failed; 0 ignored)** (`tessel-core`: 130, `tessel-render`: 27, `tessel-io`: 56, `tessel-ai`: 108, `tessel-app`: 107)
+4. `cargo tree -p tessel-core` — **PASS** (*headless invariant* terverifikasi)
+5. Laporan audit adversarial (30/30 temuan diselesaikan): [`roasted/phase-w-mcp-workspaces-audit_v1.md`](../roasted/phase-w-mcp-workspaces-audit_v1.md)
