@@ -1,6 +1,19 @@
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 
 use crate::vertex::CameraUniform;
+
+/// Frustum-framing diagnostics for an axis-aligned world bounding box against an [`OrbitCamera`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CameraFramingReport {
+    pub fully_in_frustum: bool,
+    pub any_in_frustum: bool,
+    pub clipped_sides: Vec<&'static str>,
+    pub screen_coverage_x: f32,
+    pub screen_coverage_y: f32,
+    pub recommended_distance: f32,
+    pub bounds_min: [f32; 3],
+    pub bounds_max: [f32; 3],
+}
 
 const MIN_PITCH: f32 = -1.52;
 const MAX_PITCH: f32 = 1.52;
@@ -283,6 +296,193 @@ impl OrbitCamera {
         let far = inv_vp.project_point3(Vec3::new(ndc_x, ndc_y, 1.0));
         (near, (far - near).normalize_or_zero())
     }
+
+    /// Evaluates whether the world-space AABB `[bmin, bmax]` fits inside this camera's frustum,
+    /// returning which edges clip, estimated viewport coverage, and a recommended orbit distance.
+    pub fn evaluate_bounds_framing(
+        &self,
+        bmin: Vec3,
+        bmax: Vec3,
+        aspect: f32,
+    ) -> Option<CameraFramingReport> {
+        if !bmin.is_finite() || !bmax.is_finite() {
+            return None;
+        }
+        let safe_aspect = if aspect.is_finite() {
+            aspect.clamp(0.01, 100.0)
+        } else {
+            1.0
+        };
+        let safe_fov = if self.fov_y_radians.is_finite() {
+            self.fov_y_radians.clamp(0.05, 2.8)
+        } else {
+            Self::DEFAULT_FOV_Y_RADIANS
+        };
+        let vp = self.view_proj(safe_aspect);
+        let r0 = vp.row(0);
+        let r1 = vp.row(1);
+        let r2 = vp.row(2);
+        let r3 = vp.row(3);
+        // Frustum planes in clip space (RH wgpu depth z in [0, 1]): plane · P >= 0 is inside.
+        let planes = [
+            ("left", r3 + r0),
+            ("right", r3 - r0),
+            ("bottom", r3 + r1),
+            ("top", r3 - r1),
+            ("near", r2),
+            ("far", r3 - r2),
+        ];
+
+        let mut separated = false;
+        let mut clipped_sides = Vec::new();
+        for (name, p) in planes {
+            let p_vert = Vec4::new(
+                if p.x >= 0.0 { bmax.x } else { bmin.x },
+                if p.y >= 0.0 { bmax.y } else { bmin.y },
+                if p.z >= 0.0 { bmax.z } else { bmin.z },
+                1.0,
+            );
+            let n_vert = Vec4::new(
+                if p.x >= 0.0 { bmin.x } else { bmax.x },
+                if p.y >= 0.0 { bmin.y } else { bmax.y },
+                if p.z >= 0.0 { bmin.z } else { bmax.z },
+                1.0,
+            );
+            if p.dot(p_vert) < 0.0 {
+                separated = true;
+            }
+            if p.dot(n_vert) < 0.0 {
+                clipped_sides.push(name);
+            }
+        }
+
+        let cam_pos = self.position();
+        let cam_inside_box = !self.orthographic
+            && cam_pos.x >= bmin.x
+            && cam_pos.x <= bmax.x
+            && cam_pos.y >= bmin.y
+            && cam_pos.y <= bmax.y
+            && cam_pos.z >= bmin.z
+            && cam_pos.z <= bmax.z;
+
+        let (cov_x, cov_y) = if separated {
+            (0.0, 0.0)
+        } else if cam_inside_box {
+            (1.0, 1.0)
+        } else {
+            let corners = [
+                Vec3::new(bmin.x, bmin.y, bmin.z),
+                Vec3::new(bmax.x, bmin.y, bmin.z),
+                Vec3::new(bmin.x, bmax.y, bmin.z),
+                Vec3::new(bmax.x, bmax.y, bmin.z),
+                Vec3::new(bmin.x, bmin.y, bmax.z),
+                Vec3::new(bmax.x, bmin.y, bmax.z),
+                Vec3::new(bmin.x, bmax.y, bmax.z),
+                Vec3::new(bmax.x, bmax.y, bmax.z),
+            ];
+            let clip_pts: [Vec4; 8] = corners.map(|pt| vp * Vec4::new(pt.x, pt.y, pt.z, 1.0));
+            let in_front = |c: Vec4| -> bool {
+                c.is_finite() && c.z >= 0.0 && (self.orthographic || c.w > 1e-6)
+            };
+
+            let mut min_ndc_x = f32::INFINITY;
+            let mut max_ndc_x = f32::NEG_INFINITY;
+            let mut min_ndc_y = f32::INFINITY;
+            let mut max_ndc_y = f32::NEG_INFINITY;
+            let mut record = |c: Vec4| {
+                let inv_w = if self.orthographic {
+                    1.0
+                } else if c.w > 1e-6 {
+                    1.0 / c.w
+                } else {
+                    return;
+                };
+                let nx = c.x * inv_w;
+                let ny = c.y * inv_w;
+                if nx.is_finite() && ny.is_finite() {
+                    min_ndc_x = min_ndc_x.min(nx);
+                    max_ndc_x = max_ndc_x.max(nx);
+                    min_ndc_y = min_ndc_y.min(ny);
+                    max_ndc_y = max_ndc_y.max(ny);
+                }
+            };
+
+            for c in clip_pts {
+                if in_front(c) {
+                    record(c);
+                }
+            }
+
+            // Clip the 12 AABB edges against the near plane (c.z >= 0) so boxes crossing the near
+            // plane still produce accurate screen coverage.
+            const EDGES: [(usize, usize); 12] = [
+                (0, 1),
+                (2, 3),
+                (4, 5),
+                (6, 7),
+                (0, 2),
+                (1, 3),
+                (4, 6),
+                (5, 7),
+                (0, 4),
+                (1, 5),
+                (2, 6),
+                (3, 7),
+            ];
+            for (i0, i1) in EDGES {
+                let c0 = clip_pts[i0];
+                let c1 = clip_pts[i1];
+                let f0 = in_front(c0);
+                let f1 = in_front(c1);
+                if f0 != f1 {
+                    let denom = c0.z - c1.z;
+                    if denom.abs() > 1e-7 {
+                        let t = (c0.z / denom).clamp(0.0, 1.0);
+                        let ci = c0.lerp(c1, t);
+                        if self.orthographic || ci.w > 1e-6 {
+                            record(ci);
+                        }
+                    }
+                }
+            }
+
+            let cx = if min_ndc_x.is_finite() && max_ndc_x.is_finite() {
+                ((max_ndc_x.min(1.0) - min_ndc_x.max(-1.0)).max(0.0) * 0.5).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let cy = if min_ndc_y.is_finite() && max_ndc_y.is_finite() {
+                ((max_ndc_y.min(1.0) - min_ndc_y.max(-1.0)).max(0.0) * 0.5).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (cx, cy)
+        };
+
+        let half_ext = (bmax - bmin) * 0.5;
+        let radius = half_ext.length().max(0.1);
+        let half_fov_y = safe_fov * 0.5;
+        let half_fov_x = (half_fov_y.tan() * safe_aspect).atan();
+        let min_half_fov = half_fov_y.min(half_fov_x).max(0.05);
+        let rec_dist = if self.orthographic {
+            let eff_tan = (half_fov_y.tan() * safe_aspect.min(1.0)).max(0.05);
+            (radius / eff_tan) * 1.15
+        } else {
+            (radius / min_half_fov.sin().max(0.05)) * 1.15
+        }
+        .clamp(MIN_CAMERA_DISTANCE, MAX_CAMERA_DISTANCE);
+
+        Some(CameraFramingReport {
+            fully_in_frustum: !separated && clipped_sides.is_empty(),
+            any_in_frustum: !separated,
+            clipped_sides,
+            screen_coverage_x: cov_x,
+            screen_coverage_y: cov_y,
+            recommended_distance: rec_dist,
+            bounds_min: bmin.to_array(),
+            bounds_max: bmax.to_array(),
+        })
+    }
 }
 
 /// Closest parameter `s` along line `(line_origin + s * line_dir)` to ray `(ray_origin + t * ray_dir)`.
@@ -413,5 +613,63 @@ mod tests {
         assert!((sc.fov_y_radians.to_degrees() - 80.0).abs() < 1e-3);
         sc.set_fov_degrees(f32::NAN);
         assert!((sc.fov_y_radians.to_degrees() - 80.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn evaluate_bounds_framing_detects_in_frustum_and_clipped_sides() {
+        let mut cam = OrbitCamera::new();
+        cam.target = Vec3::ZERO;
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+        cam.set_distance(6.0);
+
+        // Unit box at origin fits comfortably at distance 6
+        let ok = cam
+            .evaluate_bounds_framing(Vec3::splat(-0.5), Vec3::splat(0.5), 16.0 / 9.0)
+            .unwrap();
+        assert!(ok.fully_in_frustum);
+        assert!(ok.clipped_sides.is_empty());
+        assert!(ok.screen_coverage_x > 0.0 && ok.screen_coverage_x < 1.0);
+        assert!(ok.recommended_distance >= MIN_CAMERA_DISTANCE);
+
+        // Huge box extending past camera clips left/right/top/bottom/near
+        let clipped = cam
+            .evaluate_bounds_framing(Vec3::splat(-10.0), Vec3::splat(10.0), 16.0 / 9.0)
+            .unwrap();
+        assert!(!clipped.fully_in_frustum);
+        assert!(clipped.any_in_frustum);
+        assert!(!clipped.clipped_sides.is_empty());
+        assert_eq!(clipped.screen_coverage_x, 1.0);
+        assert_eq!(clipped.screen_coverage_y, 1.0);
+        assert!(clipped.recommended_distance > 10.0);
+
+        // Object completely beyond the far clip plane must report any_in_frustum=false and 0 coverage
+        let far_away = cam
+            .evaluate_bounds_framing(
+                Vec3::new(-1.0, -1.0, -500.0),
+                Vec3::new(1.0, 1.0, -490.0),
+                16.0 / 9.0,
+            )
+            .unwrap();
+        assert!(!far_away.any_in_frustum);
+        assert_eq!(far_away.screen_coverage_x, 0.0);
+        assert_eq!(far_away.screen_coverage_y, 0.0);
+        assert!(far_away.clipped_sides.contains(&"far"));
+
+        // Portrait orthographic recommended_distance must widen distance for aspect < 1
+        let mut ortho = OrbitCamera::new();
+        ortho.set_orthographic(true);
+        let land = ortho
+            .evaluate_bounds_framing(Vec3::splat(-1.0), Vec3::splat(1.0), 1.5)
+            .unwrap();
+        let port = ortho
+            .evaluate_bounds_framing(Vec3::splat(-1.0), Vec3::splat(1.0), 0.5)
+            .unwrap();
+        assert!(
+            port.recommended_distance > land.recommended_distance * 1.5,
+            "portrait ortho must pull back to fit horizontal span (port={}, land={})",
+            port.recommended_distance,
+            land.recommended_distance
+        );
     }
 }

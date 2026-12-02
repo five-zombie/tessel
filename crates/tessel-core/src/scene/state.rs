@@ -742,6 +742,18 @@ impl SceneState {
         self.scene_uid.0
     }
 
+    /// Replaces this scene's contents with `next` while preserving `self.scene_uid` and ensuring
+    /// `revision` never moves backward (used by in-project checkpoint restore & undo so live GUI
+    /// keeps its open file path, camera, and dirty tracking intact).
+    pub(crate) fn replace_preserving_uid(&mut self, mut next: SceneState) {
+        let preserved_uid = SceneUid(self.scene_uid.0);
+        let floor_rev = self.revision;
+        next.scene_uid = preserved_uid;
+        next.revision = floor_rev.max(next.revision);
+        next.dirty_viewport = true;
+        *self = next;
+    }
+
     pub fn allocate_node_id(&mut self) -> NodeId {
         let id = NodeId(self.next_node_id);
         self.next_node_id = self.next_node_id.saturating_add(1);

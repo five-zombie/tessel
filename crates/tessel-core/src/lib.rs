@@ -21,7 +21,11 @@ pub use character::{
     StickGizmoParams, StickGizmoSettings, SurfaceHit, SurfaceSource, SurfaceTarget,
     VertexSkinWeights, VisibilityKey, VisibilityTrack, MIXAMO_TO_TESSEL_MAP,
 };
-pub use command::{Command, HistoryStack, PropertyPatch, UndoDelta};
+pub use command::{
+    compute_scene_diff, CheckpointMeta, Command, DiffNodeSummary, HistoryStack, ModifiedNodeDiff,
+    NodeDiffMeta, PropertyPatch, SceneCheckpoint, SceneDiffReport, SceneDiffSnapshot, UndoDelta,
+    MAX_CHECKPOINTS, MAX_CHECKPOINT_NAME_LEN, MAX_DIFF_SNAPSHOTS,
+};
 pub use error::CoreError;
 pub use mesh::{
     apply_primitive_anchor, apply_sculpt_stroke, bake_mesh_maps, bake_vertex_animation_texture,
@@ -45,10 +49,14 @@ pub use pixel::{
     PixelLayer, PixelTool, Symmetry2D, MAX_PIXEL_CANVAS_DIM,
 };
 pub use scene::{
-    validate_node_name, AppMode, CameraBookmark, EnvironmentSettings, LightingSettings,
-    LookDevPreset, NodeId, NodeKind, NprLookParams, PostProcessSettings, ReferenceImagePlane,
-    SceneNode, SceneState, SumieSettings, Transform, ViewportShadingMode, MAX_NODE_HIERARCHY_DEPTH,
-    MAX_NODE_NAME_LEN,
+    check_scene_overlaps, compute_align_to_node_transform, compute_ground_node_transform,
+    compute_ground_node_transform_cached, compute_snap_to_surface_transform, is_ancestor_or_self,
+    is_node_effectively_visible, node_world_bounds_with_override, raycast_scene,
+    scene_visible_world_bounds, validate_node_name, world_delta_to_local_translation, AlignSide,
+    AppMode, CameraBookmark, EnvironmentSettings, LightingSettings, LookDevPreset, NodeId,
+    NodeKind, NprLookParams, PostProcessSettings, ReferenceImagePlane, SceneNode, SceneOverlapPair,
+    SceneRayHit, SceneRaycastCache, SceneState, SumieSettings, Transform, ViewportShadingMode,
+    MAX_NODE_HIERARCHY_DEPTH, MAX_NODE_NAME_LEN,
 };
 pub use voxel::{
     greedy_mesh_volume, greedy_mesh_volume_split, ChunkCoord, SplitVoxelMeshOutput, Symmetry3D,

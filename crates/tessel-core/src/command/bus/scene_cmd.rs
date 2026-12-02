@@ -522,6 +522,11 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             scene.lighting = validated;
             UndoDelta::RestoreLightingSettings(previous)
         }
+        Command::ReplaceSceneState(next_scene) => {
+            let previous = std::sync::Arc::new(scene.clone());
+            scene.replace_preserving_uid((**next_scene).clone());
+            UndoDelta::RestoreSceneState(previous)
+        }
         _ => return Err(CoreError::OutOfBounds),
     };
     scene.mark_modified();

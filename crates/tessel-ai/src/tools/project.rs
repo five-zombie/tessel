@@ -86,6 +86,28 @@ pub(super) fn project_tools() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "project_checkpoint",
+            "description": "Manage lightweight named in-memory scene checkpoints (save, list, or delete) for safe multi-step AI iteration.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["save", "list", "delete"], "description": "Operation to perform (default 'save')" },
+                    "name": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Checkpoint identifier (required for 'save' and 'delete')" }
+                }
+            }
+        }),
+        json!({
+            "name": "project_restore",
+            "description": "Restore a previously saved named checkpoint via the single Command Bus (100% undoable with history_undo).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "minLength": 1, "maxLength": 64 }
+                },
+                "required": ["name"]
+            }
+        }),
+        json!({
             "name": "history_undo",
             "description": "Undo the most recent command or AI transaction.",
             "inputSchema": { "type": "object", "properties": {} }
@@ -97,17 +119,20 @@ pub(super) fn project_tools() -> Vec<Value> {
         }),
         json!({
             "name": "camera_get",
-            "description": "Read the live viewport and scene/projector camera state (target, yaw, pitch, distance). Pass camera: 'viewport' (default) or 'scene'. Requires the live GUI viewport; unavailable headless.",
+            "description": "Read the live viewport and scene/projector camera state (target, yaw, pitch, distance) plus frustum framing diagnostics against the selected node, specified node_id/node_name, or full visible scene bounds. Requires the live GUI viewport; unavailable headless.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "camera": { "type": "string", "enum": ["viewport", "scene"] }
+                    "camera": { "type": "string", "enum": ["viewport", "scene"] },
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Optional node_id to evaluate frustum framing against" },
+                    "node_name": { "type": "string", "description": "Optional node name to evaluate frustum framing against" },
+                    "aspect": { "type": "number", "minimum": 0.1, "maximum": 10.0, "description": "Optional viewport aspect ratio override for frustum framing check" }
                 }
             }
         }),
         json!({
             "name": "camera_set_pose",
-            "description": "Set target, yaw_deg (or yaw), pitch_deg (or pitch), and/or distance of the live viewport or scene/projector camera in one smooth call. Requires the live GUI viewport (HTTP bridge); fails in headless MCP sessions and will roll back an entire scene_batch if included.",
+            "description": "Set target, yaw_deg (or yaw), pitch_deg (or pitch), and/or distance of the live viewport or scene/projector camera in one smooth call, returning updated pose and frustum framing diagnostics. Requires the live GUI viewport (HTTP bridge); fails in headless MCP sessions.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -120,8 +145,31 @@ pub(super) fn project_tools() -> Vec<Value> {
                     "distance": { "type": "number", "minimum": 0.25 },
                     "fov_deg": { "type": "number", "minimum": 15.0, "maximum": 110.0, "description": "Vertical field of view in degrees (15..=110; overrides 'telephoto' when both are provided)" },
                     "orthographic": { "type": "boolean", "description": "Use orthographic projection (flat perspective for NPR/turnarounds)" },
-                    "telephoto": { "type": "boolean", "description": "Use narrow 22-degree telephoto FOV (false resets to 45 deg)" }
+                    "telephoto": { "type": "boolean", "description": "Use narrow 22-degree telephoto FOV (false resets to 45 deg)" },
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Optional node_id to evaluate frustum framing against" },
+                    "node_name": { "type": "string", "description": "Optional node name to evaluate frustum framing against" },
+                    "aspect": { "type": "number", "minimum": 0.1, "maximum": 10.0, "description": "Optional viewport aspect ratio override for frustum framing check" }
                 }
+            }
+        }),
+        json!({
+            "name": "camera_list_bookmarks",
+            "description": "List all saved camera bookmarks in the current scene (name, target, yaw/yaw_deg, pitch/pitch_deg, distance). Works in both headless and live GUI MCP.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "camera_apply_bookmark",
+            "description": "Switch the live viewport or scene/projector camera smoothly to a saved camera bookmark by name and return framing diagnostics. Requires the live GUI viewport.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "minLength": 1 },
+                    "camera": { "type": "string", "enum": ["viewport", "scene"] },
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Optional node_id to evaluate frustum framing against" },
+                    "node_name": { "type": "string", "description": "Optional node name to evaluate frustum framing against" },
+                    "aspect": { "type": "number", "minimum": 0.1, "maximum": 10.0, "description": "Optional viewport aspect ratio override for frustum framing check" }
+                },
+                "required": ["name"]
             }
         }),
         json!({
@@ -219,7 +267,7 @@ pub(super) fn project_tools() -> Vec<Value> {
         }),
         json!({
             "name": "viewport_screenshot",
-            "description": "Render the current scene offscreen (headless GPU) and return an sRGB PNG image. Output is a two-block MCP content array: content[0] is a non-JSON text summary ('viewport WxH sRGB PNG') and content[1] is an image block (base64 PNG). Prefer yaw_deg/pitch_deg (degrees); yaw/pitch are in radians. Needs a GPU (software GL works).",
+            "description": "Capture the current scene as PNG, JPEG, or lossless WebP. In Live GUI mode with no camera override, reads directly from the active viewport framebuffer; offscreen renders support automatic 0.5x draft fallback on readback timeout, draft_mode, render_scale, bookmark_name, and chunked transfer (chunked=true + viewport_screenshot_read_chunk).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -232,10 +280,93 @@ pub(super) fn project_tools() -> Vec<Value> {
                     "pitch": { "type": "number", "description": "Camera pitch in radians (use pitch_deg for degrees)" },
                     "distance": { "type": "number", "minimum": 0.25 },
                     "fov_deg": { "type": "number", "minimum": 15.0, "maximum": 110.0, "description": "Vertical field of view in degrees (15..=110; overrides 'telephoto' when both are provided)" },
+                    "bookmark_name": { "type": "string", "description": "Optional saved camera bookmark name to render from" },
                     "preview": { "type": "boolean" },
                     "orthographic": { "type": "boolean", "description": "Render with orthographic projection" },
-                    "telephoto": { "type": "boolean", "description": "Render with narrow 22-degree telephoto FOV" }
+                    "telephoto": { "type": "boolean", "description": "Render with narrow 22-degree telephoto FOV" },
+                    "format": { "type": "string", "enum": ["png", "jpeg", "webp"], "description": "Image encoding format (default 'png'; 'jpeg' supports lossy quality compression, 'webp' uses pure-Rust lossless VP8L)" },
+                    "quality": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Encoding quality 1..=100 (default 85; controls JPEG quality and PNG compression level)" },
+                    "render_scale": { "type": "number", "minimum": 0.25, "maximum": 1.0, "description": "Internal render resolution multiplier (0.25..=1.0, default 1.0)" },
+                    "draft_mode": { "type": "boolean", "description": "Skip 4x MSAA, shadow map pass, and bloom for fast lightweight preview renders (default false)" },
+                    "use_live_framebuffer": { "type": "boolean", "description": "In live GUI mode, read directly from the active viewport framebuffer when no camera override is given (default true when no camera args)" },
+                    "chunked": { "type": "boolean", "description": "Store encoded base64 payload in chunk store and return a job_id for viewport_screenshot_read_chunk (default false)" },
+                    "chunk_size_bytes": { "type": "integer", "minimum": 4096, "maximum": 524288, "description": "Chunk size in base64 bytes when chunked=true (default 65536)" }
                 }
+            }
+        }),
+        json!({
+            "name": "viewport_screenshot_grid",
+            "description": "Render a 2x2 multi-angle contact sheet (default: Front, Right, 3/4 Iso, Top — auto-framed to visible scene bounds if target/distance omitted, or custom 'views' array of 1..=4 camera poses) into a single image. Supports format/quality/render_scale/draft_mode/chunked.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cell_width": { "type": "integer", "minimum": 64, "maximum": 512, "description": "Width of each quadrant cell (default 320 -> 640px total)" },
+                    "cell_height": { "type": "integer", "minimum": 64, "maximum": 512, "description": "Height of each quadrant cell (default 240 -> 480px total)" },
+                    "target": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "distance": { "type": "number", "minimum": 0.25 },
+                    "fov_deg": { "type": "number", "minimum": 15.0, "maximum": 110.0 },
+                    "orthographic": { "type": "boolean" },
+                    "telephoto": { "type": "boolean" },
+                    "preview": { "type": "boolean", "description": "Hide editor overlays/grid (default true)" },
+                    "format": { "type": "string", "enum": ["png", "jpeg", "webp"] },
+                    "quality": { "type": "integer", "minimum": 1, "maximum": 100 },
+                    "render_scale": { "type": "number", "minimum": 0.25, "maximum": 1.0 },
+                    "draft_mode": { "type": "boolean" },
+                    "chunked": { "type": "boolean" },
+                    "chunk_size_bytes": { "type": "integer", "minimum": 4096, "maximum": 524288 },
+                    "views": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 4,
+                        "description": "Optional custom camera poses (up to 4) overriding the default Front/Right/Iso/Top layout",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "label": { "type": "string" },
+                                "target": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                                "yaw_deg": { "type": "number" },
+                                "pitch_deg": { "type": "number" },
+                                "yaw": { "type": "number" },
+                                "pitch": { "type": "number" },
+                                "distance": { "type": "number", "minimum": 0.25 },
+                                "fov_deg": { "type": "number", "minimum": 15.0, "maximum": 110.0 },
+                                "orthographic": { "type": "boolean" },
+                                "telephoto": { "type": "boolean" }
+                            }
+                        }
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "viewport_render_bookmarks",
+            "description": "Batch-render all saved camera bookmarks (or a subset via bookmark_names) in one call. Optionally writes images safely inside exports/ using 'prefix' and/or returns inline MCP image blocks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bookmark_names": { "type": "array", "items": { "type": "string" }, "description": "Optional subset of bookmark names to render (default: all saved bookmarks)" },
+                    "width": { "type": "integer", "minimum": 32, "maximum": 1024 },
+                    "height": { "type": "integer", "minimum": 32, "maximum": 1024 },
+                    "preview": { "type": "boolean" },
+                    "format": { "type": "string", "enum": ["png", "jpeg", "webp"] },
+                    "quality": { "type": "integer", "minimum": 1, "maximum": 100 },
+                    "render_scale": { "type": "number", "minimum": 0.25, "maximum": 1.0 },
+                    "draft_mode": { "type": "boolean" },
+                    "prefix": { "type": "string", "minLength": 1, "description": "Optional non-empty relative filename prefix inside exports/ (e.g. 'shots/scene' -> 'shots/scene_<bookmark>.png'); colliding sanitized names receive _2/_3 suffixes" },
+                    "include_images": { "type": "boolean", "description": "Include inline base64 image blocks (max 4 bookmarks and 8 MiB combined; defaults to true when prefix is omitted and <= 4 bookmarks; required true if prefix is omitted)" }
+                }
+            }
+        }),
+        json!({
+            "name": "viewport_screenshot_read_chunk",
+            "description": "Read a single base64 chunk from a chunked screenshot job created by viewport_screenshot(chunked=true) or viewport_screenshot_grid(chunked=true).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string", "minLength": 1 },
+                    "chunk_index": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["job_id", "chunk_index"]
             }
         }),
         json!({

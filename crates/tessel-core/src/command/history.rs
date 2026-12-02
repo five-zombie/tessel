@@ -1,7 +1,14 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+
 use crate::error::CoreError;
 use crate::scene::SceneState;
 
 use super::bus::{Command, UndoDelta};
+use super::diff::{
+    CheckpointMeta, SceneCheckpoint, SceneDiffSnapshot, MAX_CHECKPOINTS, MAX_CHECKPOINT_NAME_LEN,
+    MAX_DIFF_SNAPSHOTS,
+};
 
 const DEFAULT_MAX_HISTORY: usize = 256;
 
@@ -11,7 +18,9 @@ struct HistoryRecord {
     delta: UndoDelta,
 }
 
-/// Deterministic Undo/Redo stack bound to the single Command Bus.
+/// Deterministic Undo/Redo stack bound to the single Command Bus, plus bounded
+/// in-memory named checkpoints (`project_checkpoint`/`project_restore`) and
+/// lightweight revision snapshots (`scene_diff`).
 ///
 /// Note: This is a bounded, mutable in-memory editor history (`DEFAULT_MAX_HISTORY = 256`,
 /// oldest entries evicted FIFO) for interactive undo/redo — it is **not** a durable,
@@ -21,6 +30,10 @@ pub struct HistoryStack {
     undo_stack: Vec<HistoryRecord>,
     redo_stack: Vec<Command>,
     max_depth: usize,
+    checkpoints: BTreeMap<String, SceneCheckpoint>,
+    next_checkpoint_order: u64,
+    diff_snapshots: VecDeque<SceneDiffSnapshot>,
+    diff_batch_depth: usize,
 }
 
 impl HistoryStack {
@@ -29,16 +42,43 @@ impl HistoryStack {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             max_depth: DEFAULT_MAX_HISTORY,
+            checkpoints: BTreeMap::new(),
+            next_checkpoint_order: 1,
+            diff_snapshots: VecDeque::new(),
+            diff_batch_depth: 0,
+        }
+    }
+
+    /// Begins a multi-command batch (e.g. `scene_batch`), capturing one baseline snapshot
+    /// and suppressing intermediate per-command diff captures until [`Self::end_diff_batch`].
+    pub fn begin_diff_batch(&mut self, scene: &SceneState) {
+        if self.diff_batch_depth == 0 {
+            self.record_diff_snapshot(scene);
+        }
+        self.diff_batch_depth = self.diff_batch_depth.saturating_add(1);
+    }
+
+    /// Ends a multi-command batch and captures one final post-batch diff snapshot.
+    pub fn end_diff_batch(&mut self, scene: &SceneState) {
+        self.diff_batch_depth = self.diff_batch_depth.saturating_sub(1);
+        if self.diff_batch_depth == 0 {
+            self.record_diff_snapshot(scene);
         }
     }
 
     pub fn execute(&mut self, scene: &mut SceneState, command: Command) -> Result<(), CoreError> {
+        if self.diff_batch_depth == 0 && self.diff_snapshots.is_empty() {
+            self.record_diff_snapshot(scene);
+        }
         let delta = command.apply(scene)?;
         self.redo_stack.clear();
         if self.undo_stack.len() >= self.max_depth {
             self.undo_stack.remove(0);
         }
         self.undo_stack.push(HistoryRecord { command, delta });
+        if self.diff_batch_depth == 0 {
+            self.record_diff_snapshot(scene);
+        }
         Ok(())
     }
 
@@ -49,6 +89,9 @@ impl HistoryStack {
             return Err(err);
         }
         self.redo_stack.push(record.command);
+        if self.diff_batch_depth == 0 {
+            self.record_diff_snapshot(scene);
+        }
         Ok(())
     }
 
@@ -62,6 +105,9 @@ impl HistoryStack {
             }
         };
         self.undo_stack.push(HistoryRecord { command, delta });
+        if self.diff_batch_depth == 0 {
+            self.record_diff_snapshot(scene);
+        }
         Ok(())
     }
 
@@ -79,6 +125,102 @@ impl HistoryStack {
 
     pub fn redo_len(&self) -> usize {
         self.redo_stack.len()
+    }
+
+    /// Saves (or overwrites) a named in-memory checkpoint of `scene`.
+    /// Evicts the oldest checkpoint if `MAX_CHECKPOINTS` would be exceeded.
+    pub fn save_checkpoint(
+        &mut self,
+        raw_name: &str,
+        scene: &SceneState,
+    ) -> Result<CheckpointMeta, CoreError> {
+        let name = raw_name.trim();
+        if name.is_empty() || name.chars().count() > MAX_CHECKPOINT_NAME_LEN {
+            return Err(CoreError::OutOfBounds);
+        }
+        if !self.checkpoints.contains_key(name) && self.checkpoints.len() >= MAX_CHECKPOINTS {
+            if let Some(oldest_key) = self
+                .checkpoints
+                .iter()
+                .min_by_key(|(_, cp)| cp.order)
+                .map(|(k, _)| k.clone())
+            {
+                self.checkpoints.remove(&oldest_key);
+            }
+        }
+        let order = self.next_checkpoint_order;
+        self.next_checkpoint_order = self.next_checkpoint_order.saturating_add(1);
+        let triangle_count = scene
+            .lowpoly_meshes
+            .values()
+            .map(crate::mesh::LowPolyMesh::triangle_count)
+            .sum();
+        let entry = SceneCheckpoint {
+            name: name.to_string(),
+            revision: scene.revision,
+            order,
+            node_count: scene.nodes.len(),
+            triangle_count,
+            snapshot: Arc::new(scene.clone()),
+        };
+        let meta = entry.meta();
+        self.checkpoints.insert(name.to_string(), entry);
+        Ok(meta)
+    }
+
+    /// Returns a saved checkpoint by exact name.
+    pub fn get_checkpoint(&self, name: &str) -> Option<&SceneCheckpoint> {
+        self.checkpoints.get(name.trim())
+    }
+
+    /// Removes a saved checkpoint by name. Returns `true` if one existed.
+    pub fn delete_checkpoint(&mut self, name: &str) -> bool {
+        self.checkpoints.remove(name.trim()).is_some()
+    }
+
+    /// Lists all saved checkpoints in deterministic name order.
+    pub fn list_checkpoints(&self) -> Vec<CheckpointMeta> {
+        self.checkpoints
+            .values()
+            .map(SceneCheckpoint::meta)
+            .collect()
+    }
+
+    /// Records a lightweight revision snapshot (deduplicating matching trailing revision).
+    pub fn record_diff_snapshot(&mut self, scene: &SceneState) {
+        if self
+            .diff_snapshots
+            .back()
+            .is_some_and(|last| last.revision == scene.revision)
+        {
+            if let Some(last) = self.diff_snapshots.back_mut() {
+                *last = SceneDiffSnapshot::capture(scene);
+            }
+            return;
+        }
+        if self.diff_snapshots.len() >= MAX_DIFF_SNAPSHOTS {
+            self.diff_snapshots.pop_front();
+        }
+        self.diff_snapshots
+            .push_back(SceneDiffSnapshot::capture(scene));
+    }
+
+    /// Finds the snapshot recorded at exact `revision`, or the closest earlier recorded revision.
+    pub fn diff_snapshot_at_or_before(&self, revision: u64) -> Option<&SceneDiffSnapshot> {
+        self.diff_snapshots
+            .iter()
+            .rev()
+            .find(|s| s.revision <= revision)
+    }
+
+    /// Returns the earliest recorded revision snapshot (baseline).
+    pub fn earliest_diff_snapshot(&self) -> Option<&SceneDiffSnapshot> {
+        self.diff_snapshots.front()
+    }
+
+    /// Lists all recorded revision numbers available for `scene_diff`.
+    pub fn recorded_revisions(&self) -> Vec<u64> {
+        self.diff_snapshots.iter().map(|s| s.revision).collect()
     }
 }
 

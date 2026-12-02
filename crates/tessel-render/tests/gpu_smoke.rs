@@ -1,4 +1,7 @@
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
+
+static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 use glam::Vec3;
 use tessel_core::{
@@ -7,7 +10,13 @@ use tessel_core::{
 };
 use tessel_render::{OrbitCamera, PixelCamera2D, ViewportRenderer};
 
-fn request_test_device() -> Option<(wgpu::Device, wgpu::Queue, wgpu::AdapterInfo)> {
+fn request_test_device() -> Option<(
+    wgpu::Device,
+    wgpu::Queue,
+    wgpu::AdapterInfo,
+    MutexGuard<'static, ()>,
+)> {
+    let guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
@@ -33,12 +42,12 @@ fn request_test_device() -> Option<(wgpu::Device, wgpu::Queue, wgpu::AdapterInfo
         None,
     ))
     .ok()?;
-    Some((device, queue, info))
+    Some((device, queue, info, guard))
 }
 
 #[test]
 fn smoke_nonfiltering_sampler_3d_pipelines_and_readback() {
-    let Some((device, queue, info)) = request_test_device() else {
+    let Some((device, queue, info, _gpu_guard)) = request_test_device() else {
         eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
         return;
     };
@@ -155,7 +164,7 @@ fn smoke_nonfiltering_sampler_3d_pipelines_and_readback() {
 
 #[test]
 fn smoke_nonfiltering_sampler_pixel_2d_pipeline_and_readback() {
-    let Some((device, queue, _info)) = request_test_device() else {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
         eprintln!(
             "skipping Pixel 2D GPU smoke test: no compatible GPU or software adapter available"
         );
@@ -219,7 +228,7 @@ fn smoke_nonfiltering_sampler_pixel_2d_pipeline_and_readback() {
 
 #[test]
 fn smoke_4x_msaa_and_npr_slots_pipeline_and_readback() {
-    let Some((device, queue, _info)) = request_test_device() else {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
         eprintln!(
             "skipping 4x MSAA + NPR slots GPU smoke test: no compatible GPU or software adapter available"
         );
@@ -310,7 +319,7 @@ fn smoke_4x_msaa_and_npr_slots_pipeline_and_readback() {
 
 #[test]
 fn smoke_h1_hdr_aces_fog_palette_lut_and_minimized_resize() {
-    let Some((device, queue, _info)) = request_test_device() else {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
         eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
         return;
     };
@@ -389,7 +398,7 @@ fn smoke_h1_hdr_aces_fog_palette_lut_and_minimized_resize() {
 
 #[test]
 fn smoke_h2_dual_kawase_bloom_glow_and_npr_bypass() {
-    let Some((device, queue, _info)) = request_test_device() else {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
         eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
         return;
     };
@@ -493,7 +502,7 @@ fn smoke_h2_dual_kawase_bloom_glow_and_npr_bypass() {
 
 #[test]
 fn smoke_h3_glass_refraction_split_voxel_and_4x_msaa() {
-    let Some((device, queue, _info)) = request_test_device() else {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
         eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
         return;
     };
@@ -614,7 +623,7 @@ fn smoke_h3_glass_refraction_split_voxel_and_4x_msaa() {
 
 #[test]
 fn smoke_q1_large_scene_distance_grid_and_shadow() {
-    let Some((device, queue, _info)) = request_test_device() else {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
         eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
         return;
     };
@@ -670,7 +679,7 @@ fn smoke_q1_large_scene_distance_grid_and_shadow() {
 
 #[test]
 fn smoke_s3_dynamic_environment_lighting_grid_and_sumie() {
-    let Some((device, queue, _info)) = request_test_device() else {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
         eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
         return;
     };
@@ -773,5 +782,154 @@ fn smoke_s3_dynamic_environment_lighting_grid_and_sumie() {
     assert!(
         validation_err.is_none(),
         "unexpected wgpu validation error on S3 dynamic environment/lighting/sumie render: {validation_err:?}"
+    );
+}
+
+#[test]
+fn smoke_b3_draft_mode_grid_and_encoded_formats() {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 64, 64);
+    let mut scene = SceneState::new();
+    scene.active_mode = AppMode::LowPoly;
+    scene.post_process.bloom_enabled = true;
+    tessel_core::Command::CreatePrimitiveMesh {
+        name: "B3Box".into(),
+        kind: tessel_core::PrimitiveKind::Cube,
+        size: 1.5,
+        material: tessel_core::PaletteIndex::DEFAULT_ACTIVE,
+    }
+    .apply(&mut scene)
+    .unwrap();
+
+    let cam = OrbitCamera::new();
+    let cam_2d = PixelCamera2D::new();
+
+    // 1. Standard 4x MSAA render
+    viewport.sync_scene_with_draft(&device, &queue, &scene, None, None, false);
+    let mut enc1 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("tessel-smoke-b3-standard"),
+    });
+    viewport.render_with_options(
+        &queue,
+        &mut enc1,
+        &scene,
+        &cam,
+        &cam_2d,
+        1.0,
+        tessel_render::ViewportRenderOptions {
+            render_preview: true,
+            draft_mode: false,
+        },
+        scene.light_azimuth,
+        scene.light_elevation,
+    );
+    queue.submit(Some(enc1.finish()));
+    let (w1, h1, rgba_std) = viewport
+        .capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+        .expect("B3 standard readback must succeed");
+    assert_eq!((w1, h1), (64, 64));
+
+    // 2. Draft mode (1x MSAA, skipped shadow & bloom)
+    viewport.sync_scene_with_draft(&device, &queue, &scene, None, None, true);
+    let mut enc2 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("tessel-smoke-b3-draft"),
+    });
+    viewport.render_with_options(
+        &queue,
+        &mut enc2,
+        &scene,
+        &cam,
+        &cam_2d,
+        1.0,
+        tessel_render::ViewportRenderOptions {
+            render_preview: true,
+            draft_mode: true,
+        },
+        scene.light_azimuth,
+        scene.light_elevation,
+    );
+    queue.submit(Some(enc2.finish()));
+    let (w2, h2, rgba_draft) = viewport
+        .capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+        .expect("B3 draft readback must succeed");
+    assert_eq!((w2, h2), (64, 64));
+
+    // 3. Return to 4x MSAA to verify clean state transition back
+    viewport.sync_scene_with_draft(&device, &queue, &scene, None, None, false);
+    let mut enc3 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("tessel-smoke-b3-restore"),
+    });
+    viewport.render_with_options(
+        &queue,
+        &mut enc3,
+        &scene,
+        &cam,
+        &cam_2d,
+        1.0,
+        tessel_render::ViewportRenderOptions {
+            render_preview: true,
+            draft_mode: false,
+        },
+        scene.light_azimuth,
+        scene.light_elevation,
+    );
+    queue.submit(Some(enc3.finish()));
+    let _ = viewport
+        .capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+        .expect("B3 restore readback must succeed");
+
+    // 4. Encode real GPU readback to PNG/JPEG/WebP and 2x2 contact sheet
+    let png = tessel_render::encode_rgba_image(
+        w2,
+        h2,
+        &rgba_draft,
+        tessel_render::ImageOutputFormat::Png,
+        85,
+    )
+    .unwrap();
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let jpg = tessel_render::encode_rgba_image(
+        w2,
+        h2,
+        &rgba_draft,
+        tessel_render::ImageOutputFormat::Jpeg,
+        75,
+    )
+    .unwrap();
+    assert!(jpg.starts_with(&[0xFF, 0xD8, 0xFF]));
+    let webp = tessel_render::encode_rgba_image(
+        w2,
+        h2,
+        &rgba_draft,
+        tessel_render::ImageOutputFormat::Webp,
+        85,
+    )
+    .unwrap();
+    assert!(webp.starts_with(b"RIFF") && &webp[8..12] == b"WEBP");
+
+    let (gw, gh, grid_rgba) = tessel_render::compose_rgba_grid_2x2(
+        &[
+            (w1, h1, rgba_std.clone()),
+            (w2, h2, rgba_draft.clone()),
+            (w1, h1, rgba_std),
+            (w2, h2, rgba_draft),
+        ],
+        64,
+        64,
+    )
+    .unwrap();
+    assert_eq!((gw, gh), (128, 128));
+    assert_eq!(grid_rgba.len(), 128 * 128 * 4);
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on B3 draft/grid pipeline: {validation_err:?}"
     );
 }

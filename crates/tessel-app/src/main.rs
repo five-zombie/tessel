@@ -18,8 +18,26 @@ use tracing_subscriber::EnvFilter;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("mcp") {
-        let export_dir = parse_export_dir(&args[2..]);
-        let mut server = tessel_ai::McpServer::new(export_dir);
+        let cli = match parse_mcp_args(&args[2..]) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("Tessel MCP argument error: {err}");
+                std::process::exit(2);
+            }
+        };
+        if cli.show_help {
+            println!(
+                "Usage: tessel mcp [OPTIONS]\n\
+                 \n\
+                 Options:\n\
+                   --export-dir <dir>        Sandbox directory for exports (default: ./exports)\n\
+                   --modes <list>            Comma-separated mode-scoped toolsets (all|scene|pixel|voxel|lowpoly|character|camera|viewport|project)\n\
+                   --toolsets <list>         Alias for --modes\n\
+                   -h, --help                Show this help"
+            );
+            return;
+        }
+        let mut server = tessel_ai::McpServer::with_tool_modes(cli.export_dir, cli.tool_modes);
         if let Err(err) = server.run_stdio() {
             eprintln!("Tessel MCP server error: {err}");
             std::process::exit(1);
@@ -45,18 +63,68 @@ fn main() {
     }
 }
 
-fn parse_export_dir(args: &[String]) -> PathBuf {
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        if arg == "--export-dir" {
-            if let Some(dir) = iter.next() {
-                return PathBuf::from(dir);
+#[derive(Debug, PartialEq)]
+struct McpCliArgs {
+    export_dir: PathBuf,
+    tool_modes: Vec<tessel_ai::ToolMode>,
+    show_help: bool,
+}
+
+fn parse_mcp_args(args: &[String]) -> Result<McpCliArgs, String> {
+    let mut out = McpCliArgs {
+        export_dir: std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join("exports"),
+        tool_modes: Vec::new(),
+        show_help: false,
+    };
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "-h" || arg == "--help" {
+            out.show_help = true;
+            return Ok(out);
+        } else if arg == "--export-dir" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| "missing value for --export-dir".to_string())?;
+            if val.trim().is_empty() || val.starts_with('-') {
+                return Err(format!("invalid value '{val}' for --export-dir"));
             }
+            out.export_dir = PathBuf::from(val);
+        } else if let Some(val) = arg.strip_prefix("--export-dir=") {
+            if val.trim().is_empty() || val.starts_with('-') {
+                return Err(format!("invalid value '{val}' for --export-dir"));
+            }
+            out.export_dir = PathBuf::from(val);
+        } else if arg == "--modes" || arg == "--toolsets" {
+            i += 1;
+            let val = args
+                .get(i)
+                .ok_or_else(|| format!("missing value for {arg}"))?;
+            let parsed = tessel_ai::parse_tool_modes(val).map_err(|e| e.to_string())?;
+            for m in parsed {
+                if !out.tool_modes.contains(&m) {
+                    out.tool_modes.push(m);
+                }
+            }
+        } else if let Some(val) = arg
+            .strip_prefix("--modes=")
+            .or_else(|| arg.strip_prefix("--toolsets="))
+        {
+            let parsed = tessel_ai::parse_tool_modes(val).map_err(|e| e.to_string())?;
+            for m in parsed {
+                if !out.tool_modes.contains(&m) {
+                    out.tool_modes.push(m);
+                }
+            }
+        } else {
+            return Err(format!("unknown flag '{arg}' (run `tessel mcp --help`)"));
         }
+        i += 1;
     }
-    std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("exports")
+    Ok(out)
 }
 
 #[derive(Debug, PartialEq)]
@@ -285,5 +353,32 @@ mod batch_cli_tests {
 
         let bad = vec!["--bogus".to_string()];
         assert!(parse_batch_args(&bad).is_err());
+    }
+
+    #[test]
+    fn parse_mcp_args_parses_modes_and_export_dir_and_rejects_unknown() {
+        let raw: Vec<String> = vec![
+            "--export-dir=/tmp/tessel_out",
+            "--modes=lowpoly,scene,camera",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let parsed = parse_mcp_args(&raw).unwrap();
+        assert_eq!(parsed.export_dir, PathBuf::from("/tmp/tessel_out"));
+        assert_eq!(
+            parsed.tool_modes,
+            vec![
+                tessel_ai::ToolMode::LowPoly,
+                tessel_ai::ToolMode::Scene,
+                tessel_ai::ToolMode::Camera,
+            ]
+        );
+        assert!(!parsed.show_help);
+
+        assert!(parse_mcp_args(&["--modes=nonexistent".into()]).is_err());
+        assert!(parse_mcp_args(&["--unknown".into()]).is_err());
+        assert!(parse_mcp_args(&["--export-dir".into(), "--modes".into()]).is_err());
+        assert!(parse_mcp_args(&["--export-dir=   ".into()]).is_err());
     }
 }

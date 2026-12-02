@@ -1,6 +1,7 @@
 pub mod camera;
 pub mod error;
 pub mod grid_pass;
+pub mod image_encode;
 pub mod mesh_pass;
 pub mod overlay_pass;
 pub mod pixel_pass;
@@ -10,11 +11,14 @@ pub mod vertex;
 pub mod viewport;
 
 pub use camera::{
-    closest_point_on_axis, pick_move_gizmo, CameraPreset, GizmoAxis, OrbitCamera,
-    TransformGizmoMode, MAX_CAMERA_DISTANCE, MIN_CAMERA_DISTANCE,
+    closest_point_on_axis, pick_move_gizmo, CameraFramingReport, CameraPreset, GizmoAxis,
+    OrbitCamera, TransformGizmoMode, MAX_CAMERA_DISTANCE, MIN_CAMERA_DISTANCE,
 };
 pub use error::RenderError;
+pub use image_encode::{
+    compose_rgba_grid_2x2, encode_rgba_image, resize_rgba_image, ImageOutputFormat,
+};
 pub use overlay_pass::{PlacementGhost, GIZMO_AXIS_LEN};
 pub use pixel_pass::PixelCamera2D;
 pub use vertex::{CameraUniform, StudioVertex3D};
-pub use viewport::ViewportRenderer;
+pub use viewport::{ViewportRenderOptions, ViewportRenderer};

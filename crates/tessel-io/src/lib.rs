@@ -536,6 +536,11 @@ pub fn resolve_safe_export_path(allowed_dir: &Path, filename: &str) -> Result<Pa
     if filename.trim().is_empty() {
         return Err(IoError::ExportPathDenied("empty filename".into()));
     }
+    if filename.contains('\0') || filename.contains('\\') {
+        return Err(IoError::ExportPathDenied(
+            "filename contains forbidden control or separator character".into(),
+        ));
+    }
     let candidate = Path::new(filename);
     let joined = if candidate.is_absolute() {
         for comp in candidate.components() {
@@ -606,6 +611,51 @@ pub fn resolve_safe_export_path(allowed_dir: &Path, filename: &str) -> Result<Pa
         }
     }
     Ok(joined)
+}
+
+/// Atomically writes `bytes` to `target` inside `allowed_dir`, creating parent directories and
+/// re-verifying canonical parent containment after directory creation to defeat symlink TOCTOU.
+pub fn write_export_bytes_atomic(
+    allowed_dir: &Path,
+    target: &Path,
+    bytes: &[u8],
+) -> Result<(), IoError> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+        let canon_allowed = fs::canonicalize(allowed_dir).map_err(|_| {
+            IoError::ExportPathDenied("allowed export root cannot be canonicalized".into())
+        })?;
+        let canon_parent = fs::canonicalize(parent).map_err(|_| {
+            IoError::ExportPathDenied("export parent directory cannot be canonicalized".into())
+        })?;
+        if !canon_parent.starts_with(&canon_allowed) {
+            return Err(IoError::ExportPathDenied(
+                "export directory escapes allowed root".into(),
+            ));
+        }
+    }
+    static EXPORT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = EXPORT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("export");
+    let tmp_path = target.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+    let write_res: Result<(), IoError> = (|| {
+        use std::io::Write as _;
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp_path, target)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Exports the current scene in `format` into `allowed_dir/filename` safely.
@@ -695,40 +745,8 @@ pub fn export_scene_to_dir_with_options(
         }
     };
 
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-        if let (Ok(canon_allowed), Ok(canon_parent)) =
-            (fs::canonicalize(allowed_dir), fs::canonicalize(parent))
-        {
-            if !canon_parent.starts_with(&canon_allowed) {
-                return Err(IoError::ExportPathDenied(
-                    "export directory escapes allowed root".into(),
-                ));
-            }
-        }
-    }
-    static EXPORT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = EXPORT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let pid = std::process::id();
-    let file_name = target
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("export");
-    let tmp_path = target.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+    write_export_bytes_atomic(allowed_dir, &target, &bytes)?;
     let size = bytes.len();
-    let write_res: Result<(), IoError> = (|| {
-        use std::io::Write as _;
-        let mut f = fs::File::create(&tmp_path)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp_path, &target)?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
     tracing::info!(
         format = ?format,
         preset = ?opts.preset,
@@ -1308,5 +1326,27 @@ mod tests {
             "detached parent_switch position must rotate to Z-Up, got {:?}",
             ps_key.position
         );
+    }
+
+    #[test]
+    fn resolve_safe_export_path_rejects_null_and_backslash_and_writes_atomically() {
+        let root = std::env::temp_dir().join(format!("tessel_io_atomic_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        assert!(matches!(
+            resolve_safe_export_path(&root, "bad\0name.png"),
+            Err(IoError::ExportPathDenied(_))
+        ));
+        assert!(matches!(
+            resolve_safe_export_path(&root, "sub\\evil.png"),
+            Err(IoError::ExportPathDenied(_))
+        ));
+
+        let safe = resolve_safe_export_path(&root, "nested/shot.png").unwrap();
+        write_export_bytes_atomic(&root, &safe, b"hello-atomic").unwrap();
+        assert_eq!(fs::read(&safe).unwrap(), b"hello-atomic");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

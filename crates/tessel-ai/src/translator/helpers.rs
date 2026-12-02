@@ -208,7 +208,35 @@ pub(super) fn is_disk_write_tool(name: &str) -> bool {
             | "mesh_bake_maps"
             | "pixel_export_sprite_sheet"
             | "viewport_render_turntable_gif"
+            | "viewport_render_bookmarks"
     )
+}
+
+/// Removes any node in `ids` whose ancestor is also present in `ids`, preventing double-shifting
+/// when applying world-space bulk deltas or bulk grounding across hierarchical matches.
+pub(super) fn filter_out_descendants(scene: &SceneState, ids: &[NodeId]) -> Vec<NodeId> {
+    if ids.len() <= 1 {
+        return ids.to_vec();
+    }
+    let id_set: std::collections::BTreeSet<NodeId> = ids.iter().copied().collect();
+    ids.iter()
+        .copied()
+        .filter(|&id| {
+            let mut cur = scene.nodes.get(&id).and_then(|n| n.parent);
+            let mut hops = 0usize;
+            while let Some(pid) = cur {
+                if id_set.contains(&pid) {
+                    return false;
+                }
+                hops += 1;
+                if hops > scene.nodes.len() {
+                    break;
+                }
+                cur = scene.nodes.get(&pid).and_then(|n| n.parent);
+            }
+            true
+        })
+        .collect()
 }
 
 /// Returns a canonical (or absolute fallback) display string for the sandboxed export directory.
@@ -762,4 +790,229 @@ pub(super) fn parse_symmetry_2d(args: &Value) -> Result<tessel_core::Symmetry2D,
         x: parse_opt_bool(args, "mirror_x")?,
         y: parse_opt_bool(args, "mirror_y")?,
     })
+}
+
+/// Linear-time glob matcher supporting `*` (0+ chars) and `?` (single char).
+/// Safe against catastrophic backtracking on untrusted patterns.
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    const MAX_GLOB_CHARS: usize = 256;
+    let p: Vec<char> = pattern.chars().take(MAX_GLOB_CHARS).collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+pub(super) fn pattern_has_glob_wildcard(pattern: &str) -> bool {
+    pattern.contains('*') || pattern.contains('?')
+}
+
+/// Matches scene node IDs by exact name or glob pattern (`*`, `?`) in deterministic `NodeId` order.
+pub(super) fn match_node_ids_by_name_pattern(
+    scene: &SceneState,
+    raw_pattern: &str,
+) -> Result<Vec<NodeId>, AiError> {
+    let pattern = raw_pattern.trim();
+    if pattern.is_empty() {
+        return Err(AiError::InvalidArguments(
+            "'node_name' must not be empty".into(),
+        ));
+    }
+    let has_glob = pattern_has_glob_wildcard(pattern);
+    let matched: Vec<NodeId> = scene
+        .nodes
+        .iter()
+        .filter_map(|(&id, node)| {
+            let ok = if has_glob {
+                glob_match(pattern, &node.name)
+            } else {
+                node.name == pattern
+            };
+            ok.then_some(id)
+        })
+        .collect();
+    Ok(matched)
+}
+
+/// Resolves an optional pair `(id_key, name_key)` to a single unique `NodeId`.
+pub(super) fn resolve_optional_single_node_id(
+    args: &Value,
+    id_key: &str,
+    name_key: &str,
+    scene: &SceneState,
+) -> Result<Option<NodeId>, AiError> {
+    let id_val = match args.get(id_key) {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let raw = v.as_u64().filter(|&n| n >= 1).ok_or_else(|| {
+                AiError::InvalidArguments(format!("'{id_key}' must be an integer >= 1"))
+            })?;
+            Some(NodeId(raw))
+        }
+    };
+    let name_val = parse_opt_str(args, name_key)?;
+    match (id_val, name_val) {
+        (Some(id), Some(name)) => {
+            let matched = match_node_ids_by_name_pattern(scene, name)?;
+            if !matched.contains(&id) {
+                return Err(AiError::InvalidArguments(format!(
+                    "conflicting '{id_key}' ({}) and '{name_key}' ('{name}')",
+                    id.0
+                )));
+            }
+            Ok(Some(id))
+        }
+        (Some(id), None) => Ok(Some(id)),
+        (None, Some(name)) => {
+            let matched = match_node_ids_by_name_pattern(scene, name)?;
+            match matched.as_slice() {
+                [] => Err(AiError::InvalidArguments(format!(
+                    "no node matching '{name_key}' = '{name}'"
+                ))),
+                [only] => Ok(Some(*only)),
+                many => {
+                    let preview: Vec<String> = many
+                        .iter()
+                        .take(6)
+                        .map(|id| {
+                            let n = scene.nodes.get(id).map(|nd| nd.name.as_str()).unwrap_or("");
+                            format!("{} ({n})", id.0)
+                        })
+                        .collect();
+                    Err(AiError::InvalidArguments(format!(
+                        "'{name_key}' = '{name}' matched {} nodes [{}]; pass explicit '{id_key}' or a unique name",
+                        many.len(),
+                        preview.join(", ")
+                    )))
+                }
+            }
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+/// Resolves `(id_key, name_key)` to a single `NodeId`, optionally falling back to `scene.selected_node`.
+pub(super) fn resolve_single_node_id(
+    args: &Value,
+    id_key: &str,
+    name_key: &str,
+    scene: &SceneState,
+    allow_selected_fallback: bool,
+) -> Result<NodeId, AiError> {
+    if let Some(id) = resolve_optional_single_node_id(args, id_key, name_key, scene)? {
+        return Ok(id);
+    }
+    if allow_selected_fallback {
+        if let Some(sel) = scene.selected_node {
+            return Ok(sel);
+        }
+    }
+    Err(AiError::InvalidArguments(format!(
+        "missing '{id_key}' (or '{name_key}')"
+    )))
+}
+
+/// Resolves `node_id` or `node_name` (supporting `*`/`?` glob patterns for bulk ops) to one or more `NodeId`s.
+pub(super) fn resolve_multi_node_ids(
+    args: &Value,
+    scene: &SceneState,
+    allow_selected_fallback: bool,
+) -> Result<Vec<NodeId>, AiError> {
+    if let Some(v) = args.get("node_id").filter(|v| !v.is_null()) {
+        let raw = v
+            .as_u64()
+            .filter(|&n| n >= 1)
+            .ok_or_else(|| AiError::InvalidArguments("'node_id' must be an integer >= 1".into()))?;
+        let id = NodeId(raw);
+        if let Some(name) = parse_opt_str(args, "node_name")? {
+            let matched = match_node_ids_by_name_pattern(scene, name)?;
+            if !matched.contains(&id) {
+                return Err(AiError::InvalidArguments(format!(
+                    "conflicting 'node_id' ({}) and 'node_name' ('{name}')",
+                    id.0
+                )));
+            }
+        }
+        return Ok(vec![id]);
+    }
+    if let Some(name) = parse_opt_str(args, "node_name")? {
+        let matched = match_node_ids_by_name_pattern(scene, name)?;
+        if matched.is_empty() {
+            return Err(AiError::InvalidArguments(format!(
+                "no nodes matching 'node_name' = '{name}'"
+            )));
+        }
+        return Ok(matched);
+    }
+    if allow_selected_fallback {
+        if let Some(sel) = scene.selected_node {
+            return Ok(vec![sel]);
+        }
+    }
+    Err(AiError::InvalidArguments(
+        "missing 'node_id' or 'node_name'".into(),
+    ))
+}
+
+/// Parses an Euler rotation `[pitch, yaw, roll]` in degrees from an arbitrary JSON field key.
+pub(super) fn parse_euler_deg_field(
+    val: &Value,
+    field: &str,
+) -> Result<Option<glam::Quat>, AiError> {
+    let Some(raw) = val.get(field) else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let arr = raw.as_array().ok_or_else(|| {
+        AiError::InvalidArguments(format!(
+            "'{field}' must be an array of 3 numbers [pitch, yaw, roll]"
+        ))
+    })?;
+    if arr.len() != 3 {
+        return Err(AiError::InvalidArguments(format!(
+            "'{field}' must have 3 numbers [pitch, yaw, roll]"
+        )));
+    }
+    let mut deg = [0.0f32; 3];
+    for (i, item) in arr.iter().enumerate() {
+        let n = item
+            .as_f64()
+            .ok_or_else(|| AiError::InvalidArguments(format!("'{field}[{i}]' must be a number")))?
+            as f32;
+        if !n.is_finite() {
+            return Err(AiError::InvalidArguments(format!(
+                "'{field}[{i}]' must be finite"
+            )));
+        }
+        deg[i] = n;
+    }
+    Ok(Some(glam::Quat::from_euler(
+        glam::EulerRot::XYZ,
+        deg[0].to_radians(),
+        deg[1].to_radians(),
+        deg[2].to_radians(),
+    )))
 }

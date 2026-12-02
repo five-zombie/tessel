@@ -44,6 +44,13 @@ pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Default upper bound for synchronous GPU-to-CPU viewport readback before timing out.
 pub const DEFAULT_READBACK_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Per-frame render options controlling preview overlays and lightweight Draft mode.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ViewportRenderOptions {
+    pub render_preview: bool,
+    pub draft_mode: bool,
+}
+
 /// Owns the offscreen viewport render targets and orchestrates 2D/3D HDR + post-process passes.
 pub struct ViewportRenderer {
     size: (u32, u32),
@@ -254,7 +261,26 @@ impl ViewportRenderer {
         hover_voxel: Option<VoxelCoord>,
         active_gizmo_axis: Option<GizmoAxis>,
     ) {
-        let msaa_changed = self.set_sample_count(device, scene.npr_look.msaa_samples);
+        self.sync_scene_with_draft(device, queue, scene, hover_voxel, active_gizmo_axis, false);
+    }
+
+    /// Synchronizes scene geometry to GPU buffers. When `draft_mode` is `true`, forces 1x MSAA
+    /// so lightweight offscreen previews skip 4x multisample allocation and resolve overhead.
+    pub fn sync_scene_with_draft(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &SceneState,
+        hover_voxel: Option<VoxelCoord>,
+        active_gizmo_axis: Option<GizmoAxis>,
+        draft_mode: bool,
+    ) {
+        let requested_msaa = if draft_mode {
+            1
+        } else {
+            scene.npr_look.msaa_samples
+        };
+        let msaa_changed = self.set_sample_count(device, requested_msaa);
         let playback_time_bits = scene
             .character_rig
             .as_ref()
@@ -814,6 +840,37 @@ impl ViewportRenderer {
         light_azimuth: f32,
         light_elevation: f32,
     ) {
+        self.render_with_options(
+            queue,
+            encoder,
+            scene,
+            camera_3d,
+            camera_2d,
+            pixels_per_point,
+            ViewportRenderOptions {
+                render_preview,
+                draft_mode: false,
+            },
+            light_azimuth,
+            light_elevation,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_options(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &SceneState,
+        camera_3d: &OrbitCamera,
+        camera_2d: &PixelCamera2D,
+        pixels_per_point: f32,
+        options: ViewportRenderOptions,
+        light_azimuth: f32,
+        light_elevation: f32,
+    ) {
+        let render_preview = options.render_preview;
+        let draft_mode = options.draft_mode;
         let clear_color = srgb_rgb_to_wgpu_clear_color(scene.environment.background_color);
         match scene.active_mode {
             AppMode::Pixel => {
@@ -859,7 +916,7 @@ impl ViewportRenderer {
                     uniform.light_dir[1],
                     uniform.light_dir[2],
                 );
-                self.mesh_pass.render_shadow_map(
+                self.mesh_pass.render_shadow_map_with_options(
                     queue,
                     encoder,
                     light_dir,
@@ -871,6 +928,7 @@ impl ViewportRenderer {
                     &scene.environment,
                     &scene.lighting,
                     scene.lookdev_preset,
+                    draft_mode,
                 );
 
                 // Pass 2: Main 3D HDR Opaque Pass (Rgba16Float, MSAA StoreOp::Store preserved for Pass 2.5)
@@ -962,11 +1020,19 @@ impl ViewportRenderer {
                         .draw_translucent(&mut pass, scene.shading_mode, cam_pos);
                 }
 
-                // Pass 3 & 4: Dual-Kawase Bloom + Final HDR -> LDR Composite (Exposure + ACES, NPR bypass)
+                // Pass 3 & 4: Dual-Kawase Bloom (skipped in Draft mode) + Final HDR -> LDR Composite
+                let effective_pp = if draft_mode {
+                    let mut pp = scene.post_process;
+                    pp.bloom_enabled = false;
+                    pp.bloom_intensity = 0.0;
+                    pp
+                } else {
+                    scene.post_process
+                };
                 self.post_process_pass.execute(
                     queue,
                     encoder,
-                    &scene.post_process,
+                    &effective_pp,
                     scene.shading_mode,
                     &self.color_view,
                 );

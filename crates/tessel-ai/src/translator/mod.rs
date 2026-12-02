@@ -4,6 +4,7 @@ mod mesh;
 mod pixel;
 mod project;
 mod scene;
+mod spatial;
 #[cfg(test)]
 mod tests;
 mod voxel;
@@ -16,6 +17,51 @@ use tessel_core::{HistoryStack, SceneState};
 use crate::error::AiError;
 
 pub(crate) use helpers::canonical_export_dir_string;
+pub use helpers::glob_match;
+
+/// Tools that natively handle `node_name` / glob patterns directly (e.g. bulk operations or filters).
+fn handles_node_name_natively(name: &str) -> bool {
+    matches!(
+        name,
+        "scene_inspect"
+            | "scene_list_nodes"
+            | "scene_set_node_transform"
+            | "set_node_transform"
+            | "scene_delete_node"
+            | "scene_set_node_visibility"
+            | "scene_set_parent"
+            | "scene_raycast"
+            | "scene_snap_to_surface"
+            | "scene_ground_node"
+            | "scene_align_to_node"
+            | "scene_check_overlaps"
+    )
+}
+
+/// Resolves `node_name` into `node_id` centrally so all single-node tools across
+/// scene/mesh/voxel/pixel/character seamlessly accept `node_name` (exact or unique glob).
+fn maybe_resolve_node_name_arg(
+    tool_name: &str,
+    args: &Value,
+    scene: &SceneState,
+) -> Result<Option<Value>, AiError> {
+    if handles_node_name_natively(tool_name) {
+        return Ok(None);
+    }
+    let Some(obj) = args.as_object() else {
+        return Ok(None);
+    };
+    if !obj.get("node_name").is_some_and(|v| !v.is_null()) {
+        return Ok(None);
+    }
+    let resolved = helpers::resolve_optional_single_node_id(args, "node_id", "node_name", scene)?;
+    if let Some(id) = resolved {
+        let mut patched = obj.clone();
+        patched.insert("node_id".into(), json!(id.0));
+        return Ok(Some(Value::Object(patched)));
+    }
+    Ok(None)
+}
 
 /// Translates an AI / MCP tool invocation into deterministic `Command` executions on `SceneState`.
 pub fn execute_tool_call(
@@ -25,6 +71,19 @@ pub fn execute_tool_call(
     history: &mut HistoryStack,
     allowed_export_dir: &Path,
 ) -> Result<Value, AiError> {
+    let resolved_buf = maybe_resolve_node_name_arg(name, args, scene)?;
+    let args = resolved_buf.as_ref().unwrap_or(args);
+
+    if matches!(
+        name,
+        "scene_raycast"
+            | "scene_snap_to_surface"
+            | "scene_ground_node"
+            | "scene_align_to_node"
+            | "scene_check_overlaps"
+    ) {
+        return spatial::execute(name, args, scene, history, allowed_export_dir);
+    }
     if name.starts_with("voxel_") {
         return voxel::execute(name, args, scene, history, allowed_export_dir);
     }
@@ -46,6 +105,7 @@ pub fn execute_tool_call(
         || name == "viewport_set_shading_mode"
         || name == "viewport_set_grid"
         || name == "set_node_transform"
+        || name == "camera_list_bookmarks"
     {
         return scene::execute(name, args, scene, history, allowed_export_dir);
     }
@@ -56,7 +116,11 @@ pub fn execute_tool_call(
         "viewport_set_preview" => Err(AiError::InvalidArguments(
             "viewport_set_preview needs the live GUI viewport (HTTP bridge)".into(),
         )),
-        "viewport_screenshot" | "viewport_render_turntable_gif" => Err(AiError::InvalidArguments(
+        "viewport_screenshot"
+        | "viewport_screenshot_grid"
+        | "viewport_render_bookmarks"
+        | "viewport_screenshot_read_chunk"
+        | "viewport_render_turntable_gif" => Err(AiError::InvalidArguments(
             "viewport rendering tools are served by the MCP server itself (needs its own GPU); the Direct AI path has no renderer".into(),
         )),
         other => Err(AiError::UnknownTool(other.to_string())),
@@ -64,10 +128,12 @@ pub fn execute_tool_call(
 }
 
 /// Filtering and verbosity options for `scene_inspect` / `scene_summary_json_with_options`.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SceneInspectOptions {
+#[derive(Debug, Clone, Default)]
+pub struct SceneInspectOptions<'a> {
     /// `None` = all nodes, `Some(None)` = root-level nodes only, `Some(Some(pid))` = direct children of `pid`.
     pub parent_filter: Option<Option<tessel_core::NodeId>>,
+    /// Optional exact name or glob pattern (`*`, `?`) to filter returned nodes.
+    pub name_glob: Option<&'a str>,
     /// When `true`, returns compact per-node summaries and omits verbose scene environment/lighting blocks.
     pub summary_only: bool,
 }
@@ -76,7 +142,7 @@ pub fn scene_summary_json(scene: &SceneState) -> Value {
     scene_summary_json_with_options(scene, SceneInspectOptions::default())
 }
 
-pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOptions) -> Value {
+pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOptions<'_>) -> Value {
     let total_nodes = scene.nodes.len();
     let nodes: Vec<Value> = scene
         .nodes
@@ -84,6 +150,16 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
         .filter(|n| match opts.parent_filter {
             None => true,
             Some(expected_parent) => n.parent == expected_parent,
+        })
+        .filter(|n| match opts.name_glob {
+            None => true,
+            Some(pat) => {
+                if pat.contains('*') || pat.contains('?') {
+                    glob_match(pat, &n.name)
+                } else {
+                    n.name == pat
+                }
+            }
         })
         .map(|n| {
             let world_bounds = scene.node_world_bounds(n.id).map(|(wmin, wmax)| {

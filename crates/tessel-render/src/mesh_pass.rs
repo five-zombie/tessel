@@ -1260,7 +1260,42 @@ impl MeshPass {
         lighting: &LightingSettings,
         lookdev_preset: LookDevPreset,
     ) {
-        let has_geo = self.index_count > 0 || self.textured_draws.iter().any(|d| d.cast_shadow);
+        self.render_shadow_map_with_options(
+            queue,
+            encoder,
+            light_dir,
+            min,
+            max,
+            shading_mode,
+            post_process,
+            sumie,
+            environment,
+            lighting,
+            lookdev_preset,
+            false,
+        );
+    }
+
+    /// Updates lighting/fog/NPR uniforms and optionally skips the 2048x2048 directional shadow pass
+    /// when `skip_shadow_pass` is `true` (used by lightweight Draft screenshot mode).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_shadow_map_with_options(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        light_dir: glam::Vec3,
+        min: [f32; 3],
+        max: [f32; 3],
+        shading_mode: ViewportShadingMode,
+        post_process: &PostProcessSettings,
+        sumie: &SumieSettings,
+        environment: &EnvironmentSettings,
+        lighting: &LightingSettings,
+        lookdev_preset: LookDevPreset,
+        skip_shadow_pass: bool,
+    ) {
+        let has_geo = !skip_shadow_pass
+            && (self.index_count > 0 || self.textured_draws.iter().any(|d| d.cast_shadow));
         let light_vp = compute_light_view_proj(light_dir, min, max);
         let (_, scene_radius) = scene_bounds_sphere(min, max);
         let texel_world = (2.5 * scene_radius) / SHADOW_MAP_SIZE as f32;
@@ -1291,7 +1326,11 @@ impl MeshPass {
             preset_tint[2] * key_col[2],
             preset_tint[3] * amb_mult,
         ];
-        let shadow_strength = finite_or(lighting.shadow_strength, 0.55).clamp(0.0, 1.0);
+        let shadow_strength = if skip_shadow_pass {
+            0.0
+        } else {
+            finite_or(lighting.shadow_strength, 0.55).clamp(0.0, 1.0)
+        };
         let band_lo = finite_or(sumie.band_thresholds[0], 0.22).clamp(0.0, 1.0);
         let band_hi = finite_or(sumie.band_thresholds[1], 0.58).clamp(band_lo, 1.0);
         let uniform = ShadowMapUniform {
@@ -1348,6 +1387,10 @@ impl MeshPass {
             sky_zenith: [sky_zen_col[0], sky_zen_col[1], sky_zen_col[2], 0.0],
         };
         queue.write_buffer(&self.shadow_uniform_buffer, 0, bytemuck::bytes_of(&uniform));
+
+        if skip_shadow_pass {
+            return;
+        }
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("tessel-dir-shadow-depth-pass"),

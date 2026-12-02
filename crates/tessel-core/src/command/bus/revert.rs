@@ -642,6 +642,9 @@ impl UndoDelta {
             Self::RestoreLightingSettings(previous) => {
                 scene.lighting = *previous;
             }
+            Self::RestoreSceneState(previous) => {
+                scene.replace_preserving_uid((**previous).clone());
+            }
             Self::RestorePixelCanvas { node_id, previous } => {
                 if !scene.pixel_canvases.contains_key(node_id) {
                     return Err(CoreError::PixelCanvasNotFound(*node_id));

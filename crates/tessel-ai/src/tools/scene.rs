@@ -15,7 +15,7 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "scene_inspect",
-            "description": "List and inspect scene nodes (id, name, kind, position, scale, local bounds, world_bounds, face/voxel counts) and active palette colors (1..=255). Supports optional parent_id filter, summary_only compact mode, and include_palette toggle.",
+            "description": "List and inspect scene nodes (id, name, kind, position, scale, local bounds, world_bounds, face/voxel counts) and active palette colors (1..=255). Supports optional parent_id, name_glob/node_name filter, summary_only compact mode, and include_palette toggle.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -23,6 +23,14 @@ pub(super) fn scene_tools() -> Vec<Value> {
                         "type": ["integer", "null"],
                         "minimum": 1,
                         "description": "Filter nodes to direct children of this parent node_id (pass null for root-level nodes; omit to return all nodes)"
+                    },
+                    "name_glob": {
+                        "type": "string",
+                        "description": "Filter nodes by exact name or glob pattern (* and ?), e.g. 'House_*'"
+                    },
+                    "node_name": {
+                        "type": "string",
+                        "description": "Alias for name_glob"
                     },
                     "summary_only": {
                         "type": "boolean",
@@ -57,29 +65,30 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "scene_delete_node",
-            "description": "Delete a scene node by its node_id (supports Undo/Redo). Pass recursive=true to also delete all descendants in one atomic undoable transaction.",
+            "description": "Delete a scene node by node_id or node_name (supports * / ? glob for bulk atomic deletion; Undo/Redo supported). Pass recursive=true to also delete all descendants atomically.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer", "minimum": 1 },
+                    "node_name": { "type": "string", "description": "Exact node name or glob pattern (e.g. 'Debris_*')" },
                     "recursive": {
                         "type": "boolean",
-                        "description": "When true, deletes the node and its entire descendant subtree atomically (default false)"
+                        "description": "When true, deletes matched node(s) and their descendant subtrees atomically (default false)"
                     }
-                },
-                "required": ["node_id"]
+                }
             }
         }),
         json!({
             "name": "scene_rename_node",
-            "description": "Rename an existing scene node by node_id (supports Undo/Redo).",
+            "description": "Rename an existing scene node by node_id or node_name (supports Undo/Redo).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer", "minimum": 1 },
+                    "node_name": { "type": "string", "description": "Exact name or unique glob pattern of the node to rename" },
                     "name": { "type": "string", "minLength": 1 }
                 },
-                "required": ["node_id", "name"]
+                "required": ["name"]
             }
         }),
         json!({
@@ -146,6 +155,7 @@ pub(super) fn scene_tools() -> Vec<Value> {
                     "clip_name": { "type": "string" },
                     "duration_secs": { "type": "number", "minimum": 0.05, "maximum": 600.0 },
                     "node_id": { "type": "integer", "minimum": 1 },
+                    "node_name": { "type": "string", "description": "Exact name or unique glob pattern of the target node" },
                     "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 },
                     "translation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Delta offset [dx, dy, dz] added to the node's base position (NOT absolute world coordinates; use [0,0,0] to stay at base position)" },
                     "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
@@ -161,6 +171,7 @@ pub(super) fn scene_tools() -> Vec<Value> {
                             "type": "object",
                             "properties": {
                                 "node_id": { "type": "integer", "minimum": 1 },
+                                "node_name": { "type": "string" },
                                 "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 },
                                 "translation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Delta offset [dx, dy, dz] added to the node's base position (NOT absolute world coordinates; use [0,0,0] to stay at base position)" },
                                 "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
@@ -168,7 +179,7 @@ pub(super) fn scene_tools() -> Vec<Value> {
                                 "interpolation": { "type": "string", "enum": ["linear", "step", "ease_in", "ease_out", "ease_in_out", "cubic_bezier"] },
                                 "bezier": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 }
                             },
-                            "required": ["node_id", "time_secs"]
+                            "required": ["time_secs"]
                         }
                     }
                 }
@@ -183,35 +194,42 @@ pub(super) fn scene_tools() -> Vec<Value> {
                     "clip_index": { "type": "integer", "minimum": 0 },
                     "clip_name": { "type": "string" },
                     "node_id": { "type": "integer", "minimum": 1 },
+                    "node_name": { "type": "string", "description": "Exact name or unique glob pattern of the target node" },
                     "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 }
                 },
-                "required": ["node_id", "time_secs"]
+                "required": ["time_secs"]
             }
         }),
         json!({
             "name": "scene_set_node_transform",
-            "description": "Set a scene node's world position [x,y,z], rotation_deg [pitch,yaw,roll], and/or scale [sx,sy,sz] (omitted fields keep their current values). Pass dry_run=true to preview world transform, orientation axes, and bounds without mutating the scene.",
+            "description": "Set local position/rotation_deg/scale or apply relative delta_position/delta_rotation_deg/delta_scale (in 'world' default or 'local' space). Supports node_id or node_name (including * / ? glob for atomic bulk transforms). Pass dry_run=true to preview without mutating.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer", "minimum": 1 },
+                    "node_name": { "type": "string", "description": "Exact node name or glob pattern (e.g. 'House_*') for bulk transform" },
+                    "space": { "type": "string", "enum": ["world", "local"], "description": "Coordinate space for delta_position and delta_rotation_deg (default 'world')" },
                     "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "dry_run": { "type": "boolean", "description": "When true, previews resulting world position, orientation vectors, and bounds without mutating the scene or undo history (default false)" }
+                    "delta_position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Relative translation offset [dx, dy, dz] applied in 'space'" },
+                    "delta_rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Relative Euler rotation offset [dpitch, dyaw, droll] applied in 'space'" },
+                    "delta_scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Relative additive scale offset [dsx, dsy, dsz]" },
+                    "dry_run": { "type": "boolean", "description": "When true, previews resulting transform, orientation vectors, and bounds without mutating the scene or undo history (default false)" }
                 }
             }
         }),
         json!({
             "name": "scene_set_parent",
-            "description": "Parent or group a child node under a parent_node_id (or null to unparent) so moving/rotating the parent moves all children together.",
+            "description": "Parent or group child node(s) (by node_id or node_name/glob) under parent_node_id / parent_node_name (or null to unparent).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer", "minimum": 1 },
-                    "parent_node_id": { "type": ["integer", "null"] }
-                },
-                "required": ["node_id"]
+                    "node_name": { "type": "string", "description": "Exact node name or glob pattern (e.g. 'Pillar_*')" },
+                    "parent_node_id": { "type": ["integer", "null"] },
+                    "parent_node_name": { "type": ["string", "null"], "description": "Unique name of the parent node" }
+                }
             }
         }),
         json!({
@@ -251,11 +269,12 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "scene_select_node",
-            "description": "Select an active scene node by node_id (or pass null to clear selection).",
+            "description": "Select an active scene node by node_id or node_name (or omit/pass null to clear selection).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "node_id": { "type": ["integer", "null"], "minimum": 1 }
+                    "node_id": { "type": ["integer", "null"], "minimum": 1 },
+                    "node_name": { "type": ["string", "null"], "description": "Exact name or unique glob pattern of the node to select" }
                 }
             }
         }),
@@ -275,11 +294,12 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "scene_duplicate_node",
-            "description": "Duplicate a scene node (mesh/voxel/pixel payload plus material, inheriting rig bindings). Defaults to a +0.5 X offset unless position is provided; supports optional position, rotation_deg, and scale in one atomic call. Selects the copy.",
+            "description": "Duplicate a scene node by node_id or node_name (mesh/voxel/pixel payload plus material, inheriting rig bindings). Defaults to a +0.5 X offset unless position is provided; supports optional position, rotation_deg, and scale in one atomic call. Selects the copy.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer", "minimum": 1 },
+                    "node_name": { "type": "string", "description": "Exact name or unique glob pattern of the node to duplicate" },
                     "name": { "type": "string" },
                     "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
@@ -289,30 +309,31 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "scene_set_node_visibility",
-            "description": "Show or hide a scene node (undoable).",
+            "description": "Show or hide scene node(s) by node_id or node_name (supports * / ? glob; undoable).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer", "minimum": 1 },
+                    "node_name": { "type": "string", "description": "Exact node name or glob pattern" },
                     "visible": { "type": "boolean" }
                 },
-                "required": ["node_id", "visible"]
+                "required": ["visible"]
             }
         }),
         json!({
             "name": "scene_set_node_metadata",
-            "description": "Attach glTF extras key-value metadata and/or a collision hull (box/capsule/none) to a scene node (v5.8).",
+            "description": "Attach glTF extras key-value metadata and/or a collision hull (box/capsule/none) to a scene node by node_id or node_name (v5.8).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer", "minimum": 1 },
+                    "node_name": { "type": "string", "description": "Exact name or unique glob pattern of the target node" },
                     "extras": { "type": "object", "additionalProperties": { "type": "string" } },
                     "collision_shape": { "type": "string", "enum": ["box", "capsule", "none"] },
                     "half_extents": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "radius": { "type": "number", "minimum": 0.01 },
                     "height": { "type": "number", "minimum": 0.01 }
-                },
-                "required": ["node_id"]
+                }
             }
         }),
         json!({
@@ -370,6 +391,112 @@ pub(super) fn scene_tools() -> Vec<Value> {
                     "outline_distance_scale": { "type": "number", "minimum": 0.0, "maximum": 0.5, "description": "Camera-distance outline scaling factor (0.0 = constant world-space width, default 0.08)" },
                     "ink_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3 },
                     "reset": { "type": "boolean", "description": "Reset all Sumi-e style settings to defaults before applying any overrides" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_raycast",
+            "description": "Cast a world-space ray against visible 3D meshes and voxel volumes, returning the closest hit point, outward world normal, distance, node_id, and face_id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "origin": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "direction": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "max_distance": { "type": "number", "minimum": 0.001, "maximum": 100000.0 },
+                    "node_ids": { "type": "array", "items": { "type": "integer", "minimum": 1 } },
+                    "node_name": { "type": "string", "description": "Optional exact name or glob pattern to restrict raycast targets" },
+                    "ignore_node_ids": { "type": "array", "items": { "type": "integer", "minimum": 1 } },
+                    "ignore_node_name": { "type": "string", "description": "Optional exact name or glob pattern to exclude from raycast" },
+                    "include_hidden": { "type": "boolean" }
+                },
+                "required": ["origin", "direction"]
+            }
+        }),
+        json!({
+            "name": "scene_snap_to_surface",
+            "description": "Snap a scene node flush onto the first surface hit along a ray direction (default downward [0,-1,0]), with optional clearance offset and surface-normal alignment (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "node_name": { "type": "string" },
+                    "target_node_id": { "type": "integer", "minimum": 1 },
+                    "target_node_name": { "type": "string" },
+                    "target_node_ids": { "type": "array", "items": { "type": "integer", "minimum": 1 } },
+                    "target_node_glob": { "type": "string" },
+                    "origin": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "direction": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "max_distance": { "type": "number", "minimum": 0.001, "maximum": 100000.0 },
+                    "offset": { "type": "number", "description": "Clearance offset along hit normal in meters (default 0.0)" },
+                    "align_normal": { "type": "boolean", "description": "Align node +Y axis to surface hit normal (default false)" },
+                    "dry_run": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_ground_node",
+            "description": "Drop scene node(s) (by node_id or node_name/glob) so their world bounding box bottom rests flush on target_y (default 0.0) or onto surface_node_ids/surface_node_name terrain (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "node_name": { "type": "string", "description": "Exact name or glob pattern (e.g. 'House_*') to ground multiple nodes atomically" },
+                    "target_y": { "type": "number", "description": "Target floor elevation when no surface_node_ids are specified (default 0.0)" },
+                    "surface_node_id": { "type": "integer", "minimum": 1 },
+                    "surface_node_ids": { "type": "array", "items": { "type": "integer", "minimum": 1 } },
+                    "surface_node_name": { "type": "string" },
+                    "margin": { "type": "number", "description": "Optional vertical clearance above ground in meters (default 0.0)" },
+                    "dry_run": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_align_to_node",
+            "description": "Place a scene node flush against a cardinal side (+x/-x/+y/-y/+z/-z or top/bottom/left/right/front/back) of a reference node with optional margin and orthogonal center-axis alignment (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "node_name": { "type": "string" },
+                    "reference_node_id": { "type": "integer", "minimum": 1 },
+                    "reference_node_name": { "type": "string" },
+                    "side": {
+                        "type": "string",
+                        "enum": ["+x", "-x", "+y", "-y", "+z", "-z", "top", "bottom", "left", "right", "front", "back"]
+                    },
+                    "margin": { "type": "number", "description": "Gap margin between bounds in meters (default 0.0)" },
+                    "align_axes": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["x", "y", "z"] },
+                        "description": "Optional orthogonal axes along which to center-align with the reference node"
+                    },
+                    "dry_run": { "type": "boolean" }
+                },
+                "required": ["side"]
+            }
+        }),
+        json!({
+            "name": "scene_check_overlaps",
+            "description": "Detect world-space AABB intersections/clipping between visible 3D nodes, returning penetration vectors and overlap volumes sorted by severity.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_ids": { "type": "array", "items": { "type": "integer", "minimum": 1 } },
+                    "node_name": { "type": "string", "description": "Optional exact name or glob pattern to filter checked nodes" },
+                    "epsilon": { "type": "number", "minimum": 0.0, "maximum": 10.0, "description": "Minimum penetration depth in meters to flag (default 0.001)" },
+                    "max_pairs": { "type": "integer", "minimum": 1, "maximum": 512 },
+                    "ignore_parent_child": { "type": "boolean", "description": "Ignore ancestor/descendant pairs (default true)" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_diff",
+            "description": "Summarize added, removed, and modified scene nodes since a prior revision number (since_revision) or named checkpoint (since_checkpoint) without dumping the full scene.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "since_revision": { "type": "integer", "minimum": 0 },
+                    "since_checkpoint": { "type": "string" }
                 }
             }
         }),

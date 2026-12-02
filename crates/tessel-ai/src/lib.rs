@@ -1,4 +1,5 @@
 pub mod batch;
+pub mod chunk_store;
 pub mod direct;
 pub mod error;
 pub mod headless;
@@ -11,11 +12,12 @@ pub use batch::{
     infer_export_format, parse_batch_script, parse_export_preset, run_batch, BatchConfig,
     BatchOperation, BatchReport,
 };
+pub use chunk_store::ScreenshotChunkStore;
 pub use direct::{AiProviderKind, DirectAiConfig};
 pub use error::AiError;
 pub use mcp::{
-    dispatch_mcp_message, dispatch_mcp_message_with_preview, LiveMcpRequest, LiveMcpServerHandle,
-    McpServer,
+    dispatch_mcp_message, dispatch_mcp_message_with_options, dispatch_mcp_message_with_preview,
+    LiveMcpRequest, LiveMcpServerHandle, McpDispatchOptions, McpProgressUpdate, McpServer,
 };
 pub use observability::{redact_header_value, redact_sensitive_text, LogDecision, LogRateLimiter};
-pub use tools::tool_definitions;
+pub use tools::{parse_tool_modes, tool_definitions, tool_definitions_for_modes, ToolMode};

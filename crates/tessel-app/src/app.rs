@@ -87,6 +87,7 @@ struct StudioState {
     mcp_token: String,
     live_mcp: Option<LiveMcpServerHandle>,
     mcp_debouncer: McpRedrawDebouncer,
+    mcp_chunk_store: tessel_ai::ScreenshotChunkStore,
     jobs: BackgroundJobs,
 }
 
@@ -462,6 +463,152 @@ fn select_camera_target(args: &serde_json::Value) -> Result<bool, tessel_ai::AiE
     }
 }
 
+fn resolve_framing_bounds(
+    scene: &SceneState,
+    args: &serde_json::Value,
+) -> Result<Option<(glam::Vec3, glam::Vec3, &'static str)>, tessel_ai::AiError> {
+    use tessel_ai::AiError;
+    let raw_id = args.get("node_id").filter(|v| !v.is_null());
+    let raw_name = args.get("node_name").filter(|v| !v.is_null());
+    if let Some(raw_id) = raw_id {
+        let id = raw_id
+            .as_u64()
+            .filter(|&n| n >= 1)
+            .map(tessel_core::NodeId)
+            .ok_or_else(|| AiError::InvalidArguments("'node_id' must be integer >= 1".into()))?;
+        let Some(node) = scene.nodes.get(&id) else {
+            return Err(AiError::InvalidArguments(format!(
+                "node {} not found",
+                id.0
+            )));
+        };
+        if let Some(raw_name) = raw_name {
+            let pat = raw_name
+                .as_str()
+                .ok_or_else(|| AiError::InvalidArguments("'node_name' must be a string".into()))?
+                .trim();
+            if pat.is_empty() {
+                return Err(AiError::InvalidArguments(
+                    "'node_name' must not be empty".into(),
+                ));
+            }
+            let matches_name = if pat.contains('*') || pat.contains('?') {
+                tessel_ai::translator::glob_match(pat, &node.name)
+            } else {
+                node.name == pat
+            };
+            if !matches_name {
+                return Err(AiError::InvalidArguments(format!(
+                    "'node_id' ({}) refers to '{}', which does not match 'node_name' ('{pat}')",
+                    id.0, node.name
+                )));
+            }
+        }
+        return Ok(scene.node_world_bounds(id).map(|(a, b)| (a, b, "node")));
+    }
+    if let Some(raw_name) = raw_name {
+        let pattern = raw_name
+            .as_str()
+            .ok_or_else(|| AiError::InvalidArguments("'node_name' must be a string".into()))?;
+        let trimmed = pattern.trim();
+        if trimmed.is_empty() {
+            return Err(AiError::InvalidArguments(
+                "'node_name' must not be empty".into(),
+            ));
+        }
+        let has_glob = trimmed.contains('*') || trimmed.contains('?');
+        let matched: Vec<tessel_core::NodeId> = scene
+            .nodes
+            .iter()
+            .filter_map(|(&id, n)| {
+                let ok = if has_glob {
+                    tessel_ai::translator::glob_match(trimmed, &n.name)
+                } else {
+                    n.name == trimmed
+                };
+                ok.then_some(id)
+            })
+            .collect();
+        match matched.as_slice() {
+            [] => {
+                return Err(AiError::InvalidArguments(format!(
+                    "no node matching 'node_name' = '{trimmed}'"
+                )));
+            }
+            [only] => {
+                return Ok(scene.node_world_bounds(*only).map(|(a, b)| (a, b, "node")));
+            }
+            many => {
+                let mut wmin = glam::Vec3::splat(f32::INFINITY);
+                let mut wmax = glam::Vec3::splat(f32::NEG_INFINITY);
+                let mut any = false;
+                for &nid in many {
+                    if let Some((a, b)) = scene.node_world_bounds(nid) {
+                        wmin = wmin.min(a);
+                        wmax = wmax.max(b);
+                        any = true;
+                    }
+                }
+                return Ok(any.then_some((wmin, wmax, "nodes")));
+            }
+        }
+    }
+    if let Some(sel) = scene.selected_node {
+        if let Some((a, b)) = scene.node_world_bounds(sel) {
+            return Ok(Some((a, b, "selected_node")));
+        }
+    }
+    Ok(tessel_core::scene_visible_world_bounds(scene).map(|(a, b)| (a, b, "scene")))
+}
+
+fn camera_framing_json(
+    scene: &SceneState,
+    cam: &OrbitCamera,
+    args: &serde_json::Value,
+    default_aspect: f32,
+) -> Result<serde_json::Value, tessel_ai::AiError> {
+    use tessel_ai::AiError;
+    let aspect = match args.get("aspect").filter(|v| !v.is_null()) {
+        None => {
+            if default_aspect.is_finite() && default_aspect > 0.05 {
+                default_aspect
+            } else {
+                16.0 / 9.0
+            }
+        }
+        Some(v) => {
+            let a = v.as_f64().ok_or_else(|| {
+                AiError::InvalidArguments("'aspect' must be a finite number in 0.1..=10.0".into())
+            })? as f32;
+            if !a.is_finite() || !(0.1..=10.0).contains(&a) {
+                return Err(AiError::InvalidArguments(
+                    "'aspect' must be a finite number in 0.1..=10.0".into(),
+                ));
+            }
+            a
+        }
+    };
+    let Some((bmin, bmax, target_kind)) = resolve_framing_bounds(scene, args)? else {
+        return Ok(serde_json::Value::Null);
+    };
+    let Some(report) = cam.evaluate_bounds_framing(bmin, bmax, aspect) else {
+        return Ok(serde_json::Value::Null);
+    };
+    Ok(serde_json::json!({
+        "target_kind": target_kind,
+        "aspect": aspect,
+        "fully_in_frustum": report.fully_in_frustum,
+        "any_in_frustum": report.any_in_frustum,
+        "clipped_sides": report.clipped_sides,
+        "screen_coverage_x": report.screen_coverage_x,
+        "screen_coverage_y": report.screen_coverage_y,
+        "recommended_distance": report.recommended_distance,
+        "bounds_min": report.bounds_min,
+        "bounds_max": report.bounds_max,
+    }))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn handle_camera_tool_call(
     tool_name: &str,
     args: &serde_json::Value,
@@ -469,21 +616,71 @@ fn handle_camera_tool_call(
     viewport_cam: &mut OrbitCamera,
     scene_cam: &mut OrbitCamera,
 ) -> Result<serde_json::Value, tessel_ai::AiError> {
+    handle_camera_tool_call_with_aspect(tool_name, args, scene, viewport_cam, scene_cam, 16.0 / 9.0)
+}
+
+fn handle_camera_tool_call_with_aspect(
+    tool_name: &str,
+    args: &serde_json::Value,
+    scene: &SceneState,
+    viewport_cam: &mut OrbitCamera,
+    scene_cam: &mut OrbitCamera,
+    viewport_aspect: f32,
+) -> Result<serde_json::Value, tessel_ai::AiError> {
     use tessel_ai::AiError;
     let is_scene = select_camera_target(args)?;
     let cam_label = if is_scene { "scene" } else { "viewport" };
     if tool_name == "camera_get" {
         let selected: &OrbitCamera = if is_scene { scene_cam } else { viewport_cam };
+        let framing = camera_framing_json(scene, selected, args, viewport_aspect)?;
         return Ok(serde_json::json!({
             "ok": true,
             "target_camera": cam_label,
             "camera": camera_state_json(selected),
             "viewport": camera_state_json(viewport_cam),
             "scene": camera_state_json(scene_cam),
+            "framing": framing,
         }));
     }
     let cam = if is_scene { scene_cam } else { viewport_cam };
     match tool_name {
+        "camera_apply_bookmark" => {
+            let name = args
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AiError::InvalidArguments("missing string 'name'".into()))?;
+            let bm = scene
+                .camera_bookmarks
+                .iter()
+                .find(|b| b.name == name)
+                .ok_or_else(|| {
+                    let avail: Vec<&str> = scene
+                        .camera_bookmarks
+                        .iter()
+                        .map(|b| b.name.as_str())
+                        .collect();
+                    AiError::InvalidArguments(format!(
+                        "camera bookmark '{name}' not found; available: [{}]",
+                        avail.join(", ")
+                    ))
+                })?;
+            cam.target = glam::Vec3::from_array(bm.target);
+            cam.yaw = bm.yaw;
+            cam.pitch = bm.pitch.clamp(-1.52, 1.52);
+            cam.set_distance(bm.distance);
+            cam.fov_y_radians = OrbitCamera::DEFAULT_FOV_Y_RADIANS;
+            cam.orthographic = false;
+            let framing = camera_framing_json(scene, cam, args, viewport_aspect)?;
+            Ok(serde_json::json!({
+                "ok": true,
+                "target_camera": cam_label,
+                "bookmark": bm.name,
+                "camera": camera_state_json(cam),
+                "framing": framing,
+            }))
+        }
         "camera_set_pose" => {
             let mut next = *cam;
             let mut any = false;
@@ -561,9 +758,13 @@ fn handle_camera_tool_call(
                 ));
             }
             *cam = next;
-            Ok(
-                serde_json::json!({ "ok": true, "target_camera": cam_label, "camera": camera_state_json(cam) }),
-            )
+            let framing = camera_framing_json(scene, cam, args, viewport_aspect)?;
+            Ok(serde_json::json!({
+                "ok": true,
+                "target_camera": cam_label,
+                "camera": camera_state_json(cam),
+                "framing": framing,
+            }))
         }
         "camera_focus" => {
             if !ui::viewport::focus_camera_on_selection_or_scene(scene, cam) && is_scene {
@@ -662,9 +863,11 @@ struct McpPollOutcome {
 }
 
 impl StudioState {
+    #[allow(clippy::too_many_arguments)]
     fn poll_live_mcp(
         &mut self,
         now: Instant,
+        viewport_size: (u32, u32),
         mut capture_preview: impl FnMut(
             &mut SceneState,
             OrbitCamera,
@@ -674,23 +877,41 @@ impl StudioState {
             f32,
             bool,
         ) -> Option<Vec<u8>>,
+        mut capture_live_rgba: impl FnMut(
+            &mut SceneState,
+            OrbitCamera,
+            PixelCamera2D,
+            bool,
+            f32,
+            f32,
+            bool,
+        ) -> Option<(u32, u32, Vec<u8>)>,
         mut render_offscreen: impl FnMut(
             &str,
             &SceneState,
             &std::path::Path,
             &serde_json::Value,
+            &mut tessel_ai::ScreenshotChunkStore,
+            Option<&std::sync::mpsc::SyncSender<tessel_ai::McpProgressUpdate>>,
+            Option<OrbitCamera>,
+            &dyn Fn() -> bool,
         ) -> Result<serde_json::Value, tessel_ai::AiError>,
     ) -> McpPollOutcome {
         let mut outcome = McpPollOutcome::default();
-        let pending: Vec<_> = match &self.live_mcp {
-            Some(handle) => std::iter::from_fn(|| handle.rx.try_recv().ok()).collect(),
-            None => return outcome,
-        };
-        if pending.is_empty() {
+        if self.live_mcp.is_none() {
             return outcome;
         }
+        let (vp_w, vp_h) = viewport_size;
+        let viewport_aspect = vp_w.max(1) as f32 / vp_h.max(1) as f32;
         let mut cached_preview: Option<Option<Vec<u8>>> = None;
-        for req in pending {
+        loop {
+            let req = match self.live_mcp.as_ref().and_then(|h| h.rx.try_recv().ok()) {
+                Some(r) => r,
+                None => break,
+            };
+            if req.is_cancelled() {
+                continue;
+            }
             let wants_preview = req
                 .payload
                 .get("params")
@@ -732,10 +953,19 @@ impl StudioState {
             } else {
                 ""
             };
-            let is_live_intercept = call_name.starts_with("camera_")
+            let is_live_camera =
+                call_name.starts_with("camera_") && call_name != "camera_list_bookmarks";
+            let is_render_tool = matches!(
+                call_name,
+                "viewport_screenshot"
+                    | "viewport_screenshot_grid"
+                    | "viewport_render_bookmarks"
+                    | "viewport_render_turntable_gif"
+            );
+            let is_live_intercept = is_live_camera
                 || call_name == "viewport_set_preview"
-                || call_name == "viewport_screenshot"
-                || call_name == "viewport_render_turntable_gif";
+                || call_name == "viewport_screenshot_read_chunk"
+                || is_render_tool;
             let invalid_args_reply = if is_live_intercept {
                 let raw_args = req.payload.get("params").and_then(|p| p.get("arguments"));
                 if !matches!(
@@ -760,7 +990,7 @@ impl StudioState {
             };
             let reply = if let Some(err_reply) = invalid_args_reply {
                 err_reply
-            } else if call_name.starts_with("camera_") {
+            } else if is_live_camera {
                 let params = req
                     .payload
                     .get("params")
@@ -777,12 +1007,13 @@ impl StudioState {
                     .unwrap_or(serde_json::Value::Null);
                 let mut vp_goal = self.camera_3d_target.unwrap_or(self.camera_3d);
                 let mut sc_goal = self.showcase_camera_target.unwrap_or(self.showcase_camera);
-                let result = match handle_camera_tool_call(
+                let result = match handle_camera_tool_call_with_aspect(
                     call_name,
                     &args,
                     &self.scene,
                     &mut vp_goal,
                     &mut sc_goal,
+                    viewport_aspect,
                 ) {
                     Ok(val) => {
                         if call_name != "camera_get" {
@@ -847,10 +1078,36 @@ impl StudioState {
                     "id": id,
                     "result": result,
                 }))
-            } else if call_name == "viewport_screenshot"
-                || call_name == "viewport_render_turntable_gif"
-            {
-                if self.mcp_debouncer.flush() {
+            } else if call_name == "viewport_screenshot_read_chunk" {
+                let id = req
+                    .payload
+                    .get("id")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                let args = req
+                    .payload
+                    .get("params")
+                    .and_then(|p| p.get("arguments"))
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let result = match self.mcp_chunk_store.execute_read_chunk(&args) {
+                    Ok(val) => serde_json::json!({
+                        "content": [{ "type": "text", "text": val.to_string() }],
+                        "isError": false
+                    }),
+                    Err(err) => serde_json::json!({
+                        "content": [{ "type": "text", "text": err.to_structured_json().to_string() }],
+                        "isError": true
+                    }),
+                };
+                Some(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": result,
+                }))
+            } else if is_render_tool {
+                let flushed = self.mcp_debouncer.flush();
+                if flushed {
                     outcome.request_redraw = true;
                 }
                 let id = req
@@ -867,14 +1124,94 @@ impl StudioState {
                 if call_name == "viewport_screenshot" {
                     apply_live_screenshot_preview_default(&mut args, self.render_preview);
                 }
-                let result = match render_offscreen(
-                    call_name,
-                    &self.scene,
-                    &self.export_dialog.output_dir,
-                    &args,
-                ) {
+                let is_cancelled = || req.is_cancelled();
+                let render_res = if call_name == "viewport_screenshot" {
+                    match tessel_ai::headless::parse_screenshot_args(&args) {
+                        Ok(parsed) => {
+                            let live_fb_eligible = parsed.prefers_live_framebuffer()
+                                && parsed.preview == self.render_preview
+                                && self.camera_3d_target.is_none()
+                                && vp_w >= 16
+                                && vp_h >= 16
+                                && (self.scene.active_mode != tessel_core::AppMode::Pixel
+                                    || self.scene.active_pixel_node().is_some_and(|pid| {
+                                        self.scene.pixel_canvases.get(&pid).is_some_and(|c| {
+                                            self.last_fitted_pixel_canvas
+                                                == Some((pid, c.width, c.height))
+                                        })
+                                    }));
+                            if live_fb_eligible {
+                                let force_render = flushed || self.scene.dirty_viewport;
+                                if let Some((lw, lh, rgba)) = capture_live_rgba(
+                                    &mut self.scene,
+                                    self.camera_3d,
+                                    self.camera_2d,
+                                    self.render_preview,
+                                    self.display_light_azimuth,
+                                    self.display_light_elevation,
+                                    force_render,
+                                ) {
+                                    tessel_ai::headless::encode_live_framebuffer_mcp_content(
+                                        lw,
+                                        lh,
+                                        &rgba,
+                                        &parsed,
+                                        Some(&mut self.mcp_chunk_store),
+                                    )
+                                } else {
+                                    let base_cam =
+                                        Some(self.camera_3d_target.unwrap_or(self.camera_3d));
+                                    render_offscreen(
+                                        call_name,
+                                        &self.scene,
+                                        &self.export_dialog.output_dir,
+                                        &args,
+                                        &mut self.mcp_chunk_store,
+                                        req.progress_tx.as_ref(),
+                                        base_cam,
+                                        &is_cancelled,
+                                    )
+                                }
+                            } else {
+                                let base_cam = if !parsed.has_camera_override {
+                                    Some(self.camera_3d_target.unwrap_or(self.camera_3d))
+                                } else {
+                                    None
+                                };
+                                render_offscreen(
+                                    call_name,
+                                    &self.scene,
+                                    &self.export_dialog.output_dir,
+                                    &args,
+                                    &mut self.mcp_chunk_store,
+                                    req.progress_tx.as_ref(),
+                                    base_cam,
+                                    &is_cancelled,
+                                )
+                            }
+                        }
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    render_offscreen(
+                        call_name,
+                        &self.scene,
+                        &self.export_dialog.output_dir,
+                        &args,
+                        &mut self.mcp_chunk_store,
+                        req.progress_tx.as_ref(),
+                        None,
+                        &is_cancelled,
+                    )
+                };
+                let result = match render_res {
                     Ok(val) => {
-                        let content = if call_name == "viewport_screenshot" {
+                        let content = if matches!(
+                            call_name,
+                            "viewport_screenshot"
+                                | "viewport_screenshot_grid"
+                                | "viewport_render_bookmarks"
+                        ) {
                             val
                         } else {
                             serde_json::json!([{ "type": "text", "text": val.to_string() }])
@@ -889,11 +1226,14 @@ impl StudioState {
                         "isError": true
                     }),
                 };
-                Some(serde_json::json!({
+                let _ = req.reply_tx.send(Some(serde_json::json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "result": result,
-                }))
+                })));
+                // Yield back to the GUI event loop after 1 heavy render so frames/input stay responsive.
+                outcome.request_redraw = true;
+                break;
             } else {
                 let prev_uid = self.scene.scene_uid();
                 let prev_rev = self.scene.revision;
@@ -1013,6 +1353,7 @@ impl StudioState {
         self.pending_new_project = None;
         self.pending_mode_switch = None;
         self.pending_quick_start_confirm = None;
+        self.mcp_chunk_store.clear();
         self.scene.dirty_viewport = true;
     }
 
@@ -1135,6 +1476,7 @@ impl Default for StudioState {
             mcp_token,
             live_mcp: None,
             mcp_debouncer: McpRedrawDebouncer::default(),
+            mcp_chunk_store: tessel_ai::ScreenshotChunkStore::new(),
             jobs: BackgroundJobs::default(),
         }
     }
@@ -1299,46 +1641,131 @@ impl GpuState {
         let main_vp = &mut self.viewport_renderer;
         let offscreen_vp = &mut self.offscreen_screenshot_renderer;
         let pixels_per_point = self.egui_ctx.pixels_per_point();
+        let (vp_w, vp_h) = main_vp.size();
+        let main_vp_cell = std::cell::RefCell::new(main_vp);
+        let ensure_main_vp_rendered = |scene: &mut SceneState,
+                                       camera_3d: OrbitCamera,
+                                       camera_2d: PixelCamera2D,
+                                       render_preview: bool,
+                                       light_az: f32,
+                                       light_el: f32,
+                                       force_render: bool| {
+            let mut vp = main_vp_cell.borrow_mut();
+            if force_render || scene.dirty_viewport {
+                vp.sync_scene(device, queue, scene, None, None);
+                scene.dirty_viewport = false;
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("tessel-mcp-preview-flush"),
+                });
+                vp.render_with_light(
+                    queue,
+                    &mut encoder,
+                    scene,
+                    &camera_3d,
+                    &camera_2d,
+                    pixels_per_point,
+                    render_preview,
+                    light_az,
+                    light_el,
+                );
+                queue.submit(std::iter::once(encoder.finish()));
+            }
+        };
         studio.poll_live_mcp(
             now,
+            (vp_w, vp_h),
             |scene, camera_3d, camera_2d, render_preview, light_az, light_el, flushed| {
-                if flushed || scene.dirty_viewport {
-                    main_vp.sync_scene(device, queue, scene, None, None);
-                    scene.dirty_viewport = false;
-                    let mut encoder =
-                        device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("tessel-mcp-preview-flush"),
-                        });
-                    main_vp.render_with_light(
-                        queue,
-                        &mut encoder,
-                        scene,
-                        &camera_3d,
-                        &camera_2d,
-                        pixels_per_point,
-                        render_preview,
-                        light_az,
-                        light_el,
-                    );
-                    queue.submit(std::iter::once(encoder.finish()));
-                }
-                main_vp
+                ensure_main_vp_rendered(
+                    scene,
+                    camera_3d,
+                    camera_2d,
+                    render_preview,
+                    light_az,
+                    light_el,
+                    flushed,
+                );
+                main_vp_cell
+                    .borrow()
                     .capture_png_bytes(device, queue)
                     .map_err(|err| tracing::warn!("live MCP viewport PNG capture failed: {err}"))
                     .ok()
             },
-            |tool, scene, export_dir, args| {
+            |scene, camera_3d, camera_2d, render_preview, light_az, light_el, force_render| {
+                ensure_main_vp_rendered(
+                    scene,
+                    camera_3d,
+                    camera_2d,
+                    render_preview,
+                    light_az,
+                    light_el,
+                    force_render,
+                );
+                main_vp_cell
+                    .borrow()
+                    .capture_rgba_bytes(device, queue)
+                    .map_err(|err| tracing::warn!("live MCP viewport RGBA capture failed: {err}"))
+                    .ok()
+            },
+            |tool, scene, export_dir, args, chunk_store, progress_tx, base_cam, is_cancelled| {
                 let vp =
                     offscreen_vp.get_or_insert_with(|| ViewportRenderer::new(device, 640, 480));
-                if tool == "viewport_screenshot" {
-                    tessel_ai::headless::render_screenshot_mcp_content(
-                        vp, device, queue, scene, args,
-                    )
-                } else {
-                    let parsed = tessel_ai::headless::parse_turntable_args(export_dir, args)?;
-                    tessel_ai::headless::render_turntable_gif_with_renderer(
-                        vp, device, queue, scene, &parsed,
-                    )
+                let emit_progress = |done: usize, total: usize, msg: &str| {
+                    if let Some(ptx) = progress_tx {
+                        let _ = ptx.try_send(tessel_ai::McpProgressUpdate {
+                            progress: done as f64,
+                            total: Some(total as f64),
+                            message: Some(msg.to_string()),
+                        });
+                    }
+                };
+                match tool {
+                    "viewport_screenshot" => {
+                        tessel_ai::headless::render_screenshot_mcp_content_with_options(
+                            vp,
+                            device,
+                            queue,
+                            scene,
+                            args,
+                            Some(chunk_store),
+                            base_cam,
+                        )
+                    }
+                    "viewport_screenshot_grid" => {
+                        tessel_ai::headless::render_screenshot_grid_mcp_content_cancellable(
+                            vp,
+                            device,
+                            queue,
+                            scene,
+                            args,
+                            Some(chunk_store),
+                            emit_progress,
+                            is_cancelled,
+                        )
+                    }
+                    "viewport_render_bookmarks" => {
+                        tessel_ai::headless::render_bookmarks_mcp_content_cancellable(
+                            vp,
+                            device,
+                            queue,
+                            scene,
+                            export_dir,
+                            args,
+                            emit_progress,
+                            is_cancelled,
+                        )
+                    }
+                    _ => {
+                        let parsed = tessel_ai::headless::parse_turntable_args(export_dir, args)?;
+                        tessel_ai::headless::render_turntable_gif_with_progress_cancellable(
+                            vp,
+                            device,
+                            queue,
+                            scene,
+                            &parsed,
+                            emit_progress,
+                            is_cancelled,
+                        )
+                    }
                 }
             },
         )
@@ -3665,5 +4092,88 @@ mod tests {
         let mut preview_off = serde_json::json!({ "width": 320 });
         apply_live_screenshot_preview_default(&mut preview_off, false);
         assert!(preview_off.get("preview").is_none());
+    }
+
+    #[test]
+    fn camera_get_set_pose_and_apply_bookmark_return_framing_diagnostics() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        history
+            .execute(
+                &mut scene,
+                Command::CreatePrimitiveMesh {
+                    name: "HeroCube".into(),
+                    kind: tessel_core::PrimitiveKind::Cube,
+                    size: 2.0,
+                    material: tessel_core::PaletteIndex::DEFAULT_ACTIVE,
+                },
+            )
+            .unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::SaveCameraBookmark {
+                    bookmark: tessel_core::CameraBookmark {
+                        name: "hero_shot".into(),
+                        target: [0.0, 0.0, 0.0],
+                        yaw: 0.5,
+                        pitch: 0.25,
+                        distance: 8.0,
+                    },
+                },
+            )
+            .unwrap();
+
+        let mut vp_cam = OrbitCamera::new();
+        let mut sc_cam = OrbitCamera::default_showcase();
+
+        let got = handle_camera_tool_call(
+            "camera_get",
+            &serde_json::json!({ "node_name": "HeroCube" }),
+            &scene,
+            &mut vp_cam,
+            &mut sc_cam,
+        )
+        .unwrap();
+        assert_eq!(got["framing"]["target_kind"], "node");
+        assert!(got["framing"]["recommended_distance"].as_f64().unwrap() > 0.25);
+
+        // Apply bookmark must reset prior orthographic/telephoto mode back to default perspective
+        vp_cam.set_orthographic(true);
+        vp_cam.set_fov_degrees(22.0);
+        let applied = handle_camera_tool_call(
+            "camera_apply_bookmark",
+            &serde_json::json!({ "name": "hero_shot" }),
+            &scene,
+            &mut vp_cam,
+            &mut sc_cam,
+        )
+        .unwrap();
+        assert_eq!(applied["bookmark"], "hero_shot");
+        assert_eq!(applied["framing"]["fully_in_frustum"], true);
+        assert!((vp_cam.distance - 8.0).abs() < 1e-4);
+        assert!(!vp_cam.orthographic);
+        assert!((vp_cam.fov_y_radians - OrbitCamera::DEFAULT_FOV_Y_RADIANS).abs() < 1e-4);
+
+        // Conflicting node_id + node_name must fail cleanly
+        let hero_id = scene.nodes.keys().next().unwrap().0;
+        assert!(handle_camera_tool_call(
+            "camera_get",
+            &serde_json::json!({ "node_id": hero_id, "node_name": "WrongName" }),
+            &scene,
+            &mut vp_cam,
+            &mut sc_cam,
+        )
+        .is_err());
+
+        // Missing bookmark returns clear error
+        assert!(handle_camera_tool_call(
+            "camera_apply_bookmark",
+            &serde_json::json!({ "name": "nonexistent" }),
+            &scene,
+            &mut vp_cam,
+            &mut sc_cam,
+        )
+        .is_err());
     }
 }

@@ -37,6 +37,13 @@ pub enum AiError {
 
     #[error("provider returned error status {status}: {message}")]
     ProviderStatus { status: u16, message: String },
+
+    #[error("MCP tool '{tool}' timed out after {timeout_secs}s")]
+    Timeout {
+        tool: String,
+        timeout_secs: u64,
+        hint: String,
+    },
 }
 
 impl AiError {
@@ -51,11 +58,15 @@ impl AiError {
             Self::InvalidArguments(_) => "INVALID_ARGUMENTS",
             Self::MissingApiKey => "MISSING_API_KEY",
             Self::ToolLoopLimitReached => "TOOL_LOOP_LIMIT_REACHED",
+            Self::Timeout { .. } => "TIMEOUT",
             _ => "INTERNAL_ERROR",
         }
     }
 
-    pub fn hint(&self) -> &'static str {
+    pub fn hint(&self) -> &str {
+        if let Self::Timeout { hint, .. } = self {
+            return hint.as_str();
+        }
         match self.structured_code() {
             "NODE_NOT_FOUND" => "Read tessel://scene/summary to list valid node IDs.",
             "INVALID_PALETTE_INDEX" => "Use a palette index between 1 and 255.",

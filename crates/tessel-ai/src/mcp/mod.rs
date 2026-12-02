@@ -7,22 +7,30 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 use tessel_core::{HistoryStack, SceneState};
 
-use crate::tools::tool_definitions;
+use crate::chunk_store::ScreenshotChunkStore;
+use crate::tools::{parse_tool_modes, tool_definitions, tool_definitions_for_modes, ToolMode};
 use crate::translator::{
     canonical_export_dir_string, execute_tool_call, palette_summary_json, scene_summary_json,
 };
 
-pub use http::{LiveMcpRequest, LiveMcpServerHandle};
+pub use http::{LiveMcpRequest, LiveMcpServerHandle, McpProgressUpdate};
 
 const MCP_SERVER_INSTRUCTIONS: &str = "\
 Tessel is a 3D & 2D asset creation studio (Pixel, Voxel, Low-Poly, Character) using a Right-Handed +Y Up, +Z Front coordinate system (1 voxel = 0.1m; Left = +X, Right = -X).
 Recommended workflow:
 1. Call `scene_inspect` (or read `tessel://scene/summary`, `tessel://palette/current`, and `tessel://recipes/scene_batch` for curated templates) before editing, or call `scene_clear` to start fresh. Add custom colors to slots 1..=255 with `palette_set_color` (`rgb` or `hex` `#RRGGBB`/`#RRGGBBAA`, optional `alpha`/`roughness`/`metallic`/`emissive`). Use `scene_batch` (up to 512 calls, atomic rollback, supports `\"$N.field\"` chaining like `\"$0.node_id\"`) for fast multi-step builds, `scene_select_node` to focus a node, `scene_rename_node` to label parts, `scene_set_node_transform` to pose nodes, `scene_set_parent` to group, and `scene_set_lighting` for studio key light.
-2. Pixel & Voxel modes: in Pixel mode use `pixel_create_canvas`, `pixel_resize_canvas` (1..=4096), `pixel_add_layer`, `pixel_set_layer` (`visible`/`opacity`), `pixel_set_onion_skin`, `pixel_draw` (`mirror_x`/`mirror_y`, `palette_index: null` to erase), `pixel_draw_line`, `pixel_draw_rect`, `pixel_flood_fill`, `pixel_add_frame`, `pixel_set_active_frame`, `pixel_set_fps`, `pixel_inspect`, `pixel_export_sprite_sheet`, and `pixel_convert_to_voxel`. In Voxel mode use `voxel_create_volume`, `voxel_set_voxels`, `voxel_fill_box`, `voxel_fill_ellipsoid` (bounds ±256, `palette_index: null` to carve, `mirror_x`/`mirror_y`/`mirror_z`), `voxel_inspect`, `voxel_import` (`.vox`), and `voxel_convert_to_lowpoly`. Pixel mode: use `pixel_create_canvas` (default 32×32, up to 4096×4096, one transparent layer; canvas Top-Left origin) or `pixel_resize_canvas`, set custom colors with `palette_set_color`, add layers with `pixel_add_layer`, paint/erase with `pixel_draw` (`palette_index` 1..255, omit for eraser), grow animation with `pixel_add_frame` (each frame owns its layers), verify with `pixel_inspect`, set `pixel_set_fps`, and export with `project_export` (`png` single frame / `gif` full animation) or `pixel_export_sprite_sheet` (all frames side-by-side).
+2. Pixel & Voxel modes: in Pixel mode use `pixel_create_canvas` (default 32×32, up to 4096×4096, Top-Left origin), `pixel_resize_canvas`, `pixel_add_layer`, `pixel_set_layer` (`visible`/`opacity`), `pixel_set_onion_skin`, `pixel_draw` (`mirror_x`/`mirror_y`, `palette_index: null` to erase), `pixel_draw_line`, `pixel_draw_rect`, `pixel_flood_fill`, `pixel_add_frame`, `pixel_set_active_frame`, `pixel_set_fps`, `pixel_inspect`, `pixel_export_sprite_sheet`, and `pixel_convert_to_voxel`. In Voxel mode use `voxel_create_volume`, `voxel_set_voxels`, `voxel_fill_box`, `voxel_fill_ellipsoid` (bounds ±256, `palette_index: null` to carve, `mirror_x`/`mirror_y`/`mirror_z`), `voxel_inspect`, `voxel_import` (`.vox`), and `voxel_convert_to_lowpoly`.
 3. Low-Poly mode: build rotational shapes (helmets, visors, boots, domes) with `mesh_create_lathe` (`profile`, `segments`, `angle_deg`, `cap_ends`), build flat/extruded silhouettes (neckties, armor plates, buckles, weapons) with `mesh_create_extruded_polygon` (`points`, `depth`), build tapered organic shapes (torsos, limbs, backpacks, stocks) with `mesh_create_loft` (`sections`, `cap_ends`), generate low-poly heightmap/fBm terrains with `mesh_create_terrain` (`width`, `depth`, `subdiv_x`, `subdiv_z`, `height_scale`, `heights`, `palette_bands`), create bespoke geometry via `mesh_create_raw` (`vertices`, `faces` with per-face `palette_index` & optional `uvs`), compose primitives via `mesh_create_primitive` (`cube`, `plane`, `cylinder`, `cone`, `sphere`, `torus`, `capsule`; `size` accepts scalar >= 0.005 or `[sx, sy, sz]`; `anchor`: `\"bottom\"` default, `\"center\"`, or `\"top\"`), generate curved straps/cables with `mesh_create_curve_tube`, join parts with `mesh_join`, bake transforms before mirroring/bending via `mesh_apply_transform`, mirror symmetrically with `mesh_mirror`, collapse center seams with `mesh_weld_vertices`, fix inside-out faces with `mesh_flip_normals`, deform with `mesh_taper` / `mesh_bend`, shift pivots with `mesh_set_origin`, subdivide locally with `mesh_subdivide_face`, paint per-face colors with `mesh_set_face_material`, batch-update vertices with `mesh_set_vertices`, inspect with `mesh_inspect`, bevel/inset/extrude (`mesh_inset_face`, `mesh_extrude_face`, `mesh_bevel`), sculpt (`mesh_translate_face`, `mesh_move_vertices`, `mesh_set_vertex`), author blend shapes (`mesh_morph_delta` with `vertex_ids` or spatial `bounds_min`/`bounds_max`), project UVs (`mesh_project_uvs`), bake CPU AO/Curvature/Thickness maps (`mesh_bake_maps`, auto-attaches glTF `occlusionTexture`), generate procedural wear/dirt textures (`mesh_fill_smart_material`), manage non-destructive paint layers (`mesh_layer_add`, `mesh_layer_set`, `mesh_layer_delete`, `mesh_layer_list`), paint 3D textures (`mesh_fill_texture`, `mesh_paint_spot` with `mirror_x: true`, `across_seams: true`, `radius_world`, and `camera_pos` visibility culling, `mesh_paint_line`, `mesh_paint_rect`, `mesh_load_texture` & `mesh_load_normal_map` supporting `.png`/`.jpg`/`.tga`/`.tiff`/`.exr`), author NPR data (`mesh_set_vertex_colors` for `COLOR_0`, `mesh_set_crease_edges`, `mesh_validate_topology`), tune PBR/NPR (`mesh_set_material` with `cast_shadow`, `receive_shadow`, `alpha_mode`, `alpha_cutoff`, `unlit`), and smooth (`mesh_smooth_subdivide`, `mesh_set_shading`).
 4. Character & Prop Rigging mode: call `character_apply_biped_rig` (`preset: \"starter\"` 7-bone or `preset: \"humanoid\"` 19-bone with built-in Idle & Walk; Left=+X, Right=-X; pass `append: true`, `prefix`, `offset`, `yaw_deg`, `include_default_clips: true` for multi-character scenes), edit bones (`character_add_bone`, `character_rename_bone`, `character_reparent_bone`, `character_set_bone_rest_position`), isolate limbs (`character_set_node_bone_mask`), bind rigid gear (`character_bind_node`), inspect weights (`character_inspect_weights`), pose (`character_set_bone_pose` with `rotation_deg` and/or `translation`, `character_clamp_to_floor` with `surface_node_ids`, `solve_foot_ik`, `align_foot_normal`, `pelvis_tilt`, `step_up_clearance`, `contact_chains`, `character_solve_ik` (`pole_target`, `end_world_rotation_deg`) for 2-bone analytic IK, `character_solve_chain_ik` for 2..=32 multi-bone CCD chains), bake live/IK poses into keyframes (`character_snapshot_pose_to_keyframe` with `interpolation` including `cubic_bezier`), configure stepped playback FPS (`character_set_clip_stepped_fps`), clamp in-between clip frames to floor or terrain (`character_clamp_clip_to_floor`), layer per-character clips (`character_set_clip_layer`) and bake them into one exportable clip (`character_bake_clip_layers`), dynamically switch/detach props or drop weapons mid-clip (`character_set_parent_switch_keyframe`), toggle prop/muzzle visibility over time (`character_set_visibility_keyframe`), scrub live animations (`character_set_playback_time`, `character_reset_pose`), author keyframes (`character_set_keyframe`), and animate blend shapes (`character_set_morph_weight`). Both live viewport rendering and `viewport_screenshot` deform meshes in real time.
-5. Verify visually with `viewport_set_shading_mode` (`pbr` | `npr_sumie` | `silhouette_check` | `luminance_value_check`), `scene_set_sumie_settings` (ink color, outline width, paper grain, rim/specular, `reset`), `viewport_screenshot` (`width`, `height`, `target`, `yaw_deg`/`pitch_deg` in degrees or `yaw`/`pitch` in radians, `distance >= 0.25`, `fov_deg` 15..=110, `preview: true`, `orthographic`, `telephoto`), or render 360° animated showcases with `viewport_render_turntable_gif` (`filename`, `frames`, `fps`, `fov_deg`, `clip_name`, `orthographic`, `telephoto`). Manage projects with `project_new` / `project_save` / `project_open` (`.tessel`), automate headless builds via `tessel batch`, and export game-ready assets with `project_export` (format matrix: `.glb`/`.obj`/`.stl` for 3D scenes; `.vox` for active `VoxelVolume`; `.png`/`.gif` for active `PixelCanvas` ONLY — for 3D PNG/GIF use `viewport_screenshot` / `viewport_render_turntable_gif`). Key conventions: `mesh_create_primitive` supports `anchor: \"bottom\"|\"center\"|\"top\"` (default `\"bottom\"`: `y in [0, h]`, `\"center\"`: `y in [-h/2, +h/2]`, `\"top\"`: `y in [-h, 0]`, centered in X/Z); `character_set_bone_pose` `rotation_deg` `[pitch, yaw, roll]` uses Right-Handed `+Y Up, +Z Front, +X Left` (`+X` pitch tilts `+Y` forward/`+Z`, `+Y` yaw turns `+Z` toward `+X`/Left, `+Z` roll tilts `+X` toward `+Y`); both `scene_set_node_transform` and `character_set_bone_pose` accept `dry_run: true` to preview resulting orientation/bounds without mutating state.
-6. Live GUI viewport only: frame subjects smoothly with `camera_get`, `camera_set_pose` (`target`, `yaw_deg`, `pitch_deg`, `distance`, `fov_deg`, `orthographic`, `telephoto`), `camera_focus`, `camera_look_at`, `camera_zoom`, `camera_orbit`, `camera_pan`, `camera_preset`, `camera_reset` (pass `camera: \"viewport\" | \"scene\"` to move either the live viewport or the 3D projector camera), and `viewport_set_preview`.";
+5. Spatial layout, checkpoints & visual verification: use `node_name` (exact or glob like `\"Tree_*\"`) across scene/transform/spatial tools; use `space: \"local\"` + `delta_*` on `scene_set_node_transform`; ground, snap, align, raycast, and check overlaps with `scene_raycast`, `scene_snap_to_surface`, `scene_ground_node`, `scene_align_to_node`, and `scene_check_overlaps`; bookmark states and diff changes with `project_checkpoint`, `project_restore`, and `scene_diff`. Verify visually with `viewport_set_shading_mode` (`pbr` | `npr_sumie` | `silhouette_check` | `luminance_value_check`), `scene_set_sumie_settings`, `viewport_screenshot` (`format`: `png|jpeg|webp`, `quality`, `render_scale`, `draft_mode`, `bookmark_name`, `chunked: true` + `viewport_screenshot_read_chunk`), `viewport_screenshot_grid` (2×2 multi-angle contact sheet), `viewport_render_bookmarks`, or `viewport_render_turntable_gif`. Filter tool schemas with `tessel mcp --modes <core,lowpoly,...>` or `tools/list` `modes`. Manage projects with `project_new` / `project_save` / `project_open` (`.tessel`) and export with `project_export` (`.glb`/`.obj`/`.stl` for 3D; `.vox` for active `VoxelVolume`; `.png`/`.gif` for active `PixelCanvas` ONLY).
+6. Live GUI viewport only: frame subjects smoothly with `camera_get`, `camera_set_pose`, `camera_list_bookmarks`, `camera_apply_bookmark`, `camera_focus`, `camera_look_at`, `camera_zoom`, `camera_orbit`, `camera_pan`, `camera_preset`, `camera_reset` (pass `camera: \"viewport\" | \"scene\"`), and `viewport_set_preview`.";
+
+/// Optional dispatch configuration for MCP message handling (preview PNG & mode-scoped toolsets).
+#[derive(Debug, Default)]
+pub struct McpDispatchOptions<'a> {
+    pub preview_png: Option<&'a [u8]>,
+    pub tool_modes: &'a [ToolMode],
+}
 
 /// Processes a single JSON-RPC 2.0 MCP request directly against any live `SceneState` & `HistoryStack`.
 pub fn dispatch_mcp_message(
@@ -31,7 +39,13 @@ pub fn dispatch_mcp_message(
     history: &mut HistoryStack,
     allowed_export_dir: &std::path::Path,
 ) -> Option<Value> {
-    dispatch_mcp_message_with_preview(request, scene, history, allowed_export_dir, None)
+    dispatch_mcp_message_with_options(
+        request,
+        scene,
+        history,
+        allowed_export_dir,
+        McpDispatchOptions::default(),
+    )
 }
 
 /// Processes a single JSON-RPC 2.0 MCP request with an optional PNG viewport snapshot for `tessel://viewport/preview`.
@@ -42,6 +56,27 @@ pub fn dispatch_mcp_message_with_preview(
     allowed_export_dir: &std::path::Path,
     preview_png: Option<&[u8]>,
 ) -> Option<Value> {
+    dispatch_mcp_message_with_options(
+        request,
+        scene,
+        history,
+        allowed_export_dir,
+        McpDispatchOptions {
+            preview_png,
+            tool_modes: &[],
+        },
+    )
+}
+
+/// Processes a single JSON-RPC 2.0 MCP request with preview snapshot and mode-scoped toolset filtering.
+pub fn dispatch_mcp_message_with_options(
+    request: &Value,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+    allowed_export_dir: &std::path::Path,
+    options: McpDispatchOptions<'_>,
+) -> Option<Value> {
+    let preview_png = options.preview_png;
     let id = request.get("id").cloned();
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
     let params = request.get("params").cloned().unwrap_or(Value::Null);
@@ -63,11 +98,61 @@ pub fn dispatch_mcp_message_with_preview(
                 "version": env!("CARGO_PKG_VERSION")
             },
             "export_dir": canonical_export_dir_string(allowed_export_dir),
+            "active_tool_modes": if options.tool_modes.is_empty() {
+                ToolMode::ALL.iter().map(|m| m.as_str()).collect::<Vec<_>>()
+            } else {
+                options.tool_modes.iter().map(|m| m.as_str()).collect::<Vec<_>>()
+            },
             "instructions": MCP_SERVER_INSTRUCTIONS
         })),
-        "tools/list" => Ok(json!({
-            "tools": tool_definitions()
-        })),
+        "tools/list" => {
+            let requested_modes: Result<Option<Vec<ToolMode>>, (i64, String)> = match params
+                .get("modes")
+                .or_else(|| params.get("toolsets"))
+            {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(s)) => parse_tool_modes(s)
+                    .map(Some)
+                    .map_err(|e| (-32602, e.to_string())),
+                Some(Value::Array(arr)) => {
+                    let mut parts = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let Some(tok) = item.as_str() else {
+                            return Some(json!({
+                                "jsonrpc": "2.0",
+                                "id": id.unwrap_or(Value::Null),
+                                "error": { "code": -32602, "message": "'modes' entries must be strings" }
+                            }));
+                        };
+                        parts.push(tok);
+                    }
+                    if parts.is_empty() {
+                        Ok(None)
+                    } else {
+                        parse_tool_modes(&parts.join(","))
+                            .map(Some)
+                            .map_err(|e| (-32602, e.to_string()))
+                    }
+                }
+                Some(_) => Err((
+                    -32602,
+                    "'modes' must be a comma-separated string or array of strings".into(),
+                )),
+            };
+            match requested_modes {
+                Ok(Some(modes)) => Ok(json!({
+                    "tools": tool_definitions_for_modes(&modes)
+                })),
+                Ok(None) => Ok(json!({
+                    "tools": if options.tool_modes.is_empty() {
+                        tool_definitions()
+                    } else {
+                        tool_definitions_for_modes(options.tool_modes)
+                    }
+                })),
+                Err(e) => Err(e),
+            }
+        }
         "tools/call" => {
             let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = match params.get("arguments") {
@@ -385,15 +470,23 @@ pub struct McpServer {
     pub scene: SceneState,
     pub history: HistoryStack,
     pub allowed_export_dir: PathBuf,
+    pub tool_modes: Vec<ToolMode>,
+    pub chunk_store: ScreenshotChunkStore,
     headless: Option<crate::headless::HeadlessRenderer>,
 }
 
 impl McpServer {
     pub fn new(allowed_export_dir: PathBuf) -> Self {
+        Self::with_tool_modes(allowed_export_dir, Vec::new())
+    }
+
+    pub fn with_tool_modes(allowed_export_dir: PathBuf, tool_modes: Vec<ToolMode>) -> Self {
         Self {
             scene: SceneState::new(),
             history: HistoryStack::new(),
             allowed_export_dir,
+            tool_modes,
+            chunk_store: ScreenshotChunkStore::new(),
             headless: None,
         }
     }
@@ -407,60 +500,150 @@ impl McpServer {
                 .and_then(Value::as_str)
             {
                 Some("viewport_screenshot") => return Some(self.call_viewport_screenshot(request)),
+                Some("viewport_screenshot_grid") => {
+                    return Some(self.call_viewport_screenshot_grid(request));
+                }
+                Some("viewport_render_bookmarks") => {
+                    return Some(self.call_viewport_render_bookmarks(request));
+                }
+                Some("viewport_screenshot_read_chunk") => {
+                    return Some(self.call_viewport_screenshot_read_chunk(request));
+                }
                 Some("viewport_render_turntable_gif") => {
                     return Some(self.call_viewport_turntable_gif(request));
                 }
                 _ => {}
             }
         }
-        dispatch_mcp_message(
+        dispatch_mcp_message_with_options(
             request,
             &mut self.scene,
             &mut self.history,
             &self.allowed_export_dir,
+            McpDispatchOptions {
+                preview_png: None,
+                tool_modes: &self.tool_modes,
+            },
         )
     }
 
-    /// Renders the current scene offscreen (headless GPU) and returns the PNG
-    /// as an MCP image content block. The renderer is created lazily so
-    /// machines without a GPU keep working for every other tool.
+    fn extract_tool_args(request: &Value) -> Result<Value, Value> {
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        match request.get("params").and_then(|p| p.get("arguments")) {
+            None | Some(Value::Null) => Ok(json!({})),
+            Some(v) if v.is_object() => Ok(v.clone()),
+            Some(_) => Err(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32602, "message": "'arguments' must be a JSON object" }
+            })),
+        }
+    }
+
+    fn wrap_content_result(id: Value, result: Result<Value, crate::error::AiError>) -> Value {
+        match result {
+            Ok(content) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "content": content, "isError": false },
+            }),
+            Err(err) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{ "type": "text", "text": err.to_structured_json().to_string() }],
+                    "isError": true,
+                },
+            }),
+        }
+    }
+
+    /// Renders the current scene offscreen (headless GPU) and returns the encoded image
+    /// (PNG/JPEG/WebP, quality, render_scale, draft_mode, 0.5x fallback, or chunked job).
     fn call_viewport_screenshot(&mut self, request: &Value) -> Value {
         use crate::error::AiError;
         let id = request.get("id").cloned().unwrap_or(Value::Null);
-        let args = match request.get("params").and_then(|p| p.get("arguments")) {
-            None | Some(Value::Null) => json!({}),
-            Some(v) if v.is_object() => v.clone(),
-            Some(_) => {
-                return json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32602, "message": "'arguments' must be a JSON object" }
-                });
-            }
+        let args = match Self::extract_tool_args(request) {
+            Ok(a) => a,
+            Err(err_resp) => return err_resp,
         };
         let result = (|| -> Result<Value, AiError> {
+            // Validate arguments and bookmark resolution before initializing GPU.
             let parsed = crate::headless::parse_screenshot_args(&args)?;
-            let w = parsed.width;
-            let h = parsed.height;
-            let preview = parsed.preview;
-            let cam = parsed.camera;
+            let _ = crate::headless::resolve_screenshot_camera(&self.scene, &args, &parsed, None)?;
             let renderer = match self.headless.as_mut() {
                 Some(r) => r,
                 None => self
                     .headless
                     .insert(crate::headless::HeadlessRenderer::new(640, 480)?),
             };
-            let png = renderer.render_png(&self.scene, &cam, w, h, preview)?;
-            Ok(json!([
-                { "type": "text", "text": format!("viewport {w}x{h} sRGB PNG") },
-                { "type": "image", "data": base64::engine::general_purpose::STANDARD.encode(&png), "mimeType": "image/png" },
-            ]))
+            renderer.render_screenshot_content(&self.scene, &args, Some(&mut self.chunk_store))
         })();
-        match result {
-            Ok(content) => json!({
+        Self::wrap_content_result(id, result)
+    }
+
+    /// Renders a 2×2 multi-angle contact sheet offscreen.
+    fn call_viewport_screenshot_grid(&mut self, request: &Value) -> Value {
+        use crate::error::AiError;
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let args = match Self::extract_tool_args(request) {
+            Ok(a) => a,
+            Err(err_resp) => return err_resp,
+        };
+        let result = (|| -> Result<Value, AiError> {
+            let _ = crate::headless::parse_screenshot_grid_args(&self.scene, &args)?;
+            let renderer = match self.headless.as_mut() {
+                Some(r) => r,
+                None => self
+                    .headless
+                    .insert(crate::headless::HeadlessRenderer::new(640, 480)?),
+            };
+            renderer.render_screenshot_grid_content(&self.scene, &args, Some(&mut self.chunk_store))
+        })();
+        Self::wrap_content_result(id, result)
+    }
+
+    /// Batch-renders saved camera bookmarks offscreen.
+    fn call_viewport_render_bookmarks(&mut self, request: &Value) -> Value {
+        use crate::error::AiError;
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let args = match Self::extract_tool_args(request) {
+            Ok(a) => a,
+            Err(err_resp) => return err_resp,
+        };
+        let result = (|| -> Result<Value, AiError> {
+            // Validate all bookmark args and pre-resolve export paths before touching any GPU.
+            let _ = crate::headless::parse_render_bookmarks_args(
+                &self.scene,
+                &self.allowed_export_dir,
+                &args,
+            )?;
+            let renderer = match self.headless.as_mut() {
+                Some(r) => r,
+                None => self
+                    .headless
+                    .insert(crate::headless::HeadlessRenderer::new(512, 384)?),
+            };
+            renderer.render_bookmarks_content(&self.scene, &self.allowed_export_dir, &args)
+        })();
+        Self::wrap_content_result(id, result)
+    }
+
+    /// Reads one base64 chunk of a chunked screenshot job (no GPU needed).
+    fn call_viewport_screenshot_read_chunk(&mut self, request: &Value) -> Value {
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let args = match Self::extract_tool_args(request) {
+            Ok(a) => a,
+            Err(err_resp) => return err_resp,
+        };
+        match self.chunk_store.execute_read_chunk(&args) {
+            Ok(val) => json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": { "content": content, "isError": false },
+                "result": {
+                    "content": [{ "type": "text", "text": val.to_string() }],
+                    "isError": false,
+                },
             }),
             Err(err) => json!({
                 "jsonrpc": "2.0",

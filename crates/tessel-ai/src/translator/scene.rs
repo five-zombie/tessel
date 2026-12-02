@@ -68,6 +68,7 @@ pub(super) fn execute(
                     Some(Some(NodeId(raw)))
                 }
             };
+            let name_glob = parse_opt_str(args, "name_glob")?.or(parse_opt_str(args, "node_name")?);
             let summary_only = parse_opt_bool(args, "summary_only")?;
             let include_palette = match args.get("include_palette") {
                 None | Some(Value::Null) => true,
@@ -80,6 +81,7 @@ pub(super) fn execute(
             };
             let opts = SceneInspectOptions {
                 parent_filter,
+                name_glob,
                 summary_only,
             };
             let mut out = json!({
@@ -230,31 +232,41 @@ pub(super) fn execute(
             Ok(json!({ "ok": true, "selected_node_id": target.map(|n| n.0) }))
         }
         "scene_delete_node" => {
-            let raw_id = args
-                .get("node_id")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'node_id'".into()))?;
+            let target_ids = resolve_multi_node_ids(args, scene, false)?;
             let recursive = parse_opt_bool(args, "recursive")?;
-            let node_id = NodeId(raw_id);
-            let deleted_ids: Vec<u64> = if recursive {
-                let subtree = scene.collect_subtree_postorder(node_id);
-                if subtree.is_empty() {
-                    return Err(tessel_core::CoreError::NodeNotFound(node_id).into());
-                }
-                if subtree.len() == 1 {
-                    history.execute(scene, Command::DeleteNode(node_id))?;
+            let mut to_delete: Vec<NodeId> = Vec::new();
+            let mut seen = std::collections::BTreeSet::new();
+            for node_id in &target_ids {
+                if recursive {
+                    let subtree = scene.collect_subtree_postorder(*node_id);
+                    if subtree.is_empty() {
+                        return Err(tessel_core::CoreError::NodeNotFound(*node_id).into());
+                    }
+                    for nid in subtree {
+                        if seen.insert(nid) {
+                            to_delete.push(nid);
+                        }
+                    }
                 } else {
-                    let cmds = subtree.iter().copied().map(Command::DeleteNode).collect();
-                    history.execute(scene, Command::Transaction(cmds))?;
+                    if !scene.nodes.contains_key(node_id) {
+                        return Err(tessel_core::CoreError::NodeNotFound(*node_id).into());
+                    }
+                    if seen.insert(*node_id) {
+                        to_delete.push(*node_id);
+                    }
                 }
-                subtree.into_iter().map(|id| id.0).collect()
-            } else {
-                history.execute(scene, Command::DeleteNode(node_id))?;
-                vec![raw_id]
-            };
+            }
+            if to_delete.len() == 1 {
+                history.execute(scene, Command::DeleteNode(to_delete[0]))?;
+            } else if !to_delete.is_empty() {
+                let cmds = to_delete.iter().copied().map(Command::DeleteNode).collect();
+                history.execute(scene, Command::Transaction(cmds))?;
+            }
+            let deleted_ids: Vec<u64> = to_delete.iter().map(|id| id.0).collect();
+            let primary_deleted = target_ids[0].0;
             Ok(json!({
                 "ok": true,
-                "deleted_node_id": raw_id,
+                "deleted_node_id": primary_deleted,
                 "recursive": recursive,
                 "deleted_node_ids": deleted_ids,
                 "deleted_count": deleted_ids.len()
@@ -323,6 +335,7 @@ pub(super) fn execute(
                     _ => (scene, history),
                 };
 
+            work_history.begin_diff_batch(work_scene);
             let mut results = Vec::with_capacity(calls.len());
             let mut errors: Vec<Value> = Vec::new();
             let mut succeeded = 0usize;
@@ -479,12 +492,14 @@ pub(super) fn execute(
             }
 
             if let Some(err) = batch_err {
+                work_history.end_diff_batch(work_scene);
                 if let Some((prev_scene, prev_history)) = rollback_snapshot {
                     *scene = prev_scene;
                     *history = prev_history;
                 }
                 return Err(err);
             }
+            work_history.end_diff_batch(work_scene);
 
             let created_node_ids: Vec<u64> = work_scene
                 .nodes
@@ -568,11 +583,7 @@ pub(super) fn execute(
         }
         "scene_set_node_keyframe" => {
             let parse_entry = |obj: &Value| -> Result<(NodeId, Keyframe), AiError> {
-                let node_id = obj
-                    .get("node_id")
-                    .and_then(Value::as_u64)
-                    .map(NodeId)
-                    .ok_or_else(|| AiError::InvalidArguments("missing 'node_id'".into()))?;
+                let node_id = resolve_single_node_id(obj, "node_id", "node_name", scene, false)?;
                 let time_secs = obj
                     .get("time_secs")
                     .and_then(Value::as_f64)
@@ -718,30 +729,89 @@ pub(super) fn execute(
             }))
         }
         "scene_set_node_transform" | "set_node_transform" => {
-            let node_id = args
-                .get("node_id")
-                .and_then(Value::as_u64)
-                .map(NodeId)
-                .or(scene.selected_node)
-                .ok_or_else(|| {
-                    AiError::InvalidArguments("missing 'node_id' and no node selected".into())
-                })?;
-            let mut transform = scene
-                .nodes
-                .get(&node_id)
-                .ok_or_else(|| AiError::InvalidArguments(format!("node {} not found", node_id.0)))?
-                .transform;
-            if let Some(pos) = parse_opt_vec3(args, "position")? {
-                transform.translation = pos;
-            }
-            if args.get("rotation_deg").is_some() {
-                transform.rotation = parse_rotation_deg(args)?;
-            }
-            if let Some(sc) = parse_opt_vec3(args, "scale")? {
-                transform.scale = sc;
-            }
+            let target_ids = resolve_multi_node_ids(args, scene, true)?;
+            let space = match parse_opt_str(args, "space")? {
+                None => "world",
+                Some("world") => "world",
+                Some("local") => "local",
+                Some(other) => {
+                    return Err(AiError::InvalidArguments(format!(
+                        "unsupported space '{other}'; expected 'world' or 'local'"
+                    )));
+                }
+            };
+            let abs_pos = parse_opt_vec3(args, "position")?;
+            let abs_rot = if args.get("rotation_deg").is_some_and(|v| !v.is_null()) {
+                Some(parse_rotation_deg(args)?)
+            } else {
+                None
+            };
+            let abs_scale = parse_opt_vec3(args, "scale")?;
+            let delta_pos = parse_opt_vec3(args, "delta_position")?;
+            let delta_rot = parse_euler_deg_field(args, "delta_rotation_deg")?;
+            let delta_scale = parse_opt_vec3(args, "delta_scale")?;
             let dry_run = parse_opt_bool(args, "dry_run")?;
-            if dry_run {
+
+            let compute_next = |node_id: NodeId| -> Result<tessel_core::Transform, AiError> {
+                let node = scene.nodes.get(&node_id).ok_or_else(|| {
+                    AiError::InvalidArguments(format!("node {} not found", node_id.0))
+                })?;
+                let mut transform = node.transform;
+                if let Some(pos) = abs_pos {
+                    transform.translation = pos;
+                }
+                if let Some(rot) = abs_rot {
+                    transform.rotation = rot;
+                }
+                if let Some(sc) = abs_scale {
+                    transform.scale = sc;
+                }
+                if let Some(dp) = delta_pos {
+                    if space == "local" {
+                        transform.translation += transform.rotation * dp;
+                    } else {
+                        let local_dp =
+                            tessel_core::world_delta_to_local_translation(scene, node_id, dp)?;
+                        transform.translation += local_dp;
+                    }
+                }
+                if let Some(dr) = delta_rot {
+                    if space == "local" {
+                        transform.rotation =
+                            tessel_core::safe_quat_normalize(transform.rotation * dr);
+                    } else {
+                        let parent_rot = node
+                            .parent
+                            .map(|pid| {
+                                let (_, r, _) =
+                                    tessel_core::safe_decompose_trs(scene.node_world_matrix(pid));
+                                tessel_core::safe_quat_normalize(r)
+                            })
+                            .unwrap_or(glam::Quat::IDENTITY);
+                        let world_rot =
+                            tessel_core::safe_quat_normalize(dr * parent_rot * transform.rotation);
+                        transform.rotation =
+                            tessel_core::safe_quat_normalize(parent_rot.inverse() * world_rot);
+                    }
+                }
+                if let Some(ds) = delta_scale {
+                    transform.scale += ds;
+                }
+                if transform.scale.x.abs() < 1e-4
+                    || transform.scale.y.abs() < 1e-4
+                    || transform.scale.z.abs() < 1e-4
+                {
+                    return Err(AiError::InvalidArguments(
+                        "resulting scale components must have magnitude >= 0.0001 (non-singular)"
+                            .into(),
+                    ));
+                }
+                Ok(transform)
+            };
+
+            if target_ids.len() == 1 {
+                let node_id = target_ids[0];
+                let transform = compute_next(node_id)?;
                 let parent_mat = scene
                     .nodes
                     .get(&node_id)
@@ -755,62 +825,102 @@ pub(super) fn execute(
                 );
                 let world_mat = parent_mat * local_mat;
                 let world_pos = world_mat.transform_point3(glam::Vec3::ZERO);
-                let world_up = world_mat
-                    .transform_vector3(glam::Vec3::Y)
-                    .normalize_or_zero();
-                let world_fwd = world_mat
-                    .transform_vector3(glam::Vec3::Z)
-                    .normalize_or_zero();
-                let world_bounds = scene.lowpoly_meshes.get(&node_id).and_then(|m| {
-                    if m.vertices.is_empty() {
-                        return None;
-                    }
-                    let mut bmin = glam::Vec3::splat(f32::INFINITY);
-                    let mut bmax = glam::Vec3::splat(f32::NEG_INFINITY);
-                    for &v in &m.vertices {
-                        let wv = world_mat.transform_point3(v);
-                        bmin = bmin.min(wv);
-                        bmax = bmax.max(wv);
-                    }
-                    (bmin.is_finite() && bmax.is_finite())
-                        .then(|| json!({ "min": bmin.to_array(), "max": bmax.to_array() }))
-                });
+                if dry_run {
+                    let world_up = world_mat
+                        .transform_vector3(glam::Vec3::Y)
+                        .normalize_or_zero();
+                    let world_fwd = world_mat
+                        .transform_vector3(glam::Vec3::Z)
+                        .normalize_or_zero();
+                    let world_bounds = tessel_core::node_world_bounds_with_override(
+                        scene, node_id, transform,
+                    )
+                    .map(|(bmin, bmax)| json!({ "min": bmin.to_array(), "max": bmax.to_array() }));
+                    return Ok(json!({
+                        "ok": true,
+                        "dry_run": true,
+                        "space": space,
+                        "node_id": node_id.0,
+                        "position": transform.translation.to_array(),
+                        "rotation_deg": quat_to_degrees(transform.rotation),
+                        "scale": transform.scale.to_array(),
+                        "world_position": world_pos.to_array(),
+                        "world_up_dir": world_up.to_array(),
+                        "world_forward_dir": world_fwd.to_array(),
+                        "world_bounds": world_bounds
+                    }));
+                }
+                history.execute(scene, Command::SetNodeTransform { node_id, transform })?;
                 return Ok(json!({
                     "ok": true,
-                    "dry_run": true,
+                    "space": space,
                     "node_id": node_id.0,
                     "position": transform.translation.to_array(),
-                    "scale": transform.scale.to_array(),
                     "world_position": world_pos.to_array(),
-                    "world_up_dir": world_up.to_array(),
-                    "world_forward_dir": world_fwd.to_array(),
-                    "world_bounds": world_bounds
+                    "rotation_deg": quat_to_degrees(transform.rotation),
+                    "scale": transform.scale.to_array()
                 }));
             }
-            history.execute(scene, Command::SetNodeTransform { node_id, transform })?;
+
+            let effective_ids = if space == "world"
+                && (delta_pos.is_some() || delta_rot.is_some())
+                && abs_pos.is_none()
+                && abs_rot.is_none()
+            {
+                filter_out_descendants(scene, &target_ids)
+            } else {
+                target_ids
+            };
+            let mut cmds = Vec::with_capacity(effective_ids.len());
+            let mut updated = Vec::with_capacity(effective_ids.len());
+            for node_id in effective_ids {
+                let transform = compute_next(node_id)?;
+                updated.push(json!({
+                    "node_id": node_id.0,
+                    "position": transform.translation.to_array(),
+                    "rotation_deg": quat_to_degrees(transform.rotation),
+                    "scale": transform.scale.to_array()
+                }));
+                cmds.push(Command::SetNodeTransform { node_id, transform });
+            }
+            if !dry_run && !cmds.is_empty() {
+                history.execute(scene, Command::Transaction(cmds))?;
+            }
             Ok(json!({
                 "ok": true,
-                "node_id": node_id.0,
-                "position": transform.translation.to_array(),
-                "scale": transform.scale.to_array()
+                "dry_run": dry_run,
+                "space": space,
+                "updated_count": updated.len(),
+                "nodes": updated
             }))
         }
         "scene_set_parent" => {
-            let raw_id = args
-                .get("node_id")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'node_id'".into()))?;
-            let node_id = NodeId(raw_id);
-            let parent = args
-                .get("parent_node_id")
-                .and_then(Value::as_u64)
-                .map(NodeId);
-            history.execute(scene, Command::SetNodeParent { node_id, parent })?;
-            Ok(json!({
-                "ok": true,
-                "node_id": node_id.0,
-                "parent_node_id": parent.map(|p| p.0)
-            }))
+            let target_ids = resolve_multi_node_ids(args, scene, false)?;
+            let parent =
+                resolve_optional_single_node_id(args, "parent_node_id", "parent_node_name", scene)?;
+            if target_ids.len() == 1 {
+                let node_id = target_ids[0];
+                history.execute(scene, Command::SetNodeParent { node_id, parent })?;
+                Ok(json!({
+                    "ok": true,
+                    "node_id": node_id.0,
+                    "parent_node_id": parent.map(|p| p.0)
+                }))
+            } else {
+                let cmds: Vec<Command> = target_ids
+                    .iter()
+                    .copied()
+                    .map(|node_id| Command::SetNodeParent { node_id, parent })
+                    .collect();
+                history.execute(scene, Command::Transaction(cmds))?;
+                let ids: Vec<u64> = target_ids.iter().map(|id| id.0).collect();
+                Ok(json!({
+                    "ok": true,
+                    "node_ids": ids,
+                    "updated_count": ids.len(),
+                    "parent_node_id": parent.map(|p| p.0)
+                }))
+            }
         }
         "scene_set_lighting" => {
             let reset = read_opt_bool(args, "reset")?.unwrap_or(false);
@@ -1078,17 +1188,114 @@ pub(super) fn execute(
             }
         }
         "scene_set_node_visibility" => {
-            let node_id = args
-                .get("node_id")
-                .and_then(Value::as_u64)
-                .map(NodeId)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'node_id'".into()))?;
+            let target_ids = resolve_multi_node_ids(args, scene, false)?;
             let visible = args
                 .get("visible")
                 .and_then(Value::as_bool)
                 .ok_or_else(|| AiError::InvalidArguments("missing boolean 'visible'".into()))?;
-            history.execute(scene, Command::SetNodeVisibility { node_id, visible })?;
-            Ok(json!({ "ok": true, "node_id": node_id.0, "visible": visible }))
+            if target_ids.len() == 1 {
+                let node_id = target_ids[0];
+                history.execute(scene, Command::SetNodeVisibility { node_id, visible })?;
+                Ok(json!({ "ok": true, "node_id": node_id.0, "visible": visible }))
+            } else {
+                let cmds: Vec<Command> = target_ids
+                    .iter()
+                    .copied()
+                    .map(|node_id| Command::SetNodeVisibility { node_id, visible })
+                    .collect();
+                history.execute(scene, Command::Transaction(cmds))?;
+                let ids: Vec<u64> = target_ids.iter().map(|id| id.0).collect();
+                Ok(json!({
+                    "ok": true,
+                    "node_ids": ids,
+                    "updated_count": ids.len(),
+                    "visible": visible
+                }))
+            }
+        }
+        "scene_diff" => {
+            let current = tessel_core::SceneDiffSnapshot::capture(scene);
+            let since_cp = parse_opt_str(args, "since_checkpoint")?;
+            let since_rev_raw = args.get("since_revision").filter(|v| !v.is_null());
+            if since_cp.is_some() && since_rev_raw.is_some() {
+                return Err(AiError::InvalidArguments(
+                    "pass either 'since_checkpoint' or 'since_revision', not both".into(),
+                ));
+            }
+            let mut requested_revision: Option<u64> = None;
+            let mut exact_match = true;
+            let baseline = if let Some(cp_name) = since_cp {
+                let cp = history.get_checkpoint(cp_name).ok_or_else(|| {
+                    AiError::InvalidArguments(format!("checkpoint '{}' not found", cp_name.trim()))
+                })?;
+                requested_revision = Some(cp.revision);
+                tessel_core::SceneDiffSnapshot::capture(&cp.snapshot)
+            } else if let Some(since_val) = since_rev_raw {
+                let rev = since_val.as_u64().ok_or_else(|| {
+                    AiError::InvalidArguments(
+                        "'since_revision' must be a non-negative integer".into(),
+                    )
+                })?;
+                if rev > scene.revision {
+                    return Err(AiError::InvalidArguments(format!(
+                        "'since_revision' ({rev}) exceeds current scene revision ({})",
+                        scene.revision
+                    )));
+                }
+                requested_revision = Some(rev);
+                if rev == scene.revision {
+                    current.clone()
+                } else {
+                    let snap = history
+                        .diff_snapshot_at_or_before(rev)
+                        .cloned()
+                        .ok_or_else(|| {
+                            AiError::InvalidArguments(format!(
+                                "no recorded revision snapshot at or before {rev}; available revisions: {:?}",
+                                history.recorded_revisions()
+                            ))
+                        })?;
+                    exact_match = snap.revision == rev;
+                    snap
+                }
+            } else {
+                history
+                    .earliest_diff_snapshot()
+                    .cloned()
+                    .unwrap_or_else(|| current.clone())
+            };
+            let diff = tessel_core::compute_scene_diff(&baseline, &current);
+            Ok(json!({
+                "ok": true,
+                "requested_revision": requested_revision,
+                "exact_match": exact_match,
+                "diff": diff,
+                "available_revisions": history.recorded_revisions()
+            }))
+        }
+        "camera_list_bookmarks" => {
+            let bookmarks: Vec<Value> = scene
+                .camera_bookmarks
+                .iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    json!({
+                        "index": i,
+                        "name": b.name,
+                        "target": b.target,
+                        "yaw": b.yaw,
+                        "yaw_deg": b.yaw.to_degrees(),
+                        "pitch": b.pitch,
+                        "pitch_deg": b.pitch.to_degrees(),
+                        "distance": b.distance
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "ok": true,
+                "count": bookmarks.len(),
+                "bookmarks": bookmarks
+            }))
         }
         "history_undo" => {
             history.undo(scene)?;

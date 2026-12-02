@@ -117,6 +117,7 @@ pub fn build_turntable_args(
     let target_path = resolve_safe_export_path(&state.output_dir, &state.filename)?;
     let size = state.turntable_size.clamp(64, 512);
     Ok(TurntableArgs {
+        allowed_export_dir: state.output_dir.clone(),
         target_path,
         width: size,
         height: size,

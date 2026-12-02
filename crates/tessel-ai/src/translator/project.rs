@@ -53,6 +53,7 @@ pub(super) fn execute(
             fresh.mark_modified();
             *scene = fresh;
             *history = HistoryStack::new();
+            history.record_diff_snapshot(scene);
             Ok(json!({
                 "ok": true,
                 "active_mode": scene.active_mode.label(),
@@ -88,6 +89,7 @@ pub(super) fn execute(
             let has_rig = loaded.character_rig.is_some();
             *scene = loaded;
             *history = HistoryStack::new();
+            history.record_diff_snapshot(scene);
             Ok(json!({
                 "ok": true,
                 "path": target.display().to_string(),
@@ -196,6 +198,86 @@ pub(super) fn execute(
                 opts,
             )?;
             Ok(serde_json::to_value(report)?)
+        }
+        "project_checkpoint" => {
+            let action = parse_opt_str(args, "action")?.unwrap_or("save");
+            match action {
+                "save" => {
+                    let raw_name = parse_opt_str(args, "name")?.ok_or_else(|| {
+                        AiError::InvalidArguments(
+                            "missing string 'name' for project_checkpoint save".into(),
+                        )
+                    })?;
+                    let meta = history.save_checkpoint(raw_name, scene).map_err(|_| {
+                        AiError::InvalidArguments(format!(
+                            "'name' must be non-empty and at most {} characters",
+                            tessel_core::MAX_CHECKPOINT_NAME_LEN
+                        ))
+                    })?;
+                    Ok(json!({
+                        "ok": true,
+                        "action": "save",
+                        "checkpoint": meta,
+                        "total_checkpoints": history.list_checkpoints().len()
+                    }))
+                }
+                "list" => {
+                    let list = history.list_checkpoints();
+                    Ok(json!({
+                        "ok": true,
+                        "action": "list",
+                        "count": list.len(),
+                        "checkpoints": list
+                    }))
+                }
+                "delete" => {
+                    let raw_name = parse_opt_str(args, "name")?.ok_or_else(|| {
+                        AiError::InvalidArguments(
+                            "missing string 'name' for project_checkpoint delete".into(),
+                        )
+                    })?;
+                    let deleted = history.delete_checkpoint(raw_name);
+                    Ok(json!({
+                        "ok": true,
+                        "action": "delete",
+                        "name": raw_name.trim(),
+                        "deleted": deleted,
+                        "total_checkpoints": history.list_checkpoints().len()
+                    }))
+                }
+                other => Err(AiError::InvalidArguments(format!(
+                    "unsupported project_checkpoint action '{other}'; use save|list|delete"
+                ))),
+            }
+        }
+        "project_restore" => {
+            let raw_name = parse_opt_str(args, "name")?.ok_or_else(|| {
+                AiError::InvalidArguments("missing string 'name' for project_restore".into())
+            })?;
+            let cp = history.get_checkpoint(raw_name).cloned().ok_or_else(|| {
+                let avail: Vec<String> = history
+                    .list_checkpoints()
+                    .into_iter()
+                    .map(|c| c.name)
+                    .collect();
+                AiError::InvalidArguments(format!(
+                    "checkpoint '{}' not found; available checkpoints: [{}]",
+                    raw_name.trim(),
+                    avail.join(", ")
+                ))
+            })?;
+            history.execute(
+                scene,
+                Command::ReplaceSceneState(std::sync::Arc::clone(&cp.snapshot)),
+            )?;
+            Ok(json!({
+                "ok": true,
+                "restored_checkpoint": cp.name,
+                "checkpoint_revision": cp.revision,
+                "revision": scene.revision,
+                "node_count": scene.nodes.len(),
+                "undoable": true
+            }))
         }
         other => Err(AiError::UnknownTool(other.to_string())),
     }

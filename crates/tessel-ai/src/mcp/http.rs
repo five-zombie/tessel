@@ -8,6 +8,41 @@ use serde_json::{json, Value};
 
 const SLOW_MCP_DISPATCH_MS: u64 = 100;
 const MAX_CONCURRENT_HTTP_WORKERS: usize = 16;
+const MAX_PROGRESS_CHANNEL_CAPACITY: usize = 64;
+const MAX_PROGRESS_DRAIN_PER_TICK: usize = 32;
+/// Cloudflare-safe hard timeout for heavy render/export/batch MCP tools (strictly < 75s).
+pub const HEAVY_MCP_TIMEOUT: Duration = Duration::from_secs(70);
+/// Hard timeout for standard fast MCP tools (10-12s).
+pub const STANDARD_MCP_TIMEOUT: Duration = Duration::from_secs(12);
+/// Periodic SSE keepalive / heartbeat interval while waiting for long-running renders.
+pub const DEFAULT_SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Runtime timeout and SSE streaming policy for the Live HTTP MCP server.
+#[derive(Debug, Clone, Copy)]
+pub struct LiveMcpHttpConfig {
+    pub standard_timeout: Duration,
+    pub heavy_timeout: Duration,
+    pub sse_keepalive_interval: Duration,
+}
+
+impl Default for LiveMcpHttpConfig {
+    fn default() -> Self {
+        Self {
+            standard_timeout: STANDARD_MCP_TIMEOUT,
+            heavy_timeout: HEAVY_MCP_TIMEOUT,
+            sse_keepalive_interval: DEFAULT_SSE_KEEPALIVE_INTERVAL,
+        }
+    }
+}
+
+/// Progress update emitted by long-running studio tools (e.g. grid/bookmark/turntable renders)
+/// and streamed over SSE as MCP `notifications/progress`.
+#[derive(Debug, Clone)]
+pub struct McpProgressUpdate {
+    pub progress: f64,
+    pub total: Option<f64>,
+    pub message: Option<String>,
+}
 
 struct ActiveWorkerGuard {
     active: Arc<AtomicUsize>,
@@ -60,10 +95,30 @@ impl McpHttpMetrics {
     }
 }
 
+struct CancelOnDrop {
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.flag.store(true, Ordering::Release);
+    }
+}
+
 /// Message sent from the local loopback MCP HTTP server to the live GUI main thread.
 pub struct LiveMcpRequest {
     pub payload: Value,
     pub reply_tx: mpsc::Sender<Option<Value>>,
+    pub progress_tx: Option<mpsc::SyncSender<McpProgressUpdate>>,
+    pub cancelled: Arc<AtomicBool>,
+    pub deadline: Instant,
+}
+
+impl LiveMcpRequest {
+    /// Returns `true` if the HTTP caller timed out, disconnected, or its deadline elapsed.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire) || Instant::now() >= self.deadline
+    }
 }
 
 const MAX_MCP_QUEUE: usize = 64;
@@ -84,11 +139,25 @@ impl LiveMcpServerHandle {
     }
 
     pub fn start_with_token(port: u16, token: String) -> std::io::Result<Self> {
+        Self::start_with_token_and_config(port, token, LiveMcpHttpConfig::default())
+    }
+
+    pub fn start_with_token_and_config(
+        port: u16,
+        token: String,
+        config: LiveMcpHttpConfig,
+    ) -> std::io::Result<Self> {
         let trimmed = token.trim().to_string();
         if trimmed.is_empty() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "MCP bearer token must not be empty",
+            ));
+        }
+        if config.standard_timeout.is_zero() || config.heavy_timeout.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "MCP HTTP timeouts must be greater than zero",
             ));
         }
         let listener = TcpListener::bind(("127.0.0.1", port))?;
@@ -151,6 +220,7 @@ impl LiveMcpServerHandle {
                                     &tx_clone,
                                     &metrics_clone,
                                     &stop_clone,
+                                    config,
                                 );
                             });
                         if let Err(err) = spawn_res {
@@ -330,21 +400,143 @@ fn is_loopback_origin(origin: &str) -> bool {
     }
 }
 
-fn request_timeout_for_payload(payload: &Value) -> Duration {
-    let tool_name = payload
-        .get("params")
-        .and_then(|p| p.get("name"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    match tool_name {
+fn is_heavy_tool_name(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
         "viewport_render_turntable_gif"
-        | "viewport_screenshot"
-        | "project_export"
-        | "scene_batch"
-        | "mesh_bake_maps"
-        | "mesh_fill_smart_material" => Duration::from_secs(120),
-        _ => Duration::from_secs(15),
+            | "viewport_screenshot"
+            | "viewport_screenshot_grid"
+            | "viewport_render_bookmarks"
+            | "project_export"
+            | "scene_batch"
+            | "mesh_bake_maps"
+            | "mesh_bake_vat"
+            | "mesh_fill_smart_material"
+    )
+}
+
+#[cfg(test)]
+fn request_timeout_for_payload(payload: &Value) -> Duration {
+    request_timeout_for_payload_with_config(payload, LiveMcpHttpConfig::default())
+}
+
+fn request_timeout_for_payload_with_config(payload: &Value, config: LiveMcpHttpConfig) -> Duration {
+    let is_tool_call = payload
+        .get("method")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m == "tools/call");
+    if is_tool_call {
+        let tool_name = payload
+            .get("params")
+            .and_then(|p| p.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if is_heavy_tool_name(tool_name) {
+            return config.heavy_timeout;
+        }
     }
+    config.standard_timeout
+}
+
+fn sanitize_tool_label(raw: &str) -> String {
+    let redacted = crate::observability::redact_sensitive_text(raw);
+    let cleaned: String = redacted
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(128)
+        .collect();
+    if cleaned.is_empty() {
+        "unknown".into()
+    } else {
+        cleaned
+    }
+}
+
+fn validate_progress_token(val: &Value) -> Option<Value> {
+    match val {
+        Value::String(s) => {
+            if !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control) {
+                Some(Value::String(s.clone()))
+            } else {
+                None
+            }
+        }
+        Value::Number(n) if n.is_i64() || n.is_u64() => Some(Value::Number(n.clone())),
+        _ => None,
+    }
+}
+
+fn timeout_hint_for_tool(tool_name: &str) -> &'static str {
+    match tool_name {
+        "viewport_screenshot" | "viewport_screenshot_grid" => {
+            "Retry with draft_mode=true, render_scale=0.5, format='jpeg', quality=75, or chunked=true to stay well under proxy timeouts."
+        }
+        "viewport_render_bookmarks" => {
+            "Pass prefix to save files instead of inline images, reduce bookmark count, or use draft_mode=true, render_scale=0.5, and format='jpeg'."
+        }
+        "viewport_render_turntable_gif" => {
+            "Reduce frames (e.g. 8-12) or width/height (e.g. 256) and retry."
+        }
+        "scene_batch" => {
+            "Split large batches into smaller chunks (e.g. 32-64 calls) and pass compact=true."
+        }
+        "project_export" | "mesh_bake_maps" | "mesh_bake_vat" | "mesh_fill_smart_material" => {
+            "Reduce texture resolution or mesh complexity, or split the operation into smaller steps."
+        }
+        _ => "The studio main thread did not finish in time; verify Tessel is responsive and retry.",
+    }
+}
+
+/// Builds a structured JSON-RPC 2.0 `TIMEOUT` error envelope with an actionable recovery hint.
+pub fn build_timeout_jsonrpc_error(id: Value, tool_name: &str, timeout: Duration) -> Value {
+    let safe_tool = sanitize_tool_label(tool_name);
+    let timeout_secs = timeout.as_secs();
+    let timeout_ms = timeout.as_millis().min(u128::from(u64::MAX)) as u64;
+    let err = crate::error::AiError::Timeout {
+        tool: safe_tool.clone(),
+        timeout_secs,
+        hint: timeout_hint_for_tool(&safe_tool).to_string(),
+    };
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": -32001,
+            "message": err.to_string(),
+            "data": {
+                "ok": false,
+                "code": err.structured_code(),
+                "tool": safe_tool,
+                "timeout_secs": timeout_secs,
+                "timeout_ms": timeout_ms,
+                "hint": err.hint()
+            }
+        }
+    })
+}
+
+fn header_accepts_sse(accept_value: &str) -> bool {
+    accept_value.split(',').any(|part| {
+        let mut segments = part.split(';');
+        let Some(mime) = segments.next().map(str::trim) else {
+            return false;
+        };
+        if !mime.eq_ignore_ascii_case("text/event-stream") {
+            return false;
+        }
+        for param in segments {
+            let Some((k, v)) = param.split_once('=') else {
+                continue;
+            };
+            if k.trim().eq_ignore_ascii_case("q") {
+                let q = v.trim().parse::<f32>().ok();
+                if !q.is_some_and(|val| val.is_finite() && val > 0.0) {
+                    return false;
+                }
+            }
+        }
+        true
+    })
 }
 
 fn read_bounded_line<R: BufRead>(reader: &mut R, out: &mut String) -> Result<usize, LineReadError> {
@@ -368,6 +560,7 @@ fn handle_http_connection(
     tx: &mpsc::SyncSender<LiveMcpRequest>,
     metrics: &McpHttpMetrics,
     stop: &AtomicBool,
+    config: LiveMcpHttpConfig,
 ) {
     let Ok(cloned) = stream.try_clone() else {
         return;
@@ -409,6 +602,7 @@ fn handle_http_connection(
     let mut bad_framing = false;
     let mut authorized = false;
     let mut bad_host_or_origin = false;
+    let mut accepts_sse = false;
     let mut header_count: usize = 0;
     let mut header = String::new();
     loop {
@@ -477,6 +671,8 @@ fn handle_http_connection(
             || (k.eq_ignore_ascii_case("origin") && !is_loopback_origin(v))
         {
             bad_host_or_origin = true;
+        } else if k.eq_ignore_ascii_case("accept") && header_accepts_sse(v) {
+            accepts_sse = true;
         }
     }
 
@@ -575,11 +771,27 @@ fn handle_http_connection(
         let want = (content_length - body.len()).min(chunk_buf.len());
         match reader.read(&mut chunk_buf[..want]) {
             Ok(0) => {
+                metrics.requests_rejected.fetch_add(1, Ordering::Relaxed);
                 write_http(stream, "400 Bad Request", r#"{"error":"incomplete body"}"#);
                 return;
             }
             Ok(n) => body.extend_from_slice(&chunk_buf[..n]),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                metrics.requests_timed_out.fetch_add(1, Ordering::Relaxed);
+                write_http(
+                    stream,
+                    "408 Request Timeout",
+                    r#"{"error":"body read timeout"}"#,
+                );
+                return;
+            }
             Err(_) => {
+                metrics.requests_rejected.fetch_add(1, Ordering::Relaxed);
                 write_http(stream, "400 Bad Request", r#"{"error":"incomplete body"}"#);
                 return;
             }
@@ -589,6 +801,7 @@ fn handle_http_connection(
     let payload: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(err) => {
+            metrics.requests_rejected.fetch_add(1, Ordering::Relaxed);
             let msg = json!({
                 "jsonrpc": "2.0",
                 "id": Value::Null,
@@ -599,17 +812,46 @@ fn handle_http_connection(
         }
     };
 
-    let timeout = request_timeout_for_payload(&payload);
-    let tool_label = payload
+    let timeout = request_timeout_for_payload_with_config(&payload, config);
+    let is_notification = payload
+        .get("method")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.starts_with("notifications/"))
+        || payload.get("id").is_none();
+    let use_sse = accepts_sse && !is_notification;
+    let request_id = payload.get("id").cloned().unwrap_or(Value::Null);
+    let progress_token = payload
+        .get("params")
+        .and_then(|p| p.get("_meta"))
+        .and_then(|m| m.get("progressToken"))
+        .and_then(validate_progress_token);
+    let raw_tool_label = payload
         .get("params")
         .and_then(|p| p.get("name"))
         .and_then(Value::as_str)
         .or_else(|| payload.get("method").and_then(Value::as_str))
-        .unwrap_or("unknown")
-        .to_string();
+        .unwrap_or("unknown");
+    let tool_label = sanitize_tool_label(raw_tool_label);
     let started = Instant::now();
+    let deadline = started + timeout;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop {
+        flag: Arc::clone(&cancelled),
+    };
     let (reply_tx, reply_rx) = mpsc::channel();
-    match tx.try_send(LiveMcpRequest { payload, reply_tx }) {
+    let (progress_tx, progress_rx) = if use_sse {
+        let (ptx, prx) = mpsc::sync_channel::<McpProgressUpdate>(MAX_PROGRESS_CHANNEL_CAPACITY);
+        (Some(ptx), Some(prx))
+    } else {
+        (None, None)
+    };
+    match tx.try_send(LiveMcpRequest {
+        payload,
+        reply_tx,
+        progress_tx,
+        cancelled,
+        deadline,
+    }) {
         Ok(()) => {}
         Err(mpsc::TrySendError::Full(_)) => {
             metrics.requests_rejected.fetch_add(1, Ordering::Relaxed);
@@ -635,14 +877,84 @@ fn handle_http_connection(
         }
     }
 
-    let deadline = Instant::now() + timeout;
+    let keepalive_interval = config.sse_keepalive_interval.max(Duration::from_millis(10));
+    let mut last_sse_emit = Instant::now();
+    let mut emitted_any_progress = false;
+    let mut sse_headers_sent = false;
+
+    let set_bounded_write_timeout = |s: &mut std::net::TcpStream, rem: Duration| {
+        let wt = rem
+            .min(Duration::from_secs(5))
+            .max(Duration::from_millis(50));
+        let _ = s.set_write_timeout(Some(wt));
+    };
+
     loop {
+        if let Some(ref prx) = progress_rx {
+            let mut drained = 0usize;
+            while drained < MAX_PROGRESS_DRAIN_PER_TICK {
+                if stop.load(Ordering::Relaxed)
+                    || deadline.saturating_duration_since(Instant::now()).is_zero()
+                {
+                    break;
+                }
+                let Ok(upd) = prx.try_recv() else {
+                    break;
+                };
+                drained += 1;
+                emitted_any_progress = true;
+                last_sse_emit = Instant::now();
+                let rem = deadline.saturating_duration_since(Instant::now());
+                set_bounded_write_timeout(stream, rem);
+                if !sse_headers_sent {
+                    if write_sse_headers(stream).is_err() {
+                        return;
+                    }
+                    sse_headers_sent = true;
+                }
+                let write_res = if let Some(ref tok) = progress_token {
+                    let mut p = json!({
+                        "progressToken": tok,
+                        "progress": upd.progress
+                    });
+                    if let Some(tot) = upd.total {
+                        p["total"] = json!(tot);
+                    }
+                    if let Some(ref msg) = upd.message {
+                        p["message"] = json!(msg);
+                    }
+                    let notif = json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/progress",
+                        "params": p
+                    });
+                    write_sse_message(stream, &notif.to_string())
+                } else {
+                    let note = upd.message.as_deref().unwrap_or("progress");
+                    write_sse_comment(stream, note)
+                };
+                if write_res.is_err() {
+                    return;
+                }
+            }
+        }
+
         if stop.load(Ordering::Relaxed) {
-            write_http(
-                stream,
-                "503 Service Unavailable",
-                r#"{"error":"studio shutting down"}"#,
-            );
+            metrics.requests_rejected.fetch_add(1, Ordering::Relaxed);
+            if sse_headers_sent {
+                let err_msg = json!({
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "error": { "code": -32000, "message": "studio shutting down" }
+                });
+                let _ = write_sse_message(stream, &err_msg.to_string());
+            } else {
+                write_http(
+                    stream,
+                    "503 Service Unavailable",
+                    r#"{"error":"studio shutting down"}"#,
+                );
+            }
             return;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -653,15 +965,70 @@ fn handle_http_connection(
                 timeout_s = timeout.as_secs(),
                 "MCP HTTP request timed out waiting for studio main thread"
             );
-            write_http(
-                stream,
-                "504 Gateway Timeout",
-                r#"{"error":"studio timeout"}"#,
-            );
+            let timeout_body =
+                build_timeout_jsonrpc_error(request_id, &tool_label, timeout).to_string();
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+            if use_sse {
+                if !sse_headers_sent && write_sse_headers(stream).is_err() {
+                    return;
+                }
+                let _ = write_sse_message(stream, &timeout_body);
+            } else {
+                write_http(stream, "200 OK", &timeout_body);
+            }
             return;
         }
-        match reply_rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
+        let wait_step = if use_sse {
+            let until_keepalive = keepalive_interval.saturating_sub(last_sse_emit.elapsed());
+            remaining
+                .min(until_keepalive.max(Duration::from_millis(5)))
+                .min(Duration::from_millis(25))
+        } else {
+            remaining.min(Duration::from_millis(50))
+        };
+        match reply_rx.recv_timeout(wait_step) {
             Ok(Some(resp)) => {
+                // Drain any final progress updates queued right before the reply arrived.
+                if let Some(ref prx) = progress_rx {
+                    let mut drained = 0usize;
+                    while drained < MAX_PROGRESS_DRAIN_PER_TICK {
+                        let Ok(upd) = prx.try_recv() else {
+                            break;
+                        };
+                        drained += 1;
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        if let Some(ref tok) = progress_token {
+                            set_bounded_write_timeout(stream, rem);
+                            if !sse_headers_sent {
+                                if write_sse_headers(stream).is_err() {
+                                    return;
+                                }
+                                sse_headers_sent = true;
+                            }
+                            let mut p = json!({
+                                "progressToken": tok,
+                                "progress": upd.progress
+                            });
+                            if let Some(tot) = upd.total {
+                                p["total"] = json!(tot);
+                            }
+                            if let Some(ref msg) = upd.message {
+                                p["message"] = json!(msg);
+                            }
+                            let notif = json!({
+                                "jsonrpc": "2.0",
+                                "method": "notifications/progress",
+                                "params": p
+                            });
+                            if write_sse_message(stream, &notif.to_string()).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
                 let elapsed = started.elapsed();
                 metrics.record_latency(elapsed);
                 let elapsed_ms = elapsed.as_millis() as u64;
@@ -672,22 +1039,73 @@ fn handle_http_connection(
                         "Slow live MCP HTTP dispatch on studio main thread"
                     );
                 }
-                write_http(stream, "200 OK", &resp.to_string());
+                let rem = deadline.saturating_duration_since(Instant::now());
+                set_bounded_write_timeout(stream, rem);
+                if use_sse {
+                    if !sse_headers_sent && write_sse_headers(stream).is_err() {
+                        return;
+                    }
+                    let _ = write_sse_message(stream, &resp.to_string());
+                } else {
+                    write_http(stream, "200 OK", &resp.to_string());
+                }
                 return;
             }
             Ok(None) => {
                 metrics.record_latency(started.elapsed());
-                write_http(stream, "202 Accepted", "{}");
+                if !sse_headers_sent {
+                    write_http(stream, "202 Accepted", "{}");
+                }
                 return;
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if use_sse && last_sse_emit.elapsed() >= keepalive_interval {
+                    last_sse_emit = Instant::now();
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    set_bounded_write_timeout(stream, rem);
+                    if !sse_headers_sent {
+                        if write_sse_headers(stream).is_err() {
+                            return;
+                        }
+                        sse_headers_sent = true;
+                    }
+                    if write_sse_comment(stream, "keepalive").is_err() {
+                        return;
+                    }
+                    if let Some(ref tok) = progress_token {
+                        if !emitted_any_progress {
+                            let notif = json!({
+                                "jsonrpc": "2.0",
+                                "method": "notifications/progress",
+                                "params": {
+                                    "progressToken": tok,
+                                    "progress": 0,
+                                    "message": format!("Processing '{tool_label}'...")
+                                }
+                            });
+                            if write_sse_message(stream, &notif.to_string()).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 metrics.requests_rejected.fetch_add(1, Ordering::Relaxed);
-                write_http(
-                    stream,
-                    "503 Service Unavailable",
-                    r#"{"error":"studio unavailable"}"#,
-                );
+                if sse_headers_sent {
+                    let err_msg = json!({
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "error": { "code": -32000, "message": "studio unavailable" }
+                    });
+                    let _ = write_sse_message(stream, &err_msg.to_string());
+                } else {
+                    write_http(
+                        stream,
+                        "503 Service Unavailable",
+                        r#"{"error":"studio unavailable"}"#,
+                    );
+                }
                 return;
             }
         }
@@ -701,6 +1119,26 @@ fn write_http(stream: &mut std::net::TcpStream, status: &str, body: &str) {
     );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
+}
+
+fn write_sse_headers(stream: &mut std::net::TcpStream) -> std::io::Result<()> {
+    let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
+    stream.write_all(headers.as_bytes())?;
+    stream.flush()
+}
+
+fn write_sse_comment(stream: &mut std::net::TcpStream, comment: &str) -> std::io::Result<()> {
+    let sanitized = comment.replace(['\r', '\n'], " ");
+    let line = format!(": {sanitized}\n\n");
+    stream.write_all(line.as_bytes())?;
+    stream.flush()
+}
+
+fn write_sse_message(stream: &mut std::net::TcpStream, data: &str) -> std::io::Result<()> {
+    let sanitized = data.replace(['\r', '\n'], " ");
+    let event = format!("event: message\ndata: {sanitized}\n\n");
+    stream.write_all(event.as_bytes())?;
+    stream.flush()
 }
 
 #[cfg(test)]
@@ -844,17 +1282,28 @@ mod tests {
     }
 
     #[test]
-    fn heavy_render_tools_get_extended_http_timeout() {
-        let gif_req = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": { "name": "viewport_render_turntable_gif", "arguments": {} }
-        });
-        assert_eq!(
-            request_timeout_for_payload(&gif_req),
-            Duration::from_secs(120)
-        );
+    fn heavy_render_tools_get_cloudflare_safe_http_timeout() {
+        for heavy_tool in [
+            "viewport_render_turntable_gif",
+            "viewport_screenshot",
+            "viewport_screenshot_grid",
+            "viewport_render_bookmarks",
+            "scene_batch",
+            "project_export",
+        ] {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": heavy_tool, "arguments": {} }
+            });
+            let t = request_timeout_for_payload(&req);
+            assert_eq!(t, HEAVY_MCP_TIMEOUT);
+            assert!(
+                t < Duration::from_secs(75),
+                "must stay below 75s Cloudflare budget"
+            );
+        }
 
         let inspect_req = json!({
             "jsonrpc": "2.0",
@@ -862,9 +1311,218 @@ mod tests {
             "method": "tools/call",
             "params": { "name": "scene_inspect", "arguments": {} }
         });
+        let std_t = request_timeout_for_payload(&inspect_req);
+        assert_eq!(std_t, STANDARD_MCP_TIMEOUT);
+        assert!((10..=12).contains(&std_t.as_secs()));
+    }
+
+    #[test]
+    fn timeout_returns_structured_jsonrpc_error_with_hint() {
+        let cfg = LiveMcpHttpConfig {
+            standard_timeout: Duration::from_millis(80),
+            heavy_timeout: Duration::from_millis(80),
+            sse_keepalive_interval: Duration::from_millis(25),
+        };
+        let handle = LiveMcpServerHandle::start_with_token_and_config(
+            0,
+            "tsl_timeout_test_token".into(),
+            cfg,
+        )
+        .unwrap();
+        let addr = format!("127.0.0.1:{}", handle.port);
+
+        let mut s = std::net::TcpStream::connect(&addr).unwrap();
+        let body = r#"{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"viewport_screenshot","arguments":{}}}"#;
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}",
+            handle.token,
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        // Hold the received request without replying so the timeout fires.
+        let _held = handle.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 200 OK"), "got: {out}");
+        let json_part = out.split("\r\n\r\n").nth(1).unwrap();
+        let parsed: Value = serde_json::from_str(json_part).unwrap();
+        assert_eq!(parsed["id"], 42);
+        assert_eq!(parsed["error"]["code"], -32001);
+        assert_eq!(parsed["error"]["data"]["code"], "TIMEOUT");
+        assert!(parsed["error"]["data"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("draft_mode"));
+    }
+
+    #[test]
+    fn sse_stream_emits_keepalive_progress_notifications_and_final_response() {
+        let cfg = LiveMcpHttpConfig {
+            standard_timeout: Duration::from_secs(5),
+            heavy_timeout: Duration::from_secs(5),
+            sse_keepalive_interval: Duration::from_millis(20),
+        };
+        let handle =
+            LiveMcpServerHandle::start_with_token_and_config(0, "tsl_sse_test_token".into(), cfg)
+                .unwrap();
+        let addr = format!("127.0.0.1:{}", handle.port);
+        let token = handle.token.clone();
+
+        let client = std::thread::spawn(move || {
+            let mut s = std::net::TcpStream::connect(&addr).unwrap();
+            let body = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"viewport_screenshot_grid","arguments":{},"_meta":{"progressToken":"tok-99"}}}"#;
+            let req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream, application/json\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out
+        });
+
+        let live_req = handle.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let ptx = live_req
+            .progress_tx
+            .expect("SSE request must attach progress_tx");
+        std::thread::sleep(Duration::from_millis(35));
+        ptx.send(McpProgressUpdate {
+            progress: 1.0,
+            total: Some(4.0),
+            message: Some("Rendering view 1/4".into()),
+        })
+        .unwrap();
+        ptx.send(McpProgressUpdate {
+            progress: 4.0,
+            total: Some(4.0),
+            message: Some("Completed".into()),
+        })
+        .unwrap();
+        live_req
+            .reply_tx
+            .send(Some(json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "result": { "content": [{ "type": "text", "text": "done" }], "isError": false }
+            })))
+            .unwrap();
+
+        let resp = client.join().unwrap();
+        assert!(
+            resp.contains("Content-Type: text/event-stream"),
+            "got: {resp}"
+        );
+        assert!(
+            resp.contains(": keepalive"),
+            "expected keepalive in: {resp}"
+        );
+        assert!(
+            resp.contains("\"method\":\"notifications/progress\""),
+            "expected progress notification in: {resp}"
+        );
+        assert!(resp.contains("\"progressToken\":\"tok-99\""), "got: {resp}");
+        assert!(resp.contains("Rendering view 1/4"), "got: {resp}");
+        assert!(
+            resp.contains("\"id\":7"),
+            "expected final response in: {resp}"
+        );
+    }
+
+    #[test]
+    fn sse_notification_returns_202_q0_disables_sse_and_timeout_cancels_request() {
+        assert!(!header_accepts_sse("text/event-stream;q=0"));
+        assert!(!header_accepts_sse(
+            "text/event-stream; q=0.0, application/json"
+        ));
+        assert!(header_accepts_sse(
+            "application/json, text/event-stream;q=0.8"
+        ));
+        assert!(validate_progress_token(&json!("valid-tok")).is_some());
+        assert!(validate_progress_token(&json!(42)).is_some());
+        assert!(validate_progress_token(&json!({"nested": 1})).is_none());
+        assert!(validate_progress_token(&json!("x".repeat(300))).is_none());
+
+        // Zero timeout config must be rejected
+        assert!(LiveMcpServerHandle::start_with_token_and_config(
+            0,
+            "tsl_zero".into(),
+            LiveMcpHttpConfig {
+                standard_timeout: Duration::ZERO,
+                ..LiveMcpHttpConfig::default()
+            }
+        )
+        .is_err());
+
+        // Non-tools/call payload with heavy name must still get standard timeout
+        let fake_heavy = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "resources/read",
+            "params": { "name": "viewport_screenshot" }
+        });
         assert_eq!(
-            request_timeout_for_payload(&inspect_req),
-            Duration::from_secs(15)
+            request_timeout_for_payload(&fake_heavy),
+            STANDARD_MCP_TIMEOUT
+        );
+
+        // Bookmarks timeout hint must not suggest unsupported chunked=true
+        let bm_err = build_timeout_jsonrpc_error(
+            json!(9),
+            "viewport_render_bookmarks",
+            Duration::from_millis(500),
+        );
+        assert_eq!(bm_err["error"]["data"]["timeout_ms"], 500);
+        assert!(!bm_err["error"]["data"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("chunked=true"));
+
+        let cfg = LiveMcpHttpConfig {
+            standard_timeout: Duration::from_millis(80),
+            heavy_timeout: Duration::from_millis(80),
+            sse_keepalive_interval: Duration::from_millis(20),
+        };
+        let handle =
+            LiveMcpServerHandle::start_with_token_and_config(0, "tsl_audit_http".into(), cfg)
+                .unwrap();
+        let addr = format!("127.0.0.1:{}", handle.port);
+
+        // 1. Notification with Accept: text/event-stream must return 202 Accepted (not SSE)
+        let tok1 = handle.token.clone();
+        let addr1 = addr.clone();
+        let t1 = std::thread::spawn(move || {
+            let mut s = std::net::TcpStream::connect(&addr1).unwrap();
+            let body = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+            let req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\nAuthorization: Bearer {tok1}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out
+        });
+        let req1 = handle.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(req1.progress_tx.is_none());
+        req1.reply_tx.send(None).unwrap();
+        let out1 = t1.join().unwrap();
+        assert!(out1.starts_with("HTTP/1.1 202 Accepted"), "got: {out1}");
+
+        // 2. Timed-out request flips live_req.cancelled to true
+        let mut s2 = std::net::TcpStream::connect(&addr).unwrap();
+        let body2 = r#"{"jsonrpc":"2.0","id":5,"method":"tools/list"}"#;
+        let req2_str = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body2}",
+            handle.token,
+            body2.len()
+        );
+        s2.write_all(req2_str.as_bytes()).unwrap();
+        let held = handle.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let mut out2 = String::new();
+        s2.read_to_string(&mut out2).unwrap();
+        assert!(
+            held.is_cancelled(),
+            "timed-out request must signal cancellation"
         );
     }
 }

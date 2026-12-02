@@ -7,9 +7,114 @@ mod voxel;
 
 use serde_json::Value;
 
+use crate::error::AiError;
+
+/// Mode-scoped toolset categories for filtering `tools/list` and saving LLM context tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ToolMode {
+    Scene,
+    Pixel,
+    Voxel,
+    LowPoly,
+    Character,
+    Camera,
+    Viewport,
+    Project,
+}
+
+impl ToolMode {
+    pub const ALL: [Self; 8] = [
+        Self::Scene,
+        Self::Pixel,
+        Self::Voxel,
+        Self::LowPoly,
+        Self::Character,
+        Self::Camera,
+        Self::Viewport,
+        Self::Project,
+    ];
+
+    pub fn parse_token(raw: &str) -> Option<Vec<Self>> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" | "*" => Some(Self::ALL.to_vec()),
+            "scene" | "palette" | "history" => Some(vec![Self::Scene]),
+            "pixel" | "2d" => Some(vec![Self::Pixel]),
+            "voxel" => Some(vec![Self::Voxel]),
+            "lowpoly" | "low_poly" | "mesh" => Some(vec![Self::LowPoly]),
+            "character" | "rig" | "anim" | "animation" => Some(vec![Self::Character]),
+            "camera" => Some(vec![Self::Camera]),
+            "viewport" | "render" => Some(vec![Self::Viewport]),
+            "project" | "io" | "export" => Some(vec![Self::Project]),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Scene => "scene",
+            Self::Pixel => "pixel",
+            Self::Voxel => "voxel",
+            Self::LowPoly => "lowpoly",
+            Self::Character => "character",
+            Self::Camera => "camera",
+            Self::Viewport => "viewport",
+            Self::Project => "project",
+        }
+    }
+}
+
+/// Parses a comma-separated `--modes=...` string into a deduplicated list of [`ToolMode`]s.
+/// Rejects empty or unknown tokens so CLI/config errors fail fast.
+pub fn parse_tool_modes(raw: &str) -> Result<Vec<ToolMode>, AiError> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let parsed = ToolMode::parse_token(token).ok_or_else(|| {
+            AiError::InvalidArguments(format!(
+                "unknown toolset mode '{token}'; valid modes: all, scene, pixel, voxel, lowpoly, character, camera, viewport, project"
+            ))
+        })?;
+        for m in parsed {
+            if !out.contains(&m) {
+                out.push(m);
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(AiError::InvalidArguments(
+            "at least one toolset mode must be specified (e.g. lowpoly,scene,camera)".into(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Classifies a tool name into its owning [`ToolMode`] category.
+pub fn tool_mode_for_name(name: &str) -> ToolMode {
+    if name.starts_with("pixel_") {
+        ToolMode::Pixel
+    } else if name.starts_with("voxel_") {
+        ToolMode::Voxel
+    } else if name.starts_with("mesh_") {
+        ToolMode::LowPoly
+    } else if name.starts_with("character_") || name == "scene_create_clip" {
+        ToolMode::Character
+    } else if name.starts_with("camera_") {
+        ToolMode::Camera
+    } else if name.starts_with("viewport_") {
+        ToolMode::Viewport
+    } else if name.starts_with("project_") {
+        ToolMode::Project
+    } else {
+        ToolMode::Scene
+    }
+}
+
 /// Single source of truth for tool schemas shared by both Direct AI and MCP `tools/list`.
 pub fn tool_definitions() -> Vec<Value> {
-    let mut tools = Vec::with_capacity(180);
+    let mut tools = Vec::with_capacity(196);
     tools.extend(scene::scene_tools());
     tools.extend(voxel::voxel_tools());
     tools.extend(pixel::pixel_tools());
@@ -17,6 +122,21 @@ pub fn tool_definitions() -> Vec<Value> {
     tools.extend(character::character_tools());
     tools.extend(project::project_tools());
     tools
+}
+
+/// Returns only tool definitions belonging to `modes` (when `modes` is empty, returns all tools).
+pub fn tool_definitions_for_modes(modes: &[ToolMode]) -> Vec<Value> {
+    let all = tool_definitions();
+    if modes.is_empty() || ToolMode::ALL.iter().all(|m| modes.contains(m)) {
+        return all;
+    }
+    all.into_iter()
+        .filter(|def| {
+            def.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| modes.contains(&tool_mode_for_name(n)))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -32,9 +152,9 @@ mod tests {
     use crate::translator::execute_tool_call;
 
     #[test]
-    fn tool_definitions_has_180_unique_tools() {
+    fn tool_definitions_has_193_unique_tools() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 180);
+        assert_eq!(defs.len(), 193);
         let names: HashSet<&str> = defs
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))

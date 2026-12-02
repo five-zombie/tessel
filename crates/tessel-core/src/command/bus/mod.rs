@@ -8,8 +8,26 @@ mod scene_cmd;
 mod tests;
 mod voxel_cmd;
 
+use std::sync::Arc;
+
 use glam::Quat;
 use serde::{Deserialize, Serialize};
+
+mod arc_scene_serde {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use crate::scene::SceneState;
+
+    pub fn serialize<S: Serializer>(val: &Arc<SceneState>, s: S) -> Result<S::Ok, S::Error> {
+        val.as_ref().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<SceneState>, D::Error> {
+        SceneState::deserialize(d).map(Arc::new)
+    }
+}
 
 use crate::character::{
     AnimationClip, Bone, BoneId, CharacterRig, ClipLayer, Keyframe, SkinBinding,
@@ -714,6 +732,8 @@ pub enum Command {
     SetSumieSettings(crate::scene::SumieSettings),
     SetEnvironmentSettings(crate::scene::EnvironmentSettings),
     SetLightingSettings(crate::scene::LightingSettings),
+    /// Replaces the entire scene state (e.g. restoring a named checkpoint) while preserving `SceneUid` and Undo/Redo.
+    ReplaceSceneState(#[serde(with = "arc_scene_serde")] Arc<SceneState>),
     Transaction(Vec<Command>),
 }
 
@@ -971,6 +991,7 @@ pub enum UndoDelta {
     RestoreSumieSettings(crate::scene::SumieSettings),
     RestoreEnvironmentSettings(crate::scene::EnvironmentSettings),
     RestoreLightingSettings(crate::scene::LightingSettings),
+    RestoreSceneState(Arc<SceneState>),
     Transaction(Vec<UndoDelta>),
 }
 
@@ -1028,7 +1049,8 @@ impl Command {
             | Self::SetPostProcess(..)
             | Self::SetSumieSettings(..)
             | Self::SetEnvironmentSettings(..)
-            | Self::SetLightingSettings(..) => scene_cmd::apply(self, scene),
+            | Self::SetLightingSettings(..)
+            | Self::ReplaceSceneState(..) => scene_cmd::apply(self, scene),
             Self::CreateVoxelVolume { .. }
             | Self::ImportVoxelVolume { .. }
             | Self::SetVoxels { .. }

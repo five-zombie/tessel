@@ -5315,3 +5315,553 @@ fn b1_audit_batch_edge_cases_non_object_args_failed_ref_and_hidden_group_zfighti
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn phase_b2_spatial_tools_node_name_glob_and_local_delta_transform() {
+    let dir = std::env::temp_dir().join("tessel_phase_b2_spatial_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // Build ground slab and two houses
+    execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "GroundSlab", "kind": "cube", "size": [20.0, 1.0, 20.0], "position": [0.0, -1.0, 0.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "House_01", "kind": "cube", "size": [2.0, 2.0, 2.0], "position": [0.0, 5.0, 0.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "House_02", "kind": "cube", "size": [2.0, 2.0, 2.0], "position": [4.0, 8.0, 0.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // 1. scene_inspect with name_glob filters to House_*
+    let insp = execute_tool_call(
+        "scene_inspect",
+        &json!({ "name_glob": "House_*", "summary_only": true, "include_palette": false }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(insp["scene"]["filtered_nodes"], 2);
+
+    // 2. scene_raycast downward hits GroundSlab top at y = 0.0
+    let hit = execute_tool_call(
+        "scene_raycast",
+        &json!({ "origin": [6.0, 10.0, 0.0], "direction": [0.0, -1.0, 0.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(hit["hit"], true);
+    assert_eq!(hit["node_name"], "GroundSlab");
+    assert!((hit["point"][1].as_f64().unwrap() - 0.0).abs() < 1e-3);
+
+    // 3. scene_ground_node with glob drops BOTH House_* onto GroundSlab atomically
+    let grounded = execute_tool_call(
+        "scene_ground_node",
+        &json!({ "node_name": "House_*", "surface_node_name": "GroundSlab" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(grounded["grounded_count"], 2);
+    for n in scene.nodes.values() {
+        if n.name.starts_with("House_") {
+            let (wmin, _) = scene.node_world_bounds(n.id).unwrap();
+            assert!((wmin.y - 0.0).abs() < 1e-3, "{} min.y = {}", n.name, wmin.y);
+        }
+    }
+
+    // 4. scene_snap_to_surface snaps a prop onto House_01 top (y = 2.0)
+    let prop = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "Chimney", "kind": "cube", "size": [0.5, 1.0, 0.5], "position": [0.0, 10.0, 0.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let prop_id = NodeId(prop["node_id"].as_u64().unwrap());
+    let snap = execute_tool_call(
+        "scene_snap_to_surface",
+        &json!({ "node_name": "Chimney", "target_node_name": "House_01", "direction": [0.0, -1.0, 0.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(snap["hit_node_name"], "House_01");
+    let (pmin, _) = scene.node_world_bounds(prop_id).unwrap();
+    assert!((pmin.y - 2.0).abs() < 1e-3);
+
+    // 5. scene_align_to_node aligns House_02 flush to +X side of House_01 with 0.5 margin
+    execute_tool_call(
+        "scene_align_to_node",
+        &json!({
+            "node_name": "House_02",
+            "reference_node_name": "House_01",
+            "side": "+x",
+            "margin": 0.5,
+            "align_axes": ["y", "z"]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let h1_id = scene
+        .nodes
+        .values()
+        .find(|n| n.name == "House_01")
+        .unwrap()
+        .id;
+    let h2_id = scene
+        .nodes
+        .values()
+        .find(|n| n.name == "House_02")
+        .unwrap()
+        .id;
+    let (_, h1_max) = scene.node_world_bounds(h1_id).unwrap();
+    let (h2_min, _) = scene.node_world_bounds(h2_id).unwrap();
+    assert!((h2_min.x - (h1_max.x + 0.5)).abs() < 1e-3);
+
+    // 6. scene_check_overlaps reports 0 when separated, 1 when pushed inside
+    let no_ov = execute_tool_call(
+        "scene_check_overlaps",
+        &json!({ "node_name": "House_*" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(no_ov["overlap_count"], 0);
+
+    // 7. space="local" + delta_rotation_deg + delta_position moves along rotated local axis
+    execute_tool_call(
+        "scene_set_node_transform",
+        &json!({
+            "node_name": "House_02",
+            "space": "local",
+            "rotation_deg": [0.0, 90.0, 0.0],
+            "delta_position": [0.0, 0.0, -2.0]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    // +90 deg yaw rotates local +Z to +X, so local -2Z shifts world -2X -> now overlaps House_01
+    let ov = execute_tool_call(
+        "scene_check_overlaps",
+        &json!({ "node_name": "House_*" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(ov["overlap_count"], 1);
+
+    // 8. Central node_name works on mesh_* tools too (e.g. mesh_inspect by node_name)
+    let minsp = execute_tool_call(
+        "mesh_inspect",
+        &json!({ "node_name": "Chimney" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(minsp["node_id"], prop_id.0);
+
+    // 9. Bulk glob visibility & delete
+    let vis = execute_tool_call(
+        "scene_set_node_visibility",
+        &json!({ "node_name": "House_*", "visible": false }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(vis["updated_count"], 2);
+    let del = execute_tool_call(
+        "scene_delete_node",
+        &json!({ "node_name": "House_*" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(del["deleted_count"], 2);
+    // Single undo restores both deleted nodes!
+    history.undo(&mut scene).unwrap();
+    assert!(scene.nodes.contains_key(&h1_id));
+    assert!(scene.nodes.contains_key(&h2_id));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase_b2_checkpoints_scene_diff_bookmarks_and_mode_scoped_toolsets() {
+    let dir = std::env::temp_dir().join("tessel_phase_b2_checkpoints_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut server = crate::McpServer::with_tool_modes(
+        dir.clone(),
+        crate::parse_tool_modes("lowpoly,scene,camera").unwrap(),
+    );
+
+    // 1. Mode-scoped tools/list exposes ONLY lowpoly + scene + camera tools (no pixel_/voxel_/character_)
+    let list = server
+        .handle_message(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }))
+        .unwrap();
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert!(!tools.is_empty());
+    assert!(tools.len() < crate::tool_definitions().len());
+    for t in tools {
+        let name = t["name"].as_str().unwrap();
+        assert!(!name.starts_with("pixel_"), "unexpected pixel tool: {name}");
+        assert!(!name.starts_with("voxel_"), "unexpected voxel tool: {name}");
+        assert!(
+            !name.starts_with("character_"),
+            "unexpected character tool: {name}"
+        );
+    }
+
+    // 2. Build baseline, save checkpoint, mutate, inspect scene_diff, restore checkpoint, undo restore!
+    execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "Tower", "kind": "cube", "size": 2.0 }),
+        &mut server.scene,
+        &mut server.history,
+        &dir,
+    )
+    .unwrap();
+    let rev_v1 = server.scene.revision;
+    let cp = execute_tool_call(
+        "project_checkpoint",
+        &json!({ "name": "v1_tower" }),
+        &mut server.scene,
+        &mut server.history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(cp["checkpoint"]["name"], "v1_tower");
+
+    execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "ExtraRoof", "kind": "cone", "size": 2.0, "position": [0.0, 2.0, 0.0] }),
+        &mut server.scene,
+        &mut server.history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "scene_set_node_transform",
+        &json!({ "node_name": "Tower", "position": [1.0, 0.0, 0.0] }),
+        &mut server.scene,
+        &mut server.history,
+        &dir,
+    )
+    .unwrap();
+
+    // scene_diff by revision AND by checkpoint
+    let diff_rev = execute_tool_call(
+        "scene_diff",
+        &json!({ "since_revision": rev_v1 }),
+        &mut server.scene,
+        &mut server.history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(diff_rev["diff"]["added"].as_array().unwrap().len(), 1);
+    assert_eq!(diff_rev["diff"]["added"][0]["name"], "ExtraRoof");
+    assert_eq!(diff_rev["diff"]["modified"].as_array().unwrap().len(), 1);
+    assert_eq!(diff_rev["diff"]["modified"][0]["name"], "Tower");
+
+    let diff_cp = execute_tool_call(
+        "scene_diff",
+        &json!({ "since_checkpoint": "v1_tower" }),
+        &mut server.scene,
+        &mut server.history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(diff_cp["diff"]["added"].as_array().unwrap().len(), 1);
+
+    // Restore checkpoint -> ExtraRoof disappears, Tower returns to origin
+    let restored = execute_tool_call(
+        "project_restore",
+        &json!({ "name": "v1_tower" }),
+        &mut server.scene,
+        &mut server.history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(restored["restored_checkpoint"], "v1_tower");
+    assert_eq!(server.scene.nodes.len(), 1);
+
+    // Undo restore -> ExtraRoof comes back!
+    server.history.undo(&mut server.scene).unwrap();
+    assert_eq!(server.scene.nodes.len(), 2);
+
+    // 3. Camera bookmarks list
+    execute_tool_call(
+        "scene_set_lookdev",
+        &json!({ "bookmark_name": "hero_shot", "target": [0.0, 1.0, 0.0], "yaw": 0.5, "pitch": 0.3, "distance": 5.0 }),
+        &mut server.scene,
+        &mut server.history,
+        &dir,
+    )
+    .unwrap();
+    let bms = execute_tool_call(
+        "camera_list_bookmarks",
+        &json!({}),
+        &mut server.scene,
+        &mut server.history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(bms["count"], 1);
+    assert_eq!(bms["bookmarks"][0]["name"], "hero_shot");
+
+    // 4. B3 screenshot argument parsing (format, quality, render_scale, draft_mode, chunked)
+    let parsed = crate::headless::parse_screenshot_args(&json!({
+        "width": 800,
+        "height": 600,
+        "format": "jpeg",
+        "quality": 70,
+        "render_scale": 0.5,
+        "draft_mode": true,
+        "chunked": true,
+        "chunk_size_bytes": 16384
+    }))
+    .unwrap();
+    assert_eq!(parsed.scaled_dimensions(), (400, 300));
+    assert_eq!(parsed.format, tessel_render::ImageOutputFormat::Jpeg);
+    assert_eq!(parsed.quality, 70);
+    assert!(parsed.draft_mode);
+    assert!(parsed.chunked);
+    assert_eq!(parsed.chunk_size_bytes, 16384);
+
+    // Invalid format / quality / render_scale rejected cleanly
+    assert!(crate::headless::parse_screenshot_args(&json!({ "format": "bmp" })).is_err());
+    assert!(crate::headless::parse_screenshot_args(&json!({ "quality": 0 })).is_err());
+    assert!(crate::headless::parse_screenshot_args(&json!({ "quality": 101 })).is_err());
+    assert!(crate::headless::parse_screenshot_args(&json!({ "render_scale": 0.1 })).is_err());
+    assert!(crate::headless::parse_screenshot_args(&json!({ "render_scale": 2.0 })).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase_b2_b3_audit_regressions() {
+    let dir = std::env::temp_dir().join("tessel_phase_b2_b3_audit_regressions");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // 1. project_new seeds baseline diff snapshot and scene_diff rejects invalid combinations
+    execute_tool_call(
+        "project_new",
+        &json!({ "mode": "lowpoly" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let rev0 = scene.revision;
+    let same_diff = execute_tool_call(
+        "scene_diff",
+        &json!({ "since_revision": rev0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(same_diff["exact_match"], true);
+    assert!(execute_tool_call(
+        "scene_diff",
+        &json!({ "since_revision": rev0 + 99 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_err());
+    assert!(execute_tool_call(
+        "scene_diff",
+        &json!({ "since_revision": rev0, "since_checkpoint": "cp" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_err());
+
+    // 2. Large scene_batch (>64 calls) collapses diff snapshots so rev0 baseline is NOT evicted
+    let mut calls = Vec::new();
+    for i in 0..70 {
+        calls.push(json!({
+            "name": "mesh_create_primitive",
+            "arguments": { "name": format!("Prop_{i:02}"), "kind": "cube", "size": 0.5, "position": [i as f32 * 2.0, 0.0, 0.0] }
+        }));
+    }
+    execute_tool_call(
+        "scene_batch",
+        &json!({ "calls": calls, "compact": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let batch_diff = execute_tool_call(
+        "scene_diff",
+        &json!({ "since_revision": rev0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(batch_diff["exact_match"], true);
+    assert_eq!(batch_diff["diff"]["added"].as_array().unwrap().len(), 70);
+
+    // 3. Singular near-zero scale rejected on scene_set_node_transform
+    assert!(execute_tool_call(
+        "scene_set_node_transform",
+        &json!({ "node_name": "Prop_00", "scale": [0.0, 1.0, 1.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_err());
+
+    // 4. Bulk world delta_position skips descendant whose parent is also matched (no double-shift)
+    let parent_id = execute_tool_call(
+        "scene_create_group",
+        &json!({ "name": "House_Root", "position": [0.0, 0.0, 0.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+    let child_id = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "House_Wall", "kind": "cube", "size": 1.0, "position": [0.0, 0.0, 0.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+    execute_tool_call(
+        "scene_set_parent",
+        &json!({ "node_id": child_id, "parent_node_id": parent_id }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "scene_set_node_transform",
+        &json!({ "node_name": "House_*", "delta_position": [5.0, 0.0, 0.0], "space": "world" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let child_world_x = scene
+        .node_world_matrix(tessel_core::NodeId(child_id))
+        .transform_point3(glam::Vec3::ZERO)
+        .x;
+    assert!(
+        (child_world_x - 5.0).abs() < 1e-4,
+        "child must shift once with parent to x=5, got {child_world_x}"
+    );
+
+    // 5. Spatial tools: strict surface_node_id, empty glob fail-closed, align dry_run bounds, check_overlaps single-node & strict max_pairs
+    assert!(execute_tool_call(
+        "scene_ground_node",
+        &json!({ "node_id": child_id, "surface_node_id": 999999 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_err());
+    assert!(execute_tool_call(
+        "scene_ground_node",
+        &json!({ "node_id": child_id, "surface_node_name": "NoSuchSurface_*" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_err());
+    let align_dry = execute_tool_call(
+        "scene_align_to_node",
+        &json!({ "node_name": "Prop_00", "reference_node_name": "Prop_01", "side": "+x", "dry_run": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert!(align_dry["world_bounds"].is_object());
+    assert!(execute_tool_call(
+        "scene_check_overlaps",
+        &json!({ "node_name": "NoSuchNode_*" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_err());
+    assert!(execute_tool_call(
+        "scene_check_overlaps",
+        &json!({ "max_pairs": 0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_err());
+
+    // 6. project_restore preserves SceneUid so Live GUI does not reset transient viewport state
+    let uid_before = scene.scene_uid();
+    execute_tool_call(
+        "project_checkpoint",
+        &json!({ "name": "keep_uid" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "project_restore",
+        &json!({ "name": "keep_uid" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(scene.scene_uid(), uid_before);
+
+    // 7. tool_definitions_for_modes with duplicated modes does not falsely return all tools
+    let dup_modes = vec![crate::ToolMode::Pixel; crate::ToolMode::ALL.len()];
+    let filtered = crate::tool_definitions_for_modes(&dup_modes);
+    assert!(filtered.len() < crate::tool_definitions().len());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

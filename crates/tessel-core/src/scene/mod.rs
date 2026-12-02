@@ -1,7 +1,15 @@
 mod nano;
+pub mod spatial;
 mod state;
 
 pub use nano::{AppMode, NodeId, NodeKind, Transform};
+pub use spatial::{
+    check_scene_overlaps, compute_align_to_node_transform, compute_ground_node_transform,
+    compute_ground_node_transform_cached, compute_snap_to_surface_transform, is_ancestor_or_self,
+    is_node_effectively_visible, node_world_bounds_with_override, raycast_scene,
+    scene_visible_world_bounds, world_delta_to_local_translation, AlignSide, SceneOverlapPair,
+    SceneRayHit, SceneRaycastCache,
+};
 pub use state::{
     validate_node_name, CameraBookmark, EnvironmentSettings, LightingSettings, LookDevPreset,
     NprLookParams, PostProcessSettings, ReferenceImagePlane, SceneNode, SceneState, SumieSettings,
