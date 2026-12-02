@@ -18,10 +18,11 @@ use tessel_io::{
 
 use super::helpers::*;
 use super::{
-    execute_tool_call, palette_summary_json, scene_summary_json, scene_summary_json_with_options,
-    SceneInspectOptions,
+    execute_tool_call_with_modes, palette_summary_json, scene_summary_json,
+    scene_summary_json_with_options, SceneInspectOptions,
 };
 use crate::error::AiError;
+use crate::tools::ToolMode;
 
 pub(super) fn execute(
     name: &str,
@@ -29,6 +30,7 @@ pub(super) fn execute(
     scene: &mut SceneState,
     history: &mut HistoryStack,
     allowed_export_dir: &Path,
+    tool_modes: &[ToolMode],
 ) -> Result<Value, AiError> {
     match name {
         "scene_set_mode" => {
@@ -404,6 +406,20 @@ pub(super) fn execute(
                     }
                     continue;
                 }
+                if let Err(mode_err) = crate::mcp::check_tool_mode_allowed(sub_name, tool_modes) {
+                    if let Err(e) = abort_or_record(
+                        idx,
+                        sub_name,
+                        mode_err.to_string(),
+                        &disk_side_effects,
+                        &mut results,
+                        &mut errors,
+                    ) {
+                        batch_err = Some(e);
+                        break;
+                    }
+                    continue;
+                }
                 let raw_args = match item.get("arguments") {
                     None | Some(Value::Null) => json!({}),
                     Some(v @ Value::Object(_)) => v.clone(),
@@ -448,12 +464,13 @@ pub(super) fn execute(
                     succeeded += 1;
                     continue;
                 }
-                match execute_tool_call(
+                match execute_tool_call_with_modes(
                     sub_name,
                     &sub_args,
                     work_scene,
                     work_history,
                     allowed_export_dir,
+                    tool_modes,
                 ) {
                     Ok(val) => {
                         if !dry_run && is_disk_write_tool(sub_name) {
@@ -559,10 +576,8 @@ pub(super) fn execute(
             if let Some(sc) = parse_opt_vec3(args, "scale")? {
                 transform.scale = sc;
             }
-            let parent = args
-                .get("parent_node_id")
-                .and_then(Value::as_u64)
-                .map(NodeId);
+            let parent =
+                resolve_optional_single_node_id(args, "parent_node_id", "parent_node_name", scene)?;
             history.execute(
                 scene,
                 Command::CreateGroupNode {
@@ -1108,27 +1123,63 @@ pub(super) fn execute(
             }))
         }
         "viewport_set_shading_mode" => {
-            let mode_str = args
-                .get("mode")
-                .and_then(Value::as_str)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'mode'".into()))?;
-            let mode = match mode_str.to_ascii_lowercase().as_str() {
-                "pbr" => tessel_core::ViewportShadingMode::Pbr,
-                "npr_sumie" | "npr" | "sumie" => tessel_core::ViewportShadingMode::NprSumie,
-                "silhouette_check" | "silhouette" => {
-                    tessel_core::ViewportShadingMode::SilhouetteCheck
+            let mode_opt = match args.get("mode") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(mode_str)) => {
+                    let parsed = match mode_str.to_ascii_lowercase().as_str() {
+                        "pbr" => tessel_core::ViewportShadingMode::Pbr,
+                        "npr_sumie" | "npr" | "sumie" => tessel_core::ViewportShadingMode::NprSumie,
+                        "silhouette_check" | "silhouette" => {
+                            tessel_core::ViewportShadingMode::SilhouetteCheck
+                        }
+                        "luminance_value_check" | "luminance" => {
+                            tessel_core::ViewportShadingMode::LuminanceValueCheck
+                        }
+                        other => {
+                            return Err(AiError::InvalidArguments(format!(
+                                "unknown shading mode '{other}', expected pbr|npr_sumie|silhouette_check|luminance_value_check"
+                            )));
+                        }
+                    };
+                    Some(parsed)
                 }
-                "luminance_value_check" | "luminance" => {
-                    tessel_core::ViewportShadingMode::LuminanceValueCheck
-                }
-                other => {
-                    return Err(AiError::InvalidArguments(format!(
-                        "unknown shading mode '{other}', expected pbr|npr_sumie|silhouette_check|luminance_value_check"
-                    )))
+                Some(_) => {
+                    return Err(AiError::InvalidArguments("'mode' must be a string".into()));
                 }
             };
-            history.execute(scene, Command::SetShadingMode(mode))?;
-            Ok(json!({ "ok": true, "shading_mode": mode }))
+            let draft_opt = match args.get("draft_mode") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(b)) => Some(*b),
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'draft_mode' must be a boolean".into(),
+                    ));
+                }
+            };
+            if mode_opt.is_none() && draft_opt.is_none() {
+                return Err(AiError::InvalidArguments(
+                    "provide 'mode' and/or 'draft_mode'".into(),
+                ));
+            }
+            let mut cmds = Vec::with_capacity(2);
+            if let Some(m) = mode_opt {
+                cmds.push(Command::SetShadingMode(m));
+            }
+            if let Some(d) = draft_opt {
+                cmds.push(Command::SetDraftMode(d));
+            }
+            if cmds.len() == 1 {
+                if let Some(cmd) = cmds.pop() {
+                    history.execute(scene, cmd)?;
+                }
+            } else {
+                history.execute(scene, Command::Transaction(cmds))?;
+            }
+            Ok(json!({
+                "ok": true,
+                "shading_mode": scene.shading_mode,
+                "draft_mode": scene.draft_mode
+            }))
         }
         "scene_duplicate_node" => {
             let node_id = args

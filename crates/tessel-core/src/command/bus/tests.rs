@@ -1058,11 +1058,11 @@ fn flood_fill_pixels_uses_compact_rle_undo_and_roundtrips_undo_redo() {
     .apply(&mut scene)
     .unwrap();
     match &delta {
-        UndoDelta::RestorePixelLayerRle { rle_pixels, .. } => {
-            assert_eq!(rle_pixels.len(), 1);
-            assert_eq!(rle_pixels[0], (64 * 64, None));
+        UndoDelta::RestorePixelTiles { tiles, .. } => {
+            assert_eq!(tiles.len(), 1);
+            assert_eq!(tiles[0].rle_pixels, vec![(64 * 64, None)]);
         }
-        other => panic!("expected RestorePixelLayerRle, got {other:?}"),
+        other => panic!("expected RestorePixelTiles, got {other:?}"),
     }
     assert_eq!(
         scene.pixel_canvases[&id].frames[0].layers[0].get(PixelCoord::new(63, 63)),
@@ -1302,4 +1302,208 @@ fn audit_command_bus_regressions_clips_bones_rollback_and_pixel_layer() {
     assert_eq!(scene.pixel_canvases[&pix_id].frames[0].active_layer, 1);
     history.redo(&mut scene).unwrap();
     assert_eq!(scene.pixel_canvases[&pix_id].frames[0].active_layer, 0);
+}
+
+#[test]
+fn audit_regressions_dirty_tracker_uid_tiles_depth_join_cap_and_mesh_version() {
+    use crate::pixel::{PixelLayer, PixelRect, PixelTileSnapshot};
+    use crate::HistoryStack;
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // F1: Cloning a PixelCanvas produces a fresh dirty_tracker_uid so ReplaceSceneState invalidates GPU caches.
+    history
+        .execute(
+            &mut scene,
+            Command::CreatePixelCanvas {
+                name: "UidCanvas".into(),
+                width: 32,
+                height: 32,
+            },
+        )
+        .unwrap();
+    let pix_id = scene.active_pixel_node().unwrap();
+    let uid_before = scene.pixel_canvases[&pix_id].dirty_tracker_uid();
+    let cloned_scene = scene.clone();
+    let uid_cloned = cloned_scene.pixel_canvases[&pix_id].dirty_tracker_uid();
+    assert_ne!(
+        uid_before, uid_cloned,
+        "cloned PixelCanvas must allocate a distinct dirty_tracker_uid"
+    );
+
+    // H2: PixelRect::split_into_tiles does not overflow on extreme u32 coordinates.
+    let extreme = PixelRect {
+        x: u32::MAX - 8,
+        y: u32::MAX - 8,
+        width: 100,
+        height: 100,
+    };
+    let tiles = extreme.split_into_tiles(256);
+    assert!(!tiles.is_empty());
+
+    // H2 & L3: PixelLayer::validate_tile_rle rejects corrupted RLE lengths without partial writes.
+    let mut layer = PixelLayer::new(LayerId(1), "Base", 16, 16);
+    let c1 = PaletteIndex::new(1).unwrap();
+    layer.set(PixelCoord::new(0, 0), Some(c1));
+    let bad_snap = PixelTileSnapshot {
+        tile_x: 0,
+        tile_y: 0,
+        width: 4,
+        height: 4,
+        rle_pixels: vec![(10, Some(c1))], // expected 16 pixels, only 10 provided
+    };
+    assert!(!layer.validate_tile_rle(&bad_snap));
+    assert!(!layer.restore_tile_rle(&bad_snap));
+    assert_eq!(layer.get(PixelCoord::new(0, 0)), Some(c1));
+
+    // L4: SetNodeParent rejects reparenting a tall child subtree beyond MAX_NODE_HIERARCHY_DEPTH.
+    let mut deep_scene = SceneState::new();
+    let mut deep_hist = HistoryStack::new();
+    let mut chain_a = Vec::new();
+    for i in 0..40 {
+        deep_hist
+            .execute(
+                &mut deep_scene,
+                Command::CreateNode {
+                    name: format!("A{i}"),
+                    kind: NodeKind::Group,
+                    transform: Transform::default(),
+                },
+            )
+            .unwrap();
+        let nid = deep_scene.selected_node.unwrap();
+        if let Some(&prev) = chain_a.last() {
+            deep_hist
+                .execute(
+                    &mut deep_scene,
+                    Command::SetNodeParent {
+                        node_id: nid,
+                        parent: Some(prev),
+                    },
+                )
+                .unwrap();
+        }
+        chain_a.push(nid);
+    }
+    let mut chain_b = Vec::new();
+    for i in 0..40 {
+        deep_hist
+            .execute(
+                &mut deep_scene,
+                Command::CreateNode {
+                    name: format!("B{i}"),
+                    kind: NodeKind::Group,
+                    transform: Transform::default(),
+                },
+            )
+            .unwrap();
+        let nid = deep_scene.selected_node.unwrap();
+        if let Some(&prev) = chain_b.last() {
+            deep_hist
+                .execute(
+                    &mut deep_scene,
+                    Command::SetNodeParent {
+                        node_id: nid,
+                        parent: Some(prev),
+                    },
+                )
+                .unwrap();
+        }
+        chain_b.push(nid);
+    }
+    // Combining depth 40 + subtree height 40 = 80 > MAX_NODE_HIERARCHY_DEPTH (64) must fail!
+    assert!(deep_hist
+        .execute(
+            &mut deep_scene,
+            Command::SetNodeParent {
+                node_id: chain_b[0],
+                parent: Some(*chain_a.last().unwrap()),
+            },
+        )
+        .is_err());
+
+    // H4: join_meshes enforces MAX_JOIN_VERTICES cap against DoS.
+    let mut big_target = crate::LowPolyMesh::new();
+    big_target.vertices = vec![glam::Vec3::ZERO; 200_000];
+    let mut big_src = crate::LowPolyMesh::new();
+    big_src.vertices = vec![glam::Vec3::ONE; 100_000];
+    assert!(crate::mesh::ops::join_meshes(
+        &[
+            (&big_target, glam::Mat4::IDENTITY),
+            (&big_src, glam::Mat4::IDENTITY),
+        ],
+        glam::Mat4::IDENTITY,
+    )
+    .is_err());
+
+    // F2: apply_sculpt_stroke and RemoveBone/ReparentBone bump LowPolyMesh::version().
+    history.execute(&mut scene, Command::ApplyBipedRig).unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::CreatePrimitiveMesh {
+                name: "SculptVer".into(),
+                kind: crate::mesh::PrimitiveKind::Cube,
+                size: 1.0,
+                material: c1,
+            },
+        )
+        .unwrap();
+    let mid = scene.selected_node.unwrap();
+    let v0 = scene.lowpoly_meshes[&mid].version();
+    let moved = crate::mesh::apply_sculpt_stroke(
+        scene.lowpoly_meshes.get_mut(&mid).unwrap(),
+        crate::mesh::SculptStrokeParams {
+            brush: crate::mesh::SculptBrushKind::Inflate,
+            center: [0.0, 0.5, 0.0],
+            normal: [0.0, 1.0, 0.0],
+            drag_delta: [0.0, 0.0, 0.0],
+            radius: 1.5,
+            strength: 0.5,
+            mirror_x: false,
+            falloff: crate::mesh::SculptFalloff::Smooth,
+        },
+    );
+    assert!(!moved.is_empty());
+    let v1 = scene.lowpoly_meshes[&mid].version();
+    assert!(v1 > v0, "apply_sculpt_stroke must bump mesh version");
+
+    // Attach manual skin weights so ReparentBone (reordering bones) & RemoveBone mutate mesh.skin_weights
+    scene
+        .lowpoly_meshes
+        .get_mut(&mid)
+        .unwrap()
+        .skin_weights
+        .insert(
+            0,
+            crate::character::VertexSkinWeights {
+                joints: [6, 2, 0, 0],
+                weights: [0.6, 0.4, 0.0, 0.0],
+            },
+        );
+
+    history
+        .execute(
+            &mut scene,
+            Command::ReparentBone {
+                bone_id: BoneId(2),
+                parent: Some(BoneId(3)),
+            },
+        )
+        .unwrap();
+    let v2 = scene.lowpoly_meshes[&mid].version();
+    assert!(
+        v2 > v1,
+        "ReparentBone remapping skin_weights must bump mesh version"
+    );
+
+    history
+        .execute(&mut scene, Command::RemoveBone { bone_id: BoneId(5) })
+        .unwrap();
+    let v3 = scene.lowpoly_meshes[&mid].version();
+    assert!(
+        v3 > v2,
+        "RemoveBone remapping skin_weights must bump mesh version"
+    );
 }

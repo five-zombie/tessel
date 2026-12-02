@@ -230,6 +230,9 @@ pub fn apply_sculpt_stroke(
         }
     }
 
+    if !previous_map.is_empty() {
+        mesh.mark_dirty();
+    }
     previous_map.into_iter().collect()
 }
 

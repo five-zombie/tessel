@@ -141,7 +141,8 @@ pub(super) fn scene_tools() -> Vec<Value> {
                     "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "parent_node_id": { "type": ["integer", "null"], "minimum": 1 }
+                    "parent_node_id": { "type": ["integer", "null"], "minimum": 1 },
+                    "parent_node_name": { "type": "string", "description": "Optional parent node name or unique glob pattern alternative to parent_node_id" }
                 }
             }
         }),

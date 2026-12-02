@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -6,6 +7,53 @@ use crate::palette::PaletteIndex;
 
 use super::chunk::{VoxelChunk, CHUNK_SIZE};
 use super::nano::{ChunkCoord, VoxelCoord};
+
+static NEXT_VOXEL_CHUNK_GEN: AtomicU64 = AtomicU64::new(1);
+
+fn next_voxel_gen() -> u64 {
+    NEXT_VOXEL_CHUNK_GEN.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Transparent per-chunk version map excluded from serialization and logical equality (`A3`),
+/// allowing renderers to rebuild only chunks whose voxels or AO neighbors actually changed.
+#[derive(Debug)]
+struct VoxelChunkVersions {
+    base_gen: u64,
+    per_chunk: BTreeMap<ChunkCoord, u64>,
+}
+
+impl Default for VoxelChunkVersions {
+    fn default() -> Self {
+        Self {
+            base_gen: next_voxel_gen(),
+            per_chunk: BTreeMap::new(),
+        }
+    }
+}
+
+impl Clone for VoxelChunkVersions {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for VoxelChunkVersions {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for VoxelChunkVersions {}
+
+impl VoxelChunkVersions {
+    fn bump(&mut self, coord: ChunkCoord) {
+        self.per_chunk.insert(coord, next_voxel_gen());
+    }
+
+    fn version_of(&self, coord: ChunkCoord) -> u64 {
+        self.per_chunk.get(&coord).copied().unwrap_or(self.base_gen)
+    }
+}
 
 /// Unit Anchor: Sparse chunked 3D voxel volume with deterministic ordering & dirty tracking.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,6 +63,8 @@ pub struct VoxelVolume {
     chunks: BTreeMap<ChunkCoord, VoxelChunk>,
     #[serde(skip)]
     dirty_chunks: BTreeSet<ChunkCoord>,
+    #[serde(skip)]
+    chunk_versions: VoxelChunkVersions,
     voxel_count: usize,
 }
 
@@ -37,6 +87,7 @@ impl From<VoxelVolumeRaw> for VoxelVolume {
         Self {
             chunks: raw.chunks,
             dirty_chunks: BTreeSet::new(),
+            chunk_versions: VoxelChunkVersions::default(),
             voxel_count,
         }
     }
@@ -76,6 +127,7 @@ impl VoxelVolume {
         Self {
             chunks: BTreeMap::new(),
             dirty_chunks: BTreeSet::new(),
+            chunk_versions: VoxelChunkVersions::default(),
             voxel_count: 0,
         }
     }
@@ -105,6 +157,7 @@ impl VoxelVolume {
                     .is_some_and(VoxelChunk::is_empty)
                 {
                     self.chunks.remove(&chunk_coord);
+                    self.chunk_versions.per_chunk.remove(&chunk_coord);
                 }
                 prev
             }
@@ -122,29 +175,50 @@ impl VoxelVolume {
     }
 
     fn mark_dirty_with_neighbors(&mut self, c: ChunkCoord, lx: usize, ly: usize, lz: usize) {
-        self.dirty_chunks.insert(c);
         let max_i = CHUNK_SIZE - 1;
-        if lx == 0 {
-            self.dirty_chunks
-                .insert(ChunkCoord::new(c.x.saturating_sub(1), c.y, c.z));
+        let dx_list: &[i32] = if lx == 0 {
+            &[-1, 0]
         } else if lx == max_i {
-            self.dirty_chunks
-                .insert(ChunkCoord::new(c.x.saturating_add(1), c.y, c.z));
-        }
-        if ly == 0 {
-            self.dirty_chunks
-                .insert(ChunkCoord::new(c.x, c.y.saturating_sub(1), c.z));
+            &[0, 1]
+        } else {
+            &[0]
+        };
+        let dy_list: &[i32] = if ly == 0 {
+            &[-1, 0]
         } else if ly == max_i {
-            self.dirty_chunks
-                .insert(ChunkCoord::new(c.x, c.y.saturating_add(1), c.z));
-        }
-        if lz == 0 {
-            self.dirty_chunks
-                .insert(ChunkCoord::new(c.x, c.y, c.z.saturating_sub(1)));
+            &[0, 1]
+        } else {
+            &[0]
+        };
+        let dz_list: &[i32] = if lz == 0 {
+            &[-1, 0]
         } else if lz == max_i {
-            self.dirty_chunks
-                .insert(ChunkCoord::new(c.x, c.y, c.z.saturating_add(1)));
+            &[0, 1]
+        } else {
+            &[0]
+        };
+        // Includes edge & corner neighbors so cross-chunk vertex AO updates stay exact (`A3`),
+        // while keeping `chunk_versions.per_chunk` bounded strictly to occupied chunks.
+        for &dx in dx_list {
+            for &dy in dy_list {
+                for &dz in dz_list {
+                    let nc = ChunkCoord::new(
+                        c.x.saturating_add(dx),
+                        c.y.saturating_add(dy),
+                        c.z.saturating_add(dz),
+                    );
+                    self.dirty_chunks.insert(nc);
+                    if self.chunks.contains_key(&nc) {
+                        self.chunk_versions.bump(nc);
+                    }
+                }
+            }
         }
+    }
+
+    /// Monotonic edit version for `coord` (incremented when `coord` or an AO boundary neighbor changes) (`A3`).
+    pub fn chunk_version(&self, coord: ChunkCoord) -> u64 {
+        self.chunk_versions.version_of(coord)
     }
 
     pub fn voxel_count(&self) -> usize {

@@ -836,10 +836,12 @@ pub(super) fn execute(
                 .map(NodeId)
                 .or_else(|| scene.active_lowpoly_node())
                 .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-            let mesh = scene
-                .lowpoly_meshes
-                .get(&node_id)
-                .ok_or_else(|| AiError::InvalidArguments("low-poly mesh not found".into()))?;
+            let mesh = scene.lowpoly_meshes.get(&node_id).ok_or_else(|| {
+                AiError::InvalidArguments(format!(
+                    "low-poly mesh not found for node_id {}",
+                    node_id.0
+                ))
+            })?;
 
             let resolve_opt_color = |field: &str| -> Result<Option<Rgba8>, AiError> {
                 let raw = match args.get(field) {
@@ -1598,10 +1600,12 @@ pub(super) fn execute(
                 dilation_px,
                 maps,
             };
-            let mesh = scene
-                .lowpoly_meshes
-                .get(&node_id)
-                .ok_or_else(|| AiError::InvalidArguments("low-poly mesh not found".into()))?;
+            let mesh = scene.lowpoly_meshes.get(&node_id).ok_or_else(|| {
+                AiError::InvalidArguments(format!(
+                    "low-poly mesh not found for node_id {}",
+                    node_id.0
+                ))
+            })?;
             let baked = bake_mesh_maps(mesh, &params)?;
 
             // Pre-validate all output paths and encode PNG bytes BEFORE mutating scene or writing disk
@@ -1729,10 +1733,12 @@ pub(super) fn execute(
                     fill_color,
                 },
             )?;
-            let mesh = scene
-                .lowpoly_meshes
-                .get(&node_id)
-                .ok_or_else(|| AiError::InvalidArguments("low-poly mesh not found".into()))?;
+            let mesh = scene.lowpoly_meshes.get(&node_id).ok_or_else(|| {
+                AiError::InvalidArguments(format!(
+                    "low-poly mesh not found for node_id {}",
+                    node_id.0
+                ))
+            })?;
             let active_id = mesh.active_paint_layer.unwrap_or(0);
             Ok(json!({
                 "ok": true,
@@ -1808,10 +1814,12 @@ pub(super) fn execute(
                 .map(NodeId)
                 .or_else(|| scene.active_lowpoly_node())
                 .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-            let mesh = scene
-                .lowpoly_meshes
-                .get(&node_id)
-                .ok_or_else(|| AiError::InvalidArguments("low-poly mesh not found".into()))?;
+            let mesh = scene.lowpoly_meshes.get(&node_id).ok_or_else(|| {
+                AiError::InvalidArguments(format!(
+                    "low-poly mesh not found for node_id {}",
+                    node_id.0
+                ))
+            })?;
             let layers: Vec<Value> = mesh
                 .paint_layers
                 .iter()
@@ -2195,10 +2203,12 @@ pub(super) fn execute(
                 .map(NodeId)
                 .or_else(|| scene.active_lowpoly_node())
                 .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-            let mesh = scene
-                .lowpoly_meshes
-                .get(&node_id)
-                .ok_or_else(|| AiError::InvalidArguments("low-poly mesh not found".into()))?;
+            let mesh = scene.lowpoly_meshes.get(&node_id).ok_or_else(|| {
+                AiError::InvalidArguments(format!(
+                    "low-poly mesh not found for node_id {}",
+                    node_id.0
+                ))
+            })?;
             let (min_b, max_b) = mesh.bounds();
             let faces: Vec<Value> = mesh
                 .faces
@@ -2262,10 +2272,12 @@ pub(super) fn execute(
                 .map(NodeId)
                 .or_else(|| scene.active_lowpoly_node())
                 .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-            let mesh = scene
-                .lowpoly_meshes
-                .get(&node_id)
-                .ok_or_else(|| AiError::InvalidArguments("low-poly mesh not found".into()))?;
+            let mesh = scene.lowpoly_meshes.get(&node_id).ok_or_else(|| {
+                AiError::InvalidArguments(format!(
+                    "low-poly mesh not found for node_id {}",
+                    node_id.0
+                ))
+            })?;
             let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
             let limit = args
                 .get("limit")
@@ -2543,23 +2555,40 @@ pub(super) fn execute(
             }))
         }
         "mesh_join" => {
-            let target_node_id = NodeId(
-                args.get("target_node_id")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| AiError::InvalidArguments("missing 'target_node_id'".into()))?,
-            );
-            let src_arr = args
-                .get("source_node_ids")
-                .and_then(Value::as_array)
-                .ok_or_else(|| {
-                    AiError::InvalidArguments("missing 'source_node_ids' array".into())
-                })?;
-            let mut source_node_ids = Vec::with_capacity(src_arr.len());
-            for v in src_arr {
-                let id = v.as_u64().ok_or_else(|| {
-                    AiError::InvalidArguments("'source_node_ids' must be integers".into())
-                })?;
-                source_node_ids.push(NodeId(id));
+            let target_node_id =
+                resolve_single_node_id(args, "target_node_id", "target_node_name", scene, false)?;
+            let mut source_node_ids = Vec::new();
+            if let Some(src_val) = args.get("source_node_ids") {
+                if !src_val.is_null() {
+                    let src_arr = src_val.as_array().ok_or_else(|| {
+                        AiError::InvalidArguments("'source_node_ids' must be an array".into())
+                    })?;
+                    for v in src_arr {
+                        let id = v.as_u64().ok_or_else(|| {
+                            AiError::InvalidArguments("'source_node_ids' must be integers".into())
+                        })?;
+                        let nid = NodeId(id);
+                        if nid != target_node_id && !source_node_ids.contains(&nid) {
+                            source_node_ids.push(nid);
+                        }
+                    }
+                }
+            }
+            if let Some(sname) = parse_opt_str(args, "source_node_name")? {
+                let matched = match_node_ids_by_name_pattern(scene, sname)?;
+                for nid in matched {
+                    if nid != target_node_id
+                        && scene.lowpoly_meshes.contains_key(&nid)
+                        && !source_node_ids.contains(&nid)
+                    {
+                        source_node_ids.push(nid);
+                    }
+                }
+            }
+            if source_node_ids.is_empty() {
+                return Err(AiError::InvalidArguments(
+                    "missing 'source_node_ids' or matching 'source_node_name'".into(),
+                ));
             }
             let joined_count = source_node_ids.len();
             history.execute(
@@ -3527,10 +3556,12 @@ pub(super) fn execute(
                 .map(NodeId)
                 .or_else(|| scene.active_lowpoly_node())
                 .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-            let mesh = scene
-                .lowpoly_meshes
-                .get(&node_id)
-                .ok_or_else(|| AiError::InvalidArguments("low-poly mesh not found".into()))?;
+            let mesh = scene.lowpoly_meshes.get(&node_id).ok_or_else(|| {
+                AiError::InvalidArguments(format!(
+                    "low-poly mesh not found for node_id {}",
+                    node_id.0
+                ))
+            })?;
             let report = tessel_core::validate_mesh_topology(mesh);
             Ok(json!({ "ok": true, "node_id": node_id.0, "report": report }))
         }

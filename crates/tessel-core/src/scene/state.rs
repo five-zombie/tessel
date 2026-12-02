@@ -558,6 +558,9 @@ pub struct SceneState {
     pub light_elevation: f32,
     #[serde(default)]
     pub shading_mode: ViewportShadingMode,
+    /// Lightweight 3D modeling Draft/Solid mode bypassing 4× MSAA, shadow map, glass refraction & bloom (`A3`).
+    #[serde(default)]
+    pub draft_mode: bool,
     pub palette: Palette,
     pub active_color: PaletteIndex,
     pub pixel_tool: PixelTool,
@@ -692,6 +695,7 @@ impl SceneState {
             light_azimuth: default_light_azimuth(),
             light_elevation: default_light_elevation(),
             shading_mode: ViewportShadingMode::Pbr,
+            draft_mode: false,
             palette: Palette::studio_default(),
             active_color,
             pixel_tool: PixelTool::Pencil,

@@ -5,7 +5,7 @@ use serde::{de, Deserialize, Deserializer, Serialize};
 use crate::palette::PaletteIndex;
 
 use super::canvas::MAX_PIXEL_CANVAS_DIM;
-use super::nano::{LayerId, PixelCoord};
+use super::nano::{LayerId, PixelCoord, PixelTileSnapshot, PIXEL_TILE_SIZE};
 
 thread_local! {
     static PIXEL_DECODE_BUDGET: Cell<Option<usize>> = const { Cell::new(None) };
@@ -334,6 +334,130 @@ impl PixelLayer {
             let end = offset + count as usize;
             self.pixels[offset..end].fill(color);
             offset = end;
+        }
+        true
+    }
+
+    /// Encodes a single `PIXEL_TILE_SIZE × PIXEL_TILE_SIZE` (edge-clipped) tile into compact RLE runs (`A2`).
+    pub fn encode_tile_rle(&self, tile_x: u16, tile_y: u16) -> Option<PixelTileSnapshot> {
+        let x0 = u32::from(tile_x).checked_mul(PIXEL_TILE_SIZE)?;
+        let y0 = u32::from(tile_y).checked_mul(PIXEL_TILE_SIZE)?;
+        if x0 >= self.width || y0 >= self.height {
+            return None;
+        }
+        let tw = (self.width - x0).min(PIXEL_TILE_SIZE);
+        let th = (self.height - y0).min(PIXEL_TILE_SIZE);
+        let w_usize = self.width as usize;
+        let tw_usize = tw as usize;
+        let mut runs: Vec<(u32, Option<PaletteIndex>)> = Vec::new();
+        let mut current: Option<Option<PaletteIndex>> = None;
+        let mut count: u32 = 0;
+
+        for dy in 0..th {
+            let row_start = ((y0 + dy) as usize) * w_usize + (x0 as usize);
+            let row = self.pixels.get(row_start..row_start + tw_usize)?;
+            for &cell in row {
+                match current {
+                    Some(cur) if cur == cell && count < u32::MAX => {
+                        count += 1;
+                    }
+                    Some(cur) => {
+                        runs.push((count, cur));
+                        current = Some(cell);
+                        count = 1;
+                    }
+                    None => {
+                        current = Some(cell);
+                        count = 1;
+                    }
+                }
+            }
+        }
+        if let Some(cur) = current {
+            runs.push((count, cur));
+        }
+
+        Some(PixelTileSnapshot {
+            tile_x,
+            tile_y,
+            width: tw as u16,
+            height: th as u16,
+            rle_pixels: runs,
+        })
+    }
+
+    /// Validates that `tile` fits within this layer's dimensions and has an exact RLE pixel count (`A2`).
+    pub fn validate_tile_rle(&self, tile: &PixelTileSnapshot) -> bool {
+        let Some(x0) = u32::from(tile.tile_x).checked_mul(PIXEL_TILE_SIZE) else {
+            return false;
+        };
+        let Some(y0) = u32::from(tile.tile_y).checked_mul(PIXEL_TILE_SIZE) else {
+            return false;
+        };
+        let tw = u32::from(tile.width);
+        let th = u32::from(tile.height);
+        let Some(end_x) = x0.checked_add(tw) else {
+            return false;
+        };
+        let Some(end_y) = y0.checked_add(th) else {
+            return false;
+        };
+        if tw == 0
+            || th == 0
+            || tw > PIXEL_TILE_SIZE
+            || th > PIXEL_TILE_SIZE
+            || end_x > self.width
+            || end_y > self.height
+        {
+            return false;
+        }
+        let Some(layer_len) = (self.width as usize).checked_mul(self.height as usize) else {
+            return false;
+        };
+        if self.pixels.len() < layer_len {
+            return false;
+        }
+        let Some(expected) = (tw as usize).checked_mul(th as usize) else {
+            return false;
+        };
+        let mut total: usize = 0;
+        for &(count, _) in &tile.rle_pixels {
+            if count == 0 {
+                return false;
+            }
+            let Some(next) = total.checked_add(count as usize) else {
+                return false;
+            };
+            total = next;
+        }
+        total == expected
+    }
+
+    /// Restores a single `PixelTileSnapshot` back into this layer; returns `false` if bounds or length mismatch (`A2`).
+    pub fn restore_tile_rle(&mut self, tile: &PixelTileSnapshot) -> bool {
+        if !self.validate_tile_rle(tile) {
+            return false;
+        }
+        let x0_usize = usize::from(tile.tile_x) * (PIXEL_TILE_SIZE as usize);
+        let y0_usize = usize::from(tile.tile_y) * (PIXEL_TILE_SIZE as usize);
+        let w_usize = self.width as usize;
+        let tw_usize = usize::from(tile.width);
+        let mut written: usize = 0;
+        for &(count, color) in &tile.rle_pixels {
+            let mut rem = count as usize;
+            while rem > 0 {
+                let ty = written / tw_usize;
+                let tx = written % tw_usize;
+                let take = rem.min(tw_usize - tx);
+                let dst_start = (y0_usize + ty) * w_usize + x0_usize + tx;
+                if let Some(slice) = self.pixels.get_mut(dst_start..dst_start + take) {
+                    slice.fill(color);
+                } else {
+                    return false;
+                }
+                written += take;
+                rem -= take;
+            }
         }
         true
     }

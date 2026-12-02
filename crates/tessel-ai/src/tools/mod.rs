@@ -112,6 +112,59 @@ pub fn tool_mode_for_name(name: &str) -> ToolMode {
     }
 }
 
+/// Returns `true` when `name` matches any registered MCP tool definition or supported legacy alias.
+pub fn is_known_tool_name(name: &str) -> bool {
+    use std::collections::HashSet;
+    use std::sync::OnceLock;
+
+    static KNOWN: OnceLock<HashSet<String>> = OnceLock::new();
+    let set = KNOWN.get_or_init(|| {
+        let mut s: HashSet<String> = tool_definitions()
+            .into_iter()
+            .filter_map(|def| def.get("name").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        s.insert("scene_list_nodes".to_string());
+        s.insert("set_node_transform".to_string());
+        s
+    });
+    set.contains(name)
+}
+
+/// Enriches every tool schema that accepts `node_id` so strict JSON-Schema MCP clients also see
+/// the `node_name` alternative handled centrally by `maybe_resolve_node_name_arg` (`B2`).
+fn enrich_node_name_schemas(tools: &mut [Value]) {
+    for tool in tools {
+        let Some(schema) = tool.get_mut("inputSchema").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        let has_node_id = schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_some_and(|p| p.contains_key("node_id"));
+        if !has_node_id {
+            continue;
+        }
+        if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+            props.entry("node_name".to_string()).or_insert_with(|| {
+                serde_json::json!({
+                    "type": "string",
+                    "description": "Exact node name or unique glob pattern alternative to node_id"
+                })
+            });
+        }
+        let remove_required =
+            if let Some(req) = schema.get_mut("required").and_then(Value::as_array_mut) {
+                req.retain(|v| v.as_str() != Some("node_id"));
+                req.is_empty()
+            } else {
+                false
+            };
+        if remove_required {
+            schema.remove("required");
+        }
+    }
+}
+
 /// Single source of truth for tool schemas shared by both Direct AI and MCP `tools/list`.
 pub fn tool_definitions() -> Vec<Value> {
     let mut tools = Vec::with_capacity(196);
@@ -121,6 +174,7 @@ pub fn tool_definitions() -> Vec<Value> {
     tools.extend(mesh::mesh_tools());
     tools.extend(character::character_tools());
     tools.extend(project::project_tools());
+    enrich_node_name_schemas(&mut tools);
     tools
 }
 
@@ -1956,5 +2010,104 @@ mod tests {
         assert_eq!(rm_layer["layers"], json!(0));
 
         let _ = std::fs::remove_dir_all(&export_dir);
+    }
+
+    #[test]
+    fn all_node_id_tools_expose_node_name_and_never_hard_require_node_id() {
+        let defs = tool_definitions();
+        let mut checked = 0usize;
+        for def in &defs {
+            let name = def["name"].as_str().unwrap();
+            let props = def["inputSchema"]["properties"].as_object().unwrap();
+            if props.contains_key("node_id") {
+                checked += 1;
+                assert!(
+                    props.contains_key("node_name"),
+                    "tool '{name}' exposes node_id but is missing node_name in inputSchema.properties"
+                );
+                if let Some(req) = def["inputSchema"]
+                    .get("required")
+                    .and_then(|v| v.as_array())
+                {
+                    assert!(
+                        !req.iter().any(|r| r.as_str() == Some("node_id")),
+                        "tool '{name}' must not hard-require 'node_id' when 'node_name' is accepted"
+                    );
+                }
+            }
+        }
+        assert!(checked >= 90, "expected >= 90 node_id tools, got {checked}");
+    }
+
+    #[test]
+    fn b2_parent_node_name_mesh_join_glob_and_a3_draft_mode_mcp_roundtrip() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        let export_dir = std::env::temp_dir().join("tessel_b2_a3_roundtrip");
+
+        // 1. scene_create_group with parent_node_name
+        let root = execute_tool_call(
+            "scene_create_group",
+            &json!({ "name": "CityRoot" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        let root_id = root["node_id"].as_u64().unwrap();
+        let child = execute_tool_call(
+            "scene_create_group",
+            &json!({ "name": "WallsGroup", "parent_node_name": "CityRoot" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        assert_eq!(child["parent_node_id"], json!(root_id));
+
+        // 2. mesh_join with target_node_name and source_node_name glob
+        for name in ["Wall_Main", "Wall_Seg1", "Wall_Seg2"] {
+            execute_tool_call(
+                "mesh_create_primitive",
+                &json!({ "name": name, "kind": "cube", "size": 1.0 }),
+                &mut scene,
+                &mut history,
+                &export_dir,
+            )
+            .unwrap();
+        }
+        let joined = execute_tool_call(
+            "mesh_join",
+            &json!({ "target_node_name": "Wall_Main", "source_node_name": "Wall_*" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        assert_eq!(joined["joined_sources"], json!(2));
+        assert_eq!(joined["faces"], json!(18));
+
+        // 3. viewport_set_shading_mode with draft_mode toggle + undo
+        let draft_on = execute_tool_call(
+            "viewport_set_shading_mode",
+            &json!({ "draft_mode": true }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        assert_eq!(draft_on["draft_mode"], json!(true));
+        assert!(scene.draft_mode);
+        let inspected = execute_tool_call(
+            "scene_inspect",
+            &json!({ "include_palette": false }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .unwrap();
+        assert_eq!(inspected["scene"]["draft_mode"], json!(true));
+        history.undo(&mut scene).unwrap();
+        assert!(!scene.draft_mode);
     }
 }

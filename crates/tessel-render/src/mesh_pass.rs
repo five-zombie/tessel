@@ -1,3 +1,6 @@
+use std::cell::Cell;
+use std::collections::HashMap;
+
 use tessel_core::{
     AlphaMode, EnvironmentSettings, LightingSettings, LookDevPreset, MeshMaterial, MeshTexture,
     Palette, PaletteIndex, PostProcessSettings, SumieSettings, ViewportShadingMode,
@@ -58,7 +61,18 @@ pub fn compute_light_view_proj(light_dir: glam::Vec3, min: [f32; 3], max: [f32; 
     proj * view
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShadowCacheKey {
+    geometry_generation: u64,
+    light_dir_bits: [u32; 3],
+    bounds_bits: [u32; 6],
+}
+
 pub struct CustomMeshUpload<'a> {
+    /// Stable draw identifier (e.g. node or chunk key) for per-object GPU cache reuse (`A3`).
+    pub cache_id: u64,
+    /// Fingerprint of geometry + material + textures; unchanged draws skip GPU texture/buffer re-creation (`A3`).
+    pub cache_fingerprint: u64,
     pub texture: Option<&'a MeshTexture>,
     pub normal_map: Option<&'a MeshTexture>,
     pub ao_map: Option<&'a MeshTexture>,
@@ -73,6 +87,8 @@ pub struct CustomMeshUpload<'a> {
 }
 
 struct TexturedMeshDraw {
+    cache_id: u64,
+    cache_fingerprint: u64,
     _texture: Option<wgpu::Texture>,
     _normal_texture: Option<wgpu::Texture>,
     _ao_texture: Option<wgpu::Texture>,
@@ -126,6 +142,12 @@ pub struct MeshPass {
     index_capacity: usize,
     index_count: u32,
     textured_draws: Vec<TexturedMeshDraw>,
+    geometry_generation: u64,
+    cached_shadow_key: Cell<Option<ShadowCacheKey>>,
+    shadow_map_render_count: Cell<u64>,
+    custom_mesh_upload_count: u64,
+    defaults_uploaded: Cell<bool>,
+    last_palette_hash: Cell<Option<u64>>,
 }
 
 impl MeshPass {
@@ -862,51 +884,71 @@ impl MeshPass {
             index_capacity: 0,
             index_count: 0,
             textured_draws: Vec::new(),
+            geometry_generation: 1,
+            cached_shadow_key: Cell::new(None),
+            shadow_map_render_count: Cell::new(0),
+            custom_mesh_upload_count: 0,
+            defaults_uploaded: Cell::new(false),
+            last_palette_hash: Cell::new(None),
         }
     }
 
+    /// Number of `2048×2048` directional shadow depth passes actually executed (`A3` telemetry/tests).
+    pub fn shadow_map_render_count(&self) -> u64 {
+        self.shadow_map_render_count.get()
+    }
+
+    /// Number of custom/textured GPU mesh uploads performed (`A3` telemetry/tests).
+    pub const fn custom_mesh_upload_count(&self) -> u64 {
+        self.custom_mesh_upload_count
+    }
+
     pub fn upload_palette(&self, queue: &wgpu::Queue, palette: &Palette) {
-        // Initialize 1x1 flat tangent-space normal map (0, 0, 1) -> [128, 128, 255, 255].
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self._default_normal_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &[128u8, 128, 255, 255],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4),
-                rows_per_image: Some(1),
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-        );
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self._default_white_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &[255u8, 255, 255, 255],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4),
-                rows_per_image: Some(1),
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-        );
-        let mut rgba = vec![255u8; 256 * 4];
-        let mut lut_f16 = vec![0u16; 256 * 2 * 4];
+        if !self.defaults_uploaded.get() {
+            // Initialize 1x1 flat tangent-space normal map (0, 0, 1) -> [128, 128, 255, 255] once.
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self._default_normal_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &[128u8, 128, 255, 255],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self._default_white_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &[255u8, 255, 255, 255],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.defaults_uploaded.set(true);
+        }
+
+        let mut rgba = [255u8; 256 * 4];
+        let mut lut_f16 = [0u16; 256 * 2 * 4];
         // Initialize default matte material values across all 256 slots.
         let def_rough = f32_to_f16_bits(0.85);
         let def_ior = f32_to_f16_bits(1.5);
@@ -932,6 +974,22 @@ impl MeshPass {
                 }
             }
         }
+        let mut pal_hash = 0xcbf2_9ce4_8422_2325u64;
+        for &b in &rgba {
+            pal_hash ^= u64::from(b);
+            pal_hash = pal_hash.wrapping_mul(0x1000_0000_01b3);
+        }
+        for &w in &lut_f16 {
+            for b in w.to_le_bytes() {
+                pal_hash ^= u64::from(b);
+                pal_hash = pal_hash.wrapping_mul(0x1000_0000_01b3);
+            }
+        }
+        if self.last_palette_hash.get() == Some(pal_hash) {
+            return;
+        }
+        self.last_palette_hash.set(Some(pal_hash));
+
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.palette_texture,
@@ -980,9 +1038,13 @@ impl MeshPass {
         indices: &[u32],
     ) {
         if vertices.is_empty() || indices.is_empty() {
-            self.index_count = 0;
+            if self.index_count > 0 {
+                self.index_count = 0;
+                self.geometry_generation = self.geometry_generation.saturating_add(1);
+            }
             return;
         }
+        self.geometry_generation = self.geometry_generation.saturating_add(1);
         if vertices.len() > self.vertex_capacity || self.vertex_buffer.is_none() {
             let new_cap = vertices.len().next_power_of_two().max(256);
             let byte_size =
@@ -1015,19 +1077,41 @@ impl MeshPass {
         self.index_count = indices.len() as u32;
     }
 
+    /// Synchronizes custom/textured GPU draws while reusing existing GPU textures & buffers
+    /// for any draw whose `(cache_id, cache_fingerprint)` is unchanged (`A3`).
     pub fn upload_custom_meshes(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         items: &[CustomMeshUpload<'_>],
     ) {
-        self.textured_draws.clear();
+        let mut existing: HashMap<u64, TexturedMeshDraw> = self
+            .textured_draws
+            .drain(..)
+            .map(|d| (d.cache_id, d))
+            .collect();
+        let mut next_draws = Vec::with_capacity(items.len());
+        let mut any_changed = false;
+
         for item in items {
+            if item.cache_id != 0 {
+                if let Some(prev) = existing.remove(&item.cache_id) {
+                    if prev.cache_fingerprint == item.cache_fingerprint {
+                        next_draws.push(prev);
+                        continue;
+                    }
+                    // Previous draw existed and its fingerprint changed; even if the replacement
+                    // is now empty, geometry_generation must advance so stale shadows invalidate (`F4`).
+                    any_changed = true;
+                }
+            }
             let (opt_tex, mat, vertices, indices) =
                 (item.texture, item.material, &item.vertices, &item.indices);
             if vertices.is_empty() || indices.is_empty() {
                 continue;
             }
+            any_changed = true;
+            self.custom_mesh_upload_count = self.custom_mesh_upload_count.saturating_add(1);
             let alpha_cutoff = match mat.alpha_mode {
                 AlphaMode::Mask { cutoff } => cutoff.clamp(1e-4, 1.0),
                 _ => 0.0,
@@ -1198,7 +1282,9 @@ impl MeshPass {
             });
             let is_glass = item.force_palette_lut || mat.transmission > 0.0;
             let centroid = compute_vertices_centroid(vertices);
-            self.textured_draws.push(TexturedMeshDraw {
+            next_draws.push(TexturedMeshDraw {
+                cache_id: item.cache_id,
+                cache_fingerprint: item.cache_fingerprint,
                 _texture: gpu_tex,
                 _normal_texture: gpu_norm_tex,
                 _ao_texture: gpu_ao_tex,
@@ -1216,6 +1302,10 @@ impl MeshPass {
                 centroid,
             });
         }
+        if any_changed || !existing.is_empty() {
+            self.geometry_generation = self.geometry_generation.saturating_add(1);
+        }
+        self.textured_draws = next_draws;
     }
 
     /// Rebinds `opaque_copy_view` for Pass 2.5 screen-space glass refraction after viewport resize.
@@ -1354,7 +1444,11 @@ impl MeshPass {
                 finite_or(post_process.fog_density, 0.02).clamp(0.0, 1.0),
             ],
             fog_params: [
-                if post_process.fog_enabled { 1.0 } else { 0.0 },
+                if !skip_shadow_pass && post_process.fog_enabled {
+                    1.0
+                } else {
+                    0.0
+                },
                 finite_or(post_process.fog_start, 8.0).clamp(0.0, 5000.0),
                 finite_or(post_process.fog_height_falloff, 0.25).clamp(0.0, 5.0),
                 0.0,
@@ -1391,6 +1485,29 @@ impl MeshPass {
         if skip_shadow_pass {
             return;
         }
+
+        let shadow_key = ShadowCacheKey {
+            geometry_generation: self.geometry_generation,
+            light_dir_bits: [
+                light_dir.x.to_bits(),
+                light_dir.y.to_bits(),
+                light_dir.z.to_bits(),
+            ],
+            bounds_bits: [
+                min[0].to_bits(),
+                min[1].to_bits(),
+                min[2].to_bits(),
+                max[0].to_bits(),
+                max[1].to_bits(),
+                max[2].to_bits(),
+            ],
+        };
+        if self.cached_shadow_key.get() == Some(shadow_key) {
+            return;
+        }
+        self.cached_shadow_key.set(Some(shadow_key));
+        self.shadow_map_render_count
+            .set(self.shadow_map_render_count.get().saturating_add(1));
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("tessel-dir-shadow-depth-pass"),
@@ -1487,6 +1604,18 @@ impl MeshPass {
         shading_mode: ViewportShadingMode,
         camera_pos: glam::Vec3,
     ) {
+        self.draw_translucent_with_draft(pass, shading_mode, camera_pos, false);
+    }
+
+    /// Pass 2.5 with Draft Mode support: when `draft_mode` is `true`, skips heavy screen-space
+    /// refraction shader (`glass_pipeline`) and renders translucent surfaces with `blend_pipeline` (`A3`).
+    pub fn draw_translucent_with_draft<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        shading_mode: ViewportShadingMode,
+        camera_pos: glam::Vec3,
+        draft_mode: bool,
+    ) {
         let mut items: Vec<(usize, [f32; 3])> = self
             .textured_draws
             .iter()
@@ -1502,7 +1631,7 @@ impl MeshPass {
         for ord in order {
             let (draw_idx, _) = items[ord];
             let draw = &self.textured_draws[draw_idx];
-            if draw.is_glass && shading_mode == ViewportShadingMode::Pbr {
+            if !draft_mode && draw.is_glass && shading_mode == ViewportShadingMode::Pbr {
                 pass.set_pipeline(&self.glass_pipeline);
                 pass.set_bind_group(1, &self.shadow_sample_bg, &[]);
                 pass.set_bind_group(2, &self.glass_opaque_bg, &[]);

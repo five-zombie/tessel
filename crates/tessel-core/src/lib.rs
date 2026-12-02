@@ -45,8 +45,9 @@ pub use mesh::{
 };
 pub use palette::{Palette, PaletteEntry, PaletteIndex, Rgba8};
 pub use pixel::{
-    FrameIndex, LayerId, OnionSkinSettings, PixelCanvas, PixelCoord, PixelEdit, PixelFrame,
-    PixelLayer, PixelTool, Symmetry2D, MAX_PIXEL_CANVAS_DIM,
+    FrameIndex, LayerId, OnionSkinSettings, PixelCanvas, PixelCoord, PixelDirtyQuery, PixelEdit,
+    PixelFrame, PixelLayer, PixelRect, PixelTileSnapshot, PixelTool, Symmetry2D,
+    MAX_PIXEL_CANVAS_DIM, PIXEL_TILE_SIZE,
 };
 pub use scene::{
     check_scene_overlaps, compute_align_to_node_transform, compute_ground_node_transform,
@@ -59,7 +60,7 @@ pub use scene::{
     MAX_NODE_HIERARCHY_DEPTH, MAX_NODE_NAME_LEN,
 };
 pub use voxel::{
-    greedy_mesh_volume, greedy_mesh_volume_split, ChunkCoord, SplitVoxelMeshOutput, Symmetry3D,
-    VoxelChunk, VoxelCoord, VoxelEdit, VoxelHit, VoxelMeshOutput, VoxelTool, VoxelVertex,
-    VoxelVolume,
+    greedy_mesh_chunk_split, greedy_mesh_volume, greedy_mesh_volume_split, ChunkCoord,
+    SplitVoxelMeshOutput, Symmetry3D, VoxelChunk, VoxelCoord, VoxelEdit, VoxelHit, VoxelMeshOutput,
+    VoxelTool, VoxelVertex, VoxelVolume,
 };

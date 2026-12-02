@@ -1720,6 +1720,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
         }
         _ => return Err(CoreError::OutOfBounds),
     };
+    super::bump_mesh_versions_for_delta(&delta, scene);
     scene.mark_modified();
     Ok(delta)
 }

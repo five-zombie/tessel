@@ -1,6 +1,7 @@
 use crate::palette::{Palette, PaletteIndex};
 
-use super::nano::VoxelCoord;
+use super::chunk::CHUNK_SIZE;
+use super::nano::{ChunkCoord, VoxelCoord};
 use super::volume::VoxelVolume;
 
 /// Pure CPU vertex output from Greedy Meshing (renderer maps directly to `StudioVertex3D`).
@@ -403,6 +404,188 @@ pub fn greedy_mesh_volume_split(
     out
 }
 
+/// Runs split Greedy Meshing strictly for a single `16×16×16` chunk `chunk_coord`, sampling
+/// adjacent chunks in `volume` for cross-chunk face culling & vertex AO (`A3`).
+/// Every exposed face is owned by the exact chunk containing its solid voxel, guaranteeing
+/// zero duplicate faces and zero seams across chunk boundaries.
+pub fn greedy_mesh_chunk_split(
+    volume: &VoxelVolume,
+    chunk_coord: ChunkCoord,
+    palette: &Palette,
+    unit_scale: f32,
+) -> SplitVoxelMeshOutput {
+    let mut out = SplitVoxelMeshOutput::default();
+    if !volume.chunks().contains_key(&chunk_coord) {
+        return out;
+    }
+
+    let mut is_translucent_slot = [false; 256];
+    let mut any_translucent_palette = false;
+    for raw in 1u8..=255 {
+        if let Ok(idx) = PaletteIndex::new(raw) {
+            if palette.get(idx).is_some_and(|e| e.transmission > 0.0) {
+                is_translucent_slot[usize::from(raw)] = true;
+                any_translucent_palette = true;
+            }
+        }
+    }
+
+    let cs = CHUNK_SIZE;
+    let cs_i32 = CHUNK_SIZE as i32;
+    let origin = [
+        chunk_coord.x.saturating_mul(cs_i32),
+        chunk_coord.y.saturating_mul(cs_i32),
+        chunk_coord.z.saturating_mul(cs_i32),
+    ];
+
+    let is_trans = |c: PaletteIndex| -> bool {
+        any_translucent_palette && is_translucent_slot[usize::from(c.get())]
+    };
+    let sample =
+        |p: [i32; 3]| -> Option<PaletteIndex> { volume.get(VoxelCoord::new(p[0], p[1], p[2])) };
+    let sample_opaque =
+        |p: [i32; 3]| -> Option<PaletteIndex> { sample(p).filter(|&c| !is_trans(c)) };
+
+    let mut opaque_mask: Vec<Option<MaskCell>> = vec![None; cs * cs];
+    let mut trans_front_mask: Vec<Option<MaskCell>> = if any_translucent_palette {
+        vec![None; cs * cs]
+    } else {
+        Vec::new()
+    };
+    let mut trans_back_mask: Vec<Option<MaskCell>> = if any_translucent_palette {
+        vec![None; cs * cs]
+    } else {
+        Vec::new()
+    };
+
+    for d in 0..3usize {
+        let u = (d + 1) % 3;
+        let v = (d + 2) % 3;
+        let mut q = [0i32; 3];
+        q[d] = 1;
+
+        for slice in -1..cs_i32 {
+            let a_in_chunk = slice >= 0;
+            let b_in_chunk = slice + 1 < cs_i32;
+            opaque_mask.fill(None);
+            if any_translucent_palette {
+                trans_front_mask.fill(None);
+                trans_back_mask.fill(None);
+            }
+
+            let mut n = 0usize;
+            for j in 0..cs {
+                for i in 0..cs {
+                    let mut a_pos = origin;
+                    a_pos[d] = a_pos[d].saturating_add(slice);
+                    a_pos[u] = a_pos[u].saturating_add(i as i32);
+                    a_pos[v] = a_pos[v].saturating_add(j as i32);
+
+                    let b_pos = [
+                        a_pos[0].saturating_add(q[0]),
+                        a_pos[1].saturating_add(q[1]),
+                        a_pos[2].saturating_add(q[2]),
+                    ];
+                    let a = sample(a_pos);
+                    let b = sample(b_pos);
+                    let a_opaque = a.filter(|&c| !is_trans(c));
+                    let b_opaque = b.filter(|&c| !is_trans(c));
+
+                    opaque_mask[n] = match (a_opaque, b_opaque) {
+                        (Some(color), None) if a_in_chunk => Some(MaskCell {
+                            color,
+                            back_face: false,
+                            ao: compute_face_ao(&sample_opaque, b_pos, u, v),
+                        }),
+                        (None, Some(color)) if b_in_chunk => Some(MaskCell {
+                            color,
+                            back_face: true,
+                            ao: compute_face_ao(&sample_opaque, a_pos, u, v),
+                        }),
+                        _ => None,
+                    };
+
+                    if any_translucent_palette {
+                        if a_in_chunk {
+                            if let Some(ca) = a.filter(|&c| is_trans(c)) {
+                                let visible = match b {
+                                    None => true,
+                                    Some(cb) => is_trans(cb) && cb != ca,
+                                };
+                                if visible {
+                                    trans_front_mask[n] = Some(MaskCell {
+                                        color: ca,
+                                        back_face: false,
+                                        ao: [3, 3, 3, 3],
+                                    });
+                                }
+                            }
+                        }
+                        if b_in_chunk {
+                            if let Some(cb) = b.filter(|&c| is_trans(c)) {
+                                let visible = match a {
+                                    None => true,
+                                    Some(ca) => is_trans(ca) && ca != cb,
+                                };
+                                if visible {
+                                    trans_back_mask[n] = Some(MaskCell {
+                                        color: cb,
+                                        back_face: true,
+                                        ao: [3, 3, 3, 3],
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    n += 1;
+                }
+            }
+
+            emit_merged_mask(
+                &mut opaque_mask,
+                &mut out.opaque,
+                origin,
+                d,
+                u,
+                v,
+                cs,
+                cs,
+                slice,
+                unit_scale,
+            );
+            if any_translucent_palette {
+                emit_merged_mask(
+                    &mut trans_front_mask,
+                    &mut out.translucent,
+                    origin,
+                    d,
+                    u,
+                    v,
+                    cs,
+                    cs,
+                    slice,
+                    unit_scale,
+                );
+                emit_merged_mask(
+                    &mut trans_back_mask,
+                    &mut out.translucent,
+                    origin,
+                    d,
+                    u,
+                    v,
+                    cs,
+                    cs,
+                    slice,
+                    unit_scale,
+                );
+            }
+        }
+    }
+
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_merged_mask(
     mask: &mut [Option<MaskCell>],
@@ -441,9 +624,9 @@ fn emit_merged_mask(
             }
 
             let mut x = origin;
-            x[d] += slice + 1;
-            x[u] += i as i32;
-            x[v] += j as i32;
+            x[d] = x[d].saturating_add(slice.saturating_add(1));
+            x[u] = x[u].saturating_add(i as i32);
+            x[v] = x[v].saturating_add(j as i32);
 
             let mut du = [0i32; 3];
             du[u] = w as i32;
@@ -656,5 +839,41 @@ mod tests {
             72,
             "different adjacent translucent voxels must preserve boundary faces"
         );
+    }
+
+    #[test]
+    fn a3_per_chunk_mesher_has_no_seams_or_duplicates_and_tracks_neighbor_versions() {
+        let palette = Palette::studio_default();
+        let c1 = PaletteIndex::new(2).unwrap();
+        let mut vol = VoxelVolume::new();
+        // Build a 20x4x4 bar straddling the X=15|16 chunk boundary between chunks (0,0,0) and (1,0,0)
+        for x in 0..20 {
+            for y in 0..4 {
+                for z in 0..4 {
+                    vol.set(VoxelCoord::new(x, y, z), Some(c1));
+                }
+            }
+        }
+        assert_eq!(vol.chunks().len(), 2);
+        let c0 = ChunkCoord::new(0, 0, 0);
+        let c1_coord = ChunkCoord::new(1, 0, 0);
+        let m0 = greedy_mesh_chunk_split(&vol, c0, &palette, 0.1);
+        let m1 = greedy_mesh_chunk_split(&vol, c1_coord, &palette, 0.1);
+        // Chunk (0,0,0) has 16x4x4 with +X face culled by chunk (1,0,0) -> 5 faces = 30 indices!
+        assert_eq!(m0.opaque.indices.len(), 30);
+        // Chunk (1,0,0) has 4x4x4 with -X face culled by chunk (0,0,0) -> 5 faces = 30 indices!
+        assert_eq!(m1.opaque.indices.len(), 30);
+
+        // Editing deep inside chunk (0,0,0) at (2,1,1) bumps ONLY chunk (0,0,0), NOT chunk (1,0,0)
+        let v0_before = vol.chunk_version(c0);
+        let v1_before = vol.chunk_version(c1_coord);
+        vol.set(VoxelCoord::new(2, 1, 1), None);
+        assert_ne!(vol.chunk_version(c0), v0_before);
+        assert_eq!(vol.chunk_version(c1_coord), v1_before);
+
+        // Editing on the chunk boundary at (15,0,0) bumps BOTH chunk (0,0,0) AND neighbor chunk (1,0,0)
+        let v1_pre_boundary = vol.chunk_version(c1_coord);
+        vol.set(VoxelCoord::new(15, 0, 0), None);
+        assert_ne!(vol.chunk_version(c1_coord), v1_pre_boundary);
     }
 }

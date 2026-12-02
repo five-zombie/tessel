@@ -168,6 +168,7 @@ pub struct ScreenshotArgs {
     pub height_explicit: bool,
     pub preview: bool,
     pub draft_mode: bool,
+    pub draft_mode_explicit: Option<bool>,
     pub render_scale: f32,
     pub format: ImageOutputFormat,
     pub quality: u8,
@@ -187,6 +188,11 @@ impl ScreenshotArgs {
         (w, h)
     }
 
+    /// Resolves effective draft mode against `scene.draft_mode` when `draft_mode` was omitted.
+    pub fn effective_draft_mode(&self, scene: &SceneState) -> bool {
+        self.draft_mode_explicit.unwrap_or(scene.draft_mode)
+    }
+
     /// Returns `true` when the live GUI viewport framebuffer can be read directly without
     /// spawning or rendering an offscreen camera pass.
     pub fn prefers_live_framebuffer(&self) -> bool {
@@ -194,6 +200,17 @@ impl ScreenshotArgs {
             Some(true) => !self.has_camera_override,
             Some(false) => false,
             None => !self.has_camera_override && !self.draft_mode,
+        }
+    }
+
+    /// Scene-aware variant of [`prefers_live_framebuffer`] that checks whether the effective
+    /// draft mode matches the live GUI viewport's `scene.draft_mode`.
+    pub fn prefers_live_framebuffer_for_scene(&self, scene: &SceneState) -> bool {
+        let draft_matches = self.effective_draft_mode(scene) == scene.draft_mode;
+        match self.use_live_framebuffer {
+            Some(true) => !self.has_camera_override && draft_matches,
+            Some(false) => false,
+            None => !self.has_camera_override && draft_matches,
         }
     }
 }
@@ -205,7 +222,8 @@ pub fn parse_screenshot_args(args: &Value) -> Result<ScreenshotArgs, AiError> {
     let width = parse_opt_u32_strict(args, "width", 640, 16, 1024)?;
     let height = parse_opt_u32_strict(args, "height", 480, 16, 1024)?;
     let preview = parse_opt_bool_default(args, "preview", false)?;
-    let draft_mode = parse_opt_bool_default(args, "draft_mode", false)?;
+    let draft_mode_explicit = parse_opt_bool_opt(args, "draft_mode")?;
+    let draft_mode = draft_mode_explicit.unwrap_or(false);
     let render_scale = parse_render_scale(args)?;
     let format = parse_image_format(args)?;
     let quality = parse_quality(args)?;
@@ -238,6 +256,7 @@ pub fn parse_screenshot_args(args: &Value) -> Result<ScreenshotArgs, AiError> {
         height_explicit,
         preview,
         draft_mode,
+        draft_mode_explicit,
         render_scale,
         format,
         quality,
@@ -546,6 +565,7 @@ pub fn render_screenshot_mcp_content_with_options(
     base_camera_override: Option<OrbitCamera>,
 ) -> Result<Value, AiError> {
     let parsed = parse_screenshot_args(args)?;
+    let effective_draft = parsed.effective_draft_mode(scene);
     let (w, h) = parsed.scaled_dimensions();
     let cam = resolve_screenshot_camera(scene, args, &parsed, base_camera_override)?;
     let (cw, ch, rgba, used_fallback) = render_and_capture_rgba_with_fallback(
@@ -559,7 +579,7 @@ pub fn render_screenshot_mcp_content_with_options(
             width: w,
             height: h,
             preview: parsed.preview,
-            draft_mode: parsed.draft_mode,
+            draft_mode: effective_draft,
             already_synced: false,
         },
     )?;
@@ -567,7 +587,7 @@ pub fn render_screenshot_mcp_content_with_options(
         .map_err(|e| AiError::InvalidArguments(format!("screenshot encode failed: {e}")))?;
     let fmt_upper = parsed.format.label().to_ascii_uppercase();
     let mut extras = Vec::new();
-    if parsed.draft_mode {
+    if effective_draft {
         extras.push("draft_mode=true");
     }
     if used_fallback {
@@ -661,7 +681,7 @@ pub fn parse_screenshot_grid_args(
     let cell_width = parse_opt_u32_strict(args, "cell_width", 320, 64, 512)?;
     let cell_height = parse_opt_u32_strict(args, "cell_height", 240, 64, 512)?;
     let preview = parse_opt_bool_default(args, "preview", true)?;
-    let draft_mode = parse_opt_bool_default(args, "draft_mode", false)?;
+    let draft_mode = parse_opt_bool_opt(args, "draft_mode")?.unwrap_or(scene.draft_mode);
     let render_scale = parse_render_scale(args)?;
     let format = parse_image_format(args)?;
     let quality = parse_quality(args)?;
@@ -920,7 +940,7 @@ pub fn parse_render_bookmarks_args(
     let width = parse_opt_u32_strict(args, "width", 512, 32, 1024)?;
     let height = parse_opt_u32_strict(args, "height", 384, 32, 1024)?;
     let preview = parse_opt_bool_default(args, "preview", true)?;
-    let draft_mode = parse_opt_bool_default(args, "draft_mode", false)?;
+    let draft_mode = parse_opt_bool_opt(args, "draft_mode")?.unwrap_or(scene.draft_mode);
     let render_scale = parse_render_scale(args)?;
     let format = parse_image_format(args)?;
     let quality = parse_quality(args)?;

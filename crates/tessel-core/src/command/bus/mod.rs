@@ -89,6 +89,7 @@ pub enum Command {
         elevation: f32,
     },
     SetShadingMode(crate::scene::ViewportShadingMode),
+    SetDraftMode(bool),
     SetPaletteEntry {
         index: PaletteIndex,
         entry: PaletteEntry,
@@ -772,6 +773,7 @@ pub enum UndoDelta {
         elevation: f32,
     },
     RestoreShadingMode(crate::scene::ViewportShadingMode),
+    RestoreDraftMode(bool),
     RestorePaletteEntry {
         index: PaletteIndex,
         previous: Option<PaletteEntry>,
@@ -794,11 +796,11 @@ pub enum UndoDelta {
         layer_id: LayerId,
         previous: bool,
     },
-    RestorePixelLayerRle {
+    RestorePixelTiles {
         node_id: NodeId,
         frame: FrameIndex,
         layer_id: LayerId,
-        rle_pixels: Vec<(u32, Option<PaletteIndex>)>,
+        tiles: Vec<crate::pixel::PixelTileSnapshot>,
     },
     PopPixelFrame {
         node_id: NodeId,
@@ -1032,6 +1034,7 @@ impl Command {
             | Self::SetNodeParent { .. }
             | Self::SetLightDirection { .. }
             | Self::SetShadingMode(..)
+            | Self::SetDraftMode(..)
             | Self::SetPaletteEntry { .. }
             | Self::CreateGroupNode { .. }
             | Self::DuplicateNode { .. }
@@ -1200,5 +1203,42 @@ impl Command {
                 Ok(UndoDelta::Transaction(applied))
             }
         }
+    }
+}
+
+/// Bumps `LowPolyMesh::version()` for every mesh touched by `delta` so per-node GPU caches
+/// rebuild only the modified node (`A3`).
+pub(super) fn bump_mesh_versions_for_delta(delta: &UndoDelta, scene: &mut SceneState) {
+    match delta {
+        UndoDelta::RestoreLowPolyMesh { node_id, .. }
+        | UndoDelta::RestoreMeshTexturePixels { node_id, .. }
+        | UndoDelta::RestoreMeshTextureFull { node_id, .. }
+        | UndoDelta::RestoreMeshNormalMap { node_id, .. }
+        | UndoDelta::RestoreMeshAoMap { node_id, .. }
+        | UndoDelta::RestoreMeshNprSlot { node_id, .. }
+        | UndoDelta::RestoreMeshVertexPositions { node_id, .. }
+        | UndoDelta::RestoreMeshPaintLayers { node_id, .. }
+        | UndoDelta::RestoreMeshPaintLayerPixels { node_id, .. }
+        | UndoDelta::RestoreMeshVertexColors { node_id, .. }
+        | UndoDelta::RestoreMeshCreaseEdges { node_id, .. }
+        | UndoDelta::RestoreMeshSmoothShading { node_id, .. }
+        | UndoDelta::RestoreMeshMaterial { node_id, .. }
+        | UndoDelta::RestoreMeshProxyNormals { node_id, .. }
+        | UndoDelta::RestoreMorphDefaultWeight { node_id, .. } => {
+            if let Some(mesh) = scene.lowpoly_meshes.get_mut(node_id) {
+                mesh.mark_dirty();
+            }
+        }
+        UndoDelta::RemoveNode { id, .. } => {
+            if let Some(mesh) = scene.lowpoly_meshes.get_mut(id) {
+                mesh.mark_dirty();
+            }
+        }
+        UndoDelta::Transaction(deltas) => {
+            for d in deltas {
+                bump_mesh_versions_for_delta(d, scene);
+            }
+        }
+        _ => {}
     }
 }

@@ -1,9 +1,11 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 use crate::palette::PaletteIndex;
 
 use super::layer::PixelLayer;
-use super::nano::{PixelCoord, PixelEdit, Symmetry2D};
+use super::nano::{
+    PixelCoord, PixelEdit, PixelRect, PixelTileSnapshot, Symmetry2D, PIXEL_TILE_SIZE,
+};
 
 /// Expands a coordinate according to active X/Y symmetry flags within `(width, height)`.
 pub fn expand_symmetry(
@@ -162,12 +164,13 @@ pub fn flood_fill_edits(
 }
 
 /// Contiguous 4-way flood fill mutating `layer` in-place with a packed `u64` bitset (`<= 2 MiB` at 4K)
-/// and zero intermediate `Vec<PixelEdit>` allocation. Returns the exact number of pixels painted.
-pub fn flood_fill_layer_in_place(
+/// and lazy per-tile (`256×256`) RLE Undo snapshots (`A2`).
+/// Returns `(filled_count, dirty_rect, previous_tile_snapshots)`.
+pub fn flood_fill_layer_with_tile_diff(
     layer: &mut PixelLayer,
     start: PixelCoord,
     replacement: Option<PaletteIndex>,
-) -> usize {
+) -> (usize, Option<PixelRect>, Vec<PixelTileSnapshot>) {
     let w = layer.width();
     let h = layer.height();
     if w == 0
@@ -177,34 +180,50 @@ pub fn flood_fill_layer_in_place(
         || start.x >= w
         || start.y >= h
     {
-        return 0;
+        return (0, None, Vec::new());
     }
     let Some(total_pixels) = (w as usize).checked_mul(h as usize) else {
-        return 0;
+        return (0, None, Vec::new());
     };
-    let pixels = layer.pixels_mut();
-    if pixels.len() < total_pixels {
-        return 0;
+    if layer.pixels().len() < total_pixels {
+        return (0, None, Vec::new());
     }
 
     let w_usize = w as usize;
     let start_idx = (start.y as usize) * w_usize + (start.x as usize);
-    let target = pixels[start_idx];
+    let target = layer.pixels()[start_idx];
     if target == replacement {
-        return 0;
+        return (0, None, Vec::new());
     }
 
     let mut visited = vec![0u64; total_pixels.div_ceil(64)];
     let mut queue = VecDeque::new();
     let mut filled: usize = 0;
+    let mut min_x = u32::MAX;
+    let mut min_y = u32::MAX;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut captured_tiles: BTreeSet<(u16, u16)> = BTreeSet::new();
+    let mut tile_snapshots: Vec<PixelTileSnapshot> = Vec::new();
 
     visited[start_idx / 64] |= 1u64 << (start_idx % 64);
     queue.push_back(start);
 
     while let Some(c) = queue.pop_front() {
+        let tx = (c.x / PIXEL_TILE_SIZE) as u16;
+        let ty = (c.y / PIXEL_TILE_SIZE) as u16;
+        if captured_tiles.insert((tx, ty)) {
+            if let Some(snap) = layer.encode_tile_rle(tx, ty) {
+                tile_snapshots.push(snap);
+            }
+        }
         let cur_idx = (c.y as usize) * w_usize + (c.x as usize);
-        pixels[cur_idx] = replacement;
+        layer.pixels_mut()[cur_idx] = replacement;
         filled += 1;
+        min_x = min_x.min(c.x);
+        min_y = min_y.min(c.y);
+        max_x = max_x.max(c.x);
+        max_y = max_y.max(c.y);
 
         let neighbors = [
             c.x.checked_sub(1).map(|nx| PixelCoord::new(nx, c.y)),
@@ -213,6 +232,7 @@ pub fn flood_fill_layer_in_place(
             (c.y + 1 < h).then(|| PixelCoord::new(c.x, c.y + 1)),
         ];
 
+        let pixels = layer.pixels();
         for next in neighbors.into_iter().flatten() {
             let idx = (next.y as usize) * w_usize + (next.x as usize);
             let word = idx / 64;
@@ -224,7 +244,17 @@ pub fn flood_fill_layer_in_place(
         }
     }
 
-    filled
+    let dirty_rect = if filled > 0 {
+        Some(PixelRect::new(
+            min_x,
+            min_y,
+            max_x.saturating_sub(min_x).saturating_add(1),
+            max_y.saturating_sub(min_y).saturating_add(1),
+        ))
+    } else {
+        None
+    };
+    (filled, dirty_rect, tile_snapshots)
 }
 
 #[cfg(test)]

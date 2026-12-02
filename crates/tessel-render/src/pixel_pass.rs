@@ -319,6 +319,72 @@ impl PixelPass {
         Ok(())
     }
 
+    /// Uploads a tightly packed RGBA8 sub-rectangle (`width × height × 4` bytes) into `(x, y)`
+    /// of the existing GPU canvas texture without re-uploading untouched pixels (`A2`).
+    pub fn upload_canvas_region(
+        &self,
+        queue: &wgpu::Queue,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), crate::error::RenderError> {
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        let Some(end_x) = x.checked_add(width) else {
+            return Err(crate::error::RenderError::InvalidTextureUpload(
+                "pixel region x + width overflow".into(),
+            ));
+        };
+        let Some(end_y) = y.checked_add(height) else {
+            return Err(crate::error::RenderError::InvalidTextureUpload(
+                "pixel region y + height overflow".into(),
+            ));
+        };
+        if end_x > self.canvas_size.0 || end_y > self.canvas_size.1 {
+            return Err(crate::error::RenderError::InvalidTextureUpload(format!(
+                "pixel region ({x},{y} {width}x{height}) exceeds canvas {}x{}",
+                self.canvas_size.0, self.canvas_size.1
+            )));
+        }
+        let expected_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4));
+        if expected_len != Some(rgba.len()) {
+            return Err(crate::error::RenderError::InvalidTextureUpload(format!(
+                "pixel region RGBA length {} does not match {width}x{height}x4",
+                rgba.len()
+            )));
+        }
+        let Some(bytes_per_row) = width.checked_mul(4) else {
+            return Err(crate::error::RenderError::InvalidTextureUpload(
+                "pixel region bytes_per_row overflow".into(),
+            ));
+        };
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.canvas_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        Ok(())
+    }
+
     pub fn update_view(
         &self,
         queue: &wgpu::Queue,

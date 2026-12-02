@@ -1,7 +1,39 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
+
+static NEXT_MESH_VERSION: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic per-mesh edit version excluded from serialization and logical equality (`A3`),
+/// enabling renderers to skip re-triangulating and re-uploading unchanged low-poly meshes.
+#[derive(Debug)]
+pub(crate) struct MeshVersion(u64);
+
+impl MeshVersion {
+    fn next() -> Self {
+        Self(NEXT_MESH_VERSION.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl Default for MeshVersion {
+    fn default() -> Self {
+        Self::next()
+    }
+}
+
+impl Clone for MeshVersion {
+    fn clone(&self) -> Self {
+        Self::next()
+    }
+}
+
+impl PartialEq for MeshVersion {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
 
 use crate::character::VertexSkinWeights;
 use crate::palette::PaletteIndex;
@@ -179,11 +211,32 @@ pub struct LowPolyMesh {
     /// Non-destructive modifier stack evaluated on top of base mesh (`v5.9`).
     #[serde(default)]
     pub modifiers: Vec<super::pipeline::MeshModifier>,
+    #[serde(skip, default)]
+    pub(crate) version: MeshVersion,
 }
 
 impl LowPolyMesh {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Constructs a `LowPolyMesh` from vertices and faces with default material/metadata and a fresh version.
+    pub fn from_geometry(vertices: Vec<Vec3>, faces: Vec<Face>) -> Self {
+        Self {
+            vertices,
+            faces,
+            ..Self::default()
+        }
+    }
+
+    /// Returns the monotonic geometry/material edit version for per-node renderer caching (`A3`).
+    pub const fn version(&self) -> u64 {
+        self.version.0
+    }
+
+    /// Marks this mesh's geometry/material/textures as modified so renderer caches rebuild it (`A3`).
+    pub fn mark_dirty(&mut self) {
+        self.version = MeshVersion::next();
     }
 
     /// Recomputes the flattened `texture` cache from `paint_layers` when layers exist.

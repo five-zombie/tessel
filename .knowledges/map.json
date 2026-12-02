@@ -1,0 +1,210 @@
+{
+  "title": "Tessel Knowledge Base",
+  "sections": {
+    "docs": {
+      "title": "Blueprint & PRD",
+      "order": 1,
+      "meta": "Dokumen visi produk, arsitektur Rust, konvensi, format file, dan rilis",
+      "docs": {
+        "prd.md": { "title": "Master PRD", "order": 1 },
+        "blueprint.md": { "title": "Technical Blueprint", "order": 2 },
+        "conventions.md": { "title": "Math & Rust Conventions", "order": 3 },
+        "file-format-spec.md": { "title": ".tessel File Format & Recovery", "order": 4 },
+        "testing-strategy.md": { "title": "Testing & Benchmark Strategy", "order": 5 },
+        "error-and-logging.md": { "title": "Error Taxonomy & Logging", "order": 6 },
+        "config-and-mcp-setup.md": { "title": "Config, Secrets & MCP Setup", "order": 7 },
+        "release-engineering.md": { "title": "Release Engineering & QA", "order": 8 },
+        "known-limitations.md": { "title": "Known Limitations & Scope Boundaries", "order": 9 },
+        "plan-model-routing-rule.md": { "title": "Plan Model Routing Rule", "order": 10 }
+      }
+    },
+    "roadmap": {
+      "title": "Roadmap & Plan",
+      "order": 2,
+      "meta": "Rencana implementasi bertahap per milestone",
+      "docs": {
+        "plan.md": { "title": "Implementation Plan", "order": 1 },
+        "tini-plan.md": { "title": "Active Tini Plan", "order": 2 },
+        "post-v5-3-roadmap-plan.md": { "title": "Post-v5.3 Roadmap Plan", "order": 3 },
+        "post-v5-4-hardening-and-stabilization-plan.md": { "title": "Post-v5.4 Hardening & Stabilization Plan", "order": 4 },
+        "post-v5-9-audit-and-polish-plan.md": { "title": "Post-v5.9 Audit Closure & Studio Polish Plan", "order": 5 },
+        "post-v5-9-ux-and-ergonomics-plan.md": { "title": "Post-v5.9 Studio UX, Gizmo & MCP Ergonomics Plan", "order": 6 },
+        "post-v5-9-cinematic-hdr-rendering-plan.md": { "title": "Post-v5.9 Cinematic HDR Rendering Pipeline Plan", "order": 7 },
+        "post-v5-9-floating-rotate-gizmo-plan.md": { "title": "Post-v5.9 Floating Circular Rotate Gizmo Plan", "order": 8 },
+        "post-v5-9-rig-connector-groups-and-rig-io-plan.md": { "title": "Post-v5.9 Character Rig Target Connector, Outliner Groups & Custom Rig I/O Plan", "order": 9 },
+        "post-v5-9-large-scene-nav-and-shortcuts-plan.md": { "title": "Post-v5.9 Large-Scene Camera/Sun Navigation & Shortcut Keys Plan", "order": 10 },
+        "post-v5-9-dynamic-settings-and-gui-mcp-parity-plan.md": { "title": "Post-v5.9 Dynamic Settings & GUI-MCP 1:1 Parity Plan", "order": 11 },
+        "external-tester-audit-plan.md": { "title": "External Tester Audit Roadmap & Plan", "order": 12 },
+        "post-v5-9-external-feedback-plan.md": { "title": "Post-v5.9 External Feedback Roadmap & Plan", "order": 13 },
+        "post-v5-9-mcp-workspaces-plan.md": { "title": "Post-v5.9 MCP Workspaces & Multi-Tab Plan", "order": 14 },
+        "post-v5-9-camera-walk-tool-plan.md": { "title": "Post-v5.9 Camera Walk Tool (WASD & Arrow Keys) Plan", "order": 15 }
+      }
+    },
+    "futures": {
+      "title": "Futures (v1.1+)",
+      "order": 5,
+      "meta": "Peningkatan pasca-v1.0",
+      "docs": {
+        "v1-1-plan.md": { "title": "v1.1 Interactive & Live AI Plan", "order": 1 },
+        "v1-2-plan.md": { "title": "v1.2 AI Tool Loop & 3D Picking", "order": 2 },
+        "v1-3-plan.md": { "title": "v1.3 Quick Start & Preview", "order": 3 },
+        "v1-4-plan.md": { "title": "v1.4 Tool Polish & Keyring", "order": 4 },
+        "v1-5-plan.md": { "title": "v1.5 Live Skinning & Low-Poly Parity", "order": 5 },
+        "v1-6-plan.md": { "title": "v1.6 Production Humanoid Skinning", "order": 6 },
+        "v1-7-plan.md": { "title": "v1.7 MCP Project I/O & Bone Masks", "order": 7 },
+        "v1-8-plan.md": { "title": "v1.8 Animation Scrubbing & Scene Hygiene", "order": 8 },
+        "v1-9-plan.md": { "title": "v1.9 Atomic Batch & Mesh Cleanup", "order": 9 },
+        "v2-0-plan.md": { "title": "v2.0 Low-Poly Skill & PUBG 1:1 Showcase", "order": 10 },
+        "v2-1-plan.md": { "title": "v2.1 3D Animated Turntable GIF", "order": 11 },
+        "v2-2-plan.md": { "title": "v2.2 GUI 3D Turntable GIF Parity", "order": 12 },
+        "v2-3-plan.md": { "title": "v2.3 Inspector Outliner & Bone Mask Parity", "order": 13 },
+        "v2-4-plan.md": { "title": "v2.4 Command Palette, New Project Modal & Timeline", "order": 14 },
+        "v2-5-plan.md": { "title": "v2.5 Shortcuts, Handfree Lock & Selection Brackets", "order": 15 },
+        "v2-6-plan.md": { "title": "v2.6 Live Studio Status Bar Telemetry", "order": 16 },
+        "v2-7-plan.md": { "title": "v2.7 Close Guard & MCP Friction Fixes", "order": 17 },
+        "v2-8-plan.md": { "title": "v2.8 Lathe Mesh Generator (mesh_create_lathe)", "order": 18 },
+        "v2-9-plan.md": { "title": "v2.9 IK Pose Snapshot & Spatial Morphs", "order": 19 },
+        "v3-0-plan.md": { "title": "v3.0 Extruded Polygon & IK World Aim", "order": 20 },
+        "v3-1-plan.md": { "title": "v3.1 MCP Instructions & Skill v3.0 Sync", "order": 21 },
+        "v3-2-plan.md": { "title": "v3.2 Loft Mesh, Multi-Rig Append & 120s HTTP", "order": 22 },
+        "v3-3-plan.md": { "title": "v3.3 OK 9/9 Production Gate & Chained Batch", "order": 23 },
+        "v3-4-plan.md": { "title": "v3.4 Gila 9/9 Multi-Rig, Visibility & Pose Translation", "order": 24 },
+        "v3-5-plan.md": { "title": "v3.5 Gokil 9/9 glTF Visibility & Sync", "order": 25 },
+        "v3-6-plan.md": { "title": "v3.6 Clip Layers, Interpolation & Floor Clamp", "order": 26 },
+        "v3-7-plan.md": { "title": "v3.7 Interactive Sun Gizmo, Camera Proxy & Ground Shadow", "order": 27 },
+        "v3-8-plan.md": { "title": "v3.8 Smooth MCP & Viewport Control for Sun & Camera", "order": 28 },
+        "v3-9-plan.md": { "title": "v3.9 Snapshot Interpolation, Clip Bake & Sub-Frame Floor Clamp", "order": 29 },
+        "v4-0-plan.md": { "title": "v4.0 Dynamic Parent-Switch & Prop Drop Keyframes", "order": 30 },
+        "v4-1-terrain-and-surface-grounding-plan.md": { "title": "v4.1 Low-Poly Terrain Generator & Surface-Raycast Grounding", "order": 31 },
+        "v4-2-plan.md": { "title": "v4.2 CPU Map Baking (AO, Curvature, Thickness)", "order": 32 },
+        "v4-3-plan.md": { "title": "v4.3 Paint Across Seams & Visibility-Checked Brush", "order": 33 },
+        "v4-4-plan.md": { "title": "v4.4 Smart Material Lite (Edge Wear & Cavity Dirt)", "order": 34 },
+        "v4-5-plan.md": { "title": "v4.5 Non-Destructive Paint Layers", "order": 35 },
+        "v4-6-plan.md": { "title": "v4.6 Headless CLI Batch Runner", "order": 36 },
+        "v4-7-plan.md": { "title": "v4.7 Extended Texture Interop & MCP Latency Telemetry", "order": 37 },
+        "v4-8-plan.md": { "title": "v4.8 Docs Sync & P1/P2 Audit Hardening", "order": 38 },
+        "texturing-interop-strategy.md": { "title": "Texturing Interop Strategy", "order": 39 },
+        "v4-9-grounding-v2-plan.md": { "title": "v4.9 Surface-Raycast Grounding v2", "order": 40 },
+        "v5-0-real-shadow-map-plan.md": { "title": "v5.0 Real Directional Shadow Map", "order": 41 },
+        "v5-1-kinematic-animation-v2-plan.md": { "title": "v5.1 Kinematic Animation v2", "order": 42 },
+        "v5-2-npr-data-and-gltf-foundation-plan.md": { "title": "v5.2 NPR / Sumi-e Data & glTF Foundation", "order": 43 },
+        "v5-3-npr-sumie-viewport-preview-plan.md": { "title": "v5.3 NPR / Sumi-e Viewport Preview", "order": 44 },
+        "v5-4-advanced-deformation-secondary-motion-plan.md": { "title": "v5.4 Deformation & Secondary Motion", "order": 45 },
+        "v5-5-bone-rigging-completeness-plan.md": { "title": "v5.5 Bone & Rigging Completeness", "order": 46 },
+        "v5-6-constraints-export-rig-management-plan.md": { "title": "v5.6 Constraints & Rig Management", "order": 47 },
+        "v5-7-foot-secondary-productivity-physics-meta-plan.md": { "title": "v5.7 Foot & Physics Metadata", "order": 48 },
+        "v5-8-mesh-uv-scale-metadata-instancing-plan.md": { "title": "v5.8 Mesh, UV & Instancing", "order": 49 },
+        "v5-9-qa-modifier-lookdev-vfx-plan.md": { "title": "v5.9 QA, Modifier & Look-Dev", "order": 50 },
+        "new-project-template-and-save-menu-plan.md": { "title": "New Project Selector & Save/Save As Menu (Done)", "order": 51 },
+        "pixel-canvas-4k-resize-plan.md": { "title": "Pixel Canvas 4K Support & GUI/MCP Resize (Done)", "order": 52 },
+        "pixel-4k-zoom-rle-perf-plan.md": { "title": "Pixel 4K Zoom-Out, RLE Serialization & Compositing Optimization (Done)", "order": 53 },
+        "multi-agent-premium-plan.md": { "title": "Multi-Agent MCP Collaboration (Premium / Pending)", "order": 54 },
+        "remote-web-adapter-premium-plan.md": { "title": "Remote Web Adapter (SSE & WebSocket/CBOR) (Premium / Pending)", "order": 55 }
+      }
+    },
+    "roasted": {
+      "title": "Audits & Roasted",
+      "order": 6,
+      "meta": "Laporan audit, gap analysis, dan evaluasi arsitektur",
+      "docs": {
+        "external-tester-audit_v1.md": { "title": "External Tester Audit v1 (T1–T3)", "order": 1 },
+        "external-feedback-a1-a4_v1.md": { "title": "External Feedback A1 & A4 Audit v1", "order": 1 },
+        "phases-t4-a2-a3-b1-b2-audit_v1.md": { "title": "Phases T4, A2, A3, B1, B2 Audit & Verification Report v1", "order": 1 },
+        "raw-workspace-audit_v1.md": { "title": "Raw Workspace Audit v1", "order": 1 },
+        "gui-mcp-tools-parity-audit_v1.md": { "title": "GUI-MCP 1:1 Tools Parity Audit v1", "order": 2 },
+        "hardcode-and-gui-mcp-parity-audit_v1.md": { "title": "Hardcode & GUI-MCP Parity Audit v1", "order": 3 },
+        "full-workspace-audit_v4.md": { "title": "Full Workspace Audit v4", "order": 3 },
+        "full-workspace-audit_v3.md": { "title": "Full Workspace Audit v3", "order": 3 },
+        "mcp-animation-rigging-audit_v1.md": { "title": "MCP Animation & Rigging Audit v1", "order": 3 },
+        "mcp-lowpoly-practice-findings_v1.md": { "title": "MCP Low-Poly Practice Findings v1", "order": 4 },
+        "qwen-mcp-friction_v1.md": { "title": "Qwen MCP Friction v1", "order": 5 },
+        "full-workspace-audit_v2.md": { "title": "Full Workspace Audit v2", "order": 6 },
+        "full-workspace-audit_v1.md": { "title": "Full Workspace Audit v1", "order": 7 },
+        "rachmanzz-audit-10-skills_v1.md": { "title": "10-Skills Audit v1", "order": 8 },
+        "mcp-lowpoly-character-1to1-gaps_v2.md": { "title": "MCP Character 1:1 Gaps v2", "order": 9 },
+        "mcp-lowpoly-character-1to1-gaps_v1.md": { "title": "MCP Character 1:1 Gaps v1", "order": 10 },
+        "penilaian-studio_v1.md": { "title": "Penilaian Studio v1", "order": 11 },
+        "kolaborasi-multi-agent_v3.md": { "title": "Kolaborasi Multi-Agent v3", "order": 12 },
+        "kolaborasi-multi-agent_v2.md": { "title": "Kolaborasi Multi-Agent v2", "order": 13 },
+        "kolaborasi-multi-agent_v1.md": { "title": "Kolaborasi Multi-Agent v1", "order": 14 },
+        "gltf-morphed-order-assert_v1.md": { "title": "glTF morphed_order Assert + Segfault v1", "order": 15 },
+        "viewport-gadget-drag-pov_v1.md": { "title": "Viewport Camera & Sun Drag POV Bug v1", "order": 16 },
+        "mode-switch-canvas-dialog_v1.md": { "title": "Mode Switch Canvas Dialog Missing v1", "order": 17 },
+        "object-select-place-rotate-gizmo_v1.md": { "title": "Select vs Place Tool & Missing Rotate Gizmo v1", "order": 18 },
+        "pixel-4k-live-findings_v1.md": { "title": "Pixel 4K Live Execution & GUI Zoom-Out Findings v1", "order": 19 },
+        "large-object-sun-camera-distance_v1.md": { "title": "Large Object Sun & Camera Distance Bug v1", "order": 20 }
+      }
+    },
+    "features": {
+      "title": "Feature Details",
+      "order": 3,
+      "meta": "PRD dan detail teknis per modul fitur"
+    },
+    "features/studio-ui": {
+      "title": "Studio UI",
+      "order": 1,
+      "docs": {
+        "prd.md": { "title": "PRD", "order": 1 },
+        "detail-plan.md": { "title": "Detail Plan", "order": 2 },
+        "egui-token-mapping.md": { "title": "Design-to-egui Token Map", "order": 3 },
+        "keymap-and-camera.md": { "title": "Keymap & Camera Controls", "order": 4 },
+        "onboarding-and-templates.md": { "title": "Onboarding & Starter Kit", "order": 5 }
+      }
+    },
+    "features/editor-modes": {
+      "title": "Editor Modes",
+      "order": 2,
+      "docs": {
+        "prd.md": { "title": "PRD", "order": 1 },
+        "detail-plan.md": { "title": "Detail Plan", "order": 2 },
+        "viewport-rendering-spec.md": { "title": "Viewport & Shader Spec", "order": 3 }
+      }
+    },
+    "features/export-pipeline": {
+      "title": "Export Pipeline",
+      "order": 3,
+      "docs": {
+        "prd.md": { "title": "PRD", "order": 1 },
+        "detail-plan.md": { "title": "Detail Plan", "order": 2 }
+      }
+    },
+    "features/ai-and-mcp": {
+      "title": "AI & MCP",
+      "order": 4,
+      "docs": {
+        "prd.md": { "title": "PRD", "order": 1 },
+        "detail-plan.md": { "title": "Detail Plan", "order": 2 },
+        "mcp-contract.md": { "title": "MCP Tool Contract", "order": 3 },
+        "direct-ai-prompting.md": { "title": "Direct AI Prompting & Guardrails", "order": 4 }
+      }
+    },
+    "design": {
+      "title": "UI Design",
+      "order": 4,
+      "meta": "Design system Tactile Precision Studio dan referensi layar UI"
+    },
+    "design/tactile_precision_studio": {
+      "title": "Design System",
+      "order": 1,
+      "docs": {
+        "DESIGN.md": { "title": "Tactile Precision Studio", "order": 1 }
+      }
+    },
+    "design/tessel_voxel_studio_viewport": {
+      "title": "Voxel Studio Viewport",
+      "order": 2
+    },
+    "design/tessel_pixel_texture_studio": {
+      "title": "Pixel & Texture Studio",
+      "order": 3
+    },
+    "design/tessel_character_rig_animation": {
+      "title": "Character Rig & Animation",
+      "order": 4
+    },
+    "design/tessel_command_palette_export_dialog": {
+      "title": "Command Palette & Export Dialog",
+      "order": 5
+    }
+  }
+}

@@ -151,6 +151,37 @@ pub fn show_top_bar(
                                 }
                             }
                         });
+                    let draft_active = scene.draft_mode;
+                    let draft_btn = egui::Button::new(
+                        RichText::new("Draft")
+                            .strong()
+                            .size(11.0)
+                            .color(if draft_active {
+                                tokens::ON_PRIMARY
+                            } else {
+                                tokens::ON_SURFACE_VARIANT
+                            }),
+                    )
+                    .fill(if draft_active {
+                        tokens::PRIMARY_CONTAINER
+                    } else {
+                        tokens::SURFACE_HIGH
+                    })
+                    .corner_radius(CornerRadius::same(4));
+                    if ui
+                        .add(draft_btn)
+                        .on_hover_text(
+                            "Draft / Solid Mode — bypasses 4× MSAA, shadow map, glass refraction, fog & bloom for cooler/faster 3D modeling",
+                        )
+                        .clicked()
+                    {
+                        super::exec_history(
+                            ui.ctx(),
+                            history,
+                            scene,
+                            Command::SetDraftMode(!draft_active),
+                        );
+                    }
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

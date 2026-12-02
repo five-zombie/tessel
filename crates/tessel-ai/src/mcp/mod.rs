@@ -8,9 +8,12 @@ use serde_json::{json, Value};
 use tessel_core::{HistoryStack, SceneState};
 
 use crate::chunk_store::ScreenshotChunkStore;
-use crate::tools::{parse_tool_modes, tool_definitions, tool_definitions_for_modes, ToolMode};
+use crate::tools::{
+    parse_tool_modes, tool_definitions, tool_definitions_for_modes, tool_mode_for_name, ToolMode,
+};
 use crate::translator::{
-    canonical_export_dir_string, execute_tool_call, palette_summary_json, scene_summary_json,
+    canonical_export_dir_string, execute_tool_call_with_modes, palette_summary_json,
+    scene_summary_json,
 };
 
 pub use http::{LiveMcpRequest, LiveMcpServerHandle, McpProgressUpdate};
@@ -22,7 +25,7 @@ Recommended workflow:
 2. Pixel & Voxel modes: in Pixel mode use `pixel_create_canvas` (default 32×32, up to 4096×4096, Top-Left origin), `pixel_resize_canvas`, `pixel_add_layer`, `pixel_set_layer` (`visible`/`opacity`), `pixel_set_onion_skin`, `pixel_draw` (`mirror_x`/`mirror_y`, `palette_index: null` to erase), `pixel_draw_line`, `pixel_draw_rect`, `pixel_flood_fill`, `pixel_add_frame`, `pixel_set_active_frame`, `pixel_set_fps`, `pixel_inspect`, `pixel_export_sprite_sheet`, and `pixel_convert_to_voxel`. In Voxel mode use `voxel_create_volume`, `voxel_set_voxels`, `voxel_fill_box`, `voxel_fill_ellipsoid` (bounds ±256, `palette_index: null` to carve, `mirror_x`/`mirror_y`/`mirror_z`), `voxel_inspect`, `voxel_import` (`.vox`), and `voxel_convert_to_lowpoly`.
 3. Low-Poly mode: build rotational shapes (helmets, visors, boots, domes) with `mesh_create_lathe` (`profile`, `segments`, `angle_deg`, `cap_ends`), build flat/extruded silhouettes (neckties, armor plates, buckles, weapons) with `mesh_create_extruded_polygon` (`points`, `depth`), build tapered organic shapes (torsos, limbs, backpacks, stocks) with `mesh_create_loft` (`sections`, `cap_ends`), generate low-poly heightmap/fBm terrains with `mesh_create_terrain` (`width`, `depth`, `subdiv_x`, `subdiv_z`, `height_scale`, `heights`, `palette_bands`), create bespoke geometry via `mesh_create_raw` (`vertices`, `faces` with per-face `palette_index` & optional `uvs`), compose primitives via `mesh_create_primitive` (`cube`, `plane`, `cylinder`, `cone`, `sphere`, `torus`, `capsule`; `size` accepts scalar >= 0.005 or `[sx, sy, sz]`; `anchor`: `\"bottom\"` default, `\"center\"`, or `\"top\"`), generate curved straps/cables with `mesh_create_curve_tube`, join parts with `mesh_join`, bake transforms before mirroring/bending via `mesh_apply_transform`, mirror symmetrically with `mesh_mirror`, collapse center seams with `mesh_weld_vertices`, fix inside-out faces with `mesh_flip_normals`, deform with `mesh_taper` / `mesh_bend`, shift pivots with `mesh_set_origin`, subdivide locally with `mesh_subdivide_face`, paint per-face colors with `mesh_set_face_material`, batch-update vertices with `mesh_set_vertices`, inspect with `mesh_inspect`, bevel/inset/extrude (`mesh_inset_face`, `mesh_extrude_face`, `mesh_bevel`), sculpt (`mesh_translate_face`, `mesh_move_vertices`, `mesh_set_vertex`), author blend shapes (`mesh_morph_delta` with `vertex_ids` or spatial `bounds_min`/`bounds_max`), project UVs (`mesh_project_uvs`), bake CPU AO/Curvature/Thickness maps (`mesh_bake_maps`, auto-attaches glTF `occlusionTexture`), generate procedural wear/dirt textures (`mesh_fill_smart_material`), manage non-destructive paint layers (`mesh_layer_add`, `mesh_layer_set`, `mesh_layer_delete`, `mesh_layer_list`), paint 3D textures (`mesh_fill_texture`, `mesh_paint_spot` with `mirror_x: true`, `across_seams: true`, `radius_world`, and `camera_pos` visibility culling, `mesh_paint_line`, `mesh_paint_rect`, `mesh_load_texture` & `mesh_load_normal_map` supporting `.png`/`.jpg`/`.tga`/`.tiff`/`.exr`), author NPR data (`mesh_set_vertex_colors` for `COLOR_0`, `mesh_set_crease_edges`, `mesh_validate_topology`), tune PBR/NPR (`mesh_set_material` with `cast_shadow`, `receive_shadow`, `alpha_mode`, `alpha_cutoff`, `unlit`), and smooth (`mesh_smooth_subdivide`, `mesh_set_shading`).
 4. Character & Prop Rigging mode: call `character_apply_biped_rig` (`preset: \"starter\"` 7-bone or `preset: \"humanoid\"` 19-bone with built-in Idle & Walk; Left=+X, Right=-X; pass `append: true`, `prefix`, `offset`, `yaw_deg`, `include_default_clips: true` for multi-character scenes), edit bones (`character_add_bone`, `character_rename_bone`, `character_reparent_bone`, `character_set_bone_rest_position`), isolate limbs (`character_set_node_bone_mask`), bind rigid gear (`character_bind_node`), inspect weights (`character_inspect_weights`), pose (`character_set_bone_pose` with `rotation_deg` and/or `translation`, `character_clamp_to_floor` with `surface_node_ids`, `solve_foot_ik`, `align_foot_normal`, `pelvis_tilt`, `step_up_clearance`, `contact_chains`, `character_solve_ik` (`pole_target`, `end_world_rotation_deg`) for 2-bone analytic IK, `character_solve_chain_ik` for 2..=32 multi-bone CCD chains), bake live/IK poses into keyframes (`character_snapshot_pose_to_keyframe` with `interpolation` including `cubic_bezier`), configure stepped playback FPS (`character_set_clip_stepped_fps`), clamp in-between clip frames to floor or terrain (`character_clamp_clip_to_floor`), layer per-character clips (`character_set_clip_layer`) and bake them into one exportable clip (`character_bake_clip_layers`), dynamically switch/detach props or drop weapons mid-clip (`character_set_parent_switch_keyframe`), toggle prop/muzzle visibility over time (`character_set_visibility_keyframe`), scrub live animations (`character_set_playback_time`, `character_reset_pose`), author keyframes (`character_set_keyframe`), and animate blend shapes (`character_set_morph_weight`). Both live viewport rendering and `viewport_screenshot` deform meshes in real time.
-5. Spatial layout, checkpoints & visual verification: use `node_name` (exact or glob like `\"Tree_*\"`) across scene/transform/spatial tools; use `space: \"local\"` + `delta_*` on `scene_set_node_transform`; ground, snap, align, raycast, and check overlaps with `scene_raycast`, `scene_snap_to_surface`, `scene_ground_node`, `scene_align_to_node`, and `scene_check_overlaps`; bookmark states and diff changes with `project_checkpoint`, `project_restore`, and `scene_diff`. Verify visually with `viewport_set_shading_mode` (`pbr` | `npr_sumie` | `silhouette_check` | `luminance_value_check`), `scene_set_sumie_settings`, `viewport_screenshot` (`format`: `png|jpeg|webp`, `quality`, `render_scale`, `draft_mode`, `bookmark_name`, `chunked: true` + `viewport_screenshot_read_chunk`), `viewport_screenshot_grid` (2×2 multi-angle contact sheet), `viewport_render_bookmarks`, or `viewport_render_turntable_gif`. Filter tool schemas with `tessel mcp --modes <core,lowpoly,...>` or `tools/list` `modes`. Manage projects with `project_new` / `project_save` / `project_open` (`.tessel`) and export with `project_export` (`.glb`/`.obj`/`.stl` for 3D; `.vox` for active `VoxelVolume`; `.png`/`.gif` for active `PixelCanvas` ONLY).
+5. Spatial layout, checkpoints & visual verification: use `node_name` (exact or glob like `\"Tree_*\"`) across scene/transform/spatial tools; use `space: \"local\"` + `delta_*` on `scene_set_node_transform`; ground, snap, align, raycast, and check overlaps with `scene_raycast`, `scene_snap_to_surface`, `scene_ground_node`, `scene_align_to_node`, and `scene_check_overlaps`; bookmark states and diff changes with `project_checkpoint`, `project_restore`, and `scene_diff`. Verify visually with `viewport_set_shading_mode` (`pbr` | `npr_sumie` | `silhouette_check` | `luminance_value_check`, plus optional `draft_mode`), `scene_set_sumie_settings`, `viewport_screenshot` (`format`: `png|jpeg|webp`, `quality`, `render_scale`, `draft_mode`, `bookmark_name`, `chunked: true` + `viewport_screenshot_read_chunk`), `viewport_screenshot_grid` (2×2 multi-angle contact sheet), `viewport_render_bookmarks`, or `viewport_render_turntable_gif`. Filter tool schemas with `tessel mcp --modes <scene,lowpoly,...>` or `tools/list` `modes`. Manage projects with `project_new` / `project_save` / `project_open` (`.tessel`) and export with `project_export` (`.glb`/`.obj`/`.stl` for 3D; `.vox` for active `VoxelVolume`; `.png`/`.gif` for active `PixelCanvas` ONLY).
 6. Live GUI viewport only: frame subjects smoothly with `camera_get`, `camera_set_pose`, `camera_list_bookmarks`, `camera_apply_bookmark`, `camera_focus`, `camera_look_at`, `camera_zoom`, `camera_orbit`, `camera_pan`, `camera_preset`, `camera_reset` (pass `camera: \"viewport\" | \"scene\"`), and `viewport_set_preview`.";
 
 /// Optional dispatch configuration for MCP message handling (preview PNG & mode-scoped toolsets).
@@ -30,6 +33,31 @@ Recommended workflow:
 pub struct McpDispatchOptions<'a> {
     pub preview_png: Option<&'a [u8]>,
     pub tool_modes: &'a [ToolMode],
+}
+
+/// Validates that `tool_name` is permitted under the active `tool_modes` filter (`B2`).
+/// When `tool_modes` is empty, all tools are allowed.
+/// Unknown tool names return `AiError::UnknownTool` instead of a misleading mode error.
+pub fn check_tool_mode_allowed(
+    tool_name: &str,
+    tool_modes: &[ToolMode],
+) -> Result<(), crate::error::AiError> {
+    if tool_modes.is_empty() || tool_name.is_empty() {
+        return Ok(());
+    }
+    if !crate::tools::is_known_tool_name(tool_name) {
+        return Err(crate::error::AiError::UnknownTool(tool_name.to_string()));
+    }
+    let mode = tool_mode_for_name(tool_name);
+    if tool_modes.contains(&mode) {
+        return Ok(());
+    }
+    let active: Vec<&str> = tool_modes.iter().map(|m| m.as_str()).collect();
+    Err(crate::error::AiError::InvalidArguments(format!(
+        "tool '{tool_name}' belongs to mode '{}' which is disabled under active tool modes [{}]",
+        mode.as_str(),
+        active.join(", ")
+    )))
 }
 
 /// Processes a single JSON-RPC 2.0 MCP request directly against any live `SceneState` & `HistoryStack`.
@@ -89,7 +117,7 @@ pub fn dispatch_mcp_message_with_options(
         "initialize" => Ok(json!({
             "protocolVersion": "2024-11-05",
             "capabilities": {
-                "tools": { "listChanged": true },
+                "tools": { "listChanged": false },
                 "resources": {},
                 "prompts": {}
             },
@@ -140,9 +168,19 @@ pub fn dispatch_mcp_message_with_options(
                 )),
             };
             match requested_modes {
-                Ok(Some(modes)) => Ok(json!({
-                    "tools": tool_definitions_for_modes(&modes)
-                })),
+                Ok(Some(mut modes)) => {
+                    if !options.tool_modes.is_empty() {
+                        modes.retain(|m| options.tool_modes.contains(m));
+                        let tools = if modes.is_empty() {
+                            Vec::new()
+                        } else {
+                            tool_definitions_for_modes(&modes)
+                        };
+                        Ok(json!({ "tools": tools }))
+                    } else {
+                        Ok(json!({ "tools": tool_definitions_for_modes(&modes) }))
+                    }
+                }
                 Ok(None) => Ok(json!({
                     "tools": if options.tool_modes.is_empty() {
                         tool_definitions()
@@ -155,6 +193,16 @@ pub fn dispatch_mcp_message_with_options(
         }
         "tools/call" => {
             let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            if let Err(err) = check_tool_mode_allowed(tool_name, options.tool_modes) {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id.unwrap_or(Value::Null),
+                    "result": {
+                        "content": [{ "type": "text", "text": err.to_structured_json().to_string() }],
+                        "isError": true
+                    }
+                }));
+            }
             let args = match params.get("arguments") {
                 None | Some(Value::Null) => json!({}),
                 Some(v) if v.is_object() => v.clone(),
@@ -167,7 +215,14 @@ pub fn dispatch_mcp_message_with_options(
                 }
             };
             let started = std::time::Instant::now();
-            match execute_tool_call(tool_name, &args, scene, history, allowed_export_dir) {
+            match execute_tool_call_with_modes(
+                tool_name,
+                &args,
+                scene,
+                history,
+                allowed_export_dir,
+                options.tool_modes,
+            ) {
                 Ok(val) => {
                     let elapsed_ms = started.elapsed().as_millis() as u64;
                     if elapsed_ms >= 100 {
@@ -494,11 +549,33 @@ impl McpServer {
     /// Processes a single JSON-RPC 2.0 request and returns an optional response (`None` for notifications).
     pub fn handle_message(&mut self, request: &Value) -> Option<Value> {
         if request.get("method").and_then(Value::as_str) == Some("tools/call") {
-            match request
+            let name_opt = request
                 .get("params")
                 .and_then(|p| p.get("name"))
-                .and_then(Value::as_str)
-            {
+                .and_then(Value::as_str);
+            if let Some(name) = name_opt {
+                if matches!(
+                    name,
+                    "viewport_screenshot"
+                        | "viewport_screenshot_grid"
+                        | "viewport_render_bookmarks"
+                        | "viewport_screenshot_read_chunk"
+                        | "viewport_render_turntable_gif"
+                ) {
+                    if let Err(err) = check_tool_mode_allowed(name, &self.tool_modes) {
+                        let id = request.get("id").cloned().unwrap_or(Value::Null);
+                        return Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": err.to_structured_json().to_string() }],
+                                "isError": true
+                            }
+                        }));
+                    }
+                }
+            }
+            match name_opt {
                 Some("viewport_screenshot") => return Some(self.call_viewport_screenshot(request)),
                 Some("viewport_screenshot_grid") => {
                     return Some(self.call_viewport_screenshot_grid(request));
@@ -1101,6 +1178,195 @@ mod tests {
                 recipe["id"]
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b2_mode_scoped_toolsets_enforce_tools_call_and_filter_tools_list() {
+        let dir = std::env::temp_dir().join("tessel_b2_tool_modes_enforce");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut server =
+            McpServer::with_tool_modes(dir.clone(), vec![ToolMode::Scene, ToolMode::LowPoly]);
+
+        let list = server
+            .handle_message(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+            .unwrap();
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|t| t["name"] == "scene_inspect"));
+        assert!(tools.iter().any(|t| t["name"] == "mesh_create_primitive"));
+        assert!(!tools.iter().any(|t| t["name"] == "pixel_create_canvas"));
+        assert!(!tools.iter().any(|t| t["name"] == "viewport_screenshot"));
+
+        // Allowed tool succeeds
+        let ok_call = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "scene_inspect", "arguments": { "summary_only": true } }
+            }))
+            .unwrap();
+        assert_eq!(ok_call["result"]["isError"], false);
+
+        // Disallowed pixel tool is blocked with structured error
+        let blocked_pixel = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "pixel_create_canvas", "arguments": { "width": 16, "height": 16 } }
+            }))
+            .unwrap();
+        assert_eq!(blocked_pixel["result"]["isError"], true);
+        let err_txt = blocked_pixel["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(err_txt.contains("disabled under active tool modes"));
+
+        // Disallowed special viewport tool is also blocked by McpServer::handle_message
+        let blocked_vp = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "viewport_screenshot", "arguments": {} }
+            }))
+            .unwrap();
+        assert_eq!(blocked_vp["result"]["isError"], true);
+
+        // C1: scene_batch must enforce server tool_modes on every sub-call (normal & dry_run)
+        let blocked_batch = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "scene_batch",
+                    "arguments": {
+                        "calls": [
+                            { "name": "pixel_create_canvas", "arguments": { "width": 16, "height": 16 } }
+                        ]
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(blocked_batch["result"]["isError"], true);
+        assert!(blocked_batch["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("disabled under active tool modes"));
+
+        // H1: tools/list params.modes must intersect with server tool_modes (never widen or fallback to all)
+        let empty_intersect = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/list",
+                "params": { "modes": ["pixel"] }
+            }))
+            .unwrap();
+        assert!(empty_intersect["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        let partial_intersect = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/list",
+                "params": { "modes": ["scene", "pixel"] }
+            }))
+            .unwrap();
+        let partial_tools = partial_intersect["result"]["tools"].as_array().unwrap();
+        assert!(partial_tools.iter().any(|t| t["name"] == "scene_inspect"));
+        assert!(!partial_tools
+            .iter()
+            .any(|t| t["name"] == "pixel_create_canvas"));
+        assert!(!partial_tools
+            .iter()
+            .any(|t| t["name"] == "mesh_create_primitive"));
+
+        // L2: initialize reports listChanged=false and unknown tool returns unknown_tool (not disabled mode)
+        let init = server
+            .handle_message(&json!({ "jsonrpc": "2.0", "id": 8, "method": "initialize" }))
+            .unwrap();
+        assert_eq!(
+            init["result"]["capabilities"]["tools"]["listChanged"],
+            false
+        );
+
+        let unknown_call = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": { "name": "nonexistent_magic_tool", "arguments": {} }
+            }))
+            .unwrap();
+        assert_eq!(unknown_call["result"]["isError"], true);
+        let unknown_txt = unknown_call["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            unknown_txt.contains("UNKNOWN_TOOL"),
+            "expected UNKNOWN_TOOL error code, got: {unknown_txt}"
+        );
+
+        // H4: mesh_join excludes target_node_id from source_node_ids so joined_sources count is exact
+        let c_a = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": { "name": "mesh_create_primitive", "arguments": { "name": "TargetMesh", "kind": "cube" } }
+            }))
+            .unwrap();
+        let c_a_val: Value =
+            serde_json::from_str(c_a["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let target_id = c_a_val["node_id"].as_u64().unwrap();
+        let c_b = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": { "name": "mesh_create_primitive", "arguments": { "name": "SrcMesh", "kind": "cube" } }
+            }))
+            .unwrap();
+        let c_b_val: Value =
+            serde_json::from_str(c_b["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let src_id = c_b_val["node_id"].as_u64().unwrap();
+        let joined = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "mesh_join",
+                    "arguments": { "target_node_id": target_id, "source_node_ids": [target_id, src_id] }
+                }
+            }))
+            .unwrap();
+        assert_eq!(joined["result"]["isError"], false);
+        let joined_val: Value =
+            serde_json::from_str(joined["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(joined_val["joined_sources"], 1);
+
+        // H3: screenshot draft_mode inherits scene.draft_mode and live FB eligibility checks draft match
+        let mut draft_scene = SceneState::new();
+        draft_scene.draft_mode = true;
+        let parsed_default = crate::headless::parse_screenshot_args(&json!({})).unwrap();
+        assert!(parsed_default.effective_draft_mode(&draft_scene));
+        assert!(parsed_default.prefers_live_framebuffer_for_scene(&draft_scene));
+        let parsed_hq =
+            crate::headless::parse_screenshot_args(&json!({ "draft_mode": false })).unwrap();
+        assert!(!parsed_hq.effective_draft_mode(&draft_scene));
+        assert!(!parsed_hq.prefers_live_framebuffer_for_scene(&draft_scene));
+        let grid_default =
+            crate::headless::parse_screenshot_grid_args(&draft_scene, &json!({})).unwrap();
+        assert!(grid_default.draft_mode);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

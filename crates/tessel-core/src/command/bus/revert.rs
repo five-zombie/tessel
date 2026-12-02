@@ -109,6 +109,9 @@ impl UndoDelta {
             Self::RestoreShadingMode(prev) => {
                 scene.shading_mode = *prev;
             }
+            Self::RestoreDraftMode(prev) => {
+                scene.draft_mode = *prev;
+            }
             Self::RestorePaletteEntry { index, previous } => match previous {
                 Some(entry) => {
                     scene.palette.set(*index, entry.clone());
@@ -133,8 +136,18 @@ impl UndoDelta {
                 let layer = frame_ref
                     .layer_mut(*layer_id)
                     .ok_or(CoreError::PixelLayerNotFound(*layer_id))?;
+                let mut dirty_rect: Option<crate::pixel::PixelRect> = None;
                 for prev in previous_pixels.iter().rev() {
-                    layer.set(prev.coord, prev.color);
+                    if layer.set(prev.coord, prev.color).is_some() {
+                        let pt = crate::pixel::PixelRect::from_point(prev.coord);
+                        dirty_rect = Some(match dirty_rect {
+                            Some(acc) => acc.union(pt),
+                            None => pt,
+                        });
+                    }
+                }
+                if let Some(rect) = dirty_rect {
+                    canvas.mark_dirty_rect(rect);
                 }
             }
             Self::RemovePixelLayer {
@@ -154,6 +167,7 @@ impl UndoDelta {
                 frame_ref.active_layer =
                     (*previous_active).min(frame_ref.layers.len().saturating_sub(1));
                 canvas.rollback_layer_id(*layer_id);
+                canvas.mark_full_dirty();
             }
             Self::RestorePixelLayerVisible {
                 node_id,
@@ -172,6 +186,7 @@ impl UndoDelta {
                     .layer_mut(*layer_id)
                     .ok_or(CoreError::PixelLayerNotFound(*layer_id))?;
                 layer.visible = *previous;
+                canvas.mark_full_dirty();
             }
             Self::PopPixelFrame {
                 node_id,
@@ -187,6 +202,7 @@ impl UndoDelta {
                     }
                 }
                 canvas.active_frame = (*previous_active).min(canvas.frames.len().saturating_sub(1));
+                canvas.mark_full_dirty();
             }
             Self::RestoreActivePixelFrame {
                 node_id,
@@ -197,6 +213,7 @@ impl UndoDelta {
                     .get_mut(node_id)
                     .ok_or(CoreError::PixelCanvasNotFound(*node_id))?;
                 canvas.active_frame = *previous_active;
+                canvas.mark_full_dirty();
             }
             Self::RestoreActivePixelLayer {
                 node_id,
@@ -500,11 +517,13 @@ impl UndoDelta {
                             layer.opacity = *previous;
                         }
                     }
+                    canvas.mark_full_dirty();
                 }
             }
             Self::RestorePixelOnionSkin { node_id, previous } => {
                 if let Some(canvas) = scene.pixel_canvases.get_mut(node_id) {
                     canvas.onion_skin = *previous;
+                    canvas.mark_full_dirty();
                 }
             }
             Self::RestorePixelOnionSkinSettings {
@@ -518,6 +537,7 @@ impl UndoDelta {
                     .ok_or(CoreError::PixelCanvasNotFound(*node_id))?;
                 canvas.onion_skin = *previous_enabled;
                 canvas.onion_skin_settings = *previous_settings;
+                canvas.mark_full_dirty();
             }
             Self::RestoreMeshProxyNormals { node_id, previous } => {
                 if let Some(mesh) = scene.lowpoly_meshes.get_mut(node_id) {
@@ -651,11 +671,11 @@ impl UndoDelta {
                 }
                 scene.pixel_canvases.insert(*node_id, (**previous).clone());
             }
-            Self::RestorePixelLayerRle {
+            Self::RestorePixelTiles {
                 node_id,
                 frame,
                 layer_id,
-                rle_pixels,
+                tiles,
             } => {
                 let canvas = scene
                     .pixel_canvases
@@ -667,8 +687,22 @@ impl UndoDelta {
                 let layer = frame_ref
                     .layer_mut(*layer_id)
                     .ok_or(CoreError::PixelLayerNotFound(*layer_id))?;
-                if !layer.restore_rle(rle_pixels) {
+                if !tiles.iter().all(|t| layer.validate_tile_rle(t)) {
                     return Err(CoreError::OutOfBounds);
+                }
+                let mut dirty_rect: Option<crate::pixel::PixelRect> = None;
+                for tile in tiles {
+                    if !layer.restore_tile_rle(tile) {
+                        return Err(CoreError::OutOfBounds);
+                    }
+                    let b = tile.bounds();
+                    dirty_rect = Some(match dirty_rect {
+                        Some(acc) => acc.union(b),
+                        None => b,
+                    });
+                }
+                if let Some(rect) = dirty_rect {
+                    canvas.mark_dirty_rect(rect);
                 }
             }
             Self::Transaction(deltas) => {
@@ -677,6 +711,7 @@ impl UndoDelta {
                 }
             }
         }
+        super::bump_mesh_versions_for_delta(self, scene);
         scene.mark_modified();
         Ok(())
     }

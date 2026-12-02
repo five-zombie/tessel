@@ -519,14 +519,15 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_join",
-            "description": "Merge source_node_ids Low-Poly meshes into target_node_id (baking world transforms into target local space, preserving per-face materials/UVs, deleting source nodes).",
+            "description": "Merge source Low-Poly meshes into target, baking world transforms into target local space, preserving per-face materials/UVs, and deleting source nodes. Provide 'target_node_id' or 'target_node_name', and 'source_node_ids' or 'source_node_name'.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target_node_id": { "type": "integer", "minimum": 1 },
-                    "source_node_ids": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "minItems": 1 }
-                },
-                "required": ["target_node_id", "source_node_ids"]
+                    "target_node_name": { "type": "string", "description": "Exact name or unique glob pattern of the target mesh node" },
+                    "source_node_ids": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "minItems": 1 },
+                    "source_node_name": { "type": "string", "description": "Exact name or glob pattern (e.g. 'Wall_*') of source Low-Poly mesh nodes to merge into target" }
+                }
             }
         }),
         json!({

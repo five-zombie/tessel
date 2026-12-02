@@ -933,3 +933,393 @@ fn smoke_b3_draft_mode_grid_and_encoded_formats() {
         "unexpected wgpu validation error on B3 draft/grid pipeline: {validation_err:?}"
     );
 }
+
+#[test]
+fn smoke_a2_pixel_dirty_rect_partial_upload_matches_full_render() {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 128, 128);
+    let mut scene = SceneState::new();
+    let mut history = tessel_core::HistoryStack::new();
+    history
+        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::Pixel))
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::CreatePixelCanvas {
+                name: "DirtyRectCanvas".into(),
+                width: 512,
+                height: 512,
+            },
+        )
+        .unwrap();
+    let nid = scene.active_pixel_node().unwrap();
+    let lid = scene.pixel_canvases[&nid].frames[0].layers[0].id;
+    let red = PaletteIndex::new(2).unwrap();
+
+    let cam_3d = OrbitCamera::new();
+    let mut cam_2d = PixelCamera2D::new();
+    cam_2d.fit_canvas([128.0, 128.0], (512, 512));
+
+    // Initial sync: must perform 1 full upload.
+    viewport.sync_scene(&device, &queue, &scene, None, None);
+    assert_eq!(viewport.pixel_full_upload_count(), 1);
+    assert_eq!(viewport.pixel_partial_upload_count(), 0);
+
+    // Draw a localized 16x16 block strictly inside tile (0,0) -> must trigger partial upload ONLY!
+    let mut edits = Vec::new();
+    for y in 20..36 {
+        for x in 20..36 {
+            edits.push(tessel_core::PixelEdit {
+                coord: tessel_core::PixelCoord::new(x, y),
+                color: Some(red),
+            });
+        }
+    }
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::DrawPixels {
+                node_id: nid,
+                frame: tessel_core::FrameIndex(0),
+                layer_id: lid,
+                edits,
+            },
+        )
+        .unwrap();
+    viewport.sync_scene(&device, &queue, &scene, None, None);
+    assert_eq!(
+        viewport.pixel_full_upload_count(),
+        1,
+        "localized edit must NOT trigger a full-canvas re-upload"
+    );
+    assert_eq!(
+        viewport.pixel_partial_upload_count(),
+        1,
+        "localized edit must perform a partial dirty-rect/tile upload"
+    );
+
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("tessel-smoke-a2-partial"),
+    });
+    viewport.render(&queue, &mut enc, &scene, &cam_3d, &cam_2d, 1.0, false);
+    queue.submit(Some(enc.finish()));
+    let (_, _, rgba_partial) = viewport
+        .capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+        .expect("A2 partial readback must succeed");
+
+    // Compare against a fresh ViewportRenderer doing a full upload: must be bit-identical!
+    let mut fresh = ViewportRenderer::new(&device, 128, 128);
+    fresh.sync_scene(&device, &queue, &scene, None, None);
+    assert_eq!(fresh.pixel_full_upload_count(), 1);
+    let mut enc2 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("tessel-smoke-a2-full"),
+    });
+    fresh.render(&queue, &mut enc2, &scene, &cam_3d, &cam_2d, 1.0, false);
+    queue.submit(Some(enc2.finish()));
+    let (_, _, rgba_full) = fresh
+        .capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+        .expect("A2 full readback must succeed");
+    assert_eq!(
+        rgba_partial, rgba_full,
+        "partial dirty-rect tile upload must render bit-identically to full upload"
+    );
+
+    // F8: 2nd render in Pixel mode with identical state must hit ViewportFrameCacheKey!
+    assert_eq!(viewport.viewport_render_count(), 1);
+    let mut enc_cached = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("tessel-smoke-a2-cached"),
+    });
+    viewport.render(
+        &queue,
+        &mut enc_cached,
+        &scene,
+        &cam_3d,
+        &cam_2d,
+        1.0,
+        false,
+    );
+    queue.submit(Some(enc_cached.finish()));
+    assert_eq!(
+        viewport.viewport_render_count(),
+        1,
+        "identical Pixel-mode frame must reuse cached viewport texture (F8)"
+    );
+
+    // F1: Restoring a cloned scene via ReplaceSceneState must trigger full re-upload via tracker_uid mismatch!
+    let mut alt_scene = scene.clone();
+    alt_scene.pixel_canvases.get_mut(&nid).unwrap().frames[0].layers[0]
+        .set(tessel_core::PixelCoord::new(0, 0), Some(red));
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::ReplaceSceneState(std::sync::Arc::new(alt_scene)),
+        )
+        .unwrap();
+    viewport.sync_scene(&device, &queue, &scene, None, None);
+    assert_eq!(
+        viewport.pixel_full_upload_count(),
+        2,
+        "ReplaceSceneState with a different PixelDirtyTracker UID must force a full GPU upload (F1)"
+    );
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on A2 partial pixel upload: {validation_err:?}"
+    );
+}
+
+#[test]
+fn smoke_a3_draft_mode_chunk_rebuild_shadow_and_viewport_caching() {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 64, 64);
+    let mut scene = SceneState::new();
+    let mut history = tessel_core::HistoryStack::new();
+    history
+        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::Voxel))
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::CreateVoxelVolume {
+                name: "TwoChunkVol".into(),
+            },
+        )
+        .unwrap();
+    let vox_id = scene.selected_node.unwrap();
+    let c1 = PaletteIndex::new(3).unwrap();
+    // Populate 2 non-adjacent chunks: (0,0,0) and (2,0,0)
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetVoxels {
+                node_id: vox_id,
+                edits: vec![
+                    tessel_core::VoxelEdit {
+                        coord: VoxelCoord::new(2, 2, 2),
+                        color: Some(c1),
+                    },
+                    tessel_core::VoxelEdit {
+                        coord: VoxelCoord::new(34, 2, 2),
+                        color: Some(c1),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+    // Add 2 textured custom low-poly cubes so we can verify per-node GPU cache reuse!
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::CreatePrimitiveMesh {
+                name: "CubeA".into(),
+                kind: tessel_core::PrimitiveKind::Cube,
+                size: 1.0,
+                material: c1,
+            },
+        )
+        .unwrap();
+    let cube_a = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::FillMeshTexture {
+                node_id: cube_a,
+                color: tessel_core::Rgba8::rgb(200, 120, 60),
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::CreatePrimitiveMesh {
+                name: "CubeB".into(),
+                kind: tessel_core::PrimitiveKind::Cube,
+                size: 1.0,
+                material: c1,
+            },
+        )
+        .unwrap();
+    let cube_b = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::FillMeshTexture {
+                node_id: cube_b,
+                color: tessel_core::Rgba8::rgb(60, 140, 220),
+            },
+        )
+        .unwrap();
+
+    // 1. Initial sync builds 2 chunks + 2 low-poly custom meshes
+    viewport.sync_scene_with_draft(&device, &queue, &scene, None, None, false);
+    assert_eq!(viewport.voxel_chunk_rebuild_count(), 2);
+    assert_eq!(viewport.lowpoly_node_rebuild_count(), 2);
+    assert_eq!(viewport.custom_mesh_upload_count(), 2);
+
+    // 2. Edit 1 voxel inside chunk (0,0,0) ONLY -> must rebuild 1 chunk, 0 low-poly nodes, 0 custom uploads!
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetVoxels {
+                node_id: vox_id,
+                edits: vec![tessel_core::VoxelEdit {
+                    coord: VoxelCoord::new(3, 2, 2),
+                    color: Some(c1),
+                }],
+            },
+        )
+        .unwrap();
+    viewport.sync_scene_with_draft(&device, &queue, &scene, None, None, false);
+    assert_eq!(
+        viewport.voxel_chunk_rebuild_count(),
+        3,
+        "only the 1 dirty chunk should be re-meshed"
+    );
+    assert_eq!(
+        viewport.lowpoly_node_rebuild_count(),
+        2,
+        "untouched low-poly nodes must not be re-triangulated"
+    );
+    assert_eq!(
+        viewport.custom_mesh_upload_count(),
+        2,
+        "untouched textured meshes must reuse existing GPU textures/buffers"
+    );
+
+    // 3. Render Frame 1 -> renders viewport (1) & shadow map (1).
+    let mut cam = OrbitCamera::new();
+    let cam_2d = PixelCamera2D::new();
+    let run_render = |vp: &ViewportRenderer, sc: &SceneState, c: &OrbitCamera, draft: bool| {
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("tessel-smoke-a3"),
+        });
+        vp.render_with_options(
+            &queue,
+            &mut enc,
+            sc,
+            c,
+            &cam_2d,
+            1.0,
+            tessel_render::ViewportRenderOptions {
+                render_preview: false,
+                draft_mode: draft,
+            },
+            sc.light_azimuth,
+            sc.light_elevation,
+        );
+        queue.submit(Some(enc.finish()));
+    };
+
+    run_render(&viewport, &scene, &cam, false);
+    assert_eq!(viewport.viewport_render_count(), 1);
+    assert_eq!(viewport.shadow_map_render_count(), 1);
+
+    // 4. Re-render with IDENTICAL state (inactive viewport UI repaint) -> skips ALL GPU passes!
+    run_render(&viewport, &scene, &cam, false);
+    assert_eq!(
+        viewport.viewport_render_count(),
+        1,
+        "identical viewport frame must reuse cached color texture"
+    );
+    assert_eq!(viewport.shadow_map_render_count(), 1);
+
+    // 5. Orbit camera ONLY -> re-renders viewport (2), but CACHES shadow map (still 1)!
+    cam.yaw += 0.45;
+    run_render(&viewport, &scene, &cam, false);
+    assert_eq!(viewport.viewport_render_count(), 2);
+    assert_eq!(
+        viewport.shadow_map_render_count(),
+        1,
+        "shadow map must stay cached when only camera moves"
+    );
+
+    // 6. Move sun light direction -> invalidates shadow map cache (now 2)!
+    let next_az = scene.light_azimuth + 0.5;
+    let cur_el = scene.light_elevation;
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetLightDirection {
+                azimuth: next_az,
+                elevation: cur_el,
+            },
+        )
+        .unwrap();
+    viewport.sync_scene_with_draft(&device, &queue, &scene, None, None, false);
+    run_render(&viewport, &scene, &cam, false);
+    assert_eq!(viewport.viewport_render_count(), 3);
+    assert_eq!(
+        viewport.shadow_map_render_count(),
+        2,
+        "moving light direction must re-render shadow map"
+    );
+
+    // 6b. Non-geometry edit (SelectNode) must NOT invalidate the shadow map cache (F9)!
+    history
+        .execute(&mut scene, tessel_core::Command::SelectNode(Some(cube_a)))
+        .unwrap();
+    viewport.sync_scene_with_draft(&device, &queue, &scene, None, None, false);
+    run_render(&viewport, &scene, &cam, false);
+    assert_eq!(
+        viewport.shadow_map_render_count(),
+        2,
+        "selection-only change must NOT re-render the shadow map (F9)"
+    );
+
+    // 6c. Changing rigid bone binding on a mesh must invalidate the 3D per-node mesh cache (F3)!
+    history
+        .execute(&mut scene, tessel_core::Command::ApplyBipedRig)
+        .unwrap();
+    viewport.sync_scene_with_draft(&device, &queue, &scene, None, None, false);
+    let rebuilds_before_bind = viewport.lowpoly_node_rebuild_count();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::BindNodeToBone {
+                node_id: cube_a,
+                bone_id: Some(tessel_core::BoneId(1)),
+            },
+        )
+        .unwrap();
+    viewport.sync_scene_with_draft(&device, &queue, &scene, None, None, false);
+    assert!(
+        viewport.lowpoly_node_rebuild_count() > rebuilds_before_bind,
+        "BindNodeToBone must invalidate low-poly skinning cache (F3)"
+    );
+
+    // 7. Toggle Draft Mode via Command Bus -> bypasses 4x MSAA & shadow map pass (count stays 2)!
+    history
+        .execute(&mut scene, tessel_core::Command::SetDraftMode(true))
+        .unwrap();
+    scene.npr_look.msaa_samples = 4;
+    viewport.sync_scene_with_draft(&device, &queue, &scene, None, None, scene.draft_mode);
+    assert_eq!(viewport.sample_count(), 1);
+    let shadow_before_draft = viewport.shadow_map_render_count();
+    run_render(&viewport, &scene, &cam, scene.draft_mode);
+    assert_eq!(
+        viewport.shadow_map_render_count(),
+        shadow_before_draft,
+        "draft mode must skip 2048x2048 shadow map pass"
+    );
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on A3 draft/cache pipeline: {validation_err:?}"
+    );
+}

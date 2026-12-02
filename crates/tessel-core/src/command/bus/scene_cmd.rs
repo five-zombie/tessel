@@ -149,15 +149,30 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 if *pid == *node_id || !scene.nodes.contains_key(pid) {
                     return Err(CoreError::OutOfBounds);
                 }
-                // Prevent cycle and enforce max nesting depth (aligned with `compute_node_world_matrix`).
+                // Prevent cycle and enforce max nesting depth including descendant subtree height.
                 let mut curr = Some(*pid);
-                let mut hops = 0usize;
+                let mut ancestor_hops = 0usize;
                 while let Some(anc) = curr {
-                    if anc == *node_id || hops + 1 >= crate::scene::MAX_NODE_HIERARCHY_DEPTH {
+                    if anc == *node_id
+                        || ancestor_hops + 1 >= crate::scene::MAX_NODE_HIERARCHY_DEPTH
+                    {
                         return Err(CoreError::OutOfBounds);
                     }
                     curr = scene.nodes.get(&anc).and_then(|n| n.parent);
-                    hops += 1;
+                    ancestor_hops += 1;
+                }
+                let mut max_sub_depth = 0usize;
+                let mut stack = vec![(*node_id, 0usize)];
+                while let Some((cur_id, depth)) = stack.pop() {
+                    max_sub_depth = max_sub_depth.max(depth);
+                    if ancestor_hops + 1 + max_sub_depth >= crate::scene::MAX_NODE_HIERARCHY_DEPTH {
+                        return Err(CoreError::OutOfBounds);
+                    }
+                    for (&cid, cnode) in &scene.nodes {
+                        if cnode.parent == Some(cur_id) {
+                            stack.push((cid, depth + 1));
+                        }
+                    }
                 }
             }
             let node = scene
@@ -188,6 +203,11 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             let prev = scene.shading_mode;
             scene.shading_mode = *mode;
             UndoDelta::RestoreShadingMode(prev)
+        }
+        Command::SetDraftMode(enabled) => {
+            let prev = scene.draft_mode;
+            scene.draft_mode = *enabled;
+            UndoDelta::RestoreDraftMode(prev)
         }
         Command::SetPaletteEntry { index, entry } => {
             if !entry.roughness.is_finite()

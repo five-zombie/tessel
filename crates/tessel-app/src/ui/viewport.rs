@@ -672,6 +672,7 @@ pub fn show_viewport(
                                                 scene.lowpoly_meshes.get_mut(&sess.node_id)
                                             {
                                                 mesh.vertices = sess.original_vertices;
+                                                mesh.mark_dirty();
                                             }
                                             super::exec_history(
                                                 ui.ctx(),

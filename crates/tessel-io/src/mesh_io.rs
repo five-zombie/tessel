@@ -233,27 +233,7 @@ pub fn import_obj_str(obj_text: &str, material: PaletteIndex) -> Result<LowPolyM
             "OBJ file contains no valid mesh faces".into(),
         ));
     }
-    Ok(LowPolyMesh {
-        vertices,
-        faces,
-        texture: None,
-        normal_map: None,
-        ao_map: None,
-        matcap_map: None,
-        face_sdf_map: None,
-        hatching_ramp_map: None,
-        paint_layers: Vec::new(),
-        active_paint_layer: None,
-        vertex_colors: BTreeMap::new(),
-        crease_edges: Vec::new(),
-        uv_seams: Vec::new(),
-        proxy_normals: BTreeMap::new(),
-        modifiers: Vec::new(),
-        smooth_shading: false,
-        material: Default::default(),
-        skin_weights: Default::default(),
-        morphs: Default::default(),
-    })
+    Ok(LowPolyMesh::from_geometry(vertices, faces))
 }
 
 /// Imports a binary glTF 2.0 (`.glb`) buffer into a `LowPolyMesh`, preserving `TEXCOORD_0` UVs.
@@ -446,27 +426,10 @@ pub fn import_glb_bytes(bytes: &[u8], material: PaletteIndex) -> Result<LowPolyM
             "GLB file contains no triangle geometry".into(),
         ));
     }
-    Ok(LowPolyMesh {
-        vertices,
-        faces,
-        texture: None,
-        normal_map: None,
-        ao_map: None,
-        matcap_map: None,
-        face_sdf_map: None,
-        hatching_ramp_map: None,
-        paint_layers: Vec::new(),
-        active_paint_layer: None,
-        vertex_colors: BTreeMap::new(),
-        crease_edges: Vec::new(),
-        uv_seams: Vec::new(),
-        proxy_normals: BTreeMap::new(),
-        modifiers: Vec::new(),
-        smooth_shading: false,
-        material: Default::default(),
-        skin_weights,
-        morphs,
-    })
+    let mut mesh = LowPolyMesh::from_geometry(vertices, faces);
+    mesh.skin_weights = skin_weights;
+    mesh.morphs = morphs;
+    Ok(mesh)
 }
 
 #[derive(Debug, Default)]

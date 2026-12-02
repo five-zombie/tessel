@@ -9,7 +9,7 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
-use tessel_ai::{dispatch_mcp_message_with_preview, LiveMcpServerHandle};
+use tessel_ai::LiveMcpServerHandle;
 use tessel_core::{Command, HistoryStack, PixelCoord, SceneState};
 use tessel_render::{CameraPreset, OrbitCamera, PixelCamera2D, RenderError, ViewportRenderer};
 
@@ -966,7 +966,29 @@ impl StudioState {
                 || call_name == "viewport_set_preview"
                 || call_name == "viewport_screenshot_read_chunk"
                 || is_render_tool;
-            let invalid_args_reply = if is_live_intercept {
+            let mode_denied_reply = if is_live_intercept {
+                match tessel_ai::check_tool_mode_allowed(call_name, &self.mcp_dialog.tool_modes) {
+                    Ok(()) => None,
+                    Err(err) => {
+                        let id = req
+                            .payload
+                            .get("id")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null);
+                        Some(Some(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": err.to_structured_json().to_string() }],
+                                "isError": true
+                            }
+                        })))
+                    }
+                }
+            } else {
+                None
+            };
+            let invalid_args_reply = if mode_denied_reply.is_none() && is_live_intercept {
                 let raw_args = req.payload.get("params").and_then(|p| p.get("arguments"));
                 if !matches!(
                     raw_args,
@@ -988,7 +1010,7 @@ impl StudioState {
             } else {
                 None
             };
-            let reply = if let Some(err_reply) = invalid_args_reply {
+            let reply = if let Some(err_reply) = mode_denied_reply.or(invalid_args_reply) {
                 err_reply
             } else if is_live_camera {
                 let params = req
@@ -1128,7 +1150,8 @@ impl StudioState {
                 let render_res = if call_name == "viewport_screenshot" {
                     match tessel_ai::headless::parse_screenshot_args(&args) {
                         Ok(parsed) => {
-                            let live_fb_eligible = parsed.prefers_live_framebuffer()
+                            let live_fb_eligible = parsed
+                                .prefers_live_framebuffer_for_scene(&self.scene)
                                 && parsed.preview == self.render_preview
                                 && self.camera_3d_target.is_none()
                                 && vp_w >= 16
@@ -1238,12 +1261,15 @@ impl StudioState {
                 let prev_uid = self.scene.scene_uid();
                 let prev_rev = self.scene.revision;
                 let prev_dirty = self.scene.dirty_viewport;
-                let resp = dispatch_mcp_message_with_preview(
+                let resp = tessel_ai::dispatch_mcp_message_with_options(
                     &req.payload,
                     &mut self.scene,
                     &mut self.history,
                     &self.export_dialog.output_dir,
-                    preview_bytes,
+                    tessel_ai::McpDispatchOptions {
+                        preview_png: preview_bytes,
+                        tool_modes: &self.mcp_dialog.tool_modes,
+                    },
                 );
                 if self.scene.scene_uid() != prev_uid {
                     self.sync_after_external_scene_replace();
@@ -1652,19 +1678,22 @@ impl GpuState {
                                        force_render: bool| {
             let mut vp = main_vp_cell.borrow_mut();
             if force_render || scene.dirty_viewport {
-                vp.sync_scene(device, queue, scene, None, None);
+                vp.sync_scene_with_draft(device, queue, scene, None, None, scene.draft_mode);
                 scene.dirty_viewport = false;
                 let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("tessel-mcp-preview-flush"),
                 });
-                vp.render_with_light(
+                vp.render_with_options(
                     queue,
                     &mut encoder,
                     scene,
                     &camera_3d,
                     &camera_2d,
                     pixels_per_point,
-                    render_preview,
+                    tessel_render::ViewportRenderOptions {
+                        render_preview,
+                        draft_mode: scene.draft_mode,
+                    },
                     light_az,
                     light_el,
                 );
@@ -3065,12 +3094,13 @@ impl GpuState {
         self.viewport_renderer.set_show_gizmo(show_3d_gizmo);
         self.viewport_renderer.set_placement_ghost(placement_ghost);
         studio.mcp_debouncer.flush();
-        self.viewport_renderer.sync_scene(
+        self.viewport_renderer.sync_scene_with_draft(
             &self.device,
             &self.queue,
             &studio.scene,
             hover_voxel,
             active_gizmo_axis,
+            studio.scene.draft_mode,
         );
         studio.scene.dirty_viewport = false;
 
@@ -3139,14 +3169,17 @@ impl GpuState {
         } else {
             studio.last_fitted_pixel_canvas = None;
         }
-        self.viewport_renderer.render_with_light(
+        self.viewport_renderer.render_with_options(
             &self.queue,
             &mut encoder,
             &studio.scene,
             &studio.camera_3d,
             &studio.camera_2d,
             pixels_per_point,
-            studio.render_preview,
+            tessel_render::ViewportRenderOptions {
+                render_preview: studio.render_preview,
+                draft_mode: studio.scene.draft_mode,
+            },
             studio.display_light_azimuth,
             studio.display_light_elevation,
         );

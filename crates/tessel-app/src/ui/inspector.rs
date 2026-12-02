@@ -1656,7 +1656,12 @@ fn show_character_rig_section(
                 .color(tokens::ON_SURFACE),
         );
         ui.horizontal(|ui| {
-            ui.checkbox(&mut scene.stick_gizmo.enabled, "Octahedral");
+            if ui
+                .checkbox(&mut scene.stick_gizmo.enabled, "Octahedral")
+                .changed()
+            {
+                scene.dirty_viewport = true;
+            }
             ui.checkbox(&mut scene.stick_gizmo.mirror_lr, "Mirror L/R");
         });
         ui.horizontal_wrapped(|ui| {
@@ -1672,6 +1677,7 @@ fn show_character_rig_section(
                     .clicked()
                 {
                     scene.stick_gizmo.mode = mode;
+                    scene.dirty_viewport = true;
                 }
             }
         });

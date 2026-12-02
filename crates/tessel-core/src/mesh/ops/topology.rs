@@ -90,6 +90,7 @@ pub fn decimate_mesh(mesh: &LowPolyMesh, target_ratio: f32) -> Result<LowPolyMes
         uv_seams: Vec::new(),
         proxy_normals: BTreeMap::new(),
         modifiers: Vec::new(),
+        version: Default::default(),
         smooth_shading: mesh.smooth_shading,
         material: mesh.material,
         skin_weights: BTreeMap::new(),
@@ -325,6 +326,7 @@ pub fn bevel_mesh(mesh: &LowPolyMesh, amount: f32) -> Result<LowPolyMesh, CoreEr
         uv_seams: Vec::new(),
         proxy_normals: BTreeMap::new(),
         modifiers: Vec::new(),
+        version: Default::default(),
         smooth_shading: mesh.smooth_shading,
         material: mesh.material,
         skin_weights: BTreeMap::new(),
@@ -475,6 +477,7 @@ pub fn smooth_subdivide_mesh(mesh: &LowPolyMesh) -> Result<LowPolyMesh, CoreErro
         uv_seams: Vec::new(),
         proxy_normals: BTreeMap::new(),
         modifiers: Vec::new(),
+        version: Default::default(),
         smooth_shading: mesh.smooth_shading,
         material: mesh.material,
         skin_weights: BTreeMap::new(),
@@ -491,8 +494,22 @@ pub fn join_meshes(
     let Some((first, _)) = parts.first() else {
         return Err(CoreError::OutOfBounds);
     };
-    let mut vertices = Vec::new();
-    let mut faces = Vec::new();
+    const MAX_JOIN_VERTICES: usize = 262_144;
+    const MAX_JOIN_FACES: usize = 262_144;
+    let mut total_verts: usize = 0;
+    let mut total_faces: usize = 0;
+    for &(mesh, _) in parts {
+        total_verts = total_verts
+            .checked_add(mesh.vertices.len())
+            .filter(|&n| n <= MAX_JOIN_VERTICES)
+            .ok_or(CoreError::OutOfBounds)?;
+        total_faces = total_faces
+            .checked_add(mesh.faces.len())
+            .filter(|&n| n <= MAX_JOIN_FACES)
+            .ok_or(CoreError::OutOfBounds)?;
+    }
+    let mut vertices = Vec::with_capacity(total_verts);
+    let mut faces = Vec::with_capacity(total_faces);
     for &(mesh, world_mat) in parts {
         let rel = target_inv * world_mat;
         let det_neg = rel.determinant() < 0.0;
@@ -528,6 +545,7 @@ pub fn join_meshes(
         uv_seams: first.uv_seams.clone(),
         proxy_normals: first.proxy_normals.clone(),
         modifiers: Vec::new(),
+        version: Default::default(),
         smooth_shading: first.smooth_shading,
         material: first.material,
         skin_weights: BTreeMap::new(),

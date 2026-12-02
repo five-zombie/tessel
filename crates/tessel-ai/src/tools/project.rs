@@ -4,16 +4,19 @@ pub(super) fn project_tools() -> Vec<Value> {
     vec![
         json!({
             "name": "viewport_set_shading_mode",
-            "description": "Switch 3D viewport & screenshot shading preview mode between 'pbr' (default), 'npr_sumie' (ink-wash ramp, dark Fresnel rim, inverted-hull outlines, triplanar washi grain, depth ink-fade), 'silhouette_check', and 'luminance_value_check'.",
+            "description": "Switch 3D viewport & screenshot shading preview mode ('pbr', 'npr_sumie', 'silhouette_check', 'luminance_value_check') and/or toggle lightweight Draft/Solid modeling mode (bypasses 4x MSAA, 2048px shadow map, glass refraction, fog, and bloom). Provide 'mode' and/or 'draft_mode'.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "mode": {
                         "type": "string",
                         "enum": ["pbr", "npr_sumie", "silhouette_check", "luminance_value_check"]
+                    },
+                    "draft_mode": {
+                        "type": "boolean",
+                        "description": "Toggle 3D Draft/Solid mode to bypass heavy HDR/bloom/glass/shadow/MSAA passes during modeling"
                     }
-                },
-                "required": ["mode"]
+                }
             }
         }),
         json!({
@@ -287,7 +290,7 @@ pub(super) fn project_tools() -> Vec<Value> {
                     "format": { "type": "string", "enum": ["png", "jpeg", "webp"], "description": "Image encoding format (default 'png'; 'jpeg' supports lossy quality compression, 'webp' uses pure-Rust lossless VP8L)" },
                     "quality": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Encoding quality 1..=100 (default 85; controls JPEG quality and PNG compression level)" },
                     "render_scale": { "type": "number", "minimum": 0.25, "maximum": 1.0, "description": "Internal render resolution multiplier (0.25..=1.0, default 1.0)" },
-                    "draft_mode": { "type": "boolean", "description": "Skip 4x MSAA, shadow map pass, and bloom for fast lightweight preview renders (default false)" },
+                    "draft_mode": { "type": "boolean", "description": "Skip 4x MSAA, shadow map pass, and bloom for fast lightweight preview renders (defaults to scene.draft_mode)" },
                     "use_live_framebuffer": { "type": "boolean", "description": "In live GUI mode, read directly from the active viewport framebuffer when no camera override is given (default true when no camera args)" },
                     "chunked": { "type": "boolean", "description": "Store encoded base64 payload in chunk store and return a job_id for viewport_screenshot_read_chunk (default false)" },
                     "chunk_size_bytes": { "type": "integer", "minimum": 4096, "maximum": 524288, "description": "Chunk size in base64 bytes when chunked=true (default 65536)" }

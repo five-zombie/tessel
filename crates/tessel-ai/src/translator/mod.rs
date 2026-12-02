@@ -71,6 +71,19 @@ pub fn execute_tool_call(
     history: &mut HistoryStack,
     allowed_export_dir: &Path,
 ) -> Result<Value, AiError> {
+    execute_tool_call_with_modes(name, args, scene, history, allowed_export_dir, &[])
+}
+
+/// Translates an AI / MCP tool invocation with active `tool_modes` enforcement propagated into
+/// composite tools such as `scene_batch`.
+pub fn execute_tool_call_with_modes(
+    name: &str,
+    args: &Value,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+    allowed_export_dir: &Path,
+    tool_modes: &[crate::tools::ToolMode],
+) -> Result<Value, AiError> {
     let resolved_buf = maybe_resolve_node_name_arg(name, args, scene)?;
     let args = resolved_buf.as_ref().unwrap_or(args);
 
@@ -107,7 +120,7 @@ pub fn execute_tool_call(
         || name == "set_node_transform"
         || name == "camera_list_bookmarks"
     {
-        return scene::execute(name, args, scene, history, allowed_export_dir);
+        return scene::execute(name, args, scene, history, allowed_export_dir, tool_modes);
     }
     match name {
         other if other.starts_with("camera_") => Err(AiError::InvalidArguments(
@@ -290,6 +303,8 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
         "active_mode": scene.active_mode.label(),
         "revision": scene.revision,
         "selected_node": scene.selected_node.map(|n| n.0),
+        "shading_mode": scene.shading_mode,
+        "draft_mode": scene.draft_mode,
         "light_azimuth_deg": scene.light_azimuth.to_degrees(),
         "light_elevation_deg": scene.light_elevation.to_degrees(),
         "environment": scene.environment,

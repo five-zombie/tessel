@@ -2,6 +2,8 @@
 use glam::Quat;
 use serde::{Deserialize, Serialize};
 
+use std::collections::BTreeSet;
+
 use crate::character::{
     AnimationClip, Bone, BoneId, CharacterRig, ClipLayer, Keyframe, SkinBinding,
 };
@@ -11,7 +13,9 @@ use crate::mesh::{
     UvProjection, DEFAULT_MESH_TEX_SIZE,
 };
 use crate::palette::{PaletteEntry, PaletteIndex, Rgba8};
-use crate::pixel::{FrameIndex, LayerId, PixelCanvas, PixelEdit, PixelFrame, PixelLayer};
+use crate::pixel::{
+    FrameIndex, LayerId, PixelCanvas, PixelEdit, PixelFrame, PixelLayer, PixelRect, PIXEL_TILE_SIZE,
+};
 use crate::scene::{AppMode, NodeId, NodeKind, SceneNode, SceneState, Transform};
 use crate::voxel::{ops as voxel_ops, VoxelCoord, VoxelEdit, VoxelVolume};
 
@@ -74,6 +78,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .pixel_canvases
                 .get_mut(node_id)
                 .ok_or(CoreError::PixelCanvasNotFound(*node_id))?;
+            let (canvas_w, canvas_h) = (canvas.width, canvas.height);
             let frame_ref = canvas
                 .frame_mut(*frame)
                 .ok_or(CoreError::PixelFrameNotFound(*frame))?;
@@ -81,16 +86,42 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .layer_mut(*layer_id)
                 .ok_or(CoreError::PixelLayerNotFound(*layer_id))?;
 
-            if edits.len() > layer.pixels().len() / 8 {
-                let rle_pixels = layer.encode_rle();
+            let mut dirty_rect: Option<PixelRect> = None;
+            for edit in edits {
+                if edit.coord.x < canvas_w && edit.coord.y < canvas_h {
+                    let pt = PixelRect::from_point(edit.coord);
+                    dirty_rect = Some(match dirty_rect {
+                        Some(acc) => acc.union(pt),
+                        None => pt,
+                    });
+                }
+            }
+
+            const TILE_DIFF_THRESHOLD: usize = 4096;
+            let delta = if edits.len() > TILE_DIFF_THRESHOLD {
+                let mut touched_tiles: BTreeSet<(u16, u16)> = BTreeSet::new();
+                for edit in edits {
+                    if edit.coord.x < canvas_w && edit.coord.y < canvas_h {
+                        touched_tiles.insert((
+                            (edit.coord.x / PIXEL_TILE_SIZE) as u16,
+                            (edit.coord.y / PIXEL_TILE_SIZE) as u16,
+                        ));
+                    }
+                }
+                let mut tiles = Vec::with_capacity(touched_tiles.len());
+                for (tx, ty) in touched_tiles {
+                    if let Some(snap) = layer.encode_tile_rle(tx, ty) {
+                        tiles.push(snap);
+                    }
+                }
                 for edit in edits {
                     let _ = layer.set(edit.coord, edit.color);
                 }
-                UndoDelta::RestorePixelLayerRle {
+                UndoDelta::RestorePixelTiles {
                     node_id: *node_id,
                     frame: *frame,
                     layer_id: *layer_id,
-                    rle_pixels,
+                    tiles,
                 }
             } else {
                 let mut previous_pixels = Vec::with_capacity(edits.len());
@@ -108,7 +139,11 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     layer_id: *layer_id,
                     previous_pixels,
                 }
+            };
+            if let Some(rect) = dirty_rect {
+                canvas.mark_dirty_rect(rect);
             }
+            delta
         }
         Command::FloodFillPixels {
             node_id,
@@ -133,13 +168,16 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             if layer.get(*start) == *color {
                 return Ok(UndoDelta::Transaction(Vec::new()));
             }
-            let rle_pixels = layer.encode_rle();
-            crate::pixel::ops::flood_fill_layer_in_place(layer, *start, *color);
-            UndoDelta::RestorePixelLayerRle {
+            let (_filled, dirty_rect, tiles) =
+                crate::pixel::ops::flood_fill_layer_with_tile_diff(layer, *start, *color);
+            if let Some(rect) = dirty_rect {
+                canvas.mark_dirty_rect(rect);
+            }
+            UndoDelta::RestorePixelTiles {
                 node_id: *node_id,
                 frame: *frame,
                 layer_id: *layer_id,
-                rle_pixels,
+                tiles,
             }
         }
         Command::AddPixelLayer {
@@ -170,6 +208,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             let previous_active = frame_ref.active_layer;
             frame_ref.layers.push(PixelLayer::new(new_id, name, w, h));
             frame_ref.active_layer = frame_ref.layers.len().saturating_sub(1);
+            canvas.mark_full_dirty();
             UndoDelta::RemovePixelLayer {
                 node_id: *node_id,
                 frame: *frame,
@@ -195,6 +234,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .ok_or(CoreError::PixelLayerNotFound(*layer_id))?;
             let previous = layer.visible;
             layer.visible = *visible;
+            canvas.mark_full_dirty();
             UndoDelta::RestorePixelLayerVisible {
                 node_id: *node_id,
                 frame: *frame,
@@ -215,6 +255,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             let previous_active = canvas.active_frame;
             canvas.frames.push(PixelFrame::new(layer_id, w, h));
             canvas.active_frame = canvas.frames.len().saturating_sub(1);
+            canvas.mark_full_dirty();
             UndoDelta::PopPixelFrame {
                 node_id: *node_id,
                 previous_active,
@@ -230,6 +271,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             }
             let previous_active = canvas.active_frame;
             canvas.active_frame = frame.0;
+            canvas.mark_full_dirty();
             UndoDelta::RestoreActivePixelFrame {
                 node_id: *node_id,
                 previous_active,
@@ -291,6 +333,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .ok_or(CoreError::PixelLayerNotFound(*layer_id))?;
             let previous = layer.opacity;
             layer.opacity = opacity.clamp(0.0, 1.0);
+            canvas.mark_full_dirty();
             UndoDelta::RestorePixelLayerOpacity {
                 node_id: *node_id,
                 frame: *frame,
@@ -305,6 +348,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .ok_or(CoreError::PixelCanvasNotFound(*node_id))?;
             let previous = canvas.onion_skin;
             canvas.onion_skin = *enabled;
+            canvas.mark_full_dirty();
             UndoDelta::RestorePixelOnionSkin {
                 node_id: *node_id,
                 previous,
@@ -324,6 +368,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             let previous_settings = canvas.onion_skin_settings;
             canvas.onion_skin = *enabled;
             canvas.onion_skin_settings = validated;
+            canvas.mark_full_dirty();
             UndoDelta::RestorePixelOnionSkinSettings {
                 node_id: *node_id,
                 previous_enabled,

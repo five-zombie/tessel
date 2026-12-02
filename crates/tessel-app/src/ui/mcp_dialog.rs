@@ -63,6 +63,7 @@ pub struct McpDialogState {
     pub transport: McpTransportMode,
     pub reveal_token: bool,
     pub debounce_redraw: bool,
+    pub tool_modes: Vec<tessel_ai::ToolMode>,
     pub status_message: Option<String>,
 }
 
@@ -74,6 +75,7 @@ impl Default for McpDialogState {
             transport: McpTransportMode::default(),
             reveal_token: false,
             debounce_redraw: true,
+            tool_modes: Vec::new(),
             status_message: None,
         }
     }
@@ -324,6 +326,29 @@ pub fn show_mcp_dialog(
             .on_hover_text(
                 "Batches Live HTTP MCP scene mutations before syncing GPU buffers; screenshots and previews always flush immediately.",
             );
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Toolsets:")
+                        .size(11.0)
+                        .color(tokens::ON_SURFACE_VARIANT),
+                );
+                let all_selected = state.tool_modes.is_empty();
+                if ui.selectable_label(all_selected, "All").clicked() {
+                    state.tool_modes.clear();
+                }
+                for mode in tessel_ai::ToolMode::ALL {
+                    let active = state.tool_modes.contains(&mode);
+                    if ui.selectable_label(active, mode.as_str()).clicked() {
+                        if active {
+                            state.tool_modes.retain(|m| *m != mode);
+                        } else {
+                            state.tool_modes.push(mode);
+                        }
+                    }
+                }
+            });
 
             ui.add_space(6.0);
             ui.separator();
