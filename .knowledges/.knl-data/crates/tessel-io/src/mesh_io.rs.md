@@ -1,0 +1,27 @@
+# crates/tessel-io/src/mesh_io.rs
+
+- imports: 2 exact, 0 lazy (32 specifiers unresolved)
+- `export_obj_string` (function, line 18) calls 2 linked, 0 skipped
+- `export_obj_string_with_options` (function, line 26) calls 2 linked, 5 skipped (local-receiver 4, external-callee 1)
+- `export_stl_bytes` (function, line 55) calls 2 linked, 0 skipped
+- `export_stl_bytes_with_options` (function, line 63) calls 2 linked, 14 skipped (local-receiver 13, external-callee 1)
+- `import_obj_str` (function, line 107) calls 3 linked, 106 skipped (local-receiver 80, external-callee 26)
+- `import_glb_bytes` (function, line 240) calls 3 linked, 126 skipped (local-receiver 100, external-callee 26)
+- `GlbBoneTracks` (struct, line 436)
+- `decompose_positive_trs` (function, line 442) calls 0 linked, 26 skipped (local-receiver 25, external-callee 1)
+- `time_bucket` (function, line 488) calls 0 linked, 1 skipped (local-receiver 1)
+- `normalize_track` (function, line 492) calls 2 linked, 7 skipped (local-receiver 7)
+- `sample_vec3_track` (function, line 507) calls 0 linked, 14 skipped (local-receiver 9, external-callee 5)
+- `sample_quat_track` (function, line 530) calls 0 linked, 15 skipped (local-receiver 10, external-callee 5)
+- `sanitize_glb_bone_name` (function, line 553) calls 1 linked, 7 skipped (local-receiver 7)
+- `import_glb_rig_bytes` (function, line 571) calls 14 linked, 218 skipped (local-receiver 168, external-callee 50)
+- `import_mesh_from_path` (function, line 934) calls 2 linked, 23 skipped (local-receiver 15, external-callee 8)
+- `import_mesh_texture_from_path` (function, line 980) calls 0 linked, 22 skipped (external-callee 9, local-receiver 13)
+- `obj_and_stl_export_valid_triangle_counts` (function, line 1016) calls 4 linked, 6 skipped (local-receiver 6)
+- `obj_and_glb_export_import_roundtrip` (function, line 1038) calls 6 linked, 8 skipped (local-receiver 8)
+- `glb_roundtrip_preserves_weights_and_morphs` (function, line 1060) calls 4 linked, 30 skipped (local-receiver 29, external-callee 1)
+- `custom_png_texture_import_loads_rgba_dimensions` (function, line 1121) calls 1 linked, 10 skipped (local-receiver 8, external-callee 2)
+- `import_mesh_texture_supports_tga_tiff_and_exr` (function, line 1138) calls 2 linked, 18 skipped (local-receiver 15, external-callee 3)
+- `g3_glb_rig_roundtrip_preserves_skeleton_and_animations` (function, line 1168) calls 5 linked, 14 skipped (local-receiver 14)
+- `build_minimal_glb` (function, line 1205) calls 0 linked, 28 skipped (local-receiver 28)
+- `g3_glb_rig_import_handles_intermediate_wrapper_async_channels_and_singular_matrix` (function, line 1232) calls 3 linked, 32 skipped (local-receiver 26, external-callee 6)

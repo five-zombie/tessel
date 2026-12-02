@@ -1,0 +1,59 @@
+# crates/tessel-ai/src/headless.rs
+
+- imports: 2 exact, 0 lazy (13 specifiers unresolved)
+- `parse_opt_u32_clamped` (function, line 14) calls 0 linked, 9 skipped (local-receiver 6, external-callee 3)
+- `parse_opt_u32_strict` (function, line 33) calls 0 linked, 10 skipped (local-receiver 5, external-callee 5)
+- `parse_opt_bool_default` (function, line 56) calls 0 linked, 5 skipped (local-receiver 1, external-callee 4)
+- `parse_opt_bool_opt` (function, line 66) calls 0 linked, 6 skipped (local-receiver 1, external-callee 5)
+- `parse_image_format` (function, line 76) calls 1 linked, 7 skipped (local-receiver 3, external-callee 4)
+- `parse_quality` (function, line 90) calls 0 linked, 10 skipped (local-receiver 5, external-callee 5)
+- `parse_render_scale` (function, line 107) calls 0 linked, 12 skipped (local-receiver 7, external-callee 5)
+- `parse_chunk_size` (function, line 126) calls 0 linked, 8 skipped (local-receiver 3, external-callee 5)
+- `has_explicit_camera_override` (function, line 145) calls 0 linked, 5 skipped (local-receiver 5)
+- `ScreenshotArgs` (struct, line 164)
+- `ScreenshotArgs.scaled_dimensions` (method, line 185) calls 0 linked, 4 skipped (local-receiver 4)
+- `ScreenshotArgs.effective_draft_mode` (method, line 192) calls 0 linked, 1 skipped (local-receiver 1)
+- `ScreenshotArgs.prefers_live_framebuffer` (method, line 198)
+- `ScreenshotArgs.prefers_live_framebuffer_for_scene` (method, line 208) calls 1 linked, 0 skipped
+- `parse_screenshot_args` (function, line 219) calls 12 linked, 19 skipped (local-receiver 13, external-callee 6)
+- `pixel_camera_for_scene` (function, line 274) calls 1 linked, 1 skipped (local-receiver 1)
+- `resolve_screenshot_camera` (function, line 285) calls 3 linked, 12 skipped (local-receiver 10, external-callee 2)
+- `OffscreenCaptureSpec` (struct, line 321)
+- `render_and_capture_rgba_with_fallback` (function, line 330) calls 1 linked, 25 skipped (local-receiver 13, external-callee 12)
+- `EncodedPayloadSpec` (struct, line 414)
+- `finalize_encoded_mcp_content` (function, line 424) calls 0 linked, 8 skipped (local-receiver 5, external-callee 3)
+- `encode_live_framebuffer_mcp_content` (function, line 467) calls 3 linked, 26 skipped (local-receiver 24, external-callee 2)
+- `render_screenshot_mcp_content` (function, line 525) calls 1 linked, 0 skipped
+- `render_screenshot_mcp_content_with_store` (function, line 536) calls 1 linked, 0 skipped
+- `render_screenshot_mcp_content_with_options` (function, line 558) calls 5 linked, 11 skipped (local-receiver 10, external-callee 1)
+- `GridViewSpec` (struct, line 627)
+- `ScreenshotGridArgs` (struct, line 632)
+- `auto_frame_base_camera` (function, line 645) calls 1 linked, 22 skipped (local-receiver 21, external-callee 1)
+- `parse_screenshot_grid_args` (function, line 677) calls 11 linked, 34 skipped (local-receiver 28, external-callee 6)
+- `render_screenshot_grid_mcp_content` (function, line 758) calls 1 linked, 0 skipped
+- `render_screenshot_grid_mcp_content_cancellable` (function, line 785) calls 5 linked, 26 skipped (local-receiver 20, external-callee 6)
+- `sanitize_bookmark_stem` (function, line 886) calls 0 linked, 12 skipped (local-receiver 12)
+- `RenderBookmarkItem` (struct, line 904)
+- `RenderBookmarksArgs` (struct, line 911)
+- `parse_render_bookmarks_args` (function, line 929) calls 10 linked, 65 skipped (local-receiver 45, external-callee 20)
+- `render_bookmarks_mcp_content` (function, line 1071) calls 1 linked, 0 skipped
+- `render_bookmarks_mcp_content_cancellable` (function, line 1097) calls 3 linked, 33 skipped (local-receiver 23, external-callee 10)
+- `TurntableArgs` (struct, line 1207)
+- `parse_turntable_args` (function, line 1223) calls 8 linked, 24 skipped (local-receiver 16, external-callee 8)
+- `render_turntable_gif_with_renderer` (function, line 1278) calls 1 linked, 0 skipped
+- `render_turntable_gif_with_progress` (function, line 1289) calls 1 linked, 0 skipped
+- `render_turntable_gif_with_progress_cancellable` (function, line 1313) calls 1 linked, 57 skipped (local-receiver 43, external-callee 14)
+- `HeadlessRenderer.render_turntable_gif` (method, line 1463) calls 1 linked, 0 skipped
+- `HeadlessRenderer.render_screenshot_content` (method, line 1479) calls 1 linked, 0 skipped
+- `HeadlessRenderer.render_screenshot_grid_content` (method, line 1496) calls 1 linked, 0 skipped
+- `HeadlessRenderer.render_bookmarks_content` (method, line 1514) calls 1 linked, 0 skipped
+- `HeadlessRenderer` (struct, line 1535)
+- `HeadlessRenderer.new` (method, line 1542) calls 1 linked, 21 skipped (local-receiver 17, external-callee 4)
+- `HeadlessRenderer.render_png` (method, line 1582) calls 1 linked, 13 skipped (local-receiver 10, external-callee 3)
+- `apply_camera_overrides` (function, line 1619) calls 2 linked, 54 skipped (local-receiver 31, external-callee 23)
+- `screenshot_camera` (function, line 1700) calls 2 linked, 2 skipped (local-receiver 2)
+- `screenshot_camera_defaults_frame_small_subjects` (function, line 1712) calls 1 linked, 1 skipped (local-receiver 1)
+- `screenshot_camera_honors_and_clamps_args` (function, line 1719) calls 3 linked, 3 skipped (local-receiver 3)
+- `screenshot_camera_rejects_bad_input` (function, line 1751) calls 1 linked, 1 skipped (local-receiver 1)
+- `parse_turntable_args_clamps_and_blocks_traversal` (function, line 1768) calls 1 linked, 2 skipped (local-receiver 2)
+- `live_framebuffer_preserves_aspect_and_grid_honors_telephoto_and_bookmarks_prevalidate` (function, line 1793) calls 8 linked, 14 skipped (local-receiver 14)

@@ -1,0 +1,15 @@
+# crates/tessel-core/src/mesh/smart_material.rs
+
+- imports: 5 exact, 0 lazy (9 specifiers unresolved)
+- `SmartMaterialParams` (struct, line 13)
+- `SmartMaterialParams.from_base` (method, line 35) calls 2 linked, 9 skipped (local-receiver 9)
+- `SmartMaterialOutput` (struct, line 66)
+- `generate_smart_material_texture` (function, line 74) calls 6 linked, 32 skipped (local-receiver 23, external-callee 6, ambiguous-callee 3)
+- `to_rgb_f32` (function, line 152) calls 0 linked, 3 skipped (local-receiver 3)
+- `lerp_rgb` (function, line 160)
+- `float_to_u8` (function, line 168) calls 0 linked, 2 skipped (local-receiver 2)
+- `avg_channel` (function, line 182) calls 0 linked, 4 skipped (local-receiver 4)
+- `smart_material_deterministic_and_valid_dimensions` (function, line 194) calls 6 linked, 3 skipped (local-receiver 3)
+- `smart_material_applies_edge_wear_on_convex_ridge` (function, line 210) calls 10 linked, 3 skipped (local-receiver 3)
+- `smart_material_applies_cavity_dirt_in_concave_corner` (function, line 250) calls 10 linked, 3 skipped (local-receiver 3)
+- `smart_material_clamps_out_of_range_uvs_and_sculpted_mesh_succeeds` (function, line 290) calls 5 linked, 2 skipped (local-receiver 2)

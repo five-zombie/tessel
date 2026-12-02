@@ -886,6 +886,7 @@ pub fn show_procedural_mesh_section(
                     name: format!("Tube {}", st.curve_preset.label()),
                     points: st.curve_preset.points(),
                     radius: st.curve_radius,
+                    radii: None,
                     flatness: st.curve_flatness,
                     material: mat,
                 },

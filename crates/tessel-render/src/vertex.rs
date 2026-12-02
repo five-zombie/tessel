@@ -24,7 +24,7 @@ pub(crate) fn srgb_rgb_to_linear(rgb: [f32; 3], fallback: [f32; 3]) -> [f32; 3] 
     ]
 }
 
-/// GPU vertex layout for static 3D Voxel & Low-Poly geometry (72 bytes, Right-Handed Y-Up).
+/// GPU vertex layout for static 3D Voxel & Low-Poly geometry (88 bytes, Right-Handed Y-Up).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct StudioVertex3D {
@@ -38,6 +38,8 @@ pub struct StudioVertex3D {
     /// Dedicated 2D mesh surface UV used for normal, AO, Face SDF, and hatching maps
     /// even when base color comes from the 256x1 palette (`texture == None`).
     pub surface_uv: [f32; 2],
+    /// Per-vertex RGBA color multiplier (`COLOR_0` gradient / vertex color blending, default `[1, 1, 1, 1]`).
+    pub vertex_color: [f32; 4],
 }
 
 /// Shared per-frame camera & lighting uniform matching 3D WGSL shaders.
@@ -50,7 +52,7 @@ pub struct CameraUniform {
     pub light_dir: [f32; 4],
 }
 
-/// Per-mesh PBR & NPR material uniform (80 bytes) matching `mesh_3d.wgsl`.
+/// Per-mesh PBR & NPR material uniform (96 bytes) matching `mesh_3d.wgsl` and `glass_3d.wgsl`.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct MaterialUniform {
@@ -64,6 +66,8 @@ pub struct MaterialUniform {
     pub face_sdf_light: [f32; 4],
     /// `[emissive_intensity, use_palette_mat_lut (1.0/0.0), transmission, ior]`
     pub hdr_flags: [f32; 4],
+    /// Per-node `[tint_r, tint_g, tint_b, roughness_offset]` (`C3b`).
+    pub node_override: [f32; 4],
 }
 
 impl Default for MaterialUniform {
@@ -74,6 +78,7 @@ impl Default for MaterialUniform {
             npr_slots: [0.0, 0.0, 0.0, 1.0],
             face_sdf_light: [0.0, 0.0, 1.0, 0.0],
             hdr_flags: [1.0, 1.0, 0.0, 1.5],
+            node_override: [1.0, 1.0, 1.0, 0.0],
         }
     }
 }

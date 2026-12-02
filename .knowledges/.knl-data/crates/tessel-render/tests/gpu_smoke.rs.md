@@ -1,0 +1,16 @@
+# crates/tessel-render/tests/gpu_smoke.rs
+
+- imports: 0 exact, 0 lazy (21 specifiers unresolved)
+- `request_test_device` (function, line 13) calls 0 linked, 19 skipped (local-receiver 17, external-callee 2)
+- `smoke_nonfiltering_sampler_3d_pipelines_and_readback` (function, line 49) calls 11 linked, 29 skipped (local-receiver 23, external-callee 6)
+- `smoke_nonfiltering_sampler_pixel_2d_pipeline_and_readback` (function, line 166) calls 9 linked, 24 skipped (local-receiver 20, external-callee 4)
+- `smoke_4x_msaa_and_npr_slots_pipeline_and_readback` (function, line 230) calls 15 linked, 25 skipped (local-receiver 17, external-callee 8)
+- `smoke_h1_hdr_aces_fog_palette_lut_and_minimized_resize` (function, line 321) calls 11 linked, 23 skipped (local-receiver 19, external-callee 4)
+- `smoke_h2_dual_kawase_bloom_glow_and_npr_bypass` (function, line 400) calls 11 linked, 40 skipped (local-receiver 30, external-callee 10)
+- `smoke_h3_glass_refraction_split_voxel_and_4x_msaa` (function, line 504) calls 17 linked, 43 skipped (local-receiver 33, external-callee 10)
+- `smoke_q1_large_scene_distance_grid_and_shadow` (function, line 625) calls 6 linked, 22 skipped (local-receiver 18, external-callee 4)
+- `smoke_s3_dynamic_environment_lighting_grid_and_sumie` (function, line 681) calls 11 linked, 38 skipped (local-receiver 30, external-callee 8)
+- `smoke_b3_draft_mode_grid_and_encoded_formats` (function, line 789) calls 5 linked, 46 skipped (local-receiver 37, external-callee 9)
+- `smoke_a2_pixel_dirty_rect_partial_upload_matches_full_render` (function, line 938) calls 10 linked, 56 skipped (local-receiver 46, external-callee 10)
+- `smoke_a3_draft_mode_chunk_rebuild_shadow_and_viewport_caching` (function, line 1080) calls 9 linked, 63 skipped (local-receiver 53, external-callee 10)
+- `b1_c2a_c3b_background_soft_shadows_and_node_overrides_gpu_smoke` (function, line 1328) calls 10 linked, 43 skipped (local-receiver 34, external-callee 9)

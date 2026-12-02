@@ -281,11 +281,17 @@ fn default_env_true() -> bool {
 fn default_env_background_color() -> [f32; 3] {
     [0.0431, 0.0549, 0.0784]
 }
+fn default_env_background_secondary_color() -> [f32; 3] {
+    [0.09, 0.12, 0.18]
+}
 fn default_env_sky_horizon_color() -> [f32; 3] {
     [0.05, 0.08, 0.13]
 }
 fn default_env_sky_zenith_color() -> [f32; 3] {
     [0.45, 0.60, 0.85]
+}
+fn default_env_sky_sun_glow() -> f32 {
+    0.35
 }
 fn default_env_grid_spacing() -> f32 {
     1.0
@@ -302,17 +308,62 @@ fn default_env_ground_shadow_opacity() -> f32 {
 fn default_env_pedestal_color() -> [f32; 3] {
     [0.065, 0.075, 0.095]
 }
+fn default_env_shadow_softness() -> f32 {
+    1.0
+}
+fn default_env_shadow_bias() -> f32 {
+    0.0005
+}
+fn default_env_shadow_normal_bias() -> f32 {
+    1.0
+}
 
-/// Viewport environment, sky reflection, ground reference grid, and studio ground shadow settings (`S3`).
+/// Viewport background rendering mode (`B1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewportBackgroundMode {
+    #[default]
+    Solid,
+    Gradient,
+    Checkerboard,
+    Sky,
+}
+
+/// Time-of-day procedural sky preset for `ViewportBackgroundMode::Sky` (`B1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkyPreset {
+    Morning,
+    #[default]
+    Daylight,
+    Afternoon,
+    Sunset,
+    Night,
+    Custom,
+}
+
+/// Viewport environment, sky background & reflection, ground reference grid, and shadow settings (`S3`, `B1`, `C2a`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct EnvironmentSettings {
-    /// Viewport background color in sRGB `[r, g, b]` (`0.0..=1.0`, default Dark Studio `#0B0E14`).
+    /// Viewport background mode (`Solid`, `Gradient`, `Checkerboard`, `Sky`; default `Solid`).
+    #[serde(default)]
+    pub background_mode: ViewportBackgroundMode,
+    /// Viewport primary background color in sRGB `[r, g, b]` (`0.0..=1.0`, default Dark Studio `#0B0E14`).
     #[serde(default = "default_env_background_color")]
     pub background_color: [f32; 3],
-    /// Sky reflection horizon RGB for glass/dielectric Fresnel (`0.0..=1.0`).
+    /// Secondary background color in sRGB `[r, g, b]` (`0.0..=1.0`) for `Gradient` (top) and `Checkerboard` (alt).
+    #[serde(default = "default_env_background_secondary_color")]
+    pub background_secondary_color: [f32; 3],
+    /// Time-of-day sky preset used when `background_mode == Sky`.
+    #[serde(default)]
+    pub sky_preset: SkyPreset,
+    /// Procedural sky sun disc & atmospheric glow intensity (`0.0..=2.0`, default `0.35`).
+    #[serde(default = "default_env_sky_sun_glow")]
+    pub sky_sun_glow: f32,
+    /// Sky reflection & procedural sky horizon RGB (`0.0..=1.0`).
     #[serde(default = "default_env_sky_horizon_color")]
     pub sky_horizon_color: [f32; 3],
-    /// Sky reflection zenith RGB for glass/dielectric Fresnel (`0.0..=1.0`).
+    /// Sky reflection & procedural sky zenith RGB (`0.0..=1.0`).
     #[serde(default = "default_env_sky_zenith_color")]
     pub sky_zenith_color: [f32; 3],
     /// Whether the 3D ground reference grid is drawn in edit view.
@@ -336,6 +387,15 @@ pub struct EnvironmentSettings {
     /// Studio ground pedestal pool RGB color (`0.0..=1.0`).
     #[serde(default = "default_env_pedestal_color")]
     pub pedestal_color: [f32; 3],
+    /// Directional shadow PCF/Poisson penumbra softness radius (`0.0..=4.0`, default `1.0`).
+    #[serde(default = "default_env_shadow_softness")]
+    pub shadow_softness: f32,
+    /// Additional directional shadow depth bias (`0.0..=0.02`, default `0.0005`).
+    #[serde(default = "default_env_shadow_bias")]
+    pub shadow_bias: f32,
+    /// Normal-offset shadow bias scale multiplier (`0.0..=4.0`, default `1.0`).
+    #[serde(default = "default_env_shadow_normal_bias")]
+    pub shadow_normal_bias: f32,
 }
 
 impl Default for EnvironmentSettings {
@@ -348,7 +408,11 @@ impl EnvironmentSettings {
     /// Dark Studio preset (`#0B0E14`, default Tessel look).
     pub fn dark_studio() -> Self {
         Self {
+            background_mode: ViewportBackgroundMode::Solid,
             background_color: default_env_background_color(),
+            background_secondary_color: default_env_background_secondary_color(),
+            sky_preset: SkyPreset::Daylight,
+            sky_sun_glow: default_env_sky_sun_glow(),
             sky_horizon_color: default_env_sky_horizon_color(),
             sky_zenith_color: default_env_sky_zenith_color(),
             show_grid: true,
@@ -358,13 +422,20 @@ impl EnvironmentSettings {
             show_ground_shadow: true,
             ground_shadow_opacity: default_env_ground_shadow_opacity(),
             pedestal_color: default_env_pedestal_color(),
+            shadow_softness: default_env_shadow_softness(),
+            shadow_bias: default_env_shadow_bias(),
+            shadow_normal_bias: default_env_shadow_normal_bias(),
         }
     }
 
     /// Neutral Gray studio look-dev preset (`#3D4045`).
     pub fn neutral_gray() -> Self {
         Self {
+            background_mode: ViewportBackgroundMode::Solid,
             background_color: [0.24, 0.25, 0.27],
+            background_secondary_color: [0.34, 0.36, 0.40],
+            sky_preset: SkyPreset::Daylight,
+            sky_sun_glow: default_env_sky_sun_glow(),
             sky_horizon_color: [0.20, 0.21, 0.23],
             sky_zenith_color: [0.55, 0.58, 0.62],
             show_grid: true,
@@ -374,13 +445,20 @@ impl EnvironmentSettings {
             show_ground_shadow: true,
             ground_shadow_opacity: 0.72,
             pedestal_color: [0.12, 0.13, 0.14],
+            shadow_softness: default_env_shadow_softness(),
+            shadow_bias: default_env_shadow_bias(),
+            shadow_normal_bias: default_env_shadow_normal_bias(),
         }
     }
 
     /// Warm Washi Paper preset (`#EDE6D6`, ideal for Sumi-e / NPR ink preview).
     pub fn washi_paper() -> Self {
         Self {
+            background_mode: ViewportBackgroundMode::Solid,
             background_color: [0.93, 0.90, 0.84],
+            background_secondary_color: [0.85, 0.81, 0.73],
+            sky_preset: SkyPreset::Daylight,
+            sky_sun_glow: default_env_sky_sun_glow(),
             sky_horizon_color: [0.82, 0.78, 0.70],
             sky_zenith_color: [0.96, 0.94, 0.89],
             show_grid: true,
@@ -390,12 +468,63 @@ impl EnvironmentSettings {
             show_ground_shadow: true,
             ground_shadow_opacity: 0.55,
             pedestal_color: [0.76, 0.72, 0.65],
+            shadow_softness: default_env_shadow_softness(),
+            shadow_bias: default_env_shadow_bias(),
+            shadow_normal_bias: default_env_shadow_normal_bias(),
+        }
+    }
+
+    /// Builds an `EnvironmentSettings` configured with `ViewportBackgroundMode::Sky` and the
+    /// requested time-of-day [`SkyPreset`] palette (`B1`).
+    pub fn from_sky_preset(preset: SkyPreset) -> Self {
+        let mut env = Self::dark_studio();
+        env.apply_sky_preset(preset);
+        env
+    }
+
+    /// Applies a [`SkyPreset`] to this environment, updating `background_mode`, `sky_preset`,
+    /// `sky_horizon_color`, `sky_zenith_color`, and `sky_sun_glow` (preserving custom colors for `Custom`).
+    pub fn apply_sky_preset(&mut self, preset: SkyPreset) {
+        self.background_mode = ViewportBackgroundMode::Sky;
+        self.sky_preset = preset;
+        match preset {
+            SkyPreset::Morning => {
+                self.sky_horizon_color = [0.95, 0.76, 0.60];
+                self.sky_zenith_color = [0.36, 0.58, 0.86];
+                self.sky_sun_glow = 0.55;
+            }
+            SkyPreset::Daylight => {
+                self.sky_horizon_color = [0.72, 0.85, 0.96];
+                self.sky_zenith_color = [0.22, 0.48, 0.86];
+                self.sky_sun_glow = 0.35;
+            }
+            SkyPreset::Afternoon => {
+                self.sky_horizon_color = [0.94, 0.80, 0.58];
+                self.sky_zenith_color = [0.28, 0.50, 0.78];
+                self.sky_sun_glow = 0.50;
+            }
+            SkyPreset::Sunset => {
+                self.sky_horizon_color = [0.95, 0.44, 0.24];
+                self.sky_zenith_color = [0.16, 0.18, 0.42];
+                self.sky_sun_glow = 0.85;
+            }
+            SkyPreset::Night => {
+                self.sky_horizon_color = [0.06, 0.09, 0.18];
+                self.sky_zenith_color = [0.015, 0.025, 0.07];
+                self.sky_sun_glow = 0.12;
+            }
+            SkyPreset::Custom => {}
         }
     }
 
     /// Validates finite values and clamps all fields to safe rendering bounds.
     pub fn validated(self) -> Result<Self, crate::error::CoreError> {
         if self.background_color.iter().any(|c| !c.is_finite())
+            || self
+                .background_secondary_color
+                .iter()
+                .any(|c| !c.is_finite())
+            || !self.sky_sun_glow.is_finite()
             || self.sky_horizon_color.iter().any(|c| !c.is_finite())
             || self.sky_zenith_color.iter().any(|c| !c.is_finite())
             || !self.grid_spacing.is_finite()
@@ -403,6 +532,9 @@ impl EnvironmentSettings {
             || self.grid_color.iter().any(|c| !c.is_finite())
             || !self.ground_shadow_opacity.is_finite()
             || self.pedestal_color.iter().any(|c| !c.is_finite())
+            || !self.shadow_softness.is_finite()
+            || !self.shadow_bias.is_finite()
+            || !self.shadow_normal_bias.is_finite()
         {
             return Err(crate::error::CoreError::OutOfBounds);
         }
@@ -414,7 +546,11 @@ impl EnvironmentSettings {
             ]
         };
         Ok(Self {
+            background_mode: self.background_mode,
             background_color: clamp_rgb(self.background_color),
+            background_secondary_color: clamp_rgb(self.background_secondary_color),
+            sky_preset: self.sky_preset,
+            sky_sun_glow: self.sky_sun_glow.clamp(0.0, 2.0),
             sky_horizon_color: clamp_rgb(self.sky_horizon_color),
             sky_zenith_color: clamp_rgb(self.sky_zenith_color),
             show_grid: self.show_grid,
@@ -424,6 +560,9 @@ impl EnvironmentSettings {
             show_ground_shadow: self.show_ground_shadow,
             ground_shadow_opacity: self.ground_shadow_opacity.clamp(0.0, 1.0),
             pedestal_color: clamp_rgb(self.pedestal_color),
+            shadow_softness: self.shadow_softness.clamp(0.0, 4.0),
+            shadow_bias: self.shadow_bias.clamp(0.0, 0.02),
+            shadow_normal_bias: self.shadow_normal_bias.clamp(0.0, 4.0),
         })
     }
 }
@@ -519,6 +658,55 @@ pub enum ViewportShadingMode {
     LuminanceValueCheck,
 }
 
+fn default_tint_white() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+
+/// Per-node visual tint and roughness offset applied at render time without duplicating palette slots (`C3b`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NodeMaterialOverride {
+    /// Linear/sRGB RGB color multiplier (`0.0..=2.0`, default `[1.0, 1.0, 1.0]`).
+    #[serde(default = "default_tint_white")]
+    pub color_tint: [f32; 3],
+    /// Additive roughness offset (`-1.0..=1.0`, default `0.0`).
+    #[serde(default)]
+    pub roughness_offset: f32,
+}
+
+impl Default for NodeMaterialOverride {
+    fn default() -> Self {
+        Self {
+            color_tint: default_tint_white(),
+            roughness_offset: 0.0,
+        }
+    }
+}
+
+impl NodeMaterialOverride {
+    /// Validates finite values and clamps tint/roughness to safe bounds.
+    pub fn validated(self) -> Result<Self, crate::error::CoreError> {
+        if self.color_tint.iter().any(|c| !c.is_finite()) || !self.roughness_offset.is_finite() {
+            return Err(crate::error::CoreError::OutOfBounds);
+        }
+        Ok(Self {
+            color_tint: [
+                self.color_tint[0].clamp(0.0, 2.0),
+                self.color_tint[1].clamp(0.0, 2.0),
+                self.color_tint[2].clamp(0.0, 2.0),
+            ],
+            roughness_offset: self.roughness_offset.clamp(-1.0, 1.0),
+        })
+    }
+
+    /// Returns `true` when this override has no visual effect.
+    pub fn is_identity(&self) -> bool {
+        (self.color_tint[0] - 1.0).abs() <= 1e-5
+            && (self.color_tint[1] - 1.0).abs() <= 1e-5
+            && (self.color_tint[2] - 1.0).abs() <= 1e-5
+            && self.roughness_offset.abs() <= 1e-5
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SceneNode {
     pub id: NodeId,
@@ -528,6 +716,34 @@ pub struct SceneNode {
     #[serde(default)]
     pub parent: Option<NodeId>,
     pub transform: Transform,
+}
+
+/// Self-contained reusable scene node entry stored inside a local prefab library file (`D3a`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrefabSubtreeNode {
+    pub local_id: u64,
+    pub name: String,
+    pub kind: NodeKind,
+    #[serde(default = "default_env_true")]
+    pub visible: bool,
+    #[serde(default)]
+    pub parent_local_id: Option<u64>,
+    #[serde(default)]
+    pub transform: Transform,
+    #[serde(default)]
+    pub lowpoly_mesh: Option<LowPolyMesh>,
+    #[serde(default)]
+    pub voxel_volume: Option<VoxelVolume>,
+    #[serde(default)]
+    pub pixel_canvas: Option<PixelCanvas>,
+    #[serde(default)]
+    pub material_override: Option<NodeMaterialOverride>,
+    #[serde(default)]
+    pub extras: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub collision_hull: Option<crate::mesh::CollisionHull>,
+    #[serde(default)]
+    pub mesh_instances: Option<Vec<Transform>>,
 }
 
 /// Maximum character length allowed for a `SceneNode` name.
@@ -605,6 +821,8 @@ pub struct SceneState {
     pub collision_hulls: BTreeMap<NodeId, crate::mesh::CollisionHull>,
     #[serde(default)]
     pub mesh_instances: BTreeMap<NodeId, Vec<Transform>>,
+    #[serde(default)]
+    pub node_material_overrides: BTreeMap<NodeId, NodeMaterialOverride>,
     #[serde(default)]
     pub npr_look: NprLookParams,
     #[serde(default)]
@@ -721,6 +939,7 @@ impl SceneState {
             node_extras: BTreeMap::new(),
             collision_hulls: BTreeMap::new(),
             mesh_instances: BTreeMap::new(),
+            node_material_overrides: BTreeMap::new(),
             npr_look: NprLookParams::default(),
             post_process: PostProcessSettings::default(),
             sumie: SumieSettings::default(),
@@ -1212,5 +1431,36 @@ mod tests {
 
         // Group world bounds equals union of its descendants.
         assert_eq!(state.node_world_bounds(root_id), Some((wmin, wmax)));
+    }
+
+    #[test]
+    fn environment_b1_c2a_sky_presets_and_validation() {
+        let def = EnvironmentSettings::default();
+        assert_eq!(def.background_mode, ViewportBackgroundMode::Solid);
+        assert_eq!(def.sky_preset, SkyPreset::Daylight);
+        assert!((def.shadow_softness - 1.0).abs() < 1e-6);
+        assert!((def.shadow_bias - 0.0005).abs() < 1e-6);
+        assert!((def.shadow_normal_bias - 1.0).abs() < 1e-6);
+
+        for preset in [
+            SkyPreset::Morning,
+            SkyPreset::Daylight,
+            SkyPreset::Afternoon,
+            SkyPreset::Sunset,
+            SkyPreset::Night,
+            SkyPreset::Custom,
+        ] {
+            let env = EnvironmentSettings::from_sky_preset(preset)
+                .validated()
+                .unwrap();
+            assert_eq!(env.background_mode, ViewportBackgroundMode::Sky);
+            assert_eq!(env.sky_preset, preset);
+        }
+
+        let bad = EnvironmentSettings {
+            shadow_softness: f32::NAN,
+            ..Default::default()
+        };
+        assert!(bad.validated().is_err());
     }
 }

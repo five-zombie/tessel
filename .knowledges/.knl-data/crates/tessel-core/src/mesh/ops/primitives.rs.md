@@ -1,0 +1,29 @@
+# crates/tessel-core/src/mesh/ops/primitives.rs
+
+- imports: 3 exact, 0 lazy (8 specifiers unresolved)
+- `TerrainParams` (struct, line 18)
+- `create_terrain_mesh` (function, line 37) calls 1 linked, 43 skipped (local-receiver 35, external-callee 8)
+- `terrain_hash_2d` (function, line 161) calls 0 linked, 4 skipped (local-receiver 4)
+- `terrain_value_noise_2d` (function, line 170) calls 4 linked, 6 skipped (local-receiver 6)
+- `terrain_fbm_2d` (function, line 188) calls 1 linked, 2 skipped (local-receiver 2)
+- `apply_primitive_anchor` (function, line 208) calls 0 linked, 3 skipped (local-receiver 3)
+- `create_primitive` (function, line 226) calls 5 linked, 22 skipped (local-receiver 16, external-callee 6)
+- `create_cylinder` (function, line 315) calls 3 linked, 26 skipped (local-receiver 21, external-callee 5)
+- `create_cone` (function, line 370) calls 2 linked, 23 skipped (local-receiver 18, external-callee 5)
+- `create_uv_sphere` (function, line 411) calls 3 linked, 26 skipped (local-receiver 20, external-callee 6)
+- `create_torus` (function, line 480) calls 1 linked, 19 skipped (local-receiver 15, external-callee 4)
+- `create_capsule` (function, line 534) calls 3 linked, 34 skipped (local-receiver 27, external-callee 7)
+- `create_curve_tube` (function, line 622) calls 1 linked, 0 skipped
+- `create_curve_tube_with_radii` (function, line 633) calls 3 linked, 79 skipped (local-receiver 73, external-callee 6)
+- `create_sweep_mesh` (function, line 758) calls 3 linked, 80 skipped (local-receiver 75, external-callee 5)
+- `create_lathe_mesh` (function, line 901) calls 5 linked, 54 skipped (local-receiver 44, external-callee 10)
+- `Ring` (enum, line 932)
+- `create_extruded_polygon` (function, line 1024) calls 5 linked, 38 skipped (local-receiver 29, external-callee 9)
+- `cross_2d` (function, line 1107)
+- `point_in_ccw_triangle_2d` (function, line 1111) calls 3 linked, 0 skipped
+- `segments_properly_intersect_2d` (function, line 1121) calls 4 linked, 0 skipped
+- `polygon_is_self_intersecting_2d` (function, line 1136) calls 1 linked, 8 skipped (local-receiver 8)
+- `ear_clip_ccw` (function, line 1169) calls 4 linked, 28 skipped (local-receiver 27, external-callee 1)
+- `create_loft_mesh` (function, line 1256) calls 3 linked, 47 skipped (local-receiver 41, external-callee 6)
+- `voxel_to_lowpoly` (function, line 1340) calls 2 linked, 25 skipped (external-callee 6, local-receiver 19)
+- `create_raw_mesh` (function, line 1395) calls 0 linked, 32 skipped (local-receiver 23, external-callee 9)

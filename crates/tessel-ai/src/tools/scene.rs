@@ -64,6 +64,41 @@ pub(super) fn scene_tools() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "palette_remap",
+            "description": "Remap all voxel, low-poly face, and pixel references from one palette index to another across the entire scene (undoable). Optionally removes the source slot.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "from": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "to": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "remove_source": { "type": "boolean", "description": "Remove the 'from' palette slot after remapping (default false)" }
+                },
+                "required": ["from", "to"]
+            }
+        }),
+        json!({
+            "name": "palette_prune",
+            "description": "Remove all unused palette slots that are not referenced by any voxel, low-poly face, pixel canvas, or active_color (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "scene_set_node_tint",
+            "description": "Set or clear per-node color_tint [r,g,b] (0.0..=2.0) and roughness_offset (-1.0..=1.0) without duplicating palette slots (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "node_name": { "type": "string", "description": "Exact name or unique glob pattern of the target node" },
+                    "color_tint": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 2.0 }, "minItems": 3, "maxItems": 3 },
+                    "roughness_offset": { "type": "number", "minimum": -1.0, "maximum": 1.0 },
+                    "reset": { "type": "boolean", "description": "Clear per-node tint and roughness offset back to identity" }
+                }
+            }
+        }),
+        json!({
             "name": "scene_delete_node",
             "description": "Delete a scene node by node_id or node_name (supports * / ? glob for bulk atomic deletion; Undo/Redo supported). Pass recursive=true to also delete all descendants atomically.",
             "inputSchema": {
@@ -264,6 +299,9 @@ pub(super) fn scene_tools() -> Vec<Value> {
                     "show_ground_shadow": { "type": "boolean" },
                     "ground_shadow_opacity": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
                     "pedestal_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3 },
+                    "shadow_softness": { "type": "number", "minimum": 0.0, "maximum": 4.0, "description": "Directional shadow PCF/Poisson penumbra softness radius (0.0=crisp, 1.0=default, up to 4.0=soft)" },
+                    "shadow_bias": { "type": "number", "minimum": 0.0, "maximum": 0.02, "description": "Additional directional shadow depth bias to prevent shadow acne (default 0.0005)" },
+                    "shadow_normal_bias": { "type": "number", "minimum": 0.0, "maximum": 4.0, "description": "Normal-offset shadow bias multiplier to prevent peter-panning (default 1.0)" },
                     "reset": { "type": "boolean", "description": "Reset all environment settings to Dark Studio defaults before applying overrides" }
                 }
             }

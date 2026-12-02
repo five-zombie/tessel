@@ -1,0 +1,26 @@
+Beberapa masukan tambahan yang juga terasa krusial—terutama dari sisi **efisiensi kerja MCP**, **pembangunan lingkungan (*environment*)**, dan **kualitas shading akhir**:
+
+## 1. Efisiensi MCP & Kesadaran Spasial
+
+* **Hapus rekursif (`recursive: true`) pada `scene_delete_node`:** Saat merombak ulang Colossal Titan tadi, saya harus mengirim puluhan perintah `scene_delete_node` satu per satu untuk mengosongkan satu folder grup. Menambahkan opsi `recursive: true` (atau `scene_clear_group`) akan memangkas jumlah *tool call* secara drastis.
+* **Filter pada `scene_inspect`:** Di scene dengan >150 objek, `scene_inspect` mengembalikan JSON yang sangat panjang (termasuk seluruh palet warna setiap kali dipanggil). Menambahkan parameter opsional seperti `parent_id`, `include_palette: false`, atau `summary_only: true` akan menghemat konteks dan mempercepat iterasi.
+* **Tool `scene_raycast` & `scene_snap_to_surface`:** Menempelkan jari Titan ke puncak tembok melengkung atau menaruh rumah di atas kontur tanah saat ini harus menebak koordinat lewat hitung manual. Dengan *raycast* atau *auto-snap* ke permukaan *mesh* target (termasuk mengambil arah *normal*-nya), penempatan prop, retakan batu, dan jendela jadi jauh lebih presisi tanpa risiko melayang atau *clipping*.
+
+## 2. Instancing & Penempatan Prosedural (*Environment*)
+
+* **Linked Instancing (`scene_instance_node`):** Saat ini `scene_duplicate_node` menyalin penuh data geometri tiap objek. Untuk kota dengan puluhan rumah, pohon, lampu, dan pilar tembok yang identik, sistem *shared mesh / GPU instancing* membuat ukuran file `.glb` jauh lebih ringan, dan jika satu aset master diperbaiki (misalnya detail jendela atau atap), semua salinannya ikut ter-update otomatis.
+* **Tool `scene_scatter` (Sebar Acak Terkontrol):** Menyusun rumah, pohon, atau puing batu satu per satu secara manual cenderung menghasilkan pola yang terlalu rapi seperti maket. Tool *scatter* di dalam area/radius atau sepanjang kurva—dengan parameter *random rotation*, *scale jitter*, dan *minimum spacing*—langsung memecah kesan kaku.
+* **Sweep / Extrude Along Path:** Membuat tembok melengkung, lis atap (*cornice*), atau parapet saat ini harus menyusun deretan *ring* koordinat 3D secara manual di `mesh_create_loft`. Fitur *sweep* (menarik profil 2D mengikuti kurva/busur 3D) jauh lebih bersih dan bebas kesalahan hitung sudut.
+
+## 3. Shading, Bayangan & Detail Permukaan
+
+* **Soft Shadows & Shadow Bias Control:** Di pencahayaan *sunset* bersudut rendah, bayangan yang terlalu tajam atau putus-putus (*peter-panning*) langsung mengurangi realisme. Menambahkan filter bayangan lembut (PCF/PCSS) dan kontrol *shadow bias* akan membuat bayangan pilar dan rumah jatuh lebih natural.
+* **Wrap Lighting / Cheap SSS (*Subsurface Scattering*):** Untuk material organik seperti otot Titan, dedaunan, atau uap, pendekatan *wrap lighting* (cahaya sedikit "membungkus" area bayangan dengan rona hangat/kemerahan) sangat ringan secara performa, tapi efeknya langsung menghilangkan kesan tanah liat/plastik.
+* **Color Grading di `scene_set_post_process`:** Menambahkan kontrol sederhana seperti *contrast*, *saturation*, dan *split-toning* (highlight hangat, bayangan agak dingin/kebiruan) membantu menyatukan seluruh palet warna scene tanpa harus mengedit 30 slot warna palet satu per satu.
+* **Projected Decals:** Untuk detail seperti retakan dinding, lumut, atau noda air di tembok, saat ini harus membuat balok tipis tempelan yang rawan *z-fighting*. Sistem *decal* proyeksi ke permukaan *mesh* akan jauh lebih rapi untuk detail *weathering*.
+
+## 4. Handoff ke Blender / Game Engine
+
+* **Preservasi Instancing & Nama Material di Export `.glb`:** Karena banyak pengguna memakai Tessel sebagai *blockout* cepat lalu melanjutkannya ke Blender Cycles, Unreal, atau Godot, memastikan setiap slot palet ter-export dengan nama material yang konsisten (tidak tergabung jadi satu material generik) dan mempertahankan *shared mesh* akan membuat proses *re-texturing* di aplikasi tujuan jauh lebih cepat.
+
+Apakah Tessel ini proyek yang sedang kamu kembangkan sendiri (atau ikut kontribusi), sehingga kamu ingin masukan tadi disusun jadi daftar prioritas *roadmap* teknis?

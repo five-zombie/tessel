@@ -1,0 +1,17 @@
+# crates/tessel-core/src/mesh/uv_seam.rs
+
+- imports: 3 exact, 0 lazy (7 specifiers unresolved)
+- `TexelDensityReport` (struct, line 10)
+- `canonical_edge` (function, line 17)
+- `face_normal` (function, line 25) calls 0 linked, 7 skipped (local-receiver 7)
+- `collect_uv_islands` (function, line 46) calls 2 linked, 40 skipped (local-receiver 34, external-callee 6)
+- `EdgeFaceMap` (type, line 53)
+- `ensure_face_uvs` (function, line 135) calls 2 linked, 11 skipped (local-receiver 11)
+- `face_area_3d` (function, line 152) calls 0 linked, 7 skipped (local-receiver 7)
+- `face_area_uv` (function, line 173) calls 0 linked, 6 skipped (local-receiver 3, external-callee 3)
+- `pack_islands_into_unit_square` (function, line 190) calls 0 linked, 37 skipped (local-receiver 31, external-callee 6)
+- `IslandBox` (struct, line 200)
+- `unwrap_with_uv_seams` (function, line 281) calls 4 linked, 19 skipped (local-receiver 19)
+- `normalize_texel_density` (function, line 316) calls 5 linked, 16 skipped (local-receiver 14, external-callee 2)
+- `normalize_texel_density_equalizes_mismatched_uv_islands` (function, line 404) calls 5 linked, 2 skipped (local-receiver 2)
+- `unwrap_with_uv_seams_splits_mesh_into_requested_islands` (function, line 426) calls 3 linked, 4 skipped (local-receiver 4)

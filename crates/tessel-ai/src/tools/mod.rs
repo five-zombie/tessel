@@ -206,9 +206,9 @@ mod tests {
     use crate::translator::execute_tool_call;
 
     #[test]
-    fn tool_definitions_has_193_unique_tools() {
+    fn tool_definitions_has_201_unique_tools() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 193);
+        assert_eq!(defs.len(), 201);
         let names: HashSet<&str> = defs
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))

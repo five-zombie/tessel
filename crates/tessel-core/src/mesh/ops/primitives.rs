@@ -625,6 +625,18 @@ pub fn create_curve_tube(
     flatness: f32,
     material: PaletteIndex,
 ) -> Result<LowPolyMesh, CoreError> {
+    create_curve_tube_with_radii(points, radius, None, flatness, material)
+}
+
+/// Generates a tapered or uniform curved tube mesh along 3D control `points`, supporting
+/// optional per-point `radii` (same length as `points`) smoothed alongside Chaikin control points (`D1a`).
+pub fn create_curve_tube_with_radii(
+    points: &[Vec3],
+    radius: f32,
+    radii: Option<&[f32]>,
+    flatness: f32,
+    material: PaletteIndex,
+) -> Result<LowPolyMesh, CoreError> {
     if points.len() < 2
         || points.len() > 128
         || !radius.is_finite()
@@ -634,24 +646,37 @@ pub fn create_curve_tube(
     {
         return Err(CoreError::OutOfBounds);
     }
+    let base_radii: Vec<f32> = match radii {
+        Some(rs) => {
+            if rs.len() != points.len() || rs.iter().any(|r| !r.is_finite() || *r <= 0.001) {
+                return Err(CoreError::OutOfBounds);
+            }
+            rs.to_vec()
+        }
+        None => vec![radius; points.len()],
+    };
 
-    // Apply 1 pass of Chaikin smoothing when >= 3 control points so straps curve naturally
-    let path: Vec<Vec3> = if points.len() >= 3 {
+    // Apply 1 pass of Chaikin smoothing when >= 3 control points so straps/tapers curve naturally
+    let (path, path_radii): (Vec<Vec3>, Vec<f32>) = if points.len() >= 3 {
         let mut smooth = Vec::with_capacity(points.len() * 2);
+        let mut smooth_r = Vec::with_capacity(points.len() * 2);
         smooth.push(points[0]);
-        for seg in points.windows(2) {
-            smooth.push(seg[0].lerp(seg[1], 0.25));
-            smooth.push(seg[0].lerp(seg[1], 0.75));
+        smooth_r.push(base_radii[0]);
+        for i in 0..(points.len() - 1) {
+            smooth.push(points[i].lerp(points[i + 1], 0.25));
+            smooth.push(points[i].lerp(points[i + 1], 0.75));
+            smooth_r.push(base_radii[i] * 0.75 + base_radii[i + 1] * 0.25);
+            smooth_r.push(base_radii[i] * 0.25 + base_radii[i + 1] * 0.75);
         }
         smooth.push(*points.last().unwrap_or(&points[0]));
-        smooth
+        smooth_r.push(*base_radii.last().unwrap_or(&radius));
+        (smooth, smooth_r)
     } else {
-        points.to_vec()
+        (points.to_vec(), base_radii)
     };
 
     let sectors = 8usize;
-    let rx = radius.max(0.005);
-    let ry = rx * flatness.clamp(0.1, 1.0);
+    let clamped_flat = flatness.clamp(0.1, 1.0);
     let mut vertices = Vec::with_capacity(path.len() * sectors + 2);
     let mut prev_right = Vec3::X;
 
@@ -676,6 +701,8 @@ pub fn create_curve_tube(
         let up = t.cross(right).normalize_or_zero();
         prev_right = right;
 
+        let rx = path_radii[i].max(0.005);
+        let ry = rx * clamped_flat;
         for s in 0..sectors {
             let ang = std::f32::consts::TAU * (s as f32 / sectors as f32);
             let offset = right * (ang.cos() * rx) + up * (ang.sin() * ry);
@@ -722,6 +749,147 @@ pub fn create_curve_tube(
         modifiers: Vec::new(),
         version: Default::default(),
         smooth_shading: true,
+        material: Default::default(),
+    })
+}
+
+/// Sweeps a 2D cross-section `profile` (`[[x, y], ...]`) along a 3D `path` using a
+/// minimized-twist parallel-transport (Bishop) frame (`D1a`).
+pub fn create_sweep_mesh(
+    profile: &[[f32; 2]],
+    path: &[Vec3],
+    closed_profile: bool,
+    cap_ends: bool,
+    smooth_path: bool,
+    scale_end: f32,
+    material: PaletteIndex,
+) -> Result<LowPolyMesh, CoreError> {
+    if profile.len() < 2
+        || profile.len() > 128
+        || path.len() < 2
+        || path.len() > 128
+        || !scale_end.is_finite()
+        || scale_end <= 0.001
+        || profile
+            .iter()
+            .any(|p| !p[0].is_finite() || !p[1].is_finite())
+        || path.iter().any(|p| !p.is_finite())
+    {
+        return Err(CoreError::OutOfBounds);
+    }
+
+    let pts: Vec<Vec3> = if smooth_path && path.len() >= 3 {
+        let mut smooth = Vec::with_capacity(path.len() * 2);
+        smooth.push(path[0]);
+        for seg in path.windows(2) {
+            smooth.push(seg[0].lerp(seg[1], 0.25));
+            smooth.push(seg[0].lerp(seg[1], 0.75));
+        }
+        smooth.push(*path.last().unwrap_or(&path[0]));
+        smooth
+    } else {
+        path.to_vec()
+    };
+
+    let mut tangents = Vec::with_capacity(pts.len());
+    for i in 0..pts.len() {
+        let t = if i == 0 {
+            (pts[1] - pts[0]).normalize_or_zero()
+        } else if i + 1 == pts.len() {
+            (pts[i] - pts[i - 1]).normalize_or_zero()
+        } else {
+            (pts[i + 1] - pts[i - 1]).normalize_or_zero()
+        };
+        tangents.push(if t.length_squared() > 1e-6 {
+            t
+        } else {
+            Vec3::Y
+        });
+    }
+
+    // Initialize orthogonal right/up basis for the first ring, then parallel-transport along path.
+    let mut right = {
+        let t0 = tangents[0];
+        let fallback = if t0.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+        fallback.cross(t0).normalize_or_zero()
+    };
+    if right.length_squared() < 1e-6 {
+        right = Vec3::X;
+    }
+    let mut up = tangents[0].cross(right).normalize_or_zero();
+
+    let p_len = profile.len();
+    let mut vertices = Vec::with_capacity(pts.len() * p_len);
+    let denom = (pts.len() - 1).max(1) as f32;
+
+    for i in 0..pts.len() {
+        if i > 0 {
+            let rot = glam::Quat::from_rotation_arc(tangents[i - 1], tangents[i]);
+            right = (rot * right).normalize_or_zero();
+            // Re-orthogonalize against current tangent to eliminate numerical drift
+            right = (right - tangents[i] * right.dot(tangents[i])).normalize_or_zero();
+            if right.length_squared() < 1e-6 {
+                let fallback = if tangents[i].y.abs() < 0.9 {
+                    Vec3::Y
+                } else {
+                    Vec3::X
+                };
+                right = fallback.cross(tangents[i]).normalize_or_zero();
+            }
+            up = tangents[i].cross(right).normalize_or_zero();
+        }
+        let frac = i as f32 / denom;
+        let scale = 1.0 + (scale_end - 1.0) * frac;
+        for &[px, py] in profile {
+            vertices.push(pts[i] + right * (px * scale) + up * (py * scale));
+        }
+    }
+
+    let seg_count = if closed_profile && p_len >= 3 {
+        p_len
+    } else {
+        p_len - 1
+    };
+    let mut faces = Vec::with_capacity((pts.len() - 1) * seg_count + 2);
+    for ring in 0..(pts.len() - 1) {
+        let r0 = ring * p_len;
+        let r1 = r0 + p_len;
+        for s in 0..seg_count {
+            let next = (s + 1) % p_len;
+            faces.push(Face::new(
+                vec![r0 + s, r0 + next, r1 + next, r1 + s],
+                material,
+            ));
+        }
+    }
+    if cap_ends && closed_profile && p_len >= 3 {
+        let start_cap: Vec<usize> = (0..p_len).rev().collect();
+        faces.push(Face::new(start_cap, material));
+        let last_base = (pts.len() - 1) * p_len;
+        let end_cap: Vec<usize> = (0..p_len).map(|s| last_base + s).collect();
+        faces.push(Face::new(end_cap, material));
+    }
+
+    Ok(LowPolyMesh {
+        vertices,
+        faces,
+        skin_weights: BTreeMap::new(),
+        morphs: Default::default(),
+        texture: None,
+        normal_map: None,
+        ao_map: None,
+        matcap_map: None,
+        face_sdf_map: None,
+        hatching_ramp_map: None,
+        paint_layers: Vec::new(),
+        active_paint_layer: None,
+        vertex_colors: BTreeMap::new(),
+        crease_edges: Vec::new(),
+        uv_seams: Vec::new(),
+        proxy_normals: BTreeMap::new(),
+        modifiers: Vec::new(),
+        version: Default::default(),
+        smooth_shading: false,
         material: Default::default(),
     })
 }

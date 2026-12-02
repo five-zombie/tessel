@@ -12,6 +12,7 @@ pub use spatial::{
 };
 pub use state::{
     validate_node_name, CameraBookmark, EnvironmentSettings, LightingSettings, LookDevPreset,
-    NprLookParams, PostProcessSettings, ReferenceImagePlane, SceneNode, SceneState, SumieSettings,
+    NodeMaterialOverride, NprLookParams, PostProcessSettings, PrefabSubtreeNode,
+    ReferenceImagePlane, SceneNode, SceneState, SkyPreset, SumieSettings, ViewportBackgroundMode,
     ViewportShadingMode, MAX_NODE_HIERARCHY_DEPTH, MAX_NODE_NAME_LEN,
 };

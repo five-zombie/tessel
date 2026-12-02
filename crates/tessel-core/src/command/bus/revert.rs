@@ -34,6 +34,7 @@ impl UndoDelta {
                 scene.node_extras.remove(id);
                 scene.collision_hulls.remove(id);
                 scene.mesh_instances.remove(id);
+                scene.node_material_overrides.remove(id);
                 if let Some(rig) = scene.character_rig.as_mut() {
                     rig.bindings.retain(|b| b.node_id != *id);
                     rig.unrigged_nodes.remove(id);
@@ -53,6 +54,7 @@ impl UndoDelta {
                 previous_extras,
                 previous_collision_hull,
                 previous_mesh_instances,
+                previous_material_override,
             } => {
                 if let Some(canvas) = pixel_canvas {
                     scene.pixel_canvases.insert(node.id, (**canvas).clone());
@@ -73,6 +75,9 @@ impl UndoDelta {
                 }
                 if let Some(inst) = previous_mesh_instances {
                     scene.mesh_instances.insert(restored_id, inst.clone());
+                }
+                if let Some(ov) = previous_material_override {
+                    scene.node_material_overrides.insert(restored_id, *ov);
                 }
                 for child_id in orphaned_children {
                     if let Some(child) = scene.nodes.get_mut(child_id) {
@@ -661,6 +666,98 @@ impl UndoDelta {
             }
             Self::RestoreLightingSettings(previous) => {
                 scene.lighting = *previous;
+            }
+            Self::RestoreNodeMaterialOverride { node_id, previous } => match previous {
+                Some(ov) => {
+                    scene.node_material_overrides.insert(*node_id, *ov);
+                }
+                None => {
+                    scene.node_material_overrides.remove(node_id);
+                }
+            },
+            Self::RestorePaletteRemap {
+                from,
+                voxel_coords,
+                mesh_faces,
+                pixel_cells,
+                previous_active_color,
+                removed_entry,
+            } => {
+                if let Some(entry) = removed_entry {
+                    scene.palette.set(*from, entry.clone());
+                }
+                scene.active_color = *previous_active_color;
+                for &(nid, coord) in voxel_coords {
+                    if let Some(vol) = scene.voxel_volumes.get_mut(&nid) {
+                        let _ = vol.set(coord, Some(*from));
+                    }
+                }
+                let mut touched_meshes = std::collections::BTreeSet::new();
+                for &(nid, fi) in mesh_faces {
+                    if let Some(mesh) = scene.lowpoly_meshes.get_mut(&nid) {
+                        if let Some(face) = mesh.faces.get_mut(fi) {
+                            face.material = *from;
+                            touched_meshes.insert(nid);
+                        }
+                    }
+                }
+                for nid in touched_meshes {
+                    if let Some(mesh) = scene.lowpoly_meshes.get_mut(&nid) {
+                        mesh.mark_dirty();
+                    }
+                }
+                let mut touched_canvases = std::collections::BTreeSet::new();
+                for &(nid, fi, li, pi) in pixel_cells {
+                    if let Some(canvas) = scene.pixel_canvases.get_mut(&nid) {
+                        if let Some(cell) = canvas
+                            .frames
+                            .get_mut(fi)
+                            .and_then(|f| f.layers.get_mut(li))
+                            .and_then(|l| l.pixels_mut().get_mut(pi))
+                        {
+                            *cell = Some(*from);
+                            touched_canvases.insert(nid);
+                        }
+                    }
+                }
+                for nid in touched_canvases {
+                    if let Some(canvas) = scene.pixel_canvases.get_mut(&nid) {
+                        canvas.mark_full_dirty();
+                    }
+                }
+            }
+            Self::RestorePrunedPalette(removed) => {
+                for (idx, entry) in removed {
+                    scene.palette.set(*idx, entry.clone());
+                }
+            }
+            Self::RemovePrefabSubtree {
+                inserted_ids,
+                previous_selection,
+                previous_palette,
+            } => {
+                for id in inserted_ids.iter().rev() {
+                    scene.nodes.remove(id);
+                    scene.pixel_canvases.remove(id);
+                    scene.voxel_volumes.remove(id);
+                    scene.lowpoly_meshes.remove(id);
+                    scene.node_extras.remove(id);
+                    scene.collision_hulls.remove(id);
+                    scene.mesh_instances.remove(id);
+                    scene.node_material_overrides.remove(id);
+                    scene.rollback_node_id(*id);
+                }
+                for (idx, prev) in previous_palette.iter().rev() {
+                    match prev {
+                        Some(entry) => {
+                            scene.palette.set(*idx, entry.clone());
+                        }
+                        None => {
+                            scene.palette.remove(*idx);
+                        }
+                    }
+                }
+                scene.selected_node = *previous_selection;
             }
             Self::RestoreSceneState(previous) => {
                 scene.replace_preserving_uid((**previous).clone());

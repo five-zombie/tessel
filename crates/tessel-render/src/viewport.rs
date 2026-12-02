@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 use image::{ImageFormat, RgbaImage};
 use tessel_core::voxel::greedy_mesh_chunk_split;
 use tessel_core::{
-    AppMode, ChunkCoord, NodeId, Palette, PixelDirtyQuery, SceneState, ViewportShadingMode,
-    VoxelCoord, PIXEL_TILE_SIZE,
+    AppMode, ChunkCoord, NodeId, Palette, PixelDirtyQuery, SceneState, ViewportBackgroundMode,
+    ViewportShadingMode, VoxelCoord, PIXEL_TILE_SIZE,
 };
 
+use crate::background_pass::BackgroundPass;
 use crate::camera::{GizmoAxis, OrbitCamera, TransformGizmoMode};
 use crate::error::RenderError;
 use crate::grid_pass::GridPass;
@@ -318,10 +319,16 @@ fn hash_camera_2d(cam: &PixelCamera2D, ppp: f32) -> u64 {
 fn hash_render_settings(scene: &SceneState) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let e = &scene.environment;
+    h = fnv1a_step(h, e.background_mode as u8);
+    h = fnv1a_step(h, e.sky_preset as u8);
     for v in [
         e.background_color[0],
         e.background_color[1],
         e.background_color[2],
+        e.background_secondary_color[0],
+        e.background_secondary_color[1],
+        e.background_secondary_color[2],
+        e.sky_sun_glow,
         e.sky_horizon_color[0],
         e.sky_horizon_color[1],
         e.sky_horizon_color[2],
@@ -337,6 +344,9 @@ fn hash_render_settings(scene: &SceneState) -> u64 {
         e.pedestal_color[0],
         e.pedestal_color[1],
         e.pedestal_color[2],
+        e.shadow_softness,
+        e.shadow_bias,
+        e.shadow_normal_bias,
     ] {
         h = fnv1a_f32(h, v);
     }
@@ -416,6 +426,7 @@ pub struct ViewportRenderer {
     msaa_hdr_color_view: Option<wgpu::TextureView>,
     depth_texture: wgpu::Texture,
     depth_view: wgpu::TextureView,
+    background_pass: BackgroundPass,
     grid_pass: GridPass,
     shadow_pass: ShadowPass,
     mesh_pass: MeshPass,
@@ -469,6 +480,13 @@ impl ViewportRenderer {
             create_opaque_copy_target(device, safe_size.0, safe_size.1);
         let (depth_texture, depth_view) =
             create_depth_target(device, safe_size.0, safe_size.1, sample_count);
+        let background_pass = BackgroundPass::new(
+            device,
+            HDR_VIEWPORT_FORMAT,
+            VIEWPORT_FORMAT,
+            DEPTH_FORMAT,
+            sample_count,
+        );
         let grid_pass = GridPass::new(device, HDR_VIEWPORT_FORMAT, DEPTH_FORMAT, sample_count);
         let shadow_pass = ShadowPass::new(device, HDR_VIEWPORT_FORMAT, DEPTH_FORMAT, sample_count);
         let mesh_pass = MeshPass::new(
@@ -495,6 +513,7 @@ impl ViewportRenderer {
             msaa_hdr_color_view: None,
             depth_texture,
             depth_view,
+            background_pass,
             grid_pass,
             shadow_pass,
             mesh_pass,
@@ -605,6 +624,13 @@ impl ViewportRenderer {
         self.msaa_hdr_color_view = msaa_view;
         self.depth_texture = dtex;
         self.depth_view = dview;
+        self.background_pass = BackgroundPass::new(
+            device,
+            HDR_VIEWPORT_FORMAT,
+            VIEWPORT_FORMAT,
+            DEPTH_FORMAT,
+            normalized,
+        );
         self.grid_pass = GridPass::new(device, HDR_VIEWPORT_FORMAT, DEPTH_FORMAT, normalized);
         self.shadow_pass = ShadowPass::new(device, HDR_VIEWPORT_FORMAT, DEPTH_FORMAT, normalized);
         self.mesh_pass = MeshPass::new(
@@ -1045,8 +1071,28 @@ impl ViewportRenderer {
             if !skip_skin && skin_solver.is_some() {
                 base_fp = hash_mat4(base_fp, &rest_node_mat);
             }
+            let node_ov = scene
+                .node_material_overrides
+                .get(node_id)
+                .copied()
+                .unwrap_or_default();
+            let node_override_vec = [
+                node_ov.color_tint[0],
+                node_ov.color_tint[1],
+                node_ov.color_tint[2],
+                node_ov.roughness_offset,
+            ];
+            for v in node_override_vec {
+                base_fp = fnv1a_f32(base_fp, v);
+            }
             base_fp = fnv1a_step(base_fp, u8::from(need_outline_normals));
 
+            let voxel_vc = [
+                node_ov.color_tint[0],
+                node_ov.color_tint[1],
+                node_ov.color_tint[2],
+                1.0,
+            ];
             let transform_voxel_vertex = |v: tessel_core::VoxelVertex| -> StudioVertex3D {
                 let u = (f32::from(v.palette_index.get()) + 0.5) / 256.0;
                 let mut wp = node_mat.transform_point3(glam::Vec3::from_array(v.position));
@@ -1071,6 +1117,7 @@ impl ViewportRenderer {
                     tangent: [1.0, 0.0, 0.0, 1.0],
                     outline_normal: wn.to_array(),
                     surface_uv: [0.0, 0.0],
+                    vertex_color: voxel_vc,
                 }
             };
 
@@ -1079,6 +1126,8 @@ impl ViewportRenderer {
                 live_voxel_chunks.insert(chunk_key);
                 let chunk_fp = fnv1a_u64(base_fp, vol.chunk_version(cc));
                 let draw_id = make_chunk_draw_id(*node_id, cc);
+                let opaque_custom_draw_id = draw_id ^ (1u64 << 62);
+                let needs_opaque_custom = node_ov.roughness_offset.abs() > 1e-5;
                 let cache_hit = self
                     .cached_voxel_chunks
                     .get(&chunk_key)
@@ -1115,17 +1164,40 @@ impl ViewportRenderer {
                             face_sdf_map: None,
                             hatching_ramp_map: None,
                             material: tessel_core::MeshMaterial::default(),
+                            node_override: [1.0, 1.0, 1.0, node_ov.roughness_offset],
                             force_palette_lut: true,
                             vertices: trans_verts,
                             indices: split.translucent.indices,
                         });
                     }
+                    let has_opaque = !opaque_verts.is_empty() && !split.opaque.indices.is_empty();
+                    let (stored_opaque_verts, stored_opaque_indices) =
+                        if needs_opaque_custom && has_opaque {
+                            custom_items.push(crate::mesh_pass::CustomMeshUpload {
+                                cache_id: opaque_custom_draw_id,
+                                cache_fingerprint: chunk_fp,
+                                texture: None,
+                                normal_map: None,
+                                ao_map: None,
+                                matcap_map: None,
+                                face_sdf_map: None,
+                                hatching_ramp_map: None,
+                                material: tessel_core::MeshMaterial::default(),
+                                node_override: [1.0, 1.0, 1.0, node_ov.roughness_offset],
+                                force_palette_lut: false,
+                                vertices: opaque_verts,
+                                indices: split.opaque.indices,
+                            });
+                            (Vec::new(), Vec::new())
+                        } else {
+                            (opaque_verts, split.opaque.indices)
+                        };
                     self.cached_voxel_chunks.insert(
                         chunk_key,
                         CachedVoxelChunk {
                             fingerprint: chunk_fp,
-                            opaque_vertices: opaque_verts,
-                            opaque_indices: split.opaque.indices,
+                            opaque_vertices: stored_opaque_verts,
+                            opaque_indices: stored_opaque_indices,
                             has_translucent,
                             bounds: cbounds,
                         },
@@ -1142,7 +1214,25 @@ impl ViewportRenderer {
                             face_sdf_map: None,
                             hatching_ramp_map: None,
                             material: tessel_core::MeshMaterial::default(),
+                            node_override: [1.0, 1.0, 1.0, node_ov.roughness_offset],
                             force_palette_lut: true,
+                            vertices: Vec::new(),
+                            indices: Vec::new(),
+                        });
+                    }
+                    if needs_opaque_custom && cached.opaque_vertices.is_empty() {
+                        custom_items.push(crate::mesh_pass::CustomMeshUpload {
+                            cache_id: opaque_custom_draw_id,
+                            cache_fingerprint: chunk_fp,
+                            texture: None,
+                            normal_map: None,
+                            ao_map: None,
+                            matcap_map: None,
+                            face_sdf_map: None,
+                            hatching_ramp_map: None,
+                            material: tessel_core::MeshMaterial::default(),
+                            node_override: [1.0, 1.0, 1.0, node_ov.roughness_offset],
+                            force_palette_lut: false,
                             vertices: Vec::new(),
                             indices: Vec::new(),
                         });
@@ -1193,6 +1283,20 @@ impl ViewportRenderer {
             node_fp = fnv1a_u64(node_fp, node_skin_fp);
             if !skip_skin && skin_solver.is_some() {
                 node_fp = hash_mat4(node_fp, &rest_node_mat);
+            }
+            let node_ov = scene
+                .node_material_overrides
+                .get(node_id)
+                .copied()
+                .unwrap_or_default();
+            let node_override_vec = [
+                node_ov.color_tint[0],
+                node_ov.color_tint[1],
+                node_ov.color_tint[2],
+                node_ov.roughness_offset,
+            ];
+            for v in node_override_vec {
+                node_fp = fnv1a_f32(node_fp, v);
             }
             node_fp = fnv1a_step(node_fp, u8::from(need_outline_normals));
 
@@ -1315,7 +1419,8 @@ impl ViewportRenderer {
                     || active_mesh.matcap_map.is_some()
                     || active_mesh.face_sdf_map.is_some()
                     || active_mesh.hatching_ramp_map.is_some()
-                    || active_mesh.material != tessel_core::MeshMaterial::default();
+                    || active_mesh.material != tessel_core::MeshMaterial::default()
+                    || !node_ov.is_identity();
 
                 if has_custom {
                     let mut t_verts = Vec::with_capacity(tri.vertices.len());
@@ -1358,6 +1463,11 @@ impl ViewportRenderer {
                         } else {
                             [(f32::from(v.palette_index.get()) + 0.5) / 256.0, 0.5]
                         };
+                        let vcol = tri
+                            .source_indices
+                            .get(corner)
+                            .and_then(|src| active_mesh.vertex_colors.get(src).copied())
+                            .unwrap_or([1.0, 1.0, 1.0, 1.0]);
                         t_verts.push(StudioVertex3D {
                             position: wp.to_array(),
                             normal: wn.to_array(),
@@ -1366,6 +1476,7 @@ impl ViewportRenderer {
                             tangent: [wt.x, wt.y, wt.z, v.tangent[3]],
                             outline_normal: wn.to_array(),
                             surface_uv: v.uv,
+                            vertex_color: vcol,
                         });
                     }
                     if need_outline_normals {
@@ -1384,6 +1495,7 @@ impl ViewportRenderer {
                             face_sdf_map: mesh.face_sdf_map.as_ref(),
                             hatching_ramp_map: mesh.hatching_ramp_map.as_ref(),
                             material: mesh.material,
+                            node_override: node_override_vec,
                             force_palette_lut: false,
                             vertices: t_verts,
                             indices: tri.indices,
@@ -1428,6 +1540,11 @@ impl ViewportRenderer {
                                 wn = sn;
                             }
                         }
+                        let vcol = tri
+                            .source_indices
+                            .get(corner)
+                            .and_then(|src| active_mesh.vertex_colors.get(src).copied())
+                            .unwrap_or([1.0, 1.0, 1.0, 1.0]);
                         p_verts.push(StudioVertex3D {
                             position: wp.to_array(),
                             normal: wn.to_array(),
@@ -1436,6 +1553,7 @@ impl ViewportRenderer {
                             tangent: [1.0, 0.0, 0.0, 1.0],
                             outline_normal: wn.to_array(),
                             surface_uv: v.uv,
+                            vertex_color: vcol,
                         });
                     }
                     if need_outline_normals {
@@ -1467,6 +1585,7 @@ impl ViewportRenderer {
                         face_sdf_map: mesh.face_sdf_map.as_ref(),
                         hatching_ramp_map: mesh.hatching_ramp_map.as_ref(),
                         material: mesh.material,
+                        node_override: node_override_vec,
                         force_palette_lut: false,
                         vertices: Vec::new(),
                         indices: Vec::new(),
@@ -1634,8 +1753,17 @@ impl ViewportRenderer {
             .set(self.viewport_render_count.get().saturating_add(1));
 
         let clear_color = srgb_rgb_to_wgpu_clear_color(scene.environment.background_color);
+        let bg_mode = scene.environment.background_mode;
         match scene.active_mode {
             AppMode::Pixel => {
+                let draw_2d_bg = matches!(
+                    bg_mode,
+                    ViewportBackgroundMode::Gradient | ViewportBackgroundMode::Checkerboard
+                );
+                if draw_2d_bg {
+                    self.background_pass
+                        .update_2d(queue, &scene.environment, self.size);
+                }
                 self.pixel_pass
                     .update_view(queue, self.size, camera_2d, pixels_per_point);
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1652,6 +1780,9 @@ impl ViewportRenderer {
                     occlusion_query_set: None,
                     timestamp_writes: None,
                 });
+                if draw_2d_bg {
+                    self.background_pass.draw_ldr(&mut pass);
+                }
                 if self.has_active_pixel_canvas {
                     self.pixel_pass.draw(&mut pass);
                 }
@@ -1659,6 +1790,11 @@ impl ViewportRenderer {
             AppMode::Voxel | AppMode::LowPoly | AppMode::Character => {
                 let aspect = self.size.0 as f32 / self.size.1.max(1) as f32;
                 let uniform = camera_3d.to_uniform(aspect, light_azimuth, light_elevation);
+                let draw_3d_bg = bg_mode != ViewportBackgroundMode::Solid;
+                if draw_3d_bg {
+                    self.background_pass
+                        .update_3d(queue, &uniform, &scene.environment, self.size);
+                }
                 self.grid_pass.update_camera(queue, &uniform);
                 self.grid_pass.update_settings(queue, &scene.environment);
                 self.shadow_pass.update_camera(queue, &uniform);
@@ -1722,6 +1858,9 @@ impl ViewportRenderer {
                         occlusion_query_set: None,
                         timestamp_writes: None,
                     });
+                    if draw_3d_bg {
+                        self.background_pass.draw_hdr(&mut pass);
+                    }
                     if !render_preview && scene.environment.show_grid {
                         self.grid_pass.draw(&mut pass);
                     }

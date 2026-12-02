@@ -1,0 +1,18 @@
+# crates/tessel-io/src/gltf/collect.rs
+
+- imports: 1 exact, 0 lazy (8 specifiers unresolved)
+- `PaletteMaterialGroup` (struct, line 14)
+- `PaletteMaterialGroup.default_matte` (method, line 25) calls 0 linked, 6 skipped (local-receiver 6)
+- `PaletteMaterialGroup.from_palette_entry` (method, line 37) calls 0 linked, 22 skipped (local-receiver 19, external-callee 3)
+- `PaletteMaterialGroup.metallic` (method, line 86) calls 0 linked, 1 skipped (local-receiver 1)
+- `PaletteMaterialGroup.roughness` (method, line 90) calls 0 linked, 1 skipped (local-receiver 1)
+- `PaletteMaterialGroup.emissive` (method, line 94) calls 0 linked, 1 skipped (local-receiver 1)
+- `PaletteMaterialGroup.emissive_rgb` (method, line 98) calls 0 linked, 3 skipped (local-receiver 3)
+- `PaletteMaterialGroup.transmission` (method, line 106) calls 0 linked, 1 skipped (local-receiver 1)
+- `PaletteMaterialGroup.ior` (method, line 110) calls 0 linked, 1 skipped (local-receiver 1)
+- `CollectedMesh` (struct, line 117)
+- `CollectedMesh.empty` (method, line 128) calls 0 linked, 7 skipped (local-receiver 7)
+- `CollectedMesh.split_by_palette_material` (method, line 142) calls 3 linked, 32 skipped (local-receiver 32)
+- `CollectedMesh.from_scene_untextured` (method, line 187) calls 0 linked, 1 skipped (local-receiver 1)
+- `CollectedMesh.from_scene_untextured_filtered` (method, line 195) calls 6 linked, 69 skipped (local-receiver 61, external-callee 8)
+- `CollectedMesh.from_scene` (method, line 283) calls 4 linked, 24 skipped (local-receiver 20, external-callee 4)

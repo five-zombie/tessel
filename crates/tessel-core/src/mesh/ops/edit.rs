@@ -585,3 +585,115 @@ pub fn apply_transform(
     }
     Ok(out)
 }
+
+/// Options for normalizing an imported `.obj`/`.glb` mesh into Tessel's right-handed `+Y`-up space (`D3a`).
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+pub struct MeshImportNormalizeOptions {
+    /// Optional target Y height in meters; uniformly scales the mesh to match.
+    pub target_height: Option<f32>,
+    /// Optional pivot alignment (`Bottom` = center XZ + base at Y=0, `Center` = center XYZ, `Top` = center XZ + top at Y=0).
+    pub center_pivot: Option<crate::mesh::PrimitiveAnchor>,
+    /// When `true`, detects Z-up imported geometry (Z extent > 1.5× Y extent) and rotates `-90°` around `+X` to `+Y` up.
+    pub auto_up_axis: bool,
+}
+
+/// Diagnostic summary returned by [`normalize_imported_mesh`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeshNormalizeReport {
+    pub rotated_z_to_y: bool,
+    pub applied_scale: f32,
+    pub pivot_shift: [f32; 3],
+    pub bounds_min: [f32; 3],
+    pub bounds_max: [f32; 3],
+}
+
+/// Normalizes an imported `LowPolyMesh` in-place (optional Z-up -> Y-up conversion, uniform
+/// `target_height` scaling, and `center_pivot` grounding/centering) (`D3a`).
+pub fn normalize_imported_mesh(
+    mesh: &mut LowPolyMesh,
+    opts: &MeshImportNormalizeOptions,
+) -> Result<MeshNormalizeReport, CoreError> {
+    if let Some(h) = opts.target_height {
+        if !h.is_finite() || h <= 1e-4 {
+            return Err(CoreError::OutOfBounds);
+        }
+    }
+    if mesh.vertices.is_empty() {
+        return Ok(MeshNormalizeReport {
+            rotated_z_to_y: false,
+            applied_scale: 1.0,
+            pivot_shift: [0.0, 0.0, 0.0],
+            bounds_min: [0.0, 0.0, 0.0],
+            bounds_max: [0.0, 0.0, 0.0],
+        });
+    }
+
+    let mut rotated_z_to_y = false;
+    if opts.auto_up_axis {
+        let (mn, mx) = mesh.bounds();
+        let ext = mx - mn;
+        if ext.z > 1e-4 && ext.z > ext.y * 1.5 {
+            // Rotate -90 deg around +X: (x, y, z) -> (x, z, -y) (det = +1, preserves CCW winding)
+            let rot_vec = |v: Vec3| Vec3::new(v.x, v.z, -v.y);
+            for v in &mut mesh.vertices {
+                *v = rot_vec(*v);
+            }
+            for morph in &mut mesh.morphs {
+                for delta in morph.deltas.values_mut() {
+                    *delta = rot_vec(*delta);
+                }
+                for nd in morph.normal_deltas.values_mut() {
+                    *nd = rot_vec(*nd);
+                }
+            }
+            for n in mesh.proxy_normals.values_mut() {
+                *n = rot_vec(*n).normalize_or_zero();
+            }
+            rotated_z_to_y = true;
+        }
+    }
+
+    let mut applied_scale = 1.0f32;
+    if let Some(target_h) = opts.target_height {
+        let (mn, mx) = mesh.bounds();
+        let cur_h = mx.y - mn.y;
+        if cur_h > 1e-6 {
+            let s = target_h / cur_h;
+            for v in &mut mesh.vertices {
+                *v *= s;
+            }
+            for morph in &mut mesh.morphs {
+                for delta in morph.deltas.values_mut() {
+                    *delta *= s;
+                }
+            }
+            applied_scale = s;
+        }
+    }
+
+    let mut pivot_shift = Vec3::ZERO;
+    if let Some(anchor) = opts.center_pivot {
+        let (mn, mx) = mesh.bounds();
+        let cx = (mn.x + mx.x) * 0.5;
+        let cz = (mn.z + mx.z) * 0.5;
+        let ref_y = match anchor {
+            crate::mesh::PrimitiveAnchor::Bottom => mn.y,
+            crate::mesh::PrimitiveAnchor::Center => (mn.y + mx.y) * 0.5,
+            crate::mesh::PrimitiveAnchor::Top => mx.y,
+        };
+        pivot_shift = Vec3::new(-cx, -ref_y, -cz);
+        for v in &mut mesh.vertices {
+            *v += pivot_shift;
+        }
+    }
+
+    mesh.mark_dirty();
+    let (final_min, final_max) = mesh.bounds();
+    Ok(MeshNormalizeReport {
+        rotated_z_to_y,
+        applied_scale,
+        pivot_shift: pivot_shift.to_array(),
+        bounds_min: final_min.to_array(),
+        bounds_max: final_max.to_array(),
+    })
+}

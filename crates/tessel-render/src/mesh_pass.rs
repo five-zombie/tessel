@@ -80,6 +80,8 @@ pub struct CustomMeshUpload<'a> {
     pub face_sdf_map: Option<&'a MeshTexture>,
     pub hatching_ramp_map: Option<&'a MeshTexture>,
     pub material: MeshMaterial,
+    /// Per-node `[tint_r, tint_g, tint_b, roughness_offset]` override (`C3b`).
+    pub node_override: [f32; 4],
     /// When `true` (translucent voxel submeshes), forces Palette Material LUT lookup and Pass 2.5 glass routing.
     pub force_palette_lut: bool,
     pub vertices: Vec<StudioVertex3D>,
@@ -555,6 +557,11 @@ impl MeshPass {
                     shader_location: 6,
                     format: wgpu::VertexFormat::Float32x2,
                 },
+                wgpu::VertexAttribute {
+                    offset: 72,
+                    shader_location: 7,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
             ],
         };
 
@@ -646,6 +653,11 @@ impl MeshPass {
                     offset: 64,
                     shader_location: 6,
                     format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: 72,
+                    shader_location: 7,
+                    format: wgpu::VertexFormat::Float32x4,
                 },
             ],
         };
@@ -1183,6 +1195,12 @@ impl MeshPass {
                     mat.transmission.clamp(0.0, 1.0),
                     mat.ior.clamp(1.0, 2.5),
                 ],
+                node_override: [
+                    finite_or(item.node_override[0], 1.0).clamp(0.0, 2.0),
+                    finite_or(item.node_override[1], 1.0).clamp(0.0, 2.0),
+                    finite_or(item.node_override[2], 1.0).clamp(0.0, 2.0),
+                    finite_or(item.node_override[3], 0.0).clamp(-1.0, 1.0),
+                ],
             };
             let material_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("tessel-custom-material-uniform"),
@@ -1389,9 +1407,12 @@ impl MeshPass {
         let light_vp = compute_light_view_proj(light_dir, min, max);
         let (_, scene_radius) = scene_bounds_sphere(min, max);
         let texel_world = (2.5 * scene_radius) / SHADOW_MAP_SIZE as f32;
-        let normal_bias = (texel_world * 1.6).clamp(0.004, 0.75);
+        let normal_bias_scale = finite_or(environment.shadow_normal_bias, 1.0).clamp(0.0, 4.0);
+        let normal_bias = (texel_world * 1.6 * normal_bias_scale).clamp(0.0, 2.0);
         let depth_span = (scene_radius * 5.5 - 0.05).max(1.0);
-        let depth_bias = ((texel_world * 0.5) / depth_span).clamp(0.00015, 0.0015);
+        let extra_depth_bias = finite_or(environment.shadow_bias, 0.0005).clamp(0.0, 0.02);
+        let depth_bias = (((texel_world * 0.5) / depth_span) + extra_depth_bias).clamp(0.0, 0.02);
+        let shadow_softness = finite_or(environment.shadow_softness, 1.0).clamp(0.0, 4.0);
         let mode_id = match shading_mode {
             ViewportShadingMode::Pbr => 0.0,
             ViewportShadingMode::NprSumie => 1.0,
@@ -1478,7 +1499,12 @@ impl MeshPass {
                 sky_hor_col[2],
                 finite_or(sumie.outline_distance_scale, 0.08).clamp(0.0, 0.5),
             ],
-            sky_zenith: [sky_zen_col[0], sky_zen_col[1], sky_zen_col[2], 0.0],
+            sky_zenith: [
+                sky_zen_col[0],
+                sky_zen_col[1],
+                sky_zen_col[2],
+                shadow_softness,
+            ],
         };
         queue.write_buffer(&self.shadow_uniform_buffer, 0, bytemuck::bytes_of(&uniform));
 

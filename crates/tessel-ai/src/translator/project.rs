@@ -279,6 +279,178 @@ pub(super) fn execute(
                 "undoable": true
             }))
         }
+        "project_prefab_save" => {
+            let raw_name = parse_opt_str(args, "name")?.ok_or_else(|| {
+                AiError::InvalidArguments("missing string 'name' for project_prefab_save".into())
+            })?;
+            let trimmed = raw_name.trim();
+            if trimmed.is_empty()
+                || trimmed.contains('/')
+                || trimmed.contains('\\')
+                || trimmed.contains("..")
+            {
+                return Err(AiError::InvalidArguments(
+                    "'name' must be a plain prefab name without path separators or '..'".into(),
+                ));
+            }
+            let node_id = args
+                .get("node_id")
+                .and_then(Value::as_u64)
+                .map(tessel_core::NodeId)
+                .or(scene.selected_node)
+                .ok_or_else(|| {
+                    AiError::InvalidArguments("missing 'node_id' (or select a node)".into())
+                })?;
+            let rel = if trimmed.ends_with(tessel_io::PREFAB_FILE_SUFFIX) {
+                format!("prefabs/{trimmed}")
+            } else {
+                format!("prefabs/{trimmed}{}", tessel_io::PREFAB_FILE_SUFFIX)
+            };
+            let target = resolve_safe_export_path(allowed_export_dir, &rel)?;
+            let prefab = tessel_io::extract_prefab_from_scene(scene, node_id, trimmed)
+                .map_err(|e| AiError::InvalidArguments(e.to_string()))?;
+            let node_count = prefab.nodes.len();
+            let palette_count = prefab.palette_entries.len();
+            tessel_io::save_prefab_atomic(&target, &prefab)
+                .map_err(|e| AiError::InvalidArguments(e.to_string()))?;
+            Ok(json!({
+                "ok": true,
+                "name": prefab.name,
+                "path": target.display().to_string(),
+                "node_count": node_count,
+                "palette_count": palette_count
+            }))
+        }
+        "project_prefab_load" => {
+            let raw_name = parse_opt_str(args, "name")?.ok_or_else(|| {
+                AiError::InvalidArguments("missing string 'name' for project_prefab_load".into())
+            })?;
+            let trimmed = raw_name.trim();
+            if trimmed.is_empty() {
+                return Err(AiError::InvalidArguments("'name' must not be empty".into()));
+            }
+            let rel = if trimmed.contains('/') || trimmed.contains('\\') {
+                if !trimmed.ends_with(tessel_io::PREFAB_FILE_SUFFIX) {
+                    return Err(AiError::InvalidArguments(format!(
+                        "prefab path must end with '{}'",
+                        tessel_io::PREFAB_FILE_SUFFIX
+                    )));
+                }
+                trimmed.to_string()
+            } else if trimmed.ends_with(tessel_io::PREFAB_FILE_SUFFIX) {
+                format!("prefabs/{trimmed}")
+            } else {
+                format!("prefabs/{trimmed}{}", tessel_io::PREFAB_FILE_SUFFIX)
+            };
+            let target = resolve_safe_export_path(allowed_export_dir, &rel)?;
+            let prefab = tessel_io::load_prefab(&target)
+                .map_err(|e| AiError::InvalidArguments(e.to_string()))?;
+            let overwrite_palette = args
+                .get("overwrite_palette")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let parse_opt_vec3 = |key: &str| -> Result<Option<glam::Vec3>, AiError> {
+                let Some(val) = args.get(key).filter(|v| !v.is_null()) else {
+                    return Ok(None);
+                };
+                let arr = val.as_array().ok_or_else(|| {
+                    AiError::InvalidArguments(format!("'{key}' must be [x, y, z]"))
+                })?;
+                if arr.len() != 3 {
+                    return Err(AiError::InvalidArguments(format!(
+                        "'{key}' must have 3 numbers"
+                    )));
+                }
+                let x = arr[0].as_f64().ok_or_else(|| {
+                    AiError::InvalidArguments(format!("'{key}[0]' must be a number"))
+                })? as f32;
+                let y = arr[1].as_f64().ok_or_else(|| {
+                    AiError::InvalidArguments(format!("'{key}[1]' must be a number"))
+                })? as f32;
+                let z = arr[2].as_f64().ok_or_else(|| {
+                    AiError::InvalidArguments(format!("'{key}[2]' must be a number"))
+                })? as f32;
+                if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                    return Err(AiError::InvalidArguments(format!(
+                        "'{key}' values must be finite"
+                    )));
+                }
+                Ok(Some(glam::Vec3::new(x, y, z)))
+            };
+            let pos = parse_opt_vec3("position")?;
+            let rot_deg = parse_opt_vec3("rotation_deg")?;
+            let scale = parse_opt_vec3("scale")?;
+            let root_transform = if pos.is_some() || rot_deg.is_some() || scale.is_some() {
+                let mut tr = prefab
+                    .nodes
+                    .iter()
+                    .find(|n| n.parent_local_id.is_none())
+                    .map(|n| n.transform)
+                    .unwrap_or_default();
+                if let Some(p) = pos {
+                    tr.translation = p;
+                }
+                if let Some(r) = rot_deg {
+                    tr.rotation = glam::Quat::from_euler(
+                        glam::EulerRot::XYZ,
+                        r.x.to_radians(),
+                        r.y.to_radians(),
+                        r.z.to_radians(),
+                    );
+                }
+                if let Some(s) = scale {
+                    tr.scale = s;
+                }
+                Some(tr)
+            } else {
+                None
+            };
+            let before_ids: std::collections::BTreeSet<tessel_core::NodeId> =
+                scene.nodes.keys().copied().collect();
+            let palette_entries: Vec<(tessel_core::PaletteIndex, tessel_core::PaletteEntry)> =
+                prefab.palette_entries.into_iter().collect();
+            history.execute(
+                scene,
+                Command::InsertPrefabSubtree {
+                    nodes: prefab.nodes,
+                    palette_entries,
+                    root_transform,
+                    overwrite_palette,
+                },
+            )?;
+            let inserted_ids: Vec<u64> = scene
+                .nodes
+                .keys()
+                .filter(|id| !before_ids.contains(id))
+                .map(|id| id.0)
+                .collect();
+            Ok(json!({
+                "ok": true,
+                "name": prefab.name,
+                "root_node_id": scene.selected_node.map(|n| n.0),
+                "node_ids": inserted_ids,
+                "node_count": inserted_ids.len()
+            }))
+        }
+        "project_prefab_list" => {
+            let prefabs_dir = allowed_export_dir.join("prefabs");
+            let files = tessel_io::list_prefabs_in_dir(&prefabs_dir)
+                .map_err(|e| AiError::InvalidArguments(e.to_string()))?;
+            let names: Vec<String> = files
+                .iter()
+                .map(|f| {
+                    f.strip_suffix(tessel_io::PREFAB_FILE_SUFFIX)
+                        .unwrap_or(f)
+                        .to_string()
+                })
+                .collect();
+            Ok(json!({
+                "ok": true,
+                "prefabs": names,
+                "files": files,
+                "count": names.len()
+            }))
+        }
         other => Err(AiError::UnknownTool(other.to_string())),
     }
 }

@@ -401,5 +401,41 @@ pub(super) fn project_tools() -> Vec<Value> {
                 "required": ["filename"]
             }
         }),
+        json!({
+            "name": "project_prefab_save",
+            "description": "Save a scene node and its entire descendant subtree (meshes, voxels, pixels, overrides, extras, and used palette entries) as a reusable local .tesselprefab.json file inside exports/prefabs/.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "minLength": 1, "description": "Prefab name (saved as prefabs/<name>.tesselprefab.json)" },
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "node_name": { "type": "string", "description": "Exact name or unique glob pattern of the root node to save" }
+                },
+                "required": ["name"]
+            }
+        }),
+        json!({
+            "name": "project_prefab_load",
+            "description": "Load a local .tesselprefab.json prefab into the active scene as a fresh node subtree (undoable), with optional root position, rotation_deg, scale, and overwrite_palette.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "minLength": 1, "description": "Prefab name (loads prefabs/<name>.tesselprefab.json) or relative path inside exports/" },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "overwrite_palette": { "type": "boolean", "description": "Overwrite existing palette slots with prefab colors (default false: only fills missing slots)" }
+                },
+                "required": ["name"]
+            }
+        }),
+        json!({
+            "name": "project_prefab_list",
+            "description": "List all saved local .tesselprefab.json prefabs in exports/prefabs/.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
     ]
 }

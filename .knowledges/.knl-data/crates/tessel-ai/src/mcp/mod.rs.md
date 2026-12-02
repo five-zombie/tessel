@@ -1,0 +1,28 @@
+# crates/tessel-ai/src/mcp/mod.rs
+
+- imports: 5 exact, 0 lazy (11 specifiers unresolved)
+- `McpDispatchOptions` (struct, line 33)
+- `check_tool_mode_allowed` (function, line 41) calls 1 linked, 15 skipped (local-receiver 9, external-callee 6)
+- `dispatch_mcp_message` (function, line 64) calls 1 linked, 1 skipped (external-callee 1)
+- `dispatch_mcp_message_with_preview` (function, line 80) calls 1 linked, 0 skipped
+- `dispatch_mcp_message_with_options` (function, line 100) calls 5 linked, 96 skipped (local-receiver 66, external-callee 30)
+- `McpServer` (struct, line 524)
+- `McpServer.new` (method, line 534) calls 0 linked, 2 skipped (local-receiver 2)
+- `McpServer.with_tool_modes` (method, line 538) calls 3 linked, 0 skipped
+- `McpServer.handle_message` (method, line 550) calls 7 linked, 16 skipped (local-receiver 9, external-callee 7)
+- `McpServer.extract_tool_args` (method, line 607) calls 0 linked, 11 skipped (local-receiver 8, external-callee 3)
+- `McpServer.wrap_content_result` (method, line 620)
+- `McpServer.call_viewport_screenshot` (method, line 640) calls 1 linked, 11 skipped (local-receiver 10, external-callee 1)
+- `McpServer.call_viewport_screenshot_grid` (method, line 663) calls 1 linked, 10 skipped (local-receiver 9, external-callee 1)
+- `McpServer.call_viewport_render_bookmarks` (method, line 684) calls 1 linked, 9 skipped (local-receiver 9)
+- `McpServer.call_viewport_screenshot_read_chunk` (method, line 710) calls 0 linked, 5 skipped (local-receiver 5)
+- `McpServer.call_viewport_turntable_gif` (method, line 737) calls 1 linked, 16 skipped (local-receiver 13, external-callee 3)
+- `McpServer.run_stdio` (method, line 784) calls 1 linked, 10 skipped (local-receiver 8, external-callee 2)
+- `curated_scene_batch_recipes_json` (function, line 811)
+- `mcp_lifecycle_fill_box_and_export_glb` (function, line 861) calls 1 linked, 15 skipped (local-receiver 15)
+- `mcp_viewport_screenshot_needs_gpu_but_validates_args_first` (function, line 940) calls 1 linked, 15 skipped (local-receiver 15)
+- `mcp_rejects_out_of_bounds_and_excessive_batches` (function, line 996) calls 1 linked, 3 skipped (local-receiver 3)
+- `mcp_viewport_preview_returns_base64_png_when_available` (function, line 1021) calls 3 linked, 3 skipped (local-receiver 2, external-callee 1)
+- `mcp_prompts_list_and_get_return_skills` (function, line 1044) calls 1 linked, 21 skipped (local-receiver 21)
+- `b2_curated_scene_batch_recipes_resource_is_valid_and_executable` (function, line 1134) calls 1 linked, 22 skipped (local-receiver 22)
+- `b2_mode_scoped_toolsets_enforce_tools_call_and_filter_tools_list` (function, line 1186) calls 2 linked, 61 skipped (local-receiver 61)

@@ -57,10 +57,49 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             name,
             points,
             radius,
+            radii,
             flatness,
             material,
         } => {
-            let mesh = mesh_ops::create_curve_tube(points, *radius, *flatness, *material)?;
+            let mesh = mesh_ops::create_curve_tube_with_radii(
+                points,
+                *radius,
+                radii.as_deref(),
+                *flatness,
+                *material,
+            )?;
+            let (id, previous_selection) = insert_validated_scene_node(
+                scene,
+                name,
+                NodeKind::LowPolyMesh,
+                None,
+                Transform::default(),
+            )?;
+            scene.lowpoly_meshes.insert(id, mesh);
+            UndoDelta::RemoveNode {
+                id,
+                previous_selection,
+            }
+        }
+        Command::CreateSweepMesh {
+            name,
+            profile,
+            path,
+            closed_profile,
+            cap_ends,
+            smooth_path,
+            scale_end,
+            material,
+        } => {
+            let mesh = mesh_ops::create_sweep_mesh(
+                profile,
+                path,
+                *closed_profile,
+                *cap_ends,
+                *smooth_path,
+                *scale_end,
+                *material,
+            )?;
             let (id, previous_selection) = insert_validated_scene_node(
                 scene,
                 name,
@@ -1323,6 +1362,18 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .get_mut(node_id)
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
             let previous = std::mem::take(&mut mesh.vertex_colors);
+            UndoDelta::RestoreMeshVertexColors {
+                node_id: *node_id,
+                previous,
+            }
+        }
+        Command::PaintMeshGradient { node_id, params } => {
+            let mesh = scene
+                .lowpoly_meshes
+                .get_mut(node_id)
+                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+            let next_colors = crate::mesh::paint_mesh_gradient(mesh, params)?;
+            let previous = std::mem::replace(&mut mesh.vertex_colors, next_colors);
             UndoDelta::RestoreMeshVertexColors {
                 node_id: *node_id,
                 previous,

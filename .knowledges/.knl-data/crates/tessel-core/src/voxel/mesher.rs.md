@@ -1,0 +1,16 @@
+# crates/tessel-core/src/voxel/mesher.rs
+
+- imports: 1 exact, 0 lazy (4 specifiers unresolved)
+- `VoxelVertex` (struct, line 9)
+- `VoxelMeshOutput` (struct, line 17)
+- `SplitVoxelMeshOutput` (struct, line 25)
+- `MaskCell` (struct, line 31)
+- `greedy_mesh_volume` (function, line 44) calls 3 linked, 28 skipped (external-callee 11, local-receiver 17)
+- `greedy_mesh_volume_split` (function, line 239) calls 9 linked, 36 skipped (local-receiver 20, external-callee 16)
+- `greedy_mesh_chunk_split` (function, line 411) calls 8 linked, 41 skipped (external-callee 15, local-receiver 26)
+- `emit_merged_mask` (function, line 590) calls 0 linked, 18 skipped (external-callee 6, local-receiver 12)
+- `compute_face_ao` (function, line 718) calls 0 linked, 21 skipped (local-receiver 4, external-callee 17)
+- `solid_16x16x16_cube_merges_into_exactly_6_quads` (function, line 749) calls 4 linked, 3 skipped (local-receiver 2, external-callee 1)
+- `greedy_mesh_32x32x32_solid_volume_stays_compact` (function, line 766) calls 4 linked, 3 skipped (local-receiver 2, external-callee 1)
+- `h3_split_mesher_preserves_opaque_faces_behind_glass_and_culls_same_glass` (function, line 783) calls 21 linked, 13 skipped (local-receiver 8, external-callee 5)
+- `a3_per_chunk_mesher_has_no_seams_or_duplicates_and_tracks_neighbor_versions` (function, line 845) calls 10 linked, 8 skipped (local-receiver 7, external-callee 1)

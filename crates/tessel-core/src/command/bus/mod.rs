@@ -172,7 +172,20 @@ pub enum Command {
         name: String,
         points: Vec<glam::Vec3>,
         radius: f32,
+        #[serde(default)]
+        radii: Option<Vec<f32>>,
         flatness: f32,
+        material: PaletteIndex,
+    },
+    /// Sweeps a 2D cross-section profile along a 3D path with minimized-twist framing (`D1a`).
+    CreateSweepMesh {
+        name: String,
+        profile: Vec<[f32; 2]>,
+        path: Vec<glam::Vec3>,
+        closed_profile: bool,
+        cap_ends: bool,
+        smooth_path: bool,
+        scale_end: f32,
         material: PaletteIndex,
     },
     ImportLowPolyMesh {
@@ -733,6 +746,31 @@ pub enum Command {
     SetSumieSettings(crate::scene::SumieSettings),
     SetEnvironmentSettings(crate::scene::EnvironmentSettings),
     SetLightingSettings(crate::scene::LightingSettings),
+    /// Paints a directional/vertical vertex-color gradient across a `LowPolyMesh` (`C3b`).
+    PaintMeshGradient {
+        node_id: NodeId,
+        params: crate::mesh::PaintGradientParams,
+    },
+    /// Sets or clears per-node `color_tint` & `roughness_offset` without duplicating palette slots (`C3b`).
+    SetNodeMaterialOverride {
+        node_id: NodeId,
+        override_data: Option<crate::scene::NodeMaterialOverride>,
+    },
+    /// Remaps every reference to palette slot `from` -> `to` across all voxels, meshes, and pixels (`C3b`).
+    RemapPaletteIndex {
+        from: PaletteIndex,
+        to: PaletteIndex,
+        remove_source: bool,
+    },
+    /// Removes all palette slots unused across voxels, meshes, pixels, and `active_color` (`C3b`).
+    PruneUnusedPalette,
+    /// Inserts a reusable prefab subtree (nodes, payloads, optional palette entries) atomically (`D3a`).
+    InsertPrefabSubtree {
+        nodes: Vec<crate::scene::PrefabSubtreeNode>,
+        palette_entries: Vec<(PaletteIndex, PaletteEntry)>,
+        root_transform: Option<Transform>,
+        overwrite_palette: bool,
+    },
     /// Replaces the entire scene state (e.g. restoring a named checkpoint) while preserving `SceneUid` and Undo/Redo.
     ReplaceSceneState(#[serde(with = "arc_scene_serde")] Arc<SceneState>),
     Transaction(Vec<Command>),
@@ -758,6 +796,7 @@ pub enum UndoDelta {
         previous_extras: Option<std::collections::BTreeMap<String, String>>,
         previous_collision_hull: Option<crate::mesh::CollisionHull>,
         previous_mesh_instances: Option<Vec<Transform>>,
+        previous_material_override: Option<crate::scene::NodeMaterialOverride>,
     },
     RestoreSelection(Option<NodeId>),
     RestoreNodeTransform {
@@ -993,6 +1032,24 @@ pub enum UndoDelta {
     RestoreSumieSettings(crate::scene::SumieSettings),
     RestoreEnvironmentSettings(crate::scene::EnvironmentSettings),
     RestoreLightingSettings(crate::scene::LightingSettings),
+    RestoreNodeMaterialOverride {
+        node_id: NodeId,
+        previous: Option<crate::scene::NodeMaterialOverride>,
+    },
+    RestorePaletteRemap {
+        from: PaletteIndex,
+        voxel_coords: Vec<(NodeId, VoxelCoord)>,
+        mesh_faces: Vec<(NodeId, usize)>,
+        pixel_cells: Vec<(NodeId, usize, usize, usize)>,
+        previous_active_color: PaletteIndex,
+        removed_entry: Option<PaletteEntry>,
+    },
+    RestorePrunedPalette(Vec<(PaletteIndex, PaletteEntry)>),
+    RemovePrefabSubtree {
+        inserted_ids: Vec<NodeId>,
+        previous_selection: Option<NodeId>,
+        previous_palette: Vec<(PaletteIndex, Option<PaletteEntry>)>,
+    },
     RestoreSceneState(Arc<SceneState>),
     Transaction(Vec<UndoDelta>),
 }
@@ -1053,6 +1110,10 @@ impl Command {
             | Self::SetSumieSettings(..)
             | Self::SetEnvironmentSettings(..)
             | Self::SetLightingSettings(..)
+            | Self::SetNodeMaterialOverride { .. }
+            | Self::RemapPaletteIndex { .. }
+            | Self::PruneUnusedPalette
+            | Self::InsertPrefabSubtree { .. }
             | Self::ReplaceSceneState(..) => scene_cmd::apply(self, scene),
             Self::CreateVoxelVolume { .. }
             | Self::ImportVoxelVolume { .. }
@@ -1076,6 +1137,7 @@ impl Command {
             Self::CreatePrimitiveMesh { .. }
             | Self::CreateTerrainMesh { .. }
             | Self::CreateCurveTubeMesh { .. }
+            | Self::CreateSweepMesh { .. }
             | Self::ImportLowPolyMesh { .. }
             | Self::ExtrudeMeshFace { .. }
             | Self::InsetMeshFace { .. }
@@ -1122,6 +1184,7 @@ impl Command {
             | Self::DeleteMeshPaintLayer { .. }
             | Self::SetMeshVertexColors { .. }
             | Self::ClearMeshVertexColors { .. }
+            | Self::PaintMeshGradient { .. }
             | Self::SetMeshProxyNormals { .. }
             | Self::SetMeshCreaseEdges { .. }
             | Self::ClearMeshTexture { .. }

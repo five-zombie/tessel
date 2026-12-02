@@ -213,6 +213,93 @@ pub(super) fn execute(
                 "ior": out_ior
             }))
         }
+        "palette_remap" => {
+            let from_raw = args.get("from").and_then(Value::as_u64).ok_or_else(|| {
+                AiError::InvalidArguments("'from' must be an integer 1..=255".into())
+            })?;
+            let to_raw = args.get("to").and_then(Value::as_u64).ok_or_else(|| {
+                AiError::InvalidArguments("'to' must be an integer 1..=255".into())
+            })?;
+            let from_u8 = u8::try_from(from_raw)
+                .map_err(|_| AiError::InvalidArguments("'from' must be 1..=255".into()))?;
+            let to_u8 = u8::try_from(to_raw)
+                .map_err(|_| AiError::InvalidArguments("'to' must be 1..=255".into()))?;
+            let from = PaletteIndex::new(from_u8)
+                .map_err(|_| AiError::InvalidArguments("'from' must be 1..=255".into()))?;
+            let to = PaletteIndex::new(to_u8)
+                .map_err(|_| AiError::InvalidArguments("'to' must be 1..=255".into()))?;
+            let remove_source = read_opt_bool(args, "remove_source")?.unwrap_or(false);
+            history.execute(
+                scene,
+                Command::RemapPaletteIndex {
+                    from,
+                    to,
+                    remove_source,
+                },
+            )?;
+            Ok(json!({
+                "ok": true,
+                "from": from.get(),
+                "to": to.get(),
+                "remove_source": remove_source,
+                "palette_count": scene.palette.len()
+            }))
+        }
+        "palette_prune" => {
+            let before = scene.palette.len();
+            history.execute(scene, Command::PruneUnusedPalette)?;
+            let after = scene.palette.len();
+            Ok(json!({
+                "ok": true,
+                "removed_count": before.saturating_sub(after),
+                "remaining_count": after
+            }))
+        }
+        "scene_set_node_tint" => {
+            let node_id = args
+                .get("node_id")
+                .and_then(Value::as_u64)
+                .map(NodeId)
+                .or(scene.selected_node)
+                .ok_or_else(|| {
+                    AiError::InvalidArguments("missing 'node_id' (or select a node)".into())
+                })?;
+            let reset = read_opt_bool(args, "reset")?.unwrap_or(false);
+            let next_ov = if reset {
+                None
+            } else {
+                let mut ov = scene
+                    .node_material_overrides
+                    .get(&node_id)
+                    .copied()
+                    .unwrap_or_default();
+                if let Some(rgb) = read_opt_rgb(args, "color_tint", 0.0, 2.0)? {
+                    ov.color_tint = rgb;
+                }
+                if let Some(ro) = read_opt_bounded_f32(args, "roughness_offset", -1.0, 1.0)? {
+                    ov.roughness_offset = ro;
+                }
+                Some(ov)
+            };
+            history.execute(
+                scene,
+                Command::SetNodeMaterialOverride {
+                    node_id,
+                    override_data: next_ov,
+                },
+            )?;
+            let effective = scene
+                .node_material_overrides
+                .get(&node_id)
+                .copied()
+                .unwrap_or_default();
+            Ok(json!({
+                "ok": true,
+                "node_id": node_id.0,
+                "color_tint": effective.color_tint,
+                "roughness_offset": effective.roughness_offset
+            }))
+        }
         "scene_select_node" => {
             let target = match args.get("node_id") {
                 None | Some(Value::Null) => None,
@@ -1073,6 +1160,15 @@ pub(super) fn execute(
             }
             if let Some(rgb) = read_opt_rgb(args, "pedestal_color", 0.0, 1.0)? {
                 env.pedestal_color = rgb;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "shadow_softness", 0.0, 4.0)? {
+                env.shadow_softness = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "shadow_bias", 0.0, 0.02)? {
+                env.shadow_bias = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "shadow_normal_bias", 0.0, 4.0)? {
+                env.shadow_normal_bias = v;
             }
             history.execute(scene, Command::SetEnvironmentSettings(env))?;
             Ok(json!({

@@ -1,9 +1,137 @@
-use glam::{Vec2, Vec3};
+use std::collections::BTreeMap;
 
+use glam::{Vec2, Vec3};
+use serde::{Deserialize, Serialize};
+
+use crate::error::CoreError;
 use crate::palette::Rgba8;
 
 use super::lowpoly::LowPolyMesh;
 use super::texture::MeshTexture;
+
+/// Blend mode used when applying vertex color gradients (`C3b`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GradientBlendMode {
+    #[default]
+    Replace,
+    Multiply,
+    Mix,
+}
+
+/// Parameters for painting a directional/vertical vertex-color gradient across a `LowPolyMesh` (`C3b`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PaintGradientParams {
+    /// Projection axis in mesh-local space (default `[0.0, 1.0, 0.0]` for vertical Y gradient).
+    pub axis: [f32; 3],
+    /// RGBA color at `t = 0.0` (bottom/start), channels `0.0..=1.0`.
+    pub start_color: [f32; 4],
+    /// RGBA color at `t = 1.0` (top/end), channels `0.0..=1.0`.
+    pub end_color: [f32; 4],
+    /// Optional explicit start coordinate along `axis`; auto-detected from mesh bounds when `None`.
+    pub min_t: Option<f32>,
+    /// Optional explicit end coordinate along `axis`; auto-detected from mesh bounds when `None`.
+    pub max_t: Option<f32>,
+    /// Curve exponent applied to normalized `t` (`0.05..=16.0`, default `1.0`).
+    pub power: f32,
+    /// How the computed gradient blends with existing `mesh.vertex_colors`.
+    pub blend_mode: GradientBlendMode,
+    /// Blend weight for `Mix` mode (`0.0..=1.0`, default `1.0`).
+    pub blend_factor: f32,
+}
+
+impl Default for PaintGradientParams {
+    fn default() -> Self {
+        Self {
+            axis: [0.0, 1.0, 0.0],
+            start_color: [0.35, 0.35, 0.35, 1.0],
+            end_color: [1.0, 1.0, 1.0, 1.0],
+            min_t: None,
+            max_t: None,
+            power: 1.0,
+            blend_mode: GradientBlendMode::Replace,
+            blend_factor: 1.0,
+        }
+    }
+}
+
+/// Computes per-vertex RGBA gradient colors along `params.axis`, blended with `mesh.vertex_colors` (`C3b`).
+pub fn paint_mesh_gradient(
+    mesh: &LowPolyMesh,
+    params: &PaintGradientParams,
+) -> Result<BTreeMap<usize, [f32; 4]>, CoreError> {
+    if params.axis.iter().any(|v| !v.is_finite())
+        || params.start_color.iter().any(|v| !v.is_finite())
+        || params.end_color.iter().any(|v| !v.is_finite())
+        || !params.power.is_finite()
+        || !params.blend_factor.is_finite()
+        || params.min_t.is_some_and(|v| !v.is_finite())
+        || params.max_t.is_some_and(|v| !v.is_finite())
+    {
+        return Err(CoreError::OutOfBounds);
+    }
+    let axis = Vec3::from_array(params.axis).normalize_or_zero();
+    if axis.length_squared() < 1e-6 {
+        return Err(CoreError::OutOfBounds);
+    }
+    let power = params.power.clamp(0.05, 16.0);
+    let blend_factor = params.blend_factor.clamp(0.0, 1.0);
+    let c0 = params.start_color.map(|c| c.clamp(0.0, 1.0));
+    let c1 = params.end_color.map(|c| c.clamp(0.0, 1.0));
+
+    if mesh.vertices.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+
+    let mut auto_min = f32::INFINITY;
+    let mut auto_max = f32::NEG_INFINITY;
+    for &v in &mesh.vertices {
+        let proj = v.dot(axis);
+        auto_min = auto_min.min(proj);
+        auto_max = auto_max.max(proj);
+    }
+    let lo = params.min_t.unwrap_or(auto_min);
+    let hi = params.max_t.unwrap_or(auto_max);
+    let span = hi - lo;
+
+    let mut out = BTreeMap::new();
+    for (idx, &v) in mesh.vertices.iter().enumerate() {
+        let raw_t = if span.abs() > 1e-6 {
+            ((v.dot(axis) - lo) / span).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let t = raw_t.powf(power);
+        let grad = [
+            c0[0] + (c1[0] - c0[0]) * t,
+            c0[1] + (c1[1] - c0[1]) * t,
+            c0[2] + (c1[2] - c0[2]) * t,
+            c0[3] + (c1[3] - c0[3]) * t,
+        ];
+        let existing = mesh
+            .vertex_colors
+            .get(&idx)
+            .copied()
+            .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+        let final_c = match params.blend_mode {
+            GradientBlendMode::Replace => grad,
+            GradientBlendMode::Multiply => [
+                (existing[0] * grad[0]).clamp(0.0, 1.0),
+                (existing[1] * grad[1]).clamp(0.0, 1.0),
+                (existing[2] * grad[2]).clamp(0.0, 1.0),
+                (existing[3] * grad[3]).clamp(0.0, 1.0),
+            ],
+            GradientBlendMode::Mix => [
+                existing[0] + (grad[0] - existing[0]) * blend_factor,
+                existing[1] + (grad[1] - existing[1]) * blend_factor,
+                existing[2] + (grad[2] - existing[2]) * blend_factor,
+                existing[3] + (grad[3] - existing[3]) * blend_factor,
+            ],
+        };
+        out.insert(idx, final_c);
+    }
+    Ok(out)
+}
 
 /// Parameters for 3D seam-aware, visibility-checked surface painting in mesh-local space.
 #[derive(Debug, Clone, Copy, PartialEq)]

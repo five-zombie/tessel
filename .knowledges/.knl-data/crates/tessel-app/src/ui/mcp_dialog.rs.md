@@ -1,0 +1,18 @@
+# crates/tessel-app/src/ui/mcp_dialog.rs
+
+- imports: 0 exact, 0 lazy (8 specifiers unresolved)
+- `McpClientTarget` (enum, line 12)
+- `McpClientTarget.label` (method, line 23)
+- `McpClientTarget.config_path_hint` (method, line 32)
+- `McpTransportMode` (enum, line 43)
+- `McpTransportMode.label` (method, line 50)
+- `McpDialogState` (struct, line 60)
+- `McpDialogState.default` (method, line 71) calls 0 linked, 3 skipped (external-callee 2, local-receiver 1)
+- `McpDialogAction` (struct, line 84)
+- `wait_child_bounded` (function, line 96) calls 0 linked, 6 skipped (local-receiver 6)
+- `copy_text_reliable` (function, line 118) calls 3 linked, 41 skipped (local-receiver 29, external-callee 12)
+- `build_mcp_config_snippet` (function, line 180) calls 0 linked, 5 skipped (local-receiver 5)
+- `show_mcp_dialog` (function, line 226) calls 3 linked, 107 skipped (local-receiver 98, external-callee 9)
+- `mcp_config_snippets_match_client_schemas` (function, line 466) calls 3 linked, 3 skipped (external-callee 1, local-receiver 2)
+- `mcp_config_snippets_redact_token_when_hidden` (function, line 505) calls 2 linked, 3 skipped (external-callee 1, local-receiver 2)
+- `clipboard_fallback_stops_only_on_zero_exit_or_running_daemon` (function, line 529) calls 0 linked, 10 skipped (local-receiver 10)

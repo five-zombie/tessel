@@ -4038,6 +4038,35 @@ fn show_environment_and_grid_section(
                 egui::Slider::new(&mut env.ground_shadow_opacity, 0.0..=1.0).text("Shadow Opacity"),
             ));
         }
+
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Directional Shadow Tuning")
+                .strong()
+                .size(11.5)
+                .color(tokens::ON_SURFACE),
+        );
+        track(
+            ui.add(
+                egui::Slider::new(&mut env.shadow_softness, 0.0..=4.0)
+                    .step_by(0.05)
+                    .text("Softness (PCF)"),
+            ),
+        );
+        track(
+            ui.add(
+                egui::Slider::new(&mut env.shadow_bias, 0.0..=0.02)
+                    .fixed_decimals(4)
+                    .text("Depth Bias"),
+            ),
+        );
+        track(
+            ui.add(
+                egui::Slider::new(&mut env.shadow_normal_bias, 0.0..=4.0)
+                    .step_by(0.05)
+                    .text("Normal Bias"),
+            ),
+        );
     }
 
     if changed || drag_stopped {

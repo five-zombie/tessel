@@ -159,7 +159,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_create_curve_tube",
-            "description": "Create a smooth curved strap, shoulder belt, cable, pipe, or handle following 3D control points [[x,y,z], ...]. Set flatness=0.25 for flat backpack straps or flatness=1.0 for round cables/tubes.",
+            "description": "Create a smooth curved strap, shoulder belt, cable, pipe, finger, or branch following 3D control points [[x,y,z], ...]. Supports uniform 'radius', per-point 'radii' array, or linear taper via 'radius_start'/'radius_end'. Set flatness=0.25 for flat straps or 1.0 for round tubes.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -170,6 +170,13 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                         "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
                     },
                     "radius": { "type": "number", "minimum": 0.005 },
+                    "radii": {
+                        "type": "array",
+                        "items": { "type": "number", "minimum": 0.005 },
+                        "description": "Optional per-point radius array (must match points length) for organic tapering"
+                    },
+                    "radius_start": { "type": "number", "minimum": 0.005, "description": "Optional start radius for linear taper along path" },
+                    "radius_end": { "type": "number", "minimum": 0.005, "description": "Optional end radius for linear taper along path" },
                     "flatness": { "type": "number", "minimum": 0.1, "maximum": 1.0 },
                     "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 }
                 },
@@ -177,14 +184,43 @@ pub(super) fn mesh_tools() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "mesh_create_sweep",
+            "description": "Sweep/extrude a 2D cross-section profile [[x,y], ...] along a 3D path [[x,y,z], ...] using a minimized-twist parallel-transport frame (ideal for moldings, arches, beams, trims, and rails).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "profile": {
+                        "type": "array",
+                        "minItems": 2,
+                        "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
+                    },
+                    "path": {
+                        "type": "array",
+                        "minItems": 2,
+                        "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                    },
+                    "closed_profile": { "type": "boolean", "description": "Close the 2D profile loop (default true)" },
+                    "cap_ends": { "type": "boolean", "description": "Cap start and end faces when closed_profile=true (default true)" },
+                    "smooth_path": { "type": "boolean", "description": "Apply Chaikin smoothing to path with >=3 points (default false)" },
+                    "scale_end": { "type": "number", "minimum": 0.01, "description": "Uniform profile scale multiplier at end of path (default 1.0)" },
+                    "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 }
+                },
+                "required": ["profile", "path"]
+            }
+        }),
+        json!({
             "name": "mesh_import",
-            "description": "Import a .obj or .glb 3D mesh from the allowed workspace/export directory into Low-Poly mode.",
+            "description": "Import a .obj or .glb 3D mesh from the allowed workspace/export directory into Low-Poly mode, with optional height/pivot/up-axis normalization.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "filename": { "type": "string" },
                     "name": { "type": "string" },
-                    "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 }
+                    "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "target_height": { "type": "number", "minimum": 0.001, "description": "Optional target Y height in meters; uniformly scales imported mesh to match" },
+                    "center_pivot": { "type": ["string", "boolean"], "description": "Optional pivot alignment: 'bottom' (or true: center XZ, base Y=0), 'center' (center XYZ), or 'top'" },
+                    "auto_up_axis": { "type": "boolean", "description": "When true, detects Z-up geometry and rotates -90 deg around +X to Tessel's +Y-up space (default false)" }
                 },
                 "required": ["filename"]
             }
@@ -769,6 +805,26 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                         }
                     }
                 }
+            }
+        }),
+        json!({
+            "name": "mesh_paint_gradient",
+            "description": "Paint a directional or vertical vertex-color (COLOR_0) gradient across a Low-Poly mesh with Replace, Multiply, or Mix blending (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "node_name": { "type": "string" },
+                    "axis": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Projection axis in mesh-local space (default [0, 1, 0] for vertical Y)" },
+                    "start_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 4, "description": "Bottom/start RGB or RGBA color (0..=1)" },
+                    "end_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 4, "description": "Top/end RGB or RGBA color (0..=1)" },
+                    "min_t": { "type": "number", "description": "Optional explicit minimum projection along axis" },
+                    "max_t": { "type": "number", "description": "Optional explicit maximum projection along axis" },
+                    "power": { "type": "number", "minimum": 0.05, "maximum": 16.0, "description": "Gradient falloff exponent (default 1.0)" },
+                    "blend_mode": { "type": "string", "enum": ["replace", "multiply", "mix"], "description": "Vertex color blending mode (default replace)" },
+                    "blend_factor": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Mix weight when blend_mode='mix' (default 1.0)" }
+                },
+                "required": ["start_color", "end_color"]
             }
         }),
         json!({

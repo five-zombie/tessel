@@ -757,6 +757,62 @@ pub(super) fn execute(
                 points.push(glam::Vec3::new(x, y, z));
             }
             let radius = args.get("radius").and_then(Value::as_f64).unwrap_or(0.06) as f32;
+            let radii = if let Some(radii_val) = args.get("radii").filter(|v| !v.is_null()) {
+                let arr = radii_val.as_array().ok_or_else(|| {
+                    AiError::InvalidArguments("'radii' must be an array of numbers".into())
+                })?;
+                if arr.len() != points.len() {
+                    return Err(AiError::InvalidArguments(format!(
+                        "'radii' length ({}) must match 'points' length ({})",
+                        arr.len(),
+                        points.len()
+                    )));
+                }
+                let mut rs = Vec::with_capacity(arr.len());
+                for (i, item) in arr.iter().enumerate() {
+                    let r = item.as_f64().ok_or_else(|| {
+                        AiError::InvalidArguments(format!("'radii[{i}]' must be a number"))
+                    })? as f32;
+                    if !r.is_finite() || r <= 0.001 {
+                        return Err(AiError::InvalidArguments(format!(
+                            "'radii[{i}]' must be finite and > 0.001"
+                        )));
+                    }
+                    rs.push(r);
+                }
+                Some(rs)
+            } else if args.get("radius_start").is_some_and(|v| !v.is_null())
+                || args.get("radius_end").is_some_and(|v| !v.is_null())
+            {
+                let parse_r = |key: &str| -> Result<f32, AiError> {
+                    match args.get(key).filter(|v| !v.is_null()) {
+                        None => Ok(radius),
+                        Some(v) => {
+                            let r = v.as_f64().ok_or_else(|| {
+                                AiError::InvalidArguments(format!("'{key}' must be a number"))
+                            })? as f32;
+                            if !r.is_finite() || r <= 0.001 {
+                                return Err(AiError::InvalidArguments(format!(
+                                    "'{key}' must be finite and > 0.001"
+                                )));
+                            }
+                            Ok(r)
+                        }
+                    }
+                };
+                let r_start = parse_r("radius_start")?;
+                let r_end = parse_r("radius_end")?;
+                let denom = (points.len() - 1).max(1) as f32;
+                let rs: Vec<f32> = (0..points.len())
+                    .map(|i| {
+                        let t = i as f32 / denom;
+                        r_start + (r_end - r_start) * t
+                    })
+                    .collect();
+                Some(rs)
+            } else {
+                None
+            };
             let flatness = args.get("flatness").and_then(Value::as_f64).unwrap_or(0.3) as f32;
             let material = parse_palette_index(args, 4)?;
             let name = args
@@ -770,7 +826,125 @@ pub(super) fn execute(
                     name,
                     points,
                     radius,
+                    radii,
                     flatness,
+                    material,
+                },
+            )?;
+            let node_id = scene.selected_node;
+            let faces = node_id
+                .and_then(|id| scene.lowpoly_meshes.get(&id))
+                .map_or(0, |m| m.faces.len());
+            Ok(json!({
+                "ok": true,
+                "node_id": node_id.map(|n| n.0),
+                "faces": faces
+            }))
+        }
+        "mesh_create_sweep" => {
+            let prof_arr = args
+                .get("profile")
+                .and_then(Value::as_array)
+                .ok_or_else(|| AiError::InvalidArguments("missing 'profile' array".into()))?;
+            if prof_arr.len() < 2 {
+                return Err(AiError::InvalidArguments(
+                    "'profile' must have at least 2 [x,y] points".into(),
+                ));
+            }
+            let mut profile = Vec::with_capacity(prof_arr.len());
+            for (i, item) in prof_arr.iter().enumerate() {
+                let Some(arr) = item.as_array() else {
+                    return Err(AiError::InvalidArguments(format!(
+                        "'profile[{i}]' must be [x,y]"
+                    )));
+                };
+                if arr.len() != 2 {
+                    return Err(AiError::InvalidArguments(format!(
+                        "'profile[{i}]' must have 2 numbers"
+                    )));
+                }
+                let x = arr[0].as_f64().ok_or_else(|| {
+                    AiError::InvalidArguments(format!("'profile[{i}][0]' must be a number"))
+                })? as f32;
+                let y = arr[1].as_f64().ok_or_else(|| {
+                    AiError::InvalidArguments(format!("'profile[{i}][1]' must be a number"))
+                })? as f32;
+                profile.push([x, y]);
+            }
+            let path_arr = args
+                .get("path")
+                .and_then(Value::as_array)
+                .ok_or_else(|| AiError::InvalidArguments("missing 'path' array".into()))?;
+            if path_arr.len() < 2 {
+                return Err(AiError::InvalidArguments(
+                    "'path' must have at least 2 [x,y,z] points".into(),
+                ));
+            }
+            let mut path = Vec::with_capacity(path_arr.len());
+            for (i, item) in path_arr.iter().enumerate() {
+                let Some(arr) = item.as_array() else {
+                    return Err(AiError::InvalidArguments(format!(
+                        "'path[{i}]' must be [x,y,z]"
+                    )));
+                };
+                if arr.len() != 3 {
+                    return Err(AiError::InvalidArguments(format!(
+                        "'path[{i}]' must have 3 numbers"
+                    )));
+                }
+                let x = arr[0].as_f64().ok_or_else(|| {
+                    AiError::InvalidArguments(format!("'path[{i}][0]' must be a number"))
+                })? as f32;
+                let y = arr[1].as_f64().ok_or_else(|| {
+                    AiError::InvalidArguments(format!("'path[{i}][1]' must be a number"))
+                })? as f32;
+                let z = arr[2].as_f64().ok_or_else(|| {
+                    AiError::InvalidArguments(format!("'path[{i}][2]' must be a number"))
+                })? as f32;
+                path.push(glam::Vec3::new(x, y, z));
+            }
+            let closed_profile = args
+                .get("closed_profile")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let cap_ends = args
+                .get("cap_ends")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let smooth_path = args
+                .get("smooth_path")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let scale_end = match args.get("scale_end").filter(|v| !v.is_null()) {
+                None => 1.0f32,
+                Some(v) => {
+                    let s = v.as_f64().ok_or_else(|| {
+                        AiError::InvalidArguments("'scale_end' must be a finite number".into())
+                    })? as f32;
+                    if !s.is_finite() || s <= 0.001 {
+                        return Err(AiError::InvalidArguments(
+                            "'scale_end' must be finite and > 0.001".into(),
+                        ));
+                    }
+                    s
+                }
+            };
+            let material = parse_palette_index(args, 4)?;
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("SweepMesh")
+                .to_string();
+            history.execute(
+                scene,
+                Command::CreateSweepMesh {
+                    name,
+                    profile,
+                    path,
+                    closed_profile,
+                    cap_ends,
+                    smooth_path,
+                    scale_end,
                     material,
                 },
             )?;
@@ -791,7 +965,60 @@ pub(super) fn execute(
                 .ok_or_else(|| AiError::InvalidArguments("missing 'filename'".into()))?;
             let target = resolve_safe_export_path(allowed_export_dir, filename)?;
             let material = parse_palette_index(args, 4)?;
-            let (default_name, mesh) = import_mesh_from_path(&target, material)?;
+            let target_height = match args.get("target_height").filter(|v| !v.is_null()) {
+                None => None,
+                Some(v) => {
+                    let h = v.as_f64().ok_or_else(|| {
+                        AiError::InvalidArguments(
+                            "'target_height' must be a positive number".into(),
+                        )
+                    })? as f32;
+                    if !h.is_finite() || h <= 1e-4 {
+                        return Err(AiError::InvalidArguments(
+                            "'target_height' must be finite and > 0.0001".into(),
+                        ));
+                    }
+                    Some(h)
+                }
+            };
+            let center_pivot = match args.get("center_pivot").filter(|v| !v.is_null()) {
+                None => None,
+                Some(Value::Bool(true)) => Some(tessel_core::PrimitiveAnchor::Bottom),
+                Some(Value::Bool(false)) => None,
+                Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                    "bottom" | "bottom_center" => Some(tessel_core::PrimitiveAnchor::Bottom),
+                    "center" => Some(tessel_core::PrimitiveAnchor::Center),
+                    "top" => Some(tessel_core::PrimitiveAnchor::Top),
+                    "none" => None,
+                    other => {
+                        return Err(AiError::InvalidArguments(format!(
+                            "unsupported center_pivot '{other}'; use bottom|center|top|none"
+                        )));
+                    }
+                },
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'center_pivot' must be a boolean or 'bottom'|'center'|'top'|'none'".into(),
+                    ));
+                }
+            };
+            let auto_up_axis = args
+                .get("auto_up_axis")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let (default_name, mut mesh) = import_mesh_from_path(&target, material)?;
+            let norm_report = if target_height.is_some() || center_pivot.is_some() || auto_up_axis {
+                Some(tessel_core::normalize_imported_mesh(
+                    &mut mesh,
+                    &tessel_core::MeshImportNormalizeOptions {
+                        target_height,
+                        center_pivot,
+                        auto_up_axis,
+                    },
+                )?)
+            } else {
+                None
+            };
             let verts = mesh.vertices.len();
             let faces = mesh.faces.len();
             let name = args
@@ -806,12 +1033,22 @@ pub(super) fn execute(
                     mesh: Box::new(mesh),
                 },
             )?;
-            Ok(json!({
+            let mut out = json!({
                 "ok": true,
                 "node_id": scene.selected_node.map(|n| n.0),
                 "vertices": verts,
                 "faces": faces
-            }))
+            });
+            if let Some(rep) = norm_report {
+                out["normalized"] = json!({
+                    "rotated_z_to_y": rep.rotated_z_to_y,
+                    "applied_scale": rep.applied_scale,
+                    "pivot_shift": rep.pivot_shift,
+                    "bounds_min": rep.bounds_min,
+                    "bounds_max": rep.bounds_max,
+                });
+            }
+            Ok(out)
         }
         "mesh_fill_texture" => {
             let node_id = args
@@ -3460,6 +3697,126 @@ pub(super) fn execute(
                 history.execute(scene, Command::SetMeshVertexColors { node_id, updates })?;
             }
             Ok(json!({ "ok": true, "node_id": node_id.0, "updated_vertices": updated_count }))
+        }
+        "mesh_paint_gradient" => {
+            let node_id = args
+                .get("node_id")
+                .and_then(Value::as_u64)
+                .map(NodeId)
+                .or(scene.selected_node)
+                .ok_or_else(|| AiError::InvalidArguments("missing 'node_id'".into()))?;
+            let parse_rgba = |key: &str| -> Result<[f32; 4], AiError> {
+                let arr = args
+                    .get(key)
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| AiError::InvalidArguments(format!("missing '{key}' array")))?;
+                if arr.len() != 3 && arr.len() != 4 {
+                    return Err(AiError::InvalidArguments(format!(
+                        "'{key}' must have 3 or 4 numbers in 0.0..=1.0"
+                    )));
+                }
+                let mut out = [1.0f32; 4];
+                for (i, item) in arr.iter().enumerate() {
+                    let v = item.as_f64().ok_or_else(|| {
+                        AiError::InvalidArguments(format!("'{key}[{i}]' must be a number"))
+                    })? as f32;
+                    if !v.is_finite() {
+                        return Err(AiError::InvalidArguments(format!(
+                            "'{key}[{i}]' must be finite"
+                        )));
+                    }
+                    out[i] = v.clamp(0.0, 1.0);
+                }
+                Ok(out)
+            };
+            let start_color = parse_rgba("start_color")?;
+            let end_color = parse_rgba("end_color")?;
+            let axis = match args.get("axis").filter(|v| !v.is_null()) {
+                None => [0.0, 1.0, 0.0],
+                Some(val) => {
+                    let arr = val.as_array().ok_or_else(|| {
+                        AiError::InvalidArguments("'axis' must be a 3-number array [x,y,z]".into())
+                    })?;
+                    if arr.len() != 3 {
+                        return Err(AiError::InvalidArguments(
+                            "'axis' must have 3 numbers".into(),
+                        ));
+                    }
+                    let mut out = [0.0f32; 3];
+                    for (i, item) in arr.iter().enumerate() {
+                        let v = item.as_f64().ok_or_else(|| {
+                            AiError::InvalidArguments(format!("'axis[{i}]' must be a number"))
+                        })? as f32;
+                        if !v.is_finite() {
+                            return Err(AiError::InvalidArguments(format!(
+                                "'axis[{i}]' must be finite"
+                            )));
+                        }
+                        out[i] = v;
+                    }
+                    out
+                }
+            };
+            let parse_opt_f32 = |key: &str| -> Result<Option<f32>, AiError> {
+                match args.get(key).filter(|v| !v.is_null()) {
+                    None => Ok(None),
+                    Some(v) => {
+                        let n = v.as_f64().ok_or_else(|| {
+                            AiError::InvalidArguments(format!("'{key}' must be a finite number"))
+                        })? as f32;
+                        if !n.is_finite() {
+                            return Err(AiError::InvalidArguments(format!(
+                                "'{key}' must be finite"
+                            )));
+                        }
+                        Ok(Some(n))
+                    }
+                }
+            };
+            let min_t = parse_opt_f32("min_t")?;
+            let max_t = parse_opt_f32("max_t")?;
+            let power = parse_opt_f32("power")?.unwrap_or(1.0);
+            let blend_mode = match args
+                .get("blend_mode")
+                .filter(|v| !v.is_null())
+                .map(|v| {
+                    v.as_str().ok_or_else(|| {
+                        AiError::InvalidArguments("'blend_mode' must be a string".into())
+                    })
+                })
+                .transpose()?
+                .unwrap_or("replace")
+            {
+                "replace" => tessel_core::GradientBlendMode::Replace,
+                "multiply" => tessel_core::GradientBlendMode::Multiply,
+                "mix" => tessel_core::GradientBlendMode::Mix,
+                other => {
+                    return Err(AiError::InvalidArguments(format!(
+                        "unsupported blend_mode '{other}'; use replace|multiply|mix"
+                    )));
+                }
+            };
+            let blend_factor = parse_opt_f32("blend_factor")?.unwrap_or(1.0);
+            let params = tessel_core::PaintGradientParams {
+                axis,
+                start_color,
+                end_color,
+                min_t,
+                max_t,
+                power,
+                blend_mode,
+                blend_factor,
+            };
+            history.execute(scene, Command::PaintMeshGradient { node_id, params })?;
+            let vertex_count = scene
+                .lowpoly_meshes
+                .get(&node_id)
+                .map_or(0, |m| m.vertex_colors.len());
+            Ok(json!({
+                "ok": true,
+                "node_id": node_id.0,
+                "colored_vertices": vertex_count
+            }))
         }
         "mesh_set_proxy_normals" => {
             let node_id = args

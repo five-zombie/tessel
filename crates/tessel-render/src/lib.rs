@@ -1,3 +1,4 @@
+pub mod background_pass;
 pub mod camera;
 pub mod error;
 pub mod grid_pass;

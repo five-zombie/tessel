@@ -29,8 +29,14 @@ pub use npr::{
     compute_smooth_outline_normals, dilate_rgba_texture, validate_mesh_topology, AlphaMode,
     TopologyReport,
 };
-pub use ops::{apply_primitive_anchor, TerrainParams};
-pub use paint::{paint_mesh_spot_3d, PaintSpot3DParams};
+pub use ops::{
+    apply_primitive_anchor, normalize_imported_mesh, MeshImportNormalizeOptions,
+    MeshNormalizeReport, TerrainParams,
+};
+pub use paint::{
+    paint_mesh_gradient, paint_mesh_spot_3d, GradientBlendMode, PaintGradientParams,
+    PaintSpot3DParams,
+};
 pub use pipeline::{
     cleanup_mesh, evaluate_modifier_stack, extract_rgba_silhouette_and_palette, pack_orm_texture,
     preflight_check_scene, CollisionHull, ImageSilhouettePalette, MeshModifier, PreflightIssue,

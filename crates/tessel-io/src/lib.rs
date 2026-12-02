@@ -1,6 +1,7 @@
 pub mod error;
 pub mod gltf;
 pub mod mesh_io;
+pub mod prefab;
 pub mod project;
 pub mod rig_io;
 pub mod sprite;
@@ -24,6 +25,10 @@ pub use mesh_io::{
     export_obj_string, export_obj_string_with_options, export_stl_bytes,
     export_stl_bytes_with_options, import_glb_bytes, import_glb_rig_bytes, import_mesh_from_path,
     import_mesh_texture_from_path, import_obj_str,
+};
+pub use prefab::{
+    decode_prefab_json, encode_prefab_json, extract_prefab_from_scene, list_prefabs_in_dir,
+    load_prefab, save_prefab_atomic, PrefabFile, PREFAB_FILE_SUFFIX, PREFAB_SCHEMA_VERSION,
 };
 pub use project::{
     decode_tessel_project, encode_tessel_project, encode_tessel_project_with_thumbnail,

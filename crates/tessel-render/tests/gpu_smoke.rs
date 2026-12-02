@@ -1323,3 +1323,134 @@ fn smoke_a3_draft_mode_chunk_rebuild_shadow_and_viewport_caching() {
         "unexpected wgpu validation error on A3 draft/cache pipeline: {validation_err:?}"
     );
 }
+
+#[test]
+fn b1_c2a_c3b_background_soft_shadows_and_node_overrides_gpu_smoke() {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        return;
+    };
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut scene = SceneState::new();
+    let mut history = tessel_core::HistoryStack::new();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::CreatePrimitiveMesh {
+                name: "Pillar".into(),
+                kind: tessel_core::PrimitiveKind::Cube,
+                size: 1.0,
+                material: PaletteIndex::new(3).unwrap(),
+            },
+        )
+        .unwrap();
+    let mesh_id = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::PaintMeshGradient {
+                node_id: mesh_id,
+                params: tessel_core::PaintGradientParams::default(),
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetNodeMaterialOverride {
+                node_id: mesh_id,
+                override_data: Some(tessel_core::NodeMaterialOverride {
+                    color_tint: [1.15, 0.9, 0.85],
+                    roughness_offset: -0.2,
+                }),
+            },
+        )
+        .unwrap();
+
+    let mut viewport = ViewportRenderer::new(&device, 64, 64);
+    let cam = OrbitCamera::new();
+    let cam_2d = PixelCamera2D::new();
+
+    let render_capture = |vp: &mut ViewportRenderer, sc: &SceneState| -> Vec<u8> {
+        vp.sync_scene(&device, &queue, sc, None, None);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("tessel-smoke-b1-c2a-c3b"),
+        });
+        vp.render(&queue, &mut enc, sc, &cam, &cam_2d, 1.0, true);
+        queue.submit(Some(enc.finish()));
+        vp.capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+            .expect("readback must succeed")
+            .2
+    };
+
+    // 1. Solid background + soft shadows (C2a)
+    let mut env = tessel_core::EnvironmentSettings::dark_studio();
+    env.shadow_softness = 2.5;
+    env.shadow_bias = 0.001;
+    env.shadow_normal_bias = 1.25;
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetEnvironmentSettings(env),
+        )
+        .unwrap();
+    let solid_rgba = render_capture(&mut viewport, &scene);
+
+    // 2. Gradient background (B1)
+    env.background_mode = tessel_core::ViewportBackgroundMode::Gradient;
+    env.background_secondary_color = [0.2, 0.45, 0.85];
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetEnvironmentSettings(env),
+        )
+        .unwrap();
+    let grad_rgba = render_capture(&mut viewport, &scene);
+    assert_ne!(
+        solid_rgba, grad_rgba,
+        "Gradient background must differ from Solid"
+    );
+
+    // 3. Checkerboard background (B1)
+    env.background_mode = tessel_core::ViewportBackgroundMode::Checkerboard;
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetEnvironmentSettings(env),
+        )
+        .unwrap();
+    let checker_rgba = render_capture(&mut viewport, &scene);
+    assert_ne!(
+        grad_rgba, checker_rgba,
+        "Checkerboard background must differ from Gradient"
+    );
+
+    // 4. Procedural Sky background (Sunset preset, B1)
+    let sky_env = tessel_core::EnvironmentSettings::from_sky_preset(tessel_core::SkyPreset::Sunset);
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetEnvironmentSettings(sky_env),
+        )
+        .unwrap();
+    let sky_rgba = render_capture(&mut viewport, &scene);
+    assert_ne!(
+        solid_rgba, sky_rgba,
+        "Procedural Sky must differ from Solid"
+    );
+
+    // 5. Pixel mode fallback for Sky -> Solid without validation error
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetMode(tessel_core::AppMode::Pixel),
+        )
+        .unwrap();
+    let _pixel_sky_fallback = render_capture(&mut viewport, &scene);
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on B1/C2a/C3b GPU smoke test: {validation_err:?}"
+    );
+}

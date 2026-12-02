@@ -5865,3 +5865,307 @@ fn phase_b2_b3_audit_regressions() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn phases_c2a_c3b_d1a_d3a_end_to_end_and_undo() {
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let dir = std::env::temp_dir().join(format!(
+        "tessel_phases_c2a_c3b_d1a_d3a_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+
+    // 0. B1 & C2a legacy EnvironmentSettings serde backward-compat
+    let legacy_env_json = r#"{
+        "background_color": [0.0431, 0.0549, 0.0784],
+        "sky_horizon_color": [0.05, 0.08, 0.13],
+        "sky_zenith_color": [0.45, 0.60, 0.85],
+        "show_grid": true,
+        "grid_spacing": 1.0,
+        "grid_opacity": 1.0,
+        "grid_color": [0.24, 0.26, 0.31],
+        "show_ground_shadow": true,
+        "ground_shadow_opacity": 0.88,
+        "pedestal_color": [0.065, 0.075, 0.095]
+    }"#;
+    let parsed_env: tessel_core::EnvironmentSettings =
+        serde_json::from_str(legacy_env_json).unwrap();
+    assert_eq!(
+        parsed_env.background_mode,
+        tessel_core::ViewportBackgroundMode::Solid
+    );
+    assert_eq!(parsed_env.sky_preset, tessel_core::SkyPreset::Daylight);
+    assert!((parsed_env.shadow_softness - 1.0).abs() < 1e-6);
+
+    // 1. C2a: scene_set_environment shadow_softness / shadow_bias / shadow_normal_bias + undo
+    let env_res = execute_tool_call(
+        "scene_set_environment",
+        &json!({
+            "shadow_softness": 2.5,
+            "shadow_bias": 0.002,
+            "shadow_normal_bias": 1.75
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(env_res["ok"], true);
+    assert!((scene.environment.shadow_softness - 2.5).abs() < 1e-5);
+    assert!((scene.environment.shadow_bias - 0.002).abs() < 1e-5);
+    assert!((scene.environment.shadow_normal_bias - 1.75).abs() < 1e-5);
+    history.undo(&mut scene).unwrap();
+    assert!((scene.environment.shadow_softness - 1.0).abs() < 1e-5);
+
+    // 2. D1a: tapered curve_tube (radii + radius_start/radius_end) & mesh_create_sweep
+    let tube_res = execute_tool_call(
+        "mesh_create_curve_tube",
+        &json!({
+            "name": "TaperFinger",
+            "points": [[0.0, 0.0, 0.0], [0.0, 0.5, 0.1], [0.0, 1.0, 0.0]],
+            "radii": [0.15, 0.10, 0.04],
+            "flatness": 1.0,
+            "palette_index": 3
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(tube_res["ok"], true);
+    let tube_id = tessel_core::NodeId(tube_res["node_id"].as_u64().unwrap());
+    assert!(scene.lowpoly_meshes.get(&tube_id).unwrap().faces.len() > 16);
+
+    // Mismatched radii length must be rejected
+    assert!(execute_tool_call(
+        "mesh_create_curve_tube",
+        &json!({
+            "points": [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            "radii": [0.1, 0.2, 0.3]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_err());
+
+    let sweep_res = execute_tool_call(
+        "mesh_create_sweep",
+        &json!({
+            "name": "ArchMolding",
+            "profile": [[-0.1, -0.1], [0.1, -0.1], [0.1, 0.1], [-0.1, 0.1]],
+            "path": [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 2.0, 0.0]],
+            "closed_profile": true,
+            "cap_ends": true,
+            "smooth_path": true,
+            "scale_end": 0.5,
+            "palette_index": 4
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(sweep_res["ok"], true);
+    let sweep_id = tessel_core::NodeId(sweep_res["node_id"].as_u64().unwrap());
+    assert!(scene.lowpoly_meshes.get(&sweep_id).unwrap().faces.len() >= 10);
+
+    // 3. C3b: mesh_paint_gradient, scene_set_node_tint, palette_remap, palette_prune + undo
+    let grad_res = execute_tool_call(
+        "mesh_paint_gradient",
+        &json!({
+            "node_id": sweep_id.0,
+            "axis": [0.0, 1.0, 0.0],
+            "start_color": [0.2, 0.2, 0.2, 1.0],
+            "end_color": [1.0, 0.9, 0.8, 1.0],
+            "blend_mode": "replace"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(grad_res["ok"], true);
+    assert!(!scene
+        .lowpoly_meshes
+        .get(&sweep_id)
+        .unwrap()
+        .vertex_colors
+        .is_empty());
+
+    let tint_res = execute_tool_call(
+        "scene_set_node_tint",
+        &json!({
+            "node_id": sweep_id.0,
+            "color_tint": [1.2, 0.85, 0.7],
+            "roughness_offset": -0.25
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(tint_res["ok"], true);
+    let ov = scene.node_material_overrides.get(&sweep_id).unwrap();
+    assert!((ov.color_tint[0] - 1.2).abs() < 1e-5);
+    assert!((ov.roughness_offset - (-0.25)).abs() < 1e-5);
+
+    // Remap palette slot 4 -> 3 and remove source slot 4, then undo
+    let remap_res = execute_tool_call(
+        "palette_remap",
+        &json!({ "from": 4, "to": 3, "remove_source": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(remap_res["ok"], true);
+    assert!(scene
+        .lowpoly_meshes
+        .get(&sweep_id)
+        .unwrap()
+        .faces
+        .iter()
+        .all(|f| f.material.get() == 3));
+    assert!(scene
+        .palette
+        .get(tessel_core::PaletteIndex::new(4).unwrap())
+        .is_none());
+    history.undo(&mut scene).unwrap();
+    assert!(scene
+        .lowpoly_meshes
+        .get(&sweep_id)
+        .unwrap()
+        .faces
+        .iter()
+        .all(|f| f.material.get() == 4));
+    assert!(scene
+        .palette
+        .get(tessel_core::PaletteIndex::new(4).unwrap())
+        .is_some());
+
+    // Prune unused palette slots (studio_default has 8 slots; only active_color, 3, 4 are used)
+    let before_pal = scene.palette.len();
+    let prune_res =
+        execute_tool_call("palette_prune", &json!({}), &mut scene, &mut history, &dir).unwrap();
+    assert_eq!(prune_res["ok"], true);
+    assert!(scene.palette.len() < before_pal);
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.palette.len(), before_pal);
+
+    // 4. D3a: mesh_import normalization (auto_up_axis + target_height + center_pivot)
+    // Write a simple Z-up tall OBJ box (Z from 0..4, X from 10..11, Y from 10..11)
+    let obj_path = dir.join("zup_pillar.obj");
+    std::fs::write(
+        &obj_path,
+        "v 10 10 0\nv 11 10 0\nv 11 11 0\nv 10 11 0\nv 10 10 4\nv 11 10 4\nv 11 11 4\nv 10 11 4\n\
+         f 1 2 3 4\nf 5 8 7 6\nf 1 5 6 2\nf 2 6 7 3\nf 3 7 8 4\nf 4 8 5 1\n",
+    )
+    .unwrap();
+    let imp_res = execute_tool_call(
+        "mesh_import",
+        &json!({
+            "filename": "zup_pillar.obj",
+            "name": "NormalizedPillar",
+            "auto_up_axis": true,
+            "target_height": 2.0,
+            "center_pivot": "bottom"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(imp_res["ok"], true);
+    assert_eq!(imp_res["normalized"]["rotated_z_to_y"], true);
+    let imp_id = tessel_core::NodeId(imp_res["node_id"].as_u64().unwrap());
+    let (mn, mx) = scene.lowpoly_meshes.get(&imp_id).unwrap().bounds();
+    assert!((mn.y - 0.0).abs() < 1e-4, "bottom pivot min_y = {}", mn.y);
+    assert!((mx.y - 2.0).abs() < 1e-4, "target_height max_y = {}", mx.y);
+    assert!(((mn.x + mx.x) * 0.5).abs() < 1e-4);
+    assert!(((mn.z + mx.z) * 0.5).abs() < 1e-4);
+
+    // 5. D3a: Local Prefab save / list / load + path traversal rejection + undo
+    let grp_res = execute_tool_call(
+        "scene_create_group",
+        &json!({ "name": "WallSegment" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let grp_id = tessel_core::NodeId(grp_res["node_id"].as_u64().unwrap());
+    execute_tool_call(
+        "scene_set_parent",
+        &json!({ "node_id": sweep_id.0, "parent_node_id": grp_id.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // Path traversal in prefab name must fail
+    assert!(execute_tool_call(
+        "project_prefab_save",
+        &json!({ "name": "../escape", "node_id": grp_id.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_err());
+
+    let save_res = execute_tool_call(
+        "project_prefab_save",
+        &json!({ "name": "wall_seg", "node_id": grp_id.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(save_res["ok"], true);
+    assert_eq!(save_res["node_count"], 2);
+
+    let list_res = execute_tool_call(
+        "project_prefab_list",
+        &json!({}),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(list_res["count"], 1);
+    assert_eq!(list_res["prefabs"][0], "wall_seg");
+
+    let count_before_load = scene.nodes.len();
+    let load_res = execute_tool_call(
+        "project_prefab_load",
+        &json!({ "name": "wall_seg", "position": [5.0, 0.0, 0.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(load_res["ok"], true);
+    assert_eq!(load_res["node_count"], 2);
+    assert_eq!(scene.nodes.len(), count_before_load + 2);
+    let loaded_root = tessel_core::NodeId(load_res["root_node_id"].as_u64().unwrap());
+    assert!(
+        (scene
+            .nodes
+            .get(&loaded_root)
+            .unwrap()
+            .transform
+            .translation
+            .x
+            - 5.0)
+            .abs()
+            < 1e-4
+    );
+
+    // Undo prefab load removes all inserted nodes cleanly
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.nodes.len(), count_before_load);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,0 +1,16 @@
+# crates/tessel-render/src/overlay_pass.rs
+
+- imports: 2 exact, 0 lazy (7 specifiers unresolved)
+- `OverlayVertex` (struct, line 15)
+- `OverlayPass` (struct, line 21)
+- `PlacementGhost` (struct, line 32)
+- `OverlayPass.new` (method, line 38) calls 0 linked, 28 skipped (local-receiver 16, external-callee 12)
+- `OverlayPass.update_lines` (method, line 142) calls 18 linked, 110 skipped (local-receiver 97, external-callee 13)
+- `OverlayPass.update_camera` (method, line 425) calls 0 linked, 2 skipped (local-receiver 2)
+- `OverlayPass.draw` (method, line 429) calls 0 linked, 5 skipped (local-receiver 5)
+- `push_octahedral_stick` (function, line 443) calls 4 linked, 11 skipped (local-receiver 11)
+- `push_line` (function, line 489) calls 0 linked, 4 skipped (local-receiver 4)
+- `push_wire_box` (function, line 500) calls 1 linked, 8 skipped (external-callee 8)
+- `push_move_gizmo` (function, line 530) calls 5 linked, 8 skipped (external-callee 1, local-receiver 7)
+- `node_world_rotation` (function, line 563) calls 0 linked, 7 skipped (external-callee 1, local-receiver 6)
+- `push_scale_gizmo` (function, line 588) calls 2 linked, 2 skipped (external-callee 2)

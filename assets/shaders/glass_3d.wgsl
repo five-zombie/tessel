@@ -16,6 +16,8 @@ struct MaterialUniform {
     face_sdf_light: vec4<f32>,
     /// [emissive_intensity, use_palette_mat_lut, transmission, ior]
     hdr_flags: vec4<f32>,
+    /// Per-node [tint_r, tint_g, tint_b, roughness_offset]
+    node_override: vec4<f32>,
 };
 
 struct ShadowMapUniform {

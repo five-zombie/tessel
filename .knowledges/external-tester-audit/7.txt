@@ -1,0 +1,21 @@
+Masih ada beberapa poin lagi—kali ini lebih menyentuh **arsitektur protokol MCP**, **kontrol shading *low-mid poly***, dan **ergonomi manipulasi scene**:
+
+## 1. Efisiensi Protokol MCP untuk AI
+
+* **Mode-Scoped Toolsets (Modular Tools):** Saat ini Tessel MCP mengekspos 100+ tool sekaligus (Pixel, Voxel, Low-Poly, Character Rigging, Animation) di setiap sesi. Opsi *flag* saat *startup* (mis. `--modes=lowpoly,scene,camera`) atau *lazy tool loading* akan menghemat ribuan token konteks dan mengurangi risiko AI salah pilih tool.
+* **Dukungan `node_name` selain `node_id`:** Hampir semua tool saat ini hanya menerima `node_id` berupa angka integer yang mudah bergeser setelah `mesh_join` atau `scene_delete_node`. Mengizinkan referensi lewat nama unik (atau *glob* seperti `House_*` untuk operasi massal) membuat *scripting* AI jauh lebih tahan error.
+* **Transformasi Relatif & Ruang Lokal:** Di `scene_set_node_transform`, posisi dan rotasi saat ini selalu *absolute world*. Menambahkan opsi `space: "local" | "world"` serta `delta_position` / `delta_rotation_deg` memudahkan pergeseran halus tanpa harus membaca koordinat lama dulu.
+
+## 2. Kualitas Shading Low–Mid Poly
+
+* **Auto-Smooth by Angle (`smooth_angle_deg`):** `mesh_set_shading` saat ini hanya *boolean* (`smooth: true/false`). Pada arsitektur atau *hard-surface*, `smooth: true` sering menimbulkan *shading artifact* melengkung di bidang datar. Opsi *auto-smooth* berdasarkan sudut (mis. 35°–45°) menjaga tepi tajam tetap tegas sambil menghaluskan sisi lengkung.
+* **Vertex Color Blending untuk Transisi Material:** `mesh_set_face_material` menghasilkan batas warna yang patah di tepi poligon. Memanfaatkan *vertex color* untuk memadukan dua warna/material secara halus sangat efektif untuk efek lumut yang naik dari dasar tembok atau transisi otot ke tulang di permukaan organik.
+* **Billboard / Crossed-Plane Cards (`mesh_create_billboard`):** Untuk efek uap, debu, api, atau dedaunan rimbun, bidang tipis bertekstur *alpha* (yang bisa diatur menghadap kamera atau bersilang) jauh lebih ringan dan natural dibandingkan menumpuk *sphere* 3D.
+
+## 3. Ergonomi Penataan Scene & Diagnostik
+
+* **Auto-Ground / Align (`scene_ground_node`):** Satu perintah untuk langsung menjatuhkan dasar *bounding box* objek tepat ke `y = 0` atau ke permukaan *mesh* terrain di bawahnya—menghilangkan masalah rumah/pohon yang melayang tipis atau tenggelam.
+* **Peringatan Otomatis di Respons `scene_batch`:** Mengembalikan daftar *warning* ringan di akhir batch (mis. jika ada *z-fighting* antar bidang yang berimpit, skala negatif, atau *node* keluar jauh dari *bounds* scene) membantu mendeteksi cacat visual sebelum render.
+* **Isolasi *Context* GPU untuk Screenshot:** Jika `viewport_screenshot` *timeout* saat GUI live terbuka, biasanya terjadi rebutan *context* GPU atau *deadlock* pada *main thread*. Memisahkan *render request* ke *queue* jendela GUI (atau menyediakan opsi *render scale* `0.5x`) akan membuatnya jauh lebih stabil di berbagai perangkat.
+
+Kalau seluruh masukan dari awal sampai sekarang mau kamu jadikan bahan kerja, mau saya susun menjadi **tabel prioritas *roadmap* (High / Medium / Low Impact vs Effort)** biar gampang dipilih mana yang dieksekusi duluan?

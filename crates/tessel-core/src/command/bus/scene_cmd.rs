@@ -54,6 +54,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             let previous_extras = scene.node_extras.remove(id);
             let previous_collision_hull = scene.collision_hulls.remove(id);
             let previous_mesh_instances = scene.mesh_instances.remove(id);
+            let previous_material_override = scene.node_material_overrides.remove(id);
             let previous_selection = scene.selected_node;
             let previous_selected_face = scene.selected_face;
             if scene.selected_node == Some(*id) {
@@ -111,6 +112,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 previous_extras,
                 previous_collision_hull,
                 previous_mesh_instances,
+                previous_material_override,
             }
         }
         Command::SelectNode(target) => {
@@ -288,6 +290,9 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             }
             if let Some(volume) = scene.voxel_volumes.get(node_id).cloned() {
                 scene.voxel_volumes.insert(id, volume);
+            }
+            if let Some(mat_ov) = scene.node_material_overrides.get(node_id).copied() {
+                scene.node_material_overrides.insert(id, mat_ov);
             }
             if let Some(canvas) = scene.pixel_canvases.get(node_id).cloned() {
                 scene.pixel_canvases.insert(id, canvas);
@@ -541,6 +546,271 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             let previous = scene.lighting;
             scene.lighting = validated;
             UndoDelta::RestoreLightingSettings(previous)
+        }
+        Command::SetNodeMaterialOverride {
+            node_id,
+            override_data,
+        } => {
+            if !scene.nodes.contains_key(node_id) {
+                return Err(CoreError::NodeNotFound(*node_id));
+            }
+            let validated = match override_data {
+                Some(ov) => {
+                    let v = ov.validated()?;
+                    if v.is_identity() {
+                        None
+                    } else {
+                        Some(v)
+                    }
+                }
+                None => None,
+            };
+            let previous = match validated {
+                Some(v) => scene.node_material_overrides.insert(*node_id, v),
+                None => scene.node_material_overrides.remove(node_id),
+            };
+            UndoDelta::RestoreNodeMaterialOverride {
+                node_id: *node_id,
+                previous,
+            }
+        }
+        Command::RemapPaletteIndex {
+            from,
+            to,
+            remove_source,
+        } => {
+            if scene.palette.get(*to).is_none() {
+                return Err(CoreError::OutOfBounds);
+            }
+            let mut voxel_coords = Vec::new();
+            let mut mesh_faces = Vec::new();
+            let mut pixel_cells = Vec::new();
+            if *from != *to {
+                for (&nid, vol) in scene.voxel_volumes.iter_mut() {
+                    let matching: Vec<VoxelCoord> = vol
+                        .iter_voxels()
+                        .into_iter()
+                        .filter_map(|(coord, idx)| (idx == *from).then_some(coord))
+                        .collect();
+                    for coord in matching {
+                        let _ = vol.set(coord, Some(*to));
+                        voxel_coords.push((nid, coord));
+                    }
+                }
+                for (&nid, mesh) in scene.lowpoly_meshes.iter_mut() {
+                    let mut touched = false;
+                    for (fi, face) in mesh.faces.iter_mut().enumerate() {
+                        if face.material == *from {
+                            face.material = *to;
+                            mesh_faces.push((nid, fi));
+                            touched = true;
+                        }
+                    }
+                    if touched {
+                        mesh.mark_dirty();
+                    }
+                }
+                for (&nid, canvas) in scene.pixel_canvases.iter_mut() {
+                    let mut touched = false;
+                    for (fi, frame) in canvas.frames.iter_mut().enumerate() {
+                        for (li, layer) in frame.layers.iter_mut().enumerate() {
+                            for (pi, cell) in layer.pixels_mut().iter_mut().enumerate() {
+                                if *cell == Some(*from) {
+                                    *cell = Some(*to);
+                                    pixel_cells.push((nid, fi, li, pi));
+                                    touched = true;
+                                }
+                            }
+                        }
+                    }
+                    if touched {
+                        canvas.mark_full_dirty();
+                    }
+                }
+            }
+            let previous_active_color = scene.active_color;
+            if scene.active_color == *from {
+                scene.active_color = *to;
+            }
+            let removed_entry = if *remove_source && *from != *to {
+                scene.palette.remove(*from)
+            } else {
+                None
+            };
+            UndoDelta::RestorePaletteRemap {
+                from: *from,
+                voxel_coords,
+                mesh_faces,
+                pixel_cells,
+                previous_active_color,
+                removed_entry,
+            }
+        }
+        Command::PruneUnusedPalette => {
+            let mut used = std::collections::BTreeSet::new();
+            used.insert(scene.active_color);
+            for vol in scene.voxel_volumes.values() {
+                for (_, idx) in vol.iter_voxels() {
+                    used.insert(idx);
+                }
+            }
+            for mesh in scene.lowpoly_meshes.values() {
+                for face in &mesh.faces {
+                    used.insert(face.material);
+                }
+            }
+            for canvas in scene.pixel_canvases.values() {
+                for frame in &canvas.frames {
+                    for layer in &frame.layers {
+                        for idx in layer.pixels().iter().flatten() {
+                            used.insert(*idx);
+                        }
+                    }
+                }
+            }
+            let to_remove: Vec<PaletteIndex> = scene
+                .palette
+                .iter()
+                .map(|(&idx, _)| idx)
+                .filter(|idx| !used.contains(idx))
+                .collect();
+            let mut removed = Vec::with_capacity(to_remove.len());
+            for idx in to_remove {
+                if let Some(entry) = scene.palette.remove(idx) {
+                    removed.push((idx, entry));
+                }
+            }
+            UndoDelta::RestorePrunedPalette(removed)
+        }
+        Command::InsertPrefabSubtree {
+            nodes,
+            palette_entries,
+            root_transform,
+            overwrite_palette,
+        } => {
+            if nodes.is_empty() || nodes.len() > 2048 {
+                return Err(CoreError::OutOfBounds);
+            }
+            if let Some(rt) = root_transform {
+                if !rt.translation.is_finite() || !rt.rotation.is_finite() || !rt.scale.is_finite()
+                {
+                    return Err(CoreError::OutOfBounds);
+                }
+            }
+            // Pre-validate all node names, local IDs, parent references, and transforms before mutating.
+            let mut local_ids = std::collections::BTreeSet::new();
+            let mut parent_map = std::collections::BTreeMap::new();
+            for entry in nodes {
+                let _ = crate::scene::validate_node_name(&entry.name)?;
+                if !local_ids.insert(entry.local_id) {
+                    return Err(CoreError::OutOfBounds);
+                }
+                if !entry.transform.translation.is_finite()
+                    || !entry.transform.rotation.is_finite()
+                    || !entry.transform.scale.is_finite()
+                {
+                    return Err(CoreError::OutOfBounds);
+                }
+                if let Some(ov) = entry.material_override {
+                    let _ = ov.validated()?;
+                }
+                parent_map.insert(entry.local_id, entry.parent_local_id);
+            }
+            // Verify every parent exists and hierarchy is acyclic & within MAX_NODE_HIERARCHY_DEPTH.
+            for &lid in &local_ids {
+                let mut curr = parent_map.get(&lid).copied().flatten();
+                let mut hops = 0usize;
+                while let Some(pid) = curr {
+                    if !local_ids.contains(&pid)
+                        || pid == lid
+                        || hops + 1 >= crate::scene::MAX_NODE_HIERARCHY_DEPTH
+                    {
+                        return Err(CoreError::OutOfBounds);
+                    }
+                    curr = parent_map.get(&pid).copied().flatten();
+                    hops += 1;
+                }
+            }
+
+            let mut previous_palette = Vec::new();
+            for (idx, entry) in palette_entries {
+                if *overwrite_palette || scene.palette.get(*idx).is_none() {
+                    let prev = scene.palette.set(*idx, entry.clone());
+                    previous_palette.push((*idx, prev));
+                }
+            }
+
+            let previous_selection = scene.selected_node;
+            let mut id_map = std::collections::BTreeMap::new();
+            let mut inserted_ids = Vec::with_capacity(nodes.len());
+            for entry in nodes {
+                let new_id = scene.allocate_node_id();
+                id_map.insert(entry.local_id, new_id);
+                inserted_ids.push(new_id);
+            }
+
+            let mut root_id = None;
+            for entry in nodes {
+                let Some(&new_id) = id_map.get(&entry.local_id) else {
+                    return Err(CoreError::OutOfBounds);
+                };
+                let mapped_parent = match entry.parent_local_id {
+                    Some(pid) => Some(*id_map.get(&pid).ok_or(CoreError::OutOfBounds)?),
+                    None => {
+                        if root_id.is_none() {
+                            root_id = Some(new_id);
+                        }
+                        None
+                    }
+                };
+                let transform = if mapped_parent.is_none() {
+                    root_transform.unwrap_or(entry.transform)
+                } else {
+                    entry.transform
+                };
+                let valid_name = crate::scene::validate_node_name(&entry.name)?;
+                scene.nodes.insert(
+                    new_id,
+                    SceneNode {
+                        id: new_id,
+                        name: valid_name,
+                        kind: entry.kind,
+                        visible: entry.visible,
+                        parent: mapped_parent,
+                        transform,
+                    },
+                );
+                if let Some(mesh) = &entry.lowpoly_mesh {
+                    scene.lowpoly_meshes.insert(new_id, mesh.clone());
+                }
+                if let Some(vol) = &entry.voxel_volume {
+                    scene.voxel_volumes.insert(new_id, vol.clone());
+                }
+                if let Some(canvas) = &entry.pixel_canvas {
+                    scene.pixel_canvases.insert(new_id, canvas.clone());
+                }
+                if let Some(ov) = entry.material_override {
+                    let v = ov.validated()?;
+                    if !v.is_identity() {
+                        scene.node_material_overrides.insert(new_id, v);
+                    }
+                }
+                if let Some(ext) = &entry.extras {
+                    scene.node_extras.insert(new_id, ext.clone());
+                }
+                if let Some(hull) = &entry.collision_hull {
+                    scene.collision_hulls.insert(new_id, hull.clone());
+                }
+                if let Some(inst) = &entry.mesh_instances {
+                    scene.mesh_instances.insert(new_id, inst.clone());
+                }
+            }
+            scene.selected_node = root_id.or_else(|| inserted_ids.first().copied());
+            UndoDelta::RemovePrefabSubtree {
+                inserted_ids,
+                previous_selection,
+                previous_palette,
+            }
         }
         Command::ReplaceSceneState(next_scene) => {
             let previous = std::sync::Arc::new(scene.clone());

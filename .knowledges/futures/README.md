@@ -1,0 +1,61 @@
+# Futures (v1.1 – v5.9)
+
+Rencana dan catatan implementasi pasca-v1.0 untuk **Tessel** (milestone `v1.1`–`v5.9` berstatus `DONE`):
+
+- [`v1-1-plan.md`](./v1-1-plan.md) — Milestone v1.1: Interactive 3D Polish, Animated `.glb`, Live GUI MCP/AI Bridge, dan Native File Dialogs.
+- [`v1-2-plan.md`](./v1-2-plan.md) — Milestone v1.2: Direct AI Tool-Calling Loop, 3D Face/Bone Picking, dan Interactive Palette Editor.
+- [`v1-3-plan.md`](./v1-3-plan.md) — Milestone v1.3: Quick Start, Multimodal Viewport Preview, dan Persistent Config.
+- [`v1-4-plan.md`](./v1-4-plan.md) — Milestone v1.4: Tool Completeness, Keyring Secrets, dan `.tessel` Thumbnails.
+- [`v1-5-plan.md`](./v1-5-plan.md) — Milestone v1.5: Live Viewport Skinning & Morph Deformation + Low-Poly/Humanoid Toolbar Parity.
+- [`v1-6-plan.md`](./v1-6-plan.md) — Milestone v1.6: Production Humanoid Skinning (Leaf-Bone Fix, L/R Isolation, 19-Bone Idle/Walk, `character_inspect_weights`).
+- [`v1-7-plan.md`](./v1-7-plan.md) — Milestone v1.7: Sandboxed `.tessel` MCP Persistence (`project_save`/`project_open`) & Per-Node Bone Masks (`character_set_node_bone_mask`).
+- [`v1-8-plan.md`](./v1-8-plan.md) — Milestone v1.8: Animation Scrubbing (`character_set_playback_time`), `character_reset_pose`, `scene_rename_node`, & `scene_clear`.
+- [`v1-9-plan.md`](./v1-9-plan.md) — Milestone v1.9: Atomic `scene_batch` & Mesh Cleanup (`mesh_weld_vertices`, `mesh_flip_normals`).
+- [`v2-0-plan.md`](./v2-0-plan.md) — Milestone v2.0: `create-lowpoly-character` MCP Skill & 1:1 PUBG Lone Survivor Showcase Verification.
+- [`v2-1-plan.md`](./v2-1-plan.md) — Milestone v2.1: 3D Animated Turntable GIF Export (`viewport_render_turntable_gif`, stdio & live HTTP MCP).
+- [`v2-2-plan.md`](./v2-2-plan.md) — Milestone v2.2: GUI 3D Turntable GIF Export Parity di Dialog `Export Asset`.
+- [`v2-3-plan.md`](./v2-3-plan.md) — Milestone v2.3: Inspector Parity (Outliner Visibility/Rename + Rig Bone Masks & Reset All Pose).
+- [`v2-4-plan.md`](./v2-4-plan.md) — Milestone v2.4: Command Palette Keyboard Nav (`Up`/`Down`/`Enter`), New Project Modal Fix, & Visual Animation Timeline (Timeframe Ruler + Timescale).
+- [`v2-5-plan.md`](./v2-5-plan.md) — Milestone v2.5: Animation/Duplicate Shortcuts (`Space`, `←/→`, `Home`, `Ctrl+D`), Handfree Object Lock, & `[ ]` Selection Brackets.
+- [`v2-6-plan.md`](./v2-6-plan.md) — Milestone v2.6: Live Studio Status Bar Telemetry (`SELECT`/`HANDFREE`, `[ Node ]`, `Nodes`/`Tris`, `Unsaved*`).
+- [`v2-7-plan.md`](./v2-7-plan.md) — Milestone v2.7: Dynamic OS Window Title, Unsaved-Changes Close Guard, & Empirical MCP Friction Fixes (`yaw_deg`/`pitch_deg`, `scene_set_mode` normalization, `size: [sx,sy,sz]`, `scene_batch` 512, inside-`exports/` absolute paths).
+- [`v2-8-plan.md`](./v2-8-plan.md) — Milestone v2.8: Lathe / Surface-of-Revolution Mesh Generator (`mesh_create_lathe`).
+- [`v2-9-plan.md`](./v2-9-plan.md) — Milestone v2.9: IK Pose-to-Keyframe Snapshot (`character_snapshot_pose_to_keyframe`), `end_rotation_deg`, & Spatial Morph Selection (`bounds_min`/`bounds_max`).
+- [`v3-0-plan.md`](./v3-0-plan.md) — Milestone v3.0: 2D Polygon Extrusion (`mesh_create_extruded_polygon`) + IK `pole_target` & `end_world_rotation_deg`.
+- [`v3-1-plan.md`](./v3-1-plan.md) — Milestone v3.1: Sync `MCP_SERVER_INSTRUCTIONS` & `create-lowpoly-character` Prompt Skill ke Toolset v3.0.
+- [`v3-2-plan.md`](./v3-2-plan.md) — Milestone v3.2: Multi-Section Loft (`mesh_create_loft`), Multi-Character Sub-Rig Append, & 120s HTTP Render Timeout.
+- [`v3-3-plan.md`](./v3-3-plan.md) — Milestone v3.3: OK 9/9 Production Gate (Baked Vector `size`, Chained `scene_batch`, Directory `fsync`, `perf_budget` Benchmark, & `cargo-audit` CI).
+- [`v3-4-plan.md`](./v3-4-plan.md) — Milestone v3.4: Gila 9/9 Multi-Rig Local Orientation & Default Clips, Visibility Keyframes (`character_set_visibility_keyframe`), & Pose Translation/Snapshot.
+- [`v3-5-plan.md`](./v3-5-plan.md) — Milestone v3.5: Gokil 9/9 glTF 2.0 `STEP` Scale Visibility Export & MCP Instructions v3.5 Sync.
+- [`v3-6-plan.md`](./v3-6-plan.md) — Milestone v3.6: Per-Character Clip Layers (`character_set_clip_layer`), Keyframe Interpolation (`step`/`ease`), & Static Floor Clamp (`character_clamp_to_floor`).
+- [`v3-7-plan.md`](./v3-7-plan.md) — Milestone v3.7: Interactive Sun Light Gizmo, Draggable Camera/Projector Proxy, & Directional Ground Shadow.
+- [`v3-8-plan.md`](./v3-8-plan.md) — Milestone v3.8: Smooth MCP & Viewport Control (`camera_set_pose`, `camera: "viewport"|"scene"`, Exponential Smoothing, & Light Telemetry).
+- [`v3-9-plan.md`](./v3-9-plan.md) — Milestone v3.9: Snapshot Interpolation, Multi-Layer Clip Bake (`character_bake_clip_layers`), & Sub-Frame Floor Clamp (`character_clamp_clip_to_floor`).
+- [`v4-0-plan.md`](./v4-0-plan.md) — Milestone v4.0: Dynamic Parent-Switch & Prop Drop Keyframes (`character_set_parent_switch_keyframe`) dengan Live Render & glTF 2.0 TRS Export.
+- [`v4-1-terrain-and-surface-grounding-plan.md`](./v4-1-terrain-and-surface-grounding-plan.md) — Milestone v4.1: Low-Poly Heightmap/Noise Terrain Generator (`mesh_create_terrain`) & Surface-Raycast Grounding untuk permukaan miring/berkontur.
+- [`v4-2-plan.md`](./v4-2-plan.md) — Milestone v4.2: CPU Map Baking (`mesh_bake_maps`: AO, Curvature, Thickness) + `ao_map` glTF `occlusionTexture` Export.
+- [`v4-3-plan.md`](./v4-3-plan.md) — Milestone v4.3: Paint Across Seams & Visibility-Checked 3D Brush (`Command::PaintMeshSpot3D`, `mesh_paint_spot` `across_seams`/`camera_pos`).
+- [`v4-4-plan.md`](./v4-4-plan.md) — Milestone v4.4: Smart Material Lite (`mesh_fill_smart_material`: Curvature Edge Wear + AO Cavity Dirt).
+- [`v4-5-plan.md`](./v4-5-plan.md) — Milestone v4.5: Non-Destructive Paint Layers (`MeshPaintLayer` stack, opacity/visibility compositing, `mesh_layer_*` MCP tools).
+- [`v4-6-plan.md`](./v4-6-plan.md) — Milestone v4.6: Headless CLI Batch Runner (`tessel batch`: `open → batch → save/export`).
+- [`v4-7-plan.md`](./v4-7-plan.md) — Milestone v4.7: Extended Texture Interop (TGA/TIFF/EXR) & MCP Dispatch Latency Observability.
+- [`v4-8-plan.md`](./v4-8-plan.md) — Milestone v4.8: Docs Sync & P1/P2 Audit Hardening.
+- [`v4-9-grounding-v2-plan.md`](./v4-9-grounding-v2-plan.md) — Milestone v4.9: Surface-Raycast Grounding v2 (Overhangs, Multi-Surface & Voxel, Footprint Multi-Ray, Foot Normal Alignment, Pelvis Tilt).
+- [`v5-0-real-shadow-map-plan.md`](./v5-0-real-shadow-map-plan.md) — Milestone v5.0: Real Directional Shadow Map & Normal-Offset Bias (2048×2048 depth pass, 3×3 PCF, per-mesh `cast_shadow`/`receive_shadow`).
+- [`v5-1-kinematic-animation-v2-plan.md`](./v5-1-kinematic-animation-v2-plan.md) — Milestone v5.1: Kinematic Animation v2 (Cubic Bezier `CUBICSPLINE`, Multi-Bone CCD IK `character_solve_chain_ik`, Stepped FPS & Bake `character_set_clip_stepped_fps`).
+- [`v5-2-npr-data-and-gltf-foundation-plan.md`](./v5-2-npr-data-and-gltf-foundation-plan.md) — Milestone v5.2: NPR / *Sumi-e* Data & glTF 2.0 Foundation (`COLOR_0`, Smooth Outline Normals, `AlphaMode`, `KHR_materials_unlit`, Topology Validator, UV Gutter Dilation).
+- [`v5-3-npr-sumie-viewport-preview-plan.md`](./v5-3-npr-sumie-viewport-preview-plan.md) — Milestone v5.3: NPR / *Sumi-e* Viewport Preview Renderer (3-Band Ink Ramp, Inverted-Hull Outline, Dark Fresnel, Triplanar Washi Grain, Depth Ink-Fade, `AlphaMode::Mask`/`Blend`, Orthographic/Telephoto Camera, Silhouette & Luminance Value Check).
+- [`v5-4-advanced-deformation-secondary-motion-plan.md`](./v5-4-advanced-deformation-secondary-motion-plan.md) — Milestone v5.4: Advanced Deformation & Secondary Motion (Bone Grid multi-chain cloth rig, Morph Targets/Blend Shapes, Proxy Cage kinematik, Vertex Animation Texture, Procedural Ribbon/Trail, Stick Gizmo piramida/oktahedral: roll/pitch/yaw/twist).
+- [`v5-5-bone-rigging-completeness-plan.md`](./v5-5-bone-rigging-completeness-plan.md) — Milestone v5.5: Bone & Rigging Completeness (Translation/Scale command, Rotation Limits, Pole Vector per-chain, Inherit toggle, X-Ray/Axes RGB/Color L-R/Envelope/Heatmap, Rest-vs-Pose & Connected-vs-Offset, X-Mirror).
+- [`v5-6-constraints-export-rig-management-plan.md`](./v5-6-constraints-export-rig-management-plan.md) — Milestone v5.6: Constraints, Kualitas Ekspor & Manajemen Rig (IK/FK blend, Look-At/Aim, Copy Transform/Driver, Root Motion, flag Deform, prune+normalize 4 influences, DQS viewport, Bone Groups, Sockets, Humanoid Mapping/Retargeting).
+- [`v5-7-foot-secondary-productivity-physics-meta-plan.md`](./v5-7-foot-secondary-productivity-physics-meta-plan.md) — Milestone v5.7: Foot Mechanics, Secondary Motion, Produktivitas & Metadata Fisika (Reverse Foot/Foot Roll, Spring/Jiggle bake, Corrective Blend Shapes/PSD, Pose Library + Flipped Paste, Animation Events/Notifies, Ragdoll Capsule Mapping, Bone LOD).
+- [`v5-8-mesh-uv-scale-metadata-instancing-plan.md`](./v5-8-mesh-uv-scale-metadata-instancing-plan.md) — Milestone v5.8: Mesh, UV, Skala, Metadata & Instancing (Edge Loops, Cleanup+LOD skin-aware, Modular Snap, Auto-UV+Texel, Atlas 1-draw-call, ORM packing, Scale/Axis/Pivot, Collision Hulls, glTF extras, Instancing, Preset Library).
+- [`v5-9-qa-modifier-lookdev-vfx-plan.md`](./v5-9-qa-modifier-lookdev-vfx-plan.md) — Milestone v5.9: Preflight QA, Modifier Stack, Look-Dev & VFX Baking (gerbang pra-ekspor AI-first, Mirror/Bevel/Solidify/Decimate non-destruktif, HDRI/IBL switching, Camera Bookmarks, Emissive+Bloom preview, Flipbook/Sprite-Sheet Baker).
+- [`texturing-interop-strategy.md`](./texturing-interop-strategy.md) — Strategi interop texturing & catatan penutupan backlog pasca-v4.1.
+- [`new-project-template-and-save-menu-plan.md`](./new-project-template-and-save-menu-plan.md) — **DONE**: Pilihan jenis project (Pixel / Voxel / Low-Poly) pada New Project & menu dropdown Save / Save As.
+- [`pixel-canvas-4k-resize-plan.md`](./pixel-canvas-4k-resize-plan.md) — **DONE**: Dukungan kanvas Pixel hingga `4096×4096 (4K)` secara seragam + kontrol resize di GUI Inspector & MCP (`pixel_resize_canvas`).
+- [`pixel-4k-zoom-rle-perf-plan.md`](./pixel-4k-zoom-rle-perf-plan.md) — **DONE**: Zoom-Out 2D `0.01..=64.0` + `fit_canvas` & shader bebas moiré, serialisasi compact RLE `.tessel` dengan batas DoS, serta optimasi 4K (`u64` bitset flood-fill, LUT compositing, & mode-gated GPU upload).
+
+## Pending (Produk Premium Terpisah)
+- [`multi-agent-premium-plan.md`](./multi-agent-premium-plan.md) — **PENDING**: Kolaborasi Multi-Agent MCP (produk premium, lisensi berbeda, repositori berbeda).
+- [`remote-web-adapter-premium-plan.md`](./remote-web-adapter-premium-plan.md) — **PENDING**: Remote Web Adapter SSE & WebSocket/CBOR (adapter/plugin premium terpisah, plug-and-play).
