@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use tessel_ai::AiProviderKind;
+use tessel_core::{EnvironmentSettings, SceneState, SkyPreset, ViewportBackgroundMode};
 use tessel_io::{WorkspaceEntry, MAX_ACTIVE_WORKSPACES};
 use thiserror::Error;
 
@@ -91,6 +92,76 @@ impl ProviderProfile {
     }
 }
 
+/// Studio color palette preset for default `Solid`/`Gradient`/`Checkerboard` backgrounds (`B3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultStudioBgPreset {
+    #[default]
+    DarkStudio,
+    Slate,
+    NeutralGray,
+    WashiPaper,
+}
+
+impl DefaultStudioBgPreset {
+    pub const ALL: [Self; 4] = [
+        Self::DarkStudio,
+        Self::Slate,
+        Self::NeutralGray,
+        Self::WashiPaper,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DarkStudio => "Dark Studio",
+            Self::Slate => "Slate",
+            Self::NeutralGray => "Neutral Gray",
+            Self::WashiPaper => "Washi Paper",
+        }
+    }
+
+    pub fn to_environment_settings(self) -> EnvironmentSettings {
+        match self {
+            Self::DarkStudio => EnvironmentSettings::dark_studio(),
+            Self::Slate => {
+                let mut env = EnvironmentSettings::dark_studio();
+                env.background_color = [0.11, 0.13, 0.17];
+                env.background_secondary_color = [0.18, 0.21, 0.27];
+                env
+            }
+            Self::NeutralGray => EnvironmentSettings::neutral_gray(),
+            Self::WashiPaper => EnvironmentSettings::washi_paper(),
+        }
+    }
+}
+
+/// Default viewport background preference applied when creating a new scene (`B3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DefaultViewportBackground {
+    #[serde(default)]
+    pub mode: ViewportBackgroundMode,
+    #[serde(default)]
+    pub studio_preset: DefaultStudioBgPreset,
+    #[serde(default)]
+    pub sky_preset: SkyPreset,
+}
+
+impl DefaultViewportBackground {
+    pub fn to_environment_settings(self) -> EnvironmentSettings {
+        let mut env = self.studio_preset.to_environment_settings();
+        env.background_mode = self.mode;
+        if self.mode == ViewportBackgroundMode::Sky {
+            let sky = if self.sky_preset == SkyPreset::Custom {
+                SkyPreset::Daylight
+            } else {
+                self.sky_preset
+            };
+            env.apply_sky_preset(sky);
+        }
+        env
+    }
+}
+
 /// Non-secret user settings persisted to `<config_dir>/settings.json`.
 /// API keys are stored separately in the OS Keyring.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,6 +175,8 @@ pub struct AppSettings {
     pub recent_projects: Vec<PathBuf>,
     #[serde(default)]
     pub workspaces: Vec<WorkspaceEntry>,
+    #[serde(default)]
+    pub default_viewport_background: DefaultViewportBackground,
 }
 
 impl Default for AppSettings {
@@ -121,6 +194,7 @@ impl Default for AppSettings {
             allowed_export_dir,
             recent_projects: Vec::new(),
             workspaces: Vec::new(),
+            default_viewport_background: DefaultViewportBackground::default(),
         }
     }
 }
@@ -210,6 +284,10 @@ impl AppSettings {
 
     pub fn set_profile(&mut self, provider: AiProviderKind, profile: ProviderProfile) {
         self.provider_profiles.insert(provider, profile);
+    }
+
+    pub fn apply_default_environment(&self, scene: &mut SceneState) {
+        scene.environment = self.default_viewport_background.to_environment_settings();
     }
 
     pub fn record_recent_project(&mut self, path: PathBuf) {
@@ -715,5 +793,50 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn default_viewport_background_roundtrip_and_apply() {
+        let settings = AppSettings {
+            default_viewport_background: DefaultViewportBackground {
+                mode: ViewportBackgroundMode::Sky,
+                studio_preset: DefaultStudioBgPreset::Slate,
+                sky_preset: SkyPreset::Sunset,
+            },
+            ..Default::default()
+        };
+        let mut scene = SceneState::new();
+        settings.apply_default_environment(&mut scene);
+        assert_eq!(
+            scene.environment.background_mode,
+            ViewportBackgroundMode::Sky
+        );
+        assert_eq!(scene.environment.sky_preset, SkyPreset::Sunset);
+
+        let json = serde_json::to_string(&settings).unwrap();
+        let decoded: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            decoded.default_viewport_background,
+            settings.default_viewport_background
+        );
+
+        // Backward compatibility: older settings.json without default_viewport_background
+        let legacy_json = serde_json::json!({
+            "ai_provider": "Ollama",
+            "ai_model": "qwen2.5-coder:7b",
+            "ai_base_url": "http://127.0.0.1:11434",
+            "allowed_export_dir": "/tmp/exports",
+            "recent_projects": []
+        });
+        let legacy: AppSettings = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(
+            legacy.default_viewport_background,
+            DefaultViewportBackground::default()
+        );
+
+        // All studio presets produce valid EnvironmentSettings
+        for preset in DefaultStudioBgPreset::ALL {
+            assert!(preset.to_environment_settings().validated().is_ok());
+        }
     }
 }

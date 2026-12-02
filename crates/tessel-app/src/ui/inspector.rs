@@ -3202,23 +3202,7 @@ fn show_metadata_and_collision_section(
 }
 
 /// Edits an sRGB `[f32; 3]` (`0.0..=1.0`) color using `egui::Ui::color_edit_button_srgb` so
-/// egui 0.31's linear-RGB `color_edit_button_rgb` never double-gamma-encodes sRGB scene colors.
-fn color_edit_srgb_f32(ui: &mut egui::Ui, rgb: &mut [f32; 3]) -> egui::Response {
-    let mut srgb = [
-        (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
-        (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
-        (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8,
-    ];
-    let resp = ui.color_edit_button_srgb(&mut srgb);
-    if resp.changed() {
-        *rgb = [
-            f32::from(srgb[0]) / 255.0,
-            f32::from(srgb[1]) / 255.0,
-            f32::from(srgb[2]) / 255.0,
-        ];
-    }
-    resp
-}
+use super::color_edit_srgb_f32;
 
 fn show_sumie_style_section(ui: &mut egui::Ui, scene: &mut SceneState, history: &mut HistoryStack) {
     ui.horizontal(|ui| {
@@ -3983,30 +3967,7 @@ fn show_environment_and_grid_section(
         });
     });
 
-    ui.horizontal_wrapped(|ui| {
-        for (label, preset) in [
-            ("Dark Studio", EnvironmentSettings::dark_studio()),
-            ("Neutral Gray", EnvironmentSettings::neutral_gray()),
-            ("Washi Paper", EnvironmentSettings::washi_paper()),
-        ] {
-            if ui.small_button(label).clicked() {
-                let mut next = scene.environment;
-                next.background_color = preset.background_color;
-                next.sky_horizon_color = preset.sky_horizon_color;
-                next.sky_zenith_color = preset.sky_zenith_color;
-                next.grid_color = preset.grid_color;
-                next.grid_opacity = preset.grid_opacity;
-                next.ground_shadow_opacity = preset.ground_shadow_opacity;
-                next.pedestal_color = preset.pedestal_color;
-                super::exec_history(
-                    ui.ctx(),
-                    history,
-                    scene,
-                    Command::SetEnvironmentSettings(next),
-                );
-            }
-        }
-    });
+    super::show_background_controls(ui, scene, history, "inspector_env_bg_debounce");
 
     let mut env = scene.environment;
     let mut changed = false;
@@ -4018,30 +3979,23 @@ fn show_environment_and_grid_section(
         drag_stopped |= r.drag_stopped();
     };
 
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("Background")
-                .size(11.0)
-                .color(tokens::ON_SURFACE_VARIANT),
-        );
-        track(color_edit_srgb_f32(ui, &mut env.background_color));
-    });
-
     if scene.active_mode != AppMode::Pixel {
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Sky Horizon")
-                    .size(11.0)
-                    .color(tokens::ON_SURFACE_VARIANT),
-            );
-            track(color_edit_srgb_f32(ui, &mut env.sky_horizon_color));
-            ui.label(
-                RichText::new("Zenith")
-                    .size(11.0)
-                    .color(tokens::ON_SURFACE_VARIANT),
-            );
-            track(color_edit_srgb_f32(ui, &mut env.sky_zenith_color));
-        });
+        if env.background_mode != tessel_core::ViewportBackgroundMode::Sky {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Sky Horizon")
+                        .size(11.0)
+                        .color(tokens::ON_SURFACE_VARIANT),
+                );
+                track(color_edit_srgb_f32(ui, &mut env.sky_horizon_color));
+                ui.label(
+                    RichText::new("Zenith")
+                        .size(11.0)
+                        .color(tokens::ON_SURFACE_VARIANT),
+                );
+                track(color_edit_srgb_f32(ui, &mut env.sky_zenith_color));
+            });
+        }
 
         ui.add_space(4.0);
         ui.separator();

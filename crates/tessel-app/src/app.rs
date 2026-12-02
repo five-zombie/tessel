@@ -1539,6 +1539,7 @@ impl Default for StudioState {
         let mcp_token = load_or_create_mcp_token(&paths);
 
         let mut scene = SceneState::new();
+        settings.apply_default_environment(&mut scene);
         let mut startup_error: Option<String> = None;
         if let Err(err) = (Command::CreateVoxelVolume {
             name: "Starter Voxel".into(),
@@ -2558,7 +2559,8 @@ impl GpuState {
         }
         if let Some(ws_opt) = tab_bar_actions.new_tab {
             match create_project_scene(studio.new_project_kind) {
-                Ok((next_scene, next_history)) => {
+                Ok((mut next_scene, next_history)) => {
+                    studio.settings.apply_default_environment(&mut next_scene);
                     studio.finalize_active_tab_interactions(Some(&self.egui_ctx));
                     match studio
                         .tabs
@@ -2694,7 +2696,8 @@ impl GpuState {
                     let has_saved_file = tab.project_files.current_path.is_some();
                     if !has_unsaved && !has_saved_file {
                         match create_character_project_scene() {
-                            Ok((next_scene, next_history)) => {
+                            Ok((mut next_scene, next_history)) => {
+                                studio.settings.apply_default_environment(&mut next_scene);
                                 studio.replace_scene(next_scene, next_history, true);
                                 let t = studio.tabs.active_mut();
                                 t.set_file_path(None);
@@ -3429,7 +3432,8 @@ impl GpuState {
         }
         if let Some(kind) = studio.pending_new_project.take() {
             match create_project_scene(kind) {
-                Ok((next_scene, next_history)) => {
+                Ok((mut next_scene, next_history)) => {
+                    studio.settings.apply_default_environment(&mut next_scene);
                     studio.replace_scene(next_scene, next_history, true);
                     let tab = studio.tabs.active_mut();
                     tab.set_file_path(None);

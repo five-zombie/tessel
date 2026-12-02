@@ -862,6 +862,7 @@ pub fn show_viewport(
             ui,
             rect,
             scene,
+            history,
             camera_3d,
             camera_3d_target,
             showcase_camera,
@@ -1658,6 +1659,7 @@ fn show_viewport_hud(
     ui: &mut egui::Ui,
     rect: egui::Rect,
     scene: &mut SceneState,
+    history: &mut HistoryStack,
     camera_3d: &mut OrbitCamera,
     camera_3d_target: &mut Option<OrbitCamera>,
     showcase_camera: &OrbitCamera,
@@ -1726,6 +1728,36 @@ fn show_viewport_hud(
                                 }
                             }
                         }
+
+                        ui.separator();
+                        let bg_btn = ui.menu_button(
+                            egui::RichText::new("BG")
+                                .strong()
+                                .size(10.5)
+                                .color(tokens::ON_SURFACE),
+                            |ui| {
+                                ui.set_min_width(240.0);
+                                ui.label(
+                                    egui::RichText::new("Viewport Background")
+                                        .strong()
+                                        .size(11.5)
+                                        .color(tokens::ON_SURFACE),
+                                );
+                                ui.add_space(4.0);
+                                super::show_background_controls(
+                                    ui,
+                                    scene,
+                                    history,
+                                    "viewport_hud_bg_debounce",
+                                );
+                            },
+                        );
+                        let bg_tip = if mode == AppMode::Pixel {
+                            "Viewport Background (Solid / Gradient / Checkerboard)"
+                        } else {
+                            "Viewport Background (Solid / Gradient / Checkerboard / Sky)"
+                        };
+                        bg_btn.response.on_hover_text(bg_tip);
 
                         if mode != AppMode::Pixel {
                             ui.separator();

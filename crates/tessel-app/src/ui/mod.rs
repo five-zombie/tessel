@@ -18,7 +18,9 @@ pub mod top_bar;
 pub mod viewport;
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use tessel_core::{Command, HistoryStack, SceneState};
+use tessel_core::{AppMode, Command, HistoryStack, SceneState, SkyPreset, ViewportBackgroundMode};
+
+use crate::settings::DefaultStudioBgPreset;
 
 /// Non-blocking single-slot background task handle polled once per frame.
 pub struct AsyncJobSlot<T: Send + 'static> {
@@ -120,6 +122,192 @@ pub(crate) fn drag_vec3_row_range(
 /// Shared unbounded 3-axis `DragValue` row.
 pub(crate) fn drag_vec3_row(ui: &mut egui::Ui, label: &str, v: &mut [f32; 3], speed: f32) -> bool {
     drag_vec3_row_range(ui, label, v, speed, None)
+}
+
+/// egui 0.31's linear-RGB `color_edit_button_rgb` never double-gamma-encodes sRGB scene colors.
+pub(crate) fn color_edit_srgb_f32(ui: &mut egui::Ui, rgb: &mut [f32; 3]) -> egui::Response {
+    let mut srgb = [
+        (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+    ];
+    let resp = ui.color_edit_button_srgb(&mut srgb);
+    if resp.changed() {
+        *rgb = [
+            f32::from(srgb[0]) / 255.0,
+            f32::from(srgb[1]) / 255.0,
+            f32::from(srgb[2]) / 255.0,
+        ];
+    }
+    resp
+}
+
+/// Shared Viewport Background controls (mode, studio/sky presets, colors, sun glow)
+/// used by both the Viewport HUD quick-switcher popover and the Inspector Environment panel (`B3`).
+pub(crate) fn show_background_controls(
+    ui: &mut egui::Ui,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+    debounce_id_salt: &str,
+) {
+    let is_pixel = scene.active_mode == AppMode::Pixel;
+    let modes: &[(&str, ViewportBackgroundMode)] = if is_pixel {
+        &[
+            ("Solid", ViewportBackgroundMode::Solid),
+            ("Gradient", ViewportBackgroundMode::Gradient),
+            ("Checker", ViewportBackgroundMode::Checkerboard),
+        ]
+    } else {
+        &[
+            ("Solid", ViewportBackgroundMode::Solid),
+            ("Gradient", ViewportBackgroundMode::Gradient),
+            ("Checker", ViewportBackgroundMode::Checkerboard),
+            ("Sky", ViewportBackgroundMode::Sky),
+        ]
+    };
+
+    ui.horizontal_wrapped(|ui| {
+        for &(label, mode) in modes {
+            let selected = scene.environment.background_mode == mode;
+            if ui.selectable_label(selected, label).clicked() && !selected {
+                let mut next = scene.environment;
+                next.background_mode = mode;
+                if mode == ViewportBackgroundMode::Sky && next.sky_preset != SkyPreset::Custom {
+                    next.apply_sky_preset(next.sky_preset);
+                }
+                exec_history(
+                    ui.ctx(),
+                    history,
+                    scene,
+                    Command::SetEnvironmentSettings(next),
+                );
+            }
+        }
+    });
+
+    let mut env = scene.environment;
+    let mut changed = false;
+    let mut dragging = false;
+    let mut drag_stopped = false;
+    let mut track = |r: egui::Response| {
+        changed |= r.changed();
+        dragging |= r.dragged();
+        drag_stopped |= r.drag_stopped();
+        r.changed()
+    };
+
+    if !is_pixel && env.background_mode == ViewportBackgroundMode::Sky {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            for (label, preset) in [
+                ("Pagi", SkyPreset::Morning),
+                ("Siang", SkyPreset::Daylight),
+                ("Sore", SkyPreset::Afternoon),
+                ("Senja", SkyPreset::Sunset),
+                ("Malam", SkyPreset::Night),
+                ("Custom", SkyPreset::Custom),
+            ] {
+                let selected = scene.environment.sky_preset == preset;
+                if ui.selectable_label(selected, label).clicked() && !selected {
+                    let mut next = scene.environment;
+                    next.apply_sky_preset(preset);
+                    exec_history(
+                        ui.ctx(),
+                        history,
+                        scene,
+                        Command::SetEnvironmentSettings(next),
+                    );
+                    env = scene.environment;
+                }
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Sky Horizon")
+                    .size(11.0)
+                    .color(theme::tokens::ON_SURFACE_VARIANT),
+            );
+            if track(color_edit_srgb_f32(ui, &mut env.sky_horizon_color)) {
+                env.sky_preset = SkyPreset::Custom;
+            }
+            ui.label(
+                egui::RichText::new("Zenith")
+                    .size(11.0)
+                    .color(theme::tokens::ON_SURFACE_VARIANT),
+            );
+            if track(color_edit_srgb_f32(ui, &mut env.sky_zenith_color)) {
+                env.sky_preset = SkyPreset::Custom;
+            }
+        });
+
+        let _ = track(
+            ui.add(
+                egui::Slider::new(&mut env.sky_sun_glow, 0.0..=2.0)
+                    .step_by(0.05)
+                    .text("Sun Glow"),
+            ),
+        );
+    } else {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            for preset_kind in DefaultStudioBgPreset::ALL {
+                let preset = preset_kind.to_environment_settings();
+                if ui.small_button(preset_kind.label()).clicked() {
+                    let mut next = scene.environment;
+                    next.background_color = preset.background_color;
+                    next.background_secondary_color = preset.background_secondary_color;
+                    next.sky_horizon_color = preset.sky_horizon_color;
+                    next.sky_zenith_color = preset.sky_zenith_color;
+                    next.grid_color = preset.grid_color;
+                    next.grid_opacity = preset.grid_opacity;
+                    next.ground_shadow_opacity = preset.ground_shadow_opacity;
+                    next.pedestal_color = preset.pedestal_color;
+                    exec_history(
+                        ui.ctx(),
+                        history,
+                        scene,
+                        Command::SetEnvironmentSettings(next),
+                    );
+                    env = scene.environment;
+                }
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Background")
+                    .size(11.0)
+                    .color(theme::tokens::ON_SURFACE_VARIANT),
+            );
+            let _ = track(color_edit_srgb_f32(ui, &mut env.background_color));
+            if matches!(
+                env.background_mode,
+                ViewportBackgroundMode::Gradient | ViewportBackgroundMode::Checkerboard
+            ) {
+                ui.label(
+                    egui::RichText::new("Secondary")
+                        .size(11.0)
+                        .color(theme::tokens::ON_SURFACE_VARIANT),
+                );
+                let _ = track(color_edit_srgb_f32(ui, &mut env.background_secondary_color));
+            }
+        });
+    }
+
+    if changed || drag_stopped {
+        commit_debounced_command(
+            ui.ctx(),
+            egui::Id::new(debounce_id_salt),
+            history,
+            scene,
+            changed,
+            dragging,
+            drag_stopped,
+            |s| Some(Command::SetEnvironmentSettings(s.environment)),
+            Command::SetEnvironmentSettings(env),
+        );
+    }
 }
 
 /// Pending async file-dialog actions requested by character rig UI controls.

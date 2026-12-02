@@ -1,6 +1,6 @@
 # Post-v5.9 Viewport Background Options (GUI & MCP) Plan
 
-**Status:** `PARTIAL` (`B1: DONE; B2–B4: PENDING`)
+**Status:** `PARTIAL` (`B1, B3: DONE; B2, B4: PENDING`)
 
 > **Boundary dengan Look-Dev IBL**: Plan ini memiliki implementasi pass latar belakang `Sky` (`SkyPreset` Pagi–Malam–Custom & sun glow di viewport). Refleksi ambient HDRI/IBL serta Hemisphere/Point/Spot Lights ditangani terpisah di [`post-v5-9-ibl-hemisphere-and-multi-light-plan.md`](./post-v5-9-ibl-hemisphere-and-multi-light-plan.md).
 
@@ -38,7 +38,7 @@ Hasil inspeksi codebase menunjukkan fondasi warna background sebenarnya sudah te
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | **B1** | Model `ViewportBackgroundMode` (`Solid`/`Gradient`/`Checkerboard`/`Sky` + `SkyPreset`) & Background Pass `tessel-render` | 2 (`core`, `render`) | `true` | **`neon`** | **`medium`** | `DONE` |
 | **B2** | MCP Tool `viewport_set_background` + Perluasan `scene_set_environment` (termasuk Sky Presets & Custom Colors) | 1 (`ai`) | `true` | **`neon`** | **`low`** | `PENDING` |
-| **B3** | GUI Viewport Quick-Switcher Pill (Solid/Gradient/Checker/Sky + Pagi–Malam–Custom), Inspector Sync & Default Settings | 1 (`app`) | `false` | **`hydrogen`** | **`medium`** | `PENDING` |
+| **B3** | GUI Viewport Quick-Switcher Pill (Solid/Gradient/Checker/Sky + Pagi–Malam–Custom), Inspector Sync & Default Settings | 1 (`app`) | `false` | **`hydrogen`** | **`medium`** | `DONE` |
 | **B4** | Parity & Regression Tests (Undo/Redo, Serde Backward-Compat, Render 3D/Pixel & MCP) | 4 (`core`, `render`, `ai`, `app`) | `false` | **`neon`** | **`low`** | `PENDING` |
 
 ---
@@ -66,7 +66,7 @@ Hasil inspeksi codebase menunjukkan fondasi warna background sebenarnya sudah te
      - Tambah tool `viewport_set_background` (parameter: `mode`, `preset`, `sky_preset`: `morning`/`daylight`/`afternoon`/`sunset`/`night`/`custom`, `color`, `secondary_color`, `sky_horizon_color`, `sky_zenith_color`, `sky_sun_glow`) yang memetakan ke `Command::SetEnvironmentSettings` (undoable).
      - Perbarui `scene_set_environment` agar mendukung `background_mode`, `background_secondary_color`, `sky_preset`, dan `sky_sun_glow` secara opsional tanpa memutus kompatibilitas pemanggil lama.
 
-### Fase B3 — GUI Quick-Switcher & Default Settings (`PENDING`)
+### Fase B3 — GUI Quick-Switcher & Default Settings (`DONE`)
 - **Model & Effort**: `required_model: hydrogen` | `effort: medium`
 - **Deliverables**:
   1. **`crates/tessel-app/src/ui/viewport.rs`**: Tambah tombol/popover **Background** pada kontrol cepat viewport:
