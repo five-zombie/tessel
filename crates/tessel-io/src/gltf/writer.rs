@@ -2329,11 +2329,13 @@ pub fn export_glb_bytes_with_options(
         "textures": textures,
         "materials": materials,
         "meshes": meshes,
-        "buffers": [{ "byteLength": bin.len() }],
         "bufferViews": buffer_views,
         "accessors": accessors
     });
 
+    if !bin.is_empty() {
+        gltf_json["buffers"] = json!([{ "byteLength": bin.len() }]);
+    }
     if !animations.is_empty() {
         gltf_json["animations"] = Value::Array(animations);
     }
@@ -2348,7 +2350,8 @@ pub fn export_glb_bytes_with_options(
     let mut json_bytes = serde_json::to_vec(&gltf_json)?;
     pad4(&mut json_bytes, 0x20);
 
-    let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let bin_chunk_len = if bin.is_empty() { 0 } else { 8 + bin.len() };
+    let total_len = 12 + 8 + json_bytes.len() + bin_chunk_len;
     let mut glb = Vec::with_capacity(total_len);
     glb.extend_from_slice(b"glTF");
     glb.extend_from_slice(&2u32.to_le_bytes());
@@ -2358,9 +2361,11 @@ pub fn export_glb_bytes_with_options(
     glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes()); // JSON
     glb.extend_from_slice(&json_bytes);
 
-    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
-    glb.extend_from_slice(&0x004E_4942u32.to_le_bytes()); // BIN
-    glb.extend_from_slice(&bin);
+    if !bin.is_empty() {
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes()); // BIN
+        glb.extend_from_slice(&bin);
+    }
 
     Ok((glb, total_triangles))
 }

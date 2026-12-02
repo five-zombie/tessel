@@ -379,6 +379,92 @@ fn mcp_token_file(paths: &AppPaths) -> PathBuf {
     paths.config_dir.join("mcp_token")
 }
 
+#[cfg(unix)]
+const fn unix_o_nofollow() -> i32 {
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    {
+        0o100_000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    {
+        0o400_000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+}
+
+fn read_mcp_token_file(path: &std::path::Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        tracing::warn!(
+            path = %path.display(),
+            "Refusing to read non-regular or symlinked MCP token file"
+        );
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(unix_o_nofollow())
+            .open(path)
+            .ok()?;
+        let fd_meta = file.metadata().ok()?;
+        if !fd_meta.is_file() {
+            tracing::warn!(
+                path = %path.display(),
+                "Refusing to read non-regular MCP token file descriptor"
+            );
+            return None;
+        }
+        let mut raw = String::new();
+        file.read_to_string(&mut raw).ok()?;
+        Some(raw)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::read_to_string(path).ok()
+    }
+}
+
 /// Loads the persistent Live MCP bearer token (OS Keyring or `<config_dir>/mcp_token`),
 /// creating and saving one only on first use so the token stays stable across restarts.
 pub fn load_or_create_mcp_token(paths: &AppPaths) -> String {
@@ -391,7 +477,7 @@ pub fn load_or_create_mcp_token(paths: &AppPaths) -> String {
             }
         }
     }
-    if let Ok(raw) = fs::read_to_string(mcp_token_file(paths)) {
+    if let Some(raw) = read_mcp_token_file(&mcp_token_file(paths)) {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             return trimmed.to_string();
@@ -418,6 +504,15 @@ fn save_mcp_token(paths: &AppPaths, token: &str) {
         }
     }
     let token_path = mcp_token_file(paths);
+    if let Ok(meta) = fs::symlink_metadata(&token_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            tracing::warn!(
+                path = %token_path.display(),
+                "Refusing to overwrite non-regular or symlinked MCP token file"
+            );
+            return;
+        }
+    }
     if let Some(parent) = token_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -428,16 +523,31 @@ fn save_mcp_token(paths: &AppPaths, token: &str) {
         match fs::OpenOptions::new()
             .write(true)
             .create(true)
-            .truncate(true)
+            .custom_flags(unix_o_nofollow())
             .mode(0o600)
             .open(&token_path)
         {
             Ok(mut file) => {
+                if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+                    tracing::warn!(
+                        path = %token_path.display(),
+                        "Refusing to write non-regular MCP token file descriptor"
+                    );
+                    return;
+                }
                 if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
                     tracing::warn!(
                         path = %token_path.display(),
                         error = %err,
                         "Failed to enforce 0o600 permissions on MCP token file; skipping write"
+                    );
+                    return;
+                }
+                if let Err(err) = file.set_len(0) {
+                    tracing::warn!(
+                        path = %token_path.display(),
+                        error = %err,
+                        "Failed to truncate MCP token file"
                     );
                     return;
                 }

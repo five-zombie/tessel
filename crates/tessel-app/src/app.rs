@@ -212,70 +212,7 @@ impl BackgroundJobs {
 }
 
 fn write_bytes_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-    }
-    let parent_dir = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => {
-            std::fs::canonicalize(p).map_err(|e| e.to_string())?
-        }
-        _ => std::fs::canonicalize(".").map_err(|e| e.to_string())?,
-    };
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty())
-        .ok_or_else(|| "Invalid output path (missing filename)".to_string())?;
-    let final_target = parent_dir.join(name);
-    if let Ok(meta) = std::fs::symlink_metadata(&final_target) {
-        if meta.file_type().is_symlink() {
-            return Err("Refusing to overwrite symlink destination".into());
-        }
-        if meta.is_dir() {
-            return Err("Output path is a directory".into());
-        }
-    }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let mut hasher = RandomState::new().build_hasher();
-    hasher.write_u64(seq);
-    hasher.write_u32(pid);
-    hasher.write_u128(nanos);
-    let tmp_name = format!(".{name}.{pid}.{seq}.{:016x}.tmp", hasher.finish());
-    let tmp_path = parent_dir.join(tmp_name);
-    let write_res = (|| -> std::io::Result<()> {
-        {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
-            file.write_all(bytes)?;
-            file.sync_all()?;
-        }
-        std::fs::rename(&tmp_path, &final_target)?;
-        Ok(())
-    })();
-    if write_res.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-    write_res.map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    if let Ok(dir) = std::fs::File::open(&parent_dir) {
-        let _ = dir.sync_all();
-    }
-    Ok(())
+    tessel_io::write_file_bytes_atomic(path, bytes).map_err(|e| e.to_string())
 }
 
 /// Live-viewport camera tools for MCP agents (orbit/zoom/pan/preset/look-at).
@@ -3314,43 +3251,56 @@ impl GpuState {
             studio.about_open = true;
         }
         if top_actions.import_vox {
-            let origin_tab_id = studio.tabs.active_id();
-            let origin_gen = studio.tabs.active().scene_generation;
-            studio.jobs.import_vox.spawn(move || {
-                let path = rfd::FileDialog::new()
-                    .add_filter("MagicaVoxel (.vox)", &["vox"])
-                    .pick_file()?;
-                let res = (|| -> Result<(String, tessel_core::VoxelVolume, tessel_core::Palette), String> {
-                    let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
-                    if meta.len() > 64 * 1024 * 1024 {
-                        return Err("VOX file exceeds 64 MiB safety limit".into());
-                    }
-                    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-                    let (vol, palette) =
-                        tessel_io::import_vox_bytes(&bytes).map_err(|e| e.to_string())?;
-                    let name = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("Imported Voxel")
-                        .to_string();
-                    Ok((name, vol, palette))
-                })();
-                Some((origin_tab_id, origin_gen, path, res))
-            });
+            if studio.jobs.import_vox.is_busy() {
+                studio.last_error = Some("A VOX import dialog is already open.".into());
+                ui_dirty_post_ui = true;
+            } else {
+                let origin_tab_id = studio.tabs.active_id();
+                let origin_gen = studio.tabs.active().scene_generation;
+                studio.jobs.import_vox.spawn(move || {
+                    let path = rfd::FileDialog::new()
+                        .add_filter("MagicaVoxel (.vox)", &["vox"])
+                        .pick_file()?;
+                    let res = (|| -> Result<(String, tessel_core::VoxelVolume, tessel_core::Palette), String> {
+                        let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+                        if !meta.is_file() {
+                            return Err("VOX import path must be a regular file".into());
+                        }
+                        if meta.len() > 64 * 1024 * 1024 {
+                            return Err("VOX file exceeds 64 MiB safety limit".into());
+                        }
+                        let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                        let (vol, palette) =
+                            tessel_io::import_vox_bytes(&bytes).map_err(|e| e.to_string())?;
+                        let name = path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Imported Voxel")
+                            .to_string();
+                        Ok((name, vol, palette))
+                    })();
+                    Some((origin_tab_id, origin_gen, path, res))
+                });
+            }
         }
         if top_actions.import_mesh {
-            let origin_tab_id = studio.tabs.active_id();
-            let origin_gen = studio.tabs.active().scene_generation;
-            let active_color = studio.tabs.active().scene.active_color;
-            studio.jobs.import_mesh.spawn(move || {
-                let path = rfd::FileDialog::new()
-                    .add_filter("3D Mesh (.obj, .glb)", &["obj", "glb"])
-                    .pick_file()?;
-                let res = tessel_io::import_mesh_from_path(&path, active_color)
-                    .map_err(|e| e.to_string());
-                Some((origin_tab_id, origin_gen, path, res))
-            });
+            if studio.jobs.import_mesh.is_busy() {
+                studio.last_error = Some("A mesh import dialog is already open.".into());
+                ui_dirty_post_ui = true;
+            } else {
+                let origin_tab_id = studio.tabs.active_id();
+                let origin_gen = studio.tabs.active().scene_generation;
+                let active_color = studio.tabs.active().scene.active_color;
+                studio.jobs.import_mesh.spawn(move || {
+                    let path = rfd::FileDialog::new()
+                        .add_filter("3D Mesh (.obj, .glb)", &["obj", "glb"])
+                        .pick_file()?;
+                    let res = tessel_io::import_mesh_from_path(&path, active_color)
+                        .map_err(|e| e.to_string());
+                    Some((origin_tab_id, origin_gen, path, res))
+                });
+            }
         }
         if top_actions.open_mcp {
             studio.mcp_dialog.open = true;
@@ -3419,13 +3369,18 @@ impl GpuState {
             }
         }
         if top_actions.open_project {
-            studio.jobs.open_project.spawn(|| {
-                let path = rfd::FileDialog::new()
-                    .add_filter("Tessel Project", &["tessel"])
-                    .pick_file()?;
-                let res = tessel_io::load_tessel_project(&path).map_err(|e| e.to_string());
-                Some((path, res))
-            });
+            if studio.jobs.open_project.is_busy() {
+                studio.last_error = Some("A project open dialog is already open.".into());
+                ui_dirty_post_ui = true;
+            } else {
+                studio.jobs.open_project.spawn(|| {
+                    let path = rfd::FileDialog::new()
+                        .add_filter("Tessel Project", &["tessel"])
+                        .pick_file()?;
+                    let res = tessel_io::load_tessel_project(&path).map_err(|e| e.to_string());
+                    Some((path, res))
+                });
+            }
         }
         if rig_io.import_rig {
             if studio.jobs.import_rig.is_busy() {

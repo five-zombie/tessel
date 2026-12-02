@@ -9,7 +9,7 @@ use wgpu::util::DeviceExt;
 
 use crate::shaders;
 use crate::vertex::{
-    srgb_rgb_to_linear, CameraUniform, MaterialUniform, ShadowMapUniform, StudioVertex3D,
+    finite_or, srgb_rgb_to_linear, CameraUniform, MaterialUniform, ShadowMapUniform, StudioVertex3D,
 };
 
 const SHADOW_MAP_SIZE: u32 = 2048;
@@ -26,14 +26,6 @@ fn scene_bounds_sphere(min: [f32; 3], max: [f32; 3]) -> (glam::Vec3, f32) {
         ((mn + mx) * 0.5, ((mx - mn).length() * 0.5).max(0.25))
     } else {
         (glam::Vec3::ZERO, 4.0)
-    }
-}
-
-fn finite_or(val: f32, default: f32) -> f32 {
-    if val.is_finite() {
-        val
-    } else {
-        default
     }
 }
 
@@ -516,60 +508,13 @@ impl MeshPass {
             push_constant_ranges: &[],
         });
 
-        let vertex_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<StudioVertex3D>() as wgpu::BufferAddress,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: 12,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: 24,
-                    shader_location: 2,
-                    format: wgpu::VertexFormat::Float32x2,
-                },
-                wgpu::VertexAttribute {
-                    offset: 32,
-                    shader_location: 3,
-                    format: wgpu::VertexFormat::Float32,
-                },
-                wgpu::VertexAttribute {
-                    offset: 36,
-                    shader_location: 4,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 52,
-                    shader_location: 5,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: 64,
-                    shader_location: 6,
-                    format: wgpu::VertexFormat::Float32x2,
-                },
-                wgpu::VertexAttribute {
-                    offset: 72,
-                    shader_location: 7,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-            ],
-        };
-
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("tessel-mesh-3d-pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),
-                buffers: &[vertex_layout],
+                buffers: &[StudioVertex3D::vertex_layout()],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -614,52 +559,6 @@ impl MeshPass {
                 bind_group_layouts: &[&shadow_depth_bgl],
                 push_constant_ranges: &[],
             });
-        let shadow_vertex_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<StudioVertex3D>() as wgpu::BufferAddress,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: 12,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: 24,
-                    shader_location: 2,
-                    format: wgpu::VertexFormat::Float32x2,
-                },
-                wgpu::VertexAttribute {
-                    offset: 32,
-                    shader_location: 3,
-                    format: wgpu::VertexFormat::Float32,
-                },
-                wgpu::VertexAttribute {
-                    offset: 36,
-                    shader_location: 4,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 52,
-                    shader_location: 5,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: 64,
-                    shader_location: 6,
-                    format: wgpu::VertexFormat::Float32x2,
-                },
-                wgpu::VertexAttribute {
-                    offset: 72,
-                    shader_location: 7,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-            ],
-        };
         let shadow_depth_pipeline =
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("tessel-shadow-depth-pipeline"),
@@ -667,7 +566,7 @@ impl MeshPass {
                 vertex: wgpu::VertexState {
                     module: &shadow_shader,
                     entry_point: Some("vs_main"),
-                    buffers: std::slice::from_ref(&shadow_vertex_layout),
+                    buffers: &[StudioVertex3D::vertex_layout()],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 },
                 fragment: None,
@@ -698,7 +597,7 @@ impl MeshPass {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),
-                buffers: std::slice::from_ref(&shadow_vertex_layout),
+                buffers: &[StudioVertex3D::vertex_layout()],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -785,7 +684,7 @@ impl MeshPass {
             vertex: wgpu::VertexState {
                 module: &glass_shader,
                 entry_point: Some("vs_main"),
-                buffers: std::slice::from_ref(&shadow_vertex_layout),
+                buffers: &[StudioVertex3D::vertex_layout()],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -830,7 +729,7 @@ impl MeshPass {
             vertex: wgpu::VertexState {
                 module: &outline_shader,
                 entry_point: Some("vs_main"),
-                buffers: std::slice::from_ref(&shadow_vertex_layout),
+                buffers: &[StudioVertex3D::vertex_layout()],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {

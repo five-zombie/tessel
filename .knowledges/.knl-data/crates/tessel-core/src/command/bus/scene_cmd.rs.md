@@ -1,4 +1,6 @@
 # crates/tessel-core/src/command/bus/scene_cmd.rs
 
 - imports: 9 exact, 0 lazy (6 specifiers unresolved)
-- `apply` (function, line 20) calls 4 linked, 403 skipped (external-callee 72, local-receiver 331)
+- `apply` (function, line 20) calls 9 linked, 373 skipped (external-callee 66, local-receiver 307)
+- `validate_transform_finite` (function, line 774) calls 0 linked, 5 skipped (local-receiver 3, external-callee 2)
+- `validate_parent_depth` (function, line 781) calls 0 linked, 6 skipped (external-callee 4, local-receiver 2)

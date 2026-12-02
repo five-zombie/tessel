@@ -227,7 +227,7 @@ pub(super) fn execute(
                 .map_err(|_| AiError::InvalidArguments("'from' must be 1..=255".into()))?;
             let to = PaletteIndex::new(to_u8)
                 .map_err(|_| AiError::InvalidArguments("'to' must be 1..=255".into()))?;
-            let remove_source = read_opt_bool(args, "remove_source")?.unwrap_or(false);
+            let remove_source = parse_opt_bool_opt(args, "remove_source")?.unwrap_or(false);
             history.execute(
                 scene,
                 Command::RemapPaletteIndex {
@@ -256,7 +256,7 @@ pub(super) fn execute(
         }
         "scene_set_node_tint" => {
             let node_id = resolve_single_node_id(args, "node_id", "node_name", scene, true)?;
-            let reset = read_opt_bool(args, "reset")?.unwrap_or(false);
+            let reset = parse_opt_bool_opt(args, "reset")?.unwrap_or(false);
             let next_ov = if reset {
                 None
             } else {
@@ -337,12 +337,8 @@ pub(super) fn execute(
                     }
                 }
             }
-            if to_delete.len() == 1 {
-                history.execute(scene, Command::DeleteNode(to_delete[0]))?;
-            } else if !to_delete.is_empty() {
-                let cmds = to_delete.iter().copied().map(Command::DeleteNode).collect();
-                history.execute(scene, Command::Transaction(cmds))?;
-            }
+            let cmds: Vec<Command> = to_delete.iter().copied().map(Command::DeleteNode).collect();
+            execute_commands(history, scene, cmds)?;
             let deleted_ids: Vec<u64> = to_delete.iter().map(|id| id.0).collect();
             let primary_deleted = target_ids[0].0;
             Ok(json!({
@@ -955,11 +951,12 @@ pub(super) fn execute(
                 node_id,
                 keyframe,
             };
+            let mut cmds = Vec::with_capacity(2);
             if let Some(cmd) = create_cmd {
-                history.execute(scene, Command::Transaction(vec![cmd, key_cmd]))?;
-            } else {
-                history.execute(scene, key_cmd)?;
+                cmds.push(cmd);
             }
+            cmds.push(key_cmd);
+            execute_commands(history, scene, cmds)?;
             Ok(json!({
                 "ok": true,
                 "clip_index": clip_index,
@@ -1199,7 +1196,7 @@ pub(super) fn execute(
             }
         }
         "scene_set_lighting" => {
-            let reset = read_opt_bool(args, "reset")?.unwrap_or(false);
+            let reset = parse_opt_bool_opt(args, "reset")?.unwrap_or(false);
             let has_dir = args.get("azimuth_deg").is_some_and(|v| !v.is_null())
                 || args.get("elevation_deg").is_some_and(|v| !v.is_null());
             let mut cmds = Vec::new();
@@ -1273,13 +1270,7 @@ pub(super) fn execute(
                 cmds.push(Command::SetLightingSettings(lighting));
             }
 
-            if cmds.len() == 1 {
-                if let Some(c) = cmds.into_iter().next() {
-                    history.execute(scene, c)?;
-                }
-            } else if !cmds.is_empty() {
-                history.execute(scene, Command::Transaction(cmds))?;
-            }
+            execute_commands(history, scene, cmds)?;
             Ok(json!({
                 "ok": true,
                 "azimuth_deg": scene.light_azimuth.to_degrees(),
@@ -1288,7 +1279,7 @@ pub(super) fn execute(
             }))
         }
         "scene_set_environment" => {
-            let reset = read_opt_bool(args, "reset")?.unwrap_or(false);
+            let reset = parse_opt_bool_opt(args, "reset")?.unwrap_or(false);
             let mut env = if reset {
                 tessel_core::EnvironmentSettings::default()
             } else {
@@ -1326,7 +1317,7 @@ pub(super) fn execute(
             if let Some(rgb) = read_opt_rgb(args, "sky_zenith_color", 0.0, 1.0)? {
                 env.sky_zenith_color = rgb;
             }
-            if let Some(v) = read_opt_bool(args, "show_ground_shadow")? {
+            if let Some(v) = parse_opt_bool_opt(args, "show_ground_shadow")? {
                 env.show_ground_shadow = v;
             }
             if let Some(v) = read_opt_bounded_f32(args, "ground_shadow_opacity", 0.0, 1.0)? {
@@ -1351,7 +1342,7 @@ pub(super) fn execute(
             }))
         }
         "viewport_set_grid" => {
-            let reset = read_opt_bool(args, "reset")?.unwrap_or(false);
+            let reset = parse_opt_bool_opt(args, "reset")?.unwrap_or(false);
             let mut env = scene.environment;
             if reset {
                 let def = tessel_core::EnvironmentSettings::default();
@@ -1363,7 +1354,7 @@ pub(super) fn execute(
                 env.ground_shadow_opacity = def.ground_shadow_opacity;
                 env.pedestal_color = def.pedestal_color;
             }
-            if let Some(v) = read_opt_bool(args, "show_grid")? {
+            if let Some(v) = parse_opt_bool_opt(args, "show_grid")? {
                 env.show_grid = v;
             }
             if let Some(v) = read_opt_bounded_f32(args, "grid_spacing", 0.1, 10.0)? {
@@ -1375,7 +1366,7 @@ pub(super) fn execute(
             if let Some(rgb) = read_opt_rgb(args, "grid_color", 0.0, 1.0)? {
                 env.grid_color = rgb;
             }
-            if let Some(v) = read_opt_bool(args, "show_ground_shadow")? {
+            if let Some(v) = parse_opt_bool_opt(args, "show_ground_shadow")? {
                 env.show_ground_shadow = v;
             }
             if let Some(v) = read_opt_bounded_f32(args, "ground_shadow_opacity", 0.0, 1.0)? {
@@ -1438,13 +1429,7 @@ pub(super) fn execute(
             if let Some(d) = draft_opt {
                 cmds.push(Command::SetDraftMode(d));
             }
-            if cmds.len() == 1 {
-                if let Some(cmd) = cmds.pop() {
-                    history.execute(scene, cmd)?;
-                }
-            } else {
-                history.execute(scene, Command::Transaction(cmds))?;
-            }
+            execute_commands(history, scene, cmds)?;
             Ok(json!({
                 "ok": true,
                 "shading_mode": scene.shading_mode,
@@ -1711,13 +1696,7 @@ pub(super) fn execute(
                     ));
                 }
             }
-            if cmds.len() == 1 {
-                if let Some(c) = cmds.into_iter().next() {
-                    history.execute(scene, c)?;
-                }
-            } else if !cmds.is_empty() {
-                history.execute(scene, Command::Transaction(cmds))?;
-            }
+            execute_commands(history, scene, cmds)?;
             Ok(json!({ "ok": true, "node_id": node_id.0 }))
         }
         "scene_set_lookdev" => {
@@ -1799,20 +1778,14 @@ pub(super) fn execute(
                 }
                 cmds.push(Command::SetNprLookParams { params });
             }
-            if cmds.len() == 1 {
-                if let Some(c) = cmds.into_iter().next() {
-                    history.execute(scene, c)?;
-                }
-            } else if !cmds.is_empty() {
-                history.execute(scene, Command::Transaction(cmds))?;
-            }
+            execute_commands(history, scene, cmds)?;
             Ok(
                 json!({ "ok": true, "lookdev_preset": scene.lookdev_preset, "bookmarks": scene.camera_bookmarks.len() }),
             )
         }
         "scene_set_post_process" => {
             let mut settings = scene.post_process;
-            if let Some(v) = read_opt_bool(args, "bloom_enabled")? {
+            if let Some(v) = parse_opt_bool_opt(args, "bloom_enabled")? {
                 settings.bloom_enabled = v;
             }
             if let Some(v) = read_opt_bounded_f32(args, "bloom_threshold", 0.0, 10.0)? {
@@ -1824,16 +1797,16 @@ pub(super) fn execute(
             if let Some(v) = read_opt_bounded_f32(args, "bloom_radius", 0.25, 4.0)? {
                 settings.bloom_radius = v;
             }
-            if let Some(v) = read_opt_bool(args, "allow_post_process_in_npr")? {
+            if let Some(v) = parse_opt_bool_opt(args, "allow_post_process_in_npr")? {
                 settings.allow_post_process_in_npr = v;
             }
             if let Some(v) = read_opt_bounded_f32(args, "exposure", 0.05, 8.0)? {
                 settings.exposure = v;
             }
-            if let Some(v) = read_opt_bool(args, "aces_enabled")? {
+            if let Some(v) = parse_opt_bool_opt(args, "aces_enabled")? {
                 settings.aces_enabled = v;
             }
-            if let Some(v) = read_opt_bool(args, "fog_enabled")? {
+            if let Some(v) = parse_opt_bool_opt(args, "fog_enabled")? {
                 settings.fog_enabled = v;
             }
             if let Some(col) = read_opt_rgb(args, "fog_color", 0.0, 1.0)? {
@@ -1855,7 +1828,7 @@ pub(super) fn execute(
             }))
         }
         "scene_set_sumie_settings" => {
-            let reset = read_opt_bool(args, "reset")?.unwrap_or(false);
+            let reset = parse_opt_bool_opt(args, "reset")?.unwrap_or(false);
             let mut settings = if reset {
                 tessel_core::SumieSettings::default()
             } else {
@@ -1922,16 +1895,6 @@ pub(super) fn execute(
             }))
         }
         other => Err(AiError::UnknownTool(other.to_string())),
-    }
-}
-
-fn read_opt_bool(args: &Value, key: &str) -> Result<Option<bool>, AiError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Bool(b)) => Ok(Some(*b)),
-        Some(_) => Err(AiError::InvalidArguments(format!(
-            "'{key}' must be a boolean"
-        ))),
     }
 }
 
@@ -2051,7 +2014,7 @@ fn collect_scene_batch_warnings(scene: &SceneState) -> Vec<Value> {
             }
         }
 
-        if is_node_effectively_visible(scene, id)
+        if tessel_core::is_node_effectively_visible(scene, id)
             && matches!(
                 node.kind,
                 tessel_core::NodeKind::LowPolyMesh | tessel_core::NodeKind::VoxelVolume
@@ -2122,23 +2085,4 @@ fn has_coplanar_z_fighting(
         }
     }
     false
-}
-
-fn is_node_effectively_visible(scene: &SceneState, id: NodeId) -> bool {
-    let mut curr = Some(id);
-    let mut hops = 0usize;
-    while let Some(nid) = curr {
-        if hops >= tessel_core::MAX_NODE_HIERARCHY_DEPTH {
-            break;
-        }
-        let Some(node) = scene.nodes.get(&nid) else {
-            return false;
-        };
-        if !node.visible {
-            return false;
-        }
-        curr = node.parent;
-        hops += 1;
-    }
-    true
 }

@@ -21,13 +21,15 @@
 - `resolve_safe_export_path` (function, line 546) calls 1 linked, 59 skipped (local-receiver 37, external-callee 22)
 - `unique_temp_suffix` (function, line 634) calls 0 linked, 12 skipped (local-receiver 11, external-callee 1)
 - `write_export_bytes_atomic` (function, line 652) calls 1 linked, 0 skipped
-- `write_sandbox_bytes_atomic` (function, line 662) calls 0 linked, 65 skipped (external-callee 30, local-receiver 35)
-- `export_scene_to_dir` (function, line 754) calls 2 linked, 0 skipped
-- `export_scene_to_dir_with_options` (function, line 771) calls 1 linked, 0 skipped
-- `export_scene_to_dir_in_sandbox` (function, line 783) calls 8 linked, 26 skipped (local-receiver 25, external-callee 1)
-- `path_traversal_is_blocked` (function, line 879) calls 0 linked, 1 skipped (external-callee 1)
-- `symlink_escape_is_blocked` (function, line 889) calls 0 linked, 9 skipped (local-receiver 5, external-callee 4)
-- `s4_export_options_scale_zup_pivot_and_selected_only` (function, line 900) calls 6 linked, 32 skipped (local-receiver 28, external-callee 4)
-- `zup_animation_morph_skinning_and_selected_only_regressions` (function, line 979) calls 16 linked, 139 skipped (local-receiver 124, external-callee 15)
-- `audit_gltf_extras_unified_channels_export_space_and_dot_path_guard` (function, line 1284) calls 5 linked, 63 skipped (local-receiver 55, external-callee 8)
-- `resolve_safe_export_path_rejects_null_and_backslash_and_writes_atomically` (function, line 1437) calls 2 linked, 8 skipped (local-receiver 5, external-callee 3)
+- `write_sandbox_bytes_atomic` (function, line 662) calls 1 linked, 42 skipped (external-callee 19, local-receiver 23)
+- `write_file_bytes_atomic` (function, line 726) calls 1 linked, 17 skipped (local-receiver 13, external-callee 4)
+- `write_bytes_to_canonical_dir` (function, line 744) calls 0 linked, 26 skipped (local-receiver 15, external-callee 11)
+- `export_scene_to_dir` (function, line 788) calls 2 linked, 0 skipped
+- `export_scene_to_dir_with_options` (function, line 805) calls 1 linked, 0 skipped
+- `export_scene_to_dir_in_sandbox` (function, line 817) calls 8 linked, 26 skipped (local-receiver 25, external-callee 1)
+- `path_traversal_is_blocked` (function, line 913) calls 0 linked, 1 skipped (external-callee 1)
+- `symlink_escape_is_blocked` (function, line 923) calls 0 linked, 9 skipped (local-receiver 5, external-callee 4)
+- `s4_export_options_scale_zup_pivot_and_selected_only` (function, line 934) calls 6 linked, 32 skipped (local-receiver 28, external-callee 4)
+- `zup_animation_morph_skinning_and_selected_only_regressions` (function, line 1013) calls 16 linked, 139 skipped (local-receiver 124, external-callee 15)
+- `audit_gltf_extras_unified_channels_export_space_and_dot_path_guard` (function, line 1318) calls 5 linked, 63 skipped (local-receiver 55, external-callee 8)
+- `resolve_safe_export_path_rejects_null_and_backslash_and_writes_atomically` (function, line 1471) calls 2 linked, 8 skipped (local-receiver 5, external-callee 3)

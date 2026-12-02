@@ -247,6 +247,7 @@ pub fn show_inspector(
     outliner_rename: &mut OutlinerRenameState,
 ) -> super::RigIoRequests {
     ai_state.poll_response_for_tab(active_tab_id, scene, history, allowed_export_dir);
+    super::inspector_s4::set_active_export_dir(ctx, allowed_export_dir);
     let mut rig_io = super::RigIoRequests::default();
 
     let frame = Frame::NONE

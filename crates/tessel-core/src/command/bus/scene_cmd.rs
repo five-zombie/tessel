@@ -126,12 +126,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             UndoDelta::RestoreSelection(prev)
         }
         Command::SetNodeTransform { node_id, transform } => {
-            if !transform.translation.is_finite()
-                || !transform.rotation.is_finite()
-                || !transform.scale.is_finite()
-            {
-                return Err(CoreError::OutOfBounds);
-            }
+            validate_transform_finite(transform)?;
             let node = scene
                 .nodes
                 .get_mut(node_id)
@@ -151,18 +146,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 if *pid == *node_id || !scene.nodes.contains_key(pid) {
                     return Err(CoreError::OutOfBounds);
                 }
-                // Prevent cycle and enforce max nesting depth including descendant subtree height.
-                let mut curr = Some(*pid);
-                let mut ancestor_hops = 0usize;
-                while let Some(anc) = curr {
-                    if anc == *node_id
-                        || ancestor_hops + 1 >= crate::scene::MAX_NODE_HIERARCHY_DEPTH
-                    {
-                        return Err(CoreError::OutOfBounds);
-                    }
-                    curr = scene.nodes.get(&anc).and_then(|n| n.parent);
-                    ancestor_hops += 1;
-                }
+                let ancestor_hops = validate_parent_depth(scene, *pid, Some(*node_id))?;
                 let mut max_sub_depth = 0usize;
                 let mut stack = vec![(*node_id, 0usize)];
                 while let Some((cur_id, depth)) = stack.pop() {
@@ -244,15 +228,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 if !scene.nodes.contains_key(&pid) {
                     return Err(CoreError::NodeNotFound(pid));
                 }
-                let mut curr = Some(pid);
-                let mut hops = 0usize;
-                while let Some(anc) = curr {
-                    if hops + 1 >= crate::scene::MAX_NODE_HIERARCHY_DEPTH {
-                        return Err(CoreError::OutOfBounds);
-                    }
-                    curr = scene.nodes.get(&anc).and_then(|n| n.parent);
-                    hops += 1;
-                }
+                let _ = validate_parent_depth(scene, pid, None)?;
             }
             let (id, previous_selection) =
                 insert_validated_scene_node(scene, name, NodeKind::Group, *parent, *transform)?;
@@ -647,27 +623,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             }
         }
         Command::PruneUnusedPalette => {
-            let mut used = std::collections::BTreeSet::new();
-            used.insert(scene.active_color);
-            for vol in scene.voxel_volumes.values() {
-                for (_, idx) in vol.iter_voxels() {
-                    used.insert(idx);
-                }
-            }
-            for mesh in scene.lowpoly_meshes.values() {
-                for face in &mesh.faces {
-                    used.insert(face.material);
-                }
-            }
-            for canvas in scene.pixel_canvases.values() {
-                for frame in &canvas.frames {
-                    for layer in &frame.layers {
-                        for idx in layer.pixels().iter().flatten() {
-                            used.insert(*idx);
-                        }
-                    }
-                }
-            }
+            let used = scene.collect_used_palette_indices();
             let to_remove: Vec<PaletteIndex> = scene
                 .palette
                 .iter()
@@ -692,10 +648,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 return Err(CoreError::OutOfBounds);
             }
             if let Some(rt) = root_transform {
-                if !rt.translation.is_finite() || !rt.rotation.is_finite() || !rt.scale.is_finite()
-                {
-                    return Err(CoreError::OutOfBounds);
-                }
+                validate_transform_finite(rt)?;
             }
             // Pre-validate all node names, local IDs, parent references, and transforms before mutating.
             let mut local_ids = std::collections::BTreeSet::new();
@@ -705,12 +658,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 if !local_ids.insert(entry.local_id) {
                     return Err(CoreError::OutOfBounds);
                 }
-                if !entry.transform.translation.is_finite()
-                    || !entry.transform.rotation.is_finite()
-                    || !entry.transform.scale.is_finite()
-                {
-                    return Err(CoreError::OutOfBounds);
-                }
+                validate_transform_finite(&entry.transform)?;
                 if let Some(ov) = entry.material_override {
                     let _ = ov.validated()?;
                 }
@@ -821,4 +769,28 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
     };
     scene.mark_modified();
     Ok(delta)
+}
+
+fn validate_transform_finite(t: &Transform) -> Result<(), CoreError> {
+    if !t.translation.is_finite() || !t.rotation.is_finite() || !t.scale.is_finite() {
+        return Err(CoreError::OutOfBounds);
+    }
+    Ok(())
+}
+
+fn validate_parent_depth(
+    scene: &SceneState,
+    parent_id: NodeId,
+    forbidden_ancestor: Option<NodeId>,
+) -> Result<usize, CoreError> {
+    let mut curr = Some(parent_id);
+    let mut hops = 0usize;
+    while let Some(anc) = curr {
+        if forbidden_ancestor == Some(anc) || hops + 1 >= crate::scene::MAX_NODE_HIERARCHY_DEPTH {
+            return Err(CoreError::OutOfBounds);
+        }
+        curr = scene.nodes.get(&anc).and_then(|n| n.parent);
+        hops += 1;
+    }
+    Ok(hops)
 }

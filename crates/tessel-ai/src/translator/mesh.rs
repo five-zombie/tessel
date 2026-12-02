@@ -1891,13 +1891,7 @@ pub(super) fn execute(
                 }
             }
             let executed_attach = !attach_cmds.is_empty();
-            if attach_cmds.len() == 1 {
-                if let Some(c) = attach_cmds.into_iter().next() {
-                    history.execute(scene, c)?;
-                }
-            } else if !attach_cmds.is_empty() {
-                history.execute(scene, Command::Transaction(attach_cmds))?;
-            }
+            execute_commands(history, scene, attach_cmds)?;
 
             let mut files = serde_json::Map::new();
             let mut written_paths: Vec<std::path::PathBuf> = Vec::new();
@@ -3758,25 +3752,9 @@ pub(super) fn execute(
                     out
                 }
             };
-            let parse_opt_f32 = |key: &str| -> Result<Option<f32>, AiError> {
-                match args.get(key).filter(|v| !v.is_null()) {
-                    None => Ok(None),
-                    Some(v) => {
-                        let n = v.as_f64().ok_or_else(|| {
-                            AiError::InvalidArguments(format!("'{key}' must be a finite number"))
-                        })? as f32;
-                        if !n.is_finite() {
-                            return Err(AiError::InvalidArguments(format!(
-                                "'{key}' must be finite"
-                            )));
-                        }
-                        Ok(Some(n))
-                    }
-                }
-            };
-            let min_t = parse_opt_f32("min_t")?;
-            let max_t = parse_opt_f32("max_t")?;
-            let power = parse_opt_f32("power")?.unwrap_or(1.0);
+            let min_t = parse_opt_f32_opt(args, "min_t")?;
+            let max_t = parse_opt_f32_opt(args, "max_t")?;
+            let power = parse_opt_f32_opt(args, "power")?.unwrap_or(1.0);
             let blend_mode = match args
                 .get("blend_mode")
                 .filter(|v| !v.is_null())
@@ -3797,7 +3775,7 @@ pub(super) fn execute(
                     )));
                 }
             };
-            let blend_factor = parse_opt_f32("blend_factor")?.unwrap_or(1.0);
+            let blend_factor = parse_opt_f32_opt(args, "blend_factor")?.unwrap_or(1.0);
             let params = tessel_core::PaintGradientParams {
                 axis,
                 start_color,
@@ -4251,13 +4229,7 @@ pub(super) fn execute(
                     ao_map: None,
                 });
             }
-            if cmds.len() == 1 {
-                if let Some(c) = cmds.into_iter().next() {
-                    history.execute(scene, c)?;
-                }
-            } else if !cmds.is_empty() {
-                history.execute(scene, Command::Transaction(cmds))?;
-            }
+            execute_commands(history, scene, cmds)?;
             Ok(json!({ "ok": true, "node_id": node_id.0, "cleared": target }))
         }
         "mesh_cleanup" => {

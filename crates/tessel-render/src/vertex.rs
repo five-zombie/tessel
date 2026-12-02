@@ -1,12 +1,17 @@
 use bytemuck::{Pod, Zeroable};
 
+/// Returns `val` if finite, otherwise `default`.
+pub(crate) fn finite_or(val: f32, default: f32) -> f32 {
+    if val.is_finite() {
+        val
+    } else {
+        default
+    }
+}
+
 /// Converts a single sRGB channel (`0.0..=1.0`) to linear radiance for HDR `Rgba16Float` passes.
 pub(crate) fn srgb_to_linear_f32(c: f32) -> f32 {
-    let s = if c.is_finite() {
-        c.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
+    let s = finite_or(c, 0.0).clamp(0.0, 1.0);
     if s <= 0.04045 {
         s / 12.92
     } else {
@@ -16,11 +21,10 @@ pub(crate) fn srgb_to_linear_f32(c: f32) -> f32 {
 
 /// Converts an sRGB `[r, g, b]` color (`0.0..=1.0`) with finite fallback into linear `[r, g, b]`.
 pub(crate) fn srgb_rgb_to_linear(rgb: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
-    let safe = |v: f32, d: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { d };
     [
-        srgb_to_linear_f32(safe(rgb[0], fallback[0])),
-        srgb_to_linear_f32(safe(rgb[1], fallback[1])),
-        srgb_to_linear_f32(safe(rgb[2], fallback[2])),
+        srgb_to_linear_f32(finite_or(rgb[0], fallback[0]).clamp(0.0, 1.0)),
+        srgb_to_linear_f32(finite_or(rgb[1], fallback[1]).clamp(0.0, 1.0)),
+        srgb_to_linear_f32(finite_or(rgb[2], fallback[2]).clamp(0.0, 1.0)),
     ]
 }
 
@@ -40,6 +44,60 @@ pub struct StudioVertex3D {
     pub surface_uv: [f32; 2],
     /// Per-vertex RGBA color multiplier (`COLOR_0` gradient / vertex color blending, default `[1, 1, 1, 1]`).
     pub vertex_color: [f32; 4],
+}
+
+impl StudioVertex3D {
+    const ATTRIBUTES: [wgpu::VertexAttribute; 8] = [
+        wgpu::VertexAttribute {
+            offset: 0,
+            shader_location: 0,
+            format: wgpu::VertexFormat::Float32x3,
+        },
+        wgpu::VertexAttribute {
+            offset: 12,
+            shader_location: 1,
+            format: wgpu::VertexFormat::Float32x3,
+        },
+        wgpu::VertexAttribute {
+            offset: 24,
+            shader_location: 2,
+            format: wgpu::VertexFormat::Float32x2,
+        },
+        wgpu::VertexAttribute {
+            offset: 32,
+            shader_location: 3,
+            format: wgpu::VertexFormat::Float32,
+        },
+        wgpu::VertexAttribute {
+            offset: 36,
+            shader_location: 4,
+            format: wgpu::VertexFormat::Float32x4,
+        },
+        wgpu::VertexAttribute {
+            offset: 52,
+            shader_location: 5,
+            format: wgpu::VertexFormat::Float32x3,
+        },
+        wgpu::VertexAttribute {
+            offset: 64,
+            shader_location: 6,
+            format: wgpu::VertexFormat::Float32x2,
+        },
+        wgpu::VertexAttribute {
+            offset: 72,
+            shader_location: 7,
+            format: wgpu::VertexFormat::Float32x4,
+        },
+    ];
+
+    /// Shared GPU vertex buffer layout for 3D mesh and shadow depth pipelines.
+    pub(crate) fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &Self::ATTRIBUTES,
+        }
+    }
 }
 
 /// Shared per-frame camera & lighting uniform matching 3D WGSL shaders.

@@ -1689,3 +1689,12 @@ fn h1_glb_export_writes_hdr_emissive_transmission_and_ior_extensions() {
             .is_some_and(|ior| (ior - 1.45).abs() < 1e-3)
     }));
 }
+
+#[test]
+fn empty_scene_glb_returns_empty_canvas_instead_of_zero_length_buffer() {
+    let scene = SceneState::default();
+    assert!(matches!(
+        export_glb_bytes(&scene, ExportPreset::Godot4),
+        Err(crate::IoError::EmptyCanvas)
+    ));
+}

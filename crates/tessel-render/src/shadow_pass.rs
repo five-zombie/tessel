@@ -3,7 +3,7 @@ use tessel_core::EnvironmentSettings;
 use wgpu::util::DeviceExt;
 
 use crate::shaders;
-use crate::vertex::{srgb_rgb_to_linear, CameraUniform};
+use crate::vertex::{finite_or, srgb_rgb_to_linear, CameraUniform};
 
 /// GPU uniform describing the asset's world-space footprint for soft ground shadow rendering (48 bytes).
 #[repr(C)]
@@ -43,11 +43,7 @@ impl ShadowUniform {
         let rx = ((max[0] - min[0]) * 0.5).max(0.25);
         let rz = ((max[2] - min[2]) * 0.5).max(0.25);
         let height = (max[1] - min[1]).max(0.25);
-        let opacity = if env.ground_shadow_opacity.is_finite() {
-            env.ground_shadow_opacity.clamp(0.0, 1.0)
-        } else {
-            0.88
-        };
+        let opacity = finite_or(env.ground_shadow_opacity, 0.88).clamp(0.0, 1.0);
         let ped_lin = srgb_rgb_to_linear(env.pedestal_color, [0.065, 0.075, 0.095]);
         Self {
             center_enabled: [cx, ground_y, cz, 1.0],

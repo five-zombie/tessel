@@ -66,6 +66,11 @@ pub(super) fn execute(
                 active_workspace.is_some(),
             )?;
             let meta = std::fs::metadata(&path).map_err(tessel_io::IoError::from)?;
+            if !meta.is_file() {
+                return Err(AiError::InvalidArguments(
+                    "VOX import path must be a regular file".into(),
+                ));
+            }
             if meta.len() > 64 * 1024 * 1024 {
                 return Err(AiError::InvalidArguments(
                     "VOX file exceeds 64 MiB safety limit".into(),

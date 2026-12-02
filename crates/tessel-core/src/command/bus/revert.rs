@@ -17,6 +17,18 @@ use crate::voxel::{ops as voxel_ops, VoxelCoord, VoxelEdit, VoxelVolume};
 
 use super::UndoDelta;
 
+fn remove_node_data(scene: &mut SceneState, id: NodeId) {
+    scene.nodes.remove(&id);
+    scene.pixel_canvases.remove(&id);
+    scene.voxel_volumes.remove(&id);
+    scene.lowpoly_meshes.remove(&id);
+    scene.node_extras.remove(&id);
+    scene.collision_hulls.remove(&id);
+    scene.mesh_instances.remove(&id);
+    scene.node_material_overrides.remove(&id);
+    scene.rollback_node_id(id);
+}
+
 impl UndoDelta {
     pub fn revert(&self, scene: &mut SceneState) -> Result<(), CoreError> {
         match self {
@@ -27,19 +39,11 @@ impl UndoDelta {
                 id,
                 previous_selection,
             } => {
-                scene.nodes.remove(id);
-                scene.pixel_canvases.remove(id);
-                scene.voxel_volumes.remove(id);
-                scene.lowpoly_meshes.remove(id);
-                scene.node_extras.remove(id);
-                scene.collision_hulls.remove(id);
-                scene.mesh_instances.remove(id);
-                scene.node_material_overrides.remove(id);
                 if let Some(rig) = scene.character_rig.as_mut() {
                     rig.bindings.retain(|b| b.node_id != *id);
                     rig.unrigged_nodes.remove(id);
                 }
-                scene.rollback_node_id(*id);
+                remove_node_data(scene, *id);
                 scene.selected_node = *previous_selection;
             }
             Self::RestoreNode {
@@ -737,15 +741,7 @@ impl UndoDelta {
                 previous_palette,
             } => {
                 for id in inserted_ids.iter().rev() {
-                    scene.nodes.remove(id);
-                    scene.pixel_canvases.remove(id);
-                    scene.voxel_volumes.remove(id);
-                    scene.lowpoly_meshes.remove(id);
-                    scene.node_extras.remove(id);
-                    scene.collision_hulls.remove(id);
-                    scene.mesh_instances.remove(id);
-                    scene.node_material_overrides.remove(id);
-                    scene.rollback_node_id(*id);
+                    remove_node_data(scene, *id);
                 }
                 for (idx, prev) in previous_palette.iter().rev() {
                     match prev {

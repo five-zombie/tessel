@@ -21,3 +21,4 @@
 - `gltf_export_is_byte_deterministic_across_repeated_runs` (function, line 1368) calls 7 linked, 25 skipped (local-receiver 22, external-callee 3)
 - `g1_glb_export_separates_unrigged_nodes_from_skinned_nodes` (function, line 1450) calls 5 linked, 58 skipped (local-receiver 58)
 - `h1_glb_export_writes_hdr_emissive_transmission_and_ior_extensions` (function, line 1548) calls 9 linked, 45 skipped (local-receiver 45)
+- `empty_scene_glb_returns_empty_canvas_instead_of_zero_length_buffer` (function, line 1694) calls 1 linked, 0 skipped

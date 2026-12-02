@@ -134,28 +134,67 @@ pub fn create_terrain_mesh(params: &TerrainParams) -> Result<LowPolyMesh, CoreEr
         }
     }
 
-    Ok(LowPolyMesh {
-        vertices,
-        faces,
-        texture: None,
-        normal_map: None,
-        ao_map: None,
-        matcap_map: None,
-        face_sdf_map: None,
-        hatching_ramp_map: None,
-        paint_layers: Vec::new(),
-        active_paint_layer: None,
-        vertex_colors: BTreeMap::new(),
-        crease_edges: Vec::new(),
-        uv_seams: Vec::new(),
-        proxy_normals: BTreeMap::new(),
-        modifiers: Vec::new(),
-        version: Default::default(),
-        smooth_shading: params.smooth_shading,
-        material: Default::default(),
-        skin_weights: BTreeMap::new(),
-        morphs: Default::default(),
-    })
+    Ok(build_lowpoly_mesh(vertices, faces, params.smooth_shading))
+}
+
+fn build_lowpoly_mesh(vertices: Vec<Vec3>, faces: Vec<Face>, smooth_shading: bool) -> LowPolyMesh {
+    let mut mesh = LowPolyMesh::from_geometry(vertices, faces);
+    mesh.smooth_shading = smooth_shading;
+    mesh
+}
+
+fn chaikin_smooth_path(points: &[Vec3], radii: Option<&[f32]>) -> (Vec<Vec3>, Vec<f32>) {
+    let base_radii = radii.unwrap_or(&[]);
+    if points.len() < 3 {
+        return (points.to_vec(), base_radii.to_vec());
+    }
+    let mut smooth = Vec::with_capacity(points.len() * 2);
+    let mut smooth_r = Vec::with_capacity(base_radii.len() * 2);
+    smooth.push(points[0]);
+    if let Some(&r0) = base_radii.first() {
+        smooth_r.push(r0);
+    }
+    for i in 0..(points.len() - 1) {
+        smooth.push(points[i].lerp(points[i + 1], 0.25));
+        smooth.push(points[i].lerp(points[i + 1], 0.75));
+        if base_radii.len() == points.len() {
+            smooth_r.push(base_radii[i] * 0.75 + base_radii[i + 1] * 0.25);
+            smooth_r.push(base_radii[i] * 0.25 + base_radii[i + 1] * 0.75);
+        }
+    }
+    smooth.push(*points.last().unwrap_or(&points[0]));
+    if let Some(&rl) = base_radii.last() {
+        smooth_r.push(rl);
+    }
+    (smooth, smooth_r)
+}
+
+fn path_tangent_at(pts: &[Vec3], i: usize) -> Vec3 {
+    let tangent = if i == 0 {
+        (pts[1] - pts[0]).normalize_or_zero()
+    } else if i + 1 == pts.len() {
+        (pts[i] - pts[i - 1]).normalize_or_zero()
+    } else {
+        (pts[i + 1] - pts[i - 1]).normalize_or_zero()
+    };
+    if tangent.length_squared() > 1e-6 {
+        tangent
+    } else {
+        Vec3::Y
+    }
+}
+
+fn orthogonal_right(candidate: Vec3, tangent: Vec3) -> Vec3 {
+    let mut right = (candidate - tangent * candidate.dot(tangent)).normalize_or_zero();
+    if right.length_squared() < 1e-4 {
+        let fallback = if tangent.y.abs() < 0.9 {
+            Vec3::Y
+        } else {
+            Vec3::X
+        };
+        right = fallback.cross(tangent).normalize_or_zero();
+    }
+    right
 }
 
 fn terrain_hash_2d(ix: i32, iz: i32, seed: u64) -> f32 {
@@ -250,28 +289,7 @@ pub fn create_primitive(kind: PrimitiveKind, size: f32, material: PaletteIndex) 
                 Face::new(vec![3, 2, 6, 7], material), // +Y top
                 Face::new(vec![4, 5, 1, 0], material), // -Y bottom
             ];
-            LowPolyMesh {
-                vertices,
-                faces,
-                texture: None,
-                normal_map: None,
-                ao_map: None,
-                matcap_map: None,
-                face_sdf_map: None,
-                hatching_ramp_map: None,
-                paint_layers: Vec::new(),
-                active_paint_layer: None,
-                vertex_colors: BTreeMap::new(),
-                crease_edges: Vec::new(),
-                uv_seams: Vec::new(),
-                proxy_normals: BTreeMap::new(),
-                modifiers: Vec::new(),
-                version: Default::default(),
-                smooth_shading: false,
-                material: Default::default(),
-                skin_weights: BTreeMap::new(),
-                morphs: Default::default(),
-            }
+            build_lowpoly_mesh(vertices, faces, false)
         }
         PrimitiveKind::Plane => {
             let vertices = vec![
@@ -281,28 +299,7 @@ pub fn create_primitive(kind: PrimitiveKind, size: f32, material: PaletteIndex) 
                 Vec3::new(-h, 0.0, -h),
             ];
             let faces = vec![Face::new(vec![0, 1, 2, 3], material)];
-            LowPolyMesh {
-                vertices,
-                faces,
-                texture: None,
-                normal_map: None,
-                ao_map: None,
-                matcap_map: None,
-                face_sdf_map: None,
-                hatching_ramp_map: None,
-                paint_layers: Vec::new(),
-                active_paint_layer: None,
-                vertex_colors: BTreeMap::new(),
-                crease_edges: Vec::new(),
-                uv_seams: Vec::new(),
-                proxy_normals: BTreeMap::new(),
-                modifiers: Vec::new(),
-                version: Default::default(),
-                smooth_shading: false,
-                material: Default::default(),
-                skin_weights: BTreeMap::new(),
-                morphs: Default::default(),
-            }
+            build_lowpoly_mesh(vertices, faces, false)
         }
         PrimitiveKind::Cylinder => create_cylinder(8, h, s, material),
         PrimitiveKind::Cone => create_cone(8, h, s, material),
@@ -343,28 +340,7 @@ fn create_cylinder(
     top.reverse();
     faces.push(Face::new(top, material));
     faces.push(Face::new(bottom, material));
-    LowPolyMesh {
-        vertices,
-        faces,
-        texture: None,
-        normal_map: None,
-        ao_map: None,
-        matcap_map: None,
-        face_sdf_map: None,
-        hatching_ramp_map: None,
-        paint_layers: Vec::new(),
-        active_paint_layer: None,
-        vertex_colors: BTreeMap::new(),
-        crease_edges: Vec::new(),
-        uv_seams: Vec::new(),
-        proxy_normals: BTreeMap::new(),
-        modifiers: Vec::new(),
-        version: Default::default(),
-        smooth_shading: false,
-        material: Default::default(),
-        skin_weights: BTreeMap::new(),
-        morphs: Default::default(),
-    }
+    build_lowpoly_mesh(vertices, faces, false)
 }
 
 fn create_cone(segments: usize, radius: f32, height: f32, material: PaletteIndex) -> LowPolyMesh {
@@ -384,28 +360,7 @@ fn create_cone(segments: usize, radius: f32, height: f32, material: PaletteIndex
         bottom.push(i);
     }
     faces.push(Face::new(bottom, material));
-    LowPolyMesh {
-        vertices,
-        faces,
-        texture: None,
-        normal_map: None,
-        ao_map: None,
-        matcap_map: None,
-        face_sdf_map: None,
-        hatching_ramp_map: None,
-        paint_layers: Vec::new(),
-        active_paint_layer: None,
-        vertex_colors: BTreeMap::new(),
-        crease_edges: Vec::new(),
-        uv_seams: Vec::new(),
-        proxy_normals: BTreeMap::new(),
-        modifiers: Vec::new(),
-        version: Default::default(),
-        smooth_shading: false,
-        material: Default::default(),
-        skin_weights: BTreeMap::new(),
-        morphs: Default::default(),
-    }
+    build_lowpoly_mesh(vertices, faces, false)
 }
 
 fn create_uv_sphere(
@@ -453,28 +408,7 @@ fn create_uv_sphere(
         ));
     }
 
-    LowPolyMesh {
-        vertices,
-        faces,
-        texture: None,
-        normal_map: None,
-        ao_map: None,
-        matcap_map: None,
-        face_sdf_map: None,
-        hatching_ramp_map: None,
-        paint_layers: Vec::new(),
-        active_paint_layer: None,
-        vertex_colors: BTreeMap::new(),
-        crease_edges: Vec::new(),
-        uv_seams: Vec::new(),
-        proxy_normals: BTreeMap::new(),
-        modifiers: Vec::new(),
-        version: Default::default(),
-        smooth_shading: true,
-        material: Default::default(),
-        skin_weights: BTreeMap::new(),
-        morphs: Default::default(),
-    }
+    build_lowpoly_mesh(vertices, faces, true)
 }
 
 fn create_torus(
@@ -507,28 +441,7 @@ fn create_torus(
             faces.push(Face::new(vec![v00, v10, v11, v01], material));
         }
     }
-    LowPolyMesh {
-        vertices,
-        faces,
-        texture: None,
-        normal_map: None,
-        ao_map: None,
-        matcap_map: None,
-        face_sdf_map: None,
-        hatching_ramp_map: None,
-        paint_layers: Vec::new(),
-        active_paint_layer: None,
-        vertex_colors: BTreeMap::new(),
-        crease_edges: Vec::new(),
-        uv_seams: Vec::new(),
-        proxy_normals: BTreeMap::new(),
-        modifiers: Vec::new(),
-        version: Default::default(),
-        smooth_shading: true,
-        material: Default::default(),
-        skin_weights: BTreeMap::new(),
-        morphs: Default::default(),
-    }
+    build_lowpoly_mesh(vertices, faces, true)
 }
 
 fn create_capsule(
@@ -593,28 +506,7 @@ fn create_capsule(
         ));
     }
 
-    LowPolyMesh {
-        vertices,
-        faces,
-        texture: None,
-        normal_map: None,
-        ao_map: None,
-        matcap_map: None,
-        face_sdf_map: None,
-        hatching_ramp_map: None,
-        paint_layers: Vec::new(),
-        active_paint_layer: None,
-        vertex_colors: BTreeMap::new(),
-        crease_edges: Vec::new(),
-        uv_seams: Vec::new(),
-        proxy_normals: BTreeMap::new(),
-        modifiers: Vec::new(),
-        version: Default::default(),
-        smooth_shading: true,
-        material: Default::default(),
-        skin_weights: BTreeMap::new(),
-        morphs: Default::default(),
-    }
+    build_lowpoly_mesh(vertices, faces, true)
 }
 
 /// Generates a curved strap, belt, pipe, or cable mesh along 3D control `points`.
@@ -657,23 +549,7 @@ pub fn create_curve_tube_with_radii(
     };
 
     // Apply 1 pass of Chaikin smoothing when >= 3 control points so straps/tapers curve naturally
-    let (path, path_radii): (Vec<Vec3>, Vec<f32>) = if points.len() >= 3 {
-        let mut smooth = Vec::with_capacity(points.len() * 2);
-        let mut smooth_r = Vec::with_capacity(points.len() * 2);
-        smooth.push(points[0]);
-        smooth_r.push(base_radii[0]);
-        for i in 0..(points.len() - 1) {
-            smooth.push(points[i].lerp(points[i + 1], 0.25));
-            smooth.push(points[i].lerp(points[i + 1], 0.75));
-            smooth_r.push(base_radii[i] * 0.75 + base_radii[i + 1] * 0.25);
-            smooth_r.push(base_radii[i] * 0.25 + base_radii[i + 1] * 0.75);
-        }
-        smooth.push(*points.last().unwrap_or(&points[0]));
-        smooth_r.push(*base_radii.last().unwrap_or(&radius));
-        (smooth, smooth_r)
-    } else {
-        (points.to_vec(), base_radii)
-    };
+    let (path, path_radii) = chaikin_smooth_path(points, Some(&base_radii));
 
     let sectors = 8usize;
     let clamped_flat = flatness.clamp(0.1, 1.0);
@@ -681,23 +557,8 @@ pub fn create_curve_tube_with_radii(
     let mut prev_right = Vec3::X;
 
     for i in 0..path.len() {
-        let tangent = if i == 0 {
-            (path[1] - path[0]).normalize_or_zero()
-        } else if i + 1 == path.len() {
-            (path[i] - path[i - 1]).normalize_or_zero()
-        } else {
-            (path[i + 1] - path[i - 1]).normalize_or_zero()
-        };
-        let t = if tangent.length_squared() > 1e-6 {
-            tangent
-        } else {
-            Vec3::Y
-        };
-        let mut right = (prev_right - t * prev_right.dot(t)).normalize_or_zero();
-        if right.length_squared() < 1e-4 {
-            let fallback = if t.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
-            right = fallback.cross(t).normalize_or_zero();
-        }
+        let t = path_tangent_at(&path, i);
+        let right = orthogonal_right(prev_right, t);
         let up = t.cross(right).normalize_or_zero();
         prev_right = right;
 
@@ -729,28 +590,7 @@ pub fn create_curve_tube_with_radii(
     let end_cap: Vec<usize> = (0..sectors).map(|s| last_base + s).collect();
     faces.push(Face::new(end_cap, material));
 
-    Ok(LowPolyMesh {
-        vertices,
-        faces,
-        skin_weights: BTreeMap::new(),
-        morphs: Default::default(),
-        texture: None,
-        normal_map: None,
-        ao_map: None,
-        matcap_map: None,
-        face_sdf_map: None,
-        hatching_ramp_map: None,
-        paint_layers: Vec::new(),
-        active_paint_layer: None,
-        vertex_colors: BTreeMap::new(),
-        crease_edges: Vec::new(),
-        uv_seams: Vec::new(),
-        proxy_normals: BTreeMap::new(),
-        modifiers: Vec::new(),
-        version: Default::default(),
-        smooth_shading: true,
-        material: Default::default(),
-    })
+    Ok(build_lowpoly_mesh(vertices, faces, true))
 }
 
 /// Sweeps a 2D cross-section `profile` (`[[x, y], ...]`) along a 3D `path` using a
@@ -778,34 +618,13 @@ pub fn create_sweep_mesh(
         return Err(CoreError::OutOfBounds);
     }
 
-    let pts: Vec<Vec3> = if smooth_path && path.len() >= 3 {
-        let mut smooth = Vec::with_capacity(path.len() * 2);
-        smooth.push(path[0]);
-        for seg in path.windows(2) {
-            smooth.push(seg[0].lerp(seg[1], 0.25));
-            smooth.push(seg[0].lerp(seg[1], 0.75));
-        }
-        smooth.push(*path.last().unwrap_or(&path[0]));
-        smooth
+    let pts: Vec<Vec3> = if smooth_path {
+        chaikin_smooth_path(path, None).0
     } else {
         path.to_vec()
     };
 
-    let mut tangents = Vec::with_capacity(pts.len());
-    for i in 0..pts.len() {
-        let t = if i == 0 {
-            (pts[1] - pts[0]).normalize_or_zero()
-        } else if i + 1 == pts.len() {
-            (pts[i] - pts[i - 1]).normalize_or_zero()
-        } else {
-            (pts[i + 1] - pts[i - 1]).normalize_or_zero()
-        };
-        tangents.push(if t.length_squared() > 1e-6 {
-            t
-        } else {
-            Vec3::Y
-        });
-    }
+    let tangents: Vec<Vec3> = (0..pts.len()).map(|i| path_tangent_at(&pts, i)).collect();
 
     // Initialize orthogonal right/up basis for the first ring, then parallel-transport along path.
     let mut right = {
@@ -825,17 +644,7 @@ pub fn create_sweep_mesh(
     for i in 0..pts.len() {
         if i > 0 {
             let rot = glam::Quat::from_rotation_arc(tangents[i - 1], tangents[i]);
-            right = (rot * right).normalize_or_zero();
-            // Re-orthogonalize against current tangent to eliminate numerical drift
-            right = (right - tangents[i] * right.dot(tangents[i])).normalize_or_zero();
-            if right.length_squared() < 1e-6 {
-                let fallback = if tangents[i].y.abs() < 0.9 {
-                    Vec3::Y
-                } else {
-                    Vec3::X
-                };
-                right = fallback.cross(tangents[i]).normalize_or_zero();
-            }
+            right = orthogonal_right((rot * right).normalize_or_zero(), tangents[i]);
             up = tangents[i].cross(right).normalize_or_zero();
         }
         let frac = i as f32 / denom;
@@ -870,28 +679,7 @@ pub fn create_sweep_mesh(
         faces.push(Face::new(end_cap, material));
     }
 
-    Ok(LowPolyMesh {
-        vertices,
-        faces,
-        skin_weights: BTreeMap::new(),
-        morphs: Default::default(),
-        texture: None,
-        normal_map: None,
-        ao_map: None,
-        matcap_map: None,
-        face_sdf_map: None,
-        hatching_ramp_map: None,
-        paint_layers: Vec::new(),
-        active_paint_layer: None,
-        vertex_colors: BTreeMap::new(),
-        crease_edges: Vec::new(),
-        uv_seams: Vec::new(),
-        proxy_normals: BTreeMap::new(),
-        modifiers: Vec::new(),
-        version: Default::default(),
-        smooth_shading: false,
-        material: Default::default(),
-    })
+    Ok(build_lowpoly_mesh(vertices, faces, false))
 }
 
 /// Generates a surface-of-revolution (lathe) mesh by revolving a 2D `profile` (`[radius, y]`,
@@ -994,28 +782,7 @@ pub fn create_lathe_mesh(
         return Err(CoreError::OutOfBounds);
     }
 
-    Ok(LowPolyMesh {
-        vertices,
-        faces,
-        skin_weights: BTreeMap::new(),
-        morphs: Default::default(),
-        texture: None,
-        normal_map: None,
-        ao_map: None,
-        matcap_map: None,
-        face_sdf_map: None,
-        hatching_ramp_map: None,
-        paint_layers: Vec::new(),
-        active_paint_layer: None,
-        vertex_colors: BTreeMap::new(),
-        crease_edges: Vec::new(),
-        uv_seams: Vec::new(),
-        proxy_normals: BTreeMap::new(),
-        modifiers: Vec::new(),
-        version: Default::default(),
-        smooth_shading: false,
-        material: Default::default(),
-    })
+    Ok(build_lowpoly_mesh(vertices, faces, false))
 }
 
 /// Extrudes a 2D polygon `points` (`[[x, y], ...]`, 3..=64 vertices) along the Z axis centered at
@@ -1080,28 +847,7 @@ pub fn create_extruded_polygon(
         faces.push(Face::new(vec![i, n + i, n + j, j], material));
     }
 
-    Ok(LowPolyMesh {
-        vertices,
-        faces,
-        skin_weights: BTreeMap::new(),
-        morphs: Default::default(),
-        texture: None,
-        normal_map: None,
-        ao_map: None,
-        matcap_map: None,
-        face_sdf_map: None,
-        hatching_ramp_map: None,
-        paint_layers: Vec::new(),
-        active_paint_layer: None,
-        vertex_colors: BTreeMap::new(),
-        crease_edges: Vec::new(),
-        uv_seams: Vec::new(),
-        proxy_normals: BTreeMap::new(),
-        modifiers: Vec::new(),
-        version: Default::default(),
-        smooth_shading: false,
-        material: Default::default(),
-    })
+    Ok(build_lowpoly_mesh(vertices, faces, false))
 }
 
 fn cross_2d(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f32 {
@@ -1312,28 +1058,7 @@ pub fn create_loft_mesh(
         ));
     }
 
-    Ok(LowPolyMesh {
-        vertices,
-        faces,
-        skin_weights: BTreeMap::new(),
-        morphs: Default::default(),
-        texture: None,
-        normal_map: None,
-        ao_map: None,
-        matcap_map: None,
-        face_sdf_map: None,
-        hatching_ramp_map: None,
-        paint_layers: Vec::new(),
-        active_paint_layer: None,
-        vertex_colors: BTreeMap::new(),
-        crease_edges: Vec::new(),
-        uv_seams: Vec::new(),
-        proxy_normals: BTreeMap::new(),
-        modifiers: Vec::new(),
-        version: Default::default(),
-        smooth_shading: false,
-        material: Default::default(),
-    })
+    Ok(build_lowpoly_mesh(vertices, faces, false))
 }
 
 /// Converts a `VoxelVolume` into an optimized welded `LowPolyMesh` via Greedy Meshing.
@@ -1367,28 +1092,7 @@ pub fn voxel_to_lowpoly(volume: &VoxelVolume, unit_scale: f32) -> LowPolyMesh {
         faces.push(Face::new(face_verts, mat));
     }
 
-    LowPolyMesh {
-        vertices,
-        faces,
-        skin_weights: BTreeMap::new(),
-        morphs: Default::default(),
-        texture: None,
-        normal_map: None,
-        ao_map: None,
-        matcap_map: None,
-        face_sdf_map: None,
-        hatching_ramp_map: None,
-        paint_layers: Vec::new(),
-        active_paint_layer: None,
-        vertex_colors: BTreeMap::new(),
-        crease_edges: Vec::new(),
-        uv_seams: Vec::new(),
-        proxy_normals: BTreeMap::new(),
-        modifiers: Vec::new(),
-        version: Default::default(),
-        smooth_shading: false,
-        material: Default::default(),
-    }
+    build_lowpoly_mesh(vertices, faces, false)
 }
 
 /// Validates and builds a custom `LowPolyMesh` directly from explicit vertices and faces.
@@ -1421,26 +1125,5 @@ pub fn create_raw_mesh(
             return Err(CoreError::OutOfBounds);
         }
     }
-    Ok(LowPolyMesh {
-        vertices,
-        faces,
-        texture: None,
-        normal_map: None,
-        ao_map: None,
-        matcap_map: None,
-        face_sdf_map: None,
-        hatching_ramp_map: None,
-        paint_layers: Vec::new(),
-        active_paint_layer: None,
-        vertex_colors: BTreeMap::new(),
-        crease_edges: Vec::new(),
-        uv_seams: Vec::new(),
-        proxy_normals: BTreeMap::new(),
-        modifiers: Vec::new(),
-        version: Default::default(),
-        smooth_shading,
-        material: Default::default(),
-        skin_weights: BTreeMap::new(),
-        morphs: Default::default(),
-    })
+    Ok(build_lowpoly_mesh(vertices, faces, smooth_shading))
 }

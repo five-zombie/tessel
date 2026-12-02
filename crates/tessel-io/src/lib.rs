@@ -718,10 +718,40 @@ pub fn write_sandbox_bytes_atomic(
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| deny("target path has invalid filename"))?;
+    write_bytes_to_canonical_dir(&canon_parent, file_name, bytes)
+}
+
+/// Atomically writes `bytes` to `path` using a unique sibling temp file (`create_new`), `sync_all`,
+/// and `rename`, rejecting symlink destinations and directories.
+pub fn write_file_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), IoError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let canon_parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => fs::canonicalize(p)?,
+        _ => fs::canonicalize(".")?,
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| IoError::InvalidFormat("target path has invalid filename".into()))?;
+    write_bytes_to_canonical_dir(&canon_parent, file_name, bytes)
+}
+
+pub(crate) fn write_bytes_to_canonical_dir(
+    canon_parent: &Path,
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<(), IoError> {
     let final_target = canon_parent.join(file_name);
     if let Ok(meta) = fs::symlink_metadata(&final_target) {
         if meta.file_type().is_symlink() {
-            return Err(deny("cannot overwrite symlink destination"));
+            return Err(IoError::ExportPathDenied(
+                "cannot overwrite symlink destination".into(),
+            ));
         }
         if meta.is_dir() {
             return Err(IoError::InvalidFormat(
@@ -746,6 +776,10 @@ pub fn write_sandbox_bytes_atomic(
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
+    }
+    #[cfg(unix)]
+    if let Ok(dir) = fs::File::open(canon_parent) {
+        let _ = dir.sync_all();
     }
     Ok(())
 }

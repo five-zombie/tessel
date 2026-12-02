@@ -69,28 +69,10 @@ pub fn extract_prefab_from_scene(
         } else {
             node.parent.map(|p| p.0)
         };
+        scene.collect_node_palette_indices(*nid, &mut used_palette);
         let lowpoly_mesh = scene.lowpoly_meshes.get(nid).cloned();
-        if let Some(ref mesh) = lowpoly_mesh {
-            for face in &mesh.faces {
-                used_palette.insert(face.material);
-            }
-        }
         let voxel_volume = scene.voxel_volumes.get(nid).cloned();
-        if let Some(ref vol) = voxel_volume {
-            for (_, idx) in vol.iter_voxels() {
-                used_palette.insert(idx);
-            }
-        }
         let pixel_canvas = scene.pixel_canvases.get(nid).cloned();
-        if let Some(ref canvas) = pixel_canvas {
-            for frame in &canvas.frames {
-                for layer in &frame.layers {
-                    for idx in layer.pixels().iter().flatten() {
-                        used_palette.insert(*idx);
-                    }
-                }
-            }
-        }
         nodes.push(PrefabSubtreeNode {
             local_id: nid.0,
             name: node.name.clone(),
@@ -177,47 +159,8 @@ pub fn decode_prefab_json(bytes: &[u8]) -> Result<PrefabFile, IoError> {
 
 /// Atomically writes a [`PrefabFile`] to `path` using a unique sibling temp file (`create_new`) + rename.
 pub fn save_prefab_atomic(path: &Path, prefab: &PrefabFile) -> Result<(), IoError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    let parent_dir = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => fs::canonicalize(p)?,
-        _ => fs::canonicalize(".")?,
-    };
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty())
-        .unwrap_or("prefab");
-    let final_target = parent_dir.join(file_name);
-    if let Ok(meta) = fs::symlink_metadata(&final_target) {
-        if meta.file_type().is_symlink() {
-            return Err(IoError::ExportPathDenied(
-                "cannot overwrite symlink destination".into(),
-            ));
-        }
-    }
     let bytes = encode_prefab_json(prefab)?;
-    let tmp_path = parent_dir.join(format!(".{file_name}.tmp.{}", crate::unique_temp_suffix()));
-    let write_res: Result<(), IoError> = (|| {
-        use std::io::Write as _;
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp_path, &final_target)?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    Ok(())
+    crate::write_file_bytes_atomic(path, &bytes)
 }
 
 /// Loads and validates a [`PrefabFile`] from `path` with bounded read size.

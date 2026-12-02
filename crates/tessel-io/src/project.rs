@@ -283,55 +283,7 @@ pub fn save_tessel_project_with_thumbnail(
     thumbnail_png: Option<&[u8]>,
 ) -> Result<(), IoError> {
     let bytes = encode_tessel_project_with_thumbnail(scene, thumbnail_png)?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    let parent_dir = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => fs::canonicalize(p)?,
-        _ => fs::canonicalize(".")?,
-    };
-    let stem = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("project.tessel");
-    let final_target = parent_dir.join(stem);
-    if let Ok(meta) = fs::symlink_metadata(&final_target) {
-        if meta.file_type().is_symlink() {
-            return Err(IoError::ExportPathDenied(
-                "cannot overwrite symlink destination".into(),
-            ));
-        }
-        if meta.is_dir() {
-            return Err(IoError::InvalidFormat(
-                "target path is a directory, expected a .tessel file".into(),
-            ));
-        }
-    }
-    let tmp_path = parent_dir.join(format!(".{stem}.tmp.{}", crate::unique_temp_suffix()));
-    let write_res: Result<(), IoError> = (|| {
-        {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-        }
-        fs::rename(&tmp_path, &final_target)?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    #[cfg(unix)]
-    if let Ok(dir) = fs::File::open(&parent_dir) {
-        let _ = dir.sync_all();
-    }
-    Ok(())
+    crate::write_file_bytes_atomic(path, &bytes)
 }
 
 /// Loads a `.tessel` project file from disk (bounded to 64 MiB).

@@ -27,13 +27,9 @@ pub(super) fn parse_opt_bool_default(
     }
 }
 
-pub(super) fn parse_opt_f32_finite(
-    args: &Value,
-    field: &str,
-    default: f32,
-) -> Result<f32, AiError> {
+pub(super) fn parse_opt_f32_opt(args: &Value, field: &str) -> Result<Option<f32>, AiError> {
     match args.get(field) {
-        None | Some(Value::Null) => Ok(default),
+        None | Some(Value::Null) => Ok(None),
         Some(v) => {
             let n = v
                 .as_f64()
@@ -44,7 +40,35 @@ pub(super) fn parse_opt_f32_finite(
                     "'{field}' must be finite"
                 )));
             }
-            Ok(n)
+            Ok(Some(n))
+        }
+    }
+}
+
+pub(super) fn parse_opt_f32_finite(
+    args: &Value,
+    field: &str,
+    default: f32,
+) -> Result<f32, AiError> {
+    Ok(parse_opt_f32_opt(args, field)?.unwrap_or(default))
+}
+
+pub(super) fn execute_commands(
+    history: &mut HistoryStack,
+    scene: &mut SceneState,
+    mut cmds: Vec<Command>,
+) -> Result<(), AiError> {
+    match cmds.len() {
+        0 => Ok(()),
+        1 => {
+            if let Some(cmd) = cmds.pop() {
+                history.execute(scene, cmd)?;
+            }
+            Ok(())
+        }
+        _ => {
+            history.execute(scene, Command::Transaction(cmds))?;
+            Ok(())
         }
     }
 }

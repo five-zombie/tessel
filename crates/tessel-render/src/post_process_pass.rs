@@ -2,6 +2,8 @@ use bytemuck::{Pod, Zeroable};
 use tessel_core::{PostProcessSettings, ViewportShadingMode};
 use wgpu::util::DeviceExt;
 
+use crate::vertex::finite_or;
+
 const POST_COMPOSITE_WGSL: &str = include_str!("../../../assets/shaders/post_composite.wgsl");
 const BLOOM_DOWNSAMPLE_WGSL: &str = include_str!("../../../assets/shaders/bloom_downsample.wgsl");
 const BLOOM_UPSAMPLE_WGSL: &str = include_str!("../../../assets/shaders/bloom_upsample.wgsl");
@@ -363,25 +365,16 @@ impl PostProcessPass {
             ViewportShadingMode::NprSumie => !settings.allow_post_process_in_npr,
             ViewportShadingMode::SilhouetteCheck | ViewportShadingMode::LuminanceValueCheck => true,
         };
-        let bloom_intensity =
-            if !bypass && settings.bloom_enabled && settings.bloom_intensity.is_finite() {
-                settings.bloom_intensity.clamp(0.0, 4.0)
-            } else {
-                0.0
-            };
-        let run_bloom = bloom_intensity > 0.0;
-        let bloom_radius = if settings.bloom_radius.is_finite() {
-            settings.bloom_radius.clamp(0.25, 4.0)
+        let bloom_intensity = if !bypass && settings.bloom_enabled {
+            finite_or(settings.bloom_intensity, 0.0).clamp(0.0, 4.0)
         } else {
-            1.0
+            0.0
         };
+        let run_bloom = bloom_intensity > 0.0;
+        let bloom_radius = finite_or(settings.bloom_radius, 1.0).clamp(0.25, 4.0);
 
         if run_bloom {
-            let threshold = if settings.bloom_threshold.is_finite() {
-                settings.bloom_threshold.clamp(0.0, 10.0)
-            } else {
-                1.0
-            };
+            let threshold = finite_or(settings.bloom_threshold, 1.0).clamp(0.0, 10.0);
             // Pass 3a: Prefilter + 5-level downsample chain (HDR -> mip 0 -> ... -> mip 4)
             for i in 0..BLOOM_MIP_COUNT {
                 let src_size = if i == 0 {
@@ -456,11 +449,7 @@ impl PostProcessPass {
         }
 
         // Pass 4: Final HDR + Bloom -> Exposure + ACES -> LDR output_view
-        let exposure = if settings.exposure.is_finite() {
-            settings.exposure.clamp(0.05, 8.0)
-        } else {
-            1.0
-        };
+        let exposure = finite_or(settings.exposure, 1.0).clamp(0.05, 8.0);
         let uniform = PostProcessUniform {
             tone: [
                 exposure,

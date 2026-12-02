@@ -20,26 +20,15 @@ use crate::overlay_pass::{OverlayPass, PlacementGhost};
 use crate::pixel_pass::{PixelCamera2D, PixelPass};
 use crate::post_process_pass::PostProcessPass;
 use crate::shadow_pass::{ShadowPass, ShadowUniform};
-use crate::vertex::StudioVertex3D;
+use crate::vertex::{srgb_rgb_to_linear, StudioVertex3D};
 
 /// Converts an sRGB `[r, g, b]` color (`0.0..=1.0`) to a linear `wgpu::Color` for clear ops.
 fn srgb_rgb_to_wgpu_clear_color(rgb: [f32; 3]) -> wgpu::Color {
-    let to_lin = |c: f32| -> f64 {
-        let s = if c.is_finite() {
-            f64::from(c.clamp(0.0, 1.0))
-        } else {
-            0.0
-        };
-        if s <= 0.04045 {
-            s / 12.92
-        } else {
-            ((s + 0.055) / 1.055).powf(2.4)
-        }
-    };
+    let lin = srgb_rgb_to_linear(rgb, [0.0, 0.0, 0.0]);
     wgpu::Color {
-        r: to_lin(rgb[0]),
-        g: to_lin(rgb[1]),
-        b: to_lin(rgb[2]),
+        r: f64::from(lin[0]),
+        g: f64::from(lin[1]),
+        b: f64::from(lin[2]),
         a: 1.0,
     }
 }
@@ -1422,68 +1411,25 @@ impl ViewportRenderer {
                     || active_mesh.material != tessel_core::MeshMaterial::default()
                     || !node_ov.is_identity();
 
+                let verts = build_lowpoly_studio_vertices(&LowPolyVertexBuildParams {
+                    tri: &tri,
+                    active_mesh,
+                    base_mesh: mesh,
+                    node_id: *node_id,
+                    node_mat: &node_mat,
+                    normal_mat: &normal_mat,
+                    rest_node_mat: &rest_node_mat,
+                    skin: if skip_skin {
+                        None
+                    } else {
+                        skin_solver.as_ref().zip(skin_mats.as_deref())
+                    },
+                    has_custom,
+                    need_outline_normals,
+                });
+                let nbounds = compute_bounds_of(&verts);
+                let has_geo = !verts.is_empty() && !tri.indices.is_empty();
                 if has_custom {
-                    let mut t_verts = Vec::with_capacity(tri.vertices.len());
-                    for (corner, v) in tri.vertices.into_iter().enumerate() {
-                        let mut wp = node_mat.transform_point3(glam::Vec3::from_array(v.position));
-                        let mut wn = normal_mat
-                            .transform_vector3(glam::Vec3::from_array(v.normal))
-                            .normalize_or_zero();
-                        let mut wt = normal_mat
-                            .transform_vector3(glam::Vec3::new(
-                                v.tangent[0],
-                                v.tangent[1],
-                                v.tangent[2],
-                            ))
-                            .normalize_or_zero();
-                        if !skip_skin {
-                            if let (Some(solver), Some(mats)) = (&skin_solver, &skin_mats) {
-                                let w = tri
-                                    .source_indices
-                                    .get(corner)
-                                    .and_then(|src| active_mesh.skin_weights.get(src).copied())
-                                    .unwrap_or_else(|| {
-                                        let rest_local = tri
-                                            .source_indices
-                                            .get(corner)
-                                            .and_then(|src| mesh.vertices.get(*src).copied())
-                                            .unwrap_or_else(|| glam::Vec3::from_array(v.position));
-                                        let rest_wp = rest_node_mat.transform_point3(rest_local);
-                                        solver.weights_for_vertex(Some(*node_id), rest_wp)
-                                    });
-                                let (sp, sn) = solver.deform_point_normal(mats, w, wp, wn);
-                                let (_, st) = solver.deform_point_normal(mats, w, wp, wt);
-                                wp = sp;
-                                wn = sn;
-                                wt = st;
-                            }
-                        }
-                        let base_uv = if active_mesh.texture.is_some() {
-                            v.uv
-                        } else {
-                            [(f32::from(v.palette_index.get()) + 0.5) / 256.0, 0.5]
-                        };
-                        let vcol = tri
-                            .source_indices
-                            .get(corner)
-                            .and_then(|src| active_mesh.vertex_colors.get(src).copied())
-                            .unwrap_or([1.0, 1.0, 1.0, 1.0]);
-                        t_verts.push(StudioVertex3D {
-                            position: wp.to_array(),
-                            normal: wn.to_array(),
-                            palette_uv: base_uv,
-                            ao: 1.0,
-                            tangent: [wt.x, wt.y, wt.z, v.tangent[3]],
-                            outline_normal: wn.to_array(),
-                            surface_uv: v.uv,
-                            vertex_color: vcol,
-                        });
-                    }
-                    if need_outline_normals {
-                        fill_smooth_outline_normals(&mut t_verts);
-                    }
-                    let nbounds = compute_bounds_of(&t_verts);
-                    let has_geo = !t_verts.is_empty() && !tri.indices.is_empty();
                     if has_geo {
                         custom_items.push(crate::mesh_pass::CustomMeshUpload {
                             cache_id: draw_id,
@@ -1497,7 +1443,7 @@ impl ViewportRenderer {
                             material: mesh.material,
                             node_override: node_override_vec,
                             force_palette_lut: false,
-                            vertices: t_verts,
+                            vertices: verts,
                             indices: tri.indices,
                         });
                     }
@@ -1513,61 +1459,13 @@ impl ViewportRenderer {
                         },
                     );
                 } else {
-                    let mut p_verts = Vec::with_capacity(tri.vertices.len());
-                    for (corner, v) in tri.vertices.into_iter().enumerate() {
-                        let u = (f32::from(v.palette_index.get()) + 0.5) / 256.0;
-                        let mut wp = node_mat.transform_point3(glam::Vec3::from_array(v.position));
-                        let mut wn = normal_mat
-                            .transform_vector3(glam::Vec3::from_array(v.normal))
-                            .normalize_or_zero();
-                        if !skip_skin {
-                            if let (Some(solver), Some(mats)) = (&skin_solver, &skin_mats) {
-                                let w = tri
-                                    .source_indices
-                                    .get(corner)
-                                    .and_then(|src| active_mesh.skin_weights.get(src).copied())
-                                    .unwrap_or_else(|| {
-                                        let rest_local = tri
-                                            .source_indices
-                                            .get(corner)
-                                            .and_then(|src| mesh.vertices.get(*src).copied())
-                                            .unwrap_or_else(|| glam::Vec3::from_array(v.position));
-                                        let rest_wp = rest_node_mat.transform_point3(rest_local);
-                                        solver.weights_for_vertex(Some(*node_id), rest_wp)
-                                    });
-                                let (sp, sn) = solver.deform_point_normal(mats, w, wp, wn);
-                                wp = sp;
-                                wn = sn;
-                            }
-                        }
-                        let vcol = tri
-                            .source_indices
-                            .get(corner)
-                            .and_then(|src| active_mesh.vertex_colors.get(src).copied())
-                            .unwrap_or([1.0, 1.0, 1.0, 1.0]);
-                        p_verts.push(StudioVertex3D {
-                            position: wp.to_array(),
-                            normal: wn.to_array(),
-                            palette_uv: [u, 0.5],
-                            ao: 1.0,
-                            tangent: [1.0, 0.0, 0.0, 1.0],
-                            outline_normal: wn.to_array(),
-                            surface_uv: v.uv,
-                            vertex_color: vcol,
-                        });
-                    }
-                    if need_outline_normals {
-                        fill_smooth_outline_normals(&mut p_verts);
-                    }
-                    let nbounds = compute_bounds_of(&p_verts);
-                    let has_geo = !p_verts.is_empty() && !tri.indices.is_empty();
                     self.cached_lowpoly_nodes.insert(
                         *node_id,
                         CachedLowPolyNode {
                             fingerprint: node_fp,
                             is_custom: false,
                             has_geometry: has_geo,
-                            palette_vertices: p_verts,
+                            palette_vertices: verts,
                             palette_indices: tri.indices,
                             bounds: nbounds,
                         },
@@ -2076,6 +1974,94 @@ fn quantize_outline_key(pos: [f32; 3]) -> Option<[i64; 3]> {
 
 /// Computes position-welded smooth extrusion normals for `outline_hull.wgsl` so flat-shaded
 /// low-poly and voxel meshes never split apart at sharp corners.
+struct LowPolyVertexBuildParams<'a> {
+    tri: &'a tessel_core::TriangulatedMesh,
+    active_mesh: &'a tessel_core::LowPolyMesh,
+    base_mesh: &'a tessel_core::LowPolyMesh,
+    node_id: NodeId,
+    node_mat: &'a glam::Mat4,
+    normal_mat: &'a glam::Mat4,
+    rest_node_mat: &'a glam::Mat4,
+    skin: Option<(&'a tessel_core::AutoSkinSolver, &'a [glam::Mat4])>,
+    has_custom: bool,
+    need_outline_normals: bool,
+}
+
+fn build_lowpoly_studio_vertices(params: &LowPolyVertexBuildParams<'_>) -> Vec<StudioVertex3D> {
+    let mut verts = Vec::with_capacity(params.tri.vertices.len());
+    for (corner, v) in params.tri.vertices.iter().enumerate() {
+        let mut wp = params
+            .node_mat
+            .transform_point3(glam::Vec3::from_array(v.position));
+        let mut wn = params
+            .normal_mat
+            .transform_vector3(glam::Vec3::from_array(v.normal))
+            .normalize_or_zero();
+        let mut wt = if params.has_custom {
+            params
+                .normal_mat
+                .transform_vector3(glam::Vec3::new(v.tangent[0], v.tangent[1], v.tangent[2]))
+                .normalize_or_zero()
+        } else {
+            glam::Vec3::X
+        };
+        if let Some((solver, mats)) = params.skin {
+            let w = params
+                .tri
+                .source_indices
+                .get(corner)
+                .and_then(|src| params.active_mesh.skin_weights.get(src).copied())
+                .unwrap_or_else(|| {
+                    let rest_local = params
+                        .tri
+                        .source_indices
+                        .get(corner)
+                        .and_then(|src| params.base_mesh.vertices.get(*src).copied())
+                        .unwrap_or_else(|| glam::Vec3::from_array(v.position));
+                    let rest_wp = params.rest_node_mat.transform_point3(rest_local);
+                    solver.weights_for_vertex(Some(params.node_id), rest_wp)
+                });
+            let (sp, sn) = solver.deform_point_normal(mats, w, wp, wn);
+            if params.has_custom {
+                let (_, st) = solver.deform_point_normal(mats, w, wp, wt);
+                wt = st;
+            }
+            wp = sp;
+            wn = sn;
+        }
+        let palette_uv = if params.has_custom && params.active_mesh.texture.is_some() {
+            v.uv
+        } else {
+            [(f32::from(v.palette_index.get()) + 0.5) / 256.0, 0.5]
+        };
+        let tangent = if params.has_custom {
+            [wt.x, wt.y, wt.z, v.tangent[3]]
+        } else {
+            [1.0, 0.0, 0.0, 1.0]
+        };
+        let vcol = params
+            .tri
+            .source_indices
+            .get(corner)
+            .and_then(|src| params.active_mesh.vertex_colors.get(src).copied())
+            .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+        verts.push(StudioVertex3D {
+            position: wp.to_array(),
+            normal: wn.to_array(),
+            palette_uv,
+            ao: 1.0,
+            tangent,
+            outline_normal: wn.to_array(),
+            surface_uv: v.uv,
+            vertex_color: vcol,
+        });
+    }
+    if params.need_outline_normals {
+        fill_smooth_outline_normals(&mut verts);
+    }
+    verts
+}
+
 fn fill_smooth_outline_normals(vertices: &mut [StudioVertex3D]) {
     if vertices.is_empty() {
         return;

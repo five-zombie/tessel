@@ -16,10 +16,21 @@ use tessel_io::{export_mesh_texture_png_bytes, resolve_safe_export_path};
 use super::theme::tokens;
 
 const ASYNC_BAKE_JOB_ID: &str = "s4_async_bake_job";
+const ACTIVE_EXPORT_DIR_ID: &str = "s4_active_export_dir";
+
+pub fn set_active_export_dir(ctx: &egui::Context, dir: &std::path::Path) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(ACTIVE_EXPORT_DIR_ID), dir.to_path_buf()));
+}
+
+fn active_export_dir(ctx: &egui::Context) -> PathBuf {
+    ctx.data(|d| d.get_temp::<PathBuf>(egui::Id::new(ACTIVE_EXPORT_DIR_ID)))
+        .unwrap_or_else(crate::settings::default_export_dir)
+}
 
 enum AsyncBakePayload {
     SurfaceMaps {
         baked: BakedMaps,
+        export_dir: PathBuf,
         /// Pre-encoded PNG payloads (`(target_path, bytes)`) written on main thread ONLY if scene & node still match.
         pending_pngs: Vec<(PathBuf, Vec<u8>)>,
     },
@@ -95,7 +106,7 @@ pub fn spawn_async_bake_job(
     } else {
         safe_prefix
     };
-    let export_dir = crate::settings::default_export_dir();
+    let export_dir = active_export_dir(ctx);
     let job_id = egui::Id::new(ASYNC_BAKE_JOB_ID);
     let handle = async_bake_handle(ctx);
     let (tx, rx) = mpsc::channel();
@@ -139,6 +150,7 @@ pub fn spawn_async_bake_job(
                 } else {
                     Ok(AsyncBakePayload::SurfaceMaps {
                         baked,
+                        export_dir,
                         pending_pngs,
                     })
                 }
@@ -241,6 +253,7 @@ pub fn poll_async_bake_job(
     match outcome.result {
         Ok(AsyncBakePayload::SurfaceMaps {
             baked,
+            export_dir,
             pending_pngs,
         }) => {
             let mut cmds = Vec::new();
@@ -279,14 +292,9 @@ pub fn poll_async_bake_job(
             }
             let mut written_paths: Vec<PathBuf> = Vec::new();
             for (target, png) in pending_pngs {
-                let write_res: Result<(), String> = (|| {
-                    if let Some(parent) = target.parent() {
-                        std::fs::create_dir_all(parent)
-                            .map_err(|e| format!("failed to create export dir: {e}"))?;
-                    }
-                    std::fs::write(&target, png)
-                        .map_err(|e| format!("failed to save {}: {e}", target.display()))
-                })();
+                let write_res =
+                    tessel_io::write_sandbox_bytes_atomic(&export_dir, &target, &png, false)
+                        .map_err(|e| format!("failed to save {}: {e}", target.display()));
                 if let Err(err) = write_res {
                     for p in &written_paths {
                         let _ = std::fs::remove_file(p);

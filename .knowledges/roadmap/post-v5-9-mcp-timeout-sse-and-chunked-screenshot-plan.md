@@ -1,6 +1,6 @@
 # Post-v5.9 MCP Cloudflare-Safe Timeout, SSE Progress & Chunked Screenshot Plan
 
-**Status:** `PARTIAL` (`B3a: DONE; B3b: PENDING`)
+**Status:** `DONE` (`B3a–B3b: DONE`)
 
 ## Model Routing
 
@@ -28,7 +28,7 @@ Mencegah klien MCP cloud mengalami *loading forever* atau terputus di belakang b
 | Fase | Ruang Lingkup Utama | Crates | Contract Change | `required_model` | `effort` | Status |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | **B3a** | HTTP Hard Timeout (`<75s` berat / `10–12s` standar), JSON-RPC `TIMEOUT` error + hint, & SSE `notifications/progress` | 2 (`ai`, `app`) | `true` | **`neon`** | **`medium`** | `DONE` |
-| **B3b** | Screenshot Format/Quality/Scale (`png`/`jpeg`/`webp`, `quality`, `render_scale`, `draft_mode`) & `viewport_screenshot_read_chunk` | 3 (`render`, `ai`, `app`) | `true` | **`neon`** | **`high`** | `PENDING` |
+| **B3b** | Screenshot Format/Quality/Scale (`png`/`jpeg`/`webp`, `quality`, `render_scale`, `draft_mode`) & `viewport_screenshot_read_chunk` | 3 (`render`, `ai`, `app`) | `true` | **`neon`** | **`high`** | `DONE` |
 
 ---
 
@@ -39,7 +39,7 @@ Mencegah klien MCP cloud mengalami *loading forever* atau terputus di belakang b
 2. Kembalikan JSON-RPC error terstruktur dengan kode `TIMEOUT` dan field `hint` (mis. saran `draft_mode: true` atau `render_scale: 0.5`).
 3. Kirim SSE keepalive / `notifications/progress` selama render/export jangka panjang berlangsung.
 
-### Fase B3b — Kompresi & Chunked Transfer Screenshot (`PENDING`)
+### Fase B3b — Kompresi & Chunked Transfer Screenshot (`DONE`)
 1. Tambah parameter opsional pada `viewport_screenshot`: `format` (`"png" | "jpeg" | "webp"`), `quality` (`1..=100`), `render_scale`, dan `draft_mode`.
 2. Tambah mekanisme chunked transfer (`viewport_screenshot_read_chunk` berdasarkan `job_id`, `chunk_index`, `total_chunks`) untuk payload gambar besar.
 

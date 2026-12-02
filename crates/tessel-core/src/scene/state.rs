@@ -1261,6 +1261,43 @@ impl SceneState {
             NodeKind::PixelCanvas | NodeKind::RigRoot => None,
         }
     }
+
+    /// Collects all palette indices referenced by a single node's geometry, voxels, or pixel layers.
+    pub fn collect_node_palette_indices(
+        &self,
+        id: NodeId,
+        out: &mut std::collections::BTreeSet<PaletteIndex>,
+    ) {
+        if let Some(mesh) = self.lowpoly_meshes.get(&id) {
+            for face in &mesh.faces {
+                out.insert(face.material);
+            }
+        }
+        if let Some(vol) = self.voxel_volumes.get(&id) {
+            for (_, idx) in vol.iter_voxels() {
+                out.insert(idx);
+            }
+        }
+        if let Some(canvas) = self.pixel_canvases.get(&id) {
+            for frame in &canvas.frames {
+                for layer in &frame.layers {
+                    for idx in layer.pixels().iter().flatten() {
+                        out.insert(*idx);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Collects all palette indices referenced anywhere in the scene (including `active_color`).
+    pub fn collect_used_palette_indices(&self) -> std::collections::BTreeSet<PaletteIndex> {
+        let mut used = std::collections::BTreeSet::new();
+        used.insert(self.active_color);
+        for &id in self.nodes.keys() {
+            self.collect_node_palette_indices(id, &mut used);
+        }
+        used
+    }
 }
 
 fn transform_aabb_finite(

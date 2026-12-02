@@ -2,7 +2,7 @@ use bytemuck::{Pod, Zeroable};
 use tessel_core::{EnvironmentSettings, ViewportBackgroundMode};
 use wgpu::util::DeviceExt;
 
-use crate::vertex::{srgb_rgb_to_linear, CameraUniform};
+use crate::vertex::{finite_or, srgb_rgb_to_linear, CameraUniform};
 
 const BACKGROUND_SHADER_WGSL: &str = include_str!("../../../assets/shaders/background.wgsl");
 
@@ -184,11 +184,7 @@ impl BackgroundPass {
         let secondary = srgb_rgb_to_linear(env.background_secondary_color, [0.09, 0.12, 0.18]);
         let horizon = srgb_rgb_to_linear(env.sky_horizon_color, [0.05, 0.08, 0.13]);
         let zenith = srgb_rgb_to_linear(env.sky_zenith_color, [0.45, 0.60, 0.85]);
-        let sun_glow = if env.sky_sun_glow.is_finite() {
-            env.sky_sun_glow.clamp(0.0, 2.0)
-        } else {
-            0.35
-        };
+        let sun_glow = finite_or(env.sky_sun_glow, 0.35).clamp(0.0, 2.0);
         let uniform = BackgroundUniform {
             inv_view_proj: camera.inv_view_proj,
             camera_pos: camera.camera_pos,

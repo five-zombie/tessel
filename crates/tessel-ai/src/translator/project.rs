@@ -8,7 +8,7 @@ use tessel_io::{
     ExportPreset, WorkspaceEntry,
 };
 
-use super::helpers::{parse_opt_str, resolve_single_node_id};
+use super::helpers::{parse_opt_str, parse_opt_vec3, resolve_single_node_id};
 use crate::error::AiError;
 use crate::mcp::workspace::rel_display;
 
@@ -346,37 +346,9 @@ pub(super) fn execute(
                 .get("overwrite_palette")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let parse_opt_vec3 = |key: &str| -> Result<Option<glam::Vec3>, AiError> {
-                let Some(val) = args.get(key).filter(|v| !v.is_null()) else {
-                    return Ok(None);
-                };
-                let arr = val.as_array().ok_or_else(|| {
-                    AiError::InvalidArguments(format!("'{key}' must be [x, y, z]"))
-                })?;
-                if arr.len() != 3 {
-                    return Err(AiError::InvalidArguments(format!(
-                        "'{key}' must have 3 numbers"
-                    )));
-                }
-                let x = arr[0].as_f64().ok_or_else(|| {
-                    AiError::InvalidArguments(format!("'{key}[0]' must be a number"))
-                })? as f32;
-                let y = arr[1].as_f64().ok_or_else(|| {
-                    AiError::InvalidArguments(format!("'{key}[1]' must be a number"))
-                })? as f32;
-                let z = arr[2].as_f64().ok_or_else(|| {
-                    AiError::InvalidArguments(format!("'{key}[2]' must be a number"))
-                })? as f32;
-                if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-                    return Err(AiError::InvalidArguments(format!(
-                        "'{key}' values must be finite"
-                    )));
-                }
-                Ok(Some(glam::Vec3::new(x, y, z)))
-            };
-            let pos = parse_opt_vec3("position")?;
-            let rot_deg = parse_opt_vec3("rotation_deg")?;
-            let scale = parse_opt_vec3("scale")?;
+            let pos = parse_opt_vec3(args, "position")?;
+            let rot_deg = parse_opt_vec3(args, "rotation_deg")?;
+            let scale = parse_opt_vec3(args, "scale")?;
             let root_transform = if pos.is_some() || rot_deg.is_some() || scale.is_some() {
                 let mut tr = prefab
                     .nodes
