@@ -189,9 +189,6 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .pixel_canvases
                 .get_mut(node_id)
                 .ok_or(CoreError::PixelCanvasNotFound(*node_id))?;
-            if canvas.frames.len() >= 128 {
-                return Err(CoreError::OutOfBounds);
-            }
             let (w, h) = (canvas.width, canvas.height);
             {
                 let frame_check = canvas

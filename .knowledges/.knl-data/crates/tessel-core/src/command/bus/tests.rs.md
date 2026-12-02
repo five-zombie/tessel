@@ -12,3 +12,5 @@
 - `flood_fill_pixels_uses_compact_rle_undo_and_roundtrips_undo_redo` (function, line 1031) calls 7 linked, 18 skipped (local-receiver 16, external-callee 2)
 - `audit_command_bus_regressions_clips_bones_rollback_and_pixel_layer` (function, line 1120) calls 11 linked, 59 skipped (local-receiver 57, external-callee 2)
 - `audit_regressions_dirty_tracker_uid_tiles_depth_join_cap_and_mesh_version` (function, line 1308) calls 15 linked, 51 skipped (local-receiver 47, external-callee 4)
+- `add_pixel_layer_succeeds_at_128_frames` (function, line 1512) calls 3 linked, 9 skipped (local-receiver 9)
+- `clear_scene_and_apply_rig_templates_clear_and_restore_selected_bone` (function, line 1553) calls 2 linked, 17 skipped (local-receiver 16, external-callee 1)

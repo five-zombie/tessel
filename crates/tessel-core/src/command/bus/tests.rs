@@ -1507,3 +1507,76 @@ fn audit_regressions_dirty_tracker_uid_tiles_depth_join_cap_and_mesh_version() {
         "RemoveBone remapping skin_weights must bump mesh version"
     );
 }
+
+#[test]
+fn add_pixel_layer_succeeds_at_128_frames() {
+    let mut scene = SceneState::default();
+    let mut history = crate::HistoryStack::default();
+    history
+        .execute(
+            &mut scene,
+            Command::CreatePixelCanvas {
+                name: "Anim128".into(),
+                width: 8,
+                height: 8,
+            },
+        )
+        .unwrap();
+    let nid = scene.selected_node.unwrap();
+
+    for _ in 1..128 {
+        history
+            .execute(&mut scene, Command::AddPixelFrame { node_id: nid })
+            .unwrap();
+    }
+    assert_eq!(scene.pixel_canvases[&nid].frames.len(), 128);
+    assert!(matches!(
+        history.execute(&mut scene, Command::AddPixelFrame { node_id: nid }),
+        Err(CoreError::OutOfBounds)
+    ));
+
+    // Adding a layer to an existing frame must still succeed when frames.len() == 128.
+    history
+        .execute(
+            &mut scene,
+            Command::AddPixelLayer {
+                node_id: nid,
+                frame: FrameIndex(0),
+                name: "Overlay".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(scene.pixel_canvases[&nid].frames[0].layers.len(), 2);
+}
+
+#[test]
+fn clear_scene_and_apply_rig_templates_clear_and_restore_selected_bone() {
+    let mut scene = SceneState::default();
+    let mut history = crate::HistoryStack::default();
+
+    history.execute(&mut scene, Command::ApplyBipedRig).unwrap();
+    let biped_bone = scene.character_rig.as_ref().unwrap().bones[0].id;
+    scene.selected_bone = Some(biped_bone);
+
+    // ApplyHumanoidRig clears stale selected_bone and restores both rig + selected_bone on undo.
+    history
+        .execute(&mut scene, Command::ApplyHumanoidRig)
+        .unwrap();
+    assert_eq!(scene.selected_bone, None);
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.selected_bone, Some(biped_bone));
+
+    // ApplyBipedRig also clears stale selected_bone and restores on undo.
+    history.execute(&mut scene, Command::ApplyBipedRig).unwrap();
+    assert_eq!(scene.selected_bone, None);
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.selected_bone, Some(biped_bone));
+
+    // ClearScene clears selected_bone and restores rig + selected_bone on undo.
+    history.execute(&mut scene, Command::ClearScene).unwrap();
+    assert_eq!(scene.selected_bone, None);
+    assert!(scene.character_rig.is_none());
+    history.undo(&mut scene).unwrap();
+    assert!(scene.character_rig.is_some());
+    assert_eq!(scene.selected_bone, Some(biped_bone));
+}

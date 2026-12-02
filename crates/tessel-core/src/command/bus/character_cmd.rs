@@ -17,6 +17,24 @@ use crate::voxel::{ops as voxel_ops, VoxelCoord, VoxelEdit, VoxelVolume};
 
 use super::{insert_validated_scene_node, Command, PropertyPatch, UndoDelta};
 
+/// Replaces the scene's character rig with a template while preserving unrigged nodes
+/// and clearing any stale bone selection (recording it for undo).
+fn apply_rig_template(scene: &mut SceneState, mut next: CharacterRig) -> UndoDelta {
+    if let Some(existing) = scene.character_rig.as_ref() {
+        next.unrigged_nodes = existing.unrigged_nodes.clone();
+    }
+    let prev_selected_bone = scene.selected_bone.take();
+    let prev = scene.character_rig.replace(next);
+    if prev_selected_bone.is_some() {
+        UndoDelta::Transaction(vec![
+            UndoDelta::RestoreCharacterRig(prev),
+            UndoDelta::RestoreSelectedBone(prev_selected_bone),
+        ])
+    } else {
+        UndoDelta::RestoreCharacterRig(prev)
+    }
+}
+
 fn validate_keyframe_fields(keyframe: &Keyframe) -> Result<Keyframe, CoreError> {
     if !keyframe.time_secs.is_finite()
         || keyframe.time_secs < 0.0
@@ -98,22 +116,8 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             }
             UndoDelta::RestoreCharacterRig(prev)
         }
-        Command::ApplyBipedRig => {
-            let mut next = CharacterRig::biped_template();
-            if let Some(existing) = scene.character_rig.as_ref() {
-                next.unrigged_nodes = existing.unrigged_nodes.clone();
-            }
-            let prev = scene.character_rig.replace(next);
-            UndoDelta::RestoreCharacterRig(prev)
-        }
-        Command::ApplyHumanoidRig => {
-            let mut next = CharacterRig::humanoid_template();
-            if let Some(existing) = scene.character_rig.as_ref() {
-                next.unrigged_nodes = existing.unrigged_nodes.clone();
-            }
-            let prev = scene.character_rig.replace(next);
-            UndoDelta::RestoreCharacterRig(prev)
-        }
+        Command::ApplyBipedRig => apply_rig_template(scene, CharacterRig::biped_template()),
+        Command::ApplyHumanoidRig => apply_rig_template(scene, CharacterRig::humanoid_template()),
         Command::SetCharacterRig { rig } => {
             let next = match rig {
                 Some(r) => {

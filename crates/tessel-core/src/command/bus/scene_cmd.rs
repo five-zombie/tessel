@@ -310,7 +310,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
         }
         Command::ClearScene => {
             let node_ids: Vec<NodeId> = scene.nodes.keys().copied().collect();
-            let mut deltas = Vec::with_capacity(node_ids.len() + 1);
+            let mut deltas = Vec::with_capacity(node_ids.len() + 2);
             for id in node_ids {
                 deltas.push(Command::DeleteNode(id).apply(scene)?);
             }
@@ -318,8 +318,11 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             if prev_rig.is_some() {
                 deltas.push(UndoDelta::RestoreCharacterRig(prev_rig));
             }
+            let prev_selected_bone = scene.selected_bone.take();
+            if prev_selected_bone.is_some() {
+                deltas.push(UndoDelta::RestoreSelectedBone(prev_selected_bone));
+            }
             scene.selected_node = None;
-            scene.selected_bone = None;
             scene.selected_face = None;
             UndoDelta::Transaction(deltas)
         }
