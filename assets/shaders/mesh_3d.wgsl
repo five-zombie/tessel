@@ -1,86 +1,5 @@
-struct CameraUniform {
-    view_proj: mat4x4<f32>,
-    inv_view_proj: mat4x4<f32>,
-    camera_pos: vec4<f32>,
-    light_dir: vec4<f32>,
-};
-
-struct MaterialUniform {
-    /// [metallic, roughness, receive_shadow, alpha_cutoff]
-    pbr: vec4<f32>,
-    /// [emissive_r, emissive_g, emissive_b, unlit_flag]
-    emissive: vec4<f32>,
-    /// [matcap_strength, has_face_sdf, has_hatching, hatching_scale]
-    npr_slots: vec4<f32>,
-    /// [light_x, light_y, light_z, has_face_sdf_light_override]
-    face_sdf_light: vec4<f32>,
-    /// [emissive_intensity, use_palette_mat_lut, transmission, ior]
-    hdr_flags: vec4<f32>,
-    /// Per-node [tint_r, tint_g, tint_b, roughness_offset]
-    node_override: vec4<f32>,
-};
-
-struct ShadowMapUniform {
-    light_view_proj: mat4x4<f32>,
-    bias_params: vec4<f32>,
-    /// [shading_mode (0=PBR, 1=NPR, 2=Silhouette, 3=Luminance), outline_width, ink_rim_strength, paper_grain]
-    npr_params: vec4<f32>,
-    /// [fog_r, fog_g, fog_b, fog_density]
-    fog_color_density: vec4<f32>,
-    /// [fog_enabled, fog_start, fog_height_falloff, 0.0]
-    fog_params: vec4<f32>,
-    /// [key_tint_r, key_tint_g, key_tint_b, ambient_scale]
-    lookdev_tint: vec4<f32>,
-    /// [ink_r, ink_g, ink_b, specular_strength]
-    npr_ink_spec: vec4<f32>,
-    /// [fill_intensity, rim_intensity, key_intensity, 0.0]
-    lighting_params: vec4<f32>,
-    /// [band_low, band_high, paper_grain_scale, ink_rim_power]
-    npr_extra: vec4<f32>,
-    /// [sky_horizon_r, sky_horizon_g, sky_horizon_b, outline_distance_scale]
-    sky_horizon_outline: vec4<f32>,
-    /// [sky_zenith_r, sky_zenith_g, sky_zenith_b, shadow_softness]
-    sky_zenith: vec4<f32>,
-};
-
-@group(0) @binding(0)
-var<uniform> camera: CameraUniform;
-
-@group(0) @binding(1)
-var palette_tex: texture_2d<f32>;
-
-@group(0) @binding(2)
-var palette_sampler: sampler;
-
-@group(0) @binding(3)
-var<uniform> material: MaterialUniform;
-
-@group(0) @binding(4)
-var normal_tex: texture_2d<f32>;
-
-@group(0) @binding(5)
-var matcap_tex: texture_2d<f32>;
-
-@group(0) @binding(6)
-var face_sdf_tex: texture_2d<f32>;
-
-@group(0) @binding(7)
-var hatching_tex: texture_2d<f32>;
-
-@group(0) @binding(8)
-var palette_mat_tex: texture_2d<f32>;
-
-@group(0) @binding(9)
-var ao_tex: texture_2d<f32>;
-
-@group(1) @binding(0)
-var<uniform> shadow_map: ShadowMapUniform;
-
-@group(1) @binding(1)
-var shadow_depth_tex: texture_depth_2d;
-
-@group(1) @binding(2)
-var shadow_sampler: sampler_comparison;
+// Composed by `tessel-render::shaders::mesh_3d_wgsl` with:
+// `common/camera_uniform.wgsl`, `common/shadow_map_uniform.wgsl`, `common/mesh_bindings_and_shadow.wgsl`.
 
 struct VertexIn {
     @location(0) position: vec3<f32>,
@@ -117,58 +36,6 @@ fn vs_main(in: VertexIn) -> VertexOut {
     return out;
 }
 
-fn sample_shadow_pcf(world_pos: vec3<f32>, geom_n: vec3<f32>, ndl: f32, frag_xy: vec2<f32>) -> f32 {
-    if (shadow_map.bias_params.w < 0.5 || material.pbr.z < 0.5 || ndl <= 0.0) {
-        return 1.0;
-    }
-    let normal_bias = shadow_map.bias_params.x * (1.0 - ndl * 0.65);
-    let offset_pos = world_pos + geom_n * normal_bias;
-    let ls = shadow_map.light_view_proj * vec4<f32>(offset_pos, 1.0);
-    let proj = ls.xyz / ls.w;
-    let uv = vec2<f32>(proj.x * 0.5 + 0.5, 0.5 - proj.y * 0.5);
-    let in_bounds = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0 && proj.z >= 0.0 && proj.z <= 1.0;
-    let depth_cmp = clamp(proj.z - shadow_map.bias_params.y, 0.0, 1.0);
-    let softness = max(shadow_map.sky_zenith.w, 0.0);
-    if (softness < 0.01) {
-        let single = textureSampleCompare(shadow_depth_tex, shadow_sampler, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), depth_cmp);
-        return select(1.0, mix(1.0 - shadow_map.bias_params.z, 1.0, single), in_bounds);
-    }
-    // 16-tap rotated Poisson disk PCF with grazing-angle penumbra widening (`C2a`)
-    let poisson = array<vec2<f32>, 16>(
-        vec2<f32>(-0.94201624, -0.39906216),
-        vec2<f32>(0.94558609, -0.76890725),
-        vec2<f32>(-0.09418410, -0.92938870),
-        vec2<f32>(0.34495938, 0.29387760),
-        vec2<f32>(-0.91588581, 0.45771432),
-        vec2<f32>(-0.81544232, -0.87912464),
-        vec2<f32>(-0.38277543, 0.27676845),
-        vec2<f32>(0.97484398, 0.75648379),
-        vec2<f32>(0.44323325, -0.97511554),
-        vec2<f32>(0.53742981, -0.47373420),
-        vec2<f32>(-0.26496911, -0.41893023),
-        vec2<f32>(0.79197514, 0.19090188),
-        vec2<f32>(-0.24188840, 0.99706507),
-        vec2<f32>(-0.81409955, 0.91437590),
-        vec2<f32>(0.19984126, 0.78641367),
-        vec2<f32>(0.14383161, -0.14100790),
-    );
-    let ign = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715))));
-    let angle = ign * 6.2831853;
-    let ca = cos(angle);
-    let sa = sin(angle);
-    let grazing_boost = 1.0 + (1.0 - clamp(ndl, 0.0, 1.0)) * 0.45;
-    let radius = (1.5 / 2048.0) * softness * grazing_boost;
-    var vis = 0.0;
-    for (var i: u32 = 0u; i < 16u; i = i + 1u) {
-        let p = poisson[i];
-        let rot = vec2<f32>(p.x * ca - p.y * sa, p.x * sa + p.y * ca);
-        let sample_uv = clamp(uv + rot * radius, vec2<f32>(0.0), vec2<f32>(1.0));
-        vis = vis + textureSampleCompare(shadow_depth_tex, shadow_sampler, sample_uv, depth_cmp);
-    }
-    let pcf = vis / 16.0;
-    return select(1.0, mix(1.0 - shadow_map.bias_params.z, 1.0, pcf), in_bounds);
-}
-
 fn triplanar_paper_grain(world_pos: vec3<f32>, grain_scale: f32) -> f32 {
     let p = world_pos * max(grain_scale, 1.0);
     let g1 = fract(sin(dot(floor(p.xy), vec2<f32>(12.9898, 78.233))) * 43758.5453);
@@ -178,7 +45,7 @@ fn triplanar_paper_grain(world_pos: vec3<f32>, grain_scale: f32) -> f32 {
 
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
-    let sampled_rgba = textureSample(palette_tex, palette_sampler, in.palette_uv);
+    let sampled_rgba = textureSampleLevel(palette_tex, palette_sampler, in.palette_uv, 0.0);
     let alpha_cutoff = material.pbr.w;
     if (alpha_cutoff > 0.0 && sampled_rgba.a < alpha_cutoff) {
         discard;
@@ -186,7 +53,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
     let base_color = sampled_rgba.rgb * in.vertex_color.rgb * material.node_override.rgb;
     let shading_mode = i32(round(shadow_map.npr_params.x));
     let use_lut = material.hdr_flags.y > 0.5;
-    let lut0 = textureSample(palette_mat_tex, palette_sampler, vec2<f32>(in.palette_uv.x, 0.25));
+    let lut0 = textureSampleLevel(palette_mat_tex, palette_sampler, vec2<f32>(in.palette_uv.x, 0.25), 0.0);
     let metallic = clamp(select(material.pbr.x, lut0.g, use_lut), 0.0, 1.0);
     let roughness = clamp(select(material.pbr.y, lut0.r, use_lut) + material.node_override.w, 0.05, 1.0);
     let emissive_rgb = select(
@@ -204,18 +71,18 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
     let cam_dist = length(view_vec);
     let view_dir = view_vec / max(cam_dist, 1e-4);
 
-    let surface_ao = in.ao * textureSample(ao_tex, palette_sampler, in.surface_uv).r;
+    let surface_ao = in.ao * textureSampleLevel(ao_tex, palette_sampler, in.surface_uv, 0.0).r;
     var lit: vec3<f32>;
     if (material.emissive.w > 0.5) {
         // KHR_materials_unlit (still flows through fog & LuminanceValueCheck below)
         lit = base_color + emissive_rgb;
     } else {
         let raw_n_len = length(in.normal);
-        let raw_n = select(vec3<f32>(0.0, 1.0, 0.0), in.normal / raw_n_len, raw_n_len > 1e-5);
+        let raw_n = select(vec3<f32>(0.0, 1.0, 0.0), in.normal / max(raw_n_len, 1e-5), raw_n_len > 1e-5);
         let geom_n = select(-raw_n, raw_n, front_facing);
         let t_raw = in.tangent.xyz - geom_n * dot(geom_n, in.tangent.xyz);
         let t_len = length(t_raw);
-        let sampled_n = textureSample(normal_tex, palette_sampler, in.surface_uv).xyz * 2.0 - vec3<f32>(1.0);
+        let sampled_n = textureSampleLevel(normal_tex, palette_sampler, in.surface_uv, 0.0).xyz * 2.0 - vec3<f32>(1.0);
         var n = geom_n;
         if (t_len > 1e-5) {
             let t_dir = t_raw / t_len;
@@ -238,7 +105,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
         let shadow_vis = sample_shadow_pcf(in.world_pos, geom_n, ndl, in.clip_pos.xy);
         let h_raw = key_dir + view_dir;
         let h_len = length(h_raw);
-        let half_vec = select(n, h_raw / h_len, h_len > 1e-5);
+        let half_vec = select(n, h_raw / max(h_len, 1e-5), h_len > 1e-5);
 
         if (shading_mode == 1) {
             // NPR / Sumi-e Ink-Wash Preview: stepped 3-band ink ramp, optional Face SDF shadow map,
@@ -255,7 +122,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
                 );
                 let l_xz = normalize(vec2<f32>(sdf_light.x, sdf_light.z) + vec2<f32>(1e-5, 0.0));
                 let flip_u = clamp(select(in.surface_uv.x, 1.0 - in.surface_uv.x, l_xz.x < 0.0), 0.0, 1.0);
-                let sdf_sample = textureSample(face_sdf_tex, palette_sampler, vec2<f32>(flip_u, clamp(in.surface_uv.y, 0.0, 1.0))).r;
+                let sdf_sample = textureSampleLevel(face_sdf_tex, palette_sampler, vec2<f32>(flip_u, clamp(in.surface_uv.y, 0.0, 1.0)), 0.0).r;
                 let sdf_threshold = clamp(1.0 - (l_xz.y * 0.5 + 0.5), 0.0, 1.0);
                 let sdf_lit = select(0.15, 1.0, sdf_sample >= sdf_threshold);
                 lit_tone = sdf_lit * shadow_vis;
@@ -273,7 +140,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
             if (material.npr_slots.z > 0.5) {
                 // Multi-level hatching ramp: R=light hatch, G=mid hatch, B=dense shadow hatch
                 let hatch_uv = fract(in.surface_uv * max(material.npr_slots.w, 0.1));
-                let hatch_rgb = textureSample(hatching_tex, palette_sampler, hatch_uv).rgb;
+                let hatch_rgb = textureSampleLevel(hatching_tex, palette_sampler, hatch_uv, 0.0).rgb;
                 let shade_density = clamp(1.0 - lit_tone, 0.0, 1.0);
                 let hatch_mask = select(
                     select(hatch_rgb.r, hatch_rgb.g, shade_density > 0.35),
@@ -295,7 +162,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
                 let cam_true_up = normalize(cross(view_dir, cam_right));
                 let mc_u = clamp(dot(n, cam_right) * 0.5 + 0.5, 0.0, 1.0);
                 let mc_v = clamp(0.5 - dot(n, cam_true_up) * 0.5, 0.0, 1.0);
-                let matcap_col = textureSample(matcap_tex, palette_sampler, vec2<f32>(mc_u, mc_v)).rgb;
+                let matcap_col = textureSampleLevel(matcap_tex, palette_sampler, vec2<f32>(mc_u, mc_v), 0.0).rgb;
                 sumi = mix(sumi, sumi * matcap_col * 1.4, clamp(material.npr_slots.x, 0.0, 1.0));
             }
 

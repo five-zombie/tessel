@@ -7,14 +7,11 @@ use tessel_core::{
 };
 use wgpu::util::DeviceExt;
 
+use crate::shaders;
 use crate::vertex::{
     srgb_rgb_to_linear, CameraUniform, MaterialUniform, ShadowMapUniform, StudioVertex3D,
 };
 
-const MESH_SHADER_WGSL: &str = include_str!("../../../assets/shaders/mesh_3d.wgsl");
-const GLASS_SHADER_WGSL: &str = include_str!("../../../assets/shaders/glass_3d.wgsl");
-const SHADOW_DEPTH_SHADER_WGSL: &str = include_str!("../../../assets/shaders/shadow_depth.wgsl");
-const OUTLINE_HULL_SHADER_WGSL: &str = include_str!("../../../assets/shaders/outline_hull.wgsl");
 const SHADOW_MAP_SIZE: u32 = 2048;
 
 fn scene_bounds_sphere(min: [f32; 3], max: [f32; 3]) -> (glam::Vec3, f32) {
@@ -160,9 +157,10 @@ impl MeshPass {
         sample_count: u32,
         opaque_copy_view: &wgpu::TextureView,
     ) -> Self {
+        let mesh_shader_src = shaders::mesh_3d_wgsl();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("tessel-mesh-3d-shader"),
-            source: wgpu::ShaderSource::Wgsl(MESH_SHADER_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(mesh_shader_src.into()),
         });
 
         let initial_cam = CameraUniform {
@@ -605,9 +603,10 @@ impl MeshPass {
             cache: None,
         });
 
+        let shadow_shader_src = shaders::shadow_depth_wgsl();
         let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("tessel-shadow-depth-shader"),
-            source: wgpu::ShaderSource::Wgsl(SHADOW_DEPTH_SHADER_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(shadow_shader_src.into()),
         });
         let shadow_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -769,9 +768,10 @@ impl MeshPass {
             &glass_opaque_sampler,
         );
 
+        let glass_shader_src = shaders::glass_3d_wgsl();
         let glass_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("tessel-glass-3d-shader"),
-            source: wgpu::ShaderSource::Wgsl(GLASS_SHADER_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(glass_shader_src.into()),
         });
         let glass_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -819,9 +819,10 @@ impl MeshPass {
             cache: None,
         });
 
+        let outline_shader_src = shaders::outline_hull_wgsl();
         let outline_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("tessel-outline-hull-shader"),
-            source: wgpu::ShaderSource::Wgsl(OUTLINE_HULL_SHADER_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(outline_shader_src.into()),
         });
         let outline_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("tessel-outline-hull-pipeline"),

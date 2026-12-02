@@ -14,4 +14,5 @@ tracing.workspace = true
 wgpu.workspace = true
 
 [dev-dependencies]
+naga = { version = "24", features = ["wgsl-in"] }
 pollster.workspace = true

@@ -7,6 +7,7 @@ pub mod mesh_pass;
 pub mod overlay_pass;
 pub mod pixel_pass;
 pub mod post_process_pass;
+pub(crate) mod shaders;
 pub mod shadow_pass;
 pub mod vertex;
 pub mod viewport;

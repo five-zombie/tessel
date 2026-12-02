@@ -1454,3 +1454,219 @@ fn b1_c2a_c3b_background_soft_shadows_and_node_overrides_gpu_smoke() {
         "unexpected wgpu validation error on B1/C2a/C3b GPU smoke test: {validation_err:?}"
     );
 }
+
+#[test]
+fn x3_glass_shadow_softness_parity_and_composed_shaders_gpu_smoke() {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut scene = SceneState::new();
+    let mut history = tessel_core::HistoryStack::new();
+    history
+        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::LowPoly))
+        .unwrap();
+
+    // Large refractive glass slab receiving a cast shadow from an opaque caster above.
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::CreatePrimitiveMesh {
+                name: "GlassReceiver".into(),
+                kind: tessel_core::PrimitiveKind::Cube,
+                size: 1.0,
+                material: PaletteIndex::new(3).unwrap(),
+            },
+        )
+        .unwrap();
+    let glass_id = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetNodeTransform {
+                node_id: glass_id,
+                transform: Transform {
+                    translation: Vec3::new(0.0, 0.0, 0.0),
+                    scale: Vec3::new(4.0, 0.2, 4.0),
+                    ..Transform::default()
+                },
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetMeshMaterial {
+                node_id: glass_id,
+                material: tessel_core::MeshMaterial {
+                    metallic: 0.0,
+                    roughness: 0.25,
+                    emissive: [0.0, 0.0, 0.0],
+                    emissive_intensity: 0.0,
+                    transmission: 0.65,
+                    ior: 1.5,
+                    cast_shadow: false,
+                    receive_shadow: true,
+                    unlit: false,
+                    alpha_mode: tessel_core::AlphaMode::Opaque,
+                    ..tessel_core::MeshMaterial::default()
+                },
+            },
+        )
+        .unwrap();
+
+    // Opaque shadow caster suspended above the glass receiver.
+    // Explicitly disable `receive_shadow` on the caster so `GlassReceiver` (`glass_3d.wgsl`) is
+    // the sole shadow receiver in the frame, isolating `glass_3d.wgsl` softness parity.
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::CreatePrimitiveMesh {
+                name: "ShadowCaster".into(),
+                kind: tessel_core::PrimitiveKind::Cube,
+                size: 1.0,
+                material: PaletteIndex::new(2).unwrap(),
+            },
+        )
+        .unwrap();
+    let caster_id = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetMeshMaterial {
+                node_id: caster_id,
+                material: tessel_core::MeshMaterial {
+                    cast_shadow: true,
+                    receive_shadow: false,
+                    ..tessel_core::MeshMaterial::default()
+                },
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetNodeTransform {
+                node_id: caster_id,
+                transform: Transform {
+                    translation: Vec3::new(0.25, 1.35, 0.25),
+                    scale: Vec3::new(0.9, 0.9, 0.9),
+                    ..Transform::default()
+                },
+            },
+        )
+        .unwrap();
+    history
+        .execute(&mut scene, tessel_core::Command::SelectNode(None))
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetLightDirection {
+                azimuth: 0.65,
+                elevation: 0.85,
+            },
+        )
+        .unwrap();
+
+    let mut viewport = ViewportRenderer::new(&device, 128, 128);
+    let mut cam = OrbitCamera::new();
+    cam.target = glam::Vec3::new(0.0, 0.25, 0.0);
+    cam.distance = 4.2;
+    cam.yaw = 0.7;
+    cam.pitch = 0.6;
+    let cam_2d = PixelCamera2D::new();
+
+    let render_with_softness = |vp: &mut ViewportRenderer,
+                                sc: &mut SceneState,
+                                hist: &mut tessel_core::HistoryStack,
+                                softness: f32|
+     -> Vec<u8> {
+        let mut env = tessel_core::EnvironmentSettings::dark_studio();
+        env.shadow_softness = softness;
+        env.shadow_bias = 0.0005;
+        env.shadow_normal_bias = 1.0;
+        hist.execute(sc, tessel_core::Command::SetEnvironmentSettings(env))
+            .unwrap();
+        vp.sync_scene(&device, &queue, sc, None, None);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("tessel-smoke-x3-glass-shadow"),
+        });
+        vp.render(&queue, &mut enc, sc, &cam, &cam_2d, 1.0, false);
+        queue.submit(Some(enc.finish()));
+        vp.capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+            .expect("X3 glass shadow readback must succeed")
+            .2
+    };
+
+    // Negative control: with `GlassReceiver.receive_shadow = false`, changing `shadow_softness`
+    // must produce bit-identical frames, proving `ShadowCaster` & `opaque_copy_tex` do not confound.
+    let mut glass_mat = scene.lowpoly_meshes[&glass_id].material;
+    glass_mat.receive_shadow = false;
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetMeshMaterial {
+                node_id: glass_id,
+                material: glass_mat,
+            },
+        )
+        .unwrap();
+    let unshadowed_hard = render_with_softness(&mut viewport, &mut scene, &mut history, 0.0);
+    let unshadowed_soft = render_with_softness(&mut viewport, &mut scene, &mut history, 3.5);
+    assert_eq!(
+        unshadowed_hard, unshadowed_soft,
+        "opaque caster & unshadowed glass must be bit-identical across shadow_softness changes"
+    );
+
+    // Positive isolation: enable `receive_shadow` on `GlassReceiver` only.
+    glass_mat.receive_shadow = true;
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetMeshMaterial {
+                node_id: glass_id,
+                material: glass_mat,
+            },
+        )
+        .unwrap();
+    let hard_rgba = render_with_softness(&mut viewport, &mut scene, &mut history, 0.0);
+    let soft_rgba = render_with_softness(&mut viewport, &mut scene, &mut history, 3.5);
+    assert_ne!(
+        hard_rgba, unshadowed_hard,
+        "glass_3d.wgsl must visibly receive cast shadows at softness=0.0"
+    );
+    assert_ne!(
+        soft_rgba, unshadowed_soft,
+        "glass_3d.wgsl must visibly receive cast shadows at softness=3.5"
+    );
+    assert_ne!(
+        hard_rgba, soft_rgba,
+        "glass_3d.wgsl must respond to shadow_softness parity with mesh_3d.wgsl (16-tap Poisson vs hard 1-tap)"
+    );
+
+    // Also smoke-test NPR Sumi-e outline_hull shader composition.
+    scene.shading_mode = ViewportShadingMode::NprSumie;
+    scene.mark_modified();
+    viewport.sync_scene(&device, &queue, &scene, None, None);
+    let mut enc_npr = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("tessel-smoke-x3-npr-outline"),
+    });
+    viewport.render(&queue, &mut enc_npr, &scene, &cam, &cam_2d, 1.0, false);
+    queue.submit(Some(enc_npr.finish()));
+    let (_, _, npr_rgba) = viewport
+        .capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+        .expect("X3 NPR outline readback must succeed");
+    assert_ne!(
+        soft_rgba, npr_rgba,
+        "NPR Sumi-e outline_hull render must differ visibly from PBR glass render"
+    );
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on X3 composed shaders / glass shadow softness test: {validation_err:?}"
+    );
+}

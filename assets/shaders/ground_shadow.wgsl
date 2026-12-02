@@ -1,9 +1,5 @@
-struct CameraUniform {
-    view_proj: mat4x4<f32>,
-    inv_view_proj: mat4x4<f32>,
-    camera_pos: vec4<f32>,
-    light_dir: vec4<f32>,
-};
+// Composed by `tessel-render::shaders::ground_shadow_wgsl` with:
+// `common/camera_uniform.wgsl`.
 
 struct ShadowUniform {
     // xyz = world-space ground footprint center (y = floor plane height), w = enabled (1.0 or 0.0)
@@ -13,9 +9,6 @@ struct ShadowUniform {
     // rgb = studio floor pedestal pool color
     pedestal_color: vec4<f32>,
 };
-
-@group(0) @binding(0)
-var<uniform> camera: CameraUniform;
 
 @group(0) @binding(1)
 var<uniform> shadow: ShadowUniform;
@@ -41,7 +34,8 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VertexOut {
 
 fn unproject(ndc: vec2<f32>, z: f32) -> vec3<f32> {
     let world = camera.inv_view_proj * vec4<f32>(ndc, z, 1.0);
-    return world.xyz / world.w;
+    let safe_w = select(1.0, world.w, abs(world.w) > 1e-6);
+    return world.xyz / safe_w;
 }
 
 @fragment
@@ -57,12 +51,14 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     if ray_len < 1e-4 {
         discard;
     }
-    if abs(ray_vec.y / ray_len) < 1e-4 {
+    let safe_ray_len = max(ray_len, 1e-4);
+    if abs(ray_vec.y / safe_ray_len) < 1e-4 {
         discard;
     }
 
     let ground_y = shadow.center_enabled.y;
-    let t = (ground_y - near_pt.y) / ray_vec.y;
+    let safe_ray_y = select(ray_vec.y, 1.0, abs(ray_vec.y) < 1e-4);
+    let t = (ground_y - near_pt.y) / safe_ray_y;
     if t <= 0.0 || t > 1.0 {
         discard;
     }

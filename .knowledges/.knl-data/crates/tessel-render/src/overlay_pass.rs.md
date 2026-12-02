@@ -1,10 +1,10 @@
 # crates/tessel-render/src/overlay_pass.rs
 
-- imports: 2 exact, 0 lazy (7 specifiers unresolved)
-- `OverlayVertex` (struct, line 15)
-- `OverlayPass` (struct, line 21)
-- `PlacementGhost` (struct, line 32)
-- `OverlayPass.new` (method, line 38) calls 0 linked, 28 skipped (local-receiver 16, external-callee 12)
+- imports: 3 exact, 0 lazy (7 specifiers unresolved)
+- `OverlayVertex` (struct, line 14)
+- `OverlayPass` (struct, line 20)
+- `PlacementGhost` (struct, line 31)
+- `OverlayPass.new` (method, line 37) calls 1 linked, 28 skipped (local-receiver 16, external-callee 12)
 - `OverlayPass.update_lines` (method, line 142) calls 18 linked, 110 skipped (local-receiver 97, external-callee 13)
 - `OverlayPass.update_camera` (method, line 425) calls 0 linked, 2 skipped (local-receiver 2)
 - `OverlayPass.draw` (method, line 429) calls 0 linked, 5 skipped (local-receiver 5)

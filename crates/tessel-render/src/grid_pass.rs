@@ -2,9 +2,8 @@ use bytemuck::{Pod, Zeroable};
 use tessel_core::EnvironmentSettings;
 use wgpu::util::DeviceExt;
 
+use crate::shaders;
 use crate::vertex::{srgb_rgb_to_linear, CameraUniform};
-
-const GRID_SHADER_WGSL: &str = include_str!("../../../assets/shaders/grid.wgsl");
 
 /// GPU uniform controlling 3D ground grid color, opacity, spacing, and visibility (32 bytes).
 #[repr(C)]
@@ -57,9 +56,10 @@ impl GridPass {
         depth_format: wgpu::TextureFormat,
         sample_count: u32,
     ) -> Self {
+        let grid_src = shaders::grid_wgsl();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("tessel-grid-shader"),
-            source: wgpu::ShaderSource::Wgsl(GRID_SHADER_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(grid_src.into()),
         });
 
         let initial = CameraUniform {

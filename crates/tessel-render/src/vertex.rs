@@ -107,7 +107,7 @@ pub struct ShadowMapUniform {
     pub npr_extra: [f32; 4],
     /// `[sky_horizon_r, sky_horizon_g, sky_horizon_b, outline_distance_scale]`
     pub sky_horizon_outline: [f32; 4],
-    /// `[sky_zenith_r, sky_zenith_g, sky_zenith_b, 0.0]`
+    /// `[sky_zenith_r, sky_zenith_g, sky_zenith_b, shadow_softness]`
     pub sky_zenith: [f32; 4],
 }
 
@@ -124,7 +124,7 @@ impl Default for ShadowMapUniform {
             lighting_params: [0.28, 0.12, 1.0, 0.0],
             npr_extra: [0.22, 0.58, 24.0, 2.8],
             sky_horizon_outline: [0.05, 0.08, 0.13, 0.08],
-            sky_zenith: [0.45, 0.60, 0.85, 0.0],
+            sky_zenith: [0.45, 0.60, 0.85, 1.0],
         }
     }
 }

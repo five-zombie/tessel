@@ -3477,6 +3477,7 @@ dependencies = [
  "bytemuck",
  "glam",
  "image",
+ "naga",
  "pollster",
  "tessel-core",
  "thiserror 2.0.21",

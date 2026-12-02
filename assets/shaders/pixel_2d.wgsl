@@ -64,8 +64,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let checker = ((i32(checker_cell.x) + i32(checker_cell.y)) & 1) == 0;
     let bg = select(vec3<f32>(0.09, 0.10, 0.13), vec3<f32>(0.13, 0.14, 0.18), checker);
 
-    let tex_uv = (cell + vec2<f32>(0.5, 0.5)) / view.canvas_size;
-    let sampled = textureSample(canvas_tex, canvas_sampler, tex_uv);
+    let tex_uv = clamp((cell + vec2<f32>(0.5, 0.5)) / max(view.canvas_size, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
+    let sampled = textureSampleLevel(canvas_tex, canvas_sampler, tex_uv, 0.0);
     var color = mix(bg, sampled.rgb, sampled.a);
 
     if view.show_grid > 0.5 && logical_zoom >= 6.0 {

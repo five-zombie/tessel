@@ -2,9 +2,8 @@ use bytemuck::{Pod, Zeroable};
 use tessel_core::EnvironmentSettings;
 use wgpu::util::DeviceExt;
 
+use crate::shaders;
 use crate::vertex::{srgb_rgb_to_linear, CameraUniform};
-
-const GROUND_SHADOW_SHADER_WGSL: &str = include_str!("../../../assets/shaders/ground_shadow.wgsl");
 
 /// GPU uniform describing the asset's world-space footprint for soft ground shadow rendering (48 bytes).
 #[repr(C)]
@@ -73,9 +72,10 @@ impl ShadowPass {
         depth_format: wgpu::TextureFormat,
         sample_count: u32,
     ) -> Self {
+        let ground_shadow_src = shaders::ground_shadow_wgsl();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("tessel-ground-shadow-shader"),
-            source: wgpu::ShaderSource::Wgsl(GROUND_SHADOW_SHADER_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(ground_shadow_src.into()),
         });
 
         let initial_cam = CameraUniform {

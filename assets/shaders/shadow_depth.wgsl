@@ -1,16 +1,5 @@
-struct ShadowMapUniform {
-    light_view_proj: mat4x4<f32>,
-    bias_params: vec4<f32>,
-    npr_params: vec4<f32>,
-    fog_color_density: vec4<f32>,
-    fog_params: vec4<f32>,
-    lookdev_tint: vec4<f32>,
-    npr_ink_spec: vec4<f32>,
-    lighting_params: vec4<f32>,
-    npr_extra: vec4<f32>,
-    sky_horizon_outline: vec4<f32>,
-    sky_zenith: vec4<f32>,
-};
+// Composed by `tessel-render::shaders::shadow_depth_wgsl` with:
+// `common/shadow_map_uniform.wgsl`.
 
 @group(0) @binding(0)
 var<uniform> shadow_map: ShadowMapUniform;

@@ -1,0 +1,242 @@
+//! Shared WGSL shader composition for `tessel-render` (`X3`).
+//!
+//! Eliminates duplicated uniform structs (`CameraUniform`, `MaterialUniform`, `ShadowMapUniform`),
+//! `@group(0)`/`@group(1)` bindings, and `sample_shadow_pcf` implementations across 3D shaders
+//! while keeping each `.wgsl` file focused on its own pass logic.
+
+const CAMERA_UNIFORM_WGSL: &str =
+    include_str!("../../../assets/shaders/common/camera_uniform.wgsl");
+const SHADOW_MAP_UNIFORM_WGSL: &str =
+    include_str!("../../../assets/shaders/common/shadow_map_uniform.wgsl");
+const MESH_BINDINGS_AND_SHADOW_WGSL: &str =
+    include_str!("../../../assets/shaders/common/mesh_bindings_and_shadow.wgsl");
+
+const MESH_3D_BODY_WGSL: &str = include_str!("../../../assets/shaders/mesh_3d.wgsl");
+const GLASS_3D_BODY_WGSL: &str = include_str!("../../../assets/shaders/glass_3d.wgsl");
+const OUTLINE_HULL_BODY_WGSL: &str = include_str!("../../../assets/shaders/outline_hull.wgsl");
+const SHADOW_DEPTH_BODY_WGSL: &str = include_str!("../../../assets/shaders/shadow_depth.wgsl");
+const GROUND_SHADOW_BODY_WGSL: &str = include_str!("../../../assets/shaders/ground_shadow.wgsl");
+const GRID_BODY_WGSL: &str = include_str!("../../../assets/shaders/grid.wgsl");
+const OVERLAY_BODY_WGSL: &str = include_str!("../../../assets/shaders/overlay.wgsl");
+
+fn compose_wgsl(parts: &[&str]) -> String {
+    let mut total_len = 0usize;
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 && !parts[idx - 1].ends_with('\n') {
+            total_len += 1;
+        }
+        total_len += part.len();
+    }
+    let mut out = String::with_capacity(total_len);
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(part);
+    }
+    out
+}
+
+pub(crate) fn mesh_3d_wgsl() -> String {
+    compose_wgsl(&[
+        CAMERA_UNIFORM_WGSL,
+        SHADOW_MAP_UNIFORM_WGSL,
+        MESH_BINDINGS_AND_SHADOW_WGSL,
+        MESH_3D_BODY_WGSL,
+    ])
+}
+
+pub(crate) fn glass_3d_wgsl() -> String {
+    compose_wgsl(&[
+        CAMERA_UNIFORM_WGSL,
+        SHADOW_MAP_UNIFORM_WGSL,
+        MESH_BINDINGS_AND_SHADOW_WGSL,
+        GLASS_3D_BODY_WGSL,
+    ])
+}
+
+pub(crate) fn outline_hull_wgsl() -> String {
+    compose_wgsl(&[
+        CAMERA_UNIFORM_WGSL,
+        SHADOW_MAP_UNIFORM_WGSL,
+        OUTLINE_HULL_BODY_WGSL,
+    ])
+}
+
+pub(crate) fn shadow_depth_wgsl() -> String {
+    compose_wgsl(&[SHADOW_MAP_UNIFORM_WGSL, SHADOW_DEPTH_BODY_WGSL])
+}
+
+pub(crate) fn ground_shadow_wgsl() -> String {
+    compose_wgsl(&[CAMERA_UNIFORM_WGSL, GROUND_SHADOW_BODY_WGSL])
+}
+
+pub(crate) fn grid_wgsl() -> String {
+    compose_wgsl(&[CAMERA_UNIFORM_WGSL, GRID_BODY_WGSL])
+}
+
+pub(crate) fn overlay_wgsl() -> String {
+    compose_wgsl(&[CAMERA_UNIFORM_WGSL, OVERLAY_BODY_WGSL])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BACKGROUND_WGSL: &str = include_str!("../../../assets/shaders/background.wgsl");
+    const BLOOM_DOWNSAMPLE_WGSL: &str =
+        include_str!("../../../assets/shaders/bloom_downsample.wgsl");
+    const BLOOM_UPSAMPLE_WGSL: &str = include_str!("../../../assets/shaders/bloom_upsample.wgsl");
+    const PIXEL_2D_WGSL: &str = include_str!("../../../assets/shaders/pixel_2d.wgsl");
+    const POST_COMPOSITE_WGSL: &str = include_str!("../../../assets/shaders/post_composite.wgsl");
+
+    #[test]
+    fn all_workspace_wgsl_shaders_parse_and_validate_headlessly_with_naga() {
+        let composed_shaders: Vec<(&str, String)> = vec![
+            ("mesh_3d.wgsl", mesh_3d_wgsl()),
+            ("glass_3d.wgsl", glass_3d_wgsl()),
+            ("outline_hull.wgsl", outline_hull_wgsl()),
+            ("shadow_depth.wgsl", shadow_depth_wgsl()),
+            ("ground_shadow.wgsl", ground_shadow_wgsl()),
+            ("grid.wgsl", grid_wgsl()),
+            ("overlay.wgsl", overlay_wgsl()),
+            ("background.wgsl", BACKGROUND_WGSL.to_string()),
+            ("bloom_downsample.wgsl", BLOOM_DOWNSAMPLE_WGSL.to_string()),
+            ("bloom_upsample.wgsl", BLOOM_UPSAMPLE_WGSL.to_string()),
+            ("pixel_2d.wgsl", PIXEL_2D_WGSL.to_string()),
+            ("post_composite.wgsl", POST_COMPOSITE_WGSL.to_string()),
+        ];
+
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        );
+
+        for (name, src) in &composed_shaders {
+            let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|err| {
+                panic!("WGSL parse failed for {name}: {}", err.emit_to_string(src))
+            });
+            validator
+                .validate(&module)
+                .unwrap_or_else(|err| panic!("Naga validation failed for {name}: {err:?}"));
+        }
+    }
+
+    #[test]
+    fn composed_shaders_deduplicate_uniforms_and_use_uniformity_safe_sampling() {
+        let mesh = mesh_3d_wgsl();
+        let glass = glass_3d_wgsl();
+        let outline = outline_hull_wgsl();
+        let shadow_depth = shadow_depth_wgsl();
+        let ground_shadow = ground_shadow_wgsl();
+        let grid = grid_wgsl();
+        let overlay = overlay_wgsl();
+
+        // Each shared struct & camera binding appears exactly once in every shader that uses it.
+        for (name, src) in [
+            ("mesh_3d", &mesh),
+            ("glass_3d", &glass),
+            ("outline_hull", &outline),
+            ("ground_shadow", &ground_shadow),
+            ("grid", &grid),
+            ("overlay", &overlay),
+        ] {
+            assert_eq!(
+                src.matches("struct CameraUniform").count(),
+                1,
+                "{name} must contain exactly one CameraUniform"
+            );
+            assert_eq!(
+                src.matches("var<uniform> camera: CameraUniform;").count(),
+                1,
+                "{name} must contain exactly one camera uniform binding"
+            );
+        }
+
+        for (name, src) in [
+            ("mesh_3d", &mesh),
+            ("glass_3d", &glass),
+            ("outline_hull", &outline),
+            ("shadow_depth", &shadow_depth),
+        ] {
+            assert_eq!(
+                src.matches("struct ShadowMapUniform").count(),
+                1,
+                "{name} must contain exactly one ShadowMapUniform"
+            );
+        }
+
+        for (name, src) in [("mesh_3d", &mesh), ("glass_3d", &glass)] {
+            assert_eq!(
+                src.matches("struct MaterialUniform").count(),
+                1,
+                "{name} must contain exactly one MaterialUniform"
+            );
+            assert_eq!(
+                src.matches("fn sample_shadow_pcf(").count(),
+                1,
+                "{name} must share a single sample_shadow_pcf definition"
+            );
+            assert!(
+                src.contains("textureSampleCompareLevel("),
+                "{name} must use textureSampleCompareLevel for uniformity-safe shadow reads"
+            );
+            assert!(
+                !src.contains("textureSampleCompare("),
+                "{name} must not call implicit-derivative textureSampleCompare"
+            );
+            assert!(
+                !src.contains("textureSample("),
+                "{name} must not call implicit-derivative textureSample after discard"
+            );
+            assert!(
+                src.contains("var poisson = POISSON_DISK;"),
+                "{name} must index a `var` array per W3C WGSL dynamic indexing rules"
+            );
+            assert!(
+                src.contains("shadow_map.sky_zenith.w"),
+                "{name} must read shadow_softness from shadow_map.sky_zenith.w"
+            );
+        }
+
+        assert!(
+            !PIXEL_2D_WGSL.contains("textureSample(")
+                && PIXEL_2D_WGSL.contains("textureSampleLevel("),
+            "pixel_2d.wgsl must use textureSampleLevel after non-uniform border return"
+        );
+    }
+
+    #[test]
+    fn body_shaders_do_not_redeclare_shared_uniform_structs_bindings_or_shadow_pcf() {
+        for (name, body) in [
+            ("mesh_3d.wgsl", MESH_3D_BODY_WGSL),
+            ("glass_3d.wgsl", GLASS_3D_BODY_WGSL),
+            ("outline_hull.wgsl", OUTLINE_HULL_BODY_WGSL),
+            ("shadow_depth.wgsl", SHADOW_DEPTH_BODY_WGSL),
+            ("ground_shadow.wgsl", GROUND_SHADOW_BODY_WGSL),
+            ("grid.wgsl", GRID_BODY_WGSL),
+            ("overlay.wgsl", OVERLAY_BODY_WGSL),
+        ] {
+            assert!(
+                !body.contains("struct CameraUniform"),
+                "{name} must not duplicate CameraUniform"
+            );
+            assert!(
+                !body.contains("var<uniform> camera: CameraUniform;"),
+                "{name} must not duplicate camera uniform binding"
+            );
+            assert!(
+                !body.contains("struct ShadowMapUniform"),
+                "{name} must not duplicate ShadowMapUniform"
+            );
+            assert!(
+                !body.contains("struct MaterialUniform"),
+                "{name} must not duplicate MaterialUniform"
+            );
+            assert!(
+                !body.contains("fn sample_shadow_pcf("),
+                "{name} must not duplicate sample_shadow_pcf"
+            );
+        }
+    }
+}

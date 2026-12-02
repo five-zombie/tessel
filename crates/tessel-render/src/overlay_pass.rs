@@ -4,11 +4,10 @@ use tessel_core::{AppMode, SceneState, VoxelCoord};
 use wgpu::util::DeviceExt;
 
 use crate::camera::{GizmoAxis, TransformGizmoMode};
+use crate::shaders;
 use crate::vertex::CameraUniform;
 
 pub const GIZMO_AXIS_LEN: f32 = 0.85;
-
-const OVERLAY_SHADER_WGSL: &str = include_str!("../../../assets/shaders/overlay.wgsl");
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
@@ -36,9 +35,10 @@ pub struct PlacementGhost {
 
 impl OverlayPass {
     pub fn new(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> Self {
+        let overlay_src = shaders::overlay_wgsl();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("tessel-overlay-shader"),
-            source: wgpu::ShaderSource::Wgsl(OVERLAY_SHADER_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(overlay_src.into()),
         });
 
         let initial_cam = CameraUniform {
