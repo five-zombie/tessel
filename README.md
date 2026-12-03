@@ -7,7 +7,7 @@ Create **Pixel**, **Voxel**, **Low-Poly**, and **Rigged Character Animations** �
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-orange.svg)](./LICENSE)
 [![Built with Rust](https://img.shields.io/badge/Pure%20Rust-wgpu%20%7C%20egui%20%7C%20winit-DEA584.svg)](https://www.rust-lang.org/)
-[![MCP Tools](https://img.shields.io/badge/MCP%20Tools-164%20Verified-4C8BF5.svg)](#quick-start)
+[![MCP Tools](https://img.shields.io/badge/MCP%20Tools-210%20Verified-4C8BF5.svg)](#quick-start)
 [![Platforms](https://img.shields.io/badge/Platforms-Linux%20%7C%20Windows%20%7C%20macOS-2EA043.svg)](#download--install)
 
 [**Download Latest Release**](https://github.com/five-zombie/tessel/releases/latest) • [**Showcase Gallery**](#-showcase-gallery-included-examples) • [**Available Features**](#-available-features) • [**Quick Start**](#-quick-start)
@@ -104,7 +104,7 @@ Every release includes `SHA256SUMS.txt` checksums.
 
 ## ✨ Available Features
 
-- **MCP-First Studio Engine (164 Verified Tools)**:
+- **MCP-First Studio Engine (210 Verified Tools)**:
   - Deterministic Command Bus exposed via `stdio`, live GUI HTTP (`127.0.0.1` with bearer-token auth, `Origin` validation, bounded worker pool, & `/health` latency telemetry), and headless `tessel batch` CLI runner with atomic batching, full Undo/Redo, and rotating file logs (`tracing-appender`).
 - **4 Integrated Creative Modes**:
   - **Pixel**: Up to `512×512` multi-layer 2D sprite & texture studio with frame-by-frame animation, onion skinning, flood fill, X/Y symmetry, `.png` / `.gif` / sprite sheet export, and **Pixel → Voxel** conversion.
