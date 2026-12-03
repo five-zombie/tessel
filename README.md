@@ -7,16 +7,16 @@ Create **Pixel**, **Voxel**, **Low-Poly**, and **Rigged Character Animations** �
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-orange.svg)](./LICENSE)
 [![Built with Rust](https://img.shields.io/badge/Pure%20Rust-wgpu%20%7C%20egui%20%7C%20winit-DEA584.svg)](https://www.rust-lang.org/)
-[![MCP Tools](https://img.shields.io/badge/MCP%20Tools-210%20Verified-4C8BF5.svg)](#quick-start)
+[![MCP Tools](https://img.shields.io/badge/MCP%20Tools-210-4C8BF5.svg)](#quick-start)
 [![Platforms](https://img.shields.io/badge/Platforms-Linux%20%7C%20Windows%20%7C%20macOS-2EA043.svg)](#download--install)
 
-[**Download Latest Release**](https://github.com/five-zombie/tessel/releases/latest) • [**Showcase Gallery**](#-showcase-gallery-included-examples) • [**Available Features**](#-available-features) • [**Quick Start**](#-quick-start)
+[**Download Latest Release**](https://github.com/five-zombie/tessel/releases/latest) • [**Showcase Gallery**](#showcase-gallery-included-examples) • [**Available Features**](#available-features) • [**Quick Start**](#quick-start)
 
 </div>
 
 ---
 
-## 🎨 Showcase Gallery (Included Examples)
+## Showcase Gallery (Included Examples)
 
 The assets below are included in the repo and **bundled directly in the Welcome screen** — click any example on launch to explore, animate, or export as your own copy.
 
@@ -82,13 +82,13 @@ The assets below are included in the repo and **bundled directly in the Welcome 
 
 ---
 
-> ### 🤖 AI-First & MCP-First Architecture
-> - **MCP is the primary workflow:** Tessel is built **AI-first**, where objects, terrains, rigs, materials, and animations are created primarily via **MCP (Model Context Protocol)**. Because development prioritizes MCP capabilities first, some tools may not yet be exposed directly in the GUI or may still be maturing in the UI — while **MCP can already execute them end-to-end**.
-> - **MCP (Verified First-Tier) vs. Embedded Direct AI (Experimental):** Using Tessel's **embedded Direct AI** prompting panel without an external AI agent CLI (such as **Codex CLI**, **Claude CLI**, or **AGY CLI**) may not yet be mature as it has not been thoroughly tested. **MCP is the verified first-tier path**, primarily tested and validated with **Gemini Neon** and **Muse Spark 1.3**.
+> ### MCP-First Workflow
+> - Objects, terrains, rigs, materials, and animations are created primarily via **MCP (Model Context Protocol)**. Some tools are not yet exposed in the GUI, or are still maturing there, but MCP can already run them end-to-end.
+> - The embedded **Direct AI** panel (used without an external agent CLI such as Codex CLI, Claude CLI, or AGY CLI) is experimental and not thoroughly tested. MCP is the tested path, validated with Gemini Neon and Muse Spark 1.3.
 
 ---
 
-## 📦 Download & Install
+## Download & Install
 
 Grab the prebuilt native installer or portable binary for your OS from [**GitHub Releases**](https://github.com/five-zombie/tessel/releases/latest):
 
@@ -102,28 +102,28 @@ Every release includes `SHA256SUMS.txt` checksums.
 
 ---
 
-## ✨ Available Features
+## Available Features
 
-- **MCP-First Studio Engine (210 Verified Tools)**:
+- **MCP Studio Engine (210 tools)**:
   - Deterministic Command Bus exposed via `stdio`, live GUI HTTP (`127.0.0.1` with bearer-token auth, `Origin` validation, bounded worker pool, & `/health` latency telemetry), and headless `tessel batch` CLI runner with atomic batching, full Undo/Redo, and rotating file logs (`tracing-appender`).
 - **4 Integrated Creative Modes**:
-  - **Pixel**: Up to `512×512` multi-layer 2D sprite & texture studio with frame-by-frame animation, onion skinning, flood fill, X/Y symmetry, `.png` / `.gif` / sprite sheet export, and **Pixel → Voxel** conversion.
-  - **Voxel**: Sparse chunked 3D voxel engine with **Greedy Meshing**, per-vertex Ambient Occlusion, 3D DDA raycast picking, X/Y/Z symmetry, `.vox` import/export, and **Voxel → Low-Poly** conversion.
-  - **Low-Poly, Sculpting & Texturing**: Procedural **terrain generator** (`mesh_create_terrain`), `loft`, `lathe`, `curve_tube`, `extruded_polygon`, **Procedural Ribbon**, primitives, **Organic Sculpting Brush** (Smooth, Inflate, Grab, Crease + X-mirror), **non-destructive `MeshModifier` stack** (Mirror, Bevel, Solidify, Decimate), **Morph Targets**, **Proxy Cage** deformation, **Vertex Animation Textures (VAT)**, **Auto-UV + manual UV seam editor + texel-density normalizer**, CPU map baking (**AO, Curvature, Thickness**), **Smart Material Lite**, non-destructive paint layers, seam-crossing 3D brush, ORM packing, `CollisionHull` metadata, `mesh_preflight` QA gate, and extended texture decoding (`PNG`, `JPEG`, `TGA`, `TIFF`, `EXR`).
-  - **Character & Kinematic Animation v2**: 19-bone humanoid, **Bone Grid** cloth rigs, & multi-rig skeletons with bone limits/X-mirror, auto-skinning + per-node bone masks & interactive **Weight Painting brush**, **Stick Gizmo**, analytic **two-bone IK**, multi-bone **CCD chain IK**, IK/FK blend & Look-At/CopyTransform constraints, **Reverse Foot Roll**, `BoneGroup`, `RigSocket`, Mixamo retargeting, **Pose Library**, **Animation Events**, `BoneColliderMeta`, multi-track animation (`BoneChannel` SLERP, `CubicBezier` / `CUBICSPLINE`, `MorphWeightTrack`, `VisibilityTrack` `STEP`, `ParentSwitchTrack`, `NodeTransformTrack`), **12 FPS *stepped* playback & bake**, multi-layer clip & Spring/Jiggle baking, and **Surface-Raycast Grounding v2**.
+  - **Pixel**: Up to `512×512` multi-layer 2D sprite & texture studio with frame-by-frame animation, onion skinning, flood fill, X/Y symmetry, `.png` / `.gif` / sprite sheet export, and Pixel → Voxel conversion.
+  - **Voxel**: Sparse chunked 3D voxel engine with Greedy Meshing, per-vertex Ambient Occlusion, 3D DDA raycast picking, X/Y/Z symmetry, `.vox` import/export, and Voxel → Low-Poly conversion.
+  - **Low-Poly, Sculpting & Texturing**: Procedural terrain generator (`mesh_create_terrain`), `loft`, `lathe`, `curve_tube`, `extruded_polygon`, Procedural Ribbon, primitives, Organic Sculpting Brush (Smooth, Inflate, Grab, Crease + X-mirror), non-destructive `MeshModifier` stack (Mirror, Bevel, Solidify, Decimate), Morph Targets, Proxy Cage deformation, Vertex Animation Textures (VAT), Auto-UV + manual UV seam editor + texel-density normalizer, CPU map baking (AO, Curvature, Thickness), Smart Material Lite, non-destructive paint layers, seam-crossing 3D brush, ORM packing, `CollisionHull` metadata, `mesh_preflight` QA gate, and extended texture decoding (`PNG`, `JPEG`, `TGA`, `TIFF`, `EXR`).
+  - **Character & Kinematic Animation v2**: 19-bone humanoid, Bone Grid cloth rigs, & multi-rig skeletons with bone limits/X-mirror, auto-skinning + per-node bone masks & interactive Weight Painting brush, Stick Gizmo, analytic two-bone IK, multi-bone CCD chain IK, IK/FK blend & Look-At/CopyTransform constraints, Reverse Foot Roll, `BoneGroup`, `RigSocket`, Mixamo retargeting, Pose Library, Animation Events, `BoneColliderMeta`, multi-track animation (`BoneChannel` SLERP, `CubicBezier` / `CUBICSPLINE`, `MorphWeightTrack`, `VisibilityTrack` `STEP`, `ParentSwitchTrack`, `NodeTransformTrack`), 12 FPS *stepped* playback & bake, multi-layer clip & Spring/Jiggle baking, and Surface-Raycast Grounding v2.
 - **Real-Time Shadows, Look-Dev & NPR / *Sumi-e* Pipeline**:
-  - **2048×2048 Directional Shadow Map** with *normal-offset bias*, 3×3 PCF, per-mesh `cast_shadow`/`receive_shadow`, **Look-Dev HDRI/IBL presets**, **Sky/HDRI IBL & Hemisphere Light**, **multi-light Point / Spot / Rim nodes** (up to 16 active per frame), GPU buffer pooling, and optional **4× MSAA** viewport targets.
-  - **NPR / *Sumi-e* Foundation & Preview**: `COLOR_0` vertex colors, `AlphaMode::Opaque`/`Mask`/`Blend`, `KHR_materials_unlit`, baked smooth outline normals, `mesh_validate_topology`, automatic UV gutter dilation, `outline_hull.wgsl` inverted-hull outlines, **MatCap**, **Face SDF Shadow Map**, and **Multi-Level Hatching Ramp** slots, 3-band ink ramp, dark Fresnel rim, triplanar *washi* paper grain, depth ink-fade, Orthographic/Telephoto camera modes, and `silhouette_check` / `luminance_value_check` modes.
+  - **Lighting & Shadows**: 2048×2048 directional shadow map with normal-offset bias, 3×3 PCF, per-mesh `cast_shadow`/`receive_shadow`, Look-Dev HDRI/IBL presets, Sky/HDRI IBL & Hemisphere Light, multi-light Point / Spot / Rim nodes (up to 16 active per frame), GPU buffer pooling, and optional 4× MSAA viewport targets.
+  - **NPR / *Sumi-e* Foundation & Preview**: `COLOR_0` vertex colors, `AlphaMode::Opaque`/`Mask`/`Blend`, `KHR_materials_unlit`, baked smooth outline normals, `mesh_validate_topology`, automatic UV gutter dilation, `outline_hull.wgsl` inverted-hull outlines, MatCap, Face SDF Shadow Map, and Multi-Level Hatching Ramp slots, 3-band ink ramp, dark Fresnel rim, triplanar *washi* paper grain, depth ink-fade, Orthographic/Telephoto camera modes, and `silhouette_check` / `luminance_value_check` modes.
 - **Studio UX, Viewport Gizmos & Project Isolation**:
-  - **Select vs. Place** tool separation with raycast wireframe ghost placement, **Move** gizmo, and a **Floating Circular Rotate Gizmo** (semi-transparent white fill on press, bottom-right `Free` / `X` / `Y` / `Z` pills, `Shift` 15° snap, and real-time angle ruler).
-  - **New Project** mode selector (**Pixel**, **Voxel**, **Low-Poly**), **Save / Save As...** (`Ctrl/Cmd+S` / `Ctrl/Cmd+Shift+S`), and clean project isolation when switching between `Pixel`, `Voxel`, and `Low-Poly` (while `Voxel ↔ Character` and `Low-Poly ↔ Character` stay in-project for rigging & animation).
+  - **Gizmos**: Select vs. Place tool separation with raycast wireframe ghost placement, Move gizmo, and a Floating Circular Rotate Gizmo (semi-transparent white fill on press, bottom-right `Free` / `X` / `Y` / `Z` pills, `Shift` 15° snap, and real-time angle ruler).
+  - **Projects**: New Project mode selector (Pixel, Voxel, Low-Poly), Save / Save As... (`Ctrl/Cmd+S` / `Ctrl/Cmd+Shift+S`), and clean project isolation when switching between `Pixel`, `Voxel`, and `Low-Poly` (while `Voxel ↔ Character` and `Low-Poly ↔ Character` stay in-project for rigging & animation).
 - **Built-In Welcome Showcase & Export**:
-  - **Welcome to Tessel** launcher ships with all 4 embedded `.tessel` examples (with live thumbnails) that always open as safe untitled copies.
-  - Export to **`.glb`** (engine scale presets for Godot 4, Unity, Unreal Engine, Three.js, 3D Print), `.obj`, `.stl`, `.vox`, `.png`, `.gif`, 3D animated turntable `.gif`, and atomic `.tessel` archives — with an OS-native default output directory (`<home_dir>/tessel-project`) and folder browser.
+  - **Welcome screen**: ships with all 4 embedded `.tessel` examples (with live thumbnails) that always open as safe untitled copies.
+  - **Export**: `.glb` (engine scale presets for Godot 4, Unity, Unreal Engine, Three.js, 3D Print), `.obj`, `.stl`, `.vox`, `.png`, `.gif`, 3D animated turntable `.gif`, and atomic `.tessel` archives — with an OS-native default output directory (`<home_dir>/tessel-project`) and folder browser.
 
 ---
 
-## 🗺️ Next Features
+## Next Features
 
 - **Multi-Agent MCP Collaboration** *(Pending — Separate Premium Edition)*: Coordinated multi-agent scene authoring workflows.
 - **Remote Web Adapter** *(Pending — Separate Premium Plugin)*: Plug-and-play SSE & WebSocket/CBOR transport adapter for remote studio sessions.
@@ -131,7 +131,7 @@ Every release includes `SHA256SUMS.txt` checksums.
 
 ---
 
-## 🚀 Quick Start
+## Quick Start
 
 ### Run Desktop Studio from Source
 ```bash
@@ -161,7 +161,7 @@ cargo test --workspace
 
 ---
 
-## 🗂️ Workspace Structure
+## Workspace Structure
 
 ```text
 tessel/
@@ -171,13 +171,13 @@ tessel/
     ├── tessel-core/        # Headless domain engine, meshing, baking, rigging, IK, grounding & Command/Undo Bus
     ├── tessel-io/          # .glb, .obj, .stl, .vox, .png, .gif & atomic .tessel project I/O
     ├── tessel-render/      # wgpu 2D/3D PBR + NPR Sumi-e viewport, real shadow maps & overlay pipeline
-    ├── tessel-ai/          # Direct AI client, 164-tool MCP Server (stdio + local HTTP) & headless renderer
+    ├── tessel-ai/          # Direct AI client, 210-tool MCP Server (stdio + local HTTP) & headless renderer
     └── tessel-app/         # Desktop GUI (winit + egui), Welcome showcase & CLI entrypoint
 ```
 
 ---
 
-## 🧠 AI Model Notes
+## AI Model Notes
 
 - This project is built and primarily verified via MCP with **Gemini Neon** and **Muse Spark 1.3**.
 - For generating **Low-Poly** assets via MCP, **Gemini Neon** delivers better results overall. **Muse Spark 1.3** works well for inanimate objects and props (such as backpacks or hard-surface items), but is not recommended for living/organic subjects such as animals or human characters.
