@@ -4,3 +4,5 @@ knl-config.json
 *.tessel.tmp
 /exports/
 /tester-kit/
+/AGENTS.md
+/GEMINI.md
