@@ -65,4 +65,12 @@ Navigasi *pan* 3D di Tessel Studio saat ini hanya menyediakan satu mode *free pa
      - `Rotate` (`ARROW_CLOCKWISE`) → Camera Orbit
    - Tetap aktif baik pada mode **Assembly** maupun mode **`View Renderer` (`Rendered`)** di `.tesselstudio`.
 
-**Status:** `OPEN — SPEC RECORDED` (ditautkan ke [`roadmap/post-v5-9-tesselstudio-modular-format-plan.md`](../roadmap/post-v5-9-tesselstudio-modular-format-plan.md)).
+**Status:** `CLOSED / FIXED (MF5a)` (ditautkan ke [`roadmap/post-v5-9-tesselstudio-modular-format-plan.md`](../roadmap/post-v5-9-tesselstudio-modular-format-plan.md)).
+
+---
+
+## 4. Resolusi Implementasi (`MF5a`)
+
+- **`tessel-render` (`crates/tessel-render/src/camera.rs`, `crates/tessel-render/src/lib.rs`):** Menambahkan `PanAxisLock` (`Free`, `Horizontal`, `Vertical`), `PanBounds` (margin adaptif dari AABB scene aktif dengan fallback `[-150, +150]` m pada scene kosong), dan `OrbitCamera::pan_bounded` (kalibrasi 1:1 terhadap FOV dan tinggi viewport, clamping lonjakan delta per frame, serta clamping `target` di dalam `PanBounds`).
+- **`tessel-app` (`crates/tessel-app/src/ui/icons.rs`, `viewport.rs`, `app.rs`):** Menambahkan `ToolIcon::PanHorizontal` (`ARROWS_LEFT_RIGHT`), `ToolIcon::PanVertical` (`ARROWS_DOWN_UP`), `CameraHelperMode`, `apply_camera_helper_mode`, dan dock kanan bawah `show_camera_helper_dock` (`[Hand, Horizontal-Arrow, Vertical-Arrow, Rotate]`) yang otomatis bergeser di atas Rotate HUD saat aktif dan tersedia di seluruh mode 3D (termasuk preview/walkthrough), dengan `pan_axis_lock` terhubung ke input pan viewport 3D.
+- **Verifikasi:** `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`513/513` passed), serta `cargo tree -p tessel-core` headless invariant.
