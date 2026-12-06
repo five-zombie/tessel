@@ -1,3 +1,4 @@
+pub mod bundle;
 pub mod error;
 pub mod gltf;
 pub mod mesh_io;
@@ -19,6 +20,13 @@ use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use tessel_core::{NodeId, SceneState};
 
+pub use bundle::{
+    detect_legacy_zip_archive, inspect_bundle_kind, load_asset_bundle, load_modular_bundle,
+    load_studio_bundle, save_asset_bundle, save_modular_bundle, save_studio_bundle,
+    save_studio_bundle_and_mark_clean, BundleKind, BundleSaveReport, LoadedBundle,
+    SaveBundleOptions, ASSET_FORMAT_ID, BUNDLE_SCHEMA_VERSION, DEFAULT_ZSTD_LEVEL,
+    FAST_AUTOSAVE_ZSTD_LEVEL, STUDIO_FORMAT_ID,
+};
 pub use error::IoError;
 pub use gltf::{export_glb_bytes, export_glb_bytes_with_options};
 pub use mesh_io::{

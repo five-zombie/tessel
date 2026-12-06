@@ -1303,6 +1303,26 @@ impl SceneState {
         *self = next;
     }
 
+    pub const fn next_node_id(&self) -> u64 {
+        self.next_node_id
+    }
+
+    /// Synchronizes `next_node_id` after modular bundle deserialization so newly allocated IDs
+    /// never collide with any existing node in the scene.
+    pub fn sync_next_node_id(&mut self, min_next: u64) {
+        let max_existing = self
+            .nodes
+            .keys()
+            .chain(self.pixel_canvases.keys())
+            .chain(self.voxel_volumes.keys())
+            .chain(self.lowpoly_meshes.keys())
+            .chain(self.scene_lights.keys())
+            .map(|id| id.0)
+            .max()
+            .unwrap_or(0);
+        self.next_node_id = min_next.max(max_existing.saturating_add(1)).max(1);
+    }
+
     pub fn allocate_node_id(&mut self) -> NodeId {
         let id = NodeId(self.next_node_id);
         self.next_node_id = self.next_node_id.saturating_add(1);

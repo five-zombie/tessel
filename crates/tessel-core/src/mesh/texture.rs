@@ -207,11 +207,11 @@ mod compact_rgba {
         Ok(out)
     }
 
-    struct RleRgbaRuns<'a>(&'a [[u8; 4]]);
+    struct RleRgbaRuns<'a>(&'a [[u8; 4]], usize);
 
     impl Serialize for RleRgbaRuns<'_> {
         fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let mut seq = serializer.serialize_seq(None)?;
+            let mut seq = serializer.serialize_seq(Some(self.1))?;
             let mut iter = self.0.iter();
             if let Some(&first) = iter.next() {
                 let mut current = u32::from_be_bytes(first);
@@ -236,10 +236,14 @@ mod compact_rgba {
         let mut iter = pixels.iter();
         let first = iter.next()?;
         let mut current = *first;
+        let mut run_len: u32 = 1;
         let mut runs = 1usize;
         for &px in iter {
-            if px != current {
+            if px == current && run_len < u32::MAX {
+                run_len += 1;
+            } else {
                 current = px;
+                run_len = 1;
                 runs += 1;
                 if runs > limit {
                     return None;
@@ -255,8 +259,8 @@ mod compact_rgba {
             let pixels = rgba.as_chunks::<4>().0;
             // Use compact RGBA RLE when run count <= pixels / 4 (saves >60% vs base64).
             let rle_limit = (pixels.len() / 4).max(16);
-            if count_rle_runs(pixels, rle_limit).is_some() {
-                map.serialize_entry("rle_rgba", &RleRgbaRuns(pixels))?;
+            if let Some(run_count) = count_rle_runs(pixels, rle_limit) {
+                map.serialize_entry("rle_rgba", &RleRgbaRuns(pixels, run_count))?;
                 return map.end();
             }
         }

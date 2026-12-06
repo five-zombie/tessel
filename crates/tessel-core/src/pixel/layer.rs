@@ -116,11 +116,32 @@ mod rle_pixels {
     const MAX_LAYER_PIXELS: usize =
         (MAX_PIXEL_CANVAS_DIM as usize) * (MAX_PIXEL_CANVAS_DIM as usize);
 
+    fn count_pixel_rle_runs(pixels: &[Option<PaletteIndex>]) -> usize {
+        let mut iter = pixels.iter();
+        let Some(&first) = iter.next() else {
+            return 0;
+        };
+        let mut current = first;
+        let mut run_len: u32 = 1;
+        let mut runs = 1usize;
+        for &cell in iter {
+            if cell == current && run_len < u32::MAX {
+                run_len += 1;
+            } else {
+                current = cell;
+                run_len = 1;
+                runs += 1;
+            }
+        }
+        runs
+    }
+
     struct RleRuns<'a>(&'a [Option<PaletteIndex>]);
 
     impl Serialize for RleRuns<'_> {
         fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let mut seq = serializer.serialize_seq(None)?;
+            let run_count = count_pixel_rle_runs(self.0);
+            let mut seq = serializer.serialize_seq(Some(run_count))?;
             let mut iter = self.0.iter();
             if let Some(&first) = iter.next() {
                 let mut current = first;

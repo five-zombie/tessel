@@ -70,13 +70,13 @@ pub fn encode_tessel_project_with_thumbnail(
 
 const MAX_MANIFEST_JSON_BYTES: u64 = 64 * 1024;
 const MAX_SCENE_JSON_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_SCENE_DECODED_PIXELS: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_SCENE_DECODED_PIXELS: usize = 256 * 1024 * 1024;
 const MAX_PIXEL_CANVASES: usize = 64;
 const MAX_PIXEL_CANVAS_DIM: u32 = tessel_core::MAX_PIXEL_CANVAS_DIM;
 const MAX_PIXEL_CANVAS_FRAMES: usize = 128;
 const MAX_PIXEL_LAYERS_PER_FRAME: usize = 32;
 const MAX_MESH_TEX_DIM: u32 = tessel_core::MAX_MESH_TEX_SIZE;
-const MAX_SCENE_MESH_TEX_BYTES: usize = 512 * 1024 * 1024;
+pub(crate) const MAX_SCENE_MESH_TEX_BYTES: usize = 512 * 1024 * 1024;
 
 fn validate_mesh_texture(
     tex: &tessel_core::MeshTexture,
@@ -107,7 +107,7 @@ fn validate_mesh_texture(
     Ok(())
 }
 
-fn validate_loaded_scene(scene: &mut SceneState) -> Result<(), IoError> {
+pub(crate) fn validate_loaded_scene(scene: &mut SceneState) -> Result<(), IoError> {
     if scene.pixel_canvases.len() > MAX_PIXEL_CANVASES {
         return Err(IoError::PayloadTooLarge(format!(
             "pixel canvas count {} exceeds limit {MAX_PIXEL_CANVASES}",
@@ -156,6 +156,22 @@ fn validate_loaded_scene(scene: &mut SceneState) -> Result<(), IoError> {
         .lighting
         .validated()
         .map_err(|e| IoError::InvalidFormat(format!("invalid lighting settings: {e}")))?;
+    scene.studio_render_config = scene
+        .studio_render_config
+        .validated()
+        .map_err(|e| IoError::InvalidFormat(format!("invalid studio_render_config: {e}")))?;
+    for (gp, entry) in &scene.render_refs {
+        if &entry.group_path != gp {
+            return Err(IoError::InvalidFormat(format!(
+                "render_ref key '{}' does not match entry group_path '{}'",
+                gp.as_str(),
+                entry.group_path.as_str()
+            )));
+        }
+        entry.validated().map_err(|e| {
+            IoError::InvalidFormat(format!("invalid render_ref entry '{}': {e}", gp.as_str()))
+        })?;
+    }
 
     if scene.scene_lights.len() > tessel_core::MAX_SCENE_LIGHT_NODES {
         return Err(IoError::PayloadTooLarge(format!(
