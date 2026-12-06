@@ -115,3 +115,13 @@
 - raw audit & no knl-view: 0
 - notes: Commit `0283199` — Phase MF5a (Bounded Pan & Bottom-Right Camera Helper Dock) pada `tessel-render` & `tessel-app`: `PanAxisLock` (`Free`, `Horizontal`, `Vertical`), `PanBounds` (adaptive scene AABB margin + fallback `[-150, +150]` m), `OrbitCamera::pan_bounded` (kalibrasi FOV/tinggi viewport 1:1 + delta spike clamp + AABB clamp), `ToolIcon::PanHorizontal`/`PanVertical`, serta dock kanan bawah `[Hand, Horizontal-Arrow, Vertical-Arrow, Rotate]` (`show_camera_helper_dock`, auto-shift di atas Rotate HUD, aktif di seluruh mode 3D). Seluruh verification gates lulus (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` 513/513 passed, `cargo tree -p tessel-core` headless invariant). Catatan: `knl-view sources sync` gagal terhubung karena AnchorDB lokal (`127.0.0.1:7448`) offline (`ECONNREFUSED`). Belum diaudit formal.
 - potensi: Shortcut keyboard cepat untuk toggle kunci sumbu pan (mis. `H`/`V` saat pan mode aktif), indikator visual kecil di sudut dock saat target mencapai batas `PanBounds`, serta sinkronisasi `knl-view sources sync` setelah AnchorDB kembali aktif.
+
+-------------
+- audit code: au-010
+- audit wave version: v5.9
+- audit plan ref: .knowledges/roadmap/post-v5-9-tesselstudio-modular-format-plan.md
+- phase/wave: MF5b / Wave 4 (tessel-app)
+- rules <root>/audit.md : 0
+- raw audit & no knl-view: 0
+- notes: Commit `15fd83d` — Phase MF5b (`B2`: Outliner Tree Cache & Virtual Scrolling) pada `crates/tessel-app/src/ui/inspector.rs`: `OutlinerRowCache` keyed by `(scene_uid, revision, collapsed_hash)` dengan `Arc<Vec<OutlinerRow>>` + FNV-1a `hash_collapsed_nodes`, `egui::ScrollArea::show_rows` virtual scrolling pada `show_outliner_section` dan `Rig Target Objects` di `show_character_rig_section` dengan cache `Arc<Vec<(NodeId, String, bool)>>` per `(scene_uid, revision)`. Seluruh verification gates lulus (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` 515/515 passed termasuk 2 unit test baru `mf5b_outliner_row_cache_invalidates_on_uid_revision_and_collapsed_hash` dan `mf5b_outliner_and_rig_targets_virtual_scroll_limits_visible_widgets`, `cargo tree -p tessel-core --depth 1` headless invariant terjaga); `knl-view sources sync` gagal koneksi karena AnchorDB `127.0.0.1:7448` offline (`ECONNREFUSED`). Belum diaudit formal.
+- potensi: Sinkronisasi `knl-view sources sync` setelah AnchorDB kembali aktif.
