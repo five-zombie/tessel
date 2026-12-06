@@ -1,0 +1,479 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head><meta charset="utf-8"/><meta content="width=device-width, initial-scale=1.0" name="viewport"/><meta content="web_dashboard" name="shell-type"/><link href="https://fonts.googleapis.com" rel="preconnect"/><link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/><link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&amp;family=Space+Grotesk:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/><link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/><style>@layer base{html,body{margin:0;padding:0;}body{overscroll-behavior:none;}main>:first-child{margin-top:0!important;}main>:last-child{margin-bottom:0!important;}}::-webkit-scrollbar{display:none;}</style><script src="https://cdn.tailwindcss.com"></script><script id="tailwind-config">tailwind.config={darkMode:"class",theme:{extend:{"colors":{"on-error":"#690005","surface-container-low":"#191c22","tertiary-fixed-dim":"#c3c6d3","on-primary-fixed-variant":"#6f3800","on-surface":"#e1e2eb","on-error-container":"#ffdad6","error-container":"#93000a","on-primary-fixed":"#2f1400","on-tertiary-fixed":"#171b25","surface-variant":"#32353b","tertiary-fixed":"#dfe2f0","on-secondary":"#2b303b","secondary":"#c2c6d3","on-tertiary-container":"#333741","on-primary":"#4e2600","on-secondary-container":"#b0b5c2","surface":"#101319","on-background":"#e1e2eb","background":"#101319","surface-container-lowest":"#0b0e14","inverse-surface":"#e1e2eb","error":"#ffb4ab","surface-dim":"#101319","on-secondary-fixed-variant":"#424752","on-tertiary-fixed-variant":"#434752","primary":"#ffb780","surface-container-highest":"#32353b","surface-bright":"#363940","tertiary":"#c3c6d3","inverse-on-surface":"#2d3037","outline":"#a28d7f","surface-container-high":"#272a30","outline-variant":"#544338","on-tertiary":"#2c303b","primary-container":"#e58a3c","primary-fixed-dim":"#ffb780","on-primary-container":"#582b00","on-surface-variant":"#dac2b2","surface-container":"#1d2026","secondary-container":"#424752","primary-fixed":"#ffdcc4","tertiary-container":"#9da0ad","inverse-primary":"#924c00","on-secondary-fixed":"#171c25","surface-tint":"#ffb780","secondary-fixed":"#dee2f0","secondary-fixed-dim":"#c2c6d3"},"borderRadius":{"DEFAULT":"0.125rem","lg":"0.25rem","xl":"0.5rem","full":"0.75rem"},"spacing":{"margin":"4px","space-xs":"2px","space-sm":"4px","gutter-panel":"2px","space-xl":"16px","space-lg":"12px","margin-dock":"0px","gutter":"1px","space-md":"8px"},"fontFamily":{"code-sm":["JetBrains Mono"],"label-sm":["Space Grotesk"],"body-sm":["Space Grotesk"],"telemetry-numeric":["JetBrains Mono"],"headline-sm":["Space Grotesk"],"headline-md":["Space Grotesk"],"code-md":["JetBrains Mono"],"label-md":["Space Grotesk"],"body-md":["Space Grotesk"],"headline-lg":["Space Grotesk"]},"fontSize":{"code-sm":["11px",{"lineHeight":"14px","fontWeight":"400"}],"label-sm":["11px",{"lineHeight":"14px","letterSpacing":"0.04em","fontWeight":"500"}],"body-sm":["12px",{"lineHeight":"16px","fontWeight":"400"}],"telemetry-numeric":["12px",{"lineHeight":"16px","fontWeight":"500"}],"headline-sm":["13px",{"lineHeight":"18px","fontWeight":"600"}],"headline-md":["15px",{"lineHeight":"20px","fontWeight":"600"}],"code-md":["12px",{"lineHeight":"16px","fontWeight":"400"}],"label-md":["12px",{"lineHeight":"16px","letterSpacing":"0.02em","fontWeight":"500"}],"body-md":["13px",{"lineHeight":"18px","fontWeight":"400"}],"headline-lg":["18px",{"lineHeight":"24px","fontWeight":"600"}]}}}}</script></head><body class="bg-surface font-body-sm text-body-sm text-on-surface antialiased select-none"><header class="fixed top-0 left-0 right-0 z-50 h-10 bg-surface-container border-b border-surface-container-high px-space-md flex items-center justify-between"><div class="flex items-center gap-space-lg"><div class="flex items-center gap-space-sm"><div class="w-5 h-5 bg-primary-container rounded flex items-center justify-center"><div class="w-2.5 h-2.5 bg-surface-container-lowest rotate-45"></div></div><span class="font-headline-sm text-headline-sm tracking-wider uppercase text-on-surface font-semibold">Tessel</span><span class="font-code-sm text-code-sm text-on-surface-variant bg-surface-container-high px-space-xs py-0 rounded">v0.9.4</span></div><div class="h-4 w-px bg-surface-container-high"></div><nav class="flex items-center gap-space-xs font-label-sm text-label-sm" data-active-classes="text-on-surface bg-surface-container-high"><a class="px-space-sm py-space-xs text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high rounded transition-colors" data-path="studio-viewport" href="#">File</a><a class="px-space-sm py-space-xs text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high rounded transition-colors" data-path="studio-viewport" href="#">Edit</a><a class="px-space-sm py-space-xs text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high rounded transition-colors" data-path="studio-viewport" href="#">View</a><a class="px-space-sm py-space-xs text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high rounded transition-colors" data-path="studio-viewport" href="#">Tools</a></nav></div><div class="flex items-center gap-space-md"><div class="flex items-center bg-surface-container-lowest p-space-xs rounded border border-surface-container-high"><nav class="flex items-center font-label-sm text-label-sm" data-active-classes="bg-surface-container-high text-on-surface"><a class="px-space-md py-space-xs rounded text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors" data-path="pixel-workspace" href="#">Pixel</a><a aria-current="page" class="px-space-md py-space-xs rounded transition-colors bg-surface-container-high text-on-surface" data-path="voxel-workspace" href="#">Voxel</a><a class="px-space-md py-space-xs rounded text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors" data-path="low-poly-workspace" href="#">Low-Poly</a><a class="px-space-md py-space-xs rounded text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors" data-path="character-rig-workspace" href="#">Character</a></nav></div><div class="flex items-center bg-surface-container-low border border-surface-container-high rounded"><button class="w-6 h-6 flex items-center justify-center text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors" title="Undo (Ctrl+Z)" type="button"><span class="material-symbols-outlined text-[15px]">undo</span></button><div class="h-3 w-px bg-surface-container-high"></div><button class="w-6 h-6 flex items-center justify-center text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors" title="Redo (Ctrl+Y)" type="button"><span class="material-symbols-outlined text-[15px]">redo</span></button></div></div><div class="flex items-center gap-space-md"><button class="flex items-center gap-space-sm px-space-md h-6 bg-surface-container-lowest border border-surface-container-high rounded text-on-surface-variant hover:text-on-surface hover:border-outline transition-colors" type="button"><span class="material-symbols-outlined text-[14px]">terminal</span><span class="font-code-sm text-code-sm">Cmd+K</span></button><div class="flex items-center gap-space-xs px-space-sm h-6 bg-surface-container-low border border-surface-container-high rounded"><div class="w-2 h-2 rounded-full bg-[#4EAA7A]"></div><span class="font-code-sm text-code-sm text-on-surface-variant">MCP: ONLINE</span></div><button class="flex items-center gap-space-xs px-space-md h-6 bg-primary-container text-on-primary font-label-sm text-label-sm font-semibold rounded hover:brightness-110 active:brightness-95 transition-all" type="button"><span class="material-symbols-outlined text-[14px]">download</span><span>Export .glb</span></button><div class="w-8 h-8 rounded-full bg-primary flex items-center justify-center"><span class="material-symbols-outlined text-on-primary text-[18px]">person</span></div></div></header><aside class="fixed left-0 top-10 bottom-6 w-12 bg-surface-container border-r border-surface-container-high z-40 flex flex-col items-center py-space-sm gap-space-xs justify-between"><div class="flex flex-col items-center gap-space-xs w-full"><button class="w-8 h-8 flex items-center justify-center rounded bg-surface-container-high text-on-surface" title="Select / Transform (V)" type="button"><span class="material-symbols-outlined text-[18px]">near_me</span></button><button class="w-8 h-8 flex items-center justify-center rounded text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high transition-colors" title="Extrude Faces (E)" type="button"><span class="material-symbols-outlined text-[18px]">view_in_ar</span></button><button class="w-8 h-8 flex items-center justify-center rounded text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high transition-colors" title="Subdivide Voxel (B)" type="button"><span class="material-symbols-outlined text-[18px]">grid_view</span></button><button class="w-8 h-8 flex items-center justify-center rounded text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high transition-colors" title="Knife / Slice (K)" type="button"><span class="material-symbols-outlined text-[18px]">carpenter</span></button><button class="w-8 h-8 flex items-center justify-center rounded text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high transition-colors" title="Paint / Vertex Color (P)" type="button"><span class="material-symbols-outlined text-[18px]">brush</span></button><button class="w-8 h-8 flex items-center justify-center rounded text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high transition-colors" title="Measure &amp; Calibrate (M)" type="button"><span class="material-symbols-outlined text-[18px]">straighten</span></button></div><div class="flex flex-col items-center gap-space-xs w-full"><button class="w-8 h-8 flex items-center justify-center rounded text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high transition-colors" title="Viewport Camera Orbit" type="button"><span class="material-symbols-outlined text-[18px]">videocam</span></button><button class="w-8 h-8 flex items-center justify-center rounded text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high transition-colors" title="Engine Performance &amp; Shader Diagnostics" type="button"><span class="material-symbols-outlined text-[18px]">tune</span></button></div></aside><div class="pl-12"><main class="relative pt-10 pb-6 w-full bg-surface-container-lowest min-h-screen"><div class="flex flex-col w-full h-[calc(100vh-64px)] overflow-hidden select-none bg-surface-container-lowest text-on-surface font-body-sm text-body-sm">
+<!-- Top Secondary Workspace Control Bar -->
+<div class="flex items-center justify-between h-7 bg-surface-container px-space-md border-b border-surface-container-high z-10 shrink-0">
+<div class="flex items-center gap-space-lg">
+<div class="flex items-center gap-space-xs font-code-sm text-code-sm">
+<span class="text-on-surface-variant">SCENE:</span>
+<span class="text-on-surface font-medium">MECH_UNIT_09_RIGID.vox</span>
+<span class="text-primary-container font-telemetry-numeric text-telemetry-numeric ml-1">[MODIFIED]</span>
+</div>
+<div class="h-3 w-px bg-surface-container-high"></div>
+<div class="flex items-center gap-space-sm font-label-sm text-label-sm">
+<span class="text-on-surface-variant">LOD:</span>
+<span class="bg-surface-container-lowest px-1.5 py-0.5 rounded text-primary-container font-telemetry-numeric text-telemetry-numeric">0 (RAW)</span>
+<span class="text-on-surface-variant ml-2">CHUNKS:</span>
+<span class="text-on-surface font-telemetry-numeric text-telemetry-numeric">8/8 LOADED</span>
+</div>
+</div>
+<div class="flex items-center gap-space-md">
+<!-- Quick Viewport Shading Modes -->
+<div class="flex items-center bg-surface-container-lowest p-space-xs rounded">
+<button class="px-2 py-0.5 font-code-sm text-code-sm rounded bg-surface-container-high text-on-surface" id="btn-persp">ORTHO</button>
+<button class="px-2 py-0.5 font-code-sm text-code-sm rounded text-on-surface-variant hover:text-on-surface transition-colors flex items-center gap-1" id="btn-wireframe">
+<span class="material-symbols-outlined text-[13px]">grid_4x4</span>
+<span>WIRE</span>
+</button>
+<button class="px-2 py-0.5 font-code-sm text-code-sm rounded text-primary-container bg-surface-container flex items-center gap-1" id="btn-ao">
+<span class="w-1.5 h-1.5 rounded-full bg-primary-container"></span>
+<span>SSAO</span>
+</button>
+</div>
+<div class="h-3 w-px bg-surface-container-high"></div>
+<div class="flex items-center gap-space-xs font-code-sm text-code-sm text-on-surface-variant">
+<span>CAM:</span>
+<span class="font-telemetry-numeric text-telemetry-numeric text-on-surface">ISO [45.0°, 35.26°]</span>
+</div>
+</div>
+</div>
+<!-- Main Docking Body Splitter Area -->
+<div class="flex flex-1 w-full h-[calc(100%-52px)] overflow-hidden relative">
+<!-- 1. LEFT TOOLBAR (48px Rigid Palette) -->
+<aside class="w-12 bg-surface-container border-r border-surface-container-high flex flex-col items-center py-space-sm justify-between shrink-0 z-20">
+<div class="flex flex-col items-center gap-space-xs w-full">
+<!-- Voxel Pen (Active #E58A3C) -->
+<button class="w-9 h-8 flex items-center justify-center rounded bg-surface-container-high relative group" title="Voxel Pen (B)">
+<div class="absolute left-0 top-1 bottom-1 w-0.5 bg-primary-container rounded-r"></div>
+<span class="material-symbols-outlined text-[18px] text-primary-container">brush</span>
+<span class="absolute left-12 px-2 py-1 bg-surface-container-low border border-surface-container-high text-on-surface font-code-sm text-code-sm whitespace-nowrap hidden group-hover:block z-50 shadow-md">Voxel Pen [B]</span>
+</button>
+<!-- Box Extrude -->
+<button class="w-9 h-8 flex items-center justify-center rounded text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high transition-colors group relative" title="Box Extrude (E)">
+<span class="material-symbols-outlined text-[18px]">select_all</span>
+<span class="absolute left-12 px-2 py-1 bg-surface-container-low border border-surface-container-high text-on-surface font-code-sm text-code-sm whitespace-nowrap hidden group-hover:block z-50 shadow-md">Box Extrude [E]</span>
+</button>
+<!-- Voxel Eraser -->
+<button class="w-9 h-8 flex items-center justify-center rounded text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high transition-colors group relative" title="Voxel Eraser (X)">
+<span class="material-symbols-outlined text-[18px]">ink_eraser</span>
+<span class="absolute left-12 px-2 py-1 bg-surface-container-low border border-surface-container-high text-on-surface font-code-sm text-code-sm whitespace-nowrap hidden group-hover:block z-50 shadow-md">Eraser [X]</span>
+</button>
+<!-- Color Sampler / Picker -->
+<button class="w-9 h-8 flex items-center justify-center rounded text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high transition-colors group relative" title="Color Sampler (I)">
+<span class="material-symbols-outlined text-[18px]">colorize</span>
+<span class="absolute left-12 px-2 py-1 bg-surface-container-low border border-surface-container-high text-on-surface font-code-sm text-code-sm whitespace-nowrap hidden group-hover:block z-50 shadow-md">Color Sampler [I]</span>
+</button>
+<div class="w-6 h-px bg-surface-container-high my-space-xs"></div>
+<!-- Symmetry Quick Strip -->
+<div class="flex flex-col gap-1 w-8 items-center bg-surface-container-lowest py-1 rounded border border-surface-container-high">
+<span class="font-code-sm text-[9px] text-on-surface-variant leading-none">SYM</span>
+<button class="w-6 h-4 flex items-center justify-center rounded bg-primary-container text-on-primary font-code-sm text-[10px] font-bold" title="Symmetry X: ACTIVE">X</button>
+<button class="w-6 h-4 flex items-center justify-center rounded text-on-surface-variant hover:text-on-surface font-code-sm text-[10px]" title="Symmetry Y: OFF">Y</button>
+<button class="w-6 h-4 flex items-center justify-center rounded text-on-surface-variant hover:text-on-surface font-code-sm text-[10px]" title="Symmetry Z: OFF">Z</button>
+</div>
+<div class="w-6 h-px bg-surface-container-high my-space-xs"></div>
+<!-- Grid Snapping Step -->
+<div class="flex flex-col gap-1 w-8 items-center bg-surface-container-lowest py-1 rounded border border-surface-container-high">
+<span class="font-code-sm text-[9px] text-on-surface-variant leading-none">SNAP</span>
+<button class="w-6 h-4 flex items-center justify-center rounded bg-surface-container-high text-on-surface font-code-sm text-[9px]" title="Grid Snap: 1 Unit">1u</button>
+<button class="w-6 h-4 flex items-center justify-center rounded text-on-surface-variant hover:text-on-surface font-code-sm text-[9px]" title="Grid Snap: 2 Units">2u</button>
+<button class="w-6 h-4 flex items-center justify-center rounded text-on-surface-variant hover:text-on-surface font-code-sm text-[9px]" title="Grid Snap: 4 Units">4u</button>
+</div>
+</div>
+<!-- Left Bottom Palettes -->
+<div class="flex flex-col items-center gap-space-xs">
+<div class="w-6 h-6 rounded bg-primary-container flex items-center justify-center border border-on-surface-variant shadow-inner" title="Active Voxel Palette Color: #E58A3C">
+<div class="w-2.5 h-2.5 bg-[#272A30] rounded-xs"></div>
+</div>
+<div class="w-6 h-6 rounded bg-[#424752] flex items-center justify-center border border-surface-container-high" title="Secondary Color: #424752"></div>
+</div>
+</aside>
+<!-- 2. CENTER VIEWPORT (>70% Area, #111317 Pure Charcoal Base) -->
+<main class="flex-1 bg-[#111317] relative overflow-hidden flex flex-col justify-between">
+<!-- wgpu 3D Grid & Voxel Robot Mech Canvas Simulation -->
+<div class="absolute inset-0 pointer-events-none flex items-center justify-center">
+<!-- Isometric Precision Grid Layer -->
+<svg class="absolute inset-0 w-full h-full opacity-40" xmlns="http://www.w3.org/2000/svg">
+<defs>
+<pattern height="23.094" id="iso-grid" patterntransform="scale(1.2)" patternunits="userSpaceOnUse" width="40">
+<path d="M 40 0 L 20 11.547 L 0 0 M 0 23.094 L 20 11.547 L 40 23.094" fill="none" stroke="#272C36" stroke-width="0.75"></path>
+</pattern>
+<lineargradient id="grid-fade" x1="0%" x2="0%" y1="0%" y2="100%">
+<stop offset="0%" stop-color="#111317" stop-opacity="0.2"></stop>
+<stop offset="50%" stop-color="#111317" stop-opacity="1"></stop>
+<stop offset="100%" stop-color="#111317" stop-opacity="0.3"></stop>
+</lineargradient>
+</defs>
+<rect fill="url(#iso-grid)" height="100%" width="100%"></rect>
+<!-- Symmetrical Central Axis Plane -->
+<line opacity="0.45" stroke="#E58A3C" stroke-dasharray="4 4" stroke-width="0.75" x1="50%" x2="50%" y1="10%" y2="90%"></line>
+</svg>
+<!-- Complex Industrial Voxel Mech Chassis Rendering (SVG Vectorized 3D Isometry) -->
+<svg class="w-[520px] h-[520px] relative z-0 transition-transform duration-300 hover:scale-[1.01]" fill="none" viewbox="0 0 400 400" xmlns="http://www.w3.org/2000/svg">
+<!-- Mech Pedestal / Floor Shadow -->
+<polygon fill="#0B0E14" opacity="0.8" points="200,340 310,280 200,225 90,280"></polygon>
+<polygon fill="#181B21" points="200,330 290,280 200,235 110,280" stroke="#272C36" stroke-width="0.8"></polygon>
+<!-- Lower Chassis Base Leg Right -->
+<polygon fill="#2B303B" points="240,250 270,232 270,265 240,282" stroke="#1D2026" stroke-width="0.6"></polygon>
+<polygon fill="#424752" points="240,250 270,232 250,220 220,238" stroke="#1D2026" stroke-width="0.6"></polygon>
+<polygon fill="#32353B" points="220,238 240,250 240,282 220,270" stroke="#1D2026" stroke-width="0.6"></polygon>
+<!-- Lower Chassis Base Leg Left (Symmetric) -->
+<polygon fill="#1D2026" points="160,250 130,232 130,265 160,282" stroke="#272C36" stroke-width="0.6"></polygon>
+<polygon fill="#32353B" points="160,250 130,232 150,220 180,238" stroke="#272C36" stroke-width="0.6"></polygon>
+<polygon fill="#222630" points="180,238 160,250 160,282 180,270" stroke="#272C36" stroke-width="0.6"></polygon>
+<!-- Central Pelvis Block -->
+<polygon fill="#1D2026" points="175,225 225,225 225,245 175,245" stroke="#272C36" stroke-width="0.75"></polygon>
+<polygon fill="#363940" points="200,210 235,228 200,246 165,228" stroke="#272C36" stroke-width="0.75"></polygon>
+<!-- Torso_Core (Currently SELECTED - Highlit with Amber #E58A3C & Sharp Facets) -->
+<g id="viewport-selected-torso">
+<!-- Voxelized Bounding Wireframe Overlay -->
+<polygon fill="#32353B" fill-opacity="0.85" points="200,120 270,160 200,200 130,160" stroke="#E58A3C" stroke-width="1.2"></polygon>
+<polygon fill="#1D2026" points="200,200 270,160 270,215 200,255" stroke="#E58A3C" stroke-width="1.2"></polygon>
+<polygon fill="#272A30" points="130,160 200,200 200,255 130,215" stroke="#E58A3C" stroke-width="1.2"></polygon>
+<!-- Voxel Brick Texture Details on Active Torso -->
+<polygon fill="#E58A3C" points="175,175 200,190 200,210 175,195" stroke="#582B00" stroke-width="0.75"></polygon>
+<polygon fill="#CB7628" points="200,190 225,175 225,195 200,210" stroke="#582B00" stroke-width="0.75"></polygon>
+<polygon fill="#FFB780" points="175,150 200,165 185,175 160,160" stroke="#582B00" stroke-width="0.5"></polygon>
+<polygon fill="#E58A3C" points="200,165 225,150 240,160 215,175" stroke="#582B00" stroke-width="0.5"></polygon>
+<!-- Direct Thruster Exhaust Vent Aperture -->
+<polygon fill="#0B0E14" points="190,140 210,140 210,150 190,150" stroke="#E58A3C" stroke-dasharray="2 1" stroke-width="0.8"></polygon>
+</g>
+<!-- Head Sensor Module -->
+<polygon fill="#424752" points="200,90 225,105 200,120 175,105" stroke="#272C36" stroke-width="0.75"></polygon>
+<polygon fill="#272A30" points="225,105 225,125 200,140 200,120" stroke="#272C36" stroke-width="0.75"></polygon>
+<polygon fill="#1D2026" points="175,105 200,120 200,140 175,125" stroke="#272C36" stroke-width="0.75"></polygon>
+<!-- Sensor Eye Optics -->
+<rect fill="#E58A3C" height="4" width="12" x="194" y="114"></rect>
+<!-- Left Shoulder & Arm Module -->
+<polygon fill="#424752" points="130,155 105,140 85,152 110,167" stroke="#272C36" stroke-width="0.7"></polygon>
+<polygon fill="#2B303B" points="110,167 85,152 85,195 110,210" stroke="#272C36" stroke-width="0.7"></polygon>
+<polygon fill="#191C22" points="110,167 110,210 130,195 130,155" stroke="#272C36" stroke-width="0.7"></polygon>
+<!-- Heavy Cannon Forearm -->
+<polygon fill="#1D2026" points="85,195 70,205 70,240 85,230" stroke="#272C36" stroke-width="0.75"></polygon>
+<polygon fill="#32353B" points="85,195 110,210 95,220 70,205" stroke="#272C36" stroke-width="0.75"></polygon>
+<!-- Right Arm Missile Pod Subassembly -->
+<polygon fill="#424752" points="270,155 295,140 315,152 290,167" stroke="#272C36" stroke-width="0.7"></polygon>
+<polygon fill="#32353B" points="290,167 315,152 315,195 290,210" stroke="#272C36" stroke-width="0.7"></polygon>
+<polygon fill="#2B303B" points="270,155 290,167 290,210 270,195" stroke="#272C36" stroke-width="0.7"></polygon>
+<!-- Pod Missile Silo Cells -->
+<rect fill="#0B0E14" height="4" stroke="#E58A3C" stroke-width="0.5" width="4" x="295" y="165"></rect>
+<rect fill="#0B0E14" height="4" stroke="#E58A3C" stroke-width="0.5" width="4" x="303" y="170"></rect>
+<rect fill="#0B0E14" height="4" stroke="#E58A3C" stroke-width="0.5" width="4" x="295" y="177"></rect>
+<rect fill="#0B0E14" height="4" stroke="#E58A3C" stroke-width="0.5" width="4" x="303" y="182"></rect>
+</svg>
+<!-- Dynamic 3D Cursor Highlight Reticle in Grid Space -->
+<div class="absolute w-8 h-8 border border-primary-container border-dashed pointer-events-none transform -rotate-45" style="top: calc(50% + 22px); left: calc(50% - 16px);">
+<div class="w-1.5 h-1.5 bg-primary-container absolute -top-0.5 -left-0.5"></div>
+<div class="w-1.5 h-1.5 bg-primary-container absolute -bottom-0.5 -right-0.5"></div>
+</div>
+</div>
+<!-- Viewport Top-Left Context Badge -->
+<div class="p-space-md z-10 flex flex-col gap-1 items-start">
+<div class="bg-surface-container-low/90 border border-surface-container-high px-2 py-1 rounded flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-primary-container animate-pulse"></span>
+<span class="font-code-sm text-code-sm text-on-surface">VOXEL_EDIT_MODE</span>
+<span class="text-surface-container-high font-code-sm">|</span>
+<span class="font-code-sm text-code-sm text-on-surface-variant">ACTIVE LAYER: Torso_Core</span>
+</div>
+</div>
+<!-- Viewport Top-Right Camera / Display Overlays -->
+<div class="absolute top-space-md right-space-md z-10 flex flex-col items-end gap-1.5">
+<!-- Floating Mini Telemetry HUD -->
+<div class="bg-surface-container-lowest/90 border border-surface-container-high px-space-md py-1.5 rounded flex flex-col gap-1 w-64 shadow-md">
+<div class="flex items-center justify-between font-code-sm text-code-sm text-on-surface-variant">
+<span>VOXEL COUNT</span>
+<span class="text-on-surface font-telemetry-numeric text-telemetry-numeric">14,280</span>
+</div>
+<div class="flex items-center justify-between font-code-sm text-code-sm text-on-surface-variant">
+<span>MESH TRIANGLES</span>
+<span class="text-on-surface font-telemetry-numeric text-telemetry-numeric">28,560</span>
+</div>
+<div class="h-px bg-surface-container-high my-0.5"></div>
+<div class="flex items-center justify-between font-code-sm text-code-sm text-on-surface-variant">
+<span>CURSOR POS</span>
+<span class="text-primary-container font-telemetry-numeric text-telemetry-numeric">[X: 16, Y: 24, Z: 8]</span>
+</div>
+<div class="flex items-center justify-between font-code-sm text-code-sm text-on-surface-variant">
+<span>VOXEL BOUNDS</span>
+<span class="text-on-surface font-telemetry-numeric text-telemetry-numeric">32 × 48 × 28 u</span>
+</div>
+</div>
+</div>
+<!-- Bottom-Left: 3D Isometric XYZ Orientation Gizmo -->
+<div class="p-space-md z-10 flex items-end justify-between w-full pointer-events-none">
+<div class="flex items-center gap-3 bg-surface-container-lowest/85 border border-surface-container-high p-2 rounded pointer-events-auto">
+<!-- Real 3D Axis Compass -->
+<div class="w-12 h-12 relative flex items-center justify-center">
+<svg class="w-full h-full" viewbox="0 0 50 50">
+<!-- Center Pivot -->
+<circle cx="25" cy="25" fill="#C2C6D3" r="2.5"></circle>
+<!-- X Axis (Red) -->
+<line stroke="#D64A4A" stroke-linecap="round" stroke-width="2" x1="25" x2="45" y1="25" y2="35"></line>
+<text fill="#D64A4A" font-family="JetBrains Mono" font-size="9" font-weight="bold" x="44" y="44">X</text>
+<!-- Y Axis (Green / Height) -->
+<line stroke="#4EAA7A" stroke-linecap="round" stroke-width="2" x1="25" x2="25" y1="25" y2="4"></line>
+<text fill="#4EAA7A" font-family="JetBrains Mono" font-size="9" font-weight="bold" x="28" y="8">Y</text>
+<!-- Z Axis (Blue) -->
+<line stroke="#3D82D6" stroke-linecap="round" stroke-width="2" x1="25" x2="6" y1="25" y2="35"></line>
+<text fill="#3D82D6" font-family="JetBrains Mono" font-size="9" font-weight="bold" x="0" y="44">Z</text>
+</svg>
+</div>
+<div class="flex flex-col font-code-sm text-[10px] leading-tight text-on-surface-variant">
+<span class="text-on-surface font-semibold">VIEW: PERSPECTIVE ISO</span>
+<span>FOA: 45° | PITCH: -30°</span>
+<span class="text-primary-container">GRID STEP: 1.000m</span>
+</div>
+</div>
+<!-- Viewport Floating Quick Action Bar -->
+<div class="flex items-center gap-1 bg-surface-container-low border border-surface-container-high p-1 rounded pointer-events-auto shadow">
+<button class="px-2 py-1 bg-surface-container-high hover:bg-surface-container text-on-surface font-label-sm text-label-sm rounded flex items-center gap-1">
+<span class="material-symbols-outlined text-[14px]">center_focus_strong</span>
+<span>Focus (F)</span>
+</button>
+<button class="px-2 py-1 bg-surface-container-high hover:bg-surface-container text-on-surface font-label-sm text-label-sm rounded flex items-center gap-1">
+<span class="material-symbols-outlined text-[14px]">photo_camera</span>
+<span>Snapshot</span>
+</button>
+<button class="px-2 py-1 bg-surface-container-high hover:bg-surface-container text-on-surface font-label-sm text-label-sm rounded flex items-center gap-1">
+<span class="material-symbols-outlined text-[14px]">restart_alt</span>
+<span>Reset Cam</span>
+</button>
+</div>
+</div>
+</main>
+<!-- 3. RIGHT INSPECTOR (260px Fixed Sidebar) -->
+<aside class="w-[280px] bg-surface-container border-l border-surface-container-high flex flex-col shrink-0 z-20 overflow-y-auto">
+<!-- Tab Header Strip: [Outliner] | [Palette] | [Direct AI] -->
+<div class="flex items-center bg-surface-container-lowest border-b border-surface-container-high h-7 shrink-0">
+<button class="flex-1 h-full font-label-sm text-label-sm bg-surface-container text-on-surface border-t-2 border-primary-container flex items-center justify-center font-medium" id="tab-outliner">
+          Outliner
+        </button>
+<button class="flex-1 h-full font-label-sm text-label-sm text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low flex items-center justify-center transition-colors" id="tab-palette">
+          Palette
+        </button>
+<button class="flex-1 h-full font-label-sm text-label-sm text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low flex items-center justify-center transition-colors gap-1" id="tab-ai">
+<span class="material-symbols-outlined text-[12px] text-primary-container">bolt</span>
+<span>Direct AI</span>
+</button>
+</div>
+<!-- Outliner Hierarchy Tree Section -->
+<div class="flex flex-col border-b border-surface-container-high">
+<div class="px-space-md py-1 bg-surface-container-low flex items-center justify-between">
+<span class="font-code-sm text-code-sm text-on-surface-variant uppercase tracking-wider font-semibold">Scene Graph (4 Chunks)</span>
+<div class="flex items-center gap-1">
+<button class="text-on-surface-variant hover:text-on-surface"><span class="material-symbols-outlined text-[14px]">add_box</span></button>
+<button class="text-on-surface-variant hover:text-on-surface"><span class="material-symbols-outlined text-[14px]">filter_list</span></button>
+</div>
+</div>
+<!-- Hierarchical Tree Nodes -->
+<div class="flex flex-col py-1 font-body-sm text-body-sm">
+<!-- Root Model Item -->
+<div class="flex items-center justify-between px-2 h-6 hover:bg-surface-container-high text-on-surface-variant group">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[13px] text-on-surface-variant">expand_more</span>
+<span class="material-symbols-outlined text-[14px]">folder</span>
+<span class="font-medium text-on-surface">Root_Model</span>
+</div>
+<span class="font-telemetry-numeric text-code-sm text-on-surface-variant">14.2k</span>
+</div>
+<!-- Child 1: Chassis_Base (Visible, Locked) -->
+<div class="flex items-center justify-between pl-6 pr-2 h-6 hover:bg-surface-container-high text-on-surface-variant group">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[13px] text-on-surface cursor-pointer">visibility</span>
+<span class="material-symbols-outlined text-[13px] text-on-surface-variant cursor-pointer">lock</span>
+<span class="text-on-surface-variant">Chassis_Base</span>
+</div>
+<span class="font-telemetry-numeric text-code-sm text-on-surface-variant">4,120</span>
+</div>
+<!-- Child 2: Torso_Core (SELECTED - Amber Accent Border & Highlight) -->
+<div class="flex items-center justify-between pl-6 pr-2 h-6 bg-surface-container-high border-l-2 border-primary-container text-on-surface font-medium group">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[13px] text-primary-container cursor-pointer">visibility</span>
+<span class="material-symbols-outlined text-[13px] text-on-surface-variant cursor-pointer">lock_open</span>
+<span class="text-on-surface font-semibold">Torso_Core</span>
+</div>
+<span class="font-telemetry-numeric text-code-sm text-primary-container font-semibold">6,240</span>
+</div>
+<!-- Child 3: Arm_Left_Joint -->
+<div class="flex items-center justify-between pl-6 pr-2 h-6 hover:bg-surface-container-high text-on-surface-variant group">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[13px] text-on-surface cursor-pointer">visibility</span>
+<span class="material-symbols-outlined text-[13px] text-on-surface-variant cursor-pointer">lock_open</span>
+<span class="text-on-surface-variant">Arm_Left_Joint</span>
+</div>
+<span class="font-telemetry-numeric text-code-sm text-on-surface-variant">2,110</span>
+</div>
+<!-- Child 4: Head_Sensor -->
+<div class="flex items-center justify-between pl-6 pr-2 h-6 hover:bg-surface-container-high text-on-surface-variant group">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[13px] text-on-surface cursor-pointer">visibility</span>
+<span class="material-symbols-outlined text-[13px] text-on-surface-variant cursor-pointer">lock_open</span>
+<span class="text-on-surface-variant">Head_Sensor</span>
+</div>
+<span class="font-telemetry-numeric text-code-sm text-on-surface-variant">1,810</span>
+</div>
+</div>
+</div>
+<!-- Transform & Properties Section -->
+<div class="flex flex-col border-b border-surface-container-high p-space-md gap-space-sm">
+<div class="flex items-center justify-between">
+<span class="font-headline-sm text-headline-sm text-on-surface">Transform &amp; Volume</span>
+<span class="font-code-sm text-code-sm text-primary-container">CHUNK #2</span>
+</div>
+<!-- Numeric Tabular Sliders [X: 0.00, Y: 12.50, Z: -4.00] -->
+<div class="flex flex-col gap-1.5 mt-1 font-code-sm text-code-sm">
+<!-- X Coord Field -->
+<div class="flex items-center bg-surface-container-lowest border border-surface-container-high rounded h-6 px-1">
+<span class="w-4 text-center font-bold text-[#D64A4A]">X</span>
+<input class="w-full bg-transparent text-right font-telemetry-numeric text-telemetry-numeric text-on-surface focus:outline-none" type="text" value="0.00"/>
+<span class="text-on-surface-variant text-[10px] ml-1">m</span>
+</div>
+<!-- Y Coord Field -->
+<div class="flex items-center bg-surface-container-lowest border border-surface-container-high rounded h-6 px-1">
+<span class="w-4 text-center font-bold text-[#4EAA7A]">Y</span>
+<input class="w-full bg-transparent text-right font-telemetry-numeric text-telemetry-numeric text-on-surface focus:outline-none" type="text" value="12.50"/>
+<span class="text-on-surface-variant text-[10px] ml-1">m</span>
+</div>
+<!-- Z Coord Field -->
+<div class="flex items-center bg-surface-container-lowest border border-surface-container-high rounded h-6 px-1">
+<span class="w-4 text-center font-bold text-[#3D82D6]">Z</span>
+<input class="w-full bg-transparent text-right font-telemetry-numeric text-telemetry-numeric text-on-surface focus:outline-none" type="text" value="-4.00"/>
+<span class="text-on-surface-variant text-[10px] ml-1">m</span>
+</div>
+</div>
+<!-- Resolution & Bounding Metadata -->
+<div class="mt-2 flex items-center justify-between font-code-sm text-code-sm">
+<span class="text-on-surface-variant">Grid Resolution:</span>
+<span class="font-telemetry-numeric text-telemetry-numeric text-on-surface bg-surface-container-low px-1.5 py-0.5 rounded border border-surface-container-high">64 × 64 × 64</span>
+</div>
+<!-- Color Swatch Active Row -->
+<div class="mt-1 flex flex-col gap-1">
+<span class="font-label-sm text-label-sm text-on-surface-variant">Active Material Color Swatches</span>
+<div class="flex items-center gap-1.5">
+<button class="w-6 h-6 rounded bg-primary-container border-2 border-on-surface" title="#E58A3C (Amber Accent Active)"></button>
+<button class="w-6 h-6 rounded bg-[#2B303B] border border-surface-container-high" title="#2B303B (Slate Dark)"></button>
+<button class="w-6 h-6 rounded bg-[#424752] border border-surface-container-high" title="#424752 (Slate Mid)"></button>
+<button class="w-6 h-6 rounded bg-[#C2C6D3] border border-surface-container-high" title="#C2C6D3 (Secondary Highlight)"></button>
+<button class="w-6 h-6 rounded bg-[#0B0E14] border border-surface-container-high" title="#0B0E14 (Deep Void)"></button>
+<button class="w-6 h-6 rounded bg-[#D64A4A] border border-surface-container-high" title="#D64A4A (Danger / Optics)"></button>
+</div>
+</div>
+</div>
+<!-- Direct AI Quick-Runner (MCP Connected) -->
+<div class="flex flex-col p-space-md gap-2 bg-surface-container-low">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-[#4EAA7A]"></span>
+<span class="font-headline-sm text-headline-sm text-on-surface">Direct AI Runner</span>
+</div>
+<span class="font-code-sm text-[10px] text-on-surface-variant bg-surface-container px-1 rounded border border-surface-container-high">MCP-LOCAL</span>
+</div>
+<div class="flex flex-col gap-1 font-code-sm text-[10px] text-on-surface-variant">
+<div class="flex items-center justify-between">
+<span>Model: mistral-rs / llama.cpp</span>
+<span class="text-[#4EAA7A] font-semibold">CONNECTED</span>
+</div>
+</div>
+<!-- Prompt Textarea Input -->
+<div class="flex flex-col gap-1">
+<label class="font-label-sm text-label-sm text-on-surface-variant">Instruction Prompt:</label>
+<textarea class="w-full bg-surface-container-lowest border border-surface-container-high rounded p-1.5 font-code-sm text-code-sm text-on-surface focus:border-primary-container focus:outline-none resize-none" placeholder="Deskripsikan voxel geometry..." rows="2">Extrude back thruster intake vent</textarea>
+</div>
+<!-- Parameter Strength Slider -->
+<div class="flex flex-col gap-1 font-code-sm text-code-sm">
+<div class="flex justify-between text-on-surface-variant">
+<span>Mesh Rigidity Strength:</span>
+<span class="text-primary-container font-telemetry-numeric text-telemetry-numeric">0.82</span>
+</div>
+<div class="w-full bg-surface-container-lowest h-2 rounded overflow-hidden relative border border-surface-container-high">
+<div class="bg-primary-container h-full w-[82%]"></div>
+</div>
+</div>
+<!-- Commit Execution Button -->
+<button class="w-full h-7 mt-1 bg-primary-container hover:bg-[#F09A52] active:bg-[#CB7628] text-on-primary font-headline-sm text-headline-sm font-semibold rounded flex items-center justify-center gap-1.5 transition-colors" type="button">
+<span class="material-symbols-outlined text-[15px]">auto_fix_high</span>
+<span>Generate Geometry</span>
+</button>
+</div>
+</aside>
+</div>
+<!-- 4. BOTTOM TIMELINE (Folded / Collapsible State) -->
+<div class="h-6 bg-surface-container border-t border-surface-container-high px-space-md flex items-center justify-between shrink-0 z-30 cursor-pointer hover:bg-surface-container-high transition-colors">
+<div class="flex items-center gap-space-md font-code-sm text-code-sm text-on-surface-variant">
+<div class="flex items-center gap-1 text-on-surface">
+<span class="material-symbols-outlined text-[14px]">movie</span>
+<span class="font-medium">Timeline [Collapsed - Press Space to expand]</span>
+</div>
+<div class="h-3 w-px bg-surface-container-high"></div>
+<span>FRAME: <span class="text-on-surface font-telemetry-numeric text-telemetry-numeric">001 / 120</span></span>
+<div class="h-3 w-px bg-surface-container-high"></div>
+<span>FPS: <span class="text-on-surface font-telemetry-numeric text-telemetry-numeric">24.0 (NATIVE)</span></span>
+</div>
+<div class="flex items-center gap-space-sm font-code-sm text-code-sm text-on-surface-variant">
+<span class="material-symbols-outlined text-[14px]">unfold_more</span>
+</div>
+</div>
+<!-- 5. STATUS BAR (Strict Telemetry, 24px Height) -->
+<div class="h-6 bg-surface-container-lowest border-t border-surface-container-high px-space-md flex items-center justify-between text-on-surface-variant font-code-sm text-code-sm shrink-0 z-30">
+<div class="flex items-center gap-space-md">
+<div class="flex items-center gap-1 text-on-surface">
+<span class="w-1.5 h-1.5 rounded-full bg-primary-container"></span>
+<span>Tool: Voxel Pen (B)</span>
+</div>
+<span class="text-surface-container-high">|</span>
+<span>Snap: <span class="text-on-surface font-telemetry-numeric text-telemetry-numeric">1.00u</span></span>
+<span class="text-surface-container-high">|</span>
+<span class="text-on-surface-variant">[LMB] Draw</span>
+<span class="text-on-surface-variant">[RMB] Erase</span>
+<span class="text-on-surface-variant">[Alt+LMB] Orbit</span>
+</div>
+<div class="flex items-center gap-space-md">
+<div class="flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-[#4EAA7A]"></span>
+<span class="text-on-surface-variant">MCP: 127.0.0.1:8765</span>
+</div>
+<span class="text-surface-container-high">|</span>
+<div class="flex items-center gap-1">
+<span class="text-on-surface-variant">wgpu</span>
+<span class="text-[#4EAA7A] font-telemetry-numeric text-telemetry-numeric font-semibold">60 FPS</span>
+</div>
+<span class="text-surface-container-high">|</span>
+<div class="flex items-center gap-1">
+<span class="text-on-surface-variant">VRAM</span>
+<span class="text-on-surface font-telemetry-numeric text-telemetry-numeric">412 MB</span>
+</div>
+</div>
+</div>
+</div>
+<script>
+  // Simple Interactive HUD Toggles for Studio Viewport
+  (function() {
+    const wireBtn = document.getElementById('btn-wireframe');
+    if (wireBtn) {
+      wireBtn.addEventListener('click', function() {
+        this.classList.toggle('text-primary-container');
+        this.classList.toggle('bg-surface-container');
+      });
+    }
+
+    const aoBtn = document.getElementById('btn-ao');
+    if (aoBtn) {
+      aoBtn.addEventListener('click', function() {
+        this.classList.toggle('text-primary-container');
+        this.classList.toggle('bg-surface-container');
+      });
+    }
+
+    const perspBtn = document.getElementById('btn-persp');
+    if (perspBtn) {
+      perspBtn.addEventListener('click', function() {
+        if (this.innerText === 'ORTHO') {
+          this.innerText = 'PERSP';
+        } else {
+          this.innerText = 'ORTHO';
+        }
+      });
+    }
+  })();
+</script></main></div><footer class="fixed bottom-0 left-0 right-0 z-50 h-6 bg-surface-container-low border-t border-surface-container-high px-space-md flex items-center justify-between text-on-surface-variant font-code-sm text-code-sm"><div class="flex items-center gap-space-lg"><div class="flex items-center gap-space-xs text-on-surface"><span class="w-1.5 h-1.5 rounded-full bg-primary-container"></span><span>TOOL: Extrude Polygon [Face-Loop]</span></div><div class="h-3 w-px bg-surface-container-high"></div><div class="flex items-center gap-space-md"><span class="text-on-surface-variant">XYZ:</span><span class="text-on-surface font-telemetry-numeric text-telemetry-numeric">-12.450, 4.020, 0.000</span></div><div class="h-3 w-px bg-surface-container-high"></div><div class="flex items-center gap-space-xs"><span>Selection:</span><span class="text-on-surface">144 Verts / 72 Tris</span></div></div><div class="flex items-center gap-space-lg"><div class="flex items-center gap-space-md"><span>G: Move</span><span>S: Scale</span><span>R: Rotate</span><span>Alt+E: Extrude Along Normals</span></div><div class="h-3 w-px bg-surface-container-high"></div><div class="flex items-center gap-space-md"><div class="flex items-center gap-space-xs"><span class="text-on-surface-variant">WGPU:</span><span class="text-[#4EAA7A] font-telemetry-numeric text-telemetry-numeric">120 FPS</span></div><div class="flex items-center gap-space-xs"><span class="text-on-surface-variant">VRAM:</span><span class="text-on-surface font-telemetry-numeric text-telemetry-numeric">512 MB / 8 GB</span></div></div></div></footer></body></html>

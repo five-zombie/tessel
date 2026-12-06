@@ -1,0 +1,25 @@
+Masih ada beberapa poin lagi—kali ini lebih spesifik ke **celah fitur yang terlihat langsung dari daftar tool Tessel saat ini**, **refleksi material**, dan **kesiapan *pipeline* produksi**:
+
+## 1. Celah di Toolset Modeling & UV yang Sudah Ada
+
+* **Manajemen *Modifier Stack* (`mesh_list_modifiers`, `mesh_remove_modifier`, `mesh_apply_modifiers`):** Tessel sudah punya `mesh_add_modifier` (*mirror, bevel, solidify, decimate*), tetapi belum ada tool untuk melihat daftar *modifier* aktif, mengubah urutannya, menghapus salah satunya, atau melakukan *apply* permanen sebelum *sculpting/baking*.
+* **Auto-Unwrap UV Berbasis Sudut (`mesh_unwrap_auto`):** Saat ini `mesh_project_uvs` hanya punya proyeksi dasar (*box, planar, cylindrical, spherical*) yang mudah membuat UV bertumpuk atau melar pada *mesh* organik hasil *sculpting*. Unwrap otomatis berbasis *angle threshold* (LSCM/ABF) + *island packing* akan membuat *baking* Smart Material dan 3D painting jauh lebih stabil.
+* **Proportional Editing pada `mesh_move_vertices`:** Menambahkan parameter `falloff_radius` dan `falloff_type` (*smooth/linear/sharp*) saat menggeser vertex membuat penyesuaian proporsi organik (seperti menarik dagu, pipi, atau kontur bukit) jauh lebih mulus tanpa membuat sudut runcing.
+
+## 2. Detail Rendering untuk Air, Logam & Anti-Aliasing
+
+* **Reflection Probe / Planar Reflection Sederhana:** Material air kanal (`Canal_Water`) atau besi gerbang (`Gate_Iron_Dark`) dengan *roughness* rendah saat ini tetap terlihat seperti plastik polos karena tidak ada pantulan langit atau siluet bangunan di sekitarnya. *Cubemap* dari *sky shader* atau *planar reflection* sederhana untuk bidang datar air akan langsung menaikkan kesan realistis.
+* **Anisotropic Filtering & Mipmapping di Viewport:** Pada sudut kamera rendah (*street-level*), garis tipis seperti jeruji gerbang, tekstur jalan batu, dan tepi atap yang jauh mudah terlihat bergerigi (*shimmering*). Mengaktifkan *mipmapping* dan *anisotropic filtering* membuat hasil *Render Preview* jauh lebih bersih.
+
+## 3. Keandalan Protokol MCP & Import Aset
+
+* **Mode `dry_run: true` pada `scene_batch`:** Saat ini `dry_run` baru ada di `scene_set_node_transform` dan `character_set_bone_pose`. Menambahkannya ke `scene_batch` memungkinkan AI memvalidasi skema argumen, referensi `$N.node_id`, dan estimasi lonjakan poligon sebelum benar-benar mengubah scene.
+* **Normalisasi Otomatis pada `mesh_import`:** Saat mengimpor aset `.obj` atau `.glb` eksternal, opsi seperti `target_height`, `center_pivot: "bottom"`, dan `auto_up_axis` menghindarkan pengguna dari aset yang tiba-tiba muncul raksasa, terbalik, atau jauh dari titik pusat.
+* **Ringkasan Perubahan (`scene_diff`):** Setelah iterasi besar, kemampuan melihat *diff* singkat (node apa yang ditambah, diubah, atau dihapus sejak `revision` tertentu) jauh lebih hemat konteks daripada memanggil `scene_inspect` penuh berulang kali.
+
+## 4. Optimasi Export ke Game Engine
+
+* **Auto-LOD saat `project_export`:** Karena Tessel sudah punya `mesh_decimate` dan preset export (`godot4`, `unity`, `unreal`, `threejs`), menambahkan opsi `generate_lods: [1.0, 0.5, 0.25]` saat export `.glb` akan langsung menghasilkan paket aset siap pakai di *game engine*.
+* **Texture Atlas Merging saat Export:** Jika banyak objek memakai `mesh_fill_smart_material` (masing-masing menghasilkan tekstur 256px/512px sendiri), menggabungkannya otomatis ke dalam satu *texture atlas* saat export akan memangkas jumlah *material/draw call* secara drastis.
+
+Dari seluruh rangkaian masukan yang sudah terkumpul tadi, kamu mau saya kompilasi semuanya jadi **satu daftar *backlog* / *roadmap* prioritas (Markdown)** yang bebas duplikat, atau ingin membedah implementasi teknis salah satu bagiannya dulu?

@@ -1,0 +1,56 @@
+Pada aplikasi editor berbasis **Rust + `wgpu**`, penyebab paling umum laptop tetap bekerja keras (kipas kencang, panas) meskipun kode sudah dioptimisasi biasanya bukan karena *render*-nya lambat, melainkan karena **aplikasi merender terus-menerus meskipun layar sedang diam (*idle*)**.
+
+Berikut 5 biang kerok paling sering di editor `wgpu` + `winit`:
+
+### 1. *Redraw Loop* Jalan Terus (`ControlFlow::Poll` vs `Wait`)
+
+* **Masalah:** Banyak aplikasi `wgpu` (terutama yang pakai `egui` atau *template* game loop) memanggil `window.request_redraw()` di setiap frame tanpa henti. Akibatnya, meski kamu cuma diam membaca atau tidak menggerakkan mouse, GPU tetap merender 60+ kali per detik.
+* **Solusi:** Di aplikasi editor, pakai mode **event-driven** (`ControlFlow::Wait`). Hanya panggil `request_redraw()` saat ada input mouse/keyboard, animasi sedang *play*, atau ada mutasi masuk dari MCP. Saat *idle*, beban CPU/GPU seharusnya turun mendekati **0%**.
+
+### 2. FPS Tidak Terkunci (*Uncapped*) di Wayland
+
+* **Masalah:** Jika `SurfaceConfiguration` menggunakan `PresentMode::Immediate` atau `Mailbox` (atau `AutoNoVsync`), `wgpu` akan merender secepat mungkin (bisa tembus 300–1000+ FPS). Di GPU terintegrasi (iGPU), ini langsung bikin *clock* GPU dan CPU mentok dan kipas ngebut.
+* **Solusi:** Pastikan pakai `PresentMode::Fifo` (VSync standar) untuk mode editor agar maksimal terkunci di *refresh rate* layar.
+
+### 3. *Memory Bandwidth* iGPU Penuh karena *Multi-Viewport* / MSAA / Shadow
+
+* **Masalah:** Di laptop dengan GPU terintegrasi, VRAM berbagi *bandwidth* dengan RAM utama dan berbagi ruang panas (*thermal*) dengan CPU. Jika editor merender beberapa *viewport* sekaligus tiap frame, ditambah MSAA 4x/8x atau *shadow map* resolusi tinggi yang dihitung ulang tiap frame, *bandwidth* memori langsung penuh.
+* **Solusi:**
+* *Cache* hasil render *viewport* yang tidak sedang aktif (hanya render ulang saat ada perubahan *scene*).
+* Hitung ulang *shadow map* hanya ketika posisi lampu atau *mesh* berubah (*dirty flag*), bukan tiap frame.
+
+
+
+### 4. *Busy-Waiting* di Loop MCP atau *Thread* Komunikasi
+
+* **Masalah:** Jika *listener* MCP, *file watcher*, atau komunikasi *channel* antar-thread memakai `try_recv()` di dalam `loop` tanpa *blocking* atau `sleep`, satu *core* CPU bakal mentok di 100% terus-menerus.
+* **Solusi:** Gunakan `recv()` yang *blocking* di *thread* terpisah (atau `tokio`/async I/O murni) lalu kirim *custom event* (`EventLoopProxy::send_event`) ke `winit` hanya saat ada pesan masuk.
+
+### 5. Masih Jalan di *Debug Build* atau *Validation Layer* Aktif
+
+* **Masalah:** Kadang saat *development*, kita lupa masih menjalankan `cargo run` (tanpa `--release`) atau membiarkan Vulkan *validation layer* aktif di *background*. Di `wgpu`, *debug build* + *validation layer* bisa membuat *overhead* CPU naik berkali-kali lipat.
+
+---
+
+### Cara Cek Cepat dalam 10 Detik (Linux)
+
+Buka Tessel lalu biarkan **diam tanpa menyentuh mouse/keyboard**, kemudian cek di terminal:
+
+1. **Cek beban CPU per-thread:**
+```bash
+htop -H
+
+```
+
+
+*(Tekan `H` untuk lihat per-thread. Jika ada 1 thread Tessel yang tetap >20–100% saat diam, berarti ada busy-loop atau redraw loop yang bocor).*
+2. **Cek beban GPU (Intel):**
+```bash
+sudo intel_gpu_top
+
+```
+
+
+*(Lihat kolom `Render/3D`. Jika saat Tessel diam angkanya masih tinggi, berarti `wgpu` masih terus mengirim frame ke GPU).*
+
+Kalau ketahuan yang tinggi di `intel_gpu_top` saat layar diam, hampir pasti solusinya ada di poin #1 (*event-driven redraw*) dan #2 (`PresentMode::Fifo`).

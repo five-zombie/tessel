@@ -1,0 +1,20 @@
+# crates/tessel-core/src/mesh/bvh.rs
+
+- imports: 3 exact, 0 lazy (1 specifier unresolved)
+- `MeshBvhTriangle` (struct, line 10)
+- `BvhTri` (struct, line 19)
+- `BvhNode` (struct, line 29)
+- `MeshBvh` (struct, line 40)
+- `MeshBvh.from_mesh` (method, line 47) calls 1 linked, 30 skipped (local-receiver 28, external-callee 2)
+- `MeshBvh.is_empty` (method, line 106) calls 0 linked, 1 skipped (local-receiver 1)
+- `MeshBvh.triangle_count` (method, line 110) calls 0 linked, 1 skipped (local-receiver 1)
+- `MeshBvh.aabb` (method, line 115) calls 0 linked, 4 skipped (local-receiver 4)
+- `MeshBvh.query_aabb_triangles` (method, line 122) calls 2 linked, 14 skipped (local-receiver 14)
+- `MeshBvh.update_bounds` (method, line 174) calls 0 linked, 14 skipped (local-receiver 12, external-callee 2)
+- `MeshBvh.subdivide` (method, line 194) calls 2 linked, 16 skipped (local-receiver 10, external-callee 4, self-call 2)
+- `MeshBvh.raycast` (method, line 266) calls 1 linked, 0 skipped
+- `MeshBvh.raycast_max_t` (method, line 271) calls 4 linked, 23 skipped (local-receiver 21, external-callee 2)
+- `aabbs_overlap` (function, line 379)
+- `ray_aabb_entry` (function, line 389) calls 0 linked, 5 skipped (local-receiver 5)
+- `intersect_triangle` (function, line 415) calls 0 linked, 10 skipped (local-receiver 9, external-callee 1)
+- `bvh_raycast_matches_linear_scan_on_subdivided_mesh` (function, line 450) calls 4 linked, 3 skipped (local-receiver 2, external-callee 1)

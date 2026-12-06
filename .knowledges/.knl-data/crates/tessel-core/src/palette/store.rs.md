@@ -1,0 +1,17 @@
+# crates/tessel-core/src/palette/store.rs
+
+- imports: 0 exact, 0 lazy (7 specifiers unresolved)
+- `Palette` (struct, line 9)
+- `Palette.new` (method, line 14) calls 0 linked, 1 skipped (external-callee 1)
+- `Palette.studio_default` (method, line 21) calls 11 linked, 1 skipped (local-receiver 1)
+- `Palette.get` (method, line 41) calls 0 linked, 1 skipped (local-receiver 1)
+- `Palette.set` (method, line 45) calls 0 linked, 1 skipped (local-receiver 1)
+- `Palette.remove` (method, line 49) calls 0 linked, 1 skipped (local-receiver 1)
+- `Palette.iter` (method, line 53) calls 0 linked, 1 skipped (local-receiver 1)
+- `Palette.len` (method, line 57) calls 0 linked, 1 skipped (local-receiver 1)
+- `Palette.is_empty` (method, line 61) calls 0 linked, 1 skipped (local-receiver 1)
+- `Palette.find_matching_entry` (method, line 66) calls 0 linked, 8 skipped (local-receiver 8)
+- `Palette.first_free_index` (method, line 79) calls 1 linked, 2 skipped (local-receiver 1, external-callee 1)
+- `Palette.find_nearest_entry` (method, line 91) calls 0 linked, 12 skipped (local-receiver 12)
+- `Palette.plan_merge_from` (method, line 111) calls 3 linked, 19 skipped (external-callee 2, local-receiver 17)
+- `Palette.default` (method, line 154) calls 0 linked, 1 skipped (local-receiver 1)

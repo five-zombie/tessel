@@ -1,0 +1,33 @@
+Evaluasi di bawah ini dirangkum langsung dari hambatan teknis dan keterbatasan visual yang muncul selama pembuatan diorama *Wall Maria & Colossal Titan* di Tessel + Tessel MCP.
+
+## 1. Perbaikan Kritis MCP & Stabilitas Engine
+
+* **Percepat `viewport_screenshot` agar tidak *timeout*:** Hambatan terbesar kolaborasi AI di 3D adalah umpan balik visual yang terputus. Saat GUI live sedang terbuka, sebaiknya `viewport_screenshot` bisa langsung membaca *framebuffer* viewport aktif (atau menyediakan opsi resolusi cepat/low-sample) alih-alih selalu membuat *offscreen context* berat yang rawan *timeout*.
+* **Perbaiki *out-of-bounds* pada `mesh_fill_smart_material`:** Saat dijalankan pada *mesh* hasil `mesh_smooth_subdivide` + `mesh_sculpt_stroke` (contohnya kepala Titan), baker gagal dengan error `coordinates or dimensions are out of bounds` dan membatalkan seluruh `scene_batch`. Solusinya: lakukan *clamping* koordinat UV otomatis ke rentang `[0.0, 1.0]` di dalam rasterizer/baker dan sertakan detail *node_id* serta penyebab pastinya di pesan error.
+* **Sinkronkan JSON Schema `scene_select_node`:** Deskripsi tool memperbolehkan `node_id: null` untuk *deselect*, tetapi skemanya masih mengunci `minimum: 1` tanpa tipe `null`. Ubah skema menjadi `["integer", "null"]` atau pisahkan menjadi tool `scene_clear_selection`, dan otomatis sembunyikan kotak seleksi oranye saat `viewport_set_preview(true)` aktif.
+* **Opsi *partial commit* pada `scene_batch`:** Mode atomik (*rollback* total saat 1 call gagal) bagus untuk transaksi krusial, tetapi menyakitkan jika 1 perintah tekstur gagal di urutan ke-22 dan menghapus 21 geometri yang sudah benar. Tambahkan flag opsional seperti `continue_on_error: true` agar hasil parsial tetap bisa diselamatkan.
+
+## 2. Rendering & Atmosfer (Menghilangkan Kesan "Miniatur/Plastik")
+
+* **Langit Prosedural / HDRI bawaan pada `scene_set_lookdev`:** Saat ini latar *Render Preview* berwarna hitam pekat sehingga harus diakali dengan silinder *lathe* bertingkat yang terlihat belang. Tambahkan *sky shader* prosedural (gradasi halus + piringan matahari sesuai preset `sunset`, `daylight`, `night`) atau dukungan *environment map* (IBL) agar langit dan pantulan cahaya ambient menyatu alami.
+* **Real-time SSAO (*Screen-Space Ambient Occlusion*):** Kesan "objek menempel/mengambang seperti mainan" muncul karena tidak ada bayangan kontak di sudut pertemuan bangunan, dasar tembok, dan jari yang mencengkeram batu. Menambahkan *pass* SSAO ringan di viewport akan langsung menaikkan bobot dan realisme scene secara drastis.
+* **Dukungan Multi-Light (Point/Spot Light & Rim Light):** Saat ini hanya ada satu *directional key light*. Lampu jalan dan jendela bercahaya hanya memicu *bloom* tanpa benar-benar menerangi jalanan atau dinding di sekitarnya. Menambahkan *point light* sederhana (atau minimal *fill/rim light* terpisah) akan menghidupkan kontras malam/senja.
+* **Shader Transparansi Halus & *Fresnel Fade* untuk Efek (Uap/Asap/Air):** Uap dari bola solid *low-poly* cenderung terlihat seperti kapas atau tanah liat. Menambahkan opsi *alpha blend* dengan *soft-edge / Fresnel falloff* (tepi memudar otomatis terhadap sudut kamera) dan *procedural noise dissolve* akan membuat uap, awan, dan kabut jauh lebih meyakinkan.
+
+## 3. Material & Tekstur Prosedural
+
+* **Upgrade `mesh_fill_smart_material` dengan *Noise* & *Auto-Normal Map*:** Saat ini *Smart Material* baru memadukan 3 warna solid (base, edge, cavity), sehingga bidang besar seperti tembok 50 meter tetap terlihat polos. Tambahkan parameter *procedural noise* (seperti *stone grain*, *plaster*, *wood*, atau *organic muscle fiber*) yang langsung menghasilkan variasi *albedo*, *roughness*, dan *normal/bump map* secara otomatis tanpa harus mengimpor file PNG eksternal.
+* **Opsi *Triplanar Mapping* di Material:** Untuk *mesh* melengkung atau hasil *sculpting* yang UV-nya rentan melar, *triplanar projection* pada tekstur prosedural akan menjaga kepadatan detail tetap merata tanpa perlu *manual UV unwrap*.
+
+## 4. Fitur Modeling & Sculpting untuk Low–Mid Poly
+
+* **Modifier *Array* (Linear & Radial/Arc):** Membangun tembok melengkung dengan 12 pilar *buttress* dan menara jaga saat ini memaksa perhitungan manual `sin/cos` per objek. Tool seperti `mesh_array_radial` (duplikasi melingkar berdasarkan radius & rentang sudut) dan `mesh_array_linear` akan memangkas jumlah tool call sekaligus menghasilkan arsitektur yang jauh lebih presisi.
+* **Operasi Boolean (CSG: *Union, Difference, Intersection*):** Untuk membuat gerbang melengkung pada dinding bundar atau rongga mata/mulut yang dalam pada tengkorak, saat ini terpaksa menempelkan objek gelap di atas permukaan (yang mudah terlihat seperti tempelan/topeng). Operasi *Boolean Subtract* akan sangat membantu baik untuk arsitektur maupun anatomi.
+* **Brush Sculpting & 3D Soft-Paint:** Melengkapi `mesh_sculpt_stroke` dengan brush *flatten*, *pinch*, dan *draw_sharp* (untuk garis rahang/otot yang tegas), serta *soft falloff* pada `mesh_paint_spot` agar pewarnaan gradasi di permukaan organik bisa dilakukan tanpa harus memisahkan *mesh* menjadi banyak bagian kecil.
+* **Info *Framing* pada `camera_get` / `camera_set_pose`:** Akan sangat membantu jika API kamera bisa mengembalikan informasi sederhana apakah *bounding box* objek target masuk penuh ke dalam *frustum* kamera atau terpotong, supaya penentuan *distance* dan *FOV* lebih akurat sejak percobaan pertama.
+
+---
+
+Jika melihat prioritas dampak terhadap hasil visual dibanding kompleksitas implementasinya, **tiga hal yang paling cepat mengubah kualitas render Tessel** adalah: (1) *procedural sky gradient* di background viewport, (2) *real-time SSAO* untuk bayangan kontak, dan (3) *procedural noise + bump* di `mesh_fill_smart_material`.
+
+Dari daftar di atas, bagian mana yang sedang jadi fokus pengembanganmu di Tessel—sisi *renderer/shader*, *modeling tools*, atau protokol MCP-nya?

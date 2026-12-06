@@ -1,0 +1,15 @@
+# crates/tessel-io/src/gltf/quantize.rs
+
+- imports: 0 exact, 0 lazy (2 specifiers unresolved)
+- `canonical_f32_bits` (function, line 6) calls 0 linked, 1 skipped (local-receiver 1)
+- `CollectedVertexKey` (struct, line 15)
+- `deduplicate_collected_mesh` (function, line 26) calls 12 linked, 40 skipped (local-receiver 37, external-callee 3)
+- `CustomMorphBuffers` (struct, line 125)
+- `CustomPrimitiveBuffers` (struct, line 131)
+- `CustomVertexKey` (struct, line 144)
+- `CustomPrimitiveBuffers.deduplicate` (method, line 158) calls 24 linked, 67 skipped (local-receiver 66, external-callee 1)
+- `pack_indices_compact` (function, line 296) calls 0 linked, 9 skipped (local-receiver 9)
+- `quantize_normals_i8x4` (function, line 315) calls 0 linked, 11 skipped (local-receiver 8, external-callee 3)
+- `try_quantize_uvs_u16x2` (function, line 330) calls 0 linked, 15 skipped (local-receiver 14, external-callee 1)
+- `quantize_positions_u16x4` (function, line 355) calls 0 linked, 14 skipped (local-receiver 14)
+- `dequantization_scale` (function, line 393) calls 0 linked, 3 skipped (local-receiver 3)

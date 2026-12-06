@@ -1,0 +1,80 @@
+# Audit Remaining
+
+## Aturan Append Audit
+
+1. **Urutan Entri (Pertama Masuk Paling Atas)**: Entri yang pertama kali masuk berada paling atas di bawah garis `----- audit workspace ----`. Setiap entri baru wajib di-*append* di bagian paling bawah setelah separator `-------------`.
+2. **Arti Status Flag (`0 | 1`)**:
+   - `0` = **Belum diaudit** (hanya pencatatan / masih antre).
+   - `1` = **Sudah diaudit**.
+   - Berlaku untuk kedua jalur audit:
+     - `rules <root>/audit.md` (`0` = belum diaudit dengan rules `<root>/audit.md`, `1` = sudah diaudit).
+     - `raw audit & no knl-view` (`0` = belum diaudit secara raw tanpa `knl-view`, `1` = sudah diaudit).
+3. **Keunikan `audit code`**: Gunakan kode unik berawalan `au-` (contoh: `au-001`, `au-002`) agar setiap item mudah dilacak dan tidak duplikat.
+4. **Referensi & Scope Jelas**: `audit plan ref` wajib mengarah ke file rencana terkait (`./knowledges/{path/tofile}`) dan `phase/wave` diisi nomor/kode fase atau wave yang spesifik.
+5. **Update Status, Bukan Hapus Historis**: Saat audit selesai dijalankan, ubah nilai `0` menjadi `1` pada field yang sesuai dan ringkas hasil/blocker di `notes` tanpa menghapus atau mengubah urutan entri.
+6. **Format Tetap**: Pertahankan penamaan field dan separator `-------------` persis seperti template di bawah agar konsisten dan mudah dibaca maupun diparsing.
+
+----- audit workspace ----
+
+- audit code: au-*
+- audit wave version: v*
+- audit plan ref: ./knowledges/{path/tofile}
+- phase/wave: {code numbers}
+- rules <root>/audit.md : 0 | 1
+- raw audit & no knl-view: 0 | 1
+- notes:
+
+-------------
+- audit code: au-001
+- audit wave version: v5.9
+- audit plan ref: .knowledges/roadmap/post-v5-9-tesselstudio-modular-format-plan.md
+- phase/wave: MF1c / Wave 1 (tessel-core)
+- rules <root>/audit.md : 0
+- raw audit & no knl-view: 0
+- notes: Commit 9380f02 — Modular Contracts, WorldMatrixTable (A5), TwoLevelBvh (O3), Two-Tier History (tessel_change <-> scene_change) + 128 MiB byte cap (A7), DeltaJournal rollback (B1), ViewRendererReadOnly lock. Seluruh 483/483 test & clippy/fmt/bench lulus; belum diaudit formal.
+
+-------------
+- audit code: au-002
+- audit wave version: v5.9
+- audit plan ref: .knowledges/roadmap/post-v5-9-tesselstudio-modular-format-plan.md
+- phase/wave: MF2a / Wave 2 (tessel-io)
+- rules <root>/audit.md : 0
+- raw audit & no knl-view: 0
+- notes: Commit 7e9018d — Modular Bundle I/O MessagePack (named) + Zstd (.tessel 1 group-scene tanpa child-group & .tesselstudio group-scenes/ + child-group, studio/config, studio/ref), parallel Rayon decode/encode, write-only-dirty + atomic swap commit, & penolakan legacy v1/v2 ZIP+JSON di loader utama (A8, O7), plus known-length RLE serde & sync_next_node_id di tessel-core. Seluruh 489/489 test, clippy, fmt, headless tree, & knl-view sources sync lulus; belum diaudit formal.
+
+-------------
+- audit code: au-003
+- audit wave version: v5.9
+- audit plan ref: .knowledges/roadmap/post-v5-9-tesselstudio-modular-format-plan.md
+- phase/wave: MF2b / Wave 2 (tessel-io)
+- rules <root>/audit.md : 0
+- raw audit & no knl-view: 0
+- notes: Uncommitted working-tree implementation (`crates/tessel-io/src/bundle/converter.rs` & `crates/tessel-io/src/bundle/tests.rs`) — Legacy `.tessel` v1/v2 (ZIP+JSON) Converter (`convert_legacy_tessel`, `cleanup_legacy_palette`, `LegacyConversionOptions`, `LegacyConversionReport`), backup `.bak`/`.bak.<n>` otomatis, konversi single-medium ke `.tessel` v3 atau pemecahan mixed-medium ke `.tesselstudio` `group-scenes/`, dan pembersihan palette. Terverifikasi `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, & `cargo test --workspace` (492/492 passed). Belum diaudit formal; audit security/adversarial edge-case (symlinked `.bak` destination, path traversal pada entri ZIP legacy, & edge-case flattening grup mixed-scene besar) serta wiring GUI/CLI (`MF5c`, `MF6`) masih unaudited.
+
+-------------
+- audit code: au-004
+- audit wave version: v5.9
+- audit plan ref: .knowledges/roadmap/post-v5-9-tesselstudio-modular-format-plan.md
+- phase/wave: MF3, MF4a, MF4b, MF4c, MF5a, MF5b, MF5c, MF5d, MF6 / Waves 2-4
+- rules <root>/audit.md : 0
+- raw audit & no knl-view: 0
+- notes: Remaining `PENDING` scope di `post-v5-9-tesselstudio-modular-format-plan.md` — seluruh fase `MF3` (contextual import & deduplicated `.glb`), `MF4a`/`MF4b`/`MF4c` (`tessel-render` culling/clay/GPU arena), `MF5a`/`MF5b`/`MF5c`/`MF5d` (`tessel-app` workspace split, outliner cache, bounded pan, & `View Renderer`), dan `MF6` (`tessel-ai` paginated `tessel_change`/`scene_inspect` & MCP guards) belum diimplementasikan dan belum diaudit.
+
+-------------
+- audit code: au-005
+- audit wave version: v5.9
+- audit plan ref: .knowledges/roadmap/post-v5-9-tesselstudio-modular-format-plan.md
+- phase/wave: MF3 / Wave 2 (tessel-core, tessel-io)
+- rules <root>/audit.md : 0
+- raw audit & no knl-view: 0
+- notes: Commit `b0b7b16` — Contextual Module Import (`.tessel`/`.glb`/`.obj` -> main `group-scene` / selected `child-group`, reject nested `.tesselstudio` via `IoError::UnsupportedNestedStudioImport`, non-destructive `Palette::plan_merge_from` + `NodeId` & `CharacterRig::remap_node_ids`, atomic undoable `Command::ImportModuleGroup`), B7 `.glb` Vertex Index Deduplication + compact `u16` indices + `GlbPngCache` (content-addressed PNG cache + in-export image deduplication) + `KHR_mesh_quantization` option (`extensionsUsed`/`extensionsRequired` + quantized GLB roundtrip decode), and Modular Per-Group `.glb`/`.obj` export + Godot 4 manifest (`studio_manifest.godot.json`). All verification gates passed (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` 495/495 passed, `cargo tree -p tessel-core` headless invariant, `knl-view sources sync`). Belum diaudit formal.
+
+-------------
+- audit code: au-006
+- audit wave version: v5.9
+- audit plan ref: .knowledges/roadmap/post-v5-9-tesselstudio-modular-format-plan.md
+- phase/wave: MF4a / Wave 3 (tessel-render)
+- rules <root>/audit.md : 0
+- raw audit & no knl-view: 0
+- notes: Phase MF4a (`A3`, `B3`, `O5`) terverifikasi selesai pada `tessel-render` (`viewport.rs` O(1) generation-cached `resolve_render_settings_hash`, `mesh_pass.rs` `pipeline` `Face::Back` vs `pipeline_double_sided` `None` + `shadow_depth_pipeline` vs `shadow_depth_pipeline_double_sided`, dan `overlay_pass.rs` selected-only wireframe pada scene padat + batas segmen per frame). Seluruh verification gates lulus (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` 495/495 passed, `cargo tree -p tessel-core` headless invariant). Belum diaudit formal.
+

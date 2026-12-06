@@ -1,0 +1,17 @@
+# crates/tessel-io/src/gltf/cache.rs
+
+- imports: 1 exact, 0 lazy (8 specifiers unresolved)
+- `PngCacheKey` (struct, line 14)
+- `PngCacheKey.from_rgba` (method, line 23) calls 0 linked, 10 skipped (local-receiver 10)
+- `GlbPngCache` (struct, line 48)
+- `GlbPngCache.default` (method, line 59) calls 0 linked, 1 skipped (local-receiver 1)
+- `GlbPngCache.new` (method, line 65) calls 0 linked, 4 skipped (local-receiver 2, external-callee 2)
+- `GlbPngCache.hits` (method, line 77)
+- `GlbPngCache.misses` (method, line 81)
+- `GlbPngCache.len` (method, line 85) calls 0 linked, 1 skipped (local-receiver 1)
+- `GlbPngCache.is_empty` (method, line 89) calls 0 linked, 1 skipped (local-receiver 1)
+- `GlbPngCache.total_bytes` (method, line 93)
+- `GlbPngCache.clear` (method, line 97) calls 0 linked, 2 skipped (local-receiver 2)
+- `GlbPngCache.get_or_encode_rgba` (method, line 106) calls 2 linked, 18 skipped (local-receiver 14, external-callee 4)
+- `GlbPngCache.get_or_encode_palette` (method, line 142) calls 3 linked, 1 skipped (local-receiver 1)
+- `with_global_png_cache` (function, line 162) calls 1 linked, 6 skipped (local-receiver 4, external-callee 2)

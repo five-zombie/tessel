@@ -1,0 +1,32 @@
+# crates/tessel-render/src/mesh_pass.rs
+
+- imports: 2 exact, 0 lazy (14 specifiers unresolved)
+- `scene_bounds_sphere` (function, line 18) calls 0 linked, 10 skipped (local-receiver 10)
+- `compute_light_view_proj` (function, line 34) calls 1 linked, 7 skipped (local-receiver 7)
+- `ShadowCacheKey` (struct, line 55)
+- `CustomMeshUpload` (struct, line 61)
+- `TexturedMeshDraw` (struct, line 81)
+- `MeshPass` (struct, line 105)
+- `MeshPass.new` (method, line 151) calls 15 linked, 196 skipped (local-receiver 114, external-callee 82)
+- `MeshPass.shadow_map_render_count` (method, line 909) calls 0 linked, 1 skipped (local-receiver 1)
+- `MeshPass.custom_mesh_upload_count` (method, line 914)
+- `MeshPass.upload_palette` (method, line 918) calls 9 linked, 30 skipped (local-receiver 20, external-callee 10)
+- `MeshPass.upload_mesh` (method, line 1045) calls 0 linked, 25 skipped (local-receiver 21, external-callee 4)
+- `MeshPass.upload_custom_meshes` (method, line 1094) calls 11 linked, 63 skipped (local-receiver 59, external-callee 4)
+- `MeshPass.rebind_opaque_copy` (method, line 1331) calls 1 linked, 0 skipped
+- `MeshPass.has_translucent_draws` (method, line 1344) calls 0 linked, 2 skipped (local-receiver 2)
+- `MeshPass.update_camera` (method, line 1350) calls 0 linked, 2 skipped (local-receiver 2)
+- `MeshPass.render_shadow_map` (method, line 1358) calls 1 linked, 0 skipped
+- `MeshPass.render_shadow_map_with_options` (method, line 1391) calls 33 linked, 74 skipped (local-receiver 69, external-callee 5)
+- `MeshPass.update_scene_lights` (method, line 1617) calls 1 linked, 2 skipped (local-receiver 2)
+- `MeshPass.draw_opaque` (method, line 1623) calls 0 linked, 36 skipped (local-receiver 36)
+- `MeshPass.draw_translucent` (method, line 1690) calls 1 linked, 0 skipped
+- `MeshPass.draw_translucent_with_draft` (method, line 1701) calls 0 linked, 22 skipped (local-receiver 22)
+- `create_glass_opaque_bind_group` (function, line 1738) calls 0 linked, 4 skipped (local-receiver 3, external-callee 1)
+- `compute_vertices_centroid` (function, line 1760) calls 0 linked, 4 skipped (local-receiver 4)
+- `sort_back_to_front_indices` (function, line 1772) calls 0 linked, 10 skipped (local-receiver 10)
+- `upload_optional_rgba_texture` (function, line 1785) calls 0 linked, 12 skipped (local-receiver 7, external-callee 5)
+- `f32_to_f16_bits` (function, line 1838) calls 0 linked, 4 skipped (local-receiver 4)
+- `f32_to_f16_bits_encodes_material_values_accurately` (function, line 1874)
+- `sort_back_to_front_orders_farthest_centroid_first` (function, line 1884) calls 0 linked, 1 skipped (local-receiver 1)
+- `compute_light_view_proj_frames_scene_bounds_in_clip_space` (function, line 1895) calls 2 linked, 6 skipped (local-receiver 6)

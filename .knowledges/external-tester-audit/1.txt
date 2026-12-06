@@ -1,0 +1,34 @@
+Itu justru kabar baik—artinya *idle loop* Tessel sudah bersih. Laptop panas di dua kondisi itu murni karena lonjakan **komputasi ulang** dan ***memory bandwidth*** (terutama di iGPU yang berbagi RAM dan *thermal* dengan CPU).
+
+### 1. Kenapa 4K Pixel Art bikin panas?
+
+Satu kanvas 4K (`3840×2160` RGBA8) ukurannya **~33 MB per layer**. Masalah biasanya muncul di tiga titik:
+
+* **Full-canvas upload ke GPU:** Jika tiap goresan/edit memanggil `queue.write_texture` untuk seluruh kanvas 4K, kamu mengirim 33 MB ke GPU puluhan kali per detik.
+* *Solusi:* Pakai **Dirty Rect** atau **Chunk/Tile (misal 256×256)**—hanya *upload* kotak kecil yang pikselnya benar-benar berubah.
+
+
+* **Layer compositing di CPU:** Menggabungkan (*blend*) 8,3 juta piksel × jumlah layer di CPU tiap kali ada perubahan langsung bikin *core* CPU mentok.
+* *Solusi:* Pindahkan *compositing* layer ke *fragment shader* di GPU, atau hitung *blend* hanya di dalam *dirty rect*.
+
+
+* **Undo/Redo snapshot penuh:** Meng-clone buffer 33 MB tiap kali satu stroke selesai bikin *memory copy* dan alokasi RAM melonjak.
+* *Solusi:* Simpan *diff* per *tile* yang berubah saja, bukan seluruh kanvas.
+
+
+
+### 2. Kenapa 3D Kompleks bikin panas?
+
+Di 3D, beban berat biasanya datang dari *overdraw*, *post-processing*, dan *rebuild* data:
+
+* **Post-processing & Shadow di resolusi penuh:** Efek seperti HDR, *bloom*, *glass/refraction*, *fog*, dan *shadow map* yang dihitung ulang tiap frame sangat menguras *bandwidth* iGPU.
+* *Solusi:* Sediakan **Draft/Solid Mode** saat *modeling* (matikan *bloom*, *glass*, dan *shadow* berat), lalu nyalakan penuh hanya saat *preview* atau *capture* audit.
+
+
+* **Rebuild mesh/buffer satu scene penuh:** Kalau mengedit satu bagian (atau satu operasi CSG/voxel) memicu *rebuild* dan *re-upload* seluruh *vertex buffer*.
+* *Solusi:* Pecah *mesh* per objek atau per *chunk* dengan *dirty flag*, jadi hanya bagian yang berubah yang dihitung ulang.
+
+
+* **Shadow map di-render ulang tiap frame:** Kalau lampu dan objek sedang diam (kamu cuma mutar kamera), *shadow map* sebenarnya tidak perlu dihitung ulang—cukup di-*cache*.
+
+Jadi bukan berarti optimisasinya gagal, tapi memang **4K pixel buffer** dan **real-time 3D shading** itu secara alami berat untuk *thermal* laptop tipis. Fokus paling cepat terasa efeknya biasanya: **dirty-rect upload** untuk 2D 4K, dan **toggle draft mode / shadow caching** untuk 3D.
