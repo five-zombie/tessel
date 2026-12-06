@@ -1,18 +1,21 @@
 mod character;
+mod guards;
 mod helpers;
 mod mesh;
 mod pixel;
 mod project;
 mod scene;
 mod spatial;
+mod tessel_change;
 #[cfg(test)]
 mod tests;
 mod voxel;
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use serde_json::{json, Value};
-use tessel_core::{HistoryStack, SceneState};
+use tessel_core::{GroupPath, HistoryStack, NodeId, SceneState};
 
 use crate::error::AiError;
 
@@ -108,16 +111,73 @@ pub fn execute_tool_call_with_context(
     tool_modes: &[crate::tools::ToolMode],
     active_workspace: Option<&tessel_io::WorkspaceEntry>,
 ) -> Result<Value, AiError> {
+    execute_tool_call_with_context_and_group(
+        name,
+        args,
+        scene,
+        history,
+        allowed_export_dir,
+        tool_modes,
+        active_workspace,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_tool_call_with_context_and_group(
+    name: &str,
+    args: &Value,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+    allowed_export_dir: &Path,
+    tool_modes: &[crate::tools::ToolMode],
+    active_workspace: Option<&tessel_io::WorkspaceEntry>,
+    explicit_group_path: Option<&GroupPath>,
+) -> Result<Value, AiError> {
     let effective_dir = active_workspace
         .map(|ws| ws.root_dir.as_path())
         .unwrap_or(allowed_export_dir);
     let resolved_buf = maybe_resolve_node_name_arg(name, args, scene)?;
     let args = resolved_buf.as_ref().unwrap_or(args);
 
-    if name.starts_with("workspace_") {
-        return crate::mcp::workspace::execute_workspace_tool(name, args, active_workspace);
-    }
-    if matches!(
+    // Centralized MF6 guards: enforce View Renderer strict read-only lock & group `type_file` contracts.
+    guards::enforce_view_renderer_guard(name, args, scene)?;
+    let target_group = guards::enforce_type_file_guard(name, args, scene, explicit_group_path)?;
+
+    let should_sync_refs = !scene.render_refs.is_empty()
+        && !guards::is_allowed_in_view_renderer(name, args)
+        && !matches!(
+            name,
+            "project_import_module"
+                | "project_new"
+                | "project_open"
+                | "project_convert_legacy"
+                | "tessel_change"
+                | "scene_batch"
+        );
+    let before_ids: BTreeSet<NodeId> = if should_sync_refs {
+        scene.nodes.keys().copied().collect()
+    } else {
+        BTreeSet::new()
+    };
+    let touched_node_hint = if should_sync_refs {
+        args.get("node_id").and_then(Value::as_u64).map(NodeId)
+    } else {
+        None
+    };
+
+    let result = if name == "tessel_change" {
+        tessel_change::execute_tessel_change(
+            args,
+            scene,
+            history,
+            effective_dir,
+            tool_modes,
+            active_workspace,
+        )
+    } else if name.starts_with("workspace_") {
+        crate::mcp::workspace::execute_workspace_tool(name, args, active_workspace)
+    } else if matches!(
         name,
         "scene_raycast"
             | "scene_snap_to_surface"
@@ -125,33 +185,28 @@ pub fn execute_tool_call_with_context(
             | "scene_align_to_node"
             | "scene_check_overlaps"
     ) {
-        return spatial::execute(name, args, scene, history, effective_dir);
-    }
-    if name.starts_with("voxel_") {
-        return voxel::execute(name, args, scene, history, effective_dir, active_workspace);
-    }
-    if name.starts_with("pixel_") {
-        return pixel::execute(name, args, scene, history, effective_dir, active_workspace);
-    }
-    if name.starts_with("mesh_") {
-        return mesh::execute(name, args, scene, history, effective_dir, active_workspace);
-    }
-    if name.starts_with("character_") || name == "scene_create_clip" {
-        return character::execute(name, args, scene, history, effective_dir, active_workspace);
-    }
-    if name.starts_with("project_") {
-        return project::execute(name, args, scene, history, effective_dir, active_workspace);
-    }
-    if name.starts_with("scene_")
+        spatial::execute(name, args, scene, history, effective_dir)
+    } else if name.starts_with("voxel_") {
+        voxel::execute(name, args, scene, history, effective_dir, active_workspace)
+    } else if name.starts_with("pixel_") {
+        pixel::execute(name, args, scene, history, effective_dir, active_workspace)
+    } else if name.starts_with("mesh_") {
+        mesh::execute(name, args, scene, history, effective_dir, active_workspace)
+    } else if name.starts_with("character_") || name == "scene_create_clip" {
+        character::execute(name, args, scene, history, effective_dir, active_workspace)
+    } else if name.starts_with("project_") {
+        project::execute(name, args, scene, history, effective_dir, active_workspace)
+    } else if name.starts_with("scene_")
         || name.starts_with("palette_")
         || name.starts_with("history_")
         || name == "viewport_set_shading_mode"
         || name == "viewport_set_grid"
         || name == "viewport_set_background"
+        || name == "viewport_set_view_renderer"
         || name == "set_node_transform"
         || name == "camera_list_bookmarks"
     {
-        return scene::execute(
+        scene::execute(
             name,
             args,
             scene,
@@ -159,46 +214,117 @@ pub fn execute_tool_call_with_context(
             effective_dir,
             tool_modes,
             active_workspace,
+        )
+    } else {
+        match name {
+            other if other.starts_with("camera_") => Err(AiError::InvalidArguments(
+                "camera tools need the live GUI viewport (HTTP bridge); this headless session has no camera".into(),
+            )),
+            "viewport_set_preview" => Err(AiError::InvalidArguments(
+                "viewport_set_preview needs the live GUI viewport (HTTP bridge)".into(),
+            )),
+            "viewport_screenshot"
+            | "viewport_screenshot_grid"
+            | "viewport_render_bookmarks"
+            | "viewport_screenshot_read_chunk"
+            | "viewport_render_turntable_gif" => Err(AiError::InvalidArguments(
+                "viewport rendering tools are served by the MCP server itself (needs its own GPU); the Direct AI path has no renderer".into(),
+            )),
+            other => Err(AiError::UnknownTool(other.to_string())),
+        }
+    };
+
+    if result.is_ok() && should_sync_refs {
+        let _ = guards::sync_render_refs_after_tool(
+            name,
+            scene,
+            &before_ids,
+            target_group.as_ref(),
+            touched_node_hint,
         );
     }
-    match name {
-        other if other.starts_with("camera_") => Err(AiError::InvalidArguments(
-            "camera tools need the live GUI viewport (HTTP bridge); this headless session has no camera".into(),
-        )),
-        "viewport_set_preview" => Err(AiError::InvalidArguments(
-            "viewport_set_preview needs the live GUI viewport (HTTP bridge)".into(),
-        )),
-        "viewport_screenshot"
-        | "viewport_screenshot_grid"
-        | "viewport_render_bookmarks"
-        | "viewport_screenshot_read_chunk"
-        | "viewport_render_turntable_gif" => Err(AiError::InvalidArguments(
-            "viewport rendering tools are served by the MCP server itself (needs its own GPU); the Direct AI path has no renderer".into(),
-        )),
-        other => Err(AiError::UnknownTool(other.to_string())),
-    }
+
+    result
 }
 
-/// Filtering and verbosity options for `scene_inspect` / `scene_summary_json_with_options`.
-#[derive(Debug, Clone, Default)]
+/// Filtering, scoping, pagination, and verbosity options for `scene_inspect` / `scene_summary_json_with_options` (`B8`).
+#[derive(Debug, Clone)]
 pub struct SceneInspectOptions<'a> {
     /// `None` = all nodes, `Some(None)` = root-level nodes only, `Some(Some(pid))` = direct children of `pid`.
     pub parent_filter: Option<Option<tessel_core::NodeId>>,
     /// Optional exact name or glob pattern (`*`, `?`) to filter returned nodes.
     pub name_glob: Option<&'a str>,
+    /// Optional modular `studio/ref` [`GroupPath`] to scope inspection to a single group (`B8`).
+    pub group_path: Option<&'a GroupPath>,
+    /// Optional maximum number of nodes to return in this page (`1..=500`, `B8`).
+    pub limit: Option<usize>,
+    /// 0-based pagination offset into the filtered node list (`B8`).
+    pub offset: usize,
+    /// When `false`, skips per-node `world_bounds` computation and relies on O(1) `studio/ref` `world_aabb` (`B8`).
+    pub include_bounds: bool,
+    /// Include `studio/ref` group summaries (`None` defaults to `true` when `scene.render_refs` is non-empty).
+    pub include_groups: Option<bool>,
     /// When `true`, returns compact per-node summaries and omits verbose scene environment/lighting blocks.
     pub summary_only: bool,
+}
+
+impl Default for SceneInspectOptions<'_> {
+    fn default() -> Self {
+        Self {
+            parent_filter: None,
+            name_glob: None,
+            group_path: None,
+            limit: None,
+            offset: 0,
+            include_bounds: true,
+            include_groups: None,
+            summary_only: false,
+        }
+    }
 }
 
 pub fn scene_summary_json(scene: &SceneState) -> Value {
     scene_summary_json_with_options(scene, SceneInspectOptions::default())
 }
 
+fn render_ref_summary_json(entry: &tessel_core::RenderRefEntry) -> Value {
+    json!({
+        "group_path": entry.group_path.as_str(),
+        "type_file": entry.type_file.as_str(),
+        "root_node_id": entry.root_node_id.map(|id| id.0),
+        "member_count": entry.member_node_ids.len(),
+        "zone_id": entry.zone_id,
+        "connected_zones": entry.connected_zones,
+        "world_aabb": {
+            "min": entry.world_aabb[0],
+            "max": entry.world_aabb[1],
+        },
+        "macro_landmark": entry.macro_landmark,
+        "occluder_role": entry.occluder_role,
+        "view_range_override": entry.view_range_override,
+        "cast_shadow": entry.cast_shadow,
+        "receive_shadow": entry.receive_shadow,
+        "shadow_cull_distance_m": entry.shadow_cull_distance_m,
+        "batching_mode": entry.batching_mode,
+        "collision_profile": entry.collision_profile,
+        "dirty": entry.dirty,
+    })
+}
+
 pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOptions<'_>) -> Value {
     let total_nodes = scene.nodes.len();
-    let nodes: Vec<Value> = scene
+    let group_entry = opts.group_path.and_then(|gp| scene.render_refs.get(gp));
+
+    let filtered_refs: Vec<&tessel_core::SceneNode> = scene
         .nodes
         .values()
+        .filter(|n| match (opts.group_path, group_entry) {
+            (Some(_), Some(entry)) => {
+                entry.member_node_ids.contains(&n.id) || entry.root_node_id == Some(n.id)
+            }
+            (Some(_), None) => false,
+            (None, _) => true,
+        })
         .filter(|n| match opts.parent_filter {
             None => true,
             Some(expected_parent) => n.parent == expected_parent,
@@ -213,12 +339,30 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
                 }
             }
         })
+        .collect();
+
+    let filtered_nodes = filtered_refs.len();
+    let page_iter = filtered_refs.into_iter().skip(opts.offset);
+    let page_refs: Vec<&tessel_core::SceneNode> = match opts.limit {
+        Some(lim) => page_iter.take(lim).collect(),
+        None => page_iter.collect(),
+    };
+
+    // Only build/access cached WorldMatrixTable when per-node world_bounds are requested (`B8`).
+    let world_table = opts.include_bounds.then(|| scene.cached_world_matrices());
+
+    let nodes: Vec<Value> = page_refs
+        .into_iter()
         .map(|n| {
-            let world_bounds = scene.node_world_bounds(n.id).map(|(wmin, wmax)| {
-                json!({
-                    "min": wmin.to_array(),
-                    "max": wmax.to_array()
-                })
+            let world_bounds = world_table.and_then(|table| {
+                scene
+                    .node_world_bounds_with_table(n.id, table)
+                    .map(|(wmin, wmax)| {
+                        json!({
+                            "min": wmin.to_array(),
+                            "max": wmax.to_array()
+                        })
+                    })
             });
             if opts.summary_only {
                 let mut obj = json!({
@@ -271,12 +415,19 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
                 }
                 tessel_core::NodeKind::LowPolyMesh => {
                     if let Some(m) = scene.lowpoly_meshes.get(&n.id) {
-                        let (bmin, bmax) = m.bounds();
-                        json!({
-                            "triangles": m.triangle_count(),
-                            "faces": m.faces.len(),
-                            "bounds": { "min": bmin.to_array(), "max": bmax.to_array() }
-                        })
+                        if opts.include_bounds {
+                            let (bmin, bmax) = m.bounds();
+                            json!({
+                                "triangles": m.triangle_count(),
+                                "faces": m.faces.len(),
+                                "bounds": { "min": bmin.to_array(), "max": bmax.to_array() }
+                            })
+                        } else {
+                            json!({
+                                "triangles": m.triangle_count(),
+                                "faces": m.faces.len()
+                            })
+                        }
                     } else {
                         json!({ "triangles": 0, "faces": 0 })
                     }
@@ -330,15 +481,49 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
         })
         .collect();
 
+    let returned_nodes = nodes.len();
+    let has_more = opts.offset.saturating_add(returned_nodes) < filtered_nodes;
+    let next_offset = has_more.then_some(opts.offset.saturating_add(returned_nodes));
+    let include_groups = opts.include_groups.unwrap_or(!scene.render_refs.is_empty());
+    let groups_json: Option<Vec<Value>> = include_groups.then(|| match opts.group_path {
+        Some(gp) => scene
+            .render_refs
+            .get(gp)
+            .map(|e| vec![render_ref_summary_json(e)])
+            .unwrap_or_default(),
+        None => scene
+            .render_refs
+            .values()
+            .map(render_ref_summary_json)
+            .collect(),
+    });
+    let is_paginated_or_scoped =
+        opts.limit.is_some() || opts.offset > 0 || opts.group_path.is_some();
+
     if opts.summary_only {
-        return json!({
+        let mut out = json!({
             "active_mode": scene.active_mode.label(),
             "revision": scene.revision,
             "selected_node": scene.selected_node.map(|n| n.0),
+            "view_renderer": scene.view_renderer,
             "total_nodes": total_nodes,
-            "filtered_nodes": nodes.len(),
+            "filtered_nodes": filtered_nodes,
+            "returned_nodes": returned_nodes,
+            "offset": opts.offset,
+            "has_more": has_more,
+            "next_offset": next_offset,
             "nodes": nodes
         });
+        if let Some(lim) = opts.limit {
+            out["limit"] = json!(lim);
+        }
+        if let Some(gp) = opts.group_path {
+            out["group_path"] = json!(gp.as_str());
+        }
+        if let Some(groups) = groups_json {
+            out["groups"] = json!(groups);
+        }
+        return out;
     }
 
     let animations: Vec<Value> = scene
@@ -360,12 +545,14 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
         })
         .unwrap_or_default();
 
-    json!({
+    let mut out = json!({
         "active_mode": scene.active_mode.label(),
         "revision": scene.revision,
         "selected_node": scene.selected_node.map(|n| n.0),
         "shading_mode": scene.shading_mode,
         "draft_mode": scene.draft_mode,
+        "view_renderer": scene.view_renderer,
+        "studio_render_config": scene.studio_render_config,
         "light_azimuth_deg": scene.light_azimuth.to_degrees(),
         "light_elevation_deg": scene.light_elevation.to_degrees(),
         "environment": scene.environment,
@@ -375,7 +562,25 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
         "has_character_rig": scene.character_rig.is_some(),
         "animations": animations,
         "nodes": nodes
-    })
+    });
+    if is_paginated_or_scoped {
+        out["total_nodes"] = json!(total_nodes);
+        out["filtered_nodes"] = json!(filtered_nodes);
+        out["returned_nodes"] = json!(returned_nodes);
+        out["offset"] = json!(opts.offset);
+        out["has_more"] = json!(has_more);
+        out["next_offset"] = json!(next_offset);
+        if let Some(lim) = opts.limit {
+            out["limit"] = json!(lim);
+        }
+        if let Some(gp) = opts.group_path {
+            out["group_path"] = json!(gp.as_str());
+        }
+    }
+    if let Some(groups) = groups_json {
+        out["groups"] = json!(groups);
+    }
+    out
 }
 
 pub fn palette_summary_json(scene: &SceneState) -> Value {

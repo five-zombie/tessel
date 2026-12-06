@@ -1330,6 +1330,40 @@ impl SceneState {
         }
     }
 
+    /// Returns `Some(type_file)` when this scene is explicitly locked as a standalone `.tessel`
+    /// single-group asset (`render_refs` contains exclusively `group-scene`) (`MF6`).
+    pub fn standalone_asset_type_file_lock(&self) -> Option<GroupTypeFile> {
+        if self.render_refs.len() == 1 {
+            self.render_refs
+                .get(&GroupPath::single_asset_root())
+                .map(|entry| entry.type_file)
+        } else {
+            None
+        }
+    }
+
+    /// Marks every [`RenderRefEntry`] owning any node in `node_ids` dirty and recomputes only
+    /// those touched groups' accumulative `world_aabb` (`MF6`).
+    pub fn mark_render_refs_dirty_for_nodes(&mut self, node_ids: &[NodeId]) -> Vec<GroupPath> {
+        if self.render_refs.is_empty() || node_ids.is_empty() {
+            return Vec::new();
+        }
+        let mut touched = std::collections::BTreeSet::new();
+        for &nid in node_ids {
+            if let Some(gp) = self.group_path_for_node(nid) {
+                touched.insert(gp.clone());
+            }
+        }
+        let touched_vec: Vec<GroupPath> = touched.into_iter().collect();
+        for gp in &touched_vec {
+            if let Some(entry) = self.render_refs.get_mut(gp) {
+                entry.dirty = true;
+            }
+            let _ = self.recompute_render_ref_bounds(gp);
+        }
+        touched_vec
+    }
+
     /// Recomputes and stores the accumulative `world_aabb` for `group_path` using cached world matrices.
     pub fn recompute_render_ref_bounds(
         &mut self,

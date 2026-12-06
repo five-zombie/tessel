@@ -228,6 +228,7 @@ pub(super) fn is_disk_write_tool(name: &str) -> bool {
         "project_save"
             | "project_export"
             | "project_prefab_save"
+            | "project_convert_legacy"
             | "workspace_mkdir"
             | "workspace_move_file"
             | "character_export_rig"

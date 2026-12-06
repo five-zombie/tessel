@@ -1,0 +1,613 @@
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use serde_json::Value;
+use tessel_core::{
+    CoreError, GroupPath, GroupTypeFile, NodeId, NodeKind, RenderRefEntry, SceneState,
+};
+
+use super::helpers::resolve_optional_single_node_id;
+use crate::error::AiError;
+
+/// Returns `true` when `name` (with `args`) is a read-only inspection, navigation, export, or
+/// View Renderer control tool permitted while strict read-only `View Renderer` mode is active (`MF6`, `§5.1`).
+pub(super) fn is_allowed_in_view_renderer(name: &str, args: &Value) -> bool {
+    match name {
+        // Explicit View Renderer state/helper toggle (allows exiting read-only lock or switching helper).
+        "viewport_set_view_renderer"
+        // Read-only scene, geometry, voxel, pixel, and character inspection tools.
+        | "scene_inspect"
+        | "scene_list_nodes"
+        | "scene_list_lights"
+        | "scene_raycast"
+        | "scene_check_overlaps"
+        | "scene_diff"
+        | "pixel_inspect"
+        | "pixel_export_sprite_sheet"
+        | "voxel_inspect"
+        | "mesh_inspect"
+        | "mesh_list_vertices"
+        | "mesh_layer_list"
+        | "mesh_validate_topology"
+        | "mesh_preflight"
+        | "character_list_bones"
+        | "character_inspect_weights"
+        | "character_inspect_clip"
+        | "character_export_rig"
+        // Camera walkthrough & read-only viewport capture tools.
+        | "camera_get"
+        | "camera_set_pose"
+        | "camera_list_bookmarks"
+        | "camera_apply_bookmark"
+        | "camera_focus"
+        | "camera_look_at"
+        | "camera_zoom"
+        | "camera_orbit"
+        | "camera_pan"
+        | "camera_reset"
+        | "camera_preset"
+        | "viewport_set_preview"
+        | "viewport_screenshot"
+        | "viewport_screenshot_grid"
+        | "viewport_render_bookmarks"
+        | "viewport_screenshot_read_chunk"
+        | "viewport_render_turntable_gif"
+        // Non-mutating project/workspace read or export tools.
+        | "project_save"
+        | "project_export"
+        | "project_prefab_save"
+        | "project_prefab_list"
+        | "workspace_verify"
+        | "workspace_list_files"
+        // Composite batch tools enforce the lock per inner call/target.
+        | "scene_batch"
+        | "tessel_change" => true,
+        "project_checkpoint" => {
+            args.get("action").and_then(Value::as_str) == Some("list")
+        }
+        "project_convert_legacy" => {
+            !args
+                .get("open_after")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
+/// Centralized View Renderer read-only lock enforcement across all MCP tools (`MF6`, `§5.1`).
+pub(super) fn enforce_view_renderer_guard(
+    name: &str,
+    args: &Value,
+    scene: &SceneState,
+) -> Result<(), AiError> {
+    if !scene.view_renderer.active {
+        return Ok(());
+    }
+    if !crate::tools::is_known_tool_name(name) {
+        return Ok(());
+    }
+    if is_allowed_in_view_renderer(name, args) {
+        return Ok(());
+    }
+    Err(AiError::Core(CoreError::ViewRendererReadOnly))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolTypeRequirement {
+    None,
+    CreateKind(NodeKind),
+    MutateKind(NodeKind),
+    CrossMediumConvert(NodeKind),
+    Reparent,
+    Duplicate,
+}
+
+fn classify_tool_type_requirement(name: &str) -> ToolTypeRequirement {
+    match name {
+        "pixel_create_canvas" => ToolTypeRequirement::CreateKind(NodeKind::PixelCanvas),
+        "voxel_create_volume" | "voxel_import" => {
+            ToolTypeRequirement::CreateKind(NodeKind::VoxelVolume)
+        }
+        "pixel_convert_to_voxel" => ToolTypeRequirement::CrossMediumConvert(NodeKind::VoxelVolume),
+        "voxel_convert_to_lowpoly" => {
+            ToolTypeRequirement::CrossMediumConvert(NodeKind::LowPolyMesh)
+        }
+        "scene_create_group" => ToolTypeRequirement::CreateKind(NodeKind::Group),
+        "scene_add_light" => ToolTypeRequirement::CreateKind(NodeKind::Light),
+        "scene_set_parent" => ToolTypeRequirement::Reparent,
+        "scene_duplicate_node" => ToolTypeRequirement::Duplicate,
+        n if n.starts_with("mesh_create_") || n == "mesh_import" => {
+            ToolTypeRequirement::CreateKind(NodeKind::LowPolyMesh)
+        }
+        n if n.starts_with("pixel_")
+            && !matches!(n, "pixel_inspect" | "pixel_export_sprite_sheet") =>
+        {
+            ToolTypeRequirement::MutateKind(NodeKind::PixelCanvas)
+        }
+        n if n.starts_with("voxel_") && n != "voxel_inspect" => {
+            ToolTypeRequirement::MutateKind(NodeKind::VoxelVolume)
+        }
+        n if n.starts_with("mesh_")
+            && !matches!(
+                n,
+                "mesh_inspect"
+                    | "mesh_list_vertices"
+                    | "mesh_layer_list"
+                    | "mesh_validate_topology"
+                    | "mesh_preflight"
+            ) =>
+        {
+            ToolTypeRequirement::MutateKind(NodeKind::LowPolyMesh)
+        }
+        _ => ToolTypeRequirement::None,
+    }
+}
+
+fn resolve_target_node_for_guard(args: &Value, scene: &SceneState) -> Option<NodeId> {
+    if let Some(id) = args.get("node_id").and_then(Value::as_u64).map(NodeId) {
+        if scene.nodes.contains_key(&id) {
+            return Some(id);
+        }
+    }
+    if let Ok(Some(id)) = resolve_optional_single_node_id(args, "node_id", "node_name", scene) {
+        return Some(id);
+    }
+    None
+}
+
+fn validate_poly_tier_tool_limits(
+    name: &str,
+    args: &Value,
+    scene: &SceneState,
+    entry: &RenderRefEntry,
+    target_node: Option<NodeId>,
+) -> Result<(), AiError> {
+    if !entry.type_file.is_poly() {
+        return Ok(());
+    }
+    match name {
+        "mesh_sculpt_stroke" => {
+            if !entry.type_file.allows_dense_sculpt_or_smooth_subdivide() {
+                return Err(AiError::Core(CoreError::GroupTypeMismatch {
+                    group_path: entry.group_path.to_string(),
+                    expected: entry.type_file.to_string(),
+                    kind: NodeKind::LowPolyMesh,
+                }));
+            }
+        }
+        "mesh_smooth_subdivide" => {
+            if !entry.type_file.allows_dense_sculpt_or_smooth_subdivide() {
+                return Err(AiError::Core(CoreError::GroupTypeMismatch {
+                    group_path: entry.group_path.to_string(),
+                    expected: entry.type_file.to_string(),
+                    kind: NodeKind::LowPolyMesh,
+                }));
+            }
+            let levels = args
+                .get("levels")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .min(u64::from(u32::MAX)) as u32;
+            if levels > entry.type_file.max_smooth_subdivide_levels() {
+                return Err(AiError::Core(CoreError::GroupTypeMismatch {
+                    group_path: entry.group_path.to_string(),
+                    expected: entry.type_file.to_string(),
+                    kind: NodeKind::LowPolyMesh,
+                }));
+            }
+            if let Some(nid) = target_node.or_else(|| scene.active_lowpoly_node()) {
+                if let Some(mesh) = scene.lowpoly_meshes.get(&nid) {
+                    let mult = 4usize.saturating_pow(levels.min(4));
+                    let est_tris = mesh.triangle_count().saturating_mul(mult);
+                    if est_tris > entry.type_file.max_triangles_per_mesh() {
+                        return Err(AiError::Core(CoreError::GroupTypeMismatch {
+                            group_path: entry.group_path.to_string(),
+                            expected: entry.type_file.to_string(),
+                            kind: NodeKind::LowPolyMesh,
+                        }));
+                    }
+                }
+            }
+        }
+        "mesh_create_raw" => {
+            if let Some(faces) = args.get("faces").and_then(Value::as_array) {
+                let est_tris: usize = faces
+                    .iter()
+                    .map(|f| {
+                        f.get("vertices")
+                            .and_then(Value::as_array)
+                            .map_or(1, |v| v.len().saturating_sub(2).max(1))
+                    })
+                    .sum();
+                if est_tris > entry.type_file.max_triangles_per_mesh() {
+                    return Err(AiError::Core(CoreError::GroupTypeMismatch {
+                        group_path: entry.group_path.to_string(),
+                        expected: entry.type_file.to_string(),
+                        kind: NodeKind::LowPolyMesh,
+                    }));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Validates `type_file` medium & polygon-tier invariants before executing an MCP tool (`MF6`, `§3`).
+///
+/// Returns `Ok(Some(group_path))` when newly created or mutated nodes should be registered/marked
+/// dirty on `group_path` after execution.
+pub(super) fn enforce_type_file_guard(
+    name: &str,
+    args: &Value,
+    scene: &SceneState,
+    explicit_group_path: Option<&GroupPath>,
+) -> Result<Option<GroupPath>, AiError> {
+    if scene.render_refs.is_empty() && explicit_group_path.is_none() {
+        return Ok(None);
+    }
+
+    if let Some(gp) = explicit_group_path {
+        if !matches!(
+            name,
+            "project_import_module"
+                | "project_new"
+                | "project_open"
+                | "project_convert_legacy"
+                | "viewport_set_view_renderer"
+                | "scene_inspect"
+                | "scene_list_nodes"
+        ) && !scene.render_refs.contains_key(gp)
+        {
+            return Err(AiError::Core(CoreError::RenderRefNotFound(gp.to_string())));
+        }
+    }
+
+    let req = classify_tool_type_requirement(name);
+    let target_node = resolve_target_node_for_guard(args, scene);
+
+    match req {
+        ToolTypeRequirement::None => {
+            let inferred = explicit_group_path.cloned().or_else(|| {
+                target_node
+                    .and_then(|nid| scene.group_path_for_node(nid))
+                    .cloned()
+            });
+            Ok(inferred)
+        }
+        ToolTypeRequirement::CreateKind(kind) => {
+            let target_group = if let Some(gp) = explicit_group_path {
+                Some(gp.clone())
+            } else if let Ok(Some(pid)) =
+                resolve_optional_single_node_id(args, "parent_node_id", "parent_node_name", scene)
+            {
+                scene.group_path_for_node(pid).cloned()
+            } else if scene.standalone_asset_type_file_lock().is_some() {
+                Some(GroupPath::single_asset_root())
+            } else {
+                None
+            };
+
+            if let Some(gp) = &target_group {
+                if let Some(entry) = scene.render_refs.get(gp) {
+                    if !entry.type_file.allows_node_kind(kind) {
+                        return Err(AiError::Core(CoreError::GroupTypeMismatch {
+                            group_path: gp.to_string(),
+                            expected: entry.type_file.to_string(),
+                            kind,
+                        }));
+                    }
+                    validate_poly_tier_tool_limits(name, args, scene, entry, None)?;
+                }
+            }
+            Ok(target_group)
+        }
+        ToolTypeRequirement::CrossMediumConvert(dest_kind) => {
+            // Standalone `.tessel` assets lock strictly 1 `type_file` and cannot mix mediums.
+            if let Some(locked_tf) = scene.standalone_asset_type_file_lock() {
+                if !locked_tf.allows_node_kind(dest_kind) {
+                    return Err(AiError::Core(CoreError::GroupTypeMismatch {
+                        group_path: GroupPath::single_asset_root().to_string(),
+                        expected: locked_tf.to_string(),
+                        kind: dest_kind,
+                    }));
+                }
+            }
+            if let Some(gp) = explicit_group_path {
+                if let Some(entry) = scene.render_refs.get(gp) {
+                    if !entry.type_file.allows_node_kind(dest_kind) {
+                        return Err(AiError::Core(CoreError::GroupTypeMismatch {
+                            group_path: gp.to_string(),
+                            expected: entry.type_file.to_string(),
+                            kind: dest_kind,
+                        }));
+                    }
+                }
+            }
+            Ok(explicit_group_path.cloned())
+        }
+        ToolTypeRequirement::MutateKind(kind) => {
+            let fallback_node = target_node.or_else(|| match kind {
+                NodeKind::PixelCanvas => scene.active_pixel_node(),
+                NodeKind::VoxelVolume => scene.active_voxel_node(),
+                NodeKind::LowPolyMesh => scene.active_lowpoly_node(),
+                _ => scene.selected_node,
+            });
+            let owning_group = explicit_group_path.cloned().or_else(|| {
+                fallback_node
+                    .and_then(|nid| scene.group_path_for_node(nid))
+                    .cloned()
+            });
+            let owning_group = owning_group.or_else(|| {
+                scene
+                    .standalone_asset_type_file_lock()
+                    .map(|_| GroupPath::single_asset_root())
+            });
+
+            if let Some(gp) = &owning_group {
+                if let Some(entry) = scene.render_refs.get(gp) {
+                    if !entry.type_file.allows_node_kind(kind) {
+                        return Err(AiError::Core(CoreError::GroupTypeMismatch {
+                            group_path: gp.to_string(),
+                            expected: entry.type_file.to_string(),
+                            kind,
+                        }));
+                    }
+                    validate_poly_tier_tool_limits(name, args, scene, entry, fallback_node)?;
+                }
+            }
+            Ok(owning_group)
+        }
+        ToolTypeRequirement::Reparent => {
+            if let Ok(Some(pid)) =
+                resolve_optional_single_node_id(args, "parent_node_id", "parent_node_name", scene)
+            {
+                if let Some(parent_entry) = scene.render_ref_for_node(pid) {
+                    if let Ok(child_ids) =
+                        super::helpers::resolve_multi_node_ids(args, scene, false)
+                    {
+                        for cid in child_ids {
+                            if let Some(node) = scene.nodes.get(&cid) {
+                                if !parent_entry.type_file.allows_node_kind(node.kind) {
+                                    return Err(AiError::Core(CoreError::GroupTypeMismatch {
+                                        group_path: parent_entry.group_path.to_string(),
+                                        expected: parent_entry.type_file.to_string(),
+                                        kind: node.kind,
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                    return Ok(Some(parent_entry.group_path.clone()));
+                }
+            }
+            Ok(explicit_group_path.cloned())
+        }
+        ToolTypeRequirement::Duplicate => {
+            let src_node = target_node.or_else(|| scene.active_lowpoly_node());
+            let owning_group = explicit_group_path.cloned().or_else(|| {
+                src_node
+                    .and_then(|nid| scene.group_path_for_node(nid))
+                    .cloned()
+            });
+            if let (Some(gp), Some(nid)) = (&owning_group, src_node) {
+                if let (Some(entry), Some(node)) =
+                    (scene.render_refs.get(gp), scene.nodes.get(&nid))
+                {
+                    if !entry.type_file.allows_node_kind(node.kind) {
+                        return Err(AiError::Core(CoreError::GroupTypeMismatch {
+                            group_path: gp.to_string(),
+                            expected: entry.type_file.to_string(),
+                            kind: node.kind,
+                        }));
+                    }
+                }
+            }
+            Ok(owning_group)
+        }
+    }
+}
+
+/// Synchronizes `scene.render_refs` after an MCP tool succeeds: registers newly created nodes into
+/// `target_group` (or allocates a destination studio group on cross-medium conversions) and marks
+/// touched groups dirty with refreshed `world_aabb` (`MF6`).
+pub(super) fn sync_render_refs_after_tool(
+    name: &str,
+    scene: &mut SceneState,
+    before_node_ids: &BTreeSet<NodeId>,
+    target_group: Option<&GroupPath>,
+    explicit_touched_node: Option<NodeId>,
+) -> Vec<GroupPath> {
+    if scene.render_refs.is_empty() {
+        return Vec::new();
+    }
+    let created_ids: Vec<NodeId> = scene
+        .nodes
+        .keys()
+        .copied()
+        .filter(|id| !before_node_ids.contains(id))
+        .collect();
+
+    let mut touched_groups = BTreeSet::new();
+
+    if !created_ids.is_empty() {
+        let is_studio = scene.standalone_asset_type_file_lock().is_none();
+        match (name, is_studio) {
+            ("pixel_convert_to_voxel", true) | ("voxel_convert_to_lowpoly", true)
+                if target_group.is_none() =>
+            {
+                let dest_tf = if name == "pixel_convert_to_voxel" {
+                    GroupTypeFile::Voxel
+                } else {
+                    GroupTypeFile::LowPoly
+                };
+                let prefix = if name == "pixel_convert_to_voxel" {
+                    "converted_voxel"
+                } else {
+                    "converted_lowpoly"
+                };
+                if let Some(gp) = allocate_converted_studio_group(scene, prefix) {
+                    let mut entry = RenderRefEntry::new(gp.clone(), dest_tf);
+                    entry.root_node_id = created_ids.first().copied();
+                    entry.member_node_ids = created_ids.iter().copied().collect();
+                    entry.dirty = true;
+                    scene.render_refs.insert(gp.clone(), entry);
+                    let _ = scene.recompute_render_ref_bounds(&gp);
+                    touched_groups.insert(gp);
+                }
+            }
+            _ => {
+                if let Some(gp) = target_group {
+                    if let Some(entry) = scene.render_refs.get_mut(gp) {
+                        for &cid in &created_ids {
+                            if let Some(node) = scene.nodes.get(&cid) {
+                                if entry.type_file.allows_node_kind(node.kind) {
+                                    entry.member_node_ids.insert(cid);
+                                    if entry.root_node_id.is_none() {
+                                        entry.root_node_id = Some(cid);
+                                    }
+                                    entry.dirty = true;
+                                }
+                            }
+                        }
+                    }
+                    let _ = scene.recompute_render_ref_bounds(gp);
+                    touched_groups.insert(gp.clone());
+                }
+            }
+        }
+    }
+
+    let mut dirty_nodes = created_ids;
+    if let Some(nid) = explicit_touched_node {
+        dirty_nodes.push(nid);
+    }
+    for gp in scene.mark_render_refs_dirty_for_nodes(&dirty_nodes) {
+        touched_groups.insert(gp);
+    }
+    if let Some(gp) = target_group {
+        if let Some(entry) = scene.render_refs.get_mut(gp) {
+            entry.dirty = true;
+        }
+        let _ = scene.recompute_render_ref_bounds(gp);
+        touched_groups.insert(gp.clone());
+    }
+
+    touched_groups.into_iter().collect()
+}
+
+fn allocate_converted_studio_group(scene: &SceneState, base: &str) -> Option<GroupPath> {
+    if let Ok(first) = GroupPath::studio_group(base) {
+        if !scene.render_refs.contains_key(&first) {
+            return Some(first);
+        }
+    }
+    for seq in 2u32..10_000 {
+        if let Ok(cand) = GroupPath::studio_group(&format!("{base}_{seq}")) {
+            if !scene.render_refs.contains_key(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Validates workspace auth & sandbox paths for disk-write tools during `dry_run` so security
+/// denials are never bypassed (`SEC-10`, shared by `scene_batch` and `tessel_change`).
+pub(super) fn validate_dry_run_disk_write(
+    sub_name: &str,
+    sub_args: &Value,
+    allowed_export_dir: &Path,
+    active_workspace: Option<&tessel_io::WorkspaceEntry>,
+) -> Result<(), AiError> {
+    let is_ws = active_workspace.is_some();
+    match sub_name {
+        "workspace_mkdir" => {
+            let ws = active_workspace.ok_or(AiError::WorkspaceRequired)?;
+            let path = sub_args
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AiError::InvalidArguments("missing string 'path'".into()))?;
+            let _ = tessel_io::resolve_workspace_path(&ws.root_dir, path)?;
+        }
+        "workspace_move_file" => {
+            let ws = active_workspace.ok_or(AiError::WorkspaceRequired)?;
+            let from = sub_args
+                .get("from")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AiError::InvalidArguments("missing string 'from'".into()))?;
+            let to = sub_args
+                .get("to")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AiError::InvalidArguments("missing string 'to'".into()))?;
+            let _ = tessel_io::resolve_workspace_path(&ws.root_dir, from)?;
+            let _ = tessel_io::resolve_workspace_path(&ws.root_dir, to)?;
+        }
+        "project_save"
+        | "project_export"
+        | "pixel_export_sprite_sheet"
+        | "character_export_rig"
+        | "viewport_render_turntable_gif" => {
+            if let Some(filename) = sub_args.get("filename").and_then(Value::as_str) {
+                let _ = tessel_io::resolve_sandbox_file_path(allowed_export_dir, filename, is_ws)?;
+            }
+        }
+        "project_convert_legacy" => {
+            if let Some(filename) = sub_args.get("filename").and_then(Value::as_str) {
+                let _ = tessel_io::resolve_sandbox_file_path(allowed_export_dir, filename, is_ws)?;
+            }
+            if let Some(output_filename) = sub_args.get("output_filename").and_then(Value::as_str) {
+                let _ = tessel_io::resolve_sandbox_file_path(
+                    allowed_export_dir,
+                    output_filename,
+                    is_ws,
+                )?;
+            }
+        }
+        "project_prefab_save" => {
+            if let Some(raw_name) = sub_args.get("name").and_then(Value::as_str) {
+                let trimmed = raw_name.trim();
+                let rel = if trimmed.ends_with(tessel_io::PREFAB_FILE_SUFFIX) {
+                    format!("prefabs/{trimmed}")
+                } else {
+                    format!("prefabs/{trimmed}{}", tessel_io::PREFAB_FILE_SUFFIX)
+                };
+                let _ = tessel_io::resolve_sandbox_file_path(allowed_export_dir, &rel, is_ws)?;
+            }
+        }
+        "mesh_bake_maps" => {
+            if let Some(prefix) = sub_args.get("output_prefix").and_then(Value::as_str) {
+                let _ = tessel_io::resolve_sandbox_file_path(
+                    allowed_export_dir,
+                    &format!("{prefix}_albedo.png"),
+                    is_ws,
+                )?;
+            }
+        }
+        "mesh_bake_vat" => {
+            if let Some(stem) = sub_args.get("output_stem").and_then(Value::as_str) {
+                let _ = tessel_io::resolve_sandbox_file_path(
+                    allowed_export_dir,
+                    &format!("{stem}_vat.json"),
+                    is_ws,
+                )?;
+            }
+        }
+        "viewport_render_bookmarks" => {
+            if let Some(prefix) = sub_args
+                .get("prefix")
+                .or_else(|| sub_args.get("output_prefix"))
+                .and_then(Value::as_str)
+            {
+                let _ = tessel_io::resolve_sandbox_file_path(
+                    allowed_export_dir,
+                    &format!("{prefix}_bookmark.png"),
+                    is_ws,
+                )?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}

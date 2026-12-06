@@ -126,6 +126,33 @@ impl GroupTypeFile {
             Self::Pixel | Self::Voxel | Self::LowMidPoly | Self::MidHighPoly => None,
         }
     }
+
+    /// Maximum triangle ceiling per mesh enforced for this `type_file` tier (`MF6`, `§3`).
+    /// Returns `0` for non-polygonal mediums (`pixel` and `voxel`).
+    pub const fn max_triangles_per_mesh(self) -> usize {
+        match self {
+            Self::Pixel | Self::Voxel => 0,
+            Self::LowPoly => 10_000,
+            Self::LowMidPoly => 30_000,
+            Self::MidPoly => 100_000,
+            Self::MidHighPoly => 250_000,
+        }
+    }
+
+    /// Returns `true` when dense sculpting or smooth subdivision is permitted on this tier (`MF6`, `§3`).
+    /// Pure `low-poly` strictly rejects dense sculpting and smooth subdivision to preserve crisp silhouettes.
+    pub const fn allows_dense_sculpt_or_smooth_subdivide(self) -> bool {
+        matches!(self, Self::LowMidPoly | Self::MidPoly | Self::MidHighPoly)
+    }
+
+    /// Maximum `mesh_smooth_subdivide` levels allowed per invocation for this tier (`MF6`, `§3`).
+    pub const fn max_smooth_subdivide_levels(self) -> u32 {
+        match self {
+            Self::Pixel | Self::Voxel | Self::LowPoly => 0,
+            Self::LowMidPoly => 1,
+            Self::MidPoly | Self::MidHighPoly => 2,
+        }
+    }
 }
 
 impl fmt::Display for GroupTypeFile {
@@ -700,6 +727,19 @@ mod tests {
         assert!(GroupTypeFile::MidPoly.allows_node_kind(NodeKind::Light));
         assert!(!GroupTypeFile::MidPoly.allows_node_kind(NodeKind::PixelCanvas));
         assert!(!GroupTypeFile::MidPoly.allows_node_kind(NodeKind::VoxelVolume));
+
+        assert_eq!(GroupTypeFile::Pixel.max_triangles_per_mesh(), 0);
+        assert_eq!(GroupTypeFile::Voxel.max_triangles_per_mesh(), 0);
+        assert_eq!(GroupTypeFile::LowPoly.max_triangles_per_mesh(), 10_000);
+        assert_eq!(GroupTypeFile::LowMidPoly.max_triangles_per_mesh(), 30_000);
+        assert_eq!(GroupTypeFile::MidPoly.max_triangles_per_mesh(), 100_000);
+        assert_eq!(GroupTypeFile::MidHighPoly.max_triangles_per_mesh(), 250_000);
+        assert!(!GroupTypeFile::LowPoly.allows_dense_sculpt_or_smooth_subdivide());
+        assert!(GroupTypeFile::LowMidPoly.allows_dense_sculpt_or_smooth_subdivide());
+        assert_eq!(GroupTypeFile::LowPoly.max_smooth_subdivide_levels(), 0);
+        assert_eq!(GroupTypeFile::LowMidPoly.max_smooth_subdivide_levels(), 1);
+        assert_eq!(GroupTypeFile::MidPoly.max_smooth_subdivide_levels(), 2);
+        assert_eq!(GroupTypeFile::MidHighPoly.max_smooth_subdivide_levels(), 2);
     }
 
     #[test]

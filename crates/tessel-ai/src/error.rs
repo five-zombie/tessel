@@ -66,6 +66,19 @@ impl AiError {
             Self::Core(CoreError::NodeNotFound(_)) => "NODE_NOT_FOUND",
             Self::Core(CoreError::InvalidPaletteIndex) => "INVALID_PALETTE_INDEX",
             Self::Core(CoreError::OutOfBounds) | Self::OutOfBounds => "OUT_OF_BOUNDS",
+            Self::Core(CoreError::ViewRendererReadOnly) => "VIEW_RENDERER_READ_ONLY",
+            Self::Core(CoreError::GroupTypeMismatch { .. })
+            | Self::Io(IoError::GroupTypeViolation { .. }) => "GROUP_TYPE_MISMATCH",
+            Self::Core(CoreError::InvalidGroupTypeFile(_)) => "INVALID_GROUP_TYPE_FILE",
+            Self::Core(CoreError::InvalidGroupPath(_)) => "INVALID_GROUP_PATH",
+            Self::Core(CoreError::RenderRefNotFound(_)) => "RENDER_REF_NOT_FOUND",
+            Self::Io(IoError::UnsupportedNestedStudioImport(_)) => {
+                "UNSUPPORTED_NESTED_STUDIO_IMPORT"
+            }
+            Self::Io(IoError::LegacyFormatRequiresConverter { .. }) => {
+                "LEGACY_FORMAT_REQUIRES_CONVERTER"
+            }
+            Self::Io(IoError::InvalidBundleLayout(_)) => "INVALID_BUNDLE_LAYOUT",
             Self::Io(IoError::ExportPathDenied(_)) => "EXPORT_PATH_DENIED",
             Self::Io(IoError::WorkspaceAccessDenied(_)) => "WORKSPACE_ACCESS_DENIED",
             Self::WorkspaceRequired => "WORKSPACE_REQUIRED",
@@ -90,6 +103,14 @@ impl AiError {
             "NODE_NOT_FOUND" => "Read tessel://scene/summary to list valid node IDs.",
             "INVALID_PALETTE_INDEX" => "Use a palette index between 1 and 255.",
             "OUT_OF_BOUNDS" => "Keep voxel coordinates within [-256, 256].",
+            "VIEW_RENDERER_READ_ONLY" => "Exit View Renderer mode via viewport_set_view_renderer(active=false) before mutating the scene.",
+            "GROUP_TYPE_MISMATCH" => "Ensure the target node kind, polygon tier, or operation complies with the group's type_file (pixel, voxel, low-poly, low-mid-poly, mid-poly, mid-high-poly).",
+            "INVALID_GROUP_TYPE_FILE" => "Use one of: pixel, voxel, low-poly, low-mid-poly, mid-poly, mid-high-poly (high-poly is not supported).",
+            "INVALID_GROUP_PATH" => "Use a canonical relative POSIX group path like 'group-scene' or 'group-scenes/<group>' without '..' or leading/trailing '/'.",
+            "RENDER_REF_NOT_FOUND" => "Call scene_inspect to list active studio/ref group_paths before targeting one.",
+            "UNSUPPORTED_NESTED_STUDIO_IMPORT" => "Import .tessel, .glb, or .obj modules into .tesselstudio; nesting a .tesselstudio inside another .tesselstudio is forbidden.",
+            "LEGACY_FORMAT_REQUIRES_CONVERTER" => "Convert legacy v1/v2 .tessel archives first using project_convert_legacy.",
+            "INVALID_BUNDLE_LAYOUT" => "Provide a valid modular .tessel or .tesselstudio v3 bundle directory.",
             "BATCH_LIMIT_EXCEEDED" => "Split large fills into smaller boxes under 50,000 voxels.",
             "EXPORT_PATH_DENIED" => "Provide a relative filename without '..' traversal.",
             "WORKSPACE_ACCESS_DENIED" => "Provide a relative path strictly inside the authorized workspace directory without '..' or symlink escapes.",

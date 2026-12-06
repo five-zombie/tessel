@@ -15,7 +15,7 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "scene_inspect",
-            "description": "List and inspect scene nodes (id, name, kind, position, scale, local bounds, world_bounds, face/voxel counts) and active palette colors (1..=255). Supports optional parent_id, name_glob/node_name filter, summary_only compact mode, and include_palette toggle.",
+            "description": "List and inspect scene nodes, active palette colors (1..=255), and modular studio/ref groups (with precomputed world_aabb, type_file, zone_id, occluder_role, collision_profile). Supports parent_id, name_glob/node_name, group_path scoping, limit/offset pagination, include_bounds toggle (false skips per-node vertex/voxel AABB computation and relies on O(1) studio/ref world_aabb), summary_only compact mode, include_groups, and include_palette.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -31,6 +31,29 @@ pub(super) fn scene_tools() -> Vec<Value> {
                     "node_name": {
                         "type": "string",
                         "description": "Alias for name_glob"
+                    },
+                    "group_path": {
+                        "type": "string",
+                        "description": "Scope inspection to a specific modular studio/ref GroupPath (e.g. 'group-scene' or 'group-scenes/zona_f_showroom')"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 500,
+                        "description": "Maximum number of nodes returned in this page (1..=500); enables paginated output with next_offset/has_more"
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "0-based start offset into the filtered node list for pagination (default 0)"
+                    },
+                    "include_bounds": {
+                        "type": "boolean",
+                        "description": "When false, skips per-node world_bounds computation and reads group world_aabb directly from studio/ref in O(1) (default true)"
+                    },
+                    "include_groups": {
+                        "type": "boolean",
+                        "description": "Include modular studio/ref group summaries with precomputed world_aabb and type_file (defaults to true when studio/ref entries exist)"
                     },
                     "summary_only": {
                         "type": "boolean",
@@ -164,6 +187,69 @@ pub(super) fn scene_tools() -> Vec<Value> {
                     }
                 },
                 "required": ["calls"]
+            }
+        }),
+        json!({
+            "name": "tessel_change",
+            "description": "Execute paginated, deadline-bounded, group-aware mutations across a .tessel or .tesselstudio scene with zero-clone Delta-Journal page rollback, strict type_file & View Renderer guards, max_targets (default 250, ceiling 500), execution_deadline_ms (default 2500ms), gpu_rebuild_budget (max 32 dirty refs/page), cursor/next_cursor pagination, and dry_run preview.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "targets": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 4096,
+                        "description": "Ordered list of target tool calls executed in paginated slices",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "group_path": {
+                                    "type": "string",
+                                    "description": "Optional canonical modular GroupPath (e.g. 'group-scene' or 'group-scenes/zona_f/car')"
+                                },
+                                "name": { "type": "string" },
+                                "arguments": { "type": "object" }
+                            },
+                            "required": ["name"]
+                        }
+                    },
+                    "cursor": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "0-based start index into 'targets' to resume a paginated tessel_change sequence (default 0)"
+                    },
+                    "max_targets": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 500,
+                        "description": "Maximum targets processed in this page (default 250, hard ceiling 500)"
+                    },
+                    "execution_deadline_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 30000,
+                        "description": "Soft execution time budget in milliseconds; stops cleanly before tunnel timeout and returns next_cursor (default 2500)"
+                    },
+                    "gpu_rebuild_budget": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 32,
+                        "description": "Maximum distinct dirty RenderRefEntry groups touched in this page (default 32, hard ceiling 32)"
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "When true, validates View Renderer lock, tool modes, paths, and type_file rules and previews affected groups/target counts without mutating scene, history, or disk (default false)"
+                    },
+                    "continue_on_error": {
+                        "type": "boolean",
+                        "description": "When true, records per-target errors and continues remaining targets in the current page instead of rolling back atomically (default false)"
+                    },
+                    "compact": {
+                        "type": "boolean",
+                        "description": "When true, omits verbose per-target 'results' array (default false)"
+                    }
+                },
+                "required": ["targets"]
             }
         }),
         json!({

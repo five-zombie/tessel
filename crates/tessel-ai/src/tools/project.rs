@@ -38,6 +38,24 @@ pub(super) fn project_tools() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "viewport_set_view_renderer",
+            "description": "Enable or disable strict read-only View Renderer walkthrough mode (renders Poly + Voxel + Pixel together and blocks all scene/geometry/transform mutations until disabled) and/or select the active walkthrough helper ('camera_walk_noclip' or 'spawn_character_helper').",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "active": {
+                        "type": "boolean",
+                        "description": "Enable (true) or exit (false) strict read-only View Renderer walkthrough mode"
+                    },
+                    "helper": {
+                        "type": "string",
+                        "enum": ["camera_walk_noclip", "spawn_character_helper"],
+                        "description": "Walkthrough helper active during View Renderer mode ('camera_walk_noclip' free-cam noclip or 'spawn_character_helper' grounded physics capsule)"
+                    }
+                }
+            }
+        }),
+        json!({
             "name": "project_new",
             "description": "Reset the active scene and undo history to a fresh empty project (optionally setting the starting mode).",
             "inputSchema": {
@@ -61,11 +79,102 @@ pub(super) fn project_tools() -> Vec<Value> {
         }),
         json!({
             "name": "project_open",
-            "description": "Load an editable .tessel project archive from the allowed export directory (or active authorized workspace root), replacing the active scene and resetting undo history.",
+            "description": "Load an editable .tessel or .tesselstudio project (v3 modular bundle directory or project archive) from the allowed export directory (or active authorized workspace root), replacing the active scene and resetting undo history.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "filename": { "type": "string" },
+                    "workspace_id": { "type": "string", "description": "Optional authorized workspace ID (optional when X-Tessel-Workspace-Id HTTP header is provided)" }
+                },
+                "required": ["filename"]
+            }
+        }),
+        json!({
+            "name": "project_import_module",
+            "description": "Contextually import a modular .tessel (v3), .glb, or .obj asset from exports/ or active authorized workspace into a main group-scene or selected child-group (strictly rejects nested .tesselstudio bundles, remaps NodeIds/palette/rig atomically with Undo/Redo, and enforces type_file).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "filename": {
+                        "type": "string",
+                        "description": "Relative path to a .tessel (v3 bundle directory), .glb, or .obj module inside exports/ or active workspace root"
+                    },
+                    "target": {
+                        "type": "string",
+                        "enum": ["studio", "standalone_asset"],
+                        "description": "Target workspace container ('studio' for .tesselstudio group-scenes/child-group, 'standalone_asset' for single group-scene .tessel; auto-detected when omitted)"
+                    },
+                    "placement": {
+                        "type": "string",
+                        "enum": ["auto", "main_group", "child_of"],
+                        "description": "Contextual placement in studio mode: 'auto' (child-group of selected group or new main group), 'main_group', or 'child_of' (requires parent_group_path)"
+                    },
+                    "parent_group_path": {
+                        "type": "string",
+                        "description": "Parent studio GroupPath (e.g. 'group-scenes/zona_f_showroom') when importing as a child-group"
+                    },
+                    "group_name": {
+                        "type": "string",
+                        "description": "Optional directory/group segment name override for the imported group"
+                    },
+                    "type_file": {
+                        "type": "string",
+                        "enum": ["pixel", "voxel", "low-poly", "low-mid-poly", "mid-poly", "mid-high-poly"],
+                        "description": "Optional GroupTypeFile override (rejects high-poly; must be compatible with imported node kinds)"
+                    },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "replace_existing_rig": {
+                        "type": "boolean",
+                        "description": "Allow an imported .tessel/.glb rig to replace an existing CharacterRig (default false)"
+                    },
+                    "workspace_id": { "type": "string", "description": "Optional authorized workspace ID (optional when X-Tessel-Workspace-Id HTTP header is provided)" }
+                },
+                "required": ["filename"]
+            }
+        }),
+        json!({
+            "name": "project_convert_legacy",
+            "description": "Convert a legacy v1/v2 .tessel (ZIP+JSON) archive inside exports/ or active authorized workspace into a modular v3 .tessel asset bundle (or split mixed-medium scenes into a .tesselstudio bundle), with automatic .bak backup and palette cleanup.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "filename": {
+                        "type": "string",
+                        "description": "Relative path to the legacy v1/v2 .tessel archive inside exports/ or active workspace root"
+                    },
+                    "output_filename": {
+                        "type": "string",
+                        "description": "Optional relative destination path inside exports/ or active workspace root"
+                    },
+                    "create_backup": {
+                        "type": "boolean",
+                        "description": "Create an automatic .bak copy of the legacy archive before conversion (default true)"
+                    },
+                    "cleanup_palette": {
+                        "type": "boolean",
+                        "description": "Repair dangling palette indices and prune unused slots during conversion (default true)"
+                    },
+                    "replace_in_place": {
+                        "type": "boolean",
+                        "description": "Replace the legacy regular file when output_filename is omitted or matches filename (default true)"
+                    },
+                    "type_file": {
+                        "type": "string",
+                        "enum": ["pixel", "voxel", "low-poly", "low-mid-poly", "mid-poly", "mid-high-poly"],
+                        "description": "Optional GroupTypeFile override for single-medium .tessel conversion"
+                    },
+                    "zstd_level": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 22,
+                        "description": "Zstd compression level 1..=22 (default 3)"
+                    },
+                    "open_after": {
+                        "type": "boolean",
+                        "description": "Load the converted v3 bundle into the active scene immediately after conversion (default false; blocked while View Renderer lock is active)"
+                    },
                     "workspace_id": { "type": "string", "description": "Optional authorized workspace ID (optional when X-Tessel-Workspace-Id HTTP header is provided)" }
                 },
                 "required": ["filename"]
