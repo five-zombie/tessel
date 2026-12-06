@@ -26,3 +26,5 @@
 - `smoke_mf5c_view_renderer_renders_poly_voxel_pixel_and_capsule_overlay` (function, line 3366) calls 8 linked, 41 skipped (local-receiver 35, external-callee 6)
 - `smoke_c1c_realtime_ssao_contact_shadows_draft_bypass_and_msaa_parity` (function, line 3517) calls 10 linked, 50 skipped (local-receiver 30, external-callee 20)
 - `smoke_c2b_wrap_sss_warm_shift_and_fresnel_noise_dissolve` (function, line 3723) calls 9 linked, 52 skipped (local-receiver 39, external-callee 13)
+- `smoke_c2c_color_grading_split_toning_vignette_and_dof` (function, line 3914) calls 13 linked, 83 skipped (local-receiver 62, external-callee 21)
+- `smoke_c2d_mipmaps_anisotropy_cubemap_and_planar_reflections` (function, line 4226) calls 18 linked, 75 skipped (local-receiver 58, external-callee 17)

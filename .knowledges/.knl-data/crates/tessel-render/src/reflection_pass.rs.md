@@ -1,0 +1,22 @@
+# crates/tessel-render/src/reflection_pass.rs
+
+- imports: 3 exact, 0 lazy (7 specifiers unresolved)
+- `ReflectionCubeUniform` (struct, line 24)
+- `compute_planar_reflection_matrix` (function, line 39) calls 1 linked, 6 skipped (local-receiver 6)
+- `hash_cubemap_env` (function, line 49) calls 1 linked, 5 skipped (local-receiver 4, external-callee 1)
+- `PlanarTargets` (struct, line 77)
+- `create_planar_targets` (function, line 84) calls 0 linked, 10 skipped (local-receiver 8, external-callee 2)
+- `CubeSlice` (struct, line 122)
+- `ReflectionPass` (struct, line 132)
+- `ReflectionPass.new` (method, line 147) calls 1 linked, 51 skipped (local-receiver 24, external-callee 27)
+- `ReflectionPass.resize` (method, line 290) calls 1 linked, 0 skipped
+- `ReflectionPass.cubemap_view` (method, line 295)
+- `ReflectionPass.planar_view` (method, line 300)
+- `ReflectionPass.dummy_planar_view` (method, line 305)
+- `ReflectionPass.cubemap_bake_count` (method, line 310) calls 0 linked, 1 skipped (local-receiver 1)
+- `ReflectionPass.planar_render_count` (method, line 315) calls 0 linked, 1 skipped (local-receiver 1)
+- `ReflectionPass.ensure_dummy_initialized` (method, line 319) calls 0 linked, 5 skipped (local-receiver 3, external-callee 2)
+- `ReflectionPass.update_cubemap_if_needed` (method, line 348) calls 6 linked, 23 skipped (local-receiver 19, external-callee 4)
+- `ReflectionPass.render_planar` (method, line 407) calls 1 linked, 11 skipped (local-receiver 7, external-callee 4)
+- `planar_reflection_matrix_mirrors_y_across_plane_height` (function, line 449) calls 1 linked, 4 skipped (local-receiver 4)
+- `reflection_cube_uniform_layout_matches_wgsl_alignment` (function, line 460)
