@@ -4447,6 +4447,43 @@ fn show_post_process_section(
 
     track(ui.add(egui::Slider::new(&mut pp.exposure, 0.05..=8.0).text("Exposure")));
     track(ui.checkbox(&mut pp.aces_enabled, "ACES Tone Mapping"));
+
+    ui.add_space(2.0);
+    ui.label(
+        RichText::new("Color Grading & Vignette")
+            .size(11.0)
+            .color(tokens::ON_SURFACE_VARIANT),
+    );
+    track(ui.add(egui::Slider::new(&mut pp.contrast, 0.5..=2.0).text("Contrast")));
+    track(ui.add(egui::Slider::new(&mut pp.saturation, 0.0..=2.0).text("Saturation")));
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Shadow Tint")
+                .size(11.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        track(color_edit_srgb_f32(ui, &mut pp.shadow_tint));
+        ui.label(
+            RichText::new("Highlight")
+                .size(11.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        track(color_edit_srgb_f32(ui, &mut pp.highlight_tint));
+    });
+    track(ui.add(egui::Slider::new(&mut pp.vignette_strength, 0.0..=1.0).text("Vignette")));
+
+    track(ui.checkbox(&mut pp.dof_enabled, "Depth of Field (DoF)"));
+    if pp.dof_enabled {
+        track(
+            ui.add(
+                egui::Slider::new(&mut pp.dof_focus_distance, 0.1..=500.0)
+                    .logarithmic(true)
+                    .text("Focus Dist (m)"),
+            ),
+        );
+        track(ui.add(egui::Slider::new(&mut pp.dof_aperture, 0.0..=1.0).text("Aperture")));
+    }
+
     track(ui.checkbox(
         &mut pp.allow_post_process_in_npr,
         "Allow Post-Process in Sumi-e",
@@ -4557,6 +4594,47 @@ fn show_environment_and_grid_section(
                         .step_by(1.0)
                         .suffix("°")
                         .text("IBL Rotation"),
+                ),
+            );
+            track(ui.checkbox(
+                &mut env.reflection_probe_enabled,
+                "Cubemap Reflection Probe",
+            ));
+            if env.reflection_probe_enabled {
+                track(
+                    ui.add(
+                        egui::Slider::new(&mut env.reflection_probe_intensity, 0.0..=3.0)
+                            .step_by(0.05)
+                            .text("Probe Intensity"),
+                    ),
+                );
+            }
+        }
+        track(ui.checkbox(
+            &mut env.planar_reflection_enabled,
+            "Planar Reflections (Water/Floor)",
+        ));
+        if env.planar_reflection_enabled {
+            track(
+                ui.add(
+                    egui::Slider::new(&mut env.planar_reflection_height, -100.0..=100.0)
+                        .step_by(0.05)
+                        .suffix("m")
+                        .text("Plane Height"),
+                ),
+            );
+            track(
+                ui.add(
+                    egui::Slider::new(&mut env.planar_reflection_intensity, 0.0..=2.0)
+                        .step_by(0.05)
+                        .text("Planar Intensity"),
+                ),
+            );
+            track(
+                ui.add(
+                    egui::Slider::new(&mut env.planar_reflection_roughness_cutoff, 0.05..=1.0)
+                        .step_by(0.05)
+                        .text("Roughness Cutoff"),
                 ),
             );
         }
@@ -6366,8 +6444,22 @@ mod tests {
         });
         assert!(find_label_center(&out_ssao.shapes, "Radius (m)").is_some());
         assert!(find_label_center(&out_ssao.shapes, "Bias").is_some());
+        assert!(find_label_center(&out_ssao.shapes, "Contrast").is_some());
+        assert!(find_label_center(&out_ssao.shapes, "Saturation").is_some());
+        assert!(find_label_center(&out_ssao.shapes, "Vignette").is_some());
 
-        let reset_pos = find_label_center(&out_ssao.shapes, "Reset").unwrap();
+        let dof_pos = find_label_center(&out_ssao.shapes, "Depth of Field (DoF)").unwrap();
+        click_at(&ctx, dof_pos, |c| {
+            draw_inspector(c, &mut scene, &mut history);
+        });
+        assert!(scene.post_process.dof_enabled);
+        let out_dof = ctx.run(base_input.clone(), |c| {
+            draw_inspector(c, &mut scene, &mut history);
+        });
+        assert!(find_label_center(&out_dof.shapes, "Focus Dist (m)").is_some());
+        assert!(find_label_center(&out_dof.shapes, "Aperture").is_some());
+
+        let reset_pos = find_label_center(&out_dof.shapes, "Reset").unwrap();
         click_at(&ctx, reset_pos, |c| {
             draw_inspector(c, &mut scene, &mut history);
         });
@@ -6375,6 +6467,7 @@ mod tests {
 
         // Undo Reset restores previous post-processing state.
         history.undo(&mut scene).unwrap();
+        assert!(scene.post_process.dof_enabled);
         assert!(scene.post_process.ssao_enabled);
         assert!(scene.post_process.bloom_enabled);
         assert!(scene.post_process.fog_enabled);

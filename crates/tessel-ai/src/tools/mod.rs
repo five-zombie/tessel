@@ -797,6 +797,19 @@ mod tests {
             json!({"ssao_intensity": 5.0}),
             json!({"ssao_bias": -0.1}),
             json!({"ssao_bias": 1.0}),
+            json!({"contrast": 0.1}),
+            json!({"contrast": 3.0}),
+            json!({"saturation": -0.1}),
+            json!({"saturation": 3.0}),
+            json!({"shadow_tint": [1.5, 0.5, 0.5]}),
+            json!({"highlight_tint": [-0.2, 1.0, 1.0]}),
+            json!({"vignette_strength": -0.1}),
+            json!({"vignette_strength": 1.5}),
+            json!({"dof_enabled": "yes"}),
+            json!({"dof_focus_distance": 0.01}),
+            json!({"dof_focus_distance": 900.0}),
+            json!({"dof_aperture": -0.1}),
+            json!({"dof_aperture": 1.5}),
         ] {
             assert!(
                 matches!(
@@ -825,6 +838,14 @@ mod tests {
                 "bloom_intensity": 0.8,
                 "exposure": 1.2,
                 "aces_enabled": true,
+                "contrast": 1.25,
+                "saturation": 1.35,
+                "shadow_tint": [0.82, 0.90, 1.0],
+                "highlight_tint": [1.0, 0.92, 0.80],
+                "vignette_strength": 0.4,
+                "dof_enabled": true,
+                "dof_focus_distance": 12.0,
+                "dof_aperture": 0.55,
                 "fog_enabled": true,
                 "fog_color": [0.1, 0.15, 0.2],
                 "fog_density": 0.03,
@@ -845,11 +866,84 @@ mod tests {
         assert_eq!(summary["post_process"]["bloom_enabled"], json!(true));
         assert_eq!(summary["post_process"]["fog_enabled"], json!(true));
         assert!((summary["post_process"]["exposure"].as_f64().unwrap() - 1.2).abs() < 1e-4);
+        assert!((summary["post_process"]["contrast"].as_f64().unwrap() - 1.25).abs() < 1e-4);
+        assert!((summary["post_process"]["saturation"].as_f64().unwrap() - 1.35).abs() < 1e-4);
+        assert!(
+            (summary["post_process"]["vignette_strength"]
+                .as_f64()
+                .unwrap()
+                - 0.4)
+                .abs()
+                < 1e-4
+        );
+        assert_eq!(summary["post_process"]["dof_enabled"], json!(true));
+        assert!(
+            (summary["post_process"]["dof_focus_distance"]
+                .as_f64()
+                .unwrap()
+                - 12.0)
+                .abs()
+                < 1e-4
+        );
+        assert!((summary["post_process"]["dof_aperture"].as_f64().unwrap() - 0.55).abs() < 1e-4);
 
         history.undo(&mut scene).expect("undo post_process");
         assert!(!scene.post_process.ssao_enabled);
+        assert!(!scene.post_process.dof_enabled);
+        assert!((scene.post_process.contrast - 1.0).abs() < 1e-6);
+        assert!((scene.post_process.vignette_strength - 0.0).abs() < 1e-6);
         assert!(!scene.post_process.bloom_enabled);
         assert!(!scene.post_process.fog_enabled);
+
+        // 3a. C2d scene_set_environment reflection probe & planar reflection validation + roundtrip + undo.
+        for bad_env in [
+            json!({"reflection_probe_enabled": "yes"}),
+            json!({"reflection_probe_intensity": -0.1}),
+            json!({"reflection_probe_intensity": 5.0}),
+            json!({"planar_reflection_enabled": 1}),
+            json!({"planar_reflection_height": 2000.0}),
+            json!({"planar_reflection_intensity": 3.0}),
+            json!({"planar_reflection_roughness_cutoff": 0.01}),
+            json!({"planar_reflection_roughness_cutoff": 1.5}),
+        ] {
+            assert!(
+                matches!(
+                    execute_tool_call(
+                        "scene_set_environment",
+                        &bad_env,
+                        &mut scene,
+                        &mut history,
+                        &export_dir
+                    ),
+                    Err(AiError::InvalidArguments(_))
+                ),
+                "expected InvalidArguments for {bad_env}"
+            );
+        }
+        let env_refl_res = execute_tool_call(
+            "scene_set_environment",
+            &json!({
+                "reflection_probe_enabled": true,
+                "reflection_probe_intensity": 1.4,
+                "planar_reflection_enabled": true,
+                "planar_reflection_height": 0.25,
+                "planar_reflection_intensity": 1.1,
+                "planar_reflection_roughness_cutoff": 0.35
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("scene_set_environment reflections");
+        assert_eq!(env_refl_res["ok"], json!(true));
+        assert!(scene.environment.reflection_probe_enabled);
+        assert!((scene.environment.reflection_probe_intensity - 1.4).abs() < 1e-5);
+        assert!(scene.environment.planar_reflection_enabled);
+        assert!((scene.environment.planar_reflection_height - 0.25).abs() < 1e-5);
+        assert!((scene.environment.planar_reflection_intensity - 1.1).abs() < 1e-5);
+        assert!((scene.environment.planar_reflection_roughness_cutoff - 0.35).abs() < 1e-5);
+        history.undo(&mut scene).expect("undo env reflections");
+        assert!(!scene.environment.planar_reflection_enabled);
 
         // 3b. S1 MCP parity tools: scene_set_sumie_settings, character_rename_bone,
         // character_reparent_bone, and project_new.
@@ -1655,6 +1749,14 @@ mod tests {
         assert!((legacy_pp.ssao_radius - 0.5).abs() < 1e-6);
         assert!((legacy_pp.ssao_intensity - 1.0).abs() < 1e-6);
         assert!((legacy_pp.ssao_bias - 0.025).abs() < 1e-6);
+        assert!((legacy_pp.contrast - 1.0).abs() < 1e-6);
+        assert!((legacy_pp.saturation - 1.0).abs() < 1e-6);
+        assert_eq!(legacy_pp.shadow_tint, [1.0, 1.0, 1.0]);
+        assert_eq!(legacy_pp.highlight_tint, [1.0, 1.0, 1.0]);
+        assert!((legacy_pp.vignette_strength - 0.0).abs() < 1e-6);
+        assert!(!legacy_pp.dof_enabled);
+        assert!((legacy_pp.dof_focus_distance - 8.0).abs() < 1e-6);
+        assert!((legacy_pp.dof_aperture - 0.35).abs() < 1e-6);
         let legacy_sumie: tessel_core::SumieSettings =
             serde_json::from_str(r#"{"outline_width":0.02}"#).unwrap();
         assert_eq!(legacy_sumie.band_thresholds, [0.22, 0.58]);

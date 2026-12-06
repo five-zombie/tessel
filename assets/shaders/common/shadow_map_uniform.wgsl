@@ -26,4 +26,10 @@ struct ShadowMapUniform {
     hemi_ground_ibl: vec4<f32>,
     /// [ibl_rot_cos, ibl_rot_sin, sky_sun_glow, 0.0]
     ibl_params: vec4<f32>,
+    /// Mirrored camera view-projection for the horizontal planar reflection pass (`C2d`)
+    planar_view_proj: mat4x4<f32>,
+    /// [planar_height, planar_intensity_effective, planar_roughness_cutoff, is_planar_pass (1.0/0.0)] (`C2d`)
+    planar_params: vec4<f32>,
+    /// [viewport_width, viewport_height, reflection_probe_active (1.0/0.0), reflection_probe_intensity] (`C2d`)
+    planar_viewport: vec4<f32>,
 };

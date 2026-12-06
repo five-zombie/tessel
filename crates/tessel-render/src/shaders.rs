@@ -124,6 +124,7 @@ mod tests {
     const BLOOM_UPSAMPLE_WGSL: &str = include_str!("../../../assets/shaders/bloom_upsample.wgsl");
     const PIXEL_2D_WGSL: &str = include_str!("../../../assets/shaders/pixel_2d.wgsl");
     const POST_COMPOSITE_WGSL: &str = include_str!("../../../assets/shaders/post_composite.wgsl");
+    const REFLECTION_CUBE_WGSL: &str = include_str!("../../../assets/shaders/reflection_cube.wgsl");
     const SSAO_WGSL: &str = include_str!("../../../assets/shaders/ssao.wgsl");
     const SSAO_BLUR_WGSL: &str = include_str!("../../../assets/shaders/ssao_blur.wgsl");
 
@@ -144,6 +145,7 @@ mod tests {
             ("bloom_upsample.wgsl", BLOOM_UPSAMPLE_WGSL.to_string()),
             ("pixel_2d.wgsl", PIXEL_2D_WGSL.to_string()),
             ("post_composite.wgsl", POST_COMPOSITE_WGSL.to_string()),
+            ("reflection_cube.wgsl", REFLECTION_CUBE_WGSL.to_string()),
             ("ssao.wgsl", SSAO_WGSL.to_string()),
             ("ssao_blur.wgsl", SSAO_BLUR_WGSL.to_string()),
         ];
@@ -229,6 +231,20 @@ mod tests {
             assert!(
                 !src.contains("textureSample("),
                 "{name} must not call implicit-derivative textureSample after discard"
+            );
+            assert!(
+                src.contains("textureSampleGrad("),
+                "{name} must use uniformity-safe textureSampleGrad for mipmapping and anisotropy"
+            );
+            assert_eq!(
+                src.matches("fn sample_reflection_probe(").count(),
+                1,
+                "{name} must share a single sample_reflection_probe definition"
+            );
+            assert_eq!(
+                src.matches("fn eval_planar_reflection(").count(),
+                1,
+                "{name} must share a single eval_planar_reflection definition"
             );
             assert!(
                 src.contains("var poisson = POISSON_DISK;"),
@@ -336,8 +352,8 @@ mod tests {
     fn shadow_map_uniform_layout_matches_wgsl_size_and_alignment() {
         let size = std::mem::size_of::<crate::vertex::ShadowMapUniform>();
         assert_eq!(
-            size, 272,
-            "ShadowMapUniform must match 272-byte WGSL layout"
+            size, 368,
+            "ShadowMapUniform must match 368-byte WGSL layout"
         );
         assert_eq!(
             size % 16,

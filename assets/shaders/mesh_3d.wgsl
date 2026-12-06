@@ -37,7 +37,11 @@ fn vs_main(in: VertexIn, inst: InstanceIn) -> VertexOut {
     let handedness = in.tangent.w * select(1.0, -1.0, det_neg > 0.5);
 
     var out: VertexOut;
-    out.clip_pos = camera.view_proj * vec4<f32>(world_pos, 1.0);
+    if (shadow_map.planar_params.w > 0.5) {
+        out.clip_pos = shadow_map.planar_view_proj * vec4<f32>(world_pos, 1.0);
+    } else {
+        out.clip_pos = camera.view_proj * vec4<f32>(world_pos, 1.0);
+    }
     out.world_pos = world_pos;
     out.normal = world_n;
     out.palette_uv = in.palette_uv;
@@ -58,7 +62,18 @@ fn triplanar_paper_grain(world_pos: vec3<f32>, grain_scale: f32) -> f32 {
 
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
-    let sampled_rgba = textureSampleLevel(palette_tex, palette_sampler, in.palette_uv, 0.0);
+    // Explicit screen-space UV derivatives computed in uniform control flow for mipmapping & anisotropy (`C2d`).
+    let dpdx_pal = dpdx(in.palette_uv);
+    let dpdy_pal = dpdy(in.palette_uv);
+    let dpdx_surf = dpdx(in.surface_uv);
+    let dpdy_surf = dpdy(in.surface_uv);
+
+    let is_planar_pass = shadow_map.planar_params.w > 0.5;
+    if (is_planar_pass && in.world_pos.y < shadow_map.planar_params.x + 0.005) {
+        discard;
+    }
+
+    let sampled_rgba = textureSampleGrad(palette_tex, palette_sampler, in.palette_uv, dpdx_pal, dpdy_pal);
     let alpha_cutoff = material.pbr.w;
     if (alpha_cutoff > 0.0 && sampled_rgba.a < alpha_cutoff) {
         discard;
@@ -66,9 +81,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
     let base_color = sampled_rgba.rgb * in.vertex_color.rgb * material.node_override.rgb;
     let shading_mode = i32(round(shadow_map.npr_params.x));
     let use_lut = material.hdr_flags.y > 0.5;
-    let lut0 = textureSampleLevel(palette_mat_tex, palette_sampler, vec2<f32>(in.palette_uv.x, 0.125), 0.0);
-    let lut1 = textureSampleLevel(palette_mat_tex, palette_sampler, vec2<f32>(in.palette_uv.x, 0.375), 0.0);
-    let lut2 = textureSampleLevel(palette_mat_tex, palette_sampler, vec2<f32>(in.palette_uv.x, 0.625), 0.0);
+    let lut0 = textureSampleLevel(palette_mat_tex, palette_lut_sampler, vec2<f32>(in.palette_uv.x, 0.125), 0.0);
+    let lut1 = textureSampleLevel(palette_mat_tex, palette_lut_sampler, vec2<f32>(in.palette_uv.x, 0.375), 0.0);
+    let lut2 = textureSampleLevel(palette_mat_tex, palette_lut_sampler, vec2<f32>(in.palette_uv.x, 0.625), 0.0);
     let use_c2b_lut = use_lut && material.dissolve_params.w < 0.5;
     let wrap_sss_strength = clamp(select(material.sss_params.w, lut1.g, use_c2b_lut), 0.0, 1.0);
     let sss_tint = clamp(select(material.sss_params.rgb, lut2.rgb, use_c2b_lut), vec3<f32>(0.0), vec3<f32>(1.0));
@@ -98,14 +113,24 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
         return vec4<f32>(vec3<f32>(0.005, 0.0044, 0.0056), sampled_rgba.a);
     }
 
-    let view_vec = camera.camera_pos.xyz - in.world_pos;
+    let active_cam_pos = select(
+        camera.camera_pos.xyz,
+        vec3<f32>(
+            camera.camera_pos.x,
+            2.0 * shadow_map.planar_params.x - camera.camera_pos.y,
+            camera.camera_pos.z,
+        ),
+        is_planar_pass,
+    );
+    let view_vec = active_cam_pos - in.world_pos;
     let cam_dist = length(view_vec);
     let view_dir = view_vec / max(cam_dist, 1e-4);
 
-    let surface_ao = in.ao * textureSampleLevel(ao_tex, palette_sampler, in.surface_uv, 0.0).r;
+    let surface_ao = in.ao * textureSampleGrad(ao_tex, surface_sampler, in.surface_uv, dpdx_surf, dpdy_surf).r;
     let raw_n_len = length(in.normal);
     let raw_n = select(vec3<f32>(0.0, 1.0, 0.0), in.normal / max(raw_n_len, 1e-5), raw_n_len > 1e-5);
-    let eff_front = select(front_facing, !front_facing, in.det_negative > 0.5);
+    let flip_winding = (in.det_negative > 0.5) != is_planar_pass;
+    let eff_front = select(front_facing, !front_facing, flip_winding);
     let geom_n = select(-raw_n, raw_n, eff_front);
     var shade_n = geom_n;
     var lit: vec3<f32>;
@@ -115,7 +140,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
     } else {
         let t_raw = in.tangent.xyz - geom_n * dot(geom_n, in.tangent.xyz);
         let t_len = length(t_raw);
-        let sampled_n = textureSampleLevel(normal_tex, palette_sampler, in.surface_uv, 0.0).xyz * 2.0 - vec3<f32>(1.0);
+        let sampled_n = textureSampleGrad(normal_tex, surface_sampler, in.surface_uv, dpdx_surf, dpdy_surf).xyz * 2.0 - vec3<f32>(1.0);
         var n = geom_n;
         if (t_len > 1e-5) {
             let t_dir = t_raw / t_len;
@@ -157,7 +182,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
                 );
                 let l_xz = normalize(vec2<f32>(sdf_light.x, sdf_light.z) + vec2<f32>(1e-5, 0.0));
                 let flip_u = clamp(select(in.surface_uv.x, 1.0 - in.surface_uv.x, l_xz.x < 0.0), 0.0, 1.0);
-                let sdf_sample = textureSampleLevel(face_sdf_tex, palette_sampler, vec2<f32>(flip_u, clamp(in.surface_uv.y, 0.0, 1.0)), 0.0).r;
+                let sdf_sample = textureSampleLevel(face_sdf_tex, surface_sampler, vec2<f32>(flip_u, clamp(in.surface_uv.y, 0.0, 1.0)), 0.0).r;
                 let sdf_threshold = clamp(1.0 - (l_xz.y * 0.5 + 0.5), 0.0, 1.0);
                 let sdf_lit = select(0.15, 1.0, sdf_sample >= sdf_threshold);
                 lit_tone = sdf_lit * shadow_vis;
@@ -174,8 +199,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
 
             if (material.npr_slots.z > 0.5) {
                 // Multi-level hatching ramp: R=light hatch, G=mid hatch, B=dense shadow hatch
-                let hatch_uv = fract(in.surface_uv * max(material.npr_slots.w, 0.1));
-                let hatch_rgb = textureSampleLevel(hatching_tex, palette_sampler, hatch_uv, 0.0).rgb;
+                let hatch_scale = max(material.npr_slots.w, 0.1);
+                let hatch_uv = fract(in.surface_uv * hatch_scale);
+                let hatch_rgb = textureSampleGrad(hatching_tex, surface_sampler, hatch_uv, dpdx_surf * hatch_scale, dpdy_surf * hatch_scale).rgb;
                 let shade_density = clamp(1.0 - lit_tone, 0.0, 1.0);
                 let hatch_mask = select(
                     select(hatch_rgb.r, hatch_rgb.g, shade_density > 0.35),
@@ -197,7 +223,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
                 let cam_true_up = normalize(cross(view_dir, cam_right));
                 let mc_u = clamp(dot(n, cam_right) * 0.5 + 0.5, 0.0, 1.0);
                 let mc_v = clamp(0.5 - dot(n, cam_true_up) * 0.5, 0.0, 1.0);
-                let matcap_col = textureSampleLevel(matcap_tex, palette_sampler, vec2<f32>(mc_u, mc_v), 0.0).rgb;
+                let matcap_col = textureSampleLevel(matcap_tex, surface_sampler, vec2<f32>(mc_u, mc_v), 0.0).rgb;
                 sumi = mix(sumi, sumi * matcap_col * 1.4, clamp(material.npr_slots.x, 0.0, 1.0));
             }
 
@@ -218,7 +244,16 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
             let amb_scale = shadow_map.lookdev_tint.w;
             let specular = spec_color * key_tint * key_intensity * pow(max(dot(n, half_vec), 0.0), spec_pow) * spec_strength * shadow_vis;
 
-            let ibl = eval_pbr_ibl(n, view_dir, key_dir, base_color, metallic, roughness) * amb_scale;
+            let ibl = eval_pbr_ibl(
+                in.world_pos,
+                n,
+                view_dir,
+                key_dir,
+                base_color,
+                metallic,
+                roughness,
+                in.clip_pos.xy,
+            ) * amb_scale;
             let diffuse = base_color * (1.0 - metallic * 0.65) * ((hemi_rgb + vec3<f32>(fill)) * amb_scale + key_tint * (ndl * 0.68 * key_intensity * shadow_vis));
             let wrap_sss = eval_wrap_sss(
                 raw_ndl,
@@ -250,6 +285,10 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
     if (shading_mode == 3) {
         let luma = dot(lit, vec3<f32>(0.2126, 0.7152, 0.0722));
         return vec4<f32>(vec3<f32>(luma), out_alpha);
+    }
+
+    if (is_planar_pass) {
+        return vec4<f32>(lit, 1.0);
     }
 
     return vec4<f32>(lit, out_alpha);

@@ -1,4 +1,4 @@
-// Shared procedural Sky/HDRI IBL & Hemisphere Light evaluation (`C1a`).
+// Shared procedural Sky/HDRI IBL, Cubemap Reflection Probe, Planar Reflection, & Hemisphere Light (`C1a`, `C2d`).
 // Composed into `mesh_3d.wgsl` and `glass_3d.wgsl` by `tessel-render::shaders`.
 
 fn rotate_y_ibl(v: vec3<f32>) -> vec3<f32> {
@@ -56,26 +56,87 @@ fn sample_ibl_env(dir: vec3<f32>, roughness: f32, sun_dir: vec3<f32>) -> vec3<f3
     return max(env_col, vec3<f32>(0.0));
 }
 
+/// Samples the prefiltered HDR Sky/Environment Cubemap Reflection Probe (`C2d`) when active,
+/// falling back cleanly to the analytical `sample_ibl_env` model otherwise.
+fn sample_reflection_probe(dir: vec3<f32>, roughness: f32, sun_dir: vec3<f32>) -> vec3<f32> {
+    if (shadow_map.planar_viewport.z > 0.5) {
+        let rot_raw = rotate_y_ibl(dir);
+        let rot_len = length(rot_raw);
+        let d = select(vec3<f32>(0.0, 1.0, 0.0), rot_raw / max(rot_len, 1e-5), rot_len > 1e-5);
+        let lod = clamp(roughness, 0.0, 1.0) * 4.0;
+        let cube_rgb = textureSampleLevel(env_cubemap_tex, reflection_sampler, d, lod).rgb;
+        return max(cube_rgb, vec3<f32>(0.0)) * max(shadow_map.planar_viewport.w, 0.0);
+    }
+    return sample_ibl_env(dir, roughness, sun_dir);
+}
+
+/// Evaluates real-time planar reflections (`C2d`) for upward-facing smooth surfaces near `planar_height`.
+/// Returns `vec4(reflected_rgb, blend_weight)` where `blend_weight == 0.0` when inactive or outside plane bounds.
+fn eval_planar_reflection(
+    world_pos: vec3<f32>,
+    n: vec3<f32>,
+    roughness: f32,
+    clip_xy: vec2<f32>,
+) -> vec4<f32> {
+    let is_planar_pass = shadow_map.planar_params.w > 0.5;
+    let planar_intensity = max(shadow_map.planar_params.y, 0.0);
+    if (is_planar_pass || planar_intensity <= 1e-4 || n.y <= 0.5) {
+        return vec4<f32>(0.0);
+    }
+    let plane_y = shadow_map.planar_params.x;
+    let rough_cut = max(shadow_map.planar_params.z, 0.05);
+    let dist_from_plane = abs(world_pos.y - plane_y);
+    let height_mask = 1.0 - smoothstep(0.15, 0.75, dist_from_plane);
+    let up_mask = smoothstep(0.5, 0.85, n.y);
+    let rough_mask = 1.0 - smoothstep(rough_cut * 0.45, rough_cut, roughness);
+    let planar_mask = height_mask * up_mask * rough_mask;
+    if (planar_mask <= 1e-4) {
+        return vec4<f32>(0.0);
+    }
+
+    let vp_dims = max(shadow_map.planar_viewport.xy, vec2<f32>(1.0));
+    let screen_uv = clip_xy / vp_dims;
+    let ripple = vec2<f32>(n.x, -n.z) * 0.02;
+    let refl_uv = clamp(screen_uv + ripple, vec2<f32>(0.002), vec2<f32>(0.998));
+    let sampled = textureSampleLevel(planar_refl_tex, reflection_sampler, refl_uv, 0.0);
+    let blend = clamp(sampled.a * planar_mask * planar_intensity, 0.0, 1.0);
+    return vec4<f32>(max(sampled.rgb, vec3<f32>(0.0)), blend);
+}
+
 fn eval_pbr_ibl(
+    world_pos: vec3<f32>,
     n: vec3<f32>,
     view_dir: vec3<f32>,
     key_dir: vec3<f32>,
     base_color: vec3<f32>,
     metallic: f32,
     roughness: f32,
+    clip_xy: vec2<f32>,
 ) -> vec3<f32> {
     let ibl_intensity = max(shadow_map.hemi_ground_ibl.w, 0.0);
-    if (ibl_intensity <= 1e-5) {
+    let planar = eval_planar_reflection(world_pos, n, roughness, clip_xy);
+    if (ibl_intensity <= 1e-5 && planar.w <= 1e-5) {
         return vec3<f32>(0.0);
     }
     let f0 = mix(vec3<f32>(0.04), base_color, metallic);
     let ndv = clamp(dot(n, view_dir), 0.0, 1.0);
     let f_ibl = f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(1.0 - ndv, 5.0);
     let refl_dir = reflect(-view_dir, n);
-    let ibl_diffuse_rad = sample_ibl_env(n, 1.0, key_dir);
-    let ibl_spec_rad = sample_ibl_env(refl_dir, roughness, key_dir);
-    let kd_ibl = (vec3<f32>(1.0) - f_ibl) * (1.0 - metallic);
-    let ibl_diffuse = base_color * kd_ibl * ibl_diffuse_rad * (0.45 * ibl_intensity);
-    let ibl_specular = ibl_spec_rad * f_ibl * (0.85 * ibl_intensity);
-    return ibl_diffuse + ibl_specular;
+
+    var ibl_diffuse = vec3<f32>(0.0);
+    var ibl_spec_rad = vec3<f32>(0.0);
+    if (ibl_intensity > 1e-5) {
+        let ibl_diffuse_rad = sample_reflection_probe(n, 1.0, key_dir);
+        ibl_spec_rad = sample_reflection_probe(refl_dir, roughness, key_dir) * (0.85 * ibl_intensity);
+        let kd_ibl = (vec3<f32>(1.0) - f_ibl) * (1.0 - metallic);
+        ibl_diffuse = base_color * kd_ibl * ibl_diffuse_rad * (0.45 * ibl_intensity);
+    }
+
+    var spec_out = ibl_spec_rad * f_ibl;
+    if (planar.w > 1e-4) {
+        let planar_fresnel = max(f_ibl, vec3<f32>(planar.w * 0.55 * (1.0 - roughness * 0.6)));
+        let planar_spec = planar.rgb * planar_fresnel;
+        spec_out = mix(spec_out, planar_spec, planar.w);
+    }
+    return ibl_diffuse + spec_out;
 }

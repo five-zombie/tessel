@@ -671,6 +671,14 @@ fn h1_post_process_and_material_contracts_validate_sync_and_undo() {
         ssao_radius: 0.8,
         ssao_intensity: 1.6,
         ssao_bias: 0.03,
+        contrast: 1.15,
+        saturation: 1.2,
+        shadow_tint: [0.88, 0.92, 1.0],
+        highlight_tint: [1.0, 0.95, 0.86],
+        vignette_strength: 0.3,
+        dof_enabled: true,
+        dof_focus_distance: 6.5,
+        dof_aperture: 0.5,
     };
     history
         .execute(&mut scene, Command::SetPostProcess(custom_pp))
@@ -2338,4 +2346,134 @@ fn c1b_scene_light_commands_lifecycle_undo_redo_and_limits() {
         ),
         Err(CoreError::OutOfBounds)
     );
+}
+
+#[test]
+fn c2c_post_process_grading_vignette_dof_validation_serde_and_undo() {
+    let mut scene = SceneState::new();
+    let mut history = crate::HistoryStack::default();
+
+    // Non-finite inputs must be rejected cleanly with CoreError::OutOfBounds.
+    for bad in [
+        crate::PostProcessSettings {
+            contrast: f32::NAN,
+            ..Default::default()
+        },
+        crate::PostProcessSettings {
+            saturation: f32::INFINITY,
+            ..Default::default()
+        },
+        crate::PostProcessSettings {
+            shadow_tint: [1.0, f32::NAN, 1.0],
+            ..Default::default()
+        },
+        crate::PostProcessSettings {
+            highlight_tint: [f32::NEG_INFINITY, 1.0, 1.0],
+            ..Default::default()
+        },
+        crate::PostProcessSettings {
+            vignette_strength: f32::NAN,
+            ..Default::default()
+        },
+        crate::PostProcessSettings {
+            dof_focus_distance: f32::INFINITY,
+            ..Default::default()
+        },
+        crate::PostProcessSettings {
+            dof_aperture: f32::NAN,
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(
+            history.execute(&mut scene, Command::SetPostProcess(bad)),
+            Err(CoreError::OutOfBounds)
+        );
+    }
+
+    // Out-of-range finite values clamp safely into documented rendering bounds.
+    let clamped = crate::PostProcessSettings {
+        contrast: 5.0,
+        saturation: -1.0,
+        shadow_tint: [-0.2, 0.5, 1.8],
+        highlight_tint: [2.0, -0.5, 0.9],
+        vignette_strength: 2.5,
+        dof_enabled: true,
+        dof_focus_distance: 0.001,
+        dof_aperture: 4.0,
+        ..Default::default()
+    };
+    let g_before = scene.render_settings_gen();
+    history
+        .execute(&mut scene, Command::SetPostProcess(clamped))
+        .unwrap();
+    assert!(scene.render_settings_gen() > g_before);
+    assert!((scene.post_process.contrast - 2.0).abs() < 1e-6);
+    assert!((scene.post_process.saturation - 0.0).abs() < 1e-6);
+    assert_eq!(scene.post_process.shadow_tint, [0.0, 0.5, 1.0]);
+    assert_eq!(scene.post_process.highlight_tint, [1.0, 0.0, 0.9]);
+    assert!((scene.post_process.vignette_strength - 1.0).abs() < 1e-6);
+    assert!(scene.post_process.dof_enabled);
+    assert!((scene.post_process.dof_focus_distance - 0.1).abs() < 1e-6);
+    assert!((scene.post_process.dof_aperture - 1.0).abs() < 1e-6);
+
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.post_process, crate::PostProcessSettings::default());
+    history.redo(&mut scene).unwrap();
+    assert!(scene.post_process.dof_enabled);
+}
+
+#[test]
+fn c2d_environment_reflection_probe_and_planar_validation_and_undo() {
+    let mut scene = SceneState::new();
+    let mut history = crate::HistoryStack::default();
+
+    for bad in [
+        crate::EnvironmentSettings {
+            reflection_probe_intensity: f32::NAN,
+            ..Default::default()
+        },
+        crate::EnvironmentSettings {
+            planar_reflection_height: f32::INFINITY,
+            ..Default::default()
+        },
+        crate::EnvironmentSettings {
+            planar_reflection_intensity: f32::NEG_INFINITY,
+            ..Default::default()
+        },
+        crate::EnvironmentSettings {
+            planar_reflection_roughness_cutoff: f32::NAN,
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(
+            history.execute(&mut scene, Command::SetEnvironmentSettings(bad)),
+            Err(CoreError::OutOfBounds)
+        );
+    }
+
+    let clamped = crate::EnvironmentSettings {
+        reflection_probe_enabled: false,
+        reflection_probe_intensity: 9.0,
+        planar_reflection_enabled: true,
+        planar_reflection_height: 5000.0,
+        planar_reflection_intensity: -1.0,
+        planar_reflection_roughness_cutoff: 0.001,
+        ..Default::default()
+    };
+    let g_before = scene.render_settings_gen();
+    history
+        .execute(&mut scene, Command::SetEnvironmentSettings(clamped))
+        .unwrap();
+    assert!(scene.render_settings_gen() > g_before);
+    assert!(!scene.environment.reflection_probe_enabled);
+    assert!((scene.environment.reflection_probe_intensity - 3.0).abs() < 1e-6);
+    assert!(scene.environment.planar_reflection_enabled);
+    assert!((scene.environment.planar_reflection_height - 1000.0).abs() < 1e-6);
+    assert!((scene.environment.planar_reflection_intensity - 0.0).abs() < 1e-6);
+    assert!((scene.environment.planar_reflection_roughness_cutoff - 0.05).abs() < 1e-6);
+
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.environment, crate::EnvironmentSettings::default());
+    history.redo(&mut scene).unwrap();
+    assert!(scene.environment.planar_reflection_enabled);
 }

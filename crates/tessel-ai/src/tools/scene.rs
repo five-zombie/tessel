@@ -479,7 +479,7 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "scene_set_environment",
-            "description": "Configure viewport background mode/colors (or preset dark_studio/slate/neutral_gray/washi_paper), procedural sky preset/horizon/zenith/sun glow, Sky/HDRI IBL reflections, Hemisphere sky-ground bounce light, and studio ground/directional shadow settings (undoable).",
+            "description": "Configure viewport background mode/colors (or preset dark_studio/slate/neutral_gray/washi_paper), procedural sky preset/horizon/zenith/sun glow, Sky/HDRI IBL & Cubemap Reflection Probe, Real-Time Planar Reflections, Hemisphere sky-ground bounce light, and studio ground/directional shadow settings (undoable).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -494,6 +494,12 @@ pub(super) fn scene_tools() -> Vec<Value> {
                     "ibl_enabled": { "type": "boolean", "description": "Enable procedural Sky/HDRI IBL diffuse & specular environment reflections (default true)" },
                     "ibl_intensity": { "type": "number", "minimum": 0.0, "maximum": 3.0, "description": "Procedural Sky/HDRI IBL intensity multiplier (0.0..=3.0, default 0.45)" },
                     "ibl_rotation_deg": { "type": "number", "minimum": -360.0, "maximum": 360.0, "description": "Azimuthal Y-axis rotation of the IBL environment map in degrees (-360..=360, default 0.0)" },
+                    "reflection_probe_enabled": { "type": "boolean", "description": "Enable prefiltered HDR Sky/Environment Cubemap reflection probe on metals & glossy surfaces (default true)" },
+                    "reflection_probe_intensity": { "type": "number", "minimum": 0.0, "maximum": 3.0, "description": "Cubemap reflection probe intensity multiplier (0.0..=3.0, default 1.0)" },
+                    "planar_reflection_enabled": { "type": "boolean", "description": "Enable real-time horizontal planar reflections for water and glossy floors (default false)" },
+                    "planar_reflection_height": { "type": "number", "minimum": -1000.0, "maximum": 1000.0, "description": "World-space Y elevation of the horizontal planar reflection plane (default 0.0)" },
+                    "planar_reflection_intensity": { "type": "number", "minimum": 0.0, "maximum": 2.0, "description": "Planar reflection blend strength on upward-facing smooth surfaces (0.0..=2.0, default 0.85)" },
+                    "planar_reflection_roughness_cutoff": { "type": "number", "minimum": 0.05, "maximum": 1.0, "description": "Maximum surface roughness receiving planar reflections (0.05..=1.0, default 0.45)" },
                     "hemisphere_sky_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3, "description": "Hemisphere light upper sky bounce sRGB color [r, g, b] (0.0..=1.0)" },
                     "hemisphere_ground_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3, "description": "Hemisphere light lower ground bounce sRGB color [r, g, b] (0.0..=1.0)" },
                     "hemisphere_intensity": { "type": "number", "minimum": 0.0, "maximum": 3.0, "description": "Hemisphere sky-ground bounce intensity multiplier (0.0..=3.0, default 1.0)" },
@@ -624,7 +630,7 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "scene_set_post_process",
-            "description": "Configure Cinematic HDR post-processing (Real-Time SSAO, Dual-Kawase Bloom, Bloom Radius, Exposure, ACES Filmic tone mapping, optional NPR opt-in) and Forward Distance/Height Atmospheric Fog (undoable).",
+            "description": "Configure Cinematic HDR post-processing (Real-Time SSAO, Dual-Kawase Bloom, Bloom Radius, Exposure, ACES Filmic tone mapping, Color Grading contrast/saturation/split-toning, Vignette, Depth of Field, optional NPR opt-in) and Forward Distance/Height Atmospheric Fog (undoable).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -636,9 +642,17 @@ pub(super) fn scene_tools() -> Vec<Value> {
                     "bloom_threshold": { "type": "number", "minimum": 0.0, "maximum": 10.0 },
                     "bloom_intensity": { "type": "number", "minimum": 0.0, "maximum": 4.0 },
                     "bloom_radius": { "type": "number", "minimum": 0.25, "maximum": 4.0 },
-                    "allow_post_process_in_npr": { "type": "boolean", "description": "When true, applies SSAO/Bloom/Exposure/ACES in NPR Sumi-e mode instead of bypassing (default false)" },
+                    "allow_post_process_in_npr": { "type": "boolean", "description": "When true, applies SSAO/Bloom/Exposure/ACES/Grading/DoF in NPR Sumi-e mode instead of bypassing (default false)" },
                     "exposure": { "type": "number", "minimum": 0.05, "maximum": 8.0 },
                     "aces_enabled": { "type": "boolean" },
+                    "contrast": { "type": "number", "minimum": 0.5, "maximum": 2.0, "description": "Post-tonemap contrast multiplier around mid-gray (0.5..=2.0, default 1.0)" },
+                    "saturation": { "type": "number", "minimum": 0.0, "maximum": 2.0, "description": "Post-tonemap saturation multiplier (0.0=grayscale, 1.0=default, 2.0=vibrant)" },
+                    "shadow_tint": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3, "description": "Split-toning shadow tint sRGB color [r, g, b] (default [1, 1, 1])" },
+                    "highlight_tint": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3, "description": "Split-toning highlight tint sRGB color [r, g, b] (default [1, 1, 1])" },
+                    "vignette_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Radial corner vignette darkening strength (0.0=off, 1.0=strong)" },
+                    "dof_enabled": { "type": "boolean", "description": "Enable lightweight depth-aware Depth of Field blur (automatically bypassed in Draft and Structural Clay modes)" },
+                    "dof_focus_distance": { "type": "number", "minimum": 0.1, "maximum": 500.0, "description": "Depth of Field focal plane distance from camera in world meters (default 8.0)" },
+                    "dof_aperture": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Depth of Field normalized aperture / blur strength (0.0..=1.0, default 0.35)" },
                     "fog_enabled": { "type": "boolean" },
                     "fog_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3 },
                     "fog_density": { "type": "number", "minimum": 0.0, "maximum": 1.0 },

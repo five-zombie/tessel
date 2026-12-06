@@ -3909,3 +3909,613 @@ fn smoke_c2b_wrap_sss_warm_shift_and_fresnel_noise_dissolve() {
         "unexpected wgpu validation error on C2b wrap/SSS & Fresnel dissolve smoke test: {validation_err:?}"
     );
 }
+
+#[test]
+fn smoke_c2c_color_grading_split_toning_vignette_and_dof() {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 96, 96);
+    let mut scene = SceneState::new();
+    let mut history = tessel_core::HistoryStack::new();
+    history
+        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::LowPoly))
+        .unwrap();
+
+    // Vivid red foreground box at z = +2.5 (camera at z = +5.5 -> distance = 3.0m)
+    let red_idx = PaletteIndex::new(3).unwrap();
+    let mut red_entry =
+        tessel_core::PaletteEntry::matte("VividRed", tessel_core::Rgba8::rgb(235, 45, 45));
+    red_entry.roughness = 0.85;
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetPaletteEntry {
+                index: red_idx,
+                entry: red_entry,
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::CreatePrimitiveMesh {
+                name: "ForegroundCube".into(),
+                kind: tessel_core::PrimitiveKind::Cube,
+                size: 1.0,
+                material: red_idx,
+            },
+        )
+        .unwrap();
+    let fg_id = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetNodeTransform {
+                node_id: fg_id,
+                transform: Transform {
+                    translation: Vec3::new(-0.9, 0.5, 2.5),
+                    ..Transform::default()
+                },
+            },
+        )
+        .unwrap();
+
+    // Distant high-contrast vertical striped wall at z = -6.0 (distance ~11.5m from camera)
+    let wall_idx = PaletteIndex::new(4).unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::CreatePrimitiveMesh {
+                name: "BackgroundStripedWall".into(),
+                kind: tessel_core::PrimitiveKind::Cube,
+                size: 1.0,
+                material: wall_idx,
+            },
+        )
+        .unwrap();
+    let wall_id = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetNodeTransform {
+                node_id: wall_id,
+                transform: Transform {
+                    translation: Vec3::new(0.0, -3.5, -6.0),
+                    scale: Vec3::new(14.0, 10.0, 0.4),
+                    ..Transform::default()
+                },
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::FillMeshTexture {
+                node_id: wall_id,
+                color: tessel_core::Rgba8::rgb(255, 255, 255),
+            },
+        )
+        .unwrap();
+    let mut stripe_rgba = vec![255u8; 256 * 256 * 4];
+    for y in 0..256usize {
+        for x in 0..256usize {
+            let v = if (x / 3) % 2 == 0 { 245u8 } else { 56u8 };
+            let off = (y * 256 + x) * 4;
+            stripe_rgba[off..off + 4].copy_from_slice(&[v, v, v, 255]);
+        }
+    }
+    if let Some(m) = scene.lowpoly_meshes.get_mut(&wall_id) {
+        let mesh = std::sync::Arc::make_mut(m);
+        mesh.texture = Some(tessel_core::MeshTexture {
+            width: 256,
+            height: 256,
+            rgba: stripe_rgba,
+        });
+        mesh.material.unlit = true;
+    }
+    scene.mark_modified();
+
+    scene.environment.show_grid = false;
+    scene.environment.show_ground_shadow = false;
+    scene.environment.background_color = [0.35, 0.35, 0.38];
+    scene.lighting.key_intensity = 1.1;
+    scene.lighting.ambient_intensity = 0.85;
+    scene.post_process = tessel_core::PostProcessSettings {
+        aces_enabled: true,
+        exposure: 1.0,
+        ..Default::default()
+    };
+    scene.mark_modified();
+
+    let mut cam = OrbitCamera::new();
+    cam.target = Vec3::new(0.0, 0.8, 0.0);
+    cam.distance = 5.5;
+    cam.yaw = 0.0;
+    cam.pitch = 0.0;
+    let cam_2d = PixelCamera2D::new();
+
+    let render_capture = |vp: &mut ViewportRenderer, sc: &SceneState, draft: bool| -> Vec<u8> {
+        vp.sync_scene_with_draft(&device, &queue, sc, None, None, draft);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("tessel-smoke-c2c"),
+        });
+        vp.render_with_options(
+            &queue,
+            &mut enc,
+            sc,
+            &cam,
+            &cam_2d,
+            1.0,
+            tessel_render::ViewportRenderOptions {
+                render_preview: true,
+                draft_mode: draft,
+            },
+            sc.light_azimuth,
+            sc.light_elevation,
+        );
+        queue.submit(Some(enc.finish()));
+        vp.capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+            .expect("C2c GPU readback must succeed")
+            .2
+    };
+
+    let region_avg =
+        |rgba: &[u8], xs: std::ops::Range<usize>, ys: std::ops::Range<usize>| -> [f64; 3] {
+            let mut sum = [0.0f64; 3];
+            let mut n = 0.0f64;
+            for y in ys {
+                for x in xs.clone() {
+                    let off = (y * 96 + x) * 4;
+                    sum[0] += f64::from(rgba[off]);
+                    sum[1] += f64::from(rgba[off + 1]);
+                    sum[2] += f64::from(rgba[off + 2]);
+                    n += 1.0;
+                }
+            }
+            [sum[0] / n, sum[1] / n, sum[2] / n]
+        };
+
+    let horiz_gradient_energy =
+        |rgba: &[u8], xs: std::ops::Range<usize>, ys: std::ops::Range<usize>| -> f64 {
+            let mut sum = 0.0f64;
+            let mut count = 0.0f64;
+            for y in ys {
+                for x in xs.start..xs.end.saturating_sub(1) {
+                    let a = (y * 96 + x) * 4;
+                    let b = (y * 96 + x + 1) * 4;
+                    sum += (f64::from(rgba[a]) - f64::from(rgba[b])).abs();
+                    count += 1.0;
+                }
+            }
+            sum / count.max(1.0)
+        };
+
+    // 1. Neutral baseline
+    let base_rgba = render_capture(&mut viewport, &scene, false);
+    let base_fg = region_avg(&base_rgba, 16..34, 44..64);
+    assert!(
+        base_fg[0] > base_fg[2] + 35.0,
+        "baseline foreground cube must be vividly red (got {base_fg:?})"
+    );
+    let base_wall_edge = horiz_gradient_energy(&base_rgba, 54..88, 22..72);
+    assert!(
+        base_wall_edge > 8.0,
+        "baseline striped background wall must show crisp high-contrast stripes (energy={base_wall_edge:.2})"
+    );
+
+    // 2. Saturation = 0.0 desaturates red foreground to neutral grayscale
+    let base_pp = scene.post_process;
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetPostProcess(tessel_core::PostProcessSettings {
+                saturation: 0.0,
+                ..base_pp
+            }),
+        )
+        .unwrap();
+    let desat_rgba = render_capture(&mut viewport, &scene, false);
+    let desat_fg = region_avg(&desat_rgba, 16..34, 44..64);
+    assert!(
+        (desat_fg[0] - desat_fg[2]).abs() < 3.0 && (desat_fg[0] - desat_fg[1]).abs() < 3.0,
+        "saturation=0.0 must collapse foreground chroma to grayscale (got {desat_fg:?})"
+    );
+
+    // 3. Contrast boost + Split-Toning (cool blue shadows, warm gold highlights) + Vignette
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetPostProcess(tessel_core::PostProcessSettings {
+                saturation: 1.0,
+                contrast: 1.5,
+                shadow_tint: [0.35, 0.65, 1.0],
+                highlight_tint: [1.0, 0.85, 0.45],
+                vignette_strength: 0.9,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    let graded_rgba = render_capture(&mut viewport, &scene, false);
+    let base_corner = region_avg(&base_rgba, 1..6, 1..6);
+    let graded_corner = region_avg(&graded_rgba, 1..6, 1..6);
+    let base_corner_luma = base_corner[0] + base_corner[1] + base_corner[2];
+    let graded_corner_luma = graded_corner[0] + graded_corner[1] + graded_corner[2];
+    assert!(
+        graded_corner_luma < base_corner_luma * 0.72,
+        "vignette_strength=0.9 must visibly darken viewport corners (base={base_corner:?}, graded={graded_corner:?})"
+    );
+    // Verify split-toning independently on bright wall stripes (warm highlight_tint) and dark stripes (cool shadow_tint).
+    let (mut hi_rb_sum, mut hi_n, mut lo_br_sum, mut lo_n) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for y in 24..72 {
+        for x in 54..88 {
+            let off = (y * 96 + x) * 4;
+            let base_luma = (f64::from(base_rgba[off])
+                + f64::from(base_rgba[off + 1])
+                + f64::from(base_rgba[off + 2]))
+                / 3.0;
+            let gr = f64::from(graded_rgba[off]);
+            let gb = f64::from(graded_rgba[off + 2]);
+            if base_luma > 160.0 {
+                hi_rb_sum += gr - gb;
+                hi_n += 1.0;
+            } else if base_luma < 70.0 {
+                lo_br_sum += gb - gr;
+                lo_n += 1.0;
+            }
+        }
+    }
+    assert!(
+        hi_n > 20.0 && lo_n > 20.0,
+        "expected both bright and dark stripes in sampled wall region (hi_n={hi_n}, lo_n={lo_n})"
+    );
+    let avg_hi_warmth = hi_rb_sum / hi_n;
+    let avg_lo_coolness = lo_br_sum / lo_n;
+    assert!(
+        avg_hi_warmth > 20.0,
+        "warm highlight_tint must warm bright stripes (R-B={avg_hi_warmth:.2})"
+    );
+    assert!(
+        avg_lo_coolness > 5.0,
+        "cool shadow_tint must cool dark stripes (B-R={avg_lo_coolness:.2})"
+    );
+
+    // 4. Depth of Field focused on foreground cube (~3.0m) blurs distant striped wall (~11.5m)
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetPostProcess(tessel_core::PostProcessSettings {
+                dof_enabled: true,
+                dof_focus_distance: 3.0,
+                dof_aperture: 0.95,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    let dof_rgba = render_capture(&mut viewport, &scene, false);
+    let dof_wall_edge = horiz_gradient_energy(&dof_rgba, 54..88, 22..72);
+    assert!(
+        dof_wall_edge < base_wall_edge * 0.75,
+        "DoF focused at 3m must visibly blur the distant striped wall (base_edge={base_wall_edge:.2}, dof_edge={dof_wall_edge:.2})"
+    );
+
+    // Draft Mode must bypass DoF and keep background stripes crisp.
+    let draft_rgba = render_capture(&mut viewport, &scene, true);
+    let draft_wall_edge = horiz_gradient_energy(&draft_rgba, 54..88, 22..72);
+    assert!(
+        draft_wall_edge > dof_wall_edge * 1.15,
+        "Draft mode must bypass DoF blur (draft_edge={draft_wall_edge:.2}, dof_edge={dof_wall_edge:.2})"
+    );
+
+    // 4x MSAA parity with DoF active must render cleanly without validation errors.
+    scene.npr_look.msaa_samples = 4;
+    let _msaa_dof = render_capture(&mut viewport, &scene, false);
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on C2c color grading / vignette / DoF smoke test: {validation_err:?}"
+    );
+}
+
+#[test]
+fn smoke_c2d_mipmaps_anisotropy_cubemap_and_planar_reflections() {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 96, 96);
+    let mut scene = SceneState::new();
+    let mut history = tessel_core::HistoryStack::new();
+    history
+        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::LowPoly))
+        .unwrap();
+
+    // 1. Grazing-angle checkerboard floor verifying mipmapping + 16x anisotropic filtering.
+    let floor_idx = PaletteIndex::new(2).unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::CreatePrimitiveMesh {
+                name: "AnisoRoadFloor".into(),
+                kind: tessel_core::PrimitiveKind::Cube,
+                size: 1.0,
+                material: floor_idx,
+            },
+        )
+        .unwrap();
+    let floor_id = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetNodeTransform {
+                node_id: floor_id,
+                transform: Transform {
+                    translation: Vec3::new(0.0, -0.2, 0.0),
+                    scale: Vec3::new(14.0, 0.2, 14.0),
+                    ..Transform::default()
+                },
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::FillMeshTexture {
+                node_id: floor_id,
+                color: tessel_core::Rgba8::rgb(255, 255, 255),
+            },
+        )
+        .unwrap();
+    let mut checker = vec![255u8; 64 * 64 * 4];
+    for y in 0..64usize {
+        for x in 0..64usize {
+            let v = if (x + y) % 2 == 0 { 250u8 } else { 10u8 };
+            let off = (y * 64 + x) * 4;
+            checker[off..off + 4].copy_from_slice(&[v, v, v, 255]);
+        }
+    }
+    if let Some(m) = scene.lowpoly_meshes.get_mut(&floor_id) {
+        std::sync::Arc::make_mut(m).texture = Some(tessel_core::MeshTexture {
+            width: 64,
+            height: 64,
+            rgba: checker,
+        });
+    }
+    scene.mark_modified();
+
+    scene.environment.show_grid = false;
+    scene.environment.show_ground_shadow = false;
+    scene.environment.background_color = [0.02, 0.02, 0.03];
+    scene.environment.sky_horizon_color = [0.9, 0.45, 0.2];
+    scene.environment.sky_zenith_color = [0.15, 0.45, 0.95];
+    scene.environment.ibl_enabled = true;
+    scene.environment.ibl_intensity = 1.2;
+    scene.environment.reflection_probe_enabled = true;
+    scene.environment.reflection_probe_intensity = 1.2;
+    scene.environment.planar_reflection_enabled = false;
+    scene.post_process.aces_enabled = false;
+    scene.mark_modified();
+
+    let mut cam = OrbitCamera::new();
+    cam.target = Vec3::new(0.0, 0.1, -2.0);
+    cam.distance = 6.5;
+    cam.yaw = 0.0;
+    cam.pitch = 0.18;
+    let cam_2d = PixelCamera2D::new();
+
+    let render_capture = |vp: &mut ViewportRenderer, sc: &SceneState, c: &OrbitCamera| -> Vec<u8> {
+        vp.sync_scene(&device, &queue, sc, None, None);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("tessel-smoke-c2d"),
+        });
+        vp.render(&queue, &mut enc, sc, c, &cam_2d, 1.0, true);
+        queue.submit(Some(enc.finish()));
+        vp.capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+            .expect("C2d GPU readback must succeed")
+            .2
+    };
+
+    let aniso_rgba = render_capture(&mut viewport, &scene, &cam);
+    // Distant grazing-angle checkerboard pixels should filter smoothly near mid-gray rather than binary 0/255 spikes.
+    let mut mid_gray_hits = 0usize;
+    for y in 52..68 {
+        for x in 28..68 {
+            let off = (y * 96 + x) * 4;
+            let r = aniso_rgba[off];
+            if (40..=225).contains(&r) {
+                mid_gray_hits += 1;
+            }
+        }
+    }
+    assert!(
+        mid_gray_hits > 300,
+        "mipmapped anisotropic grazing-angle checkerboard must filter smoothly (mid_gray_hits={mid_gray_hits})"
+    );
+    assert_eq!(
+        viewport.cubemap_bake_count(),
+        1,
+        "HDR reflection probe cubemap must bake once on initial frame"
+    );
+
+    // Re-rendering with unchanged sky/sun must reuse the cached cubemap (bake count stays 1).
+    cam.yaw = 0.12;
+    let _aniso_moved = render_capture(&mut viewport, &scene, &cam);
+    assert_eq!(
+        viewport.cubemap_bake_count(),
+        1,
+        "unchanged environment/sun must reuse cached cubemap probe without re-baking"
+    );
+
+    // 2. Real-time Planar Reflection: smooth dark canal water at y=0 reflecting a bright red tower above it.
+    history
+        .execute(&mut scene, tessel_core::Command::DeleteNode(floor_id))
+        .unwrap();
+    let dark_water_idx = PaletteIndex::new(5).unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetPaletteEntry {
+                index: dark_water_idx,
+                entry: tessel_core::PaletteEntry::matte(
+                    "CanalWater",
+                    tessel_core::Rgba8::rgb(12, 20, 32),
+                ),
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::CreatePrimitiveMesh {
+                name: "CanalWaterPlane".into(),
+                kind: tessel_core::PrimitiveKind::Cube,
+                size: 1.0,
+                material: dark_water_idx,
+            },
+        )
+        .unwrap();
+    let water_id = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetNodeTransform {
+                node_id: water_id,
+                transform: Transform {
+                    translation: Vec3::new(0.0, -0.2, 0.0),
+                    scale: Vec3::new(14.0, 0.2, 14.0),
+                    ..Transform::default()
+                },
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetMeshMaterial {
+                node_id: water_id,
+                material: tessel_core::MeshMaterial {
+                    metallic: 0.0,
+                    roughness: 0.06,
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+
+    let tower_idx = PaletteIndex::new(6).unwrap();
+    let mut tower_entry =
+        tessel_core::PaletteEntry::matte("RedTower", tessel_core::Rgba8::rgb(255, 25, 25));
+    tower_entry.emissive = 2.0;
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetPaletteEntry {
+                index: tower_idx,
+                entry: tower_entry,
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::CreatePrimitiveMesh {
+                name: "RedTower".into(),
+                kind: tessel_core::PrimitiveKind::Cube,
+                size: 1.0,
+                material: tower_idx,
+            },
+        )
+        .unwrap();
+    let tower_id = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetNodeTransform {
+                node_id: tower_id,
+                transform: Transform {
+                    translation: Vec3::new(0.0, 0.0, -3.5),
+                    scale: Vec3::new(3.2, 4.0, 1.0),
+                    ..Transform::default()
+                },
+            },
+        )
+        .unwrap();
+
+    // Darken sky slightly so the bright red tower reflection stands out unmistakably on the water.
+    scene.environment.sky_horizon_color = [0.05, 0.08, 0.16];
+    scene.environment.sky_zenith_color = [0.04, 0.08, 0.18];
+    scene.environment.ibl_intensity = 0.35;
+    scene.environment.planar_reflection_enabled = false;
+    scene.environment.planar_reflection_height = 0.0;
+    scene.environment.planar_reflection_intensity = 1.4;
+    scene.environment.planar_reflection_roughness_cutoff = 0.45;
+    scene.mark_modified();
+
+    let mut water_cam = OrbitCamera::new();
+    water_cam.target = Vec3::new(0.0, 0.6, -2.5);
+    water_cam.distance = 6.0;
+    water_cam.yaw = 0.0;
+    water_cam.pitch = 0.24;
+
+    let water_no_planar = render_capture(&mut viewport, &scene, &water_cam);
+    assert_eq!(
+        viewport.cubemap_bake_count(),
+        2,
+        "changing sky horizon/zenith colors must re-bake the cubemap reflection probe"
+    );
+    assert_eq!(
+        viewport.planar_reflection_render_count(),
+        0,
+        "planar reflection pass must not run when planar_reflection_enabled is false"
+    );
+
+    scene.environment.planar_reflection_enabled = true;
+    scene.mark_modified();
+    let water_with_planar = render_capture(&mut viewport, &scene, &water_cam);
+    assert_eq!(
+        viewport.planar_reflection_render_count(),
+        1,
+        "enabling planar_reflection_enabled must execute the planar reflection pass"
+    );
+
+    // Sample the water plane region in the lower half of the viewport directly beneath the red tower.
+    let mut red_off = 0.0f64;
+    let mut red_on = 0.0f64;
+    let mut blue_on = 0.0f64;
+    let mut samples = 0.0f64;
+    for y in 60..84 {
+        for x in 32..64 {
+            let off = (y * 96 + x) * 4;
+            red_off += f64::from(water_no_planar[off]);
+            red_on += f64::from(water_with_planar[off]);
+            blue_on += f64::from(water_with_planar[off + 2]);
+            samples += 1.0;
+        }
+    }
+    red_off /= samples;
+    red_on /= samples;
+    blue_on /= samples;
+    assert!(
+        red_on > red_off + 20.0 && red_on > blue_on + 15.0,
+        "planar reflection must reflect the bright red tower onto the dark water floor (red_off={red_off:.1}, red_on={red_on:.1}, blue_on={blue_on:.1})"
+    );
+
+    // 4x MSAA + Resize parity with cubemap & planar reflections active must stay validation-clean.
+    scene.npr_look.msaa_samples = 4;
+    viewport.resize(&device, 128, 96);
+    let _msaa_resized = render_capture(&mut viewport, &scene, &water_cam);
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on C2d mipmap/anisotropy/cubemap/planar reflection smoke test: {validation_err:?}"
+    );
+}

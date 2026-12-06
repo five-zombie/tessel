@@ -612,6 +612,11 @@ impl SsaoPass {
         &self.targets.blur_v_view
     }
 
+    /// Returns the single-sample `Depth32Float` prepass depth texture view shared by SSAO and DoF (`C1c`, `C2c`).
+    pub fn depth_view(&self) -> &wgpu::TextureView {
+        &self.targets.depth_view
+    }
+
     /// Number of times the SSAO pipeline actually executed (0 when disabled or bypassed in Draft mode).
     pub fn render_count(&self) -> u64 {
         self.render_count.get()
@@ -644,6 +649,59 @@ impl SsaoPass {
         self.ssao_bg = ssao_bg;
         self.blur_h_bg = blur_h_bg;
         self.blur_v_bg = blur_v_bg;
+    }
+
+    /// Runs only Stage 1 (single-sample Depth + View-Space Normal prepass) so Depth of Field (`C2c`)
+    /// can read exact 1x scene depth even when SSAO is disabled (skipping the 32-tap kernel and blurs).
+    pub fn execute_depth_prepass_only(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        camera_3d: &OrbitCamera,
+        mesh_pass: &MeshPass,
+        culling: Option<&CullingFrameResult>,
+    ) {
+        let aspect = self.size.0 as f32 / self.size.1.max(1) as f32;
+        let (view, proj) = camera_3d.view_and_projection(aspect);
+        let view_proj = proj * view;
+        let gbuffer_uniform = SsaoGbufferUniform {
+            view_proj: view_proj.to_cols_array_2d(),
+            view: view.to_cols_array_2d(),
+        };
+        queue.write_buffer(
+            &self.gbuffer_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&gbuffer_uniform),
+        );
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("tessel-dof-depth-prepass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.targets.normal_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.targets.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            occlusion_query_set: None,
+            timestamp_writes: None,
+        });
+        mesh_pass.draw_opaque_structural_prepass(
+            &mut pass,
+            &self.gbuffer_pipeline,
+            &self.gbuffer_pipeline_double_sided,
+            &self.gbuffer_bg,
+            culling,
+        );
     }
 
     /// Executes the 3-stage SSAO pipeline (Depth+Normal Prepass -> 32-tap Kernel -> Separable Bilateral Blur).

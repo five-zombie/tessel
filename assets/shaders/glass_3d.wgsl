@@ -54,7 +54,13 @@ fn vs_main(in: VertexIn, inst: InstanceIn) -> VertexOut {
 
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
-    let sampled_rgba = textureSampleLevel(palette_tex, palette_sampler, in.palette_uv, 0.0);
+    // Explicit screen-space UV derivatives computed in uniform control flow for mipmapping & anisotropy (`C2d`).
+    let dpdx_pal = dpdx(in.palette_uv);
+    let dpdy_pal = dpdy(in.palette_uv);
+    let dpdx_surf = dpdx(in.surface_uv);
+    let dpdy_surf = dpdy(in.surface_uv);
+
+    let sampled_rgba = textureSampleGrad(palette_tex, palette_sampler, in.palette_uv, dpdx_pal, dpdy_pal);
     let alpha_cutoff = material.pbr.w;
     if (alpha_cutoff > 0.0 && sampled_rgba.a < alpha_cutoff) {
         discard;
@@ -62,9 +68,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
     let base_color = sampled_rgba.rgb;
 
     let use_lut = material.hdr_flags.y > 0.5;
-    let lut0 = textureSampleLevel(palette_mat_tex, palette_sampler, vec2<f32>(in.palette_uv.x, 0.125), 0.0);
-    let lut1 = textureSampleLevel(palette_mat_tex, palette_sampler, vec2<f32>(in.palette_uv.x, 0.375), 0.0);
-    let lut2 = textureSampleLevel(palette_mat_tex, palette_sampler, vec2<f32>(in.palette_uv.x, 0.625), 0.0);
+    let lut0 = textureSampleLevel(palette_mat_tex, palette_lut_sampler, vec2<f32>(in.palette_uv.x, 0.125), 0.0);
+    let lut1 = textureSampleLevel(palette_mat_tex, palette_lut_sampler, vec2<f32>(in.palette_uv.x, 0.375), 0.0);
+    let lut2 = textureSampleLevel(palette_mat_tex, palette_lut_sampler, vec2<f32>(in.palette_uv.x, 0.625), 0.0);
     let use_c2b_lut = use_lut && material.dissolve_params.w < 0.5;
     let wrap_sss_strength = clamp(select(material.sss_params.w, lut1.g, use_c2b_lut), 0.0, 1.0);
     let sss_tint = clamp(select(material.sss_params.rgb, lut2.rgb, use_c2b_lut), vec3<f32>(0.0), vec3<f32>(1.0));
@@ -107,7 +113,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
     } else {
         let t_raw = in.tangent.xyz - geom_n * dot(geom_n, in.tangent.xyz);
         let t_len = length(t_raw);
-        let sampled_n = textureSampleLevel(normal_tex, palette_sampler, in.surface_uv, 0.0).xyz * 2.0 - vec3<f32>(1.0);
+        let sampled_n = textureSampleGrad(normal_tex, surface_sampler, in.surface_uv, dpdx_surf, dpdy_surf).xyz * 2.0 - vec3<f32>(1.0);
         var n = geom_n;
         if (t_len > 1e-5) {
             let t_dir = t_raw / t_len;
@@ -155,7 +161,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
         let fresnel = clamp(f0 + (1.0 - f0) * pow(1.0 - ndv, 5.0), 0.0, 0.92);
 
         // Transmission tint + smooth shadowed diffuse fallback for partial transmission
-        let surface_ao = in.ao * textureSampleLevel(ao_tex, palette_sampler, in.surface_uv, 0.0).r;
+        let surface_ao = in.ao * textureSampleGrad(ao_tex, surface_sampler, in.surface_uv, dpdx_surf, dpdy_surf).r;
         let key_tint = shadow_map.lookdev_tint.rgb;
         let amb_scale = shadow_map.lookdev_tint.w;
         let key_intensity = max(shadow_map.lighting_params.z, 0.0);
@@ -182,13 +188,16 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
 
         let refl_dir = reflect(-view_dir, n);
         let ibl_intensity = max(shadow_map.hemi_ground_ibl.w, 0.0);
-        let sky_refl = sample_ibl_env(refl_dir, roughness, key_dir) * amb_scale * ibl_intensity;
+        let sky_refl = sample_reflection_probe(refl_dir, roughness, key_dir) * amb_scale * ibl_intensity;
+        let planar = eval_planar_reflection(in.world_pos, n, roughness, in.clip_pos.xy);
+        let env_refl = mix(sky_refl, planar.rgb, planar.w);
+        let refl_fresnel = max(fresnel, planar.w * 0.55);
         let spec_pow = mix(256.0, 16.0, roughness * roughness);
         let spec_strength = mix(1.35, 0.25, roughness);
         let sun_spec = key_tint * key_intensity * pow(max(dot(n, half_vec), 0.0), spec_pow) * spec_strength * shadow_vis;
         let multi_glass = eval_multi_lights_glass(in.world_pos, n, view_dir, base_color, metallic, roughness, transmission);
 
-        lit = mix(body, sky_refl + base_color * 0.15, fresnel) + sun_spec + multi_glass + emissive_rgb;
+        lit = mix(body, env_refl + base_color * 0.15, refl_fresnel) + sun_spec + multi_glass + emissive_rgb;
     }
 
     // Forward Distance & Height Fog (matching mesh_3d.wgsl, 4x MSAA safe)

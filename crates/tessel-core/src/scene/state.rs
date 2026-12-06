@@ -104,8 +104,21 @@ fn default_ssao_intensity() -> f32 {
 fn default_ssao_bias() -> f32 {
     0.025
 }
+fn default_pp_one() -> f32 {
+    1.0
+}
+fn default_pp_white() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+fn default_dof_focus_distance() -> f32 {
+    8.0
+}
+fn default_dof_aperture() -> f32 {
+    0.35
+}
 
-/// Cinematic HDR post-processing, real-time SSAO (`C1c`), & forward atmospheric fog settings (`H1`, extended in `S3`).
+/// Cinematic HDR post-processing, real-time SSAO (`C1c`), color grading / vignette / DoF (`C2c`),
+/// & forward atmospheric fog settings (`H1`, extended in `S3`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PostProcessSettings {
     #[serde(default)]
@@ -140,6 +153,30 @@ pub struct PostProcessSettings {
     pub ssao_intensity: f32,
     #[serde(default = "default_ssao_bias")]
     pub ssao_bias: f32,
+    /// Post-tonemap contrast multiplier around mid-gray (`0.5..=2.0`, default `1.0`, `C2c`).
+    #[serde(default = "default_pp_one")]
+    pub contrast: f32,
+    /// Post-tonemap color saturation multiplier (`0.0..=2.0`, `0.0` = grayscale, default `1.0`, `C2c`).
+    #[serde(default = "default_pp_one")]
+    pub saturation: f32,
+    /// Split-toning shadow tint sRGB color (`0.0..=1.0`, default `[1.0, 1.0, 1.0]` neutral, `C2c`).
+    #[serde(default = "default_pp_white")]
+    pub shadow_tint: [f32; 3],
+    /// Split-toning highlight tint sRGB color (`0.0..=1.0`, default `[1.0, 1.0, 1.0]` neutral, `C2c`).
+    #[serde(default = "default_pp_white")]
+    pub highlight_tint: [f32; 3],
+    /// Radial corner vignette darkening strength (`0.0..=1.0`, default `0.0` disabled, `C2c`).
+    #[serde(default)]
+    pub vignette_strength: f32,
+    /// Enable lightweight depth-aware Depth of Field blur (`C2c`).
+    #[serde(default)]
+    pub dof_enabled: bool,
+    /// Depth of Field focal plane distance from camera in world meters (`0.1..=500.0`, default `8.0`, `C2c`).
+    #[serde(default = "default_dof_focus_distance")]
+    pub dof_focus_distance: f32,
+    /// Depth of Field normalized aperture / blur strength (`0.0..=1.0`, default `0.35`, `C2c`).
+    #[serde(default = "default_dof_aperture")]
+    pub dof_aperture: f32,
 }
 
 impl Default for PostProcessSettings {
@@ -161,6 +198,14 @@ impl Default for PostProcessSettings {
             ssao_radius: default_ssao_radius(),
             ssao_intensity: default_ssao_intensity(),
             ssao_bias: default_ssao_bias(),
+            contrast: default_pp_one(),
+            saturation: default_pp_one(),
+            shadow_tint: default_pp_white(),
+            highlight_tint: default_pp_white(),
+            vignette_strength: 0.0,
+            dof_enabled: false,
+            dof_focus_distance: default_dof_focus_distance(),
+            dof_aperture: default_dof_aperture(),
         }
     }
 }
@@ -179,9 +224,23 @@ impl PostProcessSettings {
             || !self.ssao_radius.is_finite()
             || !self.ssao_intensity.is_finite()
             || !self.ssao_bias.is_finite()
+            || !self.contrast.is_finite()
+            || !self.saturation.is_finite()
+            || self.shadow_tint.iter().any(|c| !c.is_finite())
+            || self.highlight_tint.iter().any(|c| !c.is_finite())
+            || !self.vignette_strength.is_finite()
+            || !self.dof_focus_distance.is_finite()
+            || !self.dof_aperture.is_finite()
         {
             return Err(crate::error::CoreError::OutOfBounds);
         }
+        let clamp_rgb = |c: [f32; 3]| {
+            [
+                c[0].clamp(0.0, 1.0),
+                c[1].clamp(0.0, 1.0),
+                c[2].clamp(0.0, 1.0),
+            ]
+        };
         Ok(Self {
             bloom_enabled: self.bloom_enabled,
             bloom_threshold: self.bloom_threshold.clamp(0.0, 10.0),
@@ -191,11 +250,7 @@ impl PostProcessSettings {
             exposure: self.exposure.clamp(0.05, 8.0),
             aces_enabled: self.aces_enabled,
             fog_enabled: self.fog_enabled,
-            fog_color: [
-                self.fog_color[0].clamp(0.0, 1.0),
-                self.fog_color[1].clamp(0.0, 1.0),
-                self.fog_color[2].clamp(0.0, 1.0),
-            ],
+            fog_color: clamp_rgb(self.fog_color),
             fog_density: self.fog_density.clamp(0.0, 1.0),
             fog_start: self.fog_start.clamp(0.0, 5000.0),
             fog_height_falloff: self.fog_height_falloff.clamp(0.0, 5.0),
@@ -203,6 +258,14 @@ impl PostProcessSettings {
             ssao_radius: self.ssao_radius.clamp(0.05, 5.0),
             ssao_intensity: self.ssao_intensity.clamp(0.0, 4.0),
             ssao_bias: self.ssao_bias.clamp(0.0, 0.5),
+            contrast: self.contrast.clamp(0.5, 2.0),
+            saturation: self.saturation.clamp(0.0, 2.0),
+            shadow_tint: clamp_rgb(self.shadow_tint),
+            highlight_tint: clamp_rgb(self.highlight_tint),
+            vignette_strength: self.vignette_strength.clamp(0.0, 1.0),
+            dof_enabled: self.dof_enabled,
+            dof_focus_distance: self.dof_focus_distance.clamp(0.1, 500.0),
+            dof_aperture: self.dof_aperture.clamp(0.0, 1.0),
         })
     }
 }
@@ -366,6 +429,15 @@ fn default_env_hemisphere_ground_color() -> [f32; 3] {
 fn default_env_hemisphere_intensity() -> f32 {
     1.0
 }
+fn default_env_reflection_probe_intensity() -> f32 {
+    1.0
+}
+fn default_env_planar_reflection_intensity() -> f32 {
+    0.85
+}
+fn default_env_planar_reflection_roughness_cutoff() -> f32 {
+    0.45
+}
 
 /// Viewport background rendering mode (`B1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -464,6 +536,24 @@ pub struct EnvironmentSettings {
     /// Normal-offset shadow bias scale multiplier (`0.0..=4.0`, default `1.0`).
     #[serde(default = "default_env_shadow_normal_bias")]
     pub shadow_normal_bias: f32,
+    /// Enable prefiltered Sky/Environment Cubemap reflection probe for glossy & metallic surfaces (`C2d`).
+    #[serde(default = "default_env_true")]
+    pub reflection_probe_enabled: bool,
+    /// Cubemap reflection probe intensity multiplier (`0.0..=3.0`, default `1.0`, `C2d`).
+    #[serde(default = "default_env_reflection_probe_intensity")]
+    pub reflection_probe_intensity: f32,
+    /// Enable real-time horizontal planar reflection pass for water and glossy floors (`C2d`).
+    #[serde(default)]
+    pub planar_reflection_enabled: bool,
+    /// World-space Y elevation of the horizontal planar reflection plane (`-1000.0..=1000.0`, default `0.0`, `C2d`).
+    #[serde(default)]
+    pub planar_reflection_height: f32,
+    /// Planar reflection blend strength on upward-facing smooth surfaces near `planar_reflection_height` (`0.0..=2.0`, default `0.85`, `C2d`).
+    #[serde(default = "default_env_planar_reflection_intensity")]
+    pub planar_reflection_intensity: f32,
+    /// Maximum surface roughness receiving planar reflections (`0.05..=1.0`, default `0.45`, `C2d`).
+    #[serde(default = "default_env_planar_reflection_roughness_cutoff")]
+    pub planar_reflection_roughness_cutoff: f32,
 }
 
 impl Default for EnvironmentSettings {
@@ -499,6 +589,12 @@ impl EnvironmentSettings {
             shadow_softness: default_env_shadow_softness(),
             shadow_bias: default_env_shadow_bias(),
             shadow_normal_bias: default_env_shadow_normal_bias(),
+            reflection_probe_enabled: true,
+            reflection_probe_intensity: default_env_reflection_probe_intensity(),
+            planar_reflection_enabled: false,
+            planar_reflection_height: 0.0,
+            planar_reflection_intensity: default_env_planar_reflection_intensity(),
+            planar_reflection_roughness_cutoff: default_env_planar_reflection_roughness_cutoff(),
         }
     }
 
@@ -528,6 +624,12 @@ impl EnvironmentSettings {
             shadow_softness: default_env_shadow_softness(),
             shadow_bias: default_env_shadow_bias(),
             shadow_normal_bias: default_env_shadow_normal_bias(),
+            reflection_probe_enabled: true,
+            reflection_probe_intensity: default_env_reflection_probe_intensity(),
+            planar_reflection_enabled: false,
+            planar_reflection_height: 0.0,
+            planar_reflection_intensity: default_env_planar_reflection_intensity(),
+            planar_reflection_roughness_cutoff: default_env_planar_reflection_roughness_cutoff(),
         }
     }
 
@@ -557,6 +659,12 @@ impl EnvironmentSettings {
             shadow_softness: default_env_shadow_softness(),
             shadow_bias: default_env_shadow_bias(),
             shadow_normal_bias: default_env_shadow_normal_bias(),
+            reflection_probe_enabled: true,
+            reflection_probe_intensity: default_env_reflection_probe_intensity(),
+            planar_reflection_enabled: false,
+            planar_reflection_height: 0.0,
+            planar_reflection_intensity: default_env_planar_reflection_intensity(),
+            planar_reflection_roughness_cutoff: default_env_planar_reflection_roughness_cutoff(),
         }
     }
 
@@ -647,6 +755,10 @@ impl EnvironmentSettings {
             || !self.shadow_softness.is_finite()
             || !self.shadow_bias.is_finite()
             || !self.shadow_normal_bias.is_finite()
+            || !self.reflection_probe_intensity.is_finite()
+            || !self.planar_reflection_height.is_finite()
+            || !self.planar_reflection_intensity.is_finite()
+            || !self.planar_reflection_roughness_cutoff.is_finite()
         {
             return Err(crate::error::CoreError::OutOfBounds);
         }
@@ -681,6 +793,14 @@ impl EnvironmentSettings {
             shadow_softness: self.shadow_softness.clamp(0.0, 4.0),
             shadow_bias: self.shadow_bias.clamp(0.0, 0.02),
             shadow_normal_bias: self.shadow_normal_bias.clamp(0.0, 4.0),
+            reflection_probe_enabled: self.reflection_probe_enabled,
+            reflection_probe_intensity: self.reflection_probe_intensity.clamp(0.0, 3.0),
+            planar_reflection_enabled: self.planar_reflection_enabled,
+            planar_reflection_height: self.planar_reflection_height.clamp(-1000.0, 1000.0),
+            planar_reflection_intensity: self.planar_reflection_intensity.clamp(0.0, 2.0),
+            planar_reflection_roughness_cutoff: self
+                .planar_reflection_roughness_cutoff
+                .clamp(0.05, 1.0),
         })
     }
 }

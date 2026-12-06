@@ -2,7 +2,8 @@ use bytemuck::{Pod, Zeroable};
 use tessel_core::{PostProcessSettings, ViewportShadingMode};
 use wgpu::util::DeviceExt;
 
-use crate::vertex::finite_or;
+use crate::camera::OrbitCamera;
+use crate::vertex::{finite_or, srgb_rgb_to_linear};
 
 const POST_COMPOSITE_WGSL: &str = include_str!("../../../assets/shaders/post_composite.wgsl");
 const BLOOM_DOWNSAMPLE_WGSL: &str = include_str!("../../../assets/shaders/bloom_downsample.wgsl");
@@ -11,7 +12,7 @@ const BLOOM_UPSAMPLE_WGSL: &str = include_str!("../../../assets/shaders/bloom_up
 const BLOOM_MIP_COUNT: usize = 5;
 const BLOOM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
-/// GPU uniform for Pass 4 HDR composite (32 bytes).
+/// GPU uniform for Pass 4 HDR composite including SSAO (`C1c`), Color Grading, Vignette & DoF (`C2c`) (112 bytes).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct PostProcessUniform {
@@ -19,13 +20,30 @@ pub struct PostProcessUniform {
     pub tone: [f32; 4],
     /// `[ssao_active (1.0/0.0), 0.0, 0.0, 0.0]`
     pub ssao: [f32; 4],
+    /// `[contrast, saturation, vignette_strength, 0.0]` (`C2c`)
+    pub grading: [f32; 4],
+    /// `[shadow_tint_r, shadow_tint_g, shadow_tint_b, 0.0]` (linear, `C2c`)
+    pub shadow_tint: [f32; 4],
+    /// `[highlight_tint_r, highlight_tint_g, highlight_tint_b, 0.0]` (linear, `C2c`)
+    pub highlight_tint: [f32; 4],
+    /// `[dof_active (1.0/0.0), focus_distance, aperture, max_blur_px]` (`C2c`)
+    pub dof: [f32; 4],
+    /// `[near, far, is_ortho (1.0/0.0), 0.0]` (`C2c`)
+    pub dof_clip: [f32; 4],
 }
+
+const _: () = assert!(std::mem::size_of::<PostProcessUniform>() == 112);
 
 impl Default for PostProcessUniform {
     fn default() -> Self {
         Self {
             tone: [1.0, 0.0, 1.0, 0.0],
             ssao: [0.0, 0.0, 0.0, 0.0],
+            grading: [1.0, 1.0, 0.0, 0.0],
+            shadow_tint: [1.0, 1.0, 1.0, 0.0],
+            highlight_tint: [1.0, 1.0, 1.0, 0.0],
+            dof: [0.0, 8.0, 0.35, 0.0],
+            dof_clip: [0.05, 200.0, 0.0, 0.0],
         }
     }
 }
@@ -68,6 +86,7 @@ impl PostProcessPass {
         hdr_size: (u32, u32),
         hdr_view: &wgpu::TextureView,
         ssao_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
     ) -> Self {
         let safe_size = (hdr_size.0.max(1), hdr_size.1.max(1));
 
@@ -252,6 +271,16 @@ impl PostProcessPass {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -318,6 +347,7 @@ impl PostProcessPass {
             &upsample_uniforms,
             hdr_view,
             ssao_view,
+            depth_view,
             &bloom_mips,
             &linear_sampler,
         );
@@ -340,13 +370,14 @@ impl PostProcessPass {
         }
     }
 
-    /// Reallocates the 5-level Dual-Kawase bloom mip chain and rebinds HDR/SSAO/composite passes on resize.
+    /// Reallocates the 5-level Dual-Kawase bloom mip chain and rebinds HDR/SSAO/depth/composite passes on resize.
     pub fn resize(
         &mut self,
         device: &wgpu::Device,
         hdr_size: (u32, u32),
         hdr_view: &wgpu::TextureView,
         ssao_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
     ) {
         let safe_size = (hdr_size.0.max(1), hdr_size.1.max(1));
         self.hdr_size = safe_size;
@@ -360,6 +391,7 @@ impl PostProcessPass {
             &self.upsample_uniforms,
             hdr_view,
             ssao_view,
+            depth_view,
             &self.bloom_mips,
             &self.linear_sampler,
         );
@@ -368,7 +400,9 @@ impl PostProcessPass {
         self.composite_bg = comp_bg;
     }
 
-    /// Executes Pass 3 (Dual-Kawase Bloom when active in PBR or opt-in NPR mode) and Pass 4 (HDR + SSAO -> LDR Composite).
+    /// Executes Pass 3 (Dual-Kawase Bloom when active in PBR or opt-in NPR mode) and Pass 4
+    /// (HDR + DoF + SSAO + Bloom -> Exposure + ACES + Color Grading + Vignette -> LDR `output_view`).
+    #[allow(clippy::too_many_arguments)]
     pub fn execute(
         &self,
         queue: &wgpu::Queue,
@@ -376,6 +410,8 @@ impl PostProcessPass {
         settings: &PostProcessSettings,
         shading_mode: ViewportShadingMode,
         ssao_active: bool,
+        dof_active: bool,
+        camera_3d: &OrbitCamera,
         output_view: &wgpu::TextureView,
     ) {
         let bypass = match shading_mode {
@@ -466,8 +502,23 @@ impl PostProcessPass {
             }
         }
 
-        // Pass 4: Final HDR + SSAO + Bloom -> Exposure + ACES -> LDR output_view
+        // Pass 4: Final HDR + DoF + SSAO + Bloom -> Exposure + ACES + Color Grading + Vignette -> LDR output_view
         let exposure = finite_or(settings.exposure, 1.0).clamp(0.05, 8.0);
+        let contrast = finite_or(settings.contrast, 1.0).clamp(0.5, 2.0);
+        let saturation = finite_or(settings.saturation, 1.0).clamp(0.0, 2.0);
+        let vignette = finite_or(settings.vignette_strength, 0.0).clamp(0.0, 1.0);
+        let shadow_lin = srgb_rgb_to_linear(settings.shadow_tint, [1.0, 1.0, 1.0]);
+        let highlight_lin = srgb_rgb_to_linear(settings.highlight_tint, [1.0, 1.0, 1.0]);
+        let dof_focus = finite_or(settings.dof_focus_distance, 8.0).clamp(0.1, 500.0);
+        let dof_aperture = finite_or(settings.dof_aperture, 0.35).clamp(0.0, 1.0);
+        let min_dim = self.hdr_size.0.min(self.hdr_size.1).max(1) as f32;
+        let max_blur_px = (min_dim * 0.025).clamp(3.5, 10.0);
+        let (eff_near, eff_far) = camera_3d.effective_clip_planes();
+        let (clip_near, clip_far, is_ortho) = if camera_3d.orthographic {
+            (-eff_far * 0.5, eff_far, 1.0)
+        } else {
+            (eff_near, eff_far, 0.0)
+        };
         let uniform = PostProcessUniform {
             tone: [
                 exposure,
@@ -481,6 +532,20 @@ impl PostProcessPass {
                 0.0,
                 0.0,
             ],
+            grading: [contrast, saturation, vignette, 0.0],
+            shadow_tint: [shadow_lin[0], shadow_lin[1], shadow_lin[2], 0.0],
+            highlight_tint: [highlight_lin[0], highlight_lin[1], highlight_lin[2], 0.0],
+            dof: [
+                if !bypass && dof_active && dof_aperture > 0.0 {
+                    1.0
+                } else {
+                    0.0
+                },
+                dof_focus,
+                dof_aperture,
+                max_blur_px,
+            ],
+            dof_clip: [clip_near, clip_far, is_ortho, 0.0],
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniform));
 
@@ -544,6 +609,7 @@ fn build_post_bind_groups(
     upsample_uniforms: &[wgpu::Buffer],
     hdr_view: &wgpu::TextureView,
     ssao_view: &wgpu::TextureView,
+    depth_view: &wgpu::TextureView,
     bloom_mips: &[BloomMip],
     sampler: &wgpu::Sampler,
 ) -> (Vec<wgpu::BindGroup>, Vec<wgpu::BindGroup>, wgpu::BindGroup) {
@@ -623,8 +689,28 @@ fn build_post_bind_groups(
                 binding: 4,
                 resource: wgpu::BindingResource::TextureView(ssao_view),
             },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(depth_view),
+            },
         ],
     });
 
     (downsample_bgs, upsample_bgs, composite_bg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn post_process_uniform_layout_matches_wgsl_and_defaults_are_neutral() {
+        assert_eq!(std::mem::size_of::<PostProcessUniform>(), 112);
+        assert_eq!(std::mem::size_of::<PostProcessUniform>() % 16, 0);
+        let u = PostProcessUniform::default();
+        assert_eq!(u.grading, [1.0, 1.0, 0.0, 0.0]);
+        assert_eq!(u.shadow_tint, [1.0, 1.0, 1.0, 0.0]);
+        assert_eq!(u.highlight_tint, [1.0, 1.0, 1.0, 0.0]);
+        assert_eq!(u.dof[0], 0.0);
+    }
 }

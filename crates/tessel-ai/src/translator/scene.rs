@@ -1596,6 +1596,28 @@ pub(super) fn execute(
             if let Some(v) = read_opt_bounded_f32(args, "shadow_normal_bias", 0.0, 4.0)? {
                 env.shadow_normal_bias = v;
             }
+            if let Some(v) = parse_opt_bool_opt(args, "reflection_probe_enabled")? {
+                env.reflection_probe_enabled = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "reflection_probe_intensity", 0.0, 3.0)? {
+                env.reflection_probe_intensity = v;
+            }
+            if let Some(v) = parse_opt_bool_opt(args, "planar_reflection_enabled")? {
+                env.planar_reflection_enabled = v;
+            }
+            if let Some(v) =
+                read_opt_bounded_f32(args, "planar_reflection_height", -1000.0, 1000.0)?
+            {
+                env.planar_reflection_height = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "planar_reflection_intensity", 0.0, 2.0)? {
+                env.planar_reflection_intensity = v;
+            }
+            if let Some(v) =
+                read_opt_bounded_f32(args, "planar_reflection_roughness_cutoff", 0.05, 1.0)?
+            {
+                env.planar_reflection_roughness_cutoff = v;
+            }
             history.execute(scene, Command::SetEnvironmentSettings(env))?;
             Ok(json!({
                 "ok": true,
@@ -2165,6 +2187,30 @@ pub(super) fn execute(
             }
             if let Some(v) = parse_opt_bool_opt(args, "aces_enabled")? {
                 settings.aces_enabled = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "contrast", 0.5, 2.0)? {
+                settings.contrast = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "saturation", 0.0, 2.0)? {
+                settings.saturation = v;
+            }
+            if let Some(col) = read_opt_rgb(args, "shadow_tint", 0.0, 1.0)? {
+                settings.shadow_tint = col;
+            }
+            if let Some(col) = read_opt_rgb(args, "highlight_tint", 0.0, 1.0)? {
+                settings.highlight_tint = col;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "vignette_strength", 0.0, 1.0)? {
+                settings.vignette_strength = v;
+            }
+            if let Some(v) = parse_opt_bool_opt(args, "dof_enabled")? {
+                settings.dof_enabled = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "dof_focus_distance", 0.1, 500.0)? {
+                settings.dof_focus_distance = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "dof_aperture", 0.0, 1.0)? {
+                settings.dof_aperture = v;
             }
             if let Some(v) = parse_opt_bool_opt(args, "fog_enabled")? {
                 settings.fog_enabled = v;

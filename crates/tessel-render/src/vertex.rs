@@ -501,7 +501,7 @@ impl Default for MaterialUniform {
 }
 
 /// Directional shadow-map light projection, NPR viewport shading, look-dev tint, dynamic lighting,
-/// sky/IBL reflection, hemisphere bounce, and forward fog params (272 bytes).
+/// sky/IBL cubemap & planar reflection, hemisphere bounce, and forward fog params (368 bytes).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct ShadowMapUniform {
@@ -532,7 +532,15 @@ pub struct ShadowMapUniform {
     pub hemi_ground_ibl: [f32; 4],
     /// `[ibl_rot_cos, ibl_rot_sin, sky_sun_glow, 0.0]` (`C1a`)
     pub ibl_params: [f32; 4],
+    /// Mirrored camera view-projection matrix used during the horizontal planar reflection pass (`C2d`).
+    pub planar_view_proj: [[f32; 4]; 4],
+    /// `[planar_height, planar_intensity_effective, planar_roughness_cutoff, is_planar_pass (1.0/0.0)]` (`C2d`)
+    pub planar_params: [f32; 4],
+    /// `[viewport_width, viewport_height, reflection_probe_active (1.0/0.0), reflection_probe_intensity]` (`C2d`)
+    pub planar_viewport: [f32; 4],
 }
+
+const _: () = assert!(std::mem::size_of::<ShadowMapUniform>() == 368);
 
 impl Default for ShadowMapUniform {
     fn default() -> Self {
@@ -558,6 +566,9 @@ impl Default for ShadowMapUniform {
                 0.45,
             ],
             ibl_params: [1.0, 0.0, 0.35, 0.0],
+            planar_view_proj: glam::Mat4::IDENTITY.to_cols_array_2d(),
+            planar_params: [0.0, 0.0, 0.45, 0.0],
+            planar_viewport: [1.0, 1.0, 0.0, 1.0],
         }
     }
 }

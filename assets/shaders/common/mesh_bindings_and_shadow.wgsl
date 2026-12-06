@@ -44,6 +44,12 @@ var palette_mat_tex: texture_2d<f32>;
 @group(0) @binding(9)
 var ao_tex: texture_2d<f32>;
 
+@group(0) @binding(10)
+var surface_sampler: sampler;
+
+@group(0) @binding(11)
+var palette_lut_sampler: sampler;
+
 @group(1) @binding(0)
 var<uniform> shadow_map: ShadowMapUniform;
 
@@ -52,6 +58,15 @@ var shadow_depth_tex: texture_depth_2d;
 
 @group(1) @binding(2)
 var shadow_sampler: sampler_comparison;
+
+@group(1) @binding(4)
+var env_cubemap_tex: texture_cube<f32>;
+
+@group(1) @binding(5)
+var planar_refl_tex: texture_2d<f32>;
+
+@group(1) @binding(6)
+var reflection_sampler: sampler;
 
 const POISSON_DISK: array<vec2<f32>, 16> = array<vec2<f32>, 16>(
     vec2<f32>(-0.94201624, -0.39906216),

@@ -19,10 +19,11 @@ use crate::background_pass::BackgroundPass;
 use crate::camera::{GizmoAxis, OrbitCamera, TransformGizmoMode};
 use crate::error::RenderError;
 use crate::grid_pass::GridPass;
-use crate::mesh_pass::MeshPass;
+use crate::mesh_pass::{MeshPass, ReflectionFrameParams};
 use crate::overlay_pass::{OverlayPass, PlacementGhost, WalkthroughCapsuleOverlay};
 use crate::pixel_pass::{PixelCamera2D, PixelPass};
 use crate::post_process_pass::PostProcessPass;
+use crate::reflection_pass::{compute_planar_reflection_matrix, ReflectionPass};
 use crate::shadow_pass::{ShadowPass, ShadowUniform};
 use crate::ssao_pass::SsaoPass;
 use crate::vertex::{
@@ -459,10 +460,16 @@ fn hash_render_settings(scene: &SceneState) -> u64 {
         e.shadow_softness,
         e.shadow_bias,
         e.shadow_normal_bias,
+        e.reflection_probe_intensity,
+        e.planar_reflection_height,
+        e.planar_reflection_intensity,
+        e.planar_reflection_roughness_cutoff,
     ] {
         h = fnv1a_f32(h, v);
     }
     h = fnv1a_step(h, u8::from(e.ibl_enabled));
+    h = fnv1a_step(h, u8::from(e.reflection_probe_enabled));
+    h = fnv1a_step(h, u8::from(e.planar_reflection_enabled));
     h = fnv1a_step(h, u8::from(e.show_grid));
     h = fnv1a_step(h, u8::from(e.show_ground_shadow));
     let l = &scene.lighting;
@@ -493,6 +500,17 @@ fn hash_render_settings(scene: &SceneState) -> u64 {
         p.ssao_radius,
         p.ssao_intensity,
         p.ssao_bias,
+        p.contrast,
+        p.saturation,
+        p.shadow_tint[0],
+        p.shadow_tint[1],
+        p.shadow_tint[2],
+        p.highlight_tint[0],
+        p.highlight_tint[1],
+        p.highlight_tint[2],
+        p.vignette_strength,
+        p.dof_focus_distance,
+        p.dof_aperture,
     ] {
         h = fnv1a_f32(h, v);
     }
@@ -501,6 +519,7 @@ fn hash_render_settings(scene: &SceneState) -> u64 {
     h = fnv1a_step(h, u8::from(p.aces_enabled));
     h = fnv1a_step(h, u8::from(p.fog_enabled));
     h = fnv1a_step(h, u8::from(p.ssao_enabled));
+    h = fnv1a_step(h, u8::from(p.dof_enabled));
     let s = &scene.sumie;
     for v in [
         s.outline_width,
@@ -635,6 +654,7 @@ pub struct ViewportRenderer {
     grid_pass: GridPass,
     shadow_pass: ShadowPass,
     mesh_pass: MeshPass,
+    reflection_pass: ReflectionPass,
     ssao_pass: SsaoPass,
     post_process_pass: PostProcessPass,
     overlay_pass: OverlayPass,
@@ -711,12 +731,16 @@ impl ViewportRenderer {
         );
         let grid_pass = GridPass::new(device, HDR_VIEWPORT_FORMAT, DEPTH_FORMAT, sample_count);
         let shadow_pass = ShadowPass::new(device, HDR_VIEWPORT_FORMAT, DEPTH_FORMAT, sample_count);
+        let reflection_pass = ReflectionPass::new(device, safe_size);
         let mesh_pass = MeshPass::new(
             device,
             HDR_VIEWPORT_FORMAT,
             DEPTH_FORMAT,
             sample_count,
             &opaque_copy_view,
+            reflection_pass.cubemap_view(),
+            reflection_pass.planar_view(),
+            reflection_pass.dummy_planar_view(),
         );
         let ssao_pass = SsaoPass::new(device, safe_size, mesh_pass.model_bgl());
         let post_process_pass = PostProcessPass::new(
@@ -725,6 +749,7 @@ impl ViewportRenderer {
             safe_size,
             &hdr_color_view,
             ssao_pass.output_view(),
+            ssao_pass.depth_view(),
         );
         let overlay_pass = OverlayPass::new(device, VIEWPORT_FORMAT);
         let pixel_pass = PixelPass::new(device, VIEWPORT_FORMAT);
@@ -745,6 +770,7 @@ impl ViewportRenderer {
             grid_pass,
             shadow_pass,
             mesh_pass,
+            reflection_pass,
             ssao_pass,
             post_process_pass,
             overlay_pass,
@@ -832,6 +858,16 @@ impl ViewportRenderer {
     /// Number of real-time SSAO executions (0 when disabled or bypassed in Draft / Clay modes, `C1c`).
     pub fn ssao_render_count(&self) -> u64 {
         self.ssao_pass.render_count()
+    }
+
+    /// Number of HDR Sky/Environment Cubemap Reflection Probe bakes executed (`C2d`).
+    pub fn cubemap_bake_count(&self) -> u64 {
+        self.reflection_pass.cubemap_bake_count()
+    }
+
+    /// Number of real-time horizontal Planar Reflection passes executed (`C2d`).
+    pub fn planar_reflection_render_count(&self) -> u64 {
+        self.reflection_pass.planar_render_count()
     }
 
     /// Number of full viewport render executions (excluding skipped cached frames) (`A3` telemetry/tests).
@@ -984,6 +1020,9 @@ impl ViewportRenderer {
             DEPTH_FORMAT,
             normalized,
             &self.opaque_copy_view,
+            self.reflection_pass.cubemap_view(),
+            self.reflection_pass.planar_view(),
+            self.reflection_pass.dummy_planar_view(),
         );
         self.ssao_pass
             .rebind_model_bgl(device, self.mesh_pass.model_bgl());
@@ -1026,14 +1065,22 @@ impl ViewportRenderer {
         self.msaa_hdr_color_view = msaa_view;
         self.depth_texture = dtex;
         self.depth_view = dview;
+        self.reflection_pass.resize(device, next);
         self.mesh_pass
             .rebind_opaque_copy(device, &self.opaque_copy_view);
+        self.mesh_pass.rebind_reflections(
+            device,
+            self.reflection_pass.cubemap_view(),
+            self.reflection_pass.planar_view(),
+            self.reflection_pass.dummy_planar_view(),
+        );
         self.ssao_pass.resize(device, next);
         self.post_process_pass.resize(
             device,
             next,
             &self.hdr_color_view,
             self.ssao_pass.output_view(),
+            self.ssao_pass.depth_view(),
         );
         self.last_rendered_frame_key.set(None);
         true
@@ -1796,6 +1843,7 @@ impl ViewportRenderer {
                     },
                     node_override: voxel_custom_node_override(info.node_ov),
                     force_palette_lut: true,
+                    pixel_art_nearest: false,
                     instance_start: info.voxel_inst_start,
                     instance_count: 1,
                     world_centroid,
@@ -1832,6 +1880,7 @@ impl ViewportRenderer {
                         },
                         node_override: voxel_custom_node_override(info.node_ov),
                         force_palette_lut: false,
+                        pixel_art_nearest: false,
                         instance_start: info.voxel_inst_start,
                         instance_count: 1,
                         world_centroid: opaque_centroid,
@@ -1893,6 +1942,7 @@ impl ViewportRenderer {
                                 },
                                 node_override: voxel_custom_node_override(info.node_ov),
                                 force_palette_lut: true,
+                                pixel_art_nearest: false,
                                 instance_start: info.voxel_inst_start,
                                 instance_count: 1,
                                 world_centroid,
@@ -1931,6 +1981,7 @@ impl ViewportRenderer {
                                 },
                                 node_override: voxel_custom_node_override(info.node_ov),
                                 force_palette_lut: false,
+                                pixel_art_nearest: false,
                                 instance_start: info.voxel_inst_start,
                                 instance_count: 1,
                                 world_centroid,
@@ -2476,6 +2527,7 @@ impl ViewportRenderer {
                             material: upload_mat,
                             node_override: leader.node_ov,
                             force_palette_lut: false,
+                            pixel_art_nearest: false,
                             instance_start: prep.inst_start,
                             instance_count: prep.inst_count,
                             world_centroid,
@@ -2563,6 +2615,7 @@ impl ViewportRenderer {
                         material: upload_mat,
                         node_override: leader.node_ov,
                         force_palette_lut: false,
+                        pixel_art_nearest: false,
                         instance_start: prep.inst_start,
                         instance_count: prep.inst_count,
                         world_centroid,
@@ -2809,6 +2862,7 @@ impl ViewportRenderer {
                 },
                 node_override: tessel_core::NodeMaterialOverride::default(),
                 force_palette_lut: false,
+                pixel_art_nearest: true,
                 instance_start: p.instance_start,
                 instance_count: 1,
                 world_centroid: p.world_centroid,
@@ -3224,6 +3278,19 @@ impl ViewportRenderer {
             self.mesh_pass.update_camera(queue, &uniform);
             self.overlay_pass.update_camera(queue, &uniform);
 
+            let composite_shading_mode = if structural_clay_only {
+                ViewportShadingMode::Pbr
+            } else {
+                scene.shading_mode
+            };
+            let post_process_bypassed = match composite_shading_mode {
+                ViewportShadingMode::Pbr => false,
+                ViewportShadingMode::NprSumie => !scene.post_process.allow_post_process_in_npr,
+                ViewportShadingMode::SilhouetteCheck | ViewportShadingMode::LuminanceValueCheck => {
+                    true
+                }
+            };
+
             if structural_clay_only {
                 self.mesh_pass
                     .update_clay_uniform(queue, &scene.studio_render_config);
@@ -3244,50 +3311,97 @@ impl ViewportRenderer {
                     cam_pos,
                     scene.studio_render_config.mid_max_m,
                 );
+                let run_reflection_probe = !draft_mode
+                    && scene.environment.ibl_enabled
+                    && scene.environment.reflection_probe_enabled;
+                if run_reflection_probe {
+                    self.reflection_pass.update_cubemap_if_needed(
+                        queue,
+                        encoder,
+                        &scene.environment,
+                        light_dir,
+                    );
+                }
+                let plane_h = if scene.environment.planar_reflection_height.is_finite() {
+                    scene
+                        .environment
+                        .planar_reflection_height
+                        .clamp(-1000.0, 1000.0)
+                } else {
+                    0.0
+                };
+                let run_planar_reflection = !draft_mode
+                    && !post_process_bypassed
+                    && scene.environment.planar_reflection_enabled
+                    && scene.environment.planar_reflection_intensity.is_finite()
+                    && scene.environment.planar_reflection_intensity > 0.0
+                    && cam_pos.y > plane_h + 0.01;
+                let planar_view_proj = if run_planar_reflection {
+                    view_proj * compute_planar_reflection_matrix(plane_h)
+                } else {
+                    glam::Mat4::IDENTITY
+                };
                 self.mesh_pass.update_scene_lights(queue, scene);
-                self.mesh_pass.render_shadow_map_with_culling(
-                    queue,
-                    encoder,
-                    light_dir,
-                    near_mid_shadow_bounds,
-                    scene.shading_mode,
-                    &effective_fog_pp,
-                    &scene.sumie,
-                    &scene.environment,
-                    &scene.lighting,
-                    scene.lookdev_preset,
-                    draft_mode,
-                    culling.as_ref(),
-                );
+                self.mesh_pass
+                    .render_shadow_map_with_culling_and_reflections(
+                        queue,
+                        encoder,
+                        light_dir,
+                        near_mid_shadow_bounds,
+                        scene.shading_mode,
+                        &effective_fog_pp,
+                        &scene.sumie,
+                        &scene.environment,
+                        &scene.lighting,
+                        scene.lookdev_preset,
+                        draft_mode,
+                        culling.as_ref(),
+                        ReflectionFrameParams {
+                            viewport_size: self.size,
+                            reflection_probe_active: run_reflection_probe,
+                            planar_active: run_planar_reflection,
+                            planar_view_proj,
+                        },
+                    );
+                if run_planar_reflection {
+                    self.reflection_pass.render_planar(
+                        queue,
+                        encoder,
+                        &self.mesh_pass,
+                        scene.shading_mode,
+                        culling.as_ref(),
+                    );
+                }
             }
 
-            // Pass 1.5: Real-Time SSAO (depth+view-normal prepass -> 32-tap hemisphere kernel ->
-            // separable bilateral blur). Automatically disabled in Draft mode, Structural Clay mode,
-            // and bypassed NPR/analysis shading modes (`C1c`).
-            let composite_shading_mode = if structural_clay_only {
-                ViewportShadingMode::Pbr
-            } else {
-                scene.shading_mode
-            };
-            let post_process_bypassed = match composite_shading_mode {
-                ViewportShadingMode::Pbr => false,
-                ViewportShadingMode::NprSumie => !scene.post_process.allow_post_process_in_npr,
-                ViewportShadingMode::SilhouetteCheck | ViewportShadingMode::LuminanceValueCheck => {
-                    true
-                }
-            };
+            // Pass 1.5: Real-Time SSAO (`C1c`) & shared 1x Depth Prepass for DoF (`C2c`).
+            // Automatically disabled in Draft mode, Structural Clay mode, and bypassed NPR/analysis modes.
             let run_ssao = !draft_mode
                 && !structural_clay_only
                 && !post_process_bypassed
                 && scene.post_process.ssao_enabled
                 && scene.post_process.ssao_intensity.is_finite()
                 && scene.post_process.ssao_intensity > 0.0;
+            let run_dof = !draft_mode
+                && !structural_clay_only
+                && !post_process_bypassed
+                && scene.post_process.dof_enabled
+                && scene.post_process.dof_aperture.is_finite()
+                && scene.post_process.dof_aperture > 0.0;
             if run_ssao {
                 self.ssao_pass.execute(
                     queue,
                     encoder,
                     camera_3d,
                     &scene.post_process,
+                    &self.mesh_pass,
+                    culling.as_ref(),
+                );
+            } else if run_dof {
+                self.ssao_pass.execute_depth_prepass_only(
+                    queue,
+                    encoder,
+                    camera_3d,
                     &self.mesh_pass,
                     culling.as_ref(),
                 );
@@ -3406,12 +3520,13 @@ impl ViewportRenderer {
                 );
             }
 
-            // Pass 3 & 4: Dual-Kawase Bloom (bypassed in Draft & Structural Clay mode) + HDR/SSAO -> LDR Composite
+            // Pass 3 & 4: Dual-Kawase Bloom (bypassed in Draft & Structural Clay mode) + HDR/DoF/SSAO/Grading/Vignette -> LDR Composite
             let effective_pp = if draft_mode || structural_clay_only {
                 let mut pp = scene.post_process;
                 pp.bloom_enabled = false;
                 pp.bloom_intensity = 0.0;
                 pp.ssao_enabled = false;
+                pp.dof_enabled = false;
                 pp
             } else {
                 scene.post_process
@@ -3422,6 +3537,8 @@ impl ViewportRenderer {
                 &effective_pp,
                 composite_shading_mode,
                 run_ssao,
+                run_dof,
+                camera_3d,
                 &self.color_view,
             );
 

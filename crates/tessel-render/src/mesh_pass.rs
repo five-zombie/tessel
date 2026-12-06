@@ -9,6 +9,7 @@ use tessel_core::{
 use wgpu::util::DeviceExt;
 
 use crate::arena::{ArenaSubDraw, GpuTransformPool, GroupArenaKey, GroupArenaPool};
+use crate::mipmap::{compute_mip_level_count, generate_rgba_mip_chain, MipmapFilter};
 use crate::shaders;
 use crate::vertex::{
     finite_or, srgb_rgb_to_linear, CameraUniform, ClayUniform, GpuModelMatrix, InstanceRaw,
@@ -134,6 +135,8 @@ pub struct CustomMeshUpload<'a> {
     pub node_override: NodeMaterialOverride,
     /// When `true` (translucent voxel submeshes), forces Palette Material LUT lookup and Pass 2.5 glass routing.
     pub force_palette_lut: bool,
+    /// When `true` (3D PixelCanvas sprites), keeps crisp Nearest/mip-0 sampling instead of mipmapped anisotropy.
+    pub pixel_art_nearest: bool,
     /// Starting index in [`GpuTransformPool`] instance buffer (`B5`).
     pub instance_start: u32,
     /// Number of hardware GPU instances drawn in one `draw_indexed` call (`B5`).
@@ -177,13 +180,35 @@ struct TexturedMeshDraw {
     centroid: [f32; 3],
 }
 
+/// Per-frame cubemap & planar reflection parameters forwarded into `ShadowMapUniform` (`C2d`).
+#[derive(Debug, Clone, Copy)]
+pub struct ReflectionFrameParams {
+    pub viewport_size: (u32, u32),
+    pub reflection_probe_active: bool,
+    pub planar_active: bool,
+    pub planar_view_proj: glam::Mat4,
+}
+
+impl Default for ReflectionFrameParams {
+    fn default() -> Self {
+        Self {
+            viewport_size: (1, 1),
+            reflection_probe_active: false,
+            planar_active: false,
+            planar_view_proj: glam::Mat4::IDENTITY,
+        }
+    }
+}
+
 /// Renders shaded 3D Voxel & Low-Poly meshes using per-group local-space GPU arenas (`O1`),
 /// GPU `ModelMatrix` storage buffer (`O2`), hardware GPU instancing (`B5`), packed 44B/24B vertices
 /// (`B4`), and a dedicated zero-texture `structural_clay.wgsl` pipeline (`A6`), alongside full PBR,
-/// NPR Sumi-e, Pass 2.5 glass refraction, and directional shadow maps.
+/// NPR Sumi-e, Pass 2.5 glass refraction, directional shadow maps, mipmapped anisotropic filtering,
+/// and cubemap/planar reflections (`C2d`).
 pub struct MeshPass {
     pipeline: wgpu::RenderPipeline,
     pipeline_double_sided: wgpu::RenderPipeline,
+    pipeline_planar_reflection: wgpu::RenderPipeline,
     blend_pipeline: wgpu::RenderPipeline,
     glass_pipeline: wgpu::RenderPipeline,
     outline_pipeline: wgpu::RenderPipeline,
@@ -208,13 +233,19 @@ pub struct MeshPass {
     _default_white_texture: wgpu::Texture,
     default_white_view: wgpu::TextureView,
     sampler: wgpu::Sampler,
+    aniso_sampler: wgpu::Sampler,
+    reflection_sampler: wgpu::Sampler,
     bind_group: wgpu::BindGroup,
     _shadow_depth_texture: wgpu::Texture,
     shadow_depth_view: wgpu::TextureView,
+    shadow_sampler: wgpu::Sampler,
+    shadow_sample_bgl: wgpu::BindGroupLayout,
     shadow_uniform_buffer: wgpu::Buffer,
+    refl_shadow_uniform_buffer: wgpu::Buffer,
     scene_lights_buffer: wgpu::Buffer,
     shadow_depth_bg: wgpu::BindGroup,
     shadow_sample_bg: wgpu::BindGroup,
+    shadow_sample_refl_pass_bg: wgpu::BindGroup,
     transform_pool: GpuTransformPool,
     group_arenas: GroupArenaPool,
     textured_draws: Vec<TexturedMeshDraw>,
@@ -232,12 +263,16 @@ pub struct MeshPass {
 }
 
 impl MeshPass {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: &wgpu::Device,
         color_format: wgpu::TextureFormat,
         depth_format: wgpu::TextureFormat,
         sample_count: u32,
         opaque_copy_view: &wgpu::TextureView,
+        env_cubemap_view: &wgpu::TextureView,
+        planar_refl_view: &wgpu::TextureView,
+        dummy_planar_view: &wgpu::TextureView,
     ) -> Self {
         let mesh_shader_src = shaders::mesh_3d_wgsl();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -297,6 +332,28 @@ impl MeshPass {
             label: Some("tessel-palette-sampler"),
             mag_filter: wgpu::FilterMode::Nearest,
             min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let aniso_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("tessel-surface-aniso16-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            anisotropy_clamp: 16,
+            ..Default::default()
+        });
+        let reflection_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("tessel-reflection-trilinear-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
 
@@ -359,7 +416,7 @@ impl MeshPass {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
@@ -368,7 +425,7 @@ impl MeshPass {
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
@@ -385,7 +442,7 @@ impl MeshPass {
                     binding: 4,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
@@ -395,7 +452,7 @@ impl MeshPass {
                     binding: 5,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
@@ -405,7 +462,7 @@ impl MeshPass {
                     binding: 6,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
@@ -415,7 +472,7 @@ impl MeshPass {
                     binding: 7,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
@@ -435,10 +492,22 @@ impl MeshPass {
                     binding: 9,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 10,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 11,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
                     count: None,
                 },
             ],
@@ -488,6 +557,14 @@ impl MeshPass {
                     binding: 9,
                     resource: wgpu::BindingResource::TextureView(&default_white_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: wgpu::BindingResource::Sampler(&aniso_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
             ],
         });
 
@@ -521,6 +598,12 @@ impl MeshPass {
             contents: bytemuck::bytes_of(&ShadowMapUniform::default()),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let refl_shadow_uniform_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("tessel-planar-refl-shadow-uniform"),
+                contents: bytemuck::bytes_of(&ShadowMapUniform::default()),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
         let scene_lights_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tessel-scene-lights-uniform"),
             contents: bytemuck::bytes_of(&SceneLightsUniform::default()),
@@ -588,30 +671,58 @@ impl MeshPass {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
-        let shadow_sample_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("tessel-shadow-sample-bg"),
-            layout: &shadow_sample_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: shadow_uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&shadow_depth_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: scene_lights_buffer.as_entire_binding(),
-                },
-            ],
-        });
+        let shadow_sample_bg = create_shadow_sample_bind_group(
+            device,
+            &shadow_sample_bgl,
+            "tessel-shadow-sample-bg",
+            &shadow_uniform_buffer,
+            &shadow_depth_view,
+            &shadow_sampler,
+            &scene_lights_buffer,
+            env_cubemap_view,
+            planar_refl_view,
+            &reflection_sampler,
+        );
+        let shadow_sample_refl_pass_bg = create_shadow_sample_bind_group(
+            device,
+            &shadow_sample_bgl,
+            "tessel-shadow-sample-refl-pass-bg",
+            &refl_shadow_uniform_buffer,
+            &shadow_depth_view,
+            &shadow_sampler,
+            &scene_lights_buffer,
+            env_cubemap_view,
+            dummy_planar_view,
+            &reflection_sampler,
+        );
 
         let transform_pool = GpuTransformPool::new(device);
 
@@ -703,6 +814,46 @@ impl MeshPass {
                 }),
                 multisample: wgpu::MultisampleState {
                     count: sample_count,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                multiview: None,
+                cache: None,
+            });
+        let pipeline_planar_reflection =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("tessel-mesh-3d-planar-reflection-pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &studio_vb_layouts,
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_format,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    cull_mode: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: depth_format,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::Less,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: 1,
                     mask: !0,
                     alpha_to_coverage_enabled: false,
                 },
@@ -1099,6 +1250,7 @@ impl MeshPass {
         Self {
             pipeline,
             pipeline_double_sided,
+            pipeline_planar_reflection,
             blend_pipeline,
             glass_pipeline,
             outline_pipeline,
@@ -1123,13 +1275,19 @@ impl MeshPass {
             _default_white_texture: default_white_texture,
             default_white_view,
             sampler,
+            aniso_sampler,
+            reflection_sampler,
             bind_group,
             _shadow_depth_texture: shadow_depth_texture,
             shadow_depth_view,
+            shadow_sampler,
+            shadow_sample_bgl,
             shadow_uniform_buffer,
+            refl_shadow_uniform_buffer,
             scene_lights_buffer,
             shadow_depth_bg,
             shadow_sample_bg,
+            shadow_sample_refl_pass_bg,
             transform_pool,
             group_arenas: GroupArenaPool::new(),
             textured_draws: Vec::new(),
@@ -1483,6 +1641,7 @@ impl MeshPass {
                 "tessel-lowpoly-matcap-tex",
                 wgpu::TextureFormat::Rgba8UnormSrgb,
                 item.matcap_map,
+                Some(MipmapFilter::SrgbColor),
             );
             let (gpu_sdf_tex, custom_sdf_view) = upload_optional_rgba_texture(
                 device,
@@ -1490,6 +1649,7 @@ impl MeshPass {
                 "tessel-lowpoly-facesdf-tex",
                 wgpu::TextureFormat::Rgba8Unorm,
                 item.face_sdf_map,
+                Some(MipmapFilter::LinearData),
             );
             let (gpu_hatch_tex, custom_hatch_view) = upload_optional_rgba_texture(
                 device,
@@ -1497,6 +1657,7 @@ impl MeshPass {
                 "tessel-lowpoly-hatching-tex",
                 wgpu::TextureFormat::Rgba8Unorm,
                 item.hatching_ramp_map,
+                Some(MipmapFilter::LinearData),
             );
 
             let (sdf_lx, sdf_ly, sdf_lz, has_sdf_override) = match mat.face_sdf_light_override {
@@ -1594,12 +1755,18 @@ impl MeshPass {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
 
+            let albedo_mip_filter = if item.pixel_art_nearest {
+                None
+            } else {
+                Some(MipmapFilter::SrgbColor)
+            };
             let (gpu_tex, custom_view) = upload_optional_rgba_texture(
                 device,
                 queue,
                 "tessel-lowpoly-rgba-tex",
                 wgpu::TextureFormat::Rgba8UnormSrgb,
                 opt_tex,
+                albedo_mip_filter,
             );
             let (gpu_norm_tex, custom_norm_view) = upload_optional_rgba_texture(
                 device,
@@ -1607,6 +1774,7 @@ impl MeshPass {
                 "tessel-lowpoly-normal-tex",
                 wgpu::TextureFormat::Rgba8Unorm,
                 item.normal_map,
+                Some(MipmapFilter::NormalMap),
             );
             let (gpu_ao_tex, custom_ao_view) = upload_optional_rgba_texture(
                 device,
@@ -1614,9 +1782,15 @@ impl MeshPass {
                 "tessel-lowpoly-ao-tex",
                 wgpu::TextureFormat::Rgba8Unorm,
                 item.ao_map,
+                Some(MipmapFilter::LinearData),
             );
 
             let tex_view_ref = custom_view.as_ref().unwrap_or(&self.palette_view);
+            let albedo_sampler_ref = if custom_view.is_some() && !item.pixel_art_nearest {
+                &self.aniso_sampler
+            } else {
+                &self.sampler
+            };
             let norm_view_ref = custom_norm_view
                 .as_ref()
                 .unwrap_or(&self.default_normal_view);
@@ -1642,7 +1816,7 @@ impl MeshPass {
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        resource: wgpu::BindingResource::Sampler(albedo_sampler_ref),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
@@ -1671,6 +1845,14 @@ impl MeshPass {
                     wgpu::BindGroupEntry {
                         binding: 9,
                         resource: wgpu::BindingResource::TextureView(ao_view_ref),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: wgpu::BindingResource::Sampler(&self.aniso_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
                     },
                 ],
             });
@@ -1742,6 +1924,40 @@ impl MeshPass {
             &self.glass_opaque_bgl,
             opaque_copy_view,
             &self.glass_opaque_sampler,
+        );
+    }
+
+    /// Rebinds cubemap and half-resolution planar reflection texture views after viewport resize (`C2d`).
+    pub fn rebind_reflections(
+        &mut self,
+        device: &wgpu::Device,
+        env_cubemap_view: &wgpu::TextureView,
+        planar_refl_view: &wgpu::TextureView,
+        dummy_planar_view: &wgpu::TextureView,
+    ) {
+        self.shadow_sample_bg = create_shadow_sample_bind_group(
+            device,
+            &self.shadow_sample_bgl,
+            "tessel-shadow-sample-bg",
+            &self.shadow_uniform_buffer,
+            &self.shadow_depth_view,
+            &self.shadow_sampler,
+            &self.scene_lights_buffer,
+            env_cubemap_view,
+            planar_refl_view,
+            &self.reflection_sampler,
+        );
+        self.shadow_sample_refl_pass_bg = create_shadow_sample_bind_group(
+            device,
+            &self.shadow_sample_bgl,
+            "tessel-shadow-sample-refl-pass-bg",
+            &self.refl_shadow_uniform_buffer,
+            &self.shadow_depth_view,
+            &self.shadow_sampler,
+            &self.scene_lights_buffer,
+            env_cubemap_view,
+            dummy_planar_view,
+            &self.reflection_sampler,
         );
     }
 
@@ -1847,6 +2063,42 @@ impl MeshPass {
         lookdev_preset: LookDevPreset,
         skip_shadow_pass: bool,
         culling: Option<&CullingFrameResult>,
+    ) {
+        self.render_shadow_map_with_culling_and_reflections(
+            queue,
+            encoder,
+            light_dir,
+            shadow_bounds,
+            shading_mode,
+            post_process,
+            sumie,
+            environment,
+            lighting,
+            lookdev_preset,
+            skip_shadow_pass,
+            culling,
+            ReflectionFrameParams::default(),
+        );
+    }
+
+    /// Updates lighting/fog/NPR/reflection uniforms and executes the Near+Mid focused 2048×2048 directional
+    /// shadow depth pass (`O6`, `MF4c`, `C2d`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_shadow_map_with_culling_and_reflections(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        light_dir: glam::Vec3,
+        shadow_bounds: Option<([f32; 3], [f32; 3])>,
+        shading_mode: ViewportShadingMode,
+        post_process: &PostProcessSettings,
+        sumie: &SumieSettings,
+        environment: &EnvironmentSettings,
+        lighting: &LightingSettings,
+        lookdev_preset: LookDevPreset,
+        skip_shadow_pass: bool,
+        culling: Option<&CullingFrameResult>,
+        reflections: ReflectionFrameParams,
     ) {
         let (min, max, has_valid_shadow_bounds) = match shadow_bounds {
             Some((bmin, bmax)) if is_valid_aabb_arr((bmin, bmax)) => (bmin, bmax, true),
@@ -2036,8 +2288,38 @@ impl MeshPass {
                 ibl_intensity,
             ],
             ibl_params: [ibl_rot_cos, ibl_rot_sin, sky_sun_glow, 0.0],
+            planar_view_proj: reflections.planar_view_proj.to_cols_array_2d(),
+            planar_params: [
+                finite_or(environment.planar_reflection_height, 0.0).clamp(-1000.0, 1000.0),
+                if reflections.planar_active {
+                    finite_or(environment.planar_reflection_intensity, 0.85).clamp(0.0, 2.0)
+                } else {
+                    0.0
+                },
+                finite_or(environment.planar_reflection_roughness_cutoff, 0.45).clamp(0.05, 1.0),
+                0.0,
+            ],
+            planar_viewport: [
+                reflections.viewport_size.0.max(1) as f32,
+                reflections.viewport_size.1.max(1) as f32,
+                if reflections.reflection_probe_active {
+                    1.0
+                } else {
+                    0.0
+                },
+                finite_or(environment.reflection_probe_intensity, 1.0).clamp(0.0, 3.0),
+            ],
         };
         queue.write_buffer(&self.shadow_uniform_buffer, 0, bytemuck::bytes_of(&uniform));
+        if reflections.planar_active {
+            let mut refl_uniform = uniform;
+            refl_uniform.planar_params[3] = 1.0;
+            queue.write_buffer(
+                &self.refl_shadow_uniform_buffer,
+                0,
+                bytemuck::bytes_of(&refl_uniform),
+            );
+        }
 
         if skip_shadow_pass || !has_valid_shadow_bounds {
             return;
@@ -2653,6 +2935,67 @@ impl MeshPass {
         self.last_instanced_count.set(instances_drawn);
     }
 
+    /// Renders opaque 3D meshes mirrored across the configured horizontal reflection plane into
+    /// the 1x half-resolution planar reflection target (`C2d`).
+    pub fn draw_planar_reflection_culled<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        _shading_mode: ViewportShadingMode,
+        culling: Option<&CullingFrameResult>,
+    ) {
+        pass.set_pipeline(&self.pipeline_planar_reflection);
+        pass.set_bind_group(1, &self.shadow_sample_refl_pass_bg, &[]);
+        pass.set_bind_group(2, self.transform_pool.model_bind_group(), &[]);
+        pass.set_vertex_buffer(1, self.transform_pool.instance_buffer().slice(..));
+
+        let mut bound_default_bg = false;
+        for (key, arena) in self.group_arenas.iter() {
+            if !culling_allows_visible(culling, key) {
+                continue;
+            }
+            let Some((vb, ib)) = arena.studio_buffers() else {
+                continue;
+            };
+            let mut bound_arena = false;
+            for d in arena.sub_draws() {
+                if d.index_count == 0 || d.instance_count == 0 {
+                    continue;
+                }
+                if !bound_default_bg {
+                    pass.set_bind_group(0, &self.bind_group, &[]);
+                    bound_default_bg = true;
+                }
+                if !bound_arena {
+                    pass.set_vertex_buffer(0, vb.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    bound_arena = true;
+                }
+                pass.draw_indexed(
+                    d.index_start..(d.index_start + d.index_count),
+                    0,
+                    d.instance_start..(d.instance_start + d.instance_count),
+                );
+            }
+        }
+        for draw in &self.textured_draws {
+            if draw.is_glass
+                || draw.alpha_blend
+                || draw.instance_count == 0
+                || !culling_allows_visible(culling, &draw.arena_key)
+            {
+                continue;
+            }
+            pass.set_bind_group(0, &draw.bind_group, &[]);
+            pass.set_vertex_buffer(0, draw.vertex_buffer.slice(..));
+            pass.set_index_buffer(draw.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(
+                0..draw.index_count,
+                0,
+                draw.instance_start..(draw.instance_start + draw.instance_count),
+            );
+        }
+    }
+
     /// Pass 2.5: Draws all refractive glass (voxel & low-poly) and `AlphaMode::Blend` meshes
     /// sorted strictly back-to-front against `camera_pos`.
     pub fn draw_translucent<'a>(
@@ -2736,6 +3079,55 @@ impl MeshPass {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn create_shadow_sample_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    label: &str,
+    shadow_uniform_buffer: &wgpu::Buffer,
+    shadow_depth_view: &wgpu::TextureView,
+    shadow_sampler: &wgpu::Sampler,
+    scene_lights_buffer: &wgpu::Buffer,
+    env_cubemap_view: &wgpu::TextureView,
+    planar_refl_view: &wgpu::TextureView,
+    reflection_sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: shadow_uniform_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(shadow_depth_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(shadow_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: scene_lights_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(env_cubemap_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(planar_refl_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::Sampler(reflection_sampler),
+            },
+        ],
+    })
+}
+
 fn create_glass_opaque_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -2778,6 +3170,7 @@ fn upload_optional_rgba_texture(
     label: &str,
     format: wgpu::TextureFormat,
     opt_tex: Option<&MeshTexture>,
+    mipmap_filter: Option<MipmapFilter>,
 ) -> (Option<wgpu::Texture>, Option<wgpu::TextureView>) {
     let Some(tex) = opt_tex else {
         return (None, None);
@@ -2788,6 +3181,11 @@ fn upload_optional_rgba_texture(
     if tex.width == 0 || tex.height == 0 || tex.rgba.len() < expected {
         return (None, None);
     }
+    let mip_level_count = if mipmap_filter.is_some() {
+        compute_mip_level_count(tex.width, tex.height)
+    } else {
+        1
+    };
     let t = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d {
@@ -2795,7 +3193,7 @@ fn upload_optional_rgba_texture(
             height: tex.height,
             depth_or_array_layers: 1,
         },
-        mip_level_count: 1,
+        mip_level_count,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
@@ -2821,6 +3219,30 @@ fn upload_optional_rgba_texture(
             depth_or_array_layers: 1,
         },
     );
+    if let Some(filter) = mipmap_filter {
+        let mips = generate_rgba_mip_chain(tex.width, tex.height, &tex.rgba[..expected], filter);
+        for (idx, (mw, mh, bytes)) in mips.iter().enumerate() {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &t,
+                    mip_level: (idx as u32) + 1,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(mw * 4),
+                    rows_per_image: Some(*mh),
+                },
+                wgpu::Extent3d {
+                    width: *mw,
+                    height: *mh,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
     let v = t.create_view(&wgpu::TextureViewDescriptor::default());
     (Some(t), Some(v))
 }
