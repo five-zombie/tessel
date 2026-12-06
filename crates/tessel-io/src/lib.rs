@@ -21,9 +21,10 @@ use serde::{Deserialize, Serialize};
 use tessel_core::{NodeId, SceneState};
 
 pub use bundle::{
-    detect_legacy_zip_archive, inspect_bundle_kind, load_asset_bundle, load_modular_bundle,
-    load_studio_bundle, save_asset_bundle, save_modular_bundle, save_studio_bundle,
-    save_studio_bundle_and_mark_clean, BundleKind, BundleSaveReport, LoadedBundle,
+    cleanup_legacy_palette, convert_legacy_tessel, detect_legacy_zip_archive, inspect_bundle_kind,
+    load_asset_bundle, load_modular_bundle, load_studio_bundle, save_asset_bundle,
+    save_modular_bundle, save_studio_bundle, save_studio_bundle_and_mark_clean, BundleKind,
+    BundleSaveReport, LegacyConversionOptions, LegacyConversionReport, LoadedBundle,
     SaveBundleOptions, ASSET_FORMAT_ID, BUNDLE_SCHEMA_VERSION, DEFAULT_ZSTD_LEVEL,
     FAST_AUTOSAVE_ZSTD_LEVEL, STUDIO_FORMAT_ID,
 };

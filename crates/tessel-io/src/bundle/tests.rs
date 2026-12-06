@@ -15,12 +15,12 @@ use zip::{CompressionMethod, DateTime, ZipWriter};
 
 use crate::bundle::codec::{compress_zstd, decompress_zstd_bounded, encode_msgpack_named};
 use crate::bundle::{
-    inspect_bundle_kind, load_asset_bundle, load_modular_bundle, load_studio_bundle,
-    save_asset_bundle, save_modular_bundle, save_studio_bundle, save_studio_bundle_and_mark_clean,
-    BundleKind, SaveBundleOptions,
+    convert_legacy_tessel, inspect_bundle_kind, load_asset_bundle, load_modular_bundle,
+    load_studio_bundle, save_asset_bundle, save_modular_bundle, save_studio_bundle,
+    save_studio_bundle_and_mark_clean, BundleKind, LegacyConversionOptions, SaveBundleOptions,
 };
 use crate::error::IoError;
-use crate::project::save_tessel_project_atomic;
+use crate::project::{save_tessel_project_atomic, save_tessel_project_with_thumbnail};
 
 fn unique_test_dir(tag: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -620,4 +620,187 @@ fn mf2a_parallel_decode_many_groups_is_deterministic_and_zstd_bomb_fails_closed(
     assert!(wire_str.contains("structural_clay_only"));
     assert!(wire_str.contains("near_max_m"));
     assert!(wire_str.contains("fog_height_falloff"));
+}
+
+#[test]
+fn mf2b_convert_single_medium_legacy_creates_bak_cleans_palette_and_loads_v3_asset() {
+    let work_dir = unique_test_dir("mf2b_single");
+    fs::create_dir_all(&work_dir).unwrap();
+    let legacy_path = work_dir.join("hero_voxel.tessel");
+
+    let mut scene = SceneState::new();
+    Command::CreateVoxelVolume {
+        name: "HeroBrick".into(),
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let vox_id = scene.active_voxel_node().unwrap();
+    // Use an unpopulated palette index (42) to exercise dangling palette repair,
+    // while leaving unused default slots (1..=3, 5..=8) to exercise unused pruning.
+    let dangling_idx = PaletteIndex::new(42).unwrap();
+    Command::SetVoxels {
+        node_id: vox_id,
+        edits: vec![tessel_core::VoxelEdit {
+            coord: VoxelCoord::new(0, 0, 0),
+            color: Some(dangling_idx),
+        }],
+    }
+    .apply(&mut scene)
+    .unwrap();
+
+    let thumb = vec![0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    save_tessel_project_with_thumbnail(&legacy_path, &scene, Some(&thumb)).unwrap();
+    let original_bytes = fs::read(&legacy_path).unwrap();
+
+    // Primary modular loader must still reject the legacy file before conversion.
+    assert!(matches!(
+        load_modular_bundle(&legacy_path),
+        Err(IoError::LegacyFormatRequiresConverter { schema_version: 2 })
+    ));
+
+    let report =
+        convert_legacy_tessel(&legacy_path, None, &LegacyConversionOptions::default()).unwrap();
+
+    assert_eq!(report.source_schema_version, 2);
+    assert_eq!(report.target_kind, BundleKind::Asset);
+    assert_eq!(report.output_path, legacy_path);
+    assert_eq!(
+        report.assigned_groups,
+        vec![(GroupPath::single_asset_root(), GroupTypeFile::Voxel)]
+    );
+    assert_eq!(report.repaired_palette_entries, 1);
+    assert!(report.pruned_palette_entries >= 6);
+
+    let bak_path = report.backup_path.as_ref().unwrap();
+    assert!(bak_path.is_file());
+    assert_eq!(fs::read(bak_path).unwrap(), original_bytes);
+
+    // Converted path is now a valid v3 directory bundle loadable by `load_modular_bundle`.
+    assert!(legacy_path.is_dir());
+    let loaded = load_modular_bundle(&legacy_path).unwrap();
+    assert_eq!(loaded.kind, BundleKind::Asset);
+    assert_eq!(loaded.thumbnail_png.as_deref(), Some(thumb.as_slice()));
+    assert!(loaded.scene.palette.get(dangling_idx).is_some());
+    assert_eq!(
+        loaded.scene.render_refs[&GroupPath::single_asset_root()].type_file,
+        GroupTypeFile::Voxel
+    );
+
+    let _ = fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn mf2b_convert_mixed_medium_legacy_splits_into_studio_group_scenes() {
+    let work_dir = unique_test_dir("mf2b_mixed");
+    fs::create_dir_all(&work_dir).unwrap();
+    let legacy_path = work_dir.join("mixed_diorama.tessel");
+
+    let mut scene = SceneState::new();
+    Command::CreatePixelCanvas {
+        name: "Signage".into(),
+        width: 8,
+        height: 8,
+    }
+    .apply(&mut scene)
+    .unwrap();
+    Command::CreateVoxelVolume {
+        name: "Terrain".into(),
+    }
+    .apply(&mut scene)
+    .unwrap();
+    Command::CreatePrimitiveMesh {
+        name: "Pillar".into(),
+        kind: PrimitiveKind::Cube,
+        size: 1.0,
+        material: PaletteIndex::new(3).unwrap(),
+    }
+    .apply(&mut scene)
+    .unwrap();
+
+    save_tessel_project_atomic(&legacy_path, &scene).unwrap();
+    let original_bytes = fs::read(&legacy_path).unwrap();
+
+    let report =
+        convert_legacy_tessel(&legacy_path, None, &LegacyConversionOptions::default()).unwrap();
+
+    assert_eq!(report.target_kind, BundleKind::Studio);
+    assert_eq!(
+        report.output_path,
+        work_dir.join("mixed_diorama.tesselstudio")
+    );
+    assert_eq!(report.assigned_groups.len(), 3);
+    assert!(!legacy_path.exists());
+
+    let bak_path = report.backup_path.as_ref().unwrap();
+    assert!(bak_path.is_file());
+    assert_eq!(fs::read(bak_path).unwrap(), original_bytes);
+
+    let loaded = load_modular_bundle(&report.output_path).unwrap();
+    assert_eq!(loaded.kind, BundleKind::Studio);
+    assert_eq!(loaded.scene.nodes.len(), 3);
+    assert_eq!(
+        loaded.scene.render_refs[&GroupPath::new("group-scenes/pixel_assets").unwrap()].type_file,
+        GroupTypeFile::Pixel
+    );
+    assert_eq!(
+        loaded.scene.render_refs[&GroupPath::new("group-scenes/voxel_assets").unwrap()].type_file,
+        GroupTypeFile::Voxel
+    );
+    assert_eq!(
+        loaded.scene.render_refs[&GroupPath::new("group-scenes/poly_assets").unwrap()].type_file,
+        GroupTypeFile::LowPoly
+    );
+
+    let _ = fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn mf2b_convert_v1_preserves_existing_bak_and_rejects_non_legacy() {
+    let work_dir = unique_test_dir("mf2b_v1_bak");
+    fs::create_dir_all(&work_dir).unwrap();
+    let legacy_path = work_dir.join("v1_mesh.tessel");
+    let pre_existing_bak = work_dir.join("v1_mesh.tessel.bak");
+    fs::write(&pre_existing_bak, b"existing-backup").unwrap();
+
+    let mut scene = SceneState::new();
+    Command::CreatePrimitiveMesh {
+        name: "Crate".into(),
+        kind: PrimitiveKind::Cube,
+        size: 1.0,
+        material: PaletteIndex::new(2).unwrap(),
+    }
+    .apply(&mut scene)
+    .unwrap();
+
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut cursor);
+        let opts = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .last_modified_time(DateTime::default());
+        zip.start_file("manifest.json", opts).unwrap();
+        zip.write_all(br#"{"format":"tessel-project","schema_version":1,"app_version":"1.0.0"}"#)
+            .unwrap();
+        zip.start_file("scene.json", opts).unwrap();
+        zip.write_all(&serde_json::to_vec(&scene).unwrap()).unwrap();
+        zip.finish().unwrap();
+    }
+    fs::write(&legacy_path, cursor.into_inner()).unwrap();
+
+    let report =
+        convert_legacy_tessel(&legacy_path, None, &LegacyConversionOptions::default()).unwrap();
+    assert_eq!(report.source_schema_version, 1);
+    assert_eq!(
+        report.backup_path,
+        Some(work_dir.join("v1_mesh.tessel.bak.1"))
+    );
+    assert_eq!(fs::read(&pre_existing_bak).unwrap(), b"existing-backup");
+
+    // Converting an already-v3 directory bundle must fail cleanly with InvalidFormat.
+    assert!(matches!(
+        convert_legacy_tessel(&legacy_path, None, &LegacyConversionOptions::default()),
+        Err(IoError::InvalidFormat(_))
+    ));
+
+    let _ = fs::remove_dir_all(&work_dir);
 }

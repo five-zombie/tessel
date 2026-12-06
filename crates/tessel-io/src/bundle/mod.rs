@@ -1,5 +1,6 @@
 pub mod asset;
 pub mod codec;
+pub mod converter;
 pub mod schema;
 pub mod studio;
 
@@ -18,6 +19,9 @@ pub use asset::{load_asset_bundle, save_asset_bundle};
 pub use codec::{
     detect_legacy_zip_archive, ASSET_FORMAT_ID, BUNDLE_SCHEMA_VERSION, DEFAULT_ZSTD_LEVEL,
     FAST_AUTOSAVE_ZSTD_LEVEL, STUDIO_FORMAT_ID,
+};
+pub use converter::{
+    cleanup_legacy_palette, convert_legacy_tessel, LegacyConversionOptions, LegacyConversionReport,
 };
 pub use studio::{load_studio_bundle, save_studio_bundle, save_studio_bundle_and_mark_clean};
 
