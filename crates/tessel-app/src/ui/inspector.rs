@@ -188,18 +188,58 @@ pub struct OutlinerRenameState {
     pub active: Option<(NodeId, String)>,
     pub request_focus: bool,
     pub collapsed_nodes: BTreeSet<NodeId>,
+    row_cache: OutlinerRowCache,
 }
 
 impl OutlinerRenameState {
     pub fn clear(&mut self) {
         self.clear_rename();
         self.collapsed_nodes.clear();
+        self.row_cache.clear();
     }
 
     fn clear_rename(&mut self) {
         self.active = None;
         self.request_focus = false;
     }
+}
+
+#[derive(Debug, Default)]
+struct OutlinerRowCache {
+    key: Option<(u64, u64, u64)>,
+    rows: std::sync::Arc<Vec<OutlinerRow>>,
+}
+
+impl OutlinerRowCache {
+    fn clear(&mut self) {
+        self.key = None;
+        self.rows = std::sync::Arc::default();
+    }
+
+    fn get_or_build(
+        &mut self,
+        scene: &SceneState,
+        collapsed: &BTreeSet<NodeId>,
+    ) -> std::sync::Arc<Vec<OutlinerRow>> {
+        let collapsed_hash = hash_collapsed_nodes(collapsed);
+        let key = (scene.scene_uid(), scene.revision, collapsed_hash);
+        if self.key != Some(key) {
+            self.rows = std::sync::Arc::new(build_outliner_tree_rows(scene, collapsed));
+            self.key = Some(key);
+        }
+        std::sync::Arc::clone(&self.rows)
+    }
+}
+
+fn hash_collapsed_nodes(collapsed: &BTreeSet<NodeId>) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for id in collapsed {
+        for byte in id.0.to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash
 }
 
 /// Mutable camera references passed from `StudioState` into the right sidebar inspector.
@@ -1070,17 +1110,40 @@ fn show_character_rig_section(
     let current_mask = scene
         .selected_node
         .and_then(|nid| rig.node_bone_masks.get(&nid).cloned());
-    let rig_targets: Vec<(NodeId, String, bool)> = scene
-        .nodes
-        .values()
-        .filter(|n| {
-            matches!(
-                n.kind,
-                tessel_core::NodeKind::VoxelVolume | tessel_core::NodeKind::LowPolyMesh
+    let rig_targets_cache_id = egui::Id::new("inspector_rig_targets_cache");
+    let rig_targets_key = (scene.scene_uid(), scene.revision);
+    let rig_targets: std::sync::Arc<Vec<(NodeId, String, bool)>> = ui
+        .ctx()
+        .data(|d| {
+            d.get_temp::<((u64, u64), std::sync::Arc<Vec<(NodeId, String, bool)>>)>(
+                rig_targets_cache_id,
             )
+            .and_then(|(cached_key, cached_targets)| {
+                (cached_key == rig_targets_key).then_some(cached_targets)
+            })
         })
-        .map(|n| (n.id, n.name.clone(), rig.should_skin_node(n.id)))
-        .collect();
+        .unwrap_or_else(|| {
+            let built = std::sync::Arc::new(
+                scene
+                    .nodes
+                    .values()
+                    .filter(|n| {
+                        matches!(
+                            n.kind,
+                            tessel_core::NodeKind::VoxelVolume | tessel_core::NodeKind::LowPolyMesh
+                        )
+                    })
+                    .map(|n| (n.id, n.name.clone(), rig.should_skin_node(n.id)))
+                    .collect::<Vec<_>>(),
+            );
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    rig_targets_cache_id,
+                    (rig_targets_key, std::sync::Arc::clone(&built)),
+                );
+            });
+            built
+        });
 
     ui.horizontal_wrapped(|ui| {
         if rig_builder_button(
@@ -1138,25 +1201,36 @@ fn show_character_rig_section(
                 .color(tokens::ON_SURFACE_VARIANT),
         );
     } else {
-        for (target_id, target_name, mut is_skinned) in rig_targets {
-            ui.push_id(target_id, |ui| {
-                if ui
-                    .checkbox(&mut is_skinned, &target_name)
-                    .on_hover_text("Include this object in character rig skinning deformation")
-                    .changed()
-                {
-                    super::exec_history(
-                        ui.ctx(),
-                        history,
-                        scene,
-                        Command::SetNodeRigSkinned {
-                            node_id: target_id,
-                            skinned: is_skinned,
-                        },
-                    );
+        let row_height = ui.spacing().interact_size.y.max(18.0);
+        egui::ScrollArea::vertical()
+            .id_salt("rig_targets_scroll")
+            .max_height(160.0)
+            .auto_shrink([false, true])
+            .show_rows(ui, row_height, rig_targets.len(), |ui, row_range| {
+                for (target_id, target_name, initial_skinned) in &rig_targets[row_range] {
+                    let target_id = *target_id;
+                    let mut is_skinned = *initial_skinned;
+                    ui.push_id(target_id, |ui| {
+                        if ui
+                            .checkbox(&mut is_skinned, target_name)
+                            .on_hover_text(
+                                "Include this object in character rig skinning deformation",
+                            )
+                            .changed()
+                        {
+                            super::exec_history(
+                                ui.ctx(),
+                                history,
+                                scene,
+                                Command::SetNodeRigSkinned {
+                                    node_id: target_id,
+                                    skinned: is_skinned,
+                                },
+                            );
+                        }
+                    });
                 }
             });
-        }
     }
     ui.add_space(6.0);
 
@@ -2174,171 +2248,203 @@ fn show_outliner_section(
         return;
     }
 
-    let rows = build_outliner_tree_rows(scene, &outliner_rename.collapsed_nodes);
-    for row in rows {
-        let id = row.id;
-        let selected = scene.selected_node == Some(id);
-        let is_renaming = outliner_rename
-            .active
-            .as_ref()
-            .is_some_and(|(rid, _)| *rid == id);
-        let row_width = ui.available_width().max(96.0);
-        ui.push_id(id, |ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(row_width, 24.0),
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    // Allocate compact right-aligned action buttons first inside a fixed 24px row
-                    // so long node names never overlap icons and vertical padding stays tight.
-                    if outliner_icon_button(ui, ToolIcon::Close, "Delete node", false, true) {
-                        if outliner_rename
-                            .active
-                            .as_ref()
-                            .is_some_and(|(rid, _)| *rid == id)
-                        {
-                            outliner_rename.clear_rename();
-                        }
-                        super::exec_history(ui.ctx(), history, scene, Command::DeleteNode(id));
-                    }
-                    if outliner_text_button(ui, "Dup", "Duplicate node (Ctrl+D)") {
-                        let dup_name =
-                            next_outliner_node_name(scene, &format!("{} Copy", row.name));
-                        super::exec_history(
-                            ui.ctx(),
-                            history,
-                            scene,
-                            Command::DuplicateNode {
-                                node_id: id,
-                                name: Some(dup_name),
-                            },
-                        );
-                    }
-                    if outliner_icon_button(ui, ToolIcon::Pencil, "Rename node", is_renaming, false)
-                    {
-                        if is_renaming {
-                            if let Some((prev_id, draft)) = outliner_rename.active.take() {
-                                rename_node_if_changed(scene, history, prev_id, &draft);
-                            }
-                            outliner_rename.request_focus = false;
-                        } else {
-                            // Commit any in-progress rename on another row before switching.
-                            if let Some((prev_id, prev_draft)) = outliner_rename.active.take() {
-                                rename_node_if_changed(scene, history, prev_id, &prev_draft);
-                            }
-                            outliner_rename.active = Some((id, row.name.clone()));
-                            outliner_rename.request_focus = true;
-                        }
-                    }
-                    let (vis_icon, vis_tip) = if row.visible {
-                        (ToolIcon::EyeOpen, "Hide node")
-                    } else {
-                        (ToolIcon::EyeClosed, "Show node")
-                    };
-                    if outliner_icon_button(ui, vis_icon, vis_tip, !row.visible, false) {
-                        super::exec_history(
-                            ui.ctx(),
-                            history,
-                            scene,
-                            Command::SetNodeVisibility {
-                                node_id: id,
-                                visible: !row.visible,
-                            },
-                        );
-                    }
-
-                    ui.add_space(4.0);
-                    let text_width = ui.available_width().max(24.0);
+    let rows = outliner_rename
+        .row_cache
+        .get_or_build(scene, &outliner_rename.collapsed_nodes);
+    egui::ScrollArea::vertical()
+        .id_salt("outliner_tree_scroll")
+        .max_height(280.0)
+        .auto_shrink([false, true])
+        .show_rows(ui, 24.0, rows.len(), |ui, row_range| {
+            for row in &rows[row_range] {
+                let id = row.id;
+                let selected = scene.selected_node == Some(id);
+                let is_renaming = outliner_rename
+                    .active
+                    .as_ref()
+                    .is_some_and(|(rid, _)| *rid == id);
+                let row_width = ui.available_width().max(96.0);
+                ui.push_id(id, |ui| {
                     ui.allocate_ui_with_layout(
-                        egui::vec2(text_width, 22.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
+                        egui::vec2(row_width, 24.0),
+                        egui::Layout::right_to_left(egui::Align::Center),
                         |ui| {
-                            ui.set_max_width(text_width);
-                            let indent =
-                                (row.depth as f32 * OUTLINER_INDENT_PX).min(MAX_OUTLINER_INDENT_PX);
-                            if indent > 0.0 {
-                                ui.add_space(indent);
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            // Allocate compact right-aligned action buttons first inside a fixed 24px row
+                            // so long node names never overlap icons and vertical padding stays tight.
+                            if outliner_icon_button(ui, ToolIcon::Close, "Delete node", false, true)
+                            {
+                                if outliner_rename
+                                    .active
+                                    .as_ref()
+                                    .is_some_and(|(rid, _)| *rid == id)
+                                {
+                                    outliner_rename.clear_rename();
+                                }
+                                super::exec_history(
+                                    ui.ctx(),
+                                    history,
+                                    scene,
+                                    Command::DeleteNode(id),
+                                );
                             }
-                            if row.has_children {
-                                let (glyph, tip) = if row.collapsed {
-                                    ("▸", "Expand children")
+                            if outliner_text_button(ui, "Dup", "Duplicate node (Ctrl+D)") {
+                                let dup_name =
+                                    next_outliner_node_name(scene, &format!("{} Copy", row.name));
+                                super::exec_history(
+                                    ui.ctx(),
+                                    history,
+                                    scene,
+                                    Command::DuplicateNode {
+                                        node_id: id,
+                                        name: Some(dup_name),
+                                    },
+                                );
+                            }
+                            if outliner_icon_button(
+                                ui,
+                                ToolIcon::Pencil,
+                                "Rename node",
+                                is_renaming,
+                                false,
+                            ) {
+                                if is_renaming {
+                                    if let Some((prev_id, draft)) = outliner_rename.active.take() {
+                                        rename_node_if_changed(scene, history, prev_id, &draft);
+                                    }
+                                    outliner_rename.request_focus = false;
                                 } else {
-                                    ("▾", "Collapse children")
-                                };
-                                let toggle_btn = egui::Button::new(
-                                    RichText::new(glyph)
-                                        .size(11.0)
-                                        .color(tokens::ON_SURFACE_VARIANT),
-                                )
-                                .min_size(egui::vec2(14.0, 18.0))
-                                .fill(Color32::TRANSPARENT)
-                                .corner_radius(CornerRadius::same(2));
-                                if ui.add(toggle_btn).on_hover_text(tip).clicked() {
-                                    if row.collapsed {
-                                        outliner_rename.collapsed_nodes.remove(&id);
-                                    } else {
-                                        outliner_rename.collapsed_nodes.insert(id);
+                                    // Commit any in-progress rename on another row before switching.
+                                    if let Some((prev_id, prev_draft)) =
+                                        outliner_rename.active.take()
+                                    {
+                                        rename_node_if_changed(
+                                            scene,
+                                            history,
+                                            prev_id,
+                                            &prev_draft,
+                                        );
                                     }
+                                    outliner_rename.active = Some((id, row.name.clone()));
+                                    outliner_rename.request_focus = true;
                                 }
                             }
-                            if is_renaming {
-                                if let Some((_, ref mut draft)) = outliner_rename.active {
-                                    let edit_width = ui.available_width().max(24.0);
-                                    let resp = ui.add(
-                                        egui::TextEdit::singleline(draft)
-                                            .desired_width(edit_width)
-                                            .hint_text("Node name"),
-                                    );
-                                    if outliner_rename.request_focus {
-                                        resp.request_focus();
-                                        outliner_rename.request_focus = false;
-                                    }
-                                    let enter = resp.lost_focus()
-                                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                    let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                                    if escape {
-                                        outliner_rename.clear_rename();
-                                    } else if enter || resp.lost_focus() {
-                                        let committed = draft.clone();
-                                        rename_node_if_changed(scene, history, id, &committed);
-                                        outliner_rename.clear_rename();
-                                    }
-                                }
+                            let (vis_icon, vis_tip) = if row.visible {
+                                (ToolIcon::EyeOpen, "Hide node")
                             } else {
-                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                                let label_text = if row.kind == tessel_core::NodeKind::Light {
-                                    let kind_label = scene
-                                        .scene_lights
-                                        .get(&id)
-                                        .map(|l| l.kind.label())
-                                        .unwrap_or("Point");
-                                    format!("{} ({kind_label} Light)", row.name)
-                                } else {
-                                    format!("{} ({:?})", row.name, row.kind)
-                                };
-                                let text = if row.visible {
-                                    RichText::new(&label_text)
-                                } else {
-                                    RichText::new(&label_text).color(tokens::ON_SURFACE_VARIANT)
-                                };
-                                let resp = ui
-                                    .selectable_label(selected, text)
-                                    .on_hover_text(&label_text);
-                                if resp.clicked() && !selected {
-                                    super::exec_history(
-                                        ui.ctx(),
-                                        history,
-                                        scene,
-                                        Command::SelectNode(Some(id)),
-                                    );
-                                }
+                                (ToolIcon::EyeClosed, "Show node")
+                            };
+                            if outliner_icon_button(ui, vis_icon, vis_tip, !row.visible, false) {
+                                super::exec_history(
+                                    ui.ctx(),
+                                    history,
+                                    scene,
+                                    Command::SetNodeVisibility {
+                                        node_id: id,
+                                        visible: !row.visible,
+                                    },
+                                );
                             }
+
+                            ui.add_space(4.0);
+                            let text_width = ui.available_width().max(24.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(text_width, 22.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.set_max_width(text_width);
+                                    let indent = (row.depth as f32 * OUTLINER_INDENT_PX)
+                                        .min(MAX_OUTLINER_INDENT_PX);
+                                    if indent > 0.0 {
+                                        ui.add_space(indent);
+                                    }
+                                    if row.has_children {
+                                        let (glyph, tip) = if row.collapsed {
+                                            ("▸", "Expand children")
+                                        } else {
+                                            ("▾", "Collapse children")
+                                        };
+                                        let toggle_btn = egui::Button::new(
+                                            RichText::new(glyph)
+                                                .size(11.0)
+                                                .color(tokens::ON_SURFACE_VARIANT),
+                                        )
+                                        .min_size(egui::vec2(14.0, 18.0))
+                                        .fill(Color32::TRANSPARENT)
+                                        .corner_radius(CornerRadius::same(2));
+                                        if ui.add(toggle_btn).on_hover_text(tip).clicked() {
+                                            if row.collapsed {
+                                                outliner_rename.collapsed_nodes.remove(&id);
+                                            } else {
+                                                outliner_rename.collapsed_nodes.insert(id);
+                                            }
+                                        }
+                                    }
+                                    if is_renaming {
+                                        if let Some((_, ref mut draft)) = outliner_rename.active {
+                                            let edit_width = ui.available_width().max(24.0);
+                                            let resp = ui.add(
+                                                egui::TextEdit::singleline(draft)
+                                                    .desired_width(edit_width)
+                                                    .hint_text("Node name"),
+                                            );
+                                            if outliner_rename.request_focus {
+                                                resp.request_focus();
+                                                outliner_rename.request_focus = false;
+                                            }
+                                            let enter = resp.lost_focus()
+                                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                            let escape =
+                                                ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                            if escape {
+                                                outliner_rename.clear_rename();
+                                            } else if enter || resp.lost_focus() {
+                                                let committed = draft.clone();
+                                                rename_node_if_changed(
+                                                    scene, history, id, &committed,
+                                                );
+                                                outliner_rename.clear_rename();
+                                            }
+                                        }
+                                    } else {
+                                        ui.style_mut().wrap_mode =
+                                            Some(egui::TextWrapMode::Truncate);
+                                        let label_text = if row.kind == tessel_core::NodeKind::Light
+                                        {
+                                            let kind_label = scene
+                                                .scene_lights
+                                                .get(&id)
+                                                .map(|l| l.kind.label())
+                                                .unwrap_or("Point");
+                                            format!("{} ({kind_label} Light)", row.name)
+                                        } else {
+                                            format!("{} ({:?})", row.name, row.kind)
+                                        };
+                                        let text = if row.visible {
+                                            RichText::new(&label_text)
+                                        } else {
+                                            RichText::new(&label_text)
+                                                .color(tokens::ON_SURFACE_VARIANT)
+                                        };
+                                        let resp = ui
+                                            .selectable_label(selected, text)
+                                            .on_hover_text(&label_text);
+                                        if resp.clicked() && !selected {
+                                            super::exec_history(
+                                                ui.ctx(),
+                                                history,
+                                                scene,
+                                                Command::SelectNode(Some(id)),
+                                            );
+                                        }
+                                    }
+                                },
+                            );
                         },
                     );
-                },
-            );
+                });
+            }
         });
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6782,5 +6888,159 @@ mod tests {
         history.undo(&mut scene).unwrap();
         assert_eq!(scene.scene_lights.len(), 1);
         assert!(!scene.scene_lights.contains_key(&spot_id));
+    }
+
+    #[test]
+    fn mf5b_outliner_row_cache_invalidates_on_uid_revision_and_collapsed_hash() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        let active_color = scene.active_color;
+        history
+            .execute(
+                &mut scene,
+                Command::CreateGroupNode {
+                    name: "RootGroup".into(),
+                    transform: tessel_core::Transform::default(),
+                    parent: None,
+                },
+            )
+            .unwrap();
+        let group_id = scene.selected_node.unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::CreatePrimitiveMesh {
+                    name: "ChildMesh".into(),
+                    kind: tessel_core::PrimitiveKind::Cube,
+                    size: 1.0,
+                    material: active_color,
+                },
+            )
+            .unwrap();
+        let child_id = scene.selected_node.unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::SetNodeParent {
+                    node_id: child_id,
+                    parent: Some(group_id),
+                },
+            )
+            .unwrap();
+
+        let mut rename_state = OutlinerRenameState::default();
+        let rows_first = rename_state
+            .row_cache
+            .get_or_build(&scene, &rename_state.collapsed_nodes);
+        let rows_second = rename_state
+            .row_cache
+            .get_or_build(&scene, &rename_state.collapsed_nodes);
+        // Same (scene_uid, revision, collapsed_hash) reuses cached Arc allocation.
+        assert!(std::sync::Arc::ptr_eq(&rows_first, &rows_second));
+        assert_eq!(rows_first.len(), 2);
+
+        // Collapsing a node changes collapsed_hash -> rebuilds rows.
+        rename_state.collapsed_nodes.insert(group_id);
+        let rows_collapsed = rename_state
+            .row_cache
+            .get_or_build(&scene, &rename_state.collapsed_nodes);
+        assert!(!std::sync::Arc::ptr_eq(&rows_first, &rows_collapsed));
+        assert_eq!(rows_collapsed.len(), 1);
+
+        // Mutating scene bumps revision -> rebuilds rows.
+        rename_state.collapsed_nodes.clear();
+        let rows_expanded = rename_state
+            .row_cache
+            .get_or_build(&scene, &rename_state.collapsed_nodes);
+        history
+            .execute(
+                &mut scene,
+                Command::RenameNode {
+                    node_id: child_id,
+                    name: "RenamedChild".into(),
+                },
+            )
+            .unwrap();
+        let rows_renamed = rename_state
+            .row_cache
+            .get_or_build(&scene, &rename_state.collapsed_nodes);
+        assert!(!std::sync::Arc::ptr_eq(&rows_expanded, &rows_renamed));
+        assert_eq!(rows_renamed[1].name, "RenamedChild");
+
+        // Switching to a different SceneState changes scene_uid -> rebuilds even at same revision.
+        let mut other_scene = SceneState::new();
+        other_scene.revision = scene.revision;
+        let rows_other = rename_state
+            .row_cache
+            .get_or_build(&other_scene, &rename_state.collapsed_nodes);
+        assert!(!std::sync::Arc::ptr_eq(&rows_renamed, &rows_other));
+        assert!(rows_other.is_empty());
+
+        rename_state.clear();
+        assert!(rename_state.row_cache.key.is_none());
+    }
+
+    #[test]
+    fn mf5b_outliner_and_rig_targets_virtual_scroll_limits_visible_widgets() {
+        let mut scene = SceneState::new();
+        scene.active_mode = AppMode::Character;
+        let mut history = HistoryStack::new();
+        history
+            .execute(
+                &mut scene,
+                Command::SetCharacterRig {
+                    rig: Some(tessel_core::CharacterRig::default()),
+                },
+            )
+            .unwrap();
+        let active_color = scene.active_color;
+        for idx in 0..300 {
+            history
+                .execute(
+                    &mut scene,
+                    Command::CreatePrimitiveMesh {
+                        name: format!("VirtNode_{idx:03}"),
+                        kind: tessel_core::PrimitiveKind::Cube,
+                        size: 0.5,
+                        material: active_color,
+                    },
+                )
+                .unwrap();
+        }
+
+        let ctx = egui::Context::default();
+        let mut outliner_rename = OutlinerRenameState::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(360.0, 720.0),
+            )),
+            ..Default::default()
+        };
+
+        let out_outliner = ctx.run(raw_input.clone(), |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                show_outliner_section(ui, &mut scene, &mut history, &mut outliner_rename);
+            });
+        });
+        assert_eq!(
+            outliner_rename
+                .row_cache
+                .get_or_build(&scene, &outliner_rename.collapsed_nodes)
+                .len(),
+            300
+        );
+        // Virtual scrolling only renders the visible slice (~12 rows) inside the 280px scroll area,
+        // so nodes deep in the list (e.g. VirtNode_250) are not tessellated.
+        assert!(find_label_center(&out_outliner.shapes, "VirtNode_000 (LowPolyMesh)").is_some());
+        assert!(find_label_center(&out_outliner.shapes, "VirtNode_250 (LowPolyMesh)").is_none());
+
+        let out_rig = ctx.run(raw_input, |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                let _ = show_character_rig_section(ui, &mut scene, &mut history);
+            });
+        });
+        assert!(find_label_center(&out_rig.shapes, "VirtNode_000").is_some());
+        assert!(find_label_center(&out_rig.shapes, "VirtNode_250").is_none());
     }
 }
