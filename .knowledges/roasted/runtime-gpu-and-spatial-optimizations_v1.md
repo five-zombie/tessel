@@ -2,6 +2,7 @@
 
 - **Severity:** `P2`
 - **Class:** `PERF`
+- **Status:** `CLOSED / FIXED` (`O1`–`O7` implemented across Phases `MF1a`, `MF1c`, `MF2a`, `MF4a`–`MF4c`)
 
 Tanggal: 2026-12-04.
 Konteks: Evaluasi lanjutan setelah penguncian arsitektur `.tesselstudio` (*MessagePack + Zstd*, *structural clay pass*, dan *3-ring view-range*). Meskipun format disk dan shader sudah diringankan, inspeksi kode pada `tessel-render`, `tessel-core`, dan `tessel-app` menemukan **7 *bottleneck* runtime CPU/GPU** yang akan tetap menahan FPS pada *scene* ribuan *node* (seperti `mall_grand_kencana_interior` ~4.700+ *node* / 118.000+ segitiga) jika tidak dioptimisasi bersamaan.

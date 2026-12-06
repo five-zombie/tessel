@@ -1,0 +1,15 @@
+# crates/tessel-app/src/ui/converter_dialog.rs
+
+- imports: 0 exact, 0 lazy (12 specifiers unresolved)
+- `ConverterFileOutcome` (struct, line 11)
+- `ConverterDialogState` (struct, line 18)
+- `ConverterDialogState.default` (method, line 33) calls 0 linked, 2 skipped (local-receiver 2)
+- `ConverterDialogState.open_for_legacy_file` (method, line 52) calls 0 linked, 2 skipped (external-callee 1, local-receiver 1)
+- `ConverterDialogState.open_batch_dialog` (method, line 62) calls 0 linked, 1 skipped (local-receiver 1)
+- `ConverterDialogState.add_source_paths` (method, line 70) calls 0 linked, 2 skipped (local-receiver 2)
+- `ConverterDialogState.to_conversion_options` (method, line 79) calls 0 linked, 1 skipped (local-receiver 1)
+- `ConverterAction` (enum, line 92)
+- `asset_type_label` (function, line 100)
+- `bundle_kind_badge` (function, line 112)
+- `show_converter_dialog` (function, line 120) calls 2 linked, 202 skipped (local-receiver 168, external-callee 34)
+- `converter_dialog_prepopulates_legacy_file_and_renders_results` (function, line 471) calls 2 linked, 16 skipped (local-receiver 7, external-callee 9)

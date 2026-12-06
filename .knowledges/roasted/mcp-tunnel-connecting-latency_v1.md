@@ -2,6 +2,7 @@
 
 - **Severity:** `P2`
 - **Class:** `PERF` / `PROCESS`
+- **Status:** `CLOSED / FIXED` (implemented in Phases `MF4b`–`MF4c`, finalized in `MF6`)
 
 ## 1. Ringkasan
 

@@ -2,6 +2,7 @@
 
 - **Severity:** `P2`
 - **Class:** `PERF` / `DEBT`
+- **Status:** `CLOSED / FIXED` (implemented across Phases `MF1c`–`MF6`)
 
 ## 1. Ringkasan
 

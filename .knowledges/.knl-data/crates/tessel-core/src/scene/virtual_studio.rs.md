@@ -1,0 +1,16 @@
+# crates/tessel-core/src/scene/virtual_studio.rs
+
+- imports: 5 exact, 0 lazy (3 specifiers unresolved)
+- `VirtualStudioStage` (enum, line 11)
+- `VirtualStudioStage.label` (method, line 24)
+- `VirtualStudioStage.short_label` (method, line 32)
+- `VirtualStudioStage.subtitle` (method, line 40)
+- `VirtualStudioOrigin` (struct, line 51)
+- `VirtualStudioExtraction` (struct, line 68)
+- `apply_virtual_studio_stage` (function, line 74) calls 0 linked, 2 skipped (local-receiver 2)
+- `extract_virtual_studio_group` (function, line 104) calls 9 linked, 111 skipped (local-receiver 98, external-callee 13)
+- `infer_isolated_mode` (function, line 284) calls 0 linked, 4 skipped (local-receiver 4)
+- `merge_virtual_studio_into_main` (function, line 322) calls 4 linked, 94 skipped (local-receiver 89, external-callee 5)
+- `remove_node_completely` (function, line 519) calls 0 linked, 15 skipped (local-receiver 14, external-callee 1)
+- `mf5c_virtual_studio_3_stage_extract_edit_commit_isolates_dirty_ref_and_preserves_untouched_arc` (function, line 550) calls 14 linked, 39 skipped (local-receiver 33, external-callee 6)
+- `mf5c_virtual_studio_enforces_type_file_and_view_renderer_lock` (function, line 688) calls 8 linked, 19 skipped (local-receiver 17, external-callee 2)

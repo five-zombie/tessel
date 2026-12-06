@@ -1,6 +1,6 @@
 # crates/tessel-ai/src/translator/tests.rs
 
-- imports: 0 exact, 0 lazy (3 specifiers unresolved)
+- imports: 0 exact, 0 lazy (18 specifiers unresolved)
 - `ai_tools_pose_and_keyframe_character_rig` (function, line 5) calls 5 linked, 6 skipped (local-receiver 6)
 - `ai_tool_mesh_import_loads_exported_obj_and_glb` (function, line 48) calls 6 linked, 10 skipped (local-receiver 10)
 - `ai_tools_set_node_transform_and_primitive_position` (function, line 99) calls 19 linked, 26 skipped (local-receiver 26)
@@ -58,3 +58,9 @@
 - `phase_b2_b3_audit_regressions` (function, line 5674) calls 13 linked, 26 skipped (local-receiver 26)
 - `phases_c2a_c3b_d1a_d3a_end_to_end_and_undo` (function, line 5871) calls 15 linked, 52 skipped (local-receiver 52)
 - `x1_node_name_parity_for_prefab_save_and_node_tint` (function, line 6175) calls 7 linked, 21 skipped (local-receiver 20, external-callee 1)
+- `mf6_tessel_change_pagination_dry_run_gpu_budget_and_delta_rollback` (function, line 6308) calls 8 linked, 15 skipped (local-receiver 15)
+- `mf6_scene_inspect_paginated_group_scoped_and_studio_ref_bounds` (function, line 6418) calls 11 linked, 23 skipped (local-receiver 23)
+- `mf6_project_import_module_and_reject_nested_tesselstudio` (function, line 6535) calls 17 linked, 22 skipped (local-receiver 22)
+- `mf6_project_convert_legacy_with_backup_and_open_after` (function, line 6667) calls 8 linked, 10 skipped (local-receiver 10)
+- `mf6_viewport_set_view_renderer_locks_all_mutating_mcp_tools` (function, line 6737) calls 7 linked, 8 skipped (local-receiver 8)
+- `mf6_type_file_guard_enforces_medium_and_poly_tier_limits_across_mcp_tools` (function, line 6879) calls 20 linked, 29 skipped (local-receiver 29)

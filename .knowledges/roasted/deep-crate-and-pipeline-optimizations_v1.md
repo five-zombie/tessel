@@ -2,6 +2,7 @@
 
 - **Severity:** `P2`
 - **Class:** `PERF` / `ARCH`
+- **Status:** `CLOSED / FIXED` (`B1`–`B8` implemented across Phases `MF1b`–`MF1c`, `MF3`, `MF4a`–`MF4b`, `MF5b`, finalized in `MF6`)
 
 Tanggal: 2026-12-04.
 Konteks: Audit lanjutan mendalam terhadap subsistem yang belum tercakup pada [`runtime-gpu-and-spatial-optimizations_v1.md`](./runtime-gpu-and-spatial-optimizations_v1.md) (`O1`–`O7`) dan [`full-sources-structural-optimizations_v1.md`](./full-sources-structural-optimizations_v1.md) (`A1`–`A8`). Inspeksi langsung pada `tessel-ai`, `tessel-app`, `tessel-render`, `tessel-core`, dan `tessel-io` menemukan **8 *bottleneck* baru (`B1`–`B8`)** dengan dampak besar pada performa CPU, bandwidth VRAM, ukuran `.glb`, dan latensi UI/MCP.

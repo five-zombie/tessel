@@ -2,6 +2,7 @@
 
 - **Severity:** `P2`
 - **Class:** `PERF` / `ARCH`
+- **Status:** `CLOSED / FIXED` (`A1`–`A8` implemented across Phases `MF1a`, `MF1c`, `MF2a`, `MF4a`–`MF4b`)
 
 Tanggal: 2026-12-04.
 Konteks: Audit menyeluruh lintas kelima *crate* workspace (`tessel-core`, `tessel-render`, `tessel-io`, `tessel-ai`, `tessel-app`) dan *shader* WGSL sebagai pelengkap [`runtime-gpu-and-spatial-optimizations_v1.md`](./runtime-gpu-and-spatial-optimizations_v1.md) (`O1`–`O7`). Ditemukan **8 *bottleneck* struktural tambahan (`A1`–`A8`)** beserta opsi desain yang lebih efisien agar Tessel Studio tetap mulus di 60+ FPS saat merakit ribuan modul dan tekstur 4K.
