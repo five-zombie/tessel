@@ -1,3 +1,4 @@
+pub(crate) mod arena;
 pub mod background_pass;
 pub mod camera;
 pub mod error;
@@ -22,5 +23,7 @@ pub use image_encode::{
 };
 pub use overlay_pass::{PlacementGhost, GIZMO_AXIS_LEN};
 pub use pixel_pass::PixelCamera2D;
-pub use vertex::{CameraUniform, StudioVertex3D};
+pub use vertex::{
+    CameraUniform, ClayUniform, GpuModelMatrix, InstanceRaw, StructuralVertex, StudioVertex3D,
+};
 pub use viewport::{ViewportRenderOptions, ViewportRenderer};

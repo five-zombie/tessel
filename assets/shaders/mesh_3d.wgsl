@@ -1,14 +1,17 @@
 // Composed by `tessel-render::shaders::mesh_3d_wgsl` with:
-// `common/camera_uniform.wgsl`, `common/shadow_map_uniform.wgsl`, `common/mesh_bindings_and_shadow.wgsl`.
+// `common/camera_uniform.wgsl`, `common/shadow_map_uniform.wgsl`,
+// `common/mesh_bindings_and_shadow.wgsl`, `common/model_transform.wgsl`.
+
+@group(2) @binding(0)
+var<storage, read> model_matrices: array<GpuModelMatrix>;
 
 struct VertexIn {
     @location(0) position: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) palette_uv: vec2<f32>,
-    @location(3) ao: f32,
-    @location(4) tangent: vec4<f32>,
-    @location(6) surface_uv: vec2<f32>,
-    @location(7) vertex_color: vec4<f32>,
+    @location(1) normal_ao: vec4<f32>,
+    @location(2) tangent: vec4<f32>,
+    @location(4) palette_uv: vec2<f32>,
+    @location(5) surface_uv: vec2<f32>,
+    @location(6) vertex_color: vec4<f32>,
 };
 
 struct VertexOut {
@@ -20,19 +23,29 @@ struct VertexOut {
     @location(4) tangent: vec4<f32>,
     @location(5) surface_uv: vec2<f32>,
     @location(6) vertex_color: vec4<f32>,
+    @location(7) det_negative: f32,
 };
 
 @vertex
-fn vs_main(in: VertexIn) -> VertexOut {
+fn vs_main(in: VertexIn, inst: InstanceIn) -> VertexOut {
+    let base_model = model_matrices[inst.model_index].model;
+    let world_mat = compose_instance_world_matrix(base_model, inst);
+    let world_pos = (world_mat * vec4<f32>(in.position, 1.0)).xyz;
+    let world_n = transform_world_normal(world_mat, in.normal_ao.xyz);
+    let det_neg = world_matrix_det_negative(world_mat);
+    let world_t = transform_world_tangent(world_mat, in.tangent.xyz);
+    let handedness = in.tangent.w * select(1.0, -1.0, det_neg > 0.5);
+
     var out: VertexOut;
-    out.clip_pos = camera.view_proj * vec4<f32>(in.position, 1.0);
-    out.world_pos = in.position;
-    out.normal = in.normal;
+    out.clip_pos = camera.view_proj * vec4<f32>(world_pos, 1.0);
+    out.world_pos = world_pos;
+    out.normal = world_n;
     out.palette_uv = in.palette_uv;
-    out.ao = in.ao;
-    out.tangent = in.tangent;
+    out.ao = max(in.normal_ao.w, 0.0);
+    out.tangent = vec4<f32>(world_t, handedness);
     out.surface_uv = in.surface_uv;
-    out.vertex_color = in.vertex_color;
+    out.vertex_color = in.vertex_color * inst.inst_color_tint;
+    out.det_negative = det_neg;
     return out;
 }
 
@@ -79,7 +92,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
     } else {
         let raw_n_len = length(in.normal);
         let raw_n = select(vec3<f32>(0.0, 1.0, 0.0), in.normal / max(raw_n_len, 1e-5), raw_n_len > 1e-5);
-        let geom_n = select(-raw_n, raw_n, front_facing);
+        let eff_front = select(front_facing, !front_facing, in.det_negative > 0.5);
+        let geom_n = select(-raw_n, raw_n, eff_front);
         let t_raw = in.tangent.xyz - geom_n * dot(geom_n, in.tangent.xyz);
         let t_len = length(t_raw);
         let sampled_n = textureSampleLevel(normal_tex, palette_sampler, in.surface_uv, 0.0).xyz * 2.0 - vec3<f32>(1.0);

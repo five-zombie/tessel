@@ -2318,3 +2318,599 @@ fn smoke_c1b_multi_light_point_spot_rim_3d() {
         "unexpected wgpu validation error on C1b multi-light smoke test: {validation_err:?}"
     );
 }
+
+#[test]
+fn smoke_mf4b_structural_clay_bypasses_textures_shadow_glass_bloom() {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 64, 64);
+    let mut scene = SceneState::new();
+    let mut history = tessel_core::HistoryStack::new();
+    history
+        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::LowPoly))
+        .unwrap();
+
+    // 1. Bright-red textured low-poly cube centered in front of the camera.
+    let c1 = PaletteIndex::new(2).unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::CreatePrimitiveMesh {
+                name: "RedTexturedCube".into(),
+                kind: tessel_core::PrimitiveKind::Cube,
+                size: 1.6,
+                material: c1,
+            },
+        )
+        .unwrap();
+    let red_cube = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::FillMeshTexture {
+                node_id: red_cube,
+                color: tessel_core::Rgba8::rgb(255, 16, 16),
+            },
+        )
+        .unwrap();
+
+    // 2. Refractive glass cube beside it + Bloom enabled to prove clay mode bypasses both.
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::CreatePrimitiveMesh {
+                name: "GlassCube".into(),
+                kind: tessel_core::PrimitiveKind::Cube,
+                size: 1.0,
+                material: c1,
+            },
+        )
+        .unwrap();
+    let glass_cube = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetNodeTransform {
+                node_id: glass_cube,
+                transform: Transform {
+                    translation: Vec3::new(1.5, 0.0, 0.0),
+                    ..Transform::default()
+                },
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetMeshMaterial {
+                node_id: glass_cube,
+                material: tessel_core::MeshMaterial {
+                    roughness: 0.08,
+                    transmission: 0.9,
+                    ior: 1.5,
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+
+    // 3. Voxel volume in same scene so clay mode renders both Poly and Voxel via 24B StructuralVertex.
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::CreateVoxelVolume {
+                name: "ClayVoxel".into(),
+            },
+        )
+        .unwrap();
+    let vox_id = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetVoxels {
+                node_id: vox_id,
+                edits: vec![tessel_core::VoxelEdit {
+                    coord: VoxelCoord::new(-8, 1, 0),
+                    color: Some(c1),
+                }],
+            },
+        )
+        .unwrap();
+
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetPostProcess(tessel_core::PostProcessSettings {
+                bloom_enabled: true,
+                bloom_intensity: 2.0,
+                aces_enabled: false,
+                ..tessel_core::PostProcessSettings::default()
+            }),
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetStudioRenderConfig(
+                tessel_core::StudioRenderConfig::studio_default(),
+            ),
+        )
+        .unwrap();
+    scene.environment.show_grid = false;
+    scene.environment.show_ground_shadow = false;
+    scene.environment.background_color = [0.02, 0.02, 0.02];
+    scene.mark_modified();
+
+    let mut cam = OrbitCamera::new();
+    cam.target = Vec3::new(0.0, 0.8, 0.0);
+    cam.distance = 3.2;
+    cam.yaw = 0.0;
+    cam.pitch = 0.15;
+    let cam_2d = PixelCamera2D::new();
+
+    let render_capture = |vp: &mut ViewportRenderer, sc: &SceneState| -> Vec<u8> {
+        vp.sync_scene(&device, &queue, sc, None, None);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("tessel-smoke-mf4b-clay"),
+        });
+        vp.render(&queue, &mut enc, sc, &cam, &cam_2d, 1.0, true);
+        queue.submit(Some(enc.finish()));
+        vp.capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+            .expect("MF4b clay readback must succeed")
+            .2
+    };
+
+    // Structural Clay Mode ON: draws through `structural_clay.wgsl`, bypasses shadow map & bright-red texture.
+    let clay_rgba = render_capture(&mut viewport, &scene);
+    assert!(
+        viewport.structural_clay_draw_count() >= 3,
+        "structural clay pass must draw voxel, textured poly, and glass divider structurally (got {})",
+        viewport.structural_clay_draw_count()
+    );
+    assert_eq!(
+        viewport.shadow_map_render_count(),
+        0,
+        "structural clay mode must bypass the 2048x2048 directional shadow depth pass"
+    );
+    let center_off = (32 * 64 + 32) * 4;
+    let clay_center = [
+        clay_rgba[center_off],
+        clay_rgba[center_off + 1],
+        clay_rgba[center_off + 2],
+    ];
+    assert!(
+        clay_center[0] > 20 && clay_center[1] > 20 && clay_center[2] > 20,
+        "structural clay center pixel must be lit neutral clay, not dark (got {clay_center:?})"
+    );
+    assert!(
+        clay_center[0].abs_diff(clay_center[2]) < 45,
+        "structural clay mode must bypass the saturated bright-red texture (got {clay_center:?})"
+    );
+
+    // Toggle Structural Clay Mode OFF via Command Bus -> PBR texture, glass refraction, shadow map active.
+    let renders_before = viewport.viewport_render_count();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetStudioRenderConfig(tessel_core::StudioRenderConfig::default()),
+        )
+        .unwrap();
+    let pbr_rgba = render_capture(&mut viewport, &scene);
+    assert!(
+        viewport.viewport_render_count() > renders_before,
+        "toggling structural_clay_only must invalidate ViewportFrameCacheKey"
+    );
+    assert_eq!(
+        viewport.shadow_map_render_count(),
+        1,
+        "exiting structural clay mode must restore directional shadow map rendering"
+    );
+    let pbr_center = [
+        pbr_rgba[center_off],
+        pbr_rgba[center_off + 1],
+        pbr_rgba[center_off + 2],
+    ];
+    assert!(
+        pbr_center[0] > pbr_center[1].saturating_add(60)
+            && pbr_center[0] > pbr_center[2].saturating_add(60),
+        "PBR mode must restore the bright-red albedo texture (got {pbr_center:?})"
+    );
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on MF4b structural clay smoke test: {validation_err:?}"
+    );
+}
+
+#[test]
+fn smoke_mf4b_per_group_arena_and_gpu_model_matrix_zero_reupload_on_transform() {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 64, 64);
+    let mut scene = SceneState::new();
+    let mut history = tessel_core::HistoryStack::new();
+    history
+        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::LowPoly))
+        .unwrap();
+
+    // Register two distinct modular groups in `scene.render_refs` (`O1`).
+    let gp_a = tessel_core::GroupPath::studio_group("zone_a").unwrap();
+    let gp_b = tessel_core::GroupPath::studio_group("zone_b").unwrap();
+
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::CreateVoxelVolume {
+                name: "VoxA".into(),
+            },
+        )
+        .unwrap();
+    let vox_a = scene.selected_node.unwrap();
+    let c1 = PaletteIndex::new(3).unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetVoxels {
+                node_id: vox_a,
+                edits: vec![tessel_core::VoxelEdit {
+                    coord: VoxelCoord::new(0, 0, 0),
+                    color: Some(c1),
+                }],
+            },
+        )
+        .unwrap();
+
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::CreatePrimitiveMesh {
+                name: "TexturedA".into(),
+                kind: tessel_core::PrimitiveKind::Cube,
+                size: 1.0,
+                material: c1,
+            },
+        )
+        .unwrap();
+    let textured_a = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::FillMeshTexture {
+                node_id: textured_a,
+                color: tessel_core::Rgba8::rgb(80, 210, 120),
+            },
+        )
+        .unwrap();
+
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::CreatePrimitiveMesh {
+                name: "PaletteB".into(),
+                kind: tessel_core::PrimitiveKind::Cube,
+                size: 1.0,
+                material: c1,
+            },
+        )
+        .unwrap();
+    let palette_b = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetNodeTransform {
+                node_id: palette_b,
+                transform: Transform {
+                    translation: Vec3::new(3.0, 0.0, 0.0),
+                    ..Transform::default()
+                },
+            },
+        )
+        .unwrap();
+
+    let mut ref_a =
+        tessel_core::RenderRefEntry::new(gp_a.clone(), tessel_core::GroupTypeFile::Voxel);
+    ref_a.member_node_ids.insert(vox_a);
+    ref_a.member_node_ids.insert(textured_a);
+    let mut ref_b =
+        tessel_core::RenderRefEntry::new(gp_b.clone(), tessel_core::GroupTypeFile::LowPoly);
+    ref_b.member_node_ids.insert(palette_b);
+    scene.render_refs.insert(gp_a, ref_a);
+    scene.render_refs.insert(gp_b, ref_b);
+    scene.environment.show_grid = false;
+    scene.environment.show_ground_shadow = false;
+    scene.mark_modified();
+
+    // 1. Initial sync creates 2 isolated per-group arenas (`zone_a` & `zone_b`) + 1 custom mesh.
+    viewport.sync_scene(&device, &queue, &scene, None, None);
+    assert_eq!(viewport.arena_count(), 2);
+    assert_eq!(viewport.arena_upload_count(), 2);
+    assert_eq!(viewport.custom_mesh_upload_count(), 1);
+    assert_eq!(viewport.transform_upload_count(), 1);
+    let vox_rebuilds_0 = viewport.voxel_chunk_rebuild_count();
+    let lp_rebuilds_0 = viewport.lowpoly_node_rebuild_count();
+
+    // 2. O1: Edit 1 voxel in `zone_a` ONLY -> must upload ONLY 1 arena (`zone_a`), NOT `zone_b`!
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetVoxels {
+                node_id: vox_a,
+                edits: vec![tessel_core::VoxelEdit {
+                    coord: VoxelCoord::new(1, 0, 0),
+                    color: Some(c1),
+                }],
+            },
+        )
+        .unwrap();
+    viewport.sync_scene(&device, &queue, &scene, None, None);
+    assert_eq!(
+        viewport.arena_upload_count(),
+        3,
+        "editing zone_a geometry must re-upload only zone_a's arena (+1), leaving zone_b untouched"
+    );
+    assert_eq!(viewport.voxel_chunk_rebuild_count(), vox_rebuilds_0 + 1);
+    assert_eq!(viewport.lowpoly_node_rebuild_count(), lp_rebuilds_0);
+    assert_eq!(viewport.custom_mesh_upload_count(), 1);
+
+    let mut cam = OrbitCamera::new();
+    cam.target = Vec3::new(0.0, 0.5, 0.0);
+    cam.distance = 4.5;
+    let cam_2d = PixelCamera2D::new();
+    let render_capture = |vp: &mut ViewportRenderer, sc: &SceneState| -> Vec<u8> {
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("tessel-smoke-mf4b-o1-o2"),
+        });
+        vp.render(&queue, &mut enc, sc, &cam, &cam_2d, 1.0, true);
+        queue.submit(Some(enc.finish()));
+        vp.capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+            .expect("MF4b O1/O2 readback must succeed")
+            .2
+    };
+    let before_move = render_capture(&mut viewport, &scene);
+    let shadows_before_move = viewport.shadow_map_render_count();
+
+    // 3. O2: Translate & rotate voxel, palette mesh, AND textured mesh ->
+    //    ZERO chunk rebuilds, ZERO low-poly rebuilds, ZERO arena uploads, ZERO custom uploads!
+    let vox_before = viewport.voxel_chunk_rebuild_count();
+    let lp_before = viewport.lowpoly_node_rebuild_count();
+    let arenas_before = viewport.arena_upload_count();
+    let custom_before = viewport.custom_mesh_upload_count();
+    let transforms_before = viewport.transform_upload_count();
+
+    for (nid, pos, rot_y) in [
+        (vox_a, Vec3::new(-1.2, 0.4, 0.0), 0.5_f32),
+        (textured_a, Vec3::new(1.4, 0.3, -0.5), 0.7_f32),
+        (palette_b, Vec3::new(0.2, 0.0, 1.0), -0.4_f32),
+    ] {
+        history
+            .execute(
+                &mut scene,
+                tessel_core::Command::SetNodeTransform {
+                    node_id: nid,
+                    transform: Transform {
+                        translation: pos,
+                        rotation: glam::Quat::from_rotation_y(rot_y),
+                        scale: Vec3::ONE,
+                    },
+                },
+            )
+            .unwrap();
+    }
+    viewport.sync_scene(&device, &queue, &scene, None, None);
+    assert_eq!(
+        viewport.voxel_chunk_rebuild_count(),
+        vox_before,
+        "O2 transform must trigger 0 voxel chunk rebuilds"
+    );
+    assert_eq!(
+        viewport.lowpoly_node_rebuild_count(),
+        lp_before,
+        "O2 transform must trigger 0 low-poly triangulations"
+    );
+    assert_eq!(
+        viewport.arena_upload_count(),
+        arenas_before,
+        "O2 transform must trigger 0 per-group arena vertex/index uploads"
+    );
+    assert_eq!(
+        viewport.custom_mesh_upload_count(),
+        custom_before,
+        "O2 transform must trigger 0 custom mesh texture/buffer re-uploads"
+    );
+    assert_eq!(
+        viewport.transform_upload_count(),
+        transforms_before + 1,
+        "O2 transform must upload only the compact GPU ModelMatrix/Instance buffer"
+    );
+
+    let after_move = render_capture(&mut viewport, &scene);
+    assert_ne!(
+        before_move, after_move,
+        "GPU ModelMatrix transform must visibly move rendered meshes on screen"
+    );
+    assert!(
+        viewport.shadow_map_render_count() > shadows_before_move,
+        "moving shadow-casting nodes via GPU ModelMatrix must invalidate and refresh shadow map"
+    );
+
+    // 4. Negative scale (mirrored reflection) must render cleanly without backface culling out or validation error.
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetNodeTransform {
+                node_id: palette_b,
+                transform: Transform {
+                    translation: Vec3::new(0.0, 0.0, 0.0),
+                    rotation: glam::Quat::IDENTITY,
+                    scale: Vec3::new(-1.2, 1.0, 1.0),
+                },
+            },
+        )
+        .unwrap();
+    viewport.sync_scene(&device, &queue, &scene, None, None);
+    let _mirrored = render_capture(&mut viewport, &scene);
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on MF4b O1/O2 arena+ModelMatrix smoke test: {validation_err:?}"
+    );
+}
+
+#[test]
+fn smoke_mf4b_hardware_gpu_instancing_mesh_instances_and_shared_arc() {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 64, 64);
+    let mut scene = SceneState::new();
+    let mut history = tessel_core::HistoryStack::new();
+    history
+        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::LowPoly))
+        .unwrap();
+    scene.environment.show_grid = false;
+    scene.environment.show_ground_shadow = false;
+    scene.environment.background_color = [0.0, 0.0, 0.0];
+
+    let c1 = PaletteIndex::new(4).unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::CreatePrimitiveMesh {
+                name: "InstancedPillar".into(),
+                kind: tessel_core::PrimitiveKind::Cube,
+                size: 0.6,
+                material: c1,
+            },
+        )
+        .unwrap();
+    let pillar_id = scene.selected_node.unwrap();
+
+    // Part A: 1 base node + 63 `mesh_instances` = 64 total instances in 1 single GPU draw call!
+    let mut transforms = Vec::with_capacity(63);
+    for i in 1..64usize {
+        let col = (i % 8) as f32;
+        let row = (i / 8) as f32;
+        transforms.push(Transform {
+            translation: Vec3::new(col * 1.2, 0.0, row * 1.2),
+            ..Transform::default()
+        });
+    }
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetMeshInstances {
+                node_id: pillar_id,
+                transforms,
+            },
+        )
+        .unwrap();
+
+    let mut cam = OrbitCamera::new();
+    cam.target = Vec3::new(2.0, 0.3, 1.0);
+    cam.distance = 8.0;
+    cam.yaw = 0.3;
+    cam.pitch = 0.45;
+    let cam_2d = PixelCamera2D::new();
+
+    viewport.sync_scene(&device, &queue, &scene, None, None);
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("tessel-smoke-mf4b-instancing-a"),
+    });
+    viewport.render(&queue, &mut enc, &scene, &cam, &cam_2d, 1.0, true);
+    queue.submit(Some(enc.finish()));
+    let (_, _, rgba_a) = viewport
+        .capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+        .expect("MF4b instancing readback must succeed");
+    assert!(rgba_a.iter().any(|&b| b != 0));
+    assert_eq!(
+        viewport.last_draw_call_count(),
+        1,
+        "64 instances via SetMeshInstances must collapse into 1 single hardware draw_indexed call"
+    );
+    assert_eq!(viewport.last_instanced_count(), 64);
+
+    // Part B: 10 distinct SceneNodes sharing the exact same `Arc<LowPolyMesh>` also coalesce
+    // into 1 single hardware instanced draw call and triangulate the shared mesh only once!
+    let mut shared_scene = SceneState::new();
+    shared_scene.active_mode = AppMode::LowPoly;
+    shared_scene.environment.show_grid = false;
+    shared_scene.environment.show_ground_shadow = false;
+    shared_scene.studio_render_config = tessel_core::StudioRenderConfig::studio_default();
+
+    tessel_core::Command::CreatePrimitiveMesh {
+        name: "SharedPillar_0".into(),
+        kind: tessel_core::PrimitiveKind::Cube,
+        size: 0.5,
+        material: c1,
+    }
+    .apply(&mut shared_scene)
+    .unwrap();
+    let base_shared_id = shared_scene.selected_node.unwrap();
+    let shared_mesh = std::sync::Arc::clone(&shared_scene.lowpoly_meshes[&base_shared_id]);
+    for i in 1..10usize {
+        let nid = shared_scene.allocate_node_id();
+        shared_scene.nodes.insert(
+            nid,
+            SceneNode {
+                id: nid,
+                name: format!("SharedPillar_{i}"),
+                kind: NodeKind::LowPolyMesh,
+                visible: true,
+                parent: None,
+                transform: Transform {
+                    translation: Vec3::new((i as f32) * 1.1, 0.0, 0.0),
+                    ..Transform::default()
+                },
+            },
+        );
+        shared_scene
+            .lowpoly_meshes
+            .insert(nid, std::sync::Arc::clone(&shared_mesh));
+    }
+    shared_scene.mark_modified();
+
+    let rebuilds_before = viewport.lowpoly_node_rebuild_count();
+    viewport.sync_scene(&device, &queue, &shared_scene, None, None);
+    assert_eq!(
+        viewport.lowpoly_node_rebuild_count(),
+        rebuilds_before + 1,
+        "10 nodes sharing Arc<LowPolyMesh> must triangulate the shared mesh exactly once"
+    );
+    let mut enc2 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("tessel-smoke-mf4b-instancing-b"),
+    });
+    viewport.render(&queue, &mut enc2, &shared_scene, &cam, &cam_2d, 1.0, true);
+    queue.submit(Some(enc2.finish()));
+    let (_, _, rgba_b) = viewport
+        .capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+        .expect("MF4b shared-Arc instancing clay readback must succeed");
+    assert!(rgba_b.iter().any(|&b| b != 0));
+    assert_eq!(
+        viewport.last_draw_call_count(),
+        1,
+        "10 nodes sharing Arc<LowPolyMesh> in Structural Clay mode must render in 1 single draw call"
+    );
+    assert_eq!(viewport.last_instanced_count(), 10);
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on MF4b hardware instancing smoke test: {validation_err:?}"
+    );
+}

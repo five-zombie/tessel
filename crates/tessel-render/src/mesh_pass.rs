@@ -1,16 +1,18 @@
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use tessel_core::{
     AlphaMode, EnvironmentSettings, LightingSettings, LookDevPreset, MeshMaterial, MeshTexture,
-    Palette, PaletteIndex, PostProcessSettings, SumieSettings, ViewportShadingMode,
+    Palette, PaletteIndex, PostProcessSettings, StudioRenderConfig, SumieSettings,
+    ViewportShadingMode,
 };
 use wgpu::util::DeviceExt;
 
+use crate::arena::{ArenaSubDraw, GpuTransformPool, GroupArenaKey, GroupArenaPool};
 use crate::shaders;
 use crate::vertex::{
-    finite_or, srgb_rgb_to_linear, CameraUniform, MaterialUniform, SceneLightsUniform,
-    ShadowMapUniform, StudioVertex3D,
+    finite_or, srgb_rgb_to_linear, CameraUniform, ClayUniform, GpuModelMatrix, InstanceRaw,
+    MaterialUniform, SceneLightsUniform, ShadowMapUniform, StructuralVertex, StudioVertex3D,
 };
 
 const SHADOW_MAP_SIZE: u32 = 2048;
@@ -61,7 +63,7 @@ struct ShadowCacheKey {
 pub struct CustomMeshUpload<'a> {
     /// Stable draw identifier (e.g. node or chunk key) for per-object GPU cache reuse (`A3`).
     pub cache_id: u64,
-    /// Fingerprint of geometry + material + textures; unchanged draws skip GPU texture/buffer re-creation (`A3`).
+    /// Fingerprint of local geometry + material + textures; unchanged draws skip GPU re-creation (`A3`, `O2`).
     pub cache_fingerprint: u64,
     pub texture: Option<&'a MeshTexture>,
     pub normal_map: Option<&'a MeshTexture>,
@@ -74,6 +76,18 @@ pub struct CustomMeshUpload<'a> {
     pub node_override: [f32; 4],
     /// When `true` (translucent voxel submeshes), forces Palette Material LUT lookup and Pass 2.5 glass routing.
     pub force_palette_lut: bool,
+    /// Starting index in [`GpuTransformPool`] instance buffer (`B5`).
+    pub instance_start: u32,
+    /// Number of hardware GPU instances drawn in one `draw_indexed` call (`B5`).
+    pub instance_count: u32,
+    /// World-space centroid used for back-to-front translucent sorting.
+    pub world_centroid: [f32; 3],
+    /// `true` when any instance has negative determinant (reflected winding requires `cull_mode: None`).
+    pub flipped_winding: bool,
+    /// Structural clay tint packed into the companion 24B `StructuralVertex` buffer (`A6`, `B4`).
+    pub structural_tint: [u8; 4],
+    /// Structural clay flags packed into the companion 24B `StructuralVertex` buffer (`A6`, `B4`).
+    pub structural_flags: u32,
     pub vertices: Vec<StudioVertex3D>,
     pub indices: Vec<u32>,
 }
@@ -90,18 +104,23 @@ struct TexturedMeshDraw {
     _material_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     vertex_buffer: wgpu::Buffer,
+    structural_vb: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     index_count: u32,
+    instance_start: u32,
+    instance_count: u32,
     cast_shadow: bool,
+    base_double_sided: bool,
     double_sided: bool,
     is_glass: bool,
     alpha_blend: bool,
     centroid: [f32; 3],
 }
 
-/// Renders shaded 3D Voxel & Low-Poly meshes using a 256x1 palette texture (or per-mesh RGBA texture)
-/// with per-mesh PBR material properties, tangent-space normal mapping, real directional shadow map,
-/// NPR / Sumi-e preview + inverted-hull outlines, Pass 2.5 glass refraction + back-to-front sorting, and depth testing.
+/// Renders shaded 3D Voxel & Low-Poly meshes using per-group local-space GPU arenas (`O1`),
+/// GPU `ModelMatrix` storage buffer (`O2`), hardware GPU instancing (`B5`), packed 44B/24B vertices
+/// (`B4`), and a dedicated zero-texture `structural_clay.wgsl` pipeline (`A6`), alongside full PBR,
+/// NPR Sumi-e, Pass 2.5 glass refraction, and directional shadow maps.
 pub struct MeshPass {
     pipeline: wgpu::RenderPipeline,
     pipeline_double_sided: wgpu::RenderPipeline,
@@ -110,11 +129,15 @@ pub struct MeshPass {
     outline_pipeline: wgpu::RenderPipeline,
     shadow_depth_pipeline: wgpu::RenderPipeline,
     shadow_depth_pipeline_double_sided: wgpu::RenderPipeline,
+    clay_pipeline: wgpu::RenderPipeline,
+    clay_pipeline_double_sided: wgpu::RenderPipeline,
     bgl: wgpu::BindGroupLayout,
     glass_opaque_bgl: wgpu::BindGroupLayout,
     glass_opaque_sampler: wgpu::Sampler,
     glass_opaque_bg: wgpu::BindGroup,
     camera_buffer: wgpu::Buffer,
+    clay_uniform_buffer: wgpu::Buffer,
+    clay_bg: wgpu::BindGroup,
     _default_material_buffer: wgpu::Buffer,
     palette_texture: wgpu::Texture,
     palette_view: wgpu::TextureView,
@@ -132,16 +155,16 @@ pub struct MeshPass {
     scene_lights_buffer: wgpu::Buffer,
     shadow_depth_bg: wgpu::BindGroup,
     shadow_sample_bg: wgpu::BindGroup,
-    vertex_buffer: Option<wgpu::Buffer>,
-    vertex_capacity: usize,
-    index_buffer: Option<wgpu::Buffer>,
-    index_capacity: usize,
-    index_count: u32,
+    transform_pool: GpuTransformPool,
+    group_arenas: GroupArenaPool,
     textured_draws: Vec<TexturedMeshDraw>,
     geometry_generation: u64,
     cached_shadow_key: Cell<Option<ShadowCacheKey>>,
     shadow_map_render_count: Cell<u64>,
     custom_mesh_upload_count: u64,
+    last_draw_call_count: Cell<u64>,
+    last_instanced_count: Cell<u64>,
+    structural_clay_draw_count: Cell<u64>,
     defaults_uploaded: Cell<bool>,
     last_palette_hash: Cell<Option<u64>>,
     translucent_sort_scratch: std::cell::RefCell<Vec<(usize, f32)>>,
@@ -527,11 +550,22 @@ impl MeshPass {
             ],
         });
 
+        let transform_pool = GpuTransformPool::new(device);
+
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("tessel-mesh-pipeline-layout"),
-            bind_group_layouts: &[&bgl, &shadow_sample_bgl],
+            bind_group_layouts: &[&bgl, &shadow_sample_bgl, transform_pool.model_bgl()],
             push_constant_ranges: &[],
         });
+
+        let studio_vb_layouts = [
+            StudioVertex3D::vertex_layout(),
+            InstanceRaw::vertex_layout(),
+        ];
+        let structural_vb_layouts = [
+            StructuralVertex::vertex_layout(),
+            InstanceRaw::vertex_layout(),
+        ];
 
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("tessel-mesh-3d-pipeline"),
@@ -539,7 +573,7 @@ impl MeshPass {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),
-                buffers: &[StudioVertex3D::vertex_layout()],
+                buffers: &studio_vb_layouts,
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -579,7 +613,7 @@ impl MeshPass {
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("vs_main"),
-                    buffers: &[StudioVertex3D::vertex_layout()],
+                    buffers: &studio_vb_layouts,
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
@@ -621,7 +655,7 @@ impl MeshPass {
         let shadow_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("tessel-shadow-depth-pipeline-layout"),
-                bind_group_layouts: &[&shadow_depth_bgl],
+                bind_group_layouts: &[&shadow_depth_bgl, transform_pool.model_bgl()],
                 push_constant_ranges: &[],
             });
         let shadow_depth_pipeline =
@@ -631,7 +665,7 @@ impl MeshPass {
                 vertex: wgpu::VertexState {
                     module: &shadow_shader,
                     entry_point: Some("vs_main"),
-                    buffers: &[StudioVertex3D::vertex_layout()],
+                    buffers: &structural_vb_layouts,
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 },
                 fragment: None,
@@ -662,7 +696,7 @@ impl MeshPass {
                 vertex: wgpu::VertexState {
                     module: &shadow_shader,
                     entry_point: Some("vs_main"),
-                    buffers: &[StudioVertex3D::vertex_layout()],
+                    buffers: &structural_vb_layouts,
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 },
                 fragment: None,
@@ -693,7 +727,7 @@ impl MeshPass {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),
-                buffers: &[StudioVertex3D::vertex_layout()],
+                buffers: &studio_vb_layouts,
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -771,7 +805,12 @@ impl MeshPass {
         let glass_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("tessel-glass-pipeline-layout"),
-                bind_group_layouts: &[&bgl, &shadow_sample_bgl, &glass_opaque_bgl],
+                bind_group_layouts: &[
+                    &bgl,
+                    &shadow_sample_bgl,
+                    transform_pool.model_bgl(),
+                    &glass_opaque_bgl,
+                ],
                 push_constant_ranges: &[],
             });
         let glass_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -780,7 +819,7 @@ impl MeshPass {
             vertex: wgpu::VertexState {
                 module: &glass_shader,
                 entry_point: Some("vs_main"),
-                buffers: &[StudioVertex3D::vertex_layout()],
+                buffers: &studio_vb_layouts,
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -825,7 +864,7 @@ impl MeshPass {
             vertex: wgpu::VertexState {
                 module: &outline_shader,
                 entry_point: Some("vs_main"),
-                buffers: &[StudioVertex3D::vertex_layout()],
+                buffers: &studio_vb_layouts,
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -859,6 +898,141 @@ impl MeshPass {
             cache: None,
         });
 
+        // Dedicated zero-texture Structural Clay pipeline (`A6`, `B4`).
+        let clay_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("tessel-structural-clay-uniform"),
+            contents: bytemuck::bytes_of(&ClayUniform::default()),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let clay_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("tessel-structural-clay-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let clay_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tessel-structural-clay-bg"),
+            layout: &clay_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: camera_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: clay_uniform_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        let clay_shader_src = shaders::structural_clay_wgsl();
+        let clay_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("tessel-structural-clay-shader"),
+            source: wgpu::ShaderSource::Wgsl(clay_shader_src.into()),
+        });
+        let clay_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("tessel-structural-clay-pipeline-layout"),
+            bind_group_layouts: &[&clay_bgl, transform_pool.model_bgl()],
+            push_constant_ranges: &[],
+        });
+        let clay_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("tessel-structural-clay-pipeline"),
+            layout: Some(&clay_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &clay_shader,
+                entry_point: Some("vs_main"),
+                buffers: &structural_vb_layouts,
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &clay_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: Some(wgpu::Face::Back),
+                front_face: wgpu::FrontFace::Ccw,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: sample_count,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview: None,
+            cache: None,
+        });
+        let clay_pipeline_double_sided =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("tessel-structural-clay-double-sided-pipeline"),
+                layout: Some(&clay_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &clay_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &structural_vb_layouts,
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &clay_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_format,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    cull_mode: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: depth_format,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::Less,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: sample_count,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                multiview: None,
+                cache: None,
+            });
+
         Self {
             pipeline,
             pipeline_double_sided,
@@ -867,11 +1041,15 @@ impl MeshPass {
             outline_pipeline,
             shadow_depth_pipeline,
             shadow_depth_pipeline_double_sided,
+            clay_pipeline,
+            clay_pipeline_double_sided,
             bgl,
             glass_opaque_bgl,
             glass_opaque_sampler,
             glass_opaque_bg,
             camera_buffer,
+            clay_uniform_buffer,
+            clay_bg,
             _default_material_buffer: default_material_buffer,
             palette_texture,
             palette_view,
@@ -889,16 +1067,16 @@ impl MeshPass {
             scene_lights_buffer,
             shadow_depth_bg,
             shadow_sample_bg,
-            vertex_buffer: None,
-            vertex_capacity: 0,
-            index_buffer: None,
-            index_capacity: 0,
-            index_count: 0,
+            transform_pool,
+            group_arenas: GroupArenaPool::new(),
             textured_draws: Vec::new(),
             geometry_generation: 1,
             cached_shadow_key: Cell::new(None),
             shadow_map_render_count: Cell::new(0),
             custom_mesh_upload_count: 0,
+            last_draw_call_count: Cell::new(0),
+            last_instanced_count: Cell::new(0),
+            structural_clay_draw_count: Cell::new(0),
             defaults_uploaded: Cell::new(false),
             last_palette_hash: Cell::new(None),
             translucent_sort_scratch: std::cell::RefCell::new(Vec::new()),
@@ -913,6 +1091,36 @@ impl MeshPass {
     /// Number of custom/textured GPU mesh uploads performed (`A3` telemetry/tests).
     pub const fn custom_mesh_upload_count(&self) -> u64 {
         self.custom_mesh_upload_count
+    }
+
+    /// Number of per-group local-space GPU arena buffer uploads performed (`O1` telemetry/tests).
+    pub const fn arena_upload_count(&self) -> u64 {
+        self.group_arenas.upload_count()
+    }
+
+    /// Number of active per-group GPU arenas resident in VRAM (`O1` telemetry/tests).
+    pub fn arena_count(&self) -> usize {
+        self.group_arenas.len()
+    }
+
+    /// Number of GPU `ModelMatrix` / `InstanceRaw` transform buffer uploads performed (`O2` telemetry/tests).
+    pub const fn transform_upload_count(&self) -> u64 {
+        self.transform_pool.upload_count()
+    }
+
+    /// Number of `draw_indexed` calls executed during the last 3D frame (`B5` telemetry/tests).
+    pub fn last_draw_call_count(&self) -> u64 {
+        self.last_draw_call_count.get()
+    }
+
+    /// Total GPU instances drawn during the last 3D frame (`B5` telemetry/tests).
+    pub fn last_instanced_count(&self) -> u64 {
+        self.last_instanced_count.get()
+    }
+
+    /// Total `structural_clay.wgsl` draw calls executed across frames (`A6` telemetry/tests).
+    pub fn structural_clay_draw_count(&self) -> u64 {
+        self.structural_clay_draw_count.get()
     }
 
     pub fn upload_palette(&self, queue: &wgpu::Queue, palette: &Palette) {
@@ -1042,55 +1250,86 @@ impl MeshPass {
         );
     }
 
-    pub fn upload_mesh(
+    pub(crate) fn group_arena_matches(
+        &self,
+        key: &GroupArenaKey,
+        geometry_fingerprint: u64,
+    ) -> bool {
+        self.group_arenas
+            .matches_geometry(key, geometry_fingerprint)
+    }
+
+    pub(crate) fn update_group_arena_sub_draws(
+        &mut self,
+        key: &GroupArenaKey,
+        sub_draws: Vec<ArenaSubDraw>,
+    ) {
+        self.group_arenas.update_sub_draws(key, sub_draws);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn upload_group_arena(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        vertices: &[StudioVertex3D],
+        key: GroupArenaKey,
+        geometry_fingerprint: u64,
+        studio_vertices: &[StudioVertex3D],
+        structural_vertices: &[StructuralVertex],
         indices: &[u32],
+        sub_draws: Vec<ArenaSubDraw>,
     ) {
-        if vertices.is_empty() || indices.is_empty() {
-            if self.index_count > 0 {
-                self.index_count = 0;
-                self.geometry_generation = self.geometry_generation.saturating_add(1);
-            }
-            return;
-        }
+        self.group_arenas.upload_group(
+            device,
+            queue,
+            key,
+            geometry_fingerprint,
+            studio_vertices,
+            structural_vertices,
+            indices,
+            sub_draws,
+        );
         self.geometry_generation = self.geometry_generation.saturating_add(1);
-        if vertices.len() > self.vertex_capacity || self.vertex_buffer.is_none() {
-            let new_cap = vertices.len().next_power_of_two().max(256);
-            let byte_size =
-                (new_cap * std::mem::size_of::<StudioVertex3D>()) as wgpu::BufferAddress;
-            self.vertex_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("tessel-mesh-vb"),
-                size: byte_size,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
-            self.vertex_capacity = new_cap;
-        }
-        if indices.len() > self.index_capacity || self.index_buffer.is_none() {
-            let new_cap = indices.len().next_power_of_two().max(512);
-            let byte_size = (new_cap * std::mem::size_of::<u32>()) as wgpu::BufferAddress;
-            self.index_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("tessel-mesh-ib"),
-                size: byte_size,
-                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
-            self.index_capacity = new_cap;
-        }
-        if let Some(vb) = &self.vertex_buffer {
-            queue.write_buffer(vb, 0, bytemuck::cast_slice(vertices));
-        }
-        if let Some(ib) = &self.index_buffer {
-            queue.write_buffer(ib, 0, bytemuck::cast_slice(indices));
-        }
-        self.index_count = indices.len() as u32;
     }
 
-    /// Synchronizes custom/textured GPU draws while reusing existing GPU textures & buffers
-    /// for any draw whose `(cache_id, cache_fingerprint)` is unchanged (`A3`).
+    pub(crate) fn retain_group_arenas(&mut self, live_keys: &HashSet<GroupArenaKey>) {
+        if self.group_arenas.retain_groups(live_keys) {
+            self.geometry_generation = self.geometry_generation.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn clear_group_arenas(&mut self) {
+        if self.group_arenas.has_any_draws() || self.group_arenas.len() > 0 {
+            self.group_arenas.clear();
+            self.geometry_generation = self.geometry_generation.saturating_add(1);
+        }
+    }
+
+    /// Uploads the GPU `ModelMatrix` storage buffer (`O2`) and `InstanceRaw` instance buffer (`B5`)
+    /// only when transform bytes actually change.
+    pub(crate) fn upload_transforms(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        model_matrices: &[GpuModelMatrix],
+        instances: &[InstanceRaw],
+    ) {
+        if self
+            .transform_pool
+            .upload(device, queue, model_matrices, instances)
+        {
+            self.geometry_generation = self.geometry_generation.saturating_add(1);
+        }
+    }
+
+    /// Updates the `ClayUniform` buffer for `.tesselstudio` Structural Clay Pass (`A6`).
+    pub fn update_clay_uniform(&self, queue: &wgpu::Queue, studio_cfg: &StudioRenderConfig) {
+        let uniform = ClayUniform::from_studio_config(studio_cfg);
+        queue.write_buffer(&self.clay_uniform_buffer, 0, bytemuck::bytes_of(&uniform));
+    }
+
+    /// Synchronizes custom/textured GPU draws while reusing existing GPU textures & local-space
+    /// vertex buffers for any draw whose `(cache_id, cache_fingerprint)` is unchanged (`A3`, `O2`).
     pub fn upload_custom_meshes(
         &mut self,
         device: &wgpu::Device,
@@ -1107,8 +1346,12 @@ impl MeshPass {
 
         for item in items {
             if item.cache_id != 0 {
-                if let Some(prev) = existing.remove(&item.cache_id) {
+                if let Some(mut prev) = existing.remove(&item.cache_id) {
                     if prev.cache_fingerprint == item.cache_fingerprint {
+                        prev.instance_start = item.instance_start;
+                        prev.instance_count = item.instance_count;
+                        prev.centroid = item.world_centroid;
+                        prev.double_sided = prev.base_double_sided || item.flipped_winding;
                         next_draws.push(prev);
                         continue;
                     }
@@ -1119,7 +1362,7 @@ impl MeshPass {
             }
             let (opt_tex, mat, vertices, indices) =
                 (item.texture, item.material, &item.vertices, &item.indices);
-            if vertices.is_empty() || indices.is_empty() {
+            if vertices.is_empty() || indices.is_empty() || item.instance_count == 0 {
                 continue;
             }
             any_changed = true;
@@ -1293,13 +1536,24 @@ impl MeshPass {
                 contents: bytemuck::cast_slice(vertices),
                 usage: wgpu::BufferUsages::VERTEX,
             });
+            let structural_verts: Vec<StructuralVertex> = vertices
+                .iter()
+                .copied()
+                .map(|v| {
+                    StructuralVertex::from_studio(v, item.structural_tint, item.structural_flags)
+                })
+                .collect();
+            let structural_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("tessel-custom-mesh-structural-vb"),
+                contents: bytemuck::cast_slice(&structural_verts),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
             let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("tessel-custom-mesh-ib"),
                 contents: bytemuck::cast_slice(indices),
                 usage: wgpu::BufferUsages::INDEX,
             });
             let is_glass = item.force_palette_lut || mat.transmission > 0.0;
-            let centroid = compute_vertices_centroid(vertices);
             next_draws.push(TexturedMeshDraw {
                 cache_id: item.cache_id,
                 cache_fingerprint: item.cache_fingerprint,
@@ -1312,13 +1566,17 @@ impl MeshPass {
                 _material_buffer: material_buffer,
                 bind_group,
                 vertex_buffer,
+                structural_vb,
                 index_buffer,
                 index_count: indices.len() as u32,
+                instance_start: item.instance_start,
+                instance_count: item.instance_count,
                 cast_shadow: mat.cast_shadow && !is_glass,
-                double_sided: mat.double_sided,
+                base_double_sided: mat.double_sided,
+                double_sided: mat.double_sided || item.flipped_winding,
                 is_glass,
                 alpha_blend: !is_glass && mat.alpha_mode == AlphaMode::Blend,
-                centroid,
+                centroid: item.world_centroid,
             });
         }
         if any_changed || !existing.is_empty() {
@@ -1404,7 +1662,11 @@ impl MeshPass {
         skip_shadow_pass: bool,
     ) {
         let has_geo = !skip_shadow_pass
-            && (self.index_count > 0 || self.textured_draws.iter().any(|d| d.cast_shadow));
+            && (self.group_arenas.has_shadow_casters()
+                || self
+                    .textured_draws
+                    .iter()
+                    .any(|d| d.cast_shadow && d.instance_count > 0));
         let light_vp = compute_light_view_proj(light_dir, min, max);
         let (_, scene_radius) = scene_bounds_sphere(min, max);
         let texel_world = (2.5 * scene_radius) / SHADOW_MAP_SIZE as f32;
@@ -1582,34 +1844,89 @@ impl MeshPass {
         }
         pass.set_pipeline(&self.shadow_depth_pipeline);
         pass.set_bind_group(0, &self.shadow_depth_bg, &[]);
-        if let (Some(vb), Some(ib)) = (&self.vertex_buffer, &self.index_buffer) {
-            if self.index_count > 0 {
-                pass.set_vertex_buffer(0, vb.slice(..));
-                pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..self.index_count, 0, 0..1);
+        pass.set_bind_group(1, self.transform_pool.model_bind_group(), &[]);
+        pass.set_vertex_buffer(1, self.transform_pool.instance_buffer().slice(..));
+        for arena in self.group_arenas.values() {
+            let Some((svb, ib)) = arena.structural_buffers() else {
+                continue;
+            };
+            let mut bound_arena = false;
+            for d in arena.sub_draws() {
+                if !d.cast_shadow || d.double_sided || d.index_count == 0 || d.instance_count == 0 {
+                    continue;
+                }
+                if !bound_arena {
+                    pass.set_vertex_buffer(0, svb.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    bound_arena = true;
+                }
+                pass.draw_indexed(
+                    d.index_start..(d.index_start + d.index_count),
+                    0,
+                    d.instance_start..(d.instance_start + d.instance_count),
+                );
             }
         }
         for draw in &self.textured_draws {
-            if !draw.cast_shadow || draw.double_sided {
+            if !draw.cast_shadow || draw.double_sided || draw.instance_count == 0 {
                 continue;
             }
-            pass.set_vertex_buffer(0, draw.vertex_buffer.slice(..));
+            pass.set_vertex_buffer(0, draw.structural_vb.slice(..));
             pass.set_index_buffer(draw.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..draw.index_count, 0, 0..1);
+            pass.draw_indexed(
+                0..draw.index_count,
+                0,
+                draw.instance_start..(draw.instance_start + draw.instance_count),
+            );
         }
         let mut bound_ds_shadow = false;
+        for arena in self.group_arenas.values() {
+            let Some((svb, ib)) = arena.structural_buffers() else {
+                continue;
+            };
+            let mut bound_arena = false;
+            for d in arena.sub_draws() {
+                if !d.cast_shadow || !d.double_sided || d.index_count == 0 || d.instance_count == 0
+                {
+                    continue;
+                }
+                if !bound_ds_shadow {
+                    pass.set_pipeline(&self.shadow_depth_pipeline_double_sided);
+                    pass.set_bind_group(0, &self.shadow_depth_bg, &[]);
+                    pass.set_bind_group(1, self.transform_pool.model_bind_group(), &[]);
+                    pass.set_vertex_buffer(1, self.transform_pool.instance_buffer().slice(..));
+                    bound_ds_shadow = true;
+                }
+                if !bound_arena {
+                    pass.set_vertex_buffer(0, svb.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    bound_arena = true;
+                }
+                pass.draw_indexed(
+                    d.index_start..(d.index_start + d.index_count),
+                    0,
+                    d.instance_start..(d.instance_start + d.instance_count),
+                );
+            }
+        }
         for draw in &self.textured_draws {
-            if !draw.cast_shadow || !draw.double_sided {
+            if !draw.cast_shadow || !draw.double_sided || draw.instance_count == 0 {
                 continue;
             }
             if !bound_ds_shadow {
                 pass.set_pipeline(&self.shadow_depth_pipeline_double_sided);
                 pass.set_bind_group(0, &self.shadow_depth_bg, &[]);
+                pass.set_bind_group(1, self.transform_pool.model_bind_group(), &[]);
+                pass.set_vertex_buffer(1, self.transform_pool.instance_buffer().slice(..));
                 bound_ds_shadow = true;
             }
-            pass.set_vertex_buffer(0, draw.vertex_buffer.slice(..));
+            pass.set_vertex_buffer(0, draw.structural_vb.slice(..));
             pass.set_index_buffer(draw.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..draw.index_count, 0, 0..1);
+            pass.draw_indexed(
+                0..draw.index_count,
+                0,
+                draw.instance_start..(draw.instance_start + draw.instance_count),
+            );
         }
     }
 
@@ -1619,70 +1936,285 @@ impl MeshPass {
         queue.write_buffer(&self.scene_lights_buffer, 0, bytemuck::bytes_of(&uniform));
     }
 
+    /// Pass 2 (`.tesselstudio` Structural Clay Mode, `A6`): draws all geometry using the lightweight
+    /// zero-texture `structural_clay.wgsl` pipeline and 24-byte `StructuralVertex` buffers.
+    pub fn draw_structural_clay<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
+        let mut draw_calls = 0u64;
+        let mut instances_drawn = 0u64;
+
+        pass.set_pipeline(&self.clay_pipeline);
+        pass.set_bind_group(0, &self.clay_bg, &[]);
+        pass.set_bind_group(1, self.transform_pool.model_bind_group(), &[]);
+        pass.set_vertex_buffer(1, self.transform_pool.instance_buffer().slice(..));
+
+        for arena in self.group_arenas.values() {
+            let Some((svb, ib)) = arena.structural_buffers() else {
+                continue;
+            };
+            let mut bound_arena = false;
+            for d in arena.sub_draws() {
+                if d.double_sided || d.index_count == 0 || d.instance_count == 0 {
+                    continue;
+                }
+                if !bound_arena {
+                    pass.set_vertex_buffer(0, svb.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    bound_arena = true;
+                }
+                pass.draw_indexed(
+                    d.index_start..(d.index_start + d.index_count),
+                    0,
+                    d.instance_start..(d.instance_start + d.instance_count),
+                );
+                draw_calls += 1;
+                instances_drawn += u64::from(d.instance_count);
+            }
+        }
+        for draw in &self.textured_draws {
+            if draw.double_sided || draw.instance_count == 0 {
+                continue;
+            }
+            pass.set_vertex_buffer(0, draw.structural_vb.slice(..));
+            pass.set_index_buffer(draw.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(
+                0..draw.index_count,
+                0,
+                draw.instance_start..(draw.instance_start + draw.instance_count),
+            );
+            draw_calls += 1;
+            instances_drawn += u64::from(draw.instance_count);
+        }
+
+        let mut bound_ds_clay = false;
+        for arena in self.group_arenas.values() {
+            let Some((svb, ib)) = arena.structural_buffers() else {
+                continue;
+            };
+            let mut bound_arena = false;
+            for d in arena.sub_draws() {
+                if !d.double_sided || d.index_count == 0 || d.instance_count == 0 {
+                    continue;
+                }
+                if !bound_ds_clay {
+                    pass.set_pipeline(&self.clay_pipeline_double_sided);
+                    pass.set_bind_group(0, &self.clay_bg, &[]);
+                    pass.set_bind_group(1, self.transform_pool.model_bind_group(), &[]);
+                    pass.set_vertex_buffer(1, self.transform_pool.instance_buffer().slice(..));
+                    bound_ds_clay = true;
+                }
+                if !bound_arena {
+                    pass.set_vertex_buffer(0, svb.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    bound_arena = true;
+                }
+                pass.draw_indexed(
+                    d.index_start..(d.index_start + d.index_count),
+                    0,
+                    d.instance_start..(d.instance_start + d.instance_count),
+                );
+                draw_calls += 1;
+                instances_drawn += u64::from(d.instance_count);
+            }
+        }
+        for draw in &self.textured_draws {
+            if !draw.double_sided || draw.instance_count == 0 {
+                continue;
+            }
+            if !bound_ds_clay {
+                pass.set_pipeline(&self.clay_pipeline_double_sided);
+                pass.set_bind_group(0, &self.clay_bg, &[]);
+                pass.set_bind_group(1, self.transform_pool.model_bind_group(), &[]);
+                pass.set_vertex_buffer(1, self.transform_pool.instance_buffer().slice(..));
+                bound_ds_clay = true;
+            }
+            pass.set_vertex_buffer(0, draw.structural_vb.slice(..));
+            pass.set_index_buffer(draw.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(
+                0..draw.index_count,
+                0,
+                draw.instance_start..(draw.instance_start + draw.instance_count),
+            );
+            draw_calls += 1;
+            instances_drawn += u64::from(draw.instance_count);
+        }
+
+        self.last_draw_call_count.set(draw_calls);
+        self.last_instanced_count.set(instances_drawn);
+        self.structural_clay_draw_count.set(
+            self.structural_clay_draw_count
+                .get()
+                .saturating_add(draw_calls),
+        );
+    }
+
     /// Pass 2: Draws all opaque and alpha-mask 3D geometry plus NPR inverted-hull outlines.
     pub fn draw_opaque<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
         shading_mode: ViewportShadingMode,
     ) {
+        let mut draw_calls = 0u64;
+        let mut instances_drawn = 0u64;
+
         // 1. Opaque & Alpha-Mask geometry pass (back-face culled by default)
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(1, &self.shadow_sample_bg, &[]);
-        if let (Some(vb), Some(ib)) = (&self.vertex_buffer, &self.index_buffer) {
-            if self.index_count > 0 {
-                pass.set_bind_group(0, &self.bind_group, &[]);
-                pass.set_vertex_buffer(0, vb.slice(..));
-                pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..self.index_count, 0, 0..1);
+        pass.set_bind_group(2, self.transform_pool.model_bind_group(), &[]);
+        pass.set_vertex_buffer(1, self.transform_pool.instance_buffer().slice(..));
+
+        let mut bound_default_bg = false;
+        for arena in self.group_arenas.values() {
+            let Some((vb, ib)) = arena.studio_buffers() else {
+                continue;
+            };
+            let mut bound_arena = false;
+            for d in arena.sub_draws() {
+                if d.double_sided || d.index_count == 0 || d.instance_count == 0 {
+                    continue;
+                }
+                if !bound_default_bg {
+                    pass.set_bind_group(0, &self.bind_group, &[]);
+                    bound_default_bg = true;
+                }
+                if !bound_arena {
+                    pass.set_vertex_buffer(0, vb.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    bound_arena = true;
+                }
+                pass.draw_indexed(
+                    d.index_start..(d.index_start + d.index_count),
+                    0,
+                    d.instance_start..(d.instance_start + d.instance_count),
+                );
+                draw_calls += 1;
+                instances_drawn += u64::from(d.instance_count);
             }
         }
         for draw in &self.textured_draws {
-            if draw.is_glass || draw.alpha_blend || draw.double_sided {
+            if draw.is_glass || draw.alpha_blend || draw.double_sided || draw.instance_count == 0 {
                 continue;
             }
             pass.set_bind_group(0, &draw.bind_group, &[]);
             pass.set_vertex_buffer(0, draw.vertex_buffer.slice(..));
             pass.set_index_buffer(draw.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..draw.index_count, 0, 0..1);
+            pass.draw_indexed(
+                0..draw.index_count,
+                0,
+                draw.instance_start..(draw.instance_start + draw.instance_count),
+            );
+            draw_calls += 1;
+            instances_drawn += u64::from(draw.instance_count);
         }
+
         let mut bound_ds_opaque = false;
+        let mut bound_ds_default_bg = false;
+        for arena in self.group_arenas.values() {
+            let Some((vb, ib)) = arena.studio_buffers() else {
+                continue;
+            };
+            let mut bound_arena = false;
+            for d in arena.sub_draws() {
+                if !d.double_sided || d.index_count == 0 || d.instance_count == 0 {
+                    continue;
+                }
+                if !bound_ds_opaque {
+                    pass.set_pipeline(&self.pipeline_double_sided);
+                    pass.set_bind_group(1, &self.shadow_sample_bg, &[]);
+                    pass.set_bind_group(2, self.transform_pool.model_bind_group(), &[]);
+                    pass.set_vertex_buffer(1, self.transform_pool.instance_buffer().slice(..));
+                    bound_ds_opaque = true;
+                }
+                if !bound_ds_default_bg {
+                    pass.set_bind_group(0, &self.bind_group, &[]);
+                    bound_ds_default_bg = true;
+                }
+                if !bound_arena {
+                    pass.set_vertex_buffer(0, vb.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    bound_arena = true;
+                }
+                pass.draw_indexed(
+                    d.index_start..(d.index_start + d.index_count),
+                    0,
+                    d.instance_start..(d.instance_start + d.instance_count),
+                );
+                draw_calls += 1;
+                instances_drawn += u64::from(d.instance_count);
+            }
+        }
         for draw in &self.textured_draws {
-            if draw.is_glass || draw.alpha_blend || !draw.double_sided {
+            if draw.is_glass || draw.alpha_blend || !draw.double_sided || draw.instance_count == 0 {
                 continue;
             }
             if !bound_ds_opaque {
                 pass.set_pipeline(&self.pipeline_double_sided);
                 pass.set_bind_group(1, &self.shadow_sample_bg, &[]);
+                pass.set_bind_group(2, self.transform_pool.model_bind_group(), &[]);
+                pass.set_vertex_buffer(1, self.transform_pool.instance_buffer().slice(..));
                 bound_ds_opaque = true;
             }
             pass.set_bind_group(0, &draw.bind_group, &[]);
             pass.set_vertex_buffer(0, draw.vertex_buffer.slice(..));
             pass.set_index_buffer(draw.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..draw.index_count, 0, 0..1);
+            pass.draw_indexed(
+                0..draw.index_count,
+                0,
+                draw.instance_start..(draw.instance_start + draw.instance_count),
+            );
+            draw_calls += 1;
+            instances_drawn += u64::from(draw.instance_count);
         }
 
         // 2. Inverted-hull ink outline pass when NPR Sumi-e mode is active
         if shading_mode == ViewportShadingMode::NprSumie {
             pass.set_pipeline(&self.outline_pipeline);
             pass.set_bind_group(1, &self.shadow_sample_bg, &[]);
-            if let (Some(vb), Some(ib)) = (&self.vertex_buffer, &self.index_buffer) {
-                if self.index_count > 0 {
-                    pass.set_bind_group(0, &self.bind_group, &[]);
-                    pass.set_vertex_buffer(0, vb.slice(..));
-                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..self.index_count, 0, 0..1);
+            pass.set_bind_group(2, self.transform_pool.model_bind_group(), &[]);
+            pass.set_vertex_buffer(1, self.transform_pool.instance_buffer().slice(..));
+
+            let mut bound_outline_default_bg = false;
+            for arena in self.group_arenas.values() {
+                let Some((vb, ib)) = arena.studio_buffers() else {
+                    continue;
+                };
+                let mut bound_arena = false;
+                for d in arena.sub_draws() {
+                    if d.index_count == 0 || d.instance_count == 0 {
+                        continue;
+                    }
+                    if !bound_outline_default_bg {
+                        pass.set_bind_group(0, &self.bind_group, &[]);
+                        bound_outline_default_bg = true;
+                    }
+                    if !bound_arena {
+                        pass.set_vertex_buffer(0, vb.slice(..));
+                        pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                        bound_arena = true;
+                    }
+                    pass.draw_indexed(
+                        d.index_start..(d.index_start + d.index_count),
+                        0,
+                        d.instance_start..(d.instance_start + d.instance_count),
+                    );
                 }
             }
             for draw in &self.textured_draws {
-                if draw.is_glass || draw.alpha_blend {
+                if draw.is_glass || draw.alpha_blend || draw.instance_count == 0 {
                     continue;
                 }
                 pass.set_bind_group(0, &draw.bind_group, &[]);
                 pass.set_vertex_buffer(0, draw.vertex_buffer.slice(..));
                 pass.set_index_buffer(draw.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..draw.index_count, 0, 0..1);
+                pass.draw_indexed(
+                    0..draw.index_count,
+                    0,
+                    draw.instance_start..(draw.instance_start + draw.instance_count),
+                );
             }
         }
+
+        self.last_draw_call_count.set(draw_calls);
+        self.last_instanced_count.set(instances_drawn);
     }
 
     /// Pass 2.5: Draws all refractive glass (voxel & low-poly) and `AlphaMode::Blend` meshes
@@ -1708,7 +2240,7 @@ impl MeshPass {
         let mut scratch = self.translucent_sort_scratch.borrow_mut();
         scratch.clear();
         for (i, d) in self.textured_draws.iter().enumerate() {
-            if d.is_glass || d.alpha_blend {
+            if (d.is_glass || d.alpha_blend) && d.instance_count > 0 {
                 let c = glam::Vec3::from_array(d.centroid);
                 scratch.push((i, c.distance_squared(camera_pos)));
             }
@@ -1717,21 +2249,39 @@ impl MeshPass {
             return;
         }
         scratch.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        pass.set_vertex_buffer(1, self.transform_pool.instance_buffer().slice(..));
+        let mut extra_calls = 0u64;
+        let mut extra_instances = 0u64;
         for &(draw_idx, _) in scratch.iter() {
             let draw = &self.textured_draws[draw_idx];
             if !draft_mode && draw.is_glass && shading_mode == ViewportShadingMode::Pbr {
                 pass.set_pipeline(&self.glass_pipeline);
                 pass.set_bind_group(1, &self.shadow_sample_bg, &[]);
-                pass.set_bind_group(2, &self.glass_opaque_bg, &[]);
+                pass.set_bind_group(2, self.transform_pool.model_bind_group(), &[]);
+                pass.set_bind_group(3, &self.glass_opaque_bg, &[]);
             } else {
                 pass.set_pipeline(&self.blend_pipeline);
                 pass.set_bind_group(1, &self.shadow_sample_bg, &[]);
+                pass.set_bind_group(2, self.transform_pool.model_bind_group(), &[]);
             }
             pass.set_bind_group(0, &draw.bind_group, &[]);
             pass.set_vertex_buffer(0, draw.vertex_buffer.slice(..));
             pass.set_index_buffer(draw.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..draw.index_count, 0, 0..1);
+            pass.draw_indexed(
+                0..draw.index_count,
+                0,
+                draw.instance_start..(draw.instance_start + draw.instance_count),
+            );
+            extra_calls += 1;
+            extra_instances += u64::from(draw.instance_count);
         }
+        self.last_draw_call_count
+            .set(self.last_draw_call_count.get().saturating_add(extra_calls));
+        self.last_instanced_count.set(
+            self.last_instanced_count
+                .get()
+                .saturating_add(extra_instances),
+        );
     }
 }
 
@@ -1755,17 +2305,6 @@ fn create_glass_opaque_bind_group(
             },
         ],
     })
-}
-
-fn compute_vertices_centroid(vertices: &[StudioVertex3D]) -> [f32; 3] {
-    if vertices.is_empty() {
-        return [0.0, 0.0, 0.0];
-    }
-    let mut sum = glam::Vec3::ZERO;
-    for v in vertices {
-        sum += glam::Vec3::from_array(v.position);
-    }
-    (sum / (vertices.len() as f32)).to_array()
 }
 
 #[cfg(test)]

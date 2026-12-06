@@ -13,11 +13,15 @@ const MESH_BINDINGS_AND_SHADOW_WGSL: &str =
 const IBL_AND_HEMISPHERE_WGSL: &str =
     include_str!("../../../assets/shaders/common/ibl_and_hemisphere.wgsl");
 const MULTI_LIGHT_WGSL: &str = include_str!("../../../assets/shaders/common/multi_light.wgsl");
+const MODEL_TRANSFORM_WGSL: &str =
+    include_str!("../../../assets/shaders/common/model_transform.wgsl");
 
 const MESH_3D_BODY_WGSL: &str = include_str!("../../../assets/shaders/mesh_3d.wgsl");
 const GLASS_3D_BODY_WGSL: &str = include_str!("../../../assets/shaders/glass_3d.wgsl");
 const OUTLINE_HULL_BODY_WGSL: &str = include_str!("../../../assets/shaders/outline_hull.wgsl");
 const SHADOW_DEPTH_BODY_WGSL: &str = include_str!("../../../assets/shaders/shadow_depth.wgsl");
+const STRUCTURAL_CLAY_BODY_WGSL: &str =
+    include_str!("../../../assets/shaders/structural_clay.wgsl");
 const GROUND_SHADOW_BODY_WGSL: &str = include_str!("../../../assets/shaders/ground_shadow.wgsl");
 const GRID_BODY_WGSL: &str = include_str!("../../../assets/shaders/grid.wgsl");
 const OVERLAY_BODY_WGSL: &str = include_str!("../../../assets/shaders/overlay.wgsl");
@@ -47,6 +51,7 @@ pub(crate) fn mesh_3d_wgsl() -> String {
         MESH_BINDINGS_AND_SHADOW_WGSL,
         IBL_AND_HEMISPHERE_WGSL,
         MULTI_LIGHT_WGSL,
+        MODEL_TRANSFORM_WGSL,
         MESH_3D_BODY_WGSL,
     ])
 }
@@ -58,6 +63,7 @@ pub(crate) fn glass_3d_wgsl() -> String {
         MESH_BINDINGS_AND_SHADOW_WGSL,
         IBL_AND_HEMISPHERE_WGSL,
         MULTI_LIGHT_WGSL,
+        MODEL_TRANSFORM_WGSL,
         GLASS_3D_BODY_WGSL,
     ])
 }
@@ -66,12 +72,25 @@ pub(crate) fn outline_hull_wgsl() -> String {
     compose_wgsl(&[
         CAMERA_UNIFORM_WGSL,
         SHADOW_MAP_UNIFORM_WGSL,
+        MODEL_TRANSFORM_WGSL,
         OUTLINE_HULL_BODY_WGSL,
     ])
 }
 
 pub(crate) fn shadow_depth_wgsl() -> String {
-    compose_wgsl(&[SHADOW_MAP_UNIFORM_WGSL, SHADOW_DEPTH_BODY_WGSL])
+    compose_wgsl(&[
+        SHADOW_MAP_UNIFORM_WGSL,
+        MODEL_TRANSFORM_WGSL,
+        SHADOW_DEPTH_BODY_WGSL,
+    ])
+}
+
+pub(crate) fn structural_clay_wgsl() -> String {
+    compose_wgsl(&[
+        CAMERA_UNIFORM_WGSL,
+        MODEL_TRANSFORM_WGSL,
+        STRUCTURAL_CLAY_BODY_WGSL,
+    ])
 }
 
 pub(crate) fn ground_shadow_wgsl() -> String {
@@ -104,6 +123,7 @@ mod tests {
             ("glass_3d.wgsl", glass_3d_wgsl()),
             ("outline_hull.wgsl", outline_hull_wgsl()),
             ("shadow_depth.wgsl", shadow_depth_wgsl()),
+            ("structural_clay.wgsl", structural_clay_wgsl()),
             ("ground_shadow.wgsl", ground_shadow_wgsl()),
             ("grid.wgsl", grid_wgsl()),
             ("overlay.wgsl", overlay_wgsl()),
@@ -314,5 +334,31 @@ mod tests {
             0,
             "SceneLightsUniform size must be 16-byte aligned"
         );
+    }
+
+    #[test]
+    fn structural_clay_shader_bypasses_all_textures_shadows_and_multi_lights() {
+        let clay = structural_clay_wgsl();
+        assert_eq!(clay.matches("struct CameraUniform").count(), 1);
+        assert_eq!(clay.matches("struct GpuModelMatrix").count(), 1);
+        assert_eq!(clay.matches("struct InstanceIn").count(), 1);
+        assert_eq!(clay.matches("struct ClayUniform").count(), 1);
+        assert!(
+            !clay.contains("texture_2d")
+                && !clay.contains("texture_depth_2d")
+                && !clay.contains("sampler")
+                && !clay.contains("sample_shadow_pcf")
+                && !clay.contains("eval_multi_lights"),
+            "structural_clay.wgsl must contain zero texture, sampler, shadow PCF, or multi-light bindings"
+        );
+    }
+
+    #[test]
+    fn model_transform_and_clay_uniform_layouts_match_wgsl() {
+        assert_eq!(std::mem::size_of::<crate::vertex::GpuModelMatrix>(), 64);
+        assert_eq!(std::mem::size_of::<crate::vertex::InstanceRaw>(), 84);
+        assert_eq!(std::mem::size_of::<crate::vertex::ClayUniform>(), 80);
+        assert_eq!(std::mem::size_of::<crate::vertex::StudioVertex3D>(), 44);
+        assert_eq!(std::mem::size_of::<crate::vertex::StructuralVertex>(), 24);
     }
 }
