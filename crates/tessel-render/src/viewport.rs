@@ -24,6 +24,7 @@ use crate::overlay_pass::{OverlayPass, PlacementGhost, WalkthroughCapsuleOverlay
 use crate::pixel_pass::{PixelCamera2D, PixelPass};
 use crate::post_process_pass::PostProcessPass;
 use crate::shadow_pass::{ShadowPass, ShadowUniform};
+use crate::ssao_pass::SsaoPass;
 use crate::vertex::{
     srgb_rgb_to_linear, GpuModelMatrix, InstanceRaw, StructuralVertex, StudioVertex3D,
     CLAY_TINT_OCCLUDER, CLAY_TINT_PIXEL, CLAY_TINT_POLY, CLAY_TINT_TRANSPARENT, CLAY_TINT_VOXEL,
@@ -462,6 +463,9 @@ fn hash_render_settings(scene: &SceneState) -> u64 {
         p.fog_density,
         p.fog_start,
         p.fog_height_falloff,
+        p.ssao_radius,
+        p.ssao_intensity,
+        p.ssao_bias,
     ] {
         h = fnv1a_f32(h, v);
     }
@@ -469,6 +473,7 @@ fn hash_render_settings(scene: &SceneState) -> u64 {
     h = fnv1a_step(h, u8::from(p.allow_post_process_in_npr));
     h = fnv1a_step(h, u8::from(p.aces_enabled));
     h = fnv1a_step(h, u8::from(p.fog_enabled));
+    h = fnv1a_step(h, u8::from(p.ssao_enabled));
     let s = &scene.sumie;
     for v in [
         s.outline_width,
@@ -603,6 +608,7 @@ pub struct ViewportRenderer {
     grid_pass: GridPass,
     shadow_pass: ShadowPass,
     mesh_pass: MeshPass,
+    ssao_pass: SsaoPass,
     post_process_pass: PostProcessPass,
     overlay_pass: OverlayPass,
     pixel_pass: PixelPass,
@@ -685,8 +691,14 @@ impl ViewportRenderer {
             sample_count,
             &opaque_copy_view,
         );
-        let post_process_pass =
-            PostProcessPass::new(device, VIEWPORT_FORMAT, safe_size, &hdr_color_view);
+        let ssao_pass = SsaoPass::new(device, safe_size, mesh_pass.model_bgl());
+        let post_process_pass = PostProcessPass::new(
+            device,
+            VIEWPORT_FORMAT,
+            safe_size,
+            &hdr_color_view,
+            ssao_pass.output_view(),
+        );
         let overlay_pass = OverlayPass::new(device, VIEWPORT_FORMAT);
         let pixel_pass = PixelPass::new(device, VIEWPORT_FORMAT);
         Self {
@@ -706,6 +718,7 @@ impl ViewportRenderer {
             grid_pass,
             shadow_pass,
             mesh_pass,
+            ssao_pass,
             post_process_pass,
             overlay_pass,
             pixel_pass,
@@ -787,6 +800,11 @@ impl ViewportRenderer {
     /// Number of `2048×2048` directional shadow depth passes actually executed (`A3` telemetry/tests).
     pub fn shadow_map_render_count(&self) -> u64 {
         self.mesh_pass.shadow_map_render_count()
+    }
+
+    /// Number of real-time SSAO executions (0 when disabled or bypassed in Draft / Clay modes, `C1c`).
+    pub fn ssao_render_count(&self) -> u64 {
+        self.ssao_pass.render_count()
     }
 
     /// Number of full viewport render executions (excluding skipped cached frames) (`A3` telemetry/tests).
@@ -940,6 +958,8 @@ impl ViewportRenderer {
             normalized,
             &self.opaque_copy_view,
         );
+        self.ssao_pass
+            .rebind_model_bgl(device, self.mesh_pass.model_bgl());
         self.last_uploaded_revision = u64::MAX;
         self.last_uploaded_geometry_gen = u64::MAX;
         self.last_uploaded_transform_gen = u64::MAX;
@@ -981,8 +1001,13 @@ impl ViewportRenderer {
         self.depth_view = dview;
         self.mesh_pass
             .rebind_opaque_copy(device, &self.opaque_copy_view);
-        self.post_process_pass
-            .resize(device, next, &self.hdr_color_view);
+        self.ssao_pass.resize(device, next);
+        self.post_process_pass.resize(
+            device,
+            next,
+            &self.hdr_color_view,
+            self.ssao_pass.output_view(),
+        );
         self.last_rendered_frame_key.set(None);
         true
     }
@@ -3204,6 +3229,38 @@ impl ViewportRenderer {
                 );
             }
 
+            // Pass 1.5: Real-Time SSAO (depth+view-normal prepass -> 32-tap hemisphere kernel ->
+            // separable bilateral blur). Automatically disabled in Draft mode, Structural Clay mode,
+            // and bypassed NPR/analysis shading modes (`C1c`).
+            let composite_shading_mode = if structural_clay_only {
+                ViewportShadingMode::Pbr
+            } else {
+                scene.shading_mode
+            };
+            let post_process_bypassed = match composite_shading_mode {
+                ViewportShadingMode::Pbr => false,
+                ViewportShadingMode::NprSumie => !scene.post_process.allow_post_process_in_npr,
+                ViewportShadingMode::SilhouetteCheck | ViewportShadingMode::LuminanceValueCheck => {
+                    true
+                }
+            };
+            let run_ssao = !draft_mode
+                && !structural_clay_only
+                && !post_process_bypassed
+                && scene.post_process.ssao_enabled
+                && scene.post_process.ssao_intensity.is_finite()
+                && scene.post_process.ssao_intensity > 0.0;
+            if run_ssao {
+                self.ssao_pass.execute(
+                    queue,
+                    encoder,
+                    camera_3d,
+                    &scene.post_process,
+                    &self.mesh_pass,
+                    culling.as_ref(),
+                );
+            }
+
             // Pass 2: Main 3D HDR Opaque Pass (or Structural Clay Pass when `structural_clay_only == true`)
             let (hdr_target, resolve_target) =
                 if let Some(msaa_view) = self.msaa_hdr_color_view.as_ref() {
@@ -3317,25 +3374,22 @@ impl ViewportRenderer {
                 );
             }
 
-            // Pass 3 & 4: Dual-Kawase Bloom (bypassed in Draft & Structural Clay mode) + HDR -> LDR Composite
+            // Pass 3 & 4: Dual-Kawase Bloom (bypassed in Draft & Structural Clay mode) + HDR/SSAO -> LDR Composite
             let effective_pp = if draft_mode || structural_clay_only {
                 let mut pp = scene.post_process;
                 pp.bloom_enabled = false;
                 pp.bloom_intensity = 0.0;
+                pp.ssao_enabled = false;
                 pp
             } else {
                 scene.post_process
-            };
-            let composite_shading_mode = if structural_clay_only {
-                ViewportShadingMode::Pbr
-            } else {
-                scene.shading_mode
             };
             self.post_process_pass.execute(
                 queue,
                 encoder,
                 &effective_pp,
                 composite_shading_mode,
+                run_ssao,
                 &self.color_view,
             );
 

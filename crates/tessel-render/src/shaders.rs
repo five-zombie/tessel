@@ -22,6 +22,7 @@ const OUTLINE_HULL_BODY_WGSL: &str = include_str!("../../../assets/shaders/outli
 const SHADOW_DEPTH_BODY_WGSL: &str = include_str!("../../../assets/shaders/shadow_depth.wgsl");
 const STRUCTURAL_CLAY_BODY_WGSL: &str =
     include_str!("../../../assets/shaders/structural_clay.wgsl");
+const SSAO_GBUFFER_BODY_WGSL: &str = include_str!("../../../assets/shaders/ssao_gbuffer.wgsl");
 const GROUND_SHADOW_BODY_WGSL: &str = include_str!("../../../assets/shaders/ground_shadow.wgsl");
 const GRID_BODY_WGSL: &str = include_str!("../../../assets/shaders/grid.wgsl");
 const OVERLAY_BODY_WGSL: &str = include_str!("../../../assets/shaders/overlay.wgsl");
@@ -93,6 +94,10 @@ pub(crate) fn structural_clay_wgsl() -> String {
     ])
 }
 
+pub(crate) fn ssao_gbuffer_wgsl() -> String {
+    compose_wgsl(&[MODEL_TRANSFORM_WGSL, SSAO_GBUFFER_BODY_WGSL])
+}
+
 pub(crate) fn ground_shadow_wgsl() -> String {
     compose_wgsl(&[CAMERA_UNIFORM_WGSL, GROUND_SHADOW_BODY_WGSL])
 }
@@ -115,6 +120,8 @@ mod tests {
     const BLOOM_UPSAMPLE_WGSL: &str = include_str!("../../../assets/shaders/bloom_upsample.wgsl");
     const PIXEL_2D_WGSL: &str = include_str!("../../../assets/shaders/pixel_2d.wgsl");
     const POST_COMPOSITE_WGSL: &str = include_str!("../../../assets/shaders/post_composite.wgsl");
+    const SSAO_WGSL: &str = include_str!("../../../assets/shaders/ssao.wgsl");
+    const SSAO_BLUR_WGSL: &str = include_str!("../../../assets/shaders/ssao_blur.wgsl");
 
     #[test]
     fn all_workspace_wgsl_shaders_parse_and_validate_headlessly_with_naga() {
@@ -124,6 +131,7 @@ mod tests {
             ("outline_hull.wgsl", outline_hull_wgsl()),
             ("shadow_depth.wgsl", shadow_depth_wgsl()),
             ("structural_clay.wgsl", structural_clay_wgsl()),
+            ("ssao_gbuffer.wgsl", ssao_gbuffer_wgsl()),
             ("ground_shadow.wgsl", ground_shadow_wgsl()),
             ("grid.wgsl", grid_wgsl()),
             ("overlay.wgsl", overlay_wgsl()),
@@ -132,6 +140,8 @@ mod tests {
             ("bloom_upsample.wgsl", BLOOM_UPSAMPLE_WGSL.to_string()),
             ("pixel_2d.wgsl", PIXEL_2D_WGSL.to_string()),
             ("post_composite.wgsl", POST_COMPOSITE_WGSL.to_string()),
+            ("ssao.wgsl", SSAO_WGSL.to_string()),
+            ("ssao_blur.wgsl", SSAO_BLUR_WGSL.to_string()),
         ];
 
         let mut validator = naga::valid::Validator::new(

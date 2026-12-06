@@ -95,8 +95,17 @@ fn default_fog_start() -> f32 {
 fn default_fog_height_falloff() -> f32 {
     0.25
 }
+fn default_ssao_radius() -> f32 {
+    0.5
+}
+fn default_ssao_intensity() -> f32 {
+    1.0
+}
+fn default_ssao_bias() -> f32 {
+    0.025
+}
 
-/// Cinematic HDR post-processing & forward atmospheric fog settings (`H1`, extended in `S3`).
+/// Cinematic HDR post-processing, real-time SSAO (`C1c`), & forward atmospheric fog settings (`H1`, extended in `S3`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PostProcessSettings {
     #[serde(default)]
@@ -123,6 +132,14 @@ pub struct PostProcessSettings {
     pub fog_start: f32,
     #[serde(default = "default_fog_height_falloff")]
     pub fog_height_falloff: f32,
+    #[serde(default)]
+    pub ssao_enabled: bool,
+    #[serde(default = "default_ssao_radius")]
+    pub ssao_radius: f32,
+    #[serde(default = "default_ssao_intensity")]
+    pub ssao_intensity: f32,
+    #[serde(default = "default_ssao_bias")]
+    pub ssao_bias: f32,
 }
 
 impl Default for PostProcessSettings {
@@ -140,6 +157,10 @@ impl Default for PostProcessSettings {
             fog_density: default_fog_density(),
             fog_start: default_fog_start(),
             fog_height_falloff: default_fog_height_falloff(),
+            ssao_enabled: false,
+            ssao_radius: default_ssao_radius(),
+            ssao_intensity: default_ssao_intensity(),
+            ssao_bias: default_ssao_bias(),
         }
     }
 }
@@ -155,6 +176,9 @@ impl PostProcessSettings {
             || !self.fog_density.is_finite()
             || !self.fog_start.is_finite()
             || !self.fog_height_falloff.is_finite()
+            || !self.ssao_radius.is_finite()
+            || !self.ssao_intensity.is_finite()
+            || !self.ssao_bias.is_finite()
         {
             return Err(crate::error::CoreError::OutOfBounds);
         }
@@ -175,6 +199,10 @@ impl PostProcessSettings {
             fog_density: self.fog_density.clamp(0.0, 1.0),
             fog_start: self.fog_start.clamp(0.0, 5000.0),
             fog_height_falloff: self.fog_height_falloff.clamp(0.0, 5.0),
+            ssao_enabled: self.ssao_enabled,
+            ssao_radius: self.ssao_radius.clamp(0.05, 5.0),
+            ssao_intensity: self.ssao_intensity.clamp(0.0, 4.0),
+            ssao_bias: self.ssao_bias.clamp(0.0, 0.5),
         })
     }
 }

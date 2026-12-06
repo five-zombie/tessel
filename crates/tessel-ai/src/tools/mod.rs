@@ -790,6 +790,13 @@ mod tests {
             json!({"fog_color": [1.5, 0.0, 0.0]}),
             json!({"fog_density": 2.0}),
             json!({"bloom_enabled": "yes"}),
+            json!({"ssao_enabled": "on"}),
+            json!({"ssao_radius": 0.01}),
+            json!({"ssao_radius": 9.0}),
+            json!({"ssao_intensity": -0.5}),
+            json!({"ssao_intensity": 5.0}),
+            json!({"ssao_bias": -0.1}),
+            json!({"ssao_bias": 1.0}),
         ] {
             assert!(
                 matches!(
@@ -809,6 +816,10 @@ mod tests {
         let pp_res = execute_tool_call(
             "scene_set_post_process",
             &json!({
+                "ssao_enabled": true,
+                "ssao_radius": 0.85,
+                "ssao_intensity": 1.5,
+                "ssao_bias": 0.03,
                 "bloom_enabled": true,
                 "bloom_threshold": 0.9,
                 "bloom_intensity": 0.8,
@@ -827,11 +838,16 @@ mod tests {
         .expect("scene_set_post_process");
         assert_eq!(pp_res["ok"], json!(true));
         let summary = crate::translator::scene_summary_json(&scene);
+        assert_eq!(summary["post_process"]["ssao_enabled"], json!(true));
+        assert!((summary["post_process"]["ssao_radius"].as_f64().unwrap() - 0.85).abs() < 1e-4);
+        assert!((summary["post_process"]["ssao_intensity"].as_f64().unwrap() - 1.5).abs() < 1e-4);
+        assert!((summary["post_process"]["ssao_bias"].as_f64().unwrap() - 0.03).abs() < 1e-4);
         assert_eq!(summary["post_process"]["bloom_enabled"], json!(true));
         assert_eq!(summary["post_process"]["fog_enabled"], json!(true));
         assert!((summary["post_process"]["exposure"].as_f64().unwrap() - 1.2).abs() < 1e-4);
 
         history.undo(&mut scene).expect("undo post_process");
+        assert!(!scene.post_process.ssao_enabled);
         assert!(!scene.post_process.bloom_enabled);
         assert!(!scene.post_process.fog_enabled);
 
@@ -1635,6 +1651,10 @@ mod tests {
             serde_json::from_str(r#"{"bloom_enabled":true}"#).unwrap();
         assert!((legacy_pp.bloom_radius - 1.0).abs() < 1e-6);
         assert!(!legacy_pp.allow_post_process_in_npr);
+        assert!(!legacy_pp.ssao_enabled);
+        assert!((legacy_pp.ssao_radius - 0.5).abs() < 1e-6);
+        assert!((legacy_pp.ssao_intensity - 1.0).abs() < 1e-6);
+        assert!((legacy_pp.ssao_bias - 0.025).abs() < 1e-6);
         let legacy_sumie: tessel_core::SumieSettings =
             serde_json::from_str(r#"{"outline_width":0.02}"#).unwrap();
         assert_eq!(legacy_sumie.band_thresholds, [0.22, 0.58]);

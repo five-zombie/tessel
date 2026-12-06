@@ -2140,6 +2140,126 @@ impl MeshPass {
         queue.write_buffer(&self.scene_lights_buffer, 0, bytemuck::bytes_of(&uniform));
     }
 
+    /// Exposes the shared GPU `ModelMatrix` storage bind-group layout for prepass pipelines (`C1c`).
+    pub(crate) fn model_bgl(&self) -> &wgpu::BindGroupLayout {
+        self.transform_pool.model_bgl()
+    }
+
+    /// Draws all opaque 3D geometry (excluding glass & alpha-blend draws) using compact 24-byte
+    /// `StructuralVertex` buffers into a caller-supplied prepass pipeline (used by `SsaoPass`, `C1c`).
+    pub fn draw_opaque_structural_prepass<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        pipeline_culled: &'a wgpu::RenderPipeline,
+        pipeline_double_sided: &'a wgpu::RenderPipeline,
+        prepass_bg: &'a wgpu::BindGroup,
+        culling: Option<&CullingFrameResult>,
+    ) {
+        pass.set_pipeline(pipeline_culled);
+        pass.set_bind_group(0, prepass_bg, &[]);
+        pass.set_bind_group(1, self.transform_pool.model_bind_group(), &[]);
+        pass.set_vertex_buffer(1, self.transform_pool.instance_buffer().slice(..));
+
+        for (key, arena) in self.group_arenas.iter() {
+            if !culling_allows_visible(culling, key) {
+                continue;
+            }
+            let Some((svb, ib)) = arena.structural_buffers() else {
+                continue;
+            };
+            let mut bound_arena = false;
+            for d in arena.sub_draws() {
+                if d.double_sided || d.index_count == 0 || d.instance_count == 0 {
+                    continue;
+                }
+                if !bound_arena {
+                    pass.set_vertex_buffer(0, svb.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    bound_arena = true;
+                }
+                pass.draw_indexed(
+                    d.index_start..(d.index_start + d.index_count),
+                    0,
+                    d.instance_start..(d.instance_start + d.instance_count),
+                );
+            }
+        }
+        for draw in &self.textured_draws {
+            if draw.is_glass
+                || draw.alpha_blend
+                || draw.double_sided
+                || draw.instance_count == 0
+                || !culling_allows_visible(culling, &draw.arena_key)
+            {
+                continue;
+            }
+            pass.set_vertex_buffer(0, draw.structural_vb.slice(..));
+            pass.set_index_buffer(draw.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(
+                0..draw.index_count,
+                0,
+                draw.instance_start..(draw.instance_start + draw.instance_count),
+            );
+        }
+
+        let mut bound_ds = false;
+        for (key, arena) in self.group_arenas.iter() {
+            if !culling_allows_visible(culling, key) {
+                continue;
+            }
+            let Some((svb, ib)) = arena.structural_buffers() else {
+                continue;
+            };
+            let mut bound_arena = false;
+            for d in arena.sub_draws() {
+                if !d.double_sided || d.index_count == 0 || d.instance_count == 0 {
+                    continue;
+                }
+                if !bound_ds {
+                    pass.set_pipeline(pipeline_double_sided);
+                    pass.set_bind_group(0, prepass_bg, &[]);
+                    pass.set_bind_group(1, self.transform_pool.model_bind_group(), &[]);
+                    pass.set_vertex_buffer(1, self.transform_pool.instance_buffer().slice(..));
+                    bound_ds = true;
+                }
+                if !bound_arena {
+                    pass.set_vertex_buffer(0, svb.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    bound_arena = true;
+                }
+                pass.draw_indexed(
+                    d.index_start..(d.index_start + d.index_count),
+                    0,
+                    d.instance_start..(d.instance_start + d.instance_count),
+                );
+            }
+        }
+        for draw in &self.textured_draws {
+            if draw.is_glass
+                || draw.alpha_blend
+                || !draw.double_sided
+                || draw.instance_count == 0
+                || !culling_allows_visible(culling, &draw.arena_key)
+            {
+                continue;
+            }
+            if !bound_ds {
+                pass.set_pipeline(pipeline_double_sided);
+                pass.set_bind_group(0, prepass_bg, &[]);
+                pass.set_bind_group(1, self.transform_pool.model_bind_group(), &[]);
+                pass.set_vertex_buffer(1, self.transform_pool.instance_buffer().slice(..));
+                bound_ds = true;
+            }
+            pass.set_vertex_buffer(0, draw.structural_vb.slice(..));
+            pass.set_index_buffer(draw.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(
+                0..draw.index_count,
+                0,
+                draw.instance_start..(draw.instance_start + draw.instance_count),
+            );
+        }
+    }
+
     /// Pass 2 (`.tesselstudio` Structural Clay Mode, `A6`): draws all geometry using the lightweight
     /// zero-texture `structural_clay.wgsl` pipeline and 24-byte `StructuralVertex` buffers.
     pub fn draw_structural_clay<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {

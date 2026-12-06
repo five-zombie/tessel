@@ -11,18 +11,21 @@ const BLOOM_UPSAMPLE_WGSL: &str = include_str!("../../../assets/shaders/bloom_up
 const BLOOM_MIP_COUNT: usize = 5;
 const BLOOM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
-/// GPU uniform for Pass 4 HDR composite (16 bytes).
+/// GPU uniform for Pass 4 HDR composite (32 bytes).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct PostProcessUniform {
     /// `[exposure, bloom_intensity, aces_enabled, bypass_flag]`
     pub tone: [f32; 4],
+    /// `[ssao_active (1.0/0.0), 0.0, 0.0, 0.0]`
+    pub ssao: [f32; 4],
 }
 
 impl Default for PostProcessUniform {
     fn default() -> Self {
         Self {
             tone: [1.0, 0.0, 1.0, 0.0],
+            ssao: [0.0, 0.0, 0.0, 0.0],
         }
     }
 }
@@ -64,6 +67,7 @@ impl PostProcessPass {
         output_format: wgpu::TextureFormat,
         hdr_size: (u32, u32),
         hdr_view: &wgpu::TextureView,
+        ssao_view: &wgpu::TextureView,
     ) -> Self {
         let safe_size = (hdr_size.0.max(1), hdr_size.1.max(1));
 
@@ -238,6 +242,16 @@ impl PostProcessPass {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -303,6 +317,7 @@ impl PostProcessPass {
             &downsample_uniforms,
             &upsample_uniforms,
             hdr_view,
+            ssao_view,
             &bloom_mips,
             &linear_sampler,
         );
@@ -325,12 +340,13 @@ impl PostProcessPass {
         }
     }
 
-    /// Reallocates the 5-level Dual-Kawase bloom mip chain and rebinds HDR/composite passes on resize.
+    /// Reallocates the 5-level Dual-Kawase bloom mip chain and rebinds HDR/SSAO/composite passes on resize.
     pub fn resize(
         &mut self,
         device: &wgpu::Device,
         hdr_size: (u32, u32),
         hdr_view: &wgpu::TextureView,
+        ssao_view: &wgpu::TextureView,
     ) {
         let safe_size = (hdr_size.0.max(1), hdr_size.1.max(1));
         self.hdr_size = safe_size;
@@ -343,6 +359,7 @@ impl PostProcessPass {
             &self.downsample_uniforms,
             &self.upsample_uniforms,
             hdr_view,
+            ssao_view,
             &self.bloom_mips,
             &self.linear_sampler,
         );
@@ -351,13 +368,14 @@ impl PostProcessPass {
         self.composite_bg = comp_bg;
     }
 
-    /// Executes Pass 3 (Dual-Kawase Bloom when active in PBR or opt-in NPR mode) and Pass 4 (HDR -> LDR Composite).
+    /// Executes Pass 3 (Dual-Kawase Bloom when active in PBR or opt-in NPR mode) and Pass 4 (HDR + SSAO -> LDR Composite).
     pub fn execute(
         &self,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         settings: &PostProcessSettings,
         shading_mode: ViewportShadingMode,
+        ssao_active: bool,
         output_view: &wgpu::TextureView,
     ) {
         let bypass = match shading_mode {
@@ -448,7 +466,7 @@ impl PostProcessPass {
             }
         }
 
-        // Pass 4: Final HDR + Bloom -> Exposure + ACES -> LDR output_view
+        // Pass 4: Final HDR + SSAO + Bloom -> Exposure + ACES -> LDR output_view
         let exposure = finite_or(settings.exposure, 1.0).clamp(0.05, 8.0);
         let uniform = PostProcessUniform {
             tone: [
@@ -456,6 +474,12 @@ impl PostProcessPass {
                 bloom_intensity,
                 if settings.aces_enabled { 1.0 } else { 0.0 },
                 if bypass { 1.0 } else { 0.0 },
+            ],
+            ssao: [
+                if !bypass && ssao_active { 1.0 } else { 0.0 },
+                0.0,
+                0.0,
+                0.0,
             ],
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniform));
@@ -519,6 +543,7 @@ fn build_post_bind_groups(
     downsample_uniforms: &[wgpu::Buffer],
     upsample_uniforms: &[wgpu::Buffer],
     hdr_view: &wgpu::TextureView,
+    ssao_view: &wgpu::TextureView,
     bloom_mips: &[BloomMip],
     sampler: &wgpu::Sampler,
 ) -> (Vec<wgpu::BindGroup>, Vec<wgpu::BindGroup>, wgpu::BindGroup) {
@@ -593,6 +618,10 @@ fn build_post_bind_groups(
             wgpu::BindGroupEntry {
                 binding: 3,
                 resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(ssao_view),
             },
         ],
     });

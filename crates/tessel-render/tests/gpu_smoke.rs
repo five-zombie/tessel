@@ -3506,3 +3506,209 @@ fn smoke_mf5c_view_renderer_renders_poly_voxel_pixel_and_capsule_overlay() {
         "unexpected wgpu validation error on MF5c View Renderer smoke test: {validation_err:?}"
     );
 }
+
+#[test]
+fn smoke_c1c_realtime_ssao_contact_shadows_draft_bypass_and_msaa_parity() {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 96, 96);
+    let mut scene = SceneState::new();
+    let mut history = tessel_core::HistoryStack::new();
+    history
+        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::LowPoly))
+        .unwrap();
+
+    // Neutral light-gray matte material so contact darkening is unambiguous.
+    let wall_idx = PaletteIndex::new(10).unwrap();
+    scene.palette.set(
+        wall_idx,
+        tessel_core::PaletteEntry::matte("CornerStone", tessel_core::Rgba8::rgb(210, 210, 210)),
+    );
+
+    // Build a concave 3-way corner: floor + back wall + left wall meeting near origin.
+    let add_slab = |sc: &mut SceneState,
+                    hist: &mut tessel_core::HistoryStack,
+                    name: &str,
+                    pos: Vec3,
+                    scale: Vec3| {
+        hist.execute(
+            sc,
+            tessel_core::Command::CreatePrimitiveMesh {
+                name: name.into(),
+                kind: tessel_core::PrimitiveKind::Cube,
+                size: 1.0,
+                material: wall_idx,
+            },
+        )
+        .unwrap();
+        let id = sc.selected_node.unwrap();
+        hist.execute(
+            sc,
+            tessel_core::Command::SetNodeTransform {
+                node_id: id,
+                transform: tessel_core::Transform {
+                    translation: pos,
+                    rotation: glam::Quat::IDENTITY,
+                    scale,
+                },
+            },
+        )
+        .unwrap();
+    };
+    add_slab(
+        &mut scene,
+        &mut history,
+        "Floor",
+        Vec3::new(0.0, -0.2, 0.0),
+        Vec3::new(3.0, 0.2, 3.0),
+    );
+    add_slab(
+        &mut scene,
+        &mut history,
+        "BackWall",
+        Vec3::new(0.0, 0.0, -0.6),
+        Vec3::new(3.0, 2.2, 0.2),
+    );
+    add_slab(
+        &mut scene,
+        &mut history,
+        "SideWall",
+        Vec3::new(-0.6, 0.0, 0.0),
+        Vec3::new(0.2, 2.2, 3.0),
+    );
+
+    // Disable directional shadows and ground shadow so only SSAO can darken the concave corner.
+    scene.environment.show_grid = false;
+    scene.environment.show_ground_shadow = false;
+    scene.environment.background_color = [0.15, 0.25, 0.4];
+    scene.lighting.shadow_strength = 0.0;
+    scene.lighting.ambient_intensity = 0.55;
+    scene.lighting.key_intensity = 0.9;
+    scene.light_azimuth = 0.65;
+    scene.light_elevation = 0.75;
+    scene.mark_modified();
+
+    let mut cam = OrbitCamera::new();
+    cam.target = Vec3::new(-0.35, 0.22, -0.35);
+    cam.distance = 2.2;
+    cam.yaw = 0.78;
+    cam.pitch = 0.42;
+    let cam_2d = PixelCamera2D::new();
+
+    let render_capture = |vp: &mut ViewportRenderer,
+                          sc: &SceneState,
+                          cam_ref: &OrbitCamera,
+                          draft_mode: bool|
+     -> Vec<u8> {
+        vp.sync_scene_with_draft(&device, &queue, sc, None, None, draft_mode);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("tessel-smoke-c1c-ssao"),
+        });
+        vp.render_with_options(
+            &queue,
+            &mut enc,
+            sc,
+            cam_ref,
+            &cam_2d,
+            1.0,
+            tessel_render::ViewportRenderOptions {
+                render_preview: true,
+                draft_mode,
+            },
+            sc.light_azimuth,
+            sc.light_elevation,
+        );
+        queue.submit(Some(enc.finish()));
+        vp.capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+            .expect("C1c SSAO readback must succeed")
+            .2
+    };
+
+    // 1. Baseline: SSAO OFF (default).
+    let off_rgba = render_capture(&mut viewport, &scene, &cam, false);
+    assert_eq!(
+        viewport.ssao_render_count(),
+        0,
+        "SSAO pass must not execute when ssao_enabled is false"
+    );
+
+    // 2. Enable SSAO via Command Bus: concave corner must be measurably darker.
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetPostProcess(tessel_core::PostProcessSettings {
+                ssao_enabled: true,
+                ssao_radius: 0.9,
+                ssao_intensity: 2.0,
+                ssao_bias: 0.02,
+                ..tessel_core::PostProcessSettings::default()
+            }),
+        )
+        .unwrap();
+    let on_rgba = render_capture(&mut viewport, &scene, &cam, false);
+    assert_eq!(
+        viewport.ssao_render_count(),
+        1,
+        "SSAO pass must execute once when ssao_enabled is true and draft_mode is false"
+    );
+
+    let mean_luma = |rgba: &[u8]| -> f64 {
+        let mut sum = 0.0f64;
+        let mut count = 0usize;
+        for y in 24..72 {
+            for x in 24..72 {
+                let off = (y * 96 + x) * 4;
+                sum += 0.299 * f64::from(rgba[off])
+                    + 0.587 * f64::from(rgba[off + 1])
+                    + 0.114 * f64::from(rgba[off + 2]);
+                count += 1;
+            }
+        }
+        sum / (count as f64)
+    };
+    let luma_off = mean_luma(&off_rgba);
+    let luma_on = mean_luma(&on_rgba);
+    assert!(
+        luma_on + 3.0 < luma_off,
+        "SSAO must darken concave floor/wall contact region (off={luma_off:.2}, on={luma_on:.2})"
+    );
+
+    // 3. Draft mode bypass: even with ssao_enabled=true, SSAO must NOT run when draft_mode=true.
+    let count_before_draft = viewport.ssao_render_count();
+    let draft_rgba = render_capture(&mut viewport, &scene, &cam, true);
+    assert_eq!(
+        viewport.ssao_render_count(),
+        count_before_draft,
+        "draft_mode=true must bypass SSAO execution completely"
+    );
+    let luma_draft = mean_luma(&draft_rgba);
+    assert!(
+        (luma_draft - luma_off).abs() < 2.0,
+        "draft_mode=true must match SSAO-off luminance (off={luma_off:.2}, draft={luma_draft:.2})"
+    );
+
+    // 4. Resize + 4x MSAA + Orthographic camera parity (zero validation errors).
+    assert!(viewport.resize(&device, 128, 96));
+    scene.npr_look.msaa_samples = 4;
+    scene.mark_modified();
+    let mut ortho_cam = cam;
+    ortho_cam.orthographic = true;
+    let ortho_rgba = render_capture(&mut viewport, &scene, &ortho_cam, false);
+    assert_eq!(ortho_rgba.len(), 128 * 96 * 4);
+    assert_eq!(
+        viewport.ssao_render_count(),
+        count_before_draft + 1,
+        "SSAO must execute cleanly under 4x MSAA + resize + orthographic projection"
+    );
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on C1c SSAO smoke test: {validation_err:?}"
+    );
+}

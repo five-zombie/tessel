@@ -667,6 +667,10 @@ fn h1_post_process_and_material_contracts_validate_sync_and_undo() {
         fog_density: 0.05,
         fog_start: 4.0,
         fog_height_falloff: 0.4,
+        ssao_enabled: true,
+        ssao_radius: 0.8,
+        ssao_intensity: 1.6,
+        ssao_bias: 0.03,
     };
     history
         .execute(&mut scene, Command::SetPostProcess(custom_pp))
@@ -677,6 +681,48 @@ fn h1_post_process_and_material_contracts_validate_sync_and_undo() {
     history.undo(&mut scene).unwrap();
     assert_eq!(scene.post_process, crate::PostProcessSettings::default());
     assert_eq!(scene.npr_look.bloom_strength, 0.0);
+
+    // C1c: SSAO finite checks, clamping bounds, serde default backward-compatibility, and undo/redo.
+    for bad_ssao in [
+        crate::PostProcessSettings {
+            ssao_radius: f32::NAN,
+            ..Default::default()
+        },
+        crate::PostProcessSettings {
+            ssao_intensity: f32::INFINITY,
+            ..Default::default()
+        },
+        crate::PostProcessSettings {
+            ssao_bias: f32::NEG_INFINITY,
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(
+            history.execute(&mut scene, Command::SetPostProcess(bad_ssao)),
+            Err(CoreError::OutOfBounds)
+        );
+    }
+    let clamped_ssao = crate::PostProcessSettings {
+        ssao_enabled: true,
+        ssao_radius: 99.0,
+        ssao_intensity: -2.0,
+        ssao_bias: 5.0,
+        ..Default::default()
+    };
+    let g_before = scene.render_settings_gen();
+    history
+        .execute(&mut scene, Command::SetPostProcess(clamped_ssao))
+        .unwrap();
+    assert!(scene.render_settings_gen() > g_before);
+    assert!(scene.post_process.ssao_enabled);
+    assert!((scene.post_process.ssao_radius - 5.0).abs() < 1e-6);
+    assert!((scene.post_process.ssao_intensity - 0.0).abs() < 1e-6);
+    assert!((scene.post_process.ssao_bias - 0.5).abs() < 1e-6);
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.post_process, crate::PostProcessSettings::default());
+    history.redo(&mut scene).unwrap();
+    assert!(scene.post_process.ssao_enabled);
+    history.undo(&mut scene).unwrap();
 
     // Legacy SetNprLookParams stays synced with post_process bloom fields.
     history

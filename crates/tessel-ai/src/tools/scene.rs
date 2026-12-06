@@ -579,15 +579,19 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "scene_set_post_process",
-            "description": "Configure Cinematic HDR post-processing (Dual-Kawase Bloom, Bloom Radius, Exposure, ACES Filmic tone mapping, optional NPR opt-in) and Forward Distance/Height Atmospheric Fog (undoable).",
+            "description": "Configure Cinematic HDR post-processing (Real-Time SSAO, Dual-Kawase Bloom, Bloom Radius, Exposure, ACES Filmic tone mapping, optional NPR opt-in) and Forward Distance/Height Atmospheric Fog (undoable).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "ssao_enabled": { "type": "boolean", "description": "Enable real-time Screen-Space Ambient Occlusion (automatically bypassed in Draft and Structural Clay modes)" },
+                    "ssao_radius": { "type": "number", "minimum": 0.05, "maximum": 5.0 },
+                    "ssao_intensity": { "type": "number", "minimum": 0.0, "maximum": 4.0 },
+                    "ssao_bias": { "type": "number", "minimum": 0.0, "maximum": 0.5 },
                     "bloom_enabled": { "type": "boolean" },
                     "bloom_threshold": { "type": "number", "minimum": 0.0, "maximum": 10.0 },
                     "bloom_intensity": { "type": "number", "minimum": 0.0, "maximum": 4.0 },
                     "bloom_radius": { "type": "number", "minimum": 0.25, "maximum": 4.0 },
-                    "allow_post_process_in_npr": { "type": "boolean", "description": "When true, applies Bloom/Exposure/ACES in NPR Sumi-e mode instead of bypassing (default false)" },
+                    "allow_post_process_in_npr": { "type": "boolean", "description": "When true, applies SSAO/Bloom/Exposure/ACES in NPR Sumi-e mode instead of bypassing (default false)" },
                     "exposure": { "type": "number", "minimum": 0.05, "maximum": 8.0 },
                     "aces_enabled": { "type": "boolean" },
                     "fog_enabled": { "type": "boolean" },

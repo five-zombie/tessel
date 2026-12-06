@@ -1,6 +1,8 @@
 struct PostProcessUniform {
     /// `[exposure, bloom_intensity, aces_enabled (1.0/0.0), bypass_flag (1.0/0.0)]`
     tone: vec4<f32>,
+    /// `[ssao_active (1.0/0.0), 0.0, 0.0, 0.0]`
+    ssao: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -14,6 +16,9 @@ var bloom_tex: texture_2d<f32>;
 
 @group(0) @binding(3)
 var linear_sampler: sampler;
+
+@group(0) @binding(4)
+var ssao_tex: texture_2d<f32>;
 
 struct VertexOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -41,15 +46,21 @@ fn aces_film(x: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    let hdr_rgba = textureSample(hdr_tex, linear_sampler, in.uv);
+    let hdr_rgba = textureSampleLevel(hdr_tex, linear_sampler, in.uv, 0.0);
     if (params.tone.w > 0.5) {
-        // Bypass Exposure, Bloom, and ACES for NPR Sumi-e & analysis modes to preserve pure ink/paper.
+        // Bypass SSAO, Exposure, Bloom, and ACES for NPR Sumi-e & analysis modes to preserve pure ink/paper.
         return vec4<f32>(clamp(hdr_rgba.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), hdr_rgba.a);
     }
 
     var color = max(hdr_rgba.rgb, vec3<f32>(0.0));
+    if (params.ssao.x > 0.5) {
+        let ao = clamp(textureSampleLevel(ssao_tex, linear_sampler, in.uv, 0.0).r, 0.0, 1.0);
+        let lum = max(color.r, max(color.g, color.b));
+        let emissive_keep = smoothstep(1.0, 2.5, lum);
+        color = color * mix(ao, 1.0, emissive_keep);
+    }
     if (params.tone.y > 0.0) {
-        let bloom_rgb = textureSample(bloom_tex, linear_sampler, in.uv).rgb;
+        let bloom_rgb = textureSampleLevel(bloom_tex, linear_sampler, in.uv, 0.0).rgb;
         color = color + max(bloom_rgb, vec3<f32>(0.0)) * params.tone.y;
     }
     color = color * params.tone.x;

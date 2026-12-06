@@ -2003,6 +2003,18 @@ pub(super) fn execute(
         }
         "scene_set_post_process" => {
             let mut settings = scene.post_process;
+            if let Some(v) = parse_opt_bool_opt(args, "ssao_enabled")? {
+                settings.ssao_enabled = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "ssao_radius", 0.05, 5.0)? {
+                settings.ssao_radius = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "ssao_intensity", 0.0, 4.0)? {
+                settings.ssao_intensity = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "ssao_bias", 0.0, 0.5)? {
+                settings.ssao_bias = v;
+            }
             if let Some(v) = parse_opt_bool_opt(args, "bloom_enabled")? {
                 settings.bloom_enabled = v;
             }

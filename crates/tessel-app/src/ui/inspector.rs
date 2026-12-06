@@ -4386,9 +4386,9 @@ fn show_post_process_section(
         let note = if scene.shading_mode == ViewportShadingMode::NprSumie
             && scene.post_process.allow_post_process_in_npr
         {
-            "Bloom, Exposure & ACES active in Sumi-e (opt-in enabled)."
+            "SSAO, Bloom, Exposure & ACES active in Sumi-e (opt-in enabled)."
         } else {
-            "Bloom, Exposure & ACES are bypassed in NPR / analysis modes; Fog applies to PBR & Sumi-e."
+            "SSAO, Bloom, Exposure & ACES are bypassed in NPR / analysis modes; Fog applies to PBR & Sumi-e."
         };
         ui.label(
             RichText::new(note)
@@ -4429,6 +4429,13 @@ fn show_post_process_section(
         track(
             ui.add(egui::Slider::new(&mut pp.fog_height_falloff, 0.0..=5.0).text("Height Falloff")),
         );
+    }
+
+    track(ui.checkbox(&mut pp.ssao_enabled, "Screen-Space AO (SSAO)"));
+    if pp.ssao_enabled {
+        track(ui.add(egui::Slider::new(&mut pp.ssao_radius, 0.05..=5.0).text("Radius (m)")));
+        track(ui.add(egui::Slider::new(&mut pp.ssao_intensity, 0.0..=4.0).text("Intensity")));
+        track(ui.add(egui::Slider::new(&mut pp.ssao_bias, 0.0..=0.5).text("Bias")));
     }
 
     track(ui.checkbox(&mut pp.bloom_enabled, "Bloom"));
@@ -5120,7 +5127,7 @@ mod tests {
     }
 
     fn click_at(ctx: &egui::Context, pos: egui::Pos2, mut draw: impl FnMut(&egui::Context)) {
-        let screen_h = pos.y.max(720.0) + 200.0;
+        let screen_h = (pos.y + 400.0).max(1600.0);
         let press = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -6348,7 +6355,19 @@ mod tests {
         let out_aces = ctx.run(base_input.clone(), |c| {
             draw_inspector(c, &mut scene, &mut history);
         });
-        let reset_pos = find_label_center(&out_aces.shapes, "Reset").unwrap();
+        let ssao_pos = find_label_center(&out_aces.shapes, "Screen-Space AO (SSAO)").unwrap();
+        click_at(&ctx, ssao_pos, |c| {
+            draw_inspector(c, &mut scene, &mut history);
+        });
+        assert!(scene.post_process.ssao_enabled);
+
+        let out_ssao = ctx.run(base_input.clone(), |c| {
+            draw_inspector(c, &mut scene, &mut history);
+        });
+        assert!(find_label_center(&out_ssao.shapes, "Radius (m)").is_some());
+        assert!(find_label_center(&out_ssao.shapes, "Bias").is_some());
+
+        let reset_pos = find_label_center(&out_ssao.shapes, "Reset").unwrap();
         click_at(&ctx, reset_pos, |c| {
             draw_inspector(c, &mut scene, &mut history);
         });
@@ -6356,6 +6375,7 @@ mod tests {
 
         // Undo Reset restores previous post-processing state.
         history.undo(&mut scene).unwrap();
+        assert!(scene.post_process.ssao_enabled);
         assert!(scene.post_process.bloom_enabled);
         assert!(scene.post_process.fog_enabled);
         assert!(!scene.post_process.aces_enabled);
@@ -6376,7 +6396,7 @@ mod tests {
         assert!(find_label_center(&out_voxel.shapes, "Post-Processing & Atmosphere").is_some());
         assert!(find_label_center(
             &out_voxel.shapes,
-            "Bloom, Exposure & ACES are bypassed in NPR / analysis modes; Fog applies to PBR & Sumi-e."
+            "SSAO, Bloom, Exposure & ACES are bypassed in NPR / analysis modes; Fog applies to PBR & Sumi-e."
         )
         .is_some());
 

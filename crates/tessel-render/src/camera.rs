@@ -388,7 +388,8 @@ impl OrbitCamera {
         }
     }
 
-    pub fn view_proj(&self, aspect: f32) -> Mat4 {
+    /// Computes separate right-handed `(view, projection)` matrices (`z in [0, 1]`).
+    pub fn view_and_projection(&self, aspect: f32) -> (Mat4, Mat4) {
         let safe_aspect = if aspect.is_finite() {
             aspect.clamp(0.01, 100.0)
         } else {
@@ -409,6 +410,11 @@ impl OrbitCamera {
         } else {
             Mat4::perspective_rh(safe_fov, safe_aspect, eff_near, eff_far)
         };
+        (view, proj)
+    }
+
+    pub fn view_proj(&self, aspect: f32) -> Mat4 {
+        let (view, proj) = self.view_and_projection(aspect);
         proj * view
     }
 
