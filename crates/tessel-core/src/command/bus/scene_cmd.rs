@@ -231,6 +231,11 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 || !entry.emissive.is_finite()
                 || !entry.transmission.is_finite()
                 || !entry.ior.is_finite()
+                || !entry.wrap_sss_strength.is_finite()
+                || entry.sss_tint.iter().any(|c| !c.is_finite())
+                || !entry.fresnel_fade_power.is_finite()
+                || !entry.dissolve_noise_scale.is_finite()
+                || !entry.dissolve_threshold.is_finite()
             {
                 return Err(CoreError::OutOfBounds);
             }
@@ -242,6 +247,15 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 emissive: entry.emissive.clamp(0.0, 20.0),
                 transmission: entry.transmission.clamp(0.0, 1.0),
                 ior: entry.ior.clamp(1.0, 2.5),
+                wrap_sss_strength: entry.wrap_sss_strength.clamp(0.0, 1.0),
+                sss_tint: [
+                    entry.sss_tint[0].clamp(0.0, 1.0),
+                    entry.sss_tint[1].clamp(0.0, 1.0),
+                    entry.sss_tint[2].clamp(0.0, 1.0),
+                ],
+                fresnel_fade_power: entry.fresnel_fade_power.clamp(0.0, 8.0),
+                dissolve_noise_scale: entry.dissolve_noise_scale.clamp(0.5, 64.0),
+                dissolve_threshold: entry.dissolve_threshold.clamp(0.0, 1.0),
             };
             let previous = scene.palette.set(*index, sanitized);
             UndoDelta::RestorePaletteEntry {

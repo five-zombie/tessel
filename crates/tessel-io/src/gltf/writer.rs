@@ -137,6 +137,37 @@ fn build_material_extensions(
     exts
 }
 
+/// Populates standard glTF 2.0 `extras` for C2b Wrap/SSS & Fresnel Dissolve metadata (`C2b`).
+fn append_c2b_material_extras(
+    extras: &mut serde_json::Map<String, Value>,
+    wrap_sss_strength: f32,
+    sss_tint: [f32; 3],
+    fresnel_fade_power: f32,
+    dissolve_noise_scale: f32,
+    dissolve_threshold: f32,
+) {
+    if wrap_sss_strength > 1e-4 {
+        extras.insert("tessel_wrap_sss_strength".into(), json!(wrap_sss_strength));
+        extras.insert("tessel_sss_tint".into(), json!(sss_tint));
+    }
+    if fresnel_fade_power > 1e-4 {
+        extras.insert(
+            "tessel_fresnel_fade_power".into(),
+            json!(fresnel_fade_power),
+        );
+    }
+    if dissolve_threshold > 1e-4 {
+        extras.insert(
+            "tessel_dissolve_noise_scale".into(),
+            json!(dissolve_noise_scale),
+        );
+        extras.insert(
+            "tessel_dissolve_threshold".into(),
+            json!(dissolve_threshold),
+        );
+    }
+}
+
 fn build_palette_group_material_json(
     name: String,
     tex_idx: usize,
@@ -179,6 +210,27 @@ fn build_palette_group_material_json(
     );
     if !exts.is_empty() {
         mat_json["extensions"] = Value::Object(exts);
+    }
+    // Safe standard glTF 2.0 alpha fallback for Fresnel fade / noise dissolve (`C2b`).
+    if group.fresnel_fade_power() > 1e-4 {
+        mat_json["alphaMode"] = json!("BLEND");
+    } else if group.dissolve_threshold() > 1e-4 {
+        mat_json["alphaMode"] = json!("MASK");
+        mat_json["alphaCutoff"] = json!(0.5);
+    }
+    if group.has_c2b_shading() {
+        let mut extras = serde_json::Map::new();
+        append_c2b_material_extras(
+            &mut extras,
+            group.wrap_sss_strength(),
+            group.sss_tint(),
+            group.fresnel_fade_power(),
+            group.dissolve_noise_scale(),
+            group.dissolve_threshold(),
+        );
+        if !extras.is_empty() {
+            mat_json["extras"] = Value::Object(extras);
+        }
     }
     mat_json
 }
@@ -2270,7 +2322,9 @@ fn export_glb_bytes_inner(
             || lp_mesh.material.matcap_strength > 0.0
             || lp_mesh.material.face_sdf_light_override.is_some()
             || (lp_mesh.material.hatching_scale - 1.0).abs() > 1e-4;
-        let cached_idx = if !has_npr_extras {
+        let has_c2b_extras = lp_mesh.material.has_c2b_shading();
+        let has_any_extras = has_npr_extras || has_c2b_extras;
+        let cached_idx = if !has_any_extras {
             material_cache.get(&mat_key).copied()
         } else {
             None
@@ -2295,7 +2349,15 @@ fn export_glb_bytes_inner(
                 mat_json["doubleSided"] = json!(true);
             }
             match lp_mesh.material.alpha_mode {
-                tessel_core::AlphaMode::Opaque => {}
+                tessel_core::AlphaMode::Opaque => {
+                    // Safe glTF 2.0 fallback when Fresnel soft-edge fade or dissolve is active (`C2b`).
+                    if lp_mesh.material.fresnel_fade_power > 1e-4 {
+                        mat_json["alphaMode"] = json!("BLEND");
+                    } else if lp_mesh.material.dissolve_threshold > 1e-4 {
+                        mat_json["alphaMode"] = json!("MASK");
+                        mat_json["alphaCutoff"] = json!(0.5);
+                    }
+                }
                 tessel_core::AlphaMode::Mask { cutoff } => {
                     mat_json["alphaMode"] = json!("MASK");
                     mat_json["alphaCutoff"] = json!(cutoff);
@@ -2329,30 +2391,42 @@ fn export_glb_bytes_inner(
                     json!({ "index": a_tex_idx })
                 };
             }
-            if has_npr_extras {
+            if has_any_extras {
                 let mut extras = serde_json::Map::new();
-                extras.insert(
-                    "tessel_has_matcap".into(),
-                    json!(lp_mesh.matcap_map.is_some()),
-                );
-                extras.insert(
-                    "tessel_has_face_sdf".into(),
-                    json!(lp_mesh.face_sdf_map.is_some()),
-                );
-                extras.insert(
-                    "tessel_has_hatching_ramp".into(),
-                    json!(lp_mesh.hatching_ramp_map.is_some()),
-                );
-                extras.insert(
-                    "tessel_matcap_strength".into(),
-                    json!(lp_mesh.material.matcap_strength),
-                );
-                extras.insert(
-                    "tessel_hatching_scale".into(),
-                    json!(lp_mesh.material.hatching_scale),
-                );
-                if let Some(dir) = lp_mesh.material.face_sdf_light_override {
-                    extras.insert("tessel_face_sdf_light_override".into(), json!(dir));
+                if has_npr_extras {
+                    extras.insert(
+                        "tessel_has_matcap".into(),
+                        json!(lp_mesh.matcap_map.is_some()),
+                    );
+                    extras.insert(
+                        "tessel_has_face_sdf".into(),
+                        json!(lp_mesh.face_sdf_map.is_some()),
+                    );
+                    extras.insert(
+                        "tessel_has_hatching_ramp".into(),
+                        json!(lp_mesh.hatching_ramp_map.is_some()),
+                    );
+                    extras.insert(
+                        "tessel_matcap_strength".into(),
+                        json!(lp_mesh.material.matcap_strength),
+                    );
+                    extras.insert(
+                        "tessel_hatching_scale".into(),
+                        json!(lp_mesh.material.hatching_scale),
+                    );
+                    if let Some(dir) = lp_mesh.material.face_sdf_light_override {
+                        extras.insert("tessel_face_sdf_light_override".into(), json!(dir));
+                    }
+                }
+                if has_c2b_extras {
+                    append_c2b_material_extras(
+                        &mut extras,
+                        lp_mesh.material.wrap_sss_strength,
+                        lp_mesh.material.sss_tint,
+                        lp_mesh.material.fresnel_fade_power,
+                        lp_mesh.material.dissolve_noise_scale,
+                        lp_mesh.material.dissolve_threshold,
+                    );
                 }
                 mat_json["extras"] = serde_json::Value::Object(extras);
             } else {

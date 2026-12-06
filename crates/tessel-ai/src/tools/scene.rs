@@ -68,7 +68,7 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "palette_set_color",
-            "description": "Add or update a color in the 255-slot palette (1..=255) using rgb [r,g,b] or hex '#RRGGBB'/'#RRGGBBAA', with optional alpha, roughness, metallic, HDR emissive (0..20), glass transmission (0..1), and IOR (1.0..2.5).",
+            "description": "Add or update a color in the 255-slot palette (1..=255) using rgb [r,g,b] or hex '#RRGGBB'/'#RRGGBBAA', with optional alpha, roughness, metallic, HDR emissive (0..20), glass transmission (0..1), IOR (1.0..2.5), wrap/SSS, and Fresnel/noise dissolve.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -81,7 +81,33 @@ pub(super) fn scene_tools() -> Vec<Value> {
                     "metallic": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
                     "emissive": { "type": "number", "minimum": 0.0, "maximum": 20.0 },
                     "transmission": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Glass/dielectric transmission factor (0.0..=1.0, default 0.0)" },
-                    "ior": { "type": "number", "minimum": 1.0, "maximum": 2.5, "description": "Index of Refraction (1.0..=2.5, default 1.5)" }
+                    "ior": { "type": "number", "minimum": 1.0, "maximum": 2.5, "description": "Index of Refraction (1.0..=2.5, default 1.5)" },
+                    "wrap_sss_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Wrap lighting / cheap subsurface scattering strength (0.0..=1.0, default 0.0)" },
+                    "sss_tint": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3, "description": "Warm subsurface tint RGB [r,g,b] in 0.0..=1.0 (default [1.0, 0.35, 0.2])" },
+                    "fresnel_fade_power": { "type": "number", "minimum": 0.0, "maximum": 8.0, "description": "Fresnel soft-edge alpha falloff power (0.0 = disabled, 0.0..=8.0)" },
+                    "dissolve_noise_scale": { "type": "number", "minimum": 0.5, "maximum": 64.0, "description": "3D procedural dissolve noise scale (0.5..=64.0, default 6.0)" },
+                    "dissolve_threshold": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Procedural noise dissolve clip threshold (0.0 = solid, 1.0 = fully dissolved)" }
+                },
+                "required": ["palette_index"]
+            }
+        }),
+        json!({
+            "name": "palette_set_material",
+            "description": "Update PBR, optical, wrap/SSS, and Fresnel/noise dissolve material properties on an existing palette slot (1..=255) without altering its base RGB color (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "roughness": { "type": "number", "minimum": 0.05, "maximum": 1.0 },
+                    "metallic": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "emissive": { "type": "number", "minimum": 0.0, "maximum": 20.0 },
+                    "transmission": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "ior": { "type": "number", "minimum": 1.0, "maximum": 2.5 },
+                    "wrap_sss_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "sss_tint": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3 },
+                    "fresnel_fade_power": { "type": "number", "minimum": 0.0, "maximum": 8.0 },
+                    "dissolve_noise_scale": { "type": "number", "minimum": 0.5, "maximum": 64.0 },
+                    "dissolve_threshold": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
                 },
                 "required": ["palette_index"]
             }
@@ -118,6 +144,25 @@ pub(super) fn scene_tools() -> Vec<Value> {
                     "color_tint": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 2.0 }, "minItems": 3, "maxItems": 3 },
                     "roughness_offset": { "type": "number", "minimum": -1.0, "maximum": 1.0 },
                     "reset": { "type": "boolean", "description": "Clear per-node tint and roughness offset back to identity" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_set_node_shading",
+            "description": "Configure per-node Wrap/SSS shading (wrap_sss_strength, sss_tint), Fresnel soft-edge alpha falloff (fresnel_fade_power), and 3D procedural noise dissolve (dissolve_noise_scale, dissolve_threshold), plus optional color_tint/roughness_offset or reset (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "node_name": { "type": "string", "description": "Exact name or unique glob pattern of the target node" },
+                    "wrap_sss_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "sss_tint": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3 },
+                    "fresnel_fade_power": { "type": "number", "minimum": 0.0, "maximum": 8.0 },
+                    "dissolve_noise_scale": { "type": "number", "minimum": 0.5, "maximum": 64.0 },
+                    "dissolve_threshold": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "color_tint": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 2.0 }, "minItems": 3, "maxItems": 3 },
+                    "roughness_offset": { "type": "number", "minimum": -1.0, "maximum": 1.0 },
+                    "reset": { "type": "boolean", "description": "Clear per-node shading overrides back to identity" }
                 }
             }
         }),

@@ -11,6 +11,10 @@ struct MaterialUniform {
     hdr_flags: vec4<f32>,
     /// Per-node [tint_r, tint_g, tint_b, roughness_offset]
     node_override: vec4<f32>,
+    /// Wrap/SSS [sss_tint_r, sss_tint_g, sss_tint_b, wrap_sss_strength] (`C2b`)
+    sss_params: vec4<f32>,
+    /// Fresnel soft-edge & dissolve [fresnel_fade_power, dissolve_noise_scale, dissolve_threshold, has_c2b_override] (`C2b`)
+    dissolve_params: vec4<f32>,
 };
 
 @group(0) @binding(1)

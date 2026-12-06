@@ -191,7 +191,7 @@ fn enrich_workspace_id_schemas(tools: &mut [Value]) {
 
 /// Single source of truth for tool schemas shared by both Direct AI and MCP `tools/list`.
 pub fn tool_definitions() -> Vec<Value> {
-    let mut tools = Vec::with_capacity(214);
+    let mut tools = Vec::with_capacity(216);
     tools.extend(scene::scene_tools());
     tools.extend(voxel::voxel_tools());
     tools.extend(pixel::pixel_tools());
@@ -231,9 +231,9 @@ mod tests {
     use crate::translator::execute_tool_call;
 
     #[test]
-    fn tool_definitions_has_214_unique_tools() {
+    fn tool_definitions_has_216_unique_tools() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 214);
+        assert_eq!(defs.len(), 216);
         let names: HashSet<&str> = defs
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
@@ -2935,5 +2935,187 @@ mod tests {
         assert_eq!(batch_res["results"][1]["active_in_shader_count"], json!(2));
         assert!((scene.scene_lights[&chained_id].intensity - 9.5).abs() < 1e-5);
         assert!((scene.scene_lights[&chained_id].outer_cone_deg - 42.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn c2b_mcp_palette_set_material_and_scene_set_node_shading_parity() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        let export_dir = std::env::temp_dir().join("tessel_c2b_mcp_test");
+
+        // 1. palette_set_material rejects empty slot and out-of-range values.
+        assert!(matches!(
+            execute_tool_call(
+                "palette_set_material",
+                &json!({ "palette_index": 200, "wrap_sss_strength": 0.5 }),
+                &mut scene,
+                &mut history,
+                &export_dir,
+            ),
+            Err(AiError::InvalidArguments(_))
+        ));
+
+        // Create slot 20 with palette_set_color, then update material-only via palette_set_material.
+        execute_tool_call(
+            "palette_set_color",
+            &json!({
+                "palette_index": 20,
+                "name": "WaxPeach",
+                "rgb": [240, 195, 165],
+                "roughness": 0.7
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("palette_set_color");
+
+        for bad in [
+            json!({ "palette_index": 20, "wrap_sss_strength": 1.5 }),
+            json!({ "palette_index": 20, "sss_tint": [1.2, 0.2, 0.1] }),
+            json!({ "palette_index": 20, "fresnel_fade_power": -0.5 }),
+            json!({ "palette_index": 20, "dissolve_noise_scale": 0.1 }),
+            json!({ "palette_index": 20, "dissolve_threshold": 1.5 }),
+        ] {
+            assert!(
+                matches!(
+                    execute_tool_call(
+                        "palette_set_material",
+                        &bad,
+                        &mut scene,
+                        &mut history,
+                        &export_dir
+                    ),
+                    Err(AiError::InvalidArguments(_))
+                ),
+                "expected InvalidArguments for {bad}"
+            );
+        }
+
+        let pal_res = execute_tool_call(
+            "palette_set_material",
+            &json!({
+                "palette_index": 20,
+                "wrap_sss_strength": 0.68,
+                "sss_tint": [1.0, 0.32, 0.18],
+                "fresnel_fade_power": 1.8,
+                "dissolve_noise_scale": 9.5,
+                "dissolve_threshold": 0.22
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("palette_set_material");
+        assert_eq!(pal_res["ok"], json!(true));
+        let idx20 = tessel_core::PaletteIndex::new(20).unwrap();
+        let stored_pal = scene.palette.get(idx20).unwrap();
+        assert_eq!(stored_pal.color, tessel_core::Rgba8::rgb(240, 195, 165));
+        assert!((stored_pal.wrap_sss_strength - 0.68).abs() < 1e-5);
+        assert!((stored_pal.fresnel_fade_power - 1.8).abs() < 1e-5);
+        assert!((stored_pal.dissolve_noise_scale - 9.5).abs() < 1e-5);
+        assert!((stored_pal.dissolve_threshold - 0.22).abs() < 1e-5);
+        history.undo(&mut scene).unwrap();
+        assert_eq!(scene.palette.get(idx20).unwrap().wrap_sss_strength, 0.0);
+
+        // 2. scene_set_node_shading via node_name + reset + undo.
+        let mesh_res = execute_tool_call(
+            "mesh_create_primitive",
+            &json!({ "kind": "sphere", "name": "SteamPuff", "size": 1.0 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("mesh_create_primitive");
+        let node_id = tessel_core::NodeId(mesh_res["node_id"].as_u64().unwrap());
+
+        for bad in [
+            json!({ "node_name": "SteamPuff", "wrap_sss_strength": -0.2 }),
+            json!({ "node_name": "SteamPuff", "fresnel_fade_power": 9.0 }),
+            json!({ "node_name": "SteamPuff", "dissolve_noise_scale": 100.0 }),
+            json!({ "node_name": "SteamPuff", "dissolve_threshold": -0.1 }),
+        ] {
+            assert!(
+                matches!(
+                    execute_tool_call(
+                        "scene_set_node_shading",
+                        &bad,
+                        &mut scene,
+                        &mut history,
+                        &export_dir
+                    ),
+                    Err(AiError::InvalidArguments(_))
+                ),
+                "expected InvalidArguments for {bad}"
+            );
+        }
+
+        let shade_res = execute_tool_call(
+            "scene_set_node_shading",
+            &json!({
+                "node_name": "SteamPuff",
+                "wrap_sss_strength": 0.45,
+                "sss_tint": [1.0, 0.4, 0.25],
+                "fresnel_fade_power": 3.2,
+                "dissolve_noise_scale": 12.0,
+                "dissolve_threshold": 0.35
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("scene_set_node_shading");
+        assert_eq!(shade_res["ok"], json!(true));
+        let ov = scene.node_material_overrides.get(&node_id).unwrap();
+        assert!((ov.wrap_sss_strength - 0.45).abs() < 1e-5);
+        assert!((ov.fresnel_fade_power - 3.2).abs() < 1e-5);
+        assert!((ov.dissolve_threshold - 0.35).abs() < 1e-5);
+
+        execute_tool_call(
+            "scene_set_node_shading",
+            &json!({ "node_name": "SteamPuff", "reset": true }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("scene_set_node_shading reset");
+        assert!(!scene.node_material_overrides.contains_key(&node_id));
+        history.undo(&mut scene).unwrap();
+        assert!(scene.node_material_overrides.contains_key(&node_id));
+
+        // 3. mesh_set_material C2b fields parity.
+        let mat_res = execute_tool_call(
+            "mesh_set_material",
+            &json!({
+                "node_id": node_id.0,
+                "wrap_sss_strength": 0.8,
+                "sss_tint": [0.95, 0.3, 0.15],
+                "fresnel_fade_power": 2.2,
+                "dissolve_noise_scale": 10.0,
+                "dissolve_threshold": 0.15
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("mesh_set_material with C2b params");
+        assert!((mat_res["wrap_sss_strength"].as_f64().unwrap() - 0.8).abs() < 1e-4);
+        assert!((mat_res["fresnel_fade_power"].as_f64().unwrap() - 2.2).abs() < 1e-4);
+        assert!((mat_res["dissolve_threshold"].as_f64().unwrap() - 0.15).abs() < 1e-4);
+
+        // 4. Backward-compatible serde defaults for legacy JSON without C2b fields.
+        let legacy_pal: tessel_core::PaletteEntry = serde_json::from_str(
+            r#"{"name":"Old","color":{"r":200,"g":150,"b":100,"a":255},"roughness":0.8,"metallic":0.0,"emissive":0.0}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_pal.wrap_sss_strength, 0.0);
+        assert_eq!(legacy_pal.sss_tint, [1.0, 0.35, 0.2]);
+        assert_eq!(legacy_pal.fresnel_fade_power, 0.0);
+        assert_eq!(legacy_pal.dissolve_noise_scale, 6.0);
+        assert_eq!(legacy_pal.dissolve_threshold, 0.0);
+
+        let legacy_ov: tessel_core::NodeMaterialOverride =
+            serde_json::from_str(r#"{"color_tint":[1.0,1.0,1.0]}"#).unwrap();
+        assert!(legacy_ov.is_identity());
     }
 }

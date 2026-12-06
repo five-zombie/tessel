@@ -780,7 +780,12 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                     "receive_shadow": { "type": "boolean", "description": "Whether this mesh receives shadows from the directional shadow map (default true)" },
                     "alpha_mode": { "type": "string", "enum": ["opaque", "mask", "blend"], "description": "glTF 2.0 alphaMode (default opaque)" },
                     "alpha_cutoff": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Alpha cutoff threshold when alpha_mode is 'mask' (default 0.5)" },
-                    "unlit": { "type": "boolean", "description": "Export with glTF KHR_materials_unlit extension for stylized/NPR shading (default false)" }
+                    "unlit": { "type": "boolean", "description": "Export with glTF KHR_materials_unlit extension for stylized/NPR shading (default false)" },
+                    "wrap_sss_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Wrap lighting / cheap subsurface scattering strength (0.0..=1.0)" },
+                    "sss_tint": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3, "description": "Warm subsurface tint RGB [r,g,b] in 0.0..=1.0" },
+                    "fresnel_fade_power": { "type": "number", "minimum": 0.0, "maximum": 8.0, "description": "Fresnel soft-edge alpha falloff power (0.0 = disabled, 0.0..=8.0)" },
+                    "dissolve_noise_scale": { "type": "number", "minimum": 0.5, "maximum": 64.0, "description": "3D procedural dissolve noise scale (0.5..=64.0, default 6.0)" },
+                    "dissolve_threshold": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Procedural noise dissolve clip threshold (0.0..=1.0)" }
                 }
             }
         }),

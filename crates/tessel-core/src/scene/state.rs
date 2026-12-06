@@ -780,7 +780,16 @@ fn default_tint_white() -> [f32; 3] {
     [1.0, 1.0, 1.0]
 }
 
-/// Per-node visual tint and roughness offset applied at render time without duplicating palette slots (`C3b`).
+fn default_node_sss_tint() -> [f32; 3] {
+    [1.0, 0.35, 0.2]
+}
+
+fn default_node_dissolve_noise_scale() -> f32 {
+    6.0
+}
+
+/// Per-node visual tint, roughness offset, wrap/SSS, and Fresnel/noise dissolve override
+/// applied at render time without duplicating palette slots (`C3b`, extended in `C2b`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct NodeMaterialOverride {
     /// Linear/sRGB RGB color multiplier (`0.0..=2.0`, default `[1.0, 1.0, 1.0]`).
@@ -789,6 +798,21 @@ pub struct NodeMaterialOverride {
     /// Additive roughness offset (`-1.0..=1.0`, default `0.0`).
     #[serde(default)]
     pub roughness_offset: f32,
+    /// Wrap lighting / cheap subsurface scattering strength (`0.0..=1.0`, default `0.0`, `C2b`).
+    #[serde(default)]
+    pub wrap_sss_strength: f32,
+    /// Subsurface warm-shift tint RGB (`0.0..=1.0`, default `[1.0, 0.35, 0.2]`, `C2b`).
+    #[serde(default = "default_node_sss_tint")]
+    pub sss_tint: [f32; 3],
+    /// Alpha-blend Fresnel soft-edge falloff power (`0.0..=8.0`, default `0.0`, `C2b`).
+    #[serde(default)]
+    pub fresnel_fade_power: f32,
+    /// 3D procedural value-noise scale for dissolve (`0.5..=64.0`, default `6.0`, `C2b`).
+    #[serde(default = "default_node_dissolve_noise_scale")]
+    pub dissolve_noise_scale: f32,
+    /// Procedural noise dissolve clip threshold (`0.0..=1.0`, default `0.0`, `C2b`).
+    #[serde(default)]
+    pub dissolve_threshold: f32,
 }
 
 impl Default for NodeMaterialOverride {
@@ -796,14 +820,26 @@ impl Default for NodeMaterialOverride {
         Self {
             color_tint: default_tint_white(),
             roughness_offset: 0.0,
+            wrap_sss_strength: 0.0,
+            sss_tint: default_node_sss_tint(),
+            fresnel_fade_power: 0.0,
+            dissolve_noise_scale: default_node_dissolve_noise_scale(),
+            dissolve_threshold: 0.0,
         }
     }
 }
 
 impl NodeMaterialOverride {
-    /// Validates finite values and clamps tint/roughness to safe bounds.
+    /// Validates finite values and clamps tint, roughness, wrap/SSS, and dissolve fields to safe bounds.
     pub fn validated(self) -> Result<Self, crate::error::CoreError> {
-        if self.color_tint.iter().any(|c| !c.is_finite()) || !self.roughness_offset.is_finite() {
+        if self.color_tint.iter().any(|c| !c.is_finite())
+            || !self.roughness_offset.is_finite()
+            || !self.wrap_sss_strength.is_finite()
+            || self.sss_tint.iter().any(|c| !c.is_finite())
+            || !self.fresnel_fade_power.is_finite()
+            || !self.dissolve_noise_scale.is_finite()
+            || !self.dissolve_threshold.is_finite()
+        {
             return Err(crate::error::CoreError::OutOfBounds);
         }
         Ok(Self {
@@ -813,7 +849,23 @@ impl NodeMaterialOverride {
                 self.color_tint[2].clamp(0.0, 2.0),
             ],
             roughness_offset: self.roughness_offset.clamp(-1.0, 1.0),
+            wrap_sss_strength: self.wrap_sss_strength.clamp(0.0, 1.0),
+            sss_tint: [
+                self.sss_tint[0].clamp(0.0, 1.0),
+                self.sss_tint[1].clamp(0.0, 1.0),
+                self.sss_tint[2].clamp(0.0, 1.0),
+            ],
+            fresnel_fade_power: self.fresnel_fade_power.clamp(0.0, 8.0),
+            dissolve_noise_scale: self.dissolve_noise_scale.clamp(0.5, 64.0),
+            dissolve_threshold: self.dissolve_threshold.clamp(0.0, 1.0),
         })
+    }
+
+    /// Returns `true` when wrap/SSS, Fresnel soft-edge fade, or procedural noise dissolve is active (`C2b`).
+    pub fn has_c2b_shading(&self) -> bool {
+        self.wrap_sss_strength > 1e-4
+            || self.fresnel_fade_power > 1e-4
+            || self.dissolve_threshold > 1e-4
     }
 
     /// Returns `true` when this override has no visual effect.
@@ -822,6 +874,7 @@ impl NodeMaterialOverride {
             && (self.color_tint[1] - 1.0).abs() <= 1e-5
             && (self.color_tint[2] - 1.0).abs() <= 1e-5
             && self.roughness_offset.abs() <= 1e-5
+            && !self.has_c2b_shading()
     }
 }
 

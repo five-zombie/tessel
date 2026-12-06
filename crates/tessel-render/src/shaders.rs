@@ -13,6 +13,8 @@ const MESH_BINDINGS_AND_SHADOW_WGSL: &str =
 const IBL_AND_HEMISPHERE_WGSL: &str =
     include_str!("../../../assets/shaders/common/ibl_and_hemisphere.wgsl");
 const MULTI_LIGHT_WGSL: &str = include_str!("../../../assets/shaders/common/multi_light.wgsl");
+const WRAP_SSS_AND_DISSOLVE_WGSL: &str =
+    include_str!("../../../assets/shaders/common/wrap_sss_and_dissolve.wgsl");
 const MODEL_TRANSFORM_WGSL: &str =
     include_str!("../../../assets/shaders/common/model_transform.wgsl");
 
@@ -52,6 +54,7 @@ pub(crate) fn mesh_3d_wgsl() -> String {
         MESH_BINDINGS_AND_SHADOW_WGSL,
         IBL_AND_HEMISPHERE_WGSL,
         MULTI_LIGHT_WGSL,
+        WRAP_SSS_AND_DISSOLVE_WGSL,
         MODEL_TRANSFORM_WGSL,
         MESH_3D_BODY_WGSL,
     ])
@@ -64,6 +67,7 @@ pub(crate) fn glass_3d_wgsl() -> String {
         MESH_BINDINGS_AND_SHADOW_WGSL,
         IBL_AND_HEMISPHERE_WGSL,
         MULTI_LIGHT_WGSL,
+        WRAP_SSS_AND_DISSOLVE_WGSL,
         MODEL_TRANSFORM_WGSL,
         GLASS_3D_BODY_WGSL,
     ])
@@ -254,6 +258,21 @@ mod tests {
                 1,
                 "{name} must share a single eval_multi_lights definition"
             );
+            assert_eq!(
+                src.matches("fn eval_wrap_sss(").count(),
+                1,
+                "{name} must share a single eval_wrap_sss definition"
+            );
+            assert_eq!(
+                src.matches("fn fbm_dissolve_noise(").count(),
+                1,
+                "{name} must share a single fbm_dissolve_noise definition"
+            );
+            assert_eq!(
+                src.matches("fn eval_fresnel_soft_alpha(").count(),
+                1,
+                "{name} must share a single eval_fresnel_soft_alpha definition"
+            );
         }
 
         assert!(
@@ -368,6 +387,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<crate::vertex::GpuModelMatrix>(), 64);
         assert_eq!(std::mem::size_of::<crate::vertex::InstanceRaw>(), 84);
         assert_eq!(std::mem::size_of::<crate::vertex::ClayUniform>(), 80);
+        assert_eq!(std::mem::size_of::<crate::vertex::MaterialUniform>(), 128);
         assert_eq!(std::mem::size_of::<crate::vertex::StudioVertex3D>(), 44);
         assert_eq!(std::mem::size_of::<crate::vertex::StructuralVertex>(), 24);
     }

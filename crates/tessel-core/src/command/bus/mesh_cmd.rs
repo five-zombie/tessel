@@ -632,6 +632,11 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 || !material.emissive_intensity.is_finite()
                 || !material.transmission.is_finite()
                 || !material.ior.is_finite()
+                || !material.wrap_sss_strength.is_finite()
+                || material.sss_tint.iter().any(|c| !c.is_finite())
+                || !material.fresnel_fade_power.is_finite()
+                || !material.dissolve_noise_scale.is_finite()
+                || !material.dissolve_threshold.is_finite()
             {
                 return Err(CoreError::OutOfBounds);
             }
@@ -664,6 +669,15 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 emissive_intensity: material.emissive_intensity.clamp(0.0, 20.0),
                 transmission: material.transmission.clamp(0.0, 1.0),
                 ior: material.ior.clamp(1.0, 2.5),
+                wrap_sss_strength: material.wrap_sss_strength.clamp(0.0, 1.0),
+                sss_tint: [
+                    material.sss_tint[0].clamp(0.0, 1.0),
+                    material.sss_tint[1].clamp(0.0, 1.0),
+                    material.sss_tint[2].clamp(0.0, 1.0),
+                ],
+                fresnel_fade_power: material.fresnel_fade_power.clamp(0.0, 8.0),
+                dissolve_noise_scale: material.dissolve_noise_scale.clamp(0.5, 64.0),
+                dissolve_threshold: material.dissolve_threshold.clamp(0.0, 1.0),
             };
             let mesh = LowPolyMesh::cow_mut(
                 scene

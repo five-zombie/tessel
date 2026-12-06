@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet};
 
 use tessel_core::{
     AlphaMode, CullingFrameResult, EnvironmentSettings, LightingSettings, LookDevPreset,
-    MeshMaterial, MeshTexture, Palette, PaletteIndex, PostProcessSettings, StudioRenderConfig,
-    SumieSettings, ViewportShadingMode,
+    MeshMaterial, MeshTexture, NodeMaterialOverride, Palette, PaletteIndex, PostProcessSettings,
+    StudioRenderConfig, SumieSettings, ViewportShadingMode,
 };
 use wgpu::util::DeviceExt;
 
@@ -130,8 +130,8 @@ pub struct CustomMeshUpload<'a> {
     pub face_sdf_map: Option<&'a MeshTexture>,
     pub hatching_ramp_map: Option<&'a MeshTexture>,
     pub material: MeshMaterial,
-    /// Per-node `[tint_r, tint_g, tint_b, roughness_offset]` override (`C3b`).
-    pub node_override: [f32; 4],
+    /// Per-node visual tint, roughness offset, wrap/SSS & dissolve override (`C3b`, `C2b`).
+    pub node_override: NodeMaterialOverride,
     /// When `true` (translucent voxel submeshes), forces Palette Material LUT lookup and Pass 2.5 glass routing.
     pub force_palette_lut: bool,
     /// Starting index in [`GpuTransformPool`] instance buffer (`B5`).
@@ -272,14 +272,16 @@ impl MeshPass {
             view_formats: &[],
         });
         let palette_view = palette_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        // 256x2 Rgba16Float Palette Material LUT:
-        // Row 0 (v=0.25): [roughness, metallic, emissive_hdr, transmission]
-        // Row 1 (v=0.75): [ior, 0.0, 0.0, 0.0]
+        // 256x4 Rgba16Float Palette Material LUT:
+        // Row 0 (v=0.125): [roughness, metallic, emissive_hdr, transmission]
+        // Row 1 (v=0.375): [ior, wrap_sss_strength, fresnel_fade_power, dissolve_threshold]
+        // Row 2 (v=0.625): [sss_tint.r, sss_tint.g, sss_tint.b, dissolve_noise_scale]
+        // Row 3 (v=0.875): reserved [0.0, 0.0, 0.0, 0.0]
         let palette_mat_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("tessel-palette-mat-lut-256x2"),
+            label: Some("tessel-palette-mat-lut-256x4"),
             size: wgpu::Extent3d {
                 width: 256,
-                height: 2,
+                height: 4,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -1235,13 +1237,22 @@ impl MeshPass {
         }
 
         let mut rgba = [255u8; 256 * 4];
-        let mut lut_f16 = [0u16; 256 * 2 * 4];
+        let mut lut_f16 = [0u16; 256 * 4 * 4];
         // Initialize default matte material values across all 256 slots.
         let def_rough = f32_to_f16_bits(0.85);
         let def_ior = f32_to_f16_bits(1.5);
+        let def_sss_r = f32_to_f16_bits(1.0);
+        let def_sss_g = f32_to_f16_bits(0.35);
+        let def_sss_b = f32_to_f16_bits(0.2);
+        let def_dissolve_scale = f32_to_f16_bits(6.0);
         for slot in 0..256usize {
             lut_f16[slot * 4] = def_rough;
             lut_f16[(256 + slot) * 4] = def_ior;
+            let row2 = (512 + slot) * 4;
+            lut_f16[row2] = def_sss_r;
+            lut_f16[row2 + 1] = def_sss_g;
+            lut_f16[row2 + 2] = def_sss_b;
+            lut_f16[row2 + 3] = def_dissolve_scale;
         }
         for raw in 1u8..=255 {
             if let Ok(idx) = PaletteIndex::new(raw) {
@@ -1258,6 +1269,15 @@ impl MeshPass {
                     lut_f16[base + 3] = f32_to_f16_bits(entry.transmission.clamp(0.0, 1.0));
                     let row1 = (256 + slot) * 4;
                     lut_f16[row1] = f32_to_f16_bits(entry.ior.clamp(1.0, 2.5));
+                    lut_f16[row1 + 1] = f32_to_f16_bits(entry.wrap_sss_strength.clamp(0.0, 1.0));
+                    lut_f16[row1 + 2] = f32_to_f16_bits(entry.fresnel_fade_power.clamp(0.0, 8.0));
+                    lut_f16[row1 + 3] = f32_to_f16_bits(entry.dissolve_threshold.clamp(0.0, 1.0));
+                    let row2 = (512 + slot) * 4;
+                    lut_f16[row2] = f32_to_f16_bits(entry.sss_tint[0].clamp(0.0, 1.0));
+                    lut_f16[row2 + 1] = f32_to_f16_bits(entry.sss_tint[1].clamp(0.0, 1.0));
+                    lut_f16[row2 + 2] = f32_to_f16_bits(entry.sss_tint[2].clamp(0.0, 1.0));
+                    lut_f16[row2 + 3] =
+                        f32_to_f16_bits(entry.dissolve_noise_scale.clamp(0.5, 64.0));
                 }
             }
         }
@@ -1307,11 +1327,11 @@ impl MeshPass {
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(256 * 8),
-                rows_per_image: Some(2),
+                rows_per_image: Some(4),
             },
             wgpu::Extent3d {
                 width: 256,
-                height: 2,
+                height: 4,
                 depth_or_array_layers: 1,
             },
         );
@@ -1483,13 +1503,43 @@ impl MeshPass {
                 Some([x, y, z]) => (x, y, z, 1.0),
                 None => (0.0, 0.0, 1.0, 0.0),
             };
+            let has_ov_c2b = item.node_override.has_c2b_shading();
+            let has_mat_c2b = mat.has_c2b_shading();
+            let has_c2b_override = has_ov_c2b || has_mat_c2b;
+            let (wrap_sss, sss_tint, fresnel_fade, dissolve_scale, dissolve_thresh) = if has_ov_c2b
+            {
+                (
+                    finite_or(item.node_override.wrap_sss_strength, 0.0).clamp(0.0, 1.0),
+                    [
+                        finite_or(item.node_override.sss_tint[0], 1.0).clamp(0.0, 1.0),
+                        finite_or(item.node_override.sss_tint[1], 0.35).clamp(0.0, 1.0),
+                        finite_or(item.node_override.sss_tint[2], 0.2).clamp(0.0, 1.0),
+                    ],
+                    finite_or(item.node_override.fresnel_fade_power, 0.0).clamp(0.0, 8.0),
+                    finite_or(item.node_override.dissolve_noise_scale, 6.0).clamp(0.5, 64.0),
+                    finite_or(item.node_override.dissolve_threshold, 0.0).clamp(0.0, 1.0),
+                )
+            } else {
+                (
+                    finite_or(mat.wrap_sss_strength, 0.0).clamp(0.0, 1.0),
+                    [
+                        finite_or(mat.sss_tint[0], 1.0).clamp(0.0, 1.0),
+                        finite_or(mat.sss_tint[1], 0.35).clamp(0.0, 1.0),
+                        finite_or(mat.sss_tint[2], 0.2).clamp(0.0, 1.0),
+                    ],
+                    finite_or(mat.fresnel_fade_power, 0.0).clamp(0.0, 8.0),
+                    finite_or(mat.dissolve_noise_scale, 6.0).clamp(0.5, 64.0),
+                    finite_or(mat.dissolve_threshold, 0.0).clamp(0.0, 1.0),
+                )
+            };
             let use_palette_mat_lut = item.force_palette_lut
                 || (item.texture.is_none()
                     && mat.metallic == 0.0
                     && (mat.roughness - 0.85).abs() < 1e-4
                     && mat.emissive == [0.0, 0.0, 0.0]
                     && mat.transmission == 0.0
-                    && (mat.ior - 1.5).abs() < 1e-4);
+                    && (mat.ior - 1.5).abs() < 1e-4
+                    && !has_mat_c2b);
             let mat_uniform = MaterialUniform {
                 pbr: [
                     mat.metallic,
@@ -1525,10 +1575,17 @@ impl MeshPass {
                     mat.ior.clamp(1.0, 2.5),
                 ],
                 node_override: [
-                    finite_or(item.node_override[0], 1.0).clamp(0.0, 2.0),
-                    finite_or(item.node_override[1], 1.0).clamp(0.0, 2.0),
-                    finite_or(item.node_override[2], 1.0).clamp(0.0, 2.0),
-                    finite_or(item.node_override[3], 0.0).clamp(-1.0, 1.0),
+                    finite_or(item.node_override.color_tint[0], 1.0).clamp(0.0, 2.0),
+                    finite_or(item.node_override.color_tint[1], 1.0).clamp(0.0, 2.0),
+                    finite_or(item.node_override.color_tint[2], 1.0).clamp(0.0, 2.0),
+                    finite_or(item.node_override.roughness_offset, 0.0).clamp(-1.0, 1.0),
+                ],
+                sss_params: [sss_tint[0], sss_tint[1], sss_tint[2], wrap_sss],
+                dissolve_params: [
+                    fresnel_fade,
+                    dissolve_scale,
+                    dissolve_thresh,
+                    if has_c2b_override { 1.0 } else { 0.0 },
                 ],
             };
             let material_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1663,7 +1720,8 @@ impl MeshPass {
                 base_double_sided: mat.double_sided,
                 double_sided: mat.double_sided || item.flipped_winding,
                 is_glass,
-                alpha_blend: !is_glass && mat.alpha_mode == AlphaMode::Blend,
+                alpha_blend: !is_glass
+                    && (mat.alpha_mode == AlphaMode::Blend || fresnel_fade > 1e-4),
                 centroid: item.world_centroid,
             });
         }

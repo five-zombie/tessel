@@ -3563,6 +3563,29 @@ pub(super) fn execute(
                 }
                 mat.ior = ior;
             }
+            if let Some(v) =
+                super::scene::read_opt_bounded_f32(args, "wrap_sss_strength", 0.0, 1.0)?
+            {
+                mat.wrap_sss_strength = v;
+            }
+            if let Some(rgb) = super::scene::read_opt_rgb(args, "sss_tint", 0.0, 1.0)? {
+                mat.sss_tint = rgb;
+            }
+            if let Some(v) =
+                super::scene::read_opt_bounded_f32(args, "fresnel_fade_power", 0.0, 8.0)?
+            {
+                mat.fresnel_fade_power = v;
+            }
+            if let Some(v) =
+                super::scene::read_opt_bounded_f32(args, "dissolve_noise_scale", 0.5, 64.0)?
+            {
+                mat.dissolve_noise_scale = v;
+            }
+            if let Some(v) =
+                super::scene::read_opt_bounded_f32(args, "dissolve_threshold", 0.0, 1.0)?
+            {
+                mat.dissolve_threshold = v;
+            }
             history.execute(
                 scene,
                 Command::SetMeshMaterial {
@@ -3583,7 +3606,12 @@ pub(super) fn execute(
                 "cast_shadow": mat.cast_shadow,
                 "receive_shadow": mat.receive_shadow,
                 "alpha_mode": mat.alpha_mode,
-                "unlit": mat.unlit
+                "unlit": mat.unlit,
+                "wrap_sss_strength": mat.wrap_sss_strength,
+                "sss_tint": mat.sss_tint,
+                "fresnel_fade_power": mat.fresnel_fade_power,
+                "dissolve_noise_scale": mat.dissolve_noise_scale,
+                "dissolve_threshold": mat.dissolve_threshold
             }))
         }
         "mesh_set_vertex_colors" => {

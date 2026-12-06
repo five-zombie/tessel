@@ -637,6 +637,59 @@ fn extract_glb_mesh_material(
                 }
             }
         }
+        if let Some(extras) = raw_materials
+            .and_then(|arr| arr.get(mat_idx))
+            .and_then(|m| m.get("extras"))
+            .and_then(|e| e.as_object())
+        {
+            if let Some(w) = extras
+                .get("tessel_wrap_sss_strength")
+                .and_then(|v| v.as_f64())
+            {
+                if w.is_finite() {
+                    out.wrap_sss_strength = (w as f32).clamp(0.0, 1.0);
+                }
+            }
+            if let Some(arr) = extras.get("tessel_sss_tint").and_then(|v| v.as_array()) {
+                if arr.len() == 3 {
+                    if let (Some(r), Some(g), Some(b)) =
+                        (arr[0].as_f64(), arr[1].as_f64(), arr[2].as_f64())
+                    {
+                        if r.is_finite() && g.is_finite() && b.is_finite() {
+                            out.sss_tint = [
+                                (r as f32).clamp(0.0, 1.0),
+                                (g as f32).clamp(0.0, 1.0),
+                                (b as f32).clamp(0.0, 1.0),
+                            ];
+                        }
+                    }
+                }
+            }
+            if let Some(f) = extras
+                .get("tessel_fresnel_fade_power")
+                .and_then(|v| v.as_f64())
+            {
+                if f.is_finite() {
+                    out.fresnel_fade_power = (f as f32).clamp(0.0, 8.0);
+                }
+            }
+            if let Some(s) = extras
+                .get("tessel_dissolve_noise_scale")
+                .and_then(|v| v.as_f64())
+            {
+                if s.is_finite() {
+                    out.dissolve_noise_scale = (s as f32).clamp(0.5, 64.0);
+                }
+            }
+            if let Some(t) = extras
+                .get("tessel_dissolve_threshold")
+                .and_then(|v| v.as_f64())
+            {
+                if t.is_finite() {
+                    out.dissolve_threshold = (t as f32).clamp(0.0, 1.0);
+                }
+            }
+        }
     }
     out
 }

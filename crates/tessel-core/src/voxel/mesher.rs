@@ -245,7 +245,10 @@ pub fn greedy_mesh_volume_split(
     let mut any_translucent_palette = false;
     for raw in 1u8..=255 {
         if let Ok(idx) = PaletteIndex::new(raw) {
-            if palette.get(idx).is_some_and(|e| e.transmission > 0.0) {
+            if palette
+                .get(idx)
+                .is_some_and(|e| e.transmission > 0.0 || e.fresnel_fade_power > 0.0)
+            {
                 is_translucent_slot[usize::from(raw)] = true;
                 any_translucent_palette = true;
             }
@@ -534,7 +537,10 @@ pub fn greedy_mesh_chunk_split(
     let mut any_translucent_palette = false;
     for raw in 1u8..=255 {
         if let Ok(idx) = PaletteIndex::new(raw) {
-            if palette.get(idx).is_some_and(|e| e.transmission > 0.0) {
+            if palette
+                .get(idx)
+                .is_some_and(|e| e.transmission > 0.0 || e.fresnel_fade_power > 0.0)
+            {
                 is_translucent_slot[usize::from(raw)] = true;
                 any_translucent_palette = true;
             }

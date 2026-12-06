@@ -463,7 +463,7 @@ pub struct CameraUniform {
     pub light_dir: [f32; 4],
 }
 
-/// Per-mesh PBR & NPR material uniform (96 bytes) matching `mesh_3d.wgsl` and `glass_3d.wgsl`.
+/// Per-mesh PBR, NPR, wrap/SSS, & Fresnel dissolve material uniform (128 bytes) matching `mesh_3d.wgsl` and `glass_3d.wgsl`.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct MaterialUniform {
@@ -479,6 +479,10 @@ pub struct MaterialUniform {
     pub hdr_flags: [f32; 4],
     /// Per-node `[tint_r, tint_g, tint_b, roughness_offset]` (`C3b`).
     pub node_override: [f32; 4],
+    /// Wrap lighting / cheap SSS `[sss_tint_r, sss_tint_g, sss_tint_b, wrap_sss_strength]` (`C2b`).
+    pub sss_params: [f32; 4],
+    /// Fresnel soft-edge & dissolve `[fresnel_fade_power, dissolve_noise_scale, dissolve_threshold, has_c2b_override (1.0/0.0)]` (`C2b`).
+    pub dissolve_params: [f32; 4],
 }
 
 impl Default for MaterialUniform {
@@ -490,6 +494,8 @@ impl Default for MaterialUniform {
             face_sdf_light: [0.0, 0.0, 1.0, 0.0],
             hdr_flags: [1.0, 1.0, 0.0, 1.5],
             node_override: [1.0, 1.0, 1.0, 0.0],
+            sss_params: [1.0, 0.35, 0.2, 0.0],
+            dissolve_params: [0.0, 6.0, 0.0, 0.0],
         }
     }
 }

@@ -66,7 +66,25 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
     let base_color = sampled_rgba.rgb * in.vertex_color.rgb * material.node_override.rgb;
     let shading_mode = i32(round(shadow_map.npr_params.x));
     let use_lut = material.hdr_flags.y > 0.5;
-    let lut0 = textureSampleLevel(palette_mat_tex, palette_sampler, vec2<f32>(in.palette_uv.x, 0.25), 0.0);
+    let lut0 = textureSampleLevel(palette_mat_tex, palette_sampler, vec2<f32>(in.palette_uv.x, 0.125), 0.0);
+    let lut1 = textureSampleLevel(palette_mat_tex, palette_sampler, vec2<f32>(in.palette_uv.x, 0.375), 0.0);
+    let lut2 = textureSampleLevel(palette_mat_tex, palette_sampler, vec2<f32>(in.palette_uv.x, 0.625), 0.0);
+    let use_c2b_lut = use_lut && material.dissolve_params.w < 0.5;
+    let wrap_sss_strength = clamp(select(material.sss_params.w, lut1.g, use_c2b_lut), 0.0, 1.0);
+    let sss_tint = clamp(select(material.sss_params.rgb, lut2.rgb, use_c2b_lut), vec3<f32>(0.0), vec3<f32>(1.0));
+    let fresnel_fade_power = clamp(select(material.dissolve_params.x, lut1.b, use_c2b_lut), 0.0, 8.0);
+    let dissolve_noise_scale = clamp(select(material.dissolve_params.y, lut2.a, use_c2b_lut), 0.5, 64.0);
+    let dissolve_threshold = clamp(select(material.dissolve_params.z, lut1.a, use_c2b_lut), 0.0, 1.0);
+
+    var dissolve_alpha = 1.0;
+    if (dissolve_threshold > 1e-4) {
+        let noise_val = fbm_dissolve_noise(in.world_pos, dissolve_noise_scale);
+        if (dissolve_threshold >= 0.9999 || noise_val < dissolve_threshold) {
+            discard;
+        }
+        dissolve_alpha = smoothstep(dissolve_threshold, min(dissolve_threshold + 0.08, 1.0), noise_val);
+    }
+
     let metallic = clamp(select(material.pbr.x, lut0.g, use_lut), 0.0, 1.0);
     let roughness = clamp(select(material.pbr.y, lut0.r, use_lut) + material.node_override.w, 0.05, 1.0);
     let emissive_rgb = select(
@@ -85,15 +103,16 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
     let view_dir = view_vec / max(cam_dist, 1e-4);
 
     let surface_ao = in.ao * textureSampleLevel(ao_tex, palette_sampler, in.surface_uv, 0.0).r;
+    let raw_n_len = length(in.normal);
+    let raw_n = select(vec3<f32>(0.0, 1.0, 0.0), in.normal / max(raw_n_len, 1e-5), raw_n_len > 1e-5);
+    let eff_front = select(front_facing, !front_facing, in.det_negative > 0.5);
+    let geom_n = select(-raw_n, raw_n, eff_front);
+    var shade_n = geom_n;
     var lit: vec3<f32>;
     if (material.emissive.w > 0.5) {
         // KHR_materials_unlit (still flows through fog & LuminanceValueCheck below)
         lit = base_color + emissive_rgb;
     } else {
-        let raw_n_len = length(in.normal);
-        let raw_n = select(vec3<f32>(0.0, 1.0, 0.0), in.normal / max(raw_n_len, 1e-5), raw_n_len > 1e-5);
-        let eff_front = select(front_facing, !front_facing, in.det_negative > 0.5);
-        let geom_n = select(-raw_n, raw_n, eff_front);
         let t_raw = in.tangent.xyz - geom_n * dot(geom_n, in.tangent.xyz);
         let t_len = length(t_raw);
         let sampled_n = textureSampleLevel(normal_tex, palette_sampler, in.surface_uv, 0.0).xyz * 2.0 - vec3<f32>(1.0);
@@ -111,11 +130,13 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
                 }
             }
         }
+        shade_n = n;
         let raw_key_len = length(camera.light_dir.xyz);
         let key_dir = select(vec3<f32>(0.4, 0.8, 0.4), camera.light_dir.xyz / max(raw_key_len, 1e-5), raw_key_len > 1e-5);
         let fill_dir = normalize(vec3<f32>(-key_dir.x, 0.35, -key_dir.z));
 
-        let ndl = max(dot(n, key_dir), 0.0);
+        let raw_ndl = dot(n, key_dir);
+        let ndl = max(raw_ndl, 0.0);
         let shadow_vis = sample_shadow_pcf(in.world_pos, geom_n, ndl, in.clip_pos.xy);
         let h_raw = key_dir + view_dir;
         let h_len = length(h_raw);
@@ -199,8 +220,20 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
 
             let ibl = eval_pbr_ibl(n, view_dir, key_dir, base_color, metallic, roughness) * amb_scale;
             let diffuse = base_color * (1.0 - metallic * 0.65) * ((hemi_rgb + vec3<f32>(fill)) * amb_scale + key_tint * (ndl * 0.68 * key_intensity * shadow_vis));
+            let wrap_sss = eval_wrap_sss(
+                raw_ndl,
+                n,
+                key_dir,
+                view_dir,
+                base_color,
+                key_tint,
+                key_intensity,
+                shadow_vis,
+                wrap_sss_strength,
+                sss_tint,
+            ) * (1.0 - metallic);
             let multi_light = eval_multi_lights(in.world_pos, n, view_dir, base_color, metallic, roughness);
-            lit = (diffuse + specular + ibl + multi_light) * surface_ao + vec3<f32>(rim * amb_scale) + emissive_rgb;
+            lit = (diffuse + wrap_sss + specular + ibl + multi_light) * surface_ao + vec3<f32>(rim * amb_scale) + emissive_rgb;
         }
     }
 
@@ -211,10 +244,13 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
         lit = mix(lit, shadow_map.fog_color_density.rgb, clamp(fog_amount, 0.0, 1.0));
     }
 
+    let ndv_alpha = max(dot(shade_n, view_dir), 0.0);
+    let out_alpha = eval_fresnel_soft_alpha(sampled_rgba.a * dissolve_alpha, ndv_alpha, fresnel_fade_power);
+
     if (shading_mode == 3) {
         let luma = dot(lit, vec3<f32>(0.2126, 0.7152, 0.0722));
-        return vec4<f32>(vec3<f32>(luma), sampled_rgba.a);
+        return vec4<f32>(vec3<f32>(luma), out_alpha);
     }
 
-    return vec4<f32>(lit, sampled_rgba.a);
+    return vec4<f32>(lit, out_alpha);
 }

@@ -910,6 +910,141 @@ fn h1_post_process_and_material_contracts_validate_sync_and_undo() {
 }
 
 #[test]
+fn c2b_wrap_sss_and_fresnel_dissolve_validation_clamp_and_undo() {
+    let mut scene = SceneState::new();
+    let mut history = crate::HistoryStack::default();
+    let idx = PaletteIndex::new(14).unwrap();
+
+    // 1. PaletteEntry finite rejection, clamping, and undo.
+    let mut bad_pal = crate::PaletteEntry::matte("BadSSS", crate::Rgba8::rgb(220, 180, 160));
+    bad_pal.wrap_sss_strength = f32::NAN;
+    assert_eq!(
+        history.execute(
+            &mut scene,
+            Command::SetPaletteEntry {
+                index: idx,
+                entry: bad_pal,
+            }
+        ),
+        Err(CoreError::OutOfBounds)
+    );
+
+    let mut skin_pal = crate::PaletteEntry::matte("WarmSkin", crate::Rgba8::rgb(235, 195, 170));
+    skin_pal.wrap_sss_strength = 2.5;
+    skin_pal.sss_tint = [1.5, -0.2, 0.3];
+    skin_pal.fresnel_fade_power = 12.0;
+    skin_pal.dissolve_noise_scale = 120.0;
+    skin_pal.dissolve_threshold = 1.8;
+    history
+        .execute(
+            &mut scene,
+            Command::SetPaletteEntry {
+                index: idx,
+                entry: skin_pal,
+            },
+        )
+        .unwrap();
+    let saved_pal = scene.palette.get(idx).unwrap();
+    assert_eq!(saved_pal.wrap_sss_strength, 1.0);
+    assert_eq!(saved_pal.sss_tint, [1.0, 0.0, 0.3]);
+    assert_eq!(saved_pal.fresnel_fade_power, 8.0);
+    assert_eq!(saved_pal.dissolve_noise_scale, 64.0);
+    assert_eq!(saved_pal.dissolve_threshold, 1.0);
+    assert!(saved_pal.has_c2b_shading());
+    history.undo(&mut scene).unwrap();
+
+    // 2. MeshMaterial finite rejection, clamping, and undo.
+    history
+        .execute(
+            &mut scene,
+            Command::CreatePrimitiveMesh {
+                name: "OrganicOrb".into(),
+                kind: crate::PrimitiveKind::Sphere,
+                size: 1.0,
+                material: idx,
+            },
+        )
+        .unwrap();
+    let mesh_id = scene.selected_node.unwrap();
+
+    assert_eq!(
+        history.execute(
+            &mut scene,
+            Command::SetMeshMaterial {
+                node_id: mesh_id,
+                material: crate::MeshMaterial {
+                    dissolve_threshold: f32::INFINITY,
+                    ..Default::default()
+                },
+            }
+        ),
+        Err(CoreError::OutOfBounds)
+    );
+    history
+        .execute(
+            &mut scene,
+            Command::SetMeshMaterial {
+                node_id: mesh_id,
+                material: crate::MeshMaterial {
+                    wrap_sss_strength: 0.75,
+                    sss_tint: [1.0, 0.35, 0.2],
+                    fresnel_fade_power: 2.5,
+                    dissolve_noise_scale: 0.1,
+                    dissolve_threshold: 0.4,
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+    let saved_mat = scene.lowpoly_meshes[&mesh_id].material;
+    assert!((saved_mat.wrap_sss_strength - 0.75).abs() < 1e-6);
+    assert!((saved_mat.fresnel_fade_power - 2.5).abs() < 1e-6);
+    assert_eq!(saved_mat.dissolve_noise_scale, 0.5);
+    assert!((saved_mat.dissolve_threshold - 0.4).abs() < 1e-6);
+    assert!(saved_mat.has_c2b_shading());
+    history.undo(&mut scene).unwrap();
+    assert!(!scene.lowpoly_meshes[&mesh_id].material.has_c2b_shading());
+
+    // 3. NodeMaterialOverride finite rejection, clamping, is_identity, and undo.
+    assert_eq!(
+        history.execute(
+            &mut scene,
+            Command::SetNodeMaterialOverride {
+                node_id: mesh_id,
+                override_data: Some(crate::NodeMaterialOverride {
+                    fresnel_fade_power: f32::NAN,
+                    ..Default::default()
+                }),
+            }
+        ),
+        Err(CoreError::OutOfBounds)
+    );
+    let ov = crate::NodeMaterialOverride {
+        wrap_sss_strength: 0.65,
+        sss_tint: [1.0, 0.4, 0.2],
+        fresnel_fade_power: 3.0,
+        dissolve_noise_scale: 12.0,
+        dissolve_threshold: 0.35,
+        ..Default::default()
+    };
+    assert!(!ov.is_identity());
+    history
+        .execute(
+            &mut scene,
+            Command::SetNodeMaterialOverride {
+                node_id: mesh_id,
+                override_data: Some(ov),
+            },
+        )
+        .unwrap();
+    let stored = scene.node_material_overrides.get(&mesh_id).unwrap();
+    assert!((stored.wrap_sss_strength - 0.65).abs() < 1e-6);
+    assert!((stored.fresnel_fade_power - 3.0).abs() < 1e-6);
+    history.undo(&mut scene).unwrap();
+    assert!(!scene.node_material_overrides.contains_key(&mesh_id));
+}
+
+#[test]
 fn pixel_canvas_4k_bounds_and_resize_undo_redo() {
     use crate::pixel::{PixelCoord, MAX_PIXEL_CANVAS_DIM};
     use crate::HistoryStack;

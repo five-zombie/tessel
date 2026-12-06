@@ -1366,6 +1366,7 @@ fn b1_c2a_c3b_background_soft_shadows_and_node_overrides_gpu_smoke() {
                 override_data: Some(tessel_core::NodeMaterialOverride {
                     color_tint: [1.15, 0.9, 0.85],
                     roughness_offset: -0.2,
+                    ..Default::default()
                 }),
             },
         )
@@ -1864,6 +1865,10 @@ fn smoke_c1a_ibl_and_hemisphere_lighting_3d() {
             emissive: 0.0,
             transmission: 0.0,
             ior: 1.5,
+            ..tessel_core::PaletteEntry::matte(
+                "NeutralWhite",
+                tessel_core::Rgba8::rgb(255, 255, 255),
+            )
         },
     }
     .apply(&mut scene)
@@ -2078,6 +2083,7 @@ fn smoke_c1b_multi_light_point_spot_rim_3d() {
             emissive: 0.0,
             transmission: 0.0,
             ior: 1.5,
+            ..tessel_core::PaletteEntry::matte("White", tessel_core::Rgba8::rgb(255, 255, 255))
         },
     );
     tessel_core::Command::CreatePrimitiveMesh {
@@ -3710,5 +3716,196 @@ fn smoke_c1c_realtime_ssao_contact_shadows_draft_bypass_and_msaa_parity() {
     assert!(
         validation_err.is_none(),
         "unexpected wgpu validation error on C1c SSAO smoke test: {validation_err:?}"
+    );
+}
+
+#[test]
+fn smoke_c2b_wrap_sss_warm_shift_and_fresnel_noise_dissolve() {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 96, 96);
+    let mut scene = SceneState::new();
+    let mut history = tessel_core::HistoryStack::new();
+    history
+        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::LowPoly))
+        .unwrap();
+
+    let orb_idx = PaletteIndex::new(12).unwrap();
+    scene.palette.set(
+        orb_idx,
+        tessel_core::PaletteEntry::matte("NeutralOrb", tessel_core::Rgba8::rgb(210, 210, 210)),
+    );
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::CreatePrimitiveMesh {
+                name: "SssSphere".into(),
+                kind: tessel_core::PrimitiveKind::Sphere,
+                size: 1.8,
+                material: orb_idx,
+            },
+        )
+        .unwrap();
+    let orb_id = scene.selected_node.unwrap();
+
+    // Side/back-angled key light so the camera sees the terminator and back-scatter zone clearly.
+    scene.environment.show_grid = false;
+    scene.environment.show_ground_shadow = false;
+    scene.environment.background_color = [0.05, 0.15, 0.65];
+    scene.environment.ibl_enabled = false;
+    scene.environment.hemisphere_intensity = 0.15;
+    scene.lighting.shadow_strength = 0.0;
+    scene.lighting.ambient_intensity = 0.2;
+    scene.lighting.fill_intensity = 0.0;
+    scene.lighting.rim_intensity = 0.0;
+    scene.lighting.key_intensity = 1.4;
+    scene.light_azimuth = std::f32::consts::PI * 0.72;
+    scene.light_elevation = 0.25;
+    scene.mark_modified();
+
+    let mut cam = OrbitCamera::new();
+    cam.target = Vec3::new(0.0, 0.9, 0.0);
+    cam.distance = 2.6;
+    cam.yaw = 0.0;
+    cam.pitch = 0.05;
+    let cam_2d = PixelCamera2D::new();
+
+    let render_capture = |vp: &mut ViewportRenderer, sc: &SceneState| -> Vec<u8> {
+        vp.sync_scene_with_draft(&device, &queue, sc, None, None, false);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("tessel-smoke-c2b"),
+        });
+        vp.render_with_options(
+            &queue,
+            &mut enc,
+            sc,
+            &cam,
+            &cam_2d,
+            1.0,
+            tessel_render::ViewportRenderOptions {
+                render_preview: true,
+                draft_mode: false,
+            },
+            sc.light_azimuth,
+            sc.light_elevation,
+        );
+        queue.submit(Some(enc.finish()));
+        vp.capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+            .expect("C2b readback must succeed")
+            .2
+    };
+
+    let center_rgb = |rgba: &[u8]| -> [f64; 3] {
+        let mut sum = [0.0; 3];
+        let mut n = 0.0;
+        for y in 36..60 {
+            for x in 36..60 {
+                let off = (y * 96 + x) * 4;
+                sum[0] += f64::from(rgba[off]);
+                sum[1] += f64::from(rgba[off + 1]);
+                sum[2] += f64::from(rgba[off + 2]);
+                n += 1.0;
+            }
+        }
+        [sum[0] / n, sum[1] / n, sum[2] / n]
+    };
+
+    // 1. Baseline clay sphere (no wrap/SSS).
+    let base_rgba = render_capture(&mut viewport, &scene);
+    let base_c = center_rgb(&base_rgba);
+
+    // 2. Enable warm Wrap/SSS via NodeMaterialOverride: red warmth (R - B) must rise cleanly.
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetNodeMaterialOverride {
+                node_id: orb_id,
+                override_data: Some(tessel_core::NodeMaterialOverride {
+                    wrap_sss_strength: 0.9,
+                    sss_tint: [1.0, 0.25, 0.08],
+                    ..Default::default()
+                }),
+            },
+        )
+        .unwrap();
+    let sss_rgba = render_capture(&mut viewport, &scene);
+    let sss_c = center_rgb(&sss_rgba);
+    let base_warmth = base_c[0] - base_c[2];
+    let sss_warmth = sss_c[0] - sss_c[2];
+    assert!(
+        sss_warmth > base_warmth + 10.0,
+        "Wrap/SSS must warm the terminator/back-lit zone (base={base_c:?}, sss={sss_c:?})"
+    );
+
+    // 3. Fresnel soft-edge fade: silhouette ring blends smoothly into the blue background while
+    //    center stays brighter/warmer than the grazing rim.
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetNodeMaterialOverride {
+                node_id: orb_id,
+                override_data: Some(tessel_core::NodeMaterialOverride {
+                    fresnel_fade_power: 3.5,
+                    ..Default::default()
+                }),
+            },
+        )
+        .unwrap();
+    let fresnel_rgba = render_capture(&mut viewport, &scene);
+    // Compare rim pixel near sphere edge vs solid baseline at the same pixel.
+    let rim_off = (48 * 96 + 24) * 4;
+    let base_rim_blue_diff = f64::from(base_rgba[rim_off + 2]) - f64::from(base_rgba[rim_off]);
+    let fresnel_rim_blue_diff =
+        f64::from(fresnel_rgba[rim_off + 2]) - f64::from(fresnel_rgba[rim_off]);
+    assert!(
+        fresnel_rim_blue_diff > base_rim_blue_diff + 8.0,
+        "Fresnel soft-edge fade must blend silhouette rim toward blue background (base_diff={base_rim_blue_diff:.2}, fresnel_diff={fresnel_rim_blue_diff:.2})"
+    );
+
+    // 4. Procedural 3D noise dissolve at threshold 0.55 clips part of the sphere to reveal background.
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetNodeMaterialOverride {
+                node_id: orb_id,
+                override_data: Some(tessel_core::NodeMaterialOverride {
+                    dissolve_noise_scale: 8.0,
+                    dissolve_threshold: 0.55,
+                    ..Default::default()
+                }),
+            },
+        )
+        .unwrap();
+    let dissolve_rgba = render_capture(&mut viewport, &scene);
+    let bg_px = [base_rgba[0], base_rgba[1], base_rgba[2]];
+    let mut dissolved_bg_hits = 0usize;
+    let mut surviving_fg_hits = 0usize;
+    for y in 28..68 {
+        for x in 28..68 {
+            let off = (y * 96 + x) * 4;
+            let dist = dissolve_rgba[off].abs_diff(bg_px[0]) as u32
+                + dissolve_rgba[off + 1].abs_diff(bg_px[1]) as u32
+                + dissolve_rgba[off + 2].abs_diff(bg_px[2]) as u32;
+            if dist <= 6 {
+                dissolved_bg_hits += 1;
+            } else {
+                surviving_fg_hits += 1;
+            }
+        }
+    }
+    assert!(
+        dissolved_bg_hits > 50 && surviving_fg_hits > 50,
+        "Procedural noise dissolve at threshold 0.55 must discard holes while keeping islands (bg_hits={dissolved_bg_hits}, fg_hits={surviving_fg_hits})"
+    );
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on C2b wrap/SSS & Fresnel dissolve smoke test: {validation_err:?}"
     );
 }

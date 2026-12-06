@@ -127,14 +127,41 @@ fn hash_palette_transmission(palette: &Palette) -> u64 {
     for raw in 1u8..=255 {
         if let Ok(idx) = tessel_core::PaletteIndex::new(raw) {
             if let Some(entry) = palette.get(idx) {
-                if entry.transmission > 0.0 {
+                if entry.transmission > 0.0 || entry.fresnel_fade_power > 0.0 {
                     h = fnv1a_step(h, raw);
                     h = fnv1a_f32(h, entry.transmission);
+                    h = fnv1a_f32(h, entry.fresnel_fade_power);
                 }
             }
         }
     }
     h
+}
+
+fn hash_node_override_c2b(mut h: u64, ov: tessel_core::NodeMaterialOverride) -> u64 {
+    for v in [
+        ov.roughness_offset,
+        ov.wrap_sss_strength,
+        ov.sss_tint[0],
+        ov.sss_tint[1],
+        ov.sss_tint[2],
+        ov.fresnel_fade_power,
+        ov.dissolve_noise_scale,
+        ov.dissolve_threshold,
+    ] {
+        h = fnv1a_f32(h, v);
+    }
+    h
+}
+
+fn voxel_custom_node_override(
+    ov: tessel_core::NodeMaterialOverride,
+) -> tessel_core::NodeMaterialOverride {
+    // Voxel `color_tint` is already applied via `InstanceRaw::color_tint` (`B5`).
+    tessel_core::NodeMaterialOverride {
+        color_tint: [1.0, 1.0, 1.0],
+        ..ov
+    }
 }
 
 fn hash_skin_matrices(mats: Option<&Vec<glam::Mat4>>) -> u64 {
@@ -1560,7 +1587,8 @@ impl ViewportRenderer {
                 .get(node_id)
                 .copied()
                 .unwrap_or_default();
-            let needs_opaque_custom = node_ov.roughness_offset.abs() > 1e-5;
+            let needs_opaque_custom =
+                node_ov.roughness_offset.abs() > 1e-5 || node_ov.has_c2b_shading();
             let (arena_key, clay_tint, structural_flags, group_cast_shadow) =
                 resolve_node_group_meta(scene, *node_id, CLAY_TINT_VOXEL, STRUCTURAL_FLAG_VOXEL);
 
@@ -1605,13 +1633,13 @@ impl ViewportRenderer {
                 let chunk_fp = fnv1a_u64(base_fp, vol.chunk_version(cc));
                 let draw_id = make_chunk_draw_id(*node_id, cc);
                 let opaque_custom_draw_id = draw_id ^ (1u64 << 62);
-                let custom_mat_fp = fnv1a_f32(
+                let custom_mat_fp = hash_node_override_c2b(
                     fnv1a_u64(
                         fnv1a_step(chunk_fp, u8::from(group_cast_shadow)),
                         u64::from(u32::from_le_bytes(clay_tint))
                             ^ (u64::from(structural_flags) << 32),
                     ),
-                    node_ov.roughness_offset,
+                    node_ov,
                 );
                 let cache_hit = self.cached_voxel_chunks.get(&chunk_key).is_some_and(|c| {
                     c.fingerprint == chunk_fp
@@ -1766,7 +1794,7 @@ impl ViewportRenderer {
                         cast_shadow: info.group_cast_shadow,
                         ..tessel_core::MeshMaterial::default()
                     },
-                    node_override: [1.0, 1.0, 1.0, info.node_ov.roughness_offset],
+                    node_override: voxel_custom_node_override(info.node_ov),
                     force_palette_lut: true,
                     instance_start: info.voxel_inst_start,
                     instance_count: 1,
@@ -1802,7 +1830,7 @@ impl ViewportRenderer {
                             cast_shadow: info.group_cast_shadow,
                             ..tessel_core::MeshMaterial::default()
                         },
-                        node_override: [1.0, 1.0, 1.0, info.node_ov.roughness_offset],
+                        node_override: voxel_custom_node_override(info.node_ov),
                         force_palette_lut: false,
                         instance_start: info.voxel_inst_start,
                         instance_count: 1,
@@ -1863,7 +1891,7 @@ impl ViewportRenderer {
                                     cast_shadow: info.group_cast_shadow,
                                     ..tessel_core::MeshMaterial::default()
                                 },
-                                node_override: [1.0, 1.0, 1.0, info.node_ov.roughness_offset],
+                                node_override: voxel_custom_node_override(info.node_ov),
                                 force_palette_lut: true,
                                 instance_start: info.voxel_inst_start,
                                 instance_count: 1,
@@ -1901,7 +1929,7 @@ impl ViewportRenderer {
                                     cast_shadow: info.group_cast_shadow,
                                     ..tessel_core::MeshMaterial::default()
                                 },
-                                node_override: [1.0, 1.0, 1.0, info.node_ov.roughness_offset],
+                                node_override: voxel_custom_node_override(info.node_ov),
                                 force_palette_lut: false,
                                 instance_start: info.voxel_inst_start,
                                 instance_count: 1,
@@ -1962,7 +1990,7 @@ impl ViewportRenderer {
                 arc_ptr: usize,
                 version: u64,
                 morph_fp: u64,
-                node_ov_bits: [u32; 4],
+                node_ov_bits: [u32; 11],
                 clay_tint: [u8; 4],
                 structural_flags: u32,
                 cast_shadow: bool,
@@ -1979,7 +2007,7 @@ impl ViewportRenderer {
             node_skin_fp: u64,
             morph_fp: u64,
             has_custom: bool,
-            node_override_vec: [f32; 4],
+            node_ov: tessel_core::NodeMaterialOverride,
             arena_key: GroupArenaKey,
             clay_tint: [u8; 4],
             structural_flags: u32,
@@ -2022,12 +2050,6 @@ impl ViewportRenderer {
                 .get(node_id)
                 .copied()
                 .unwrap_or_default();
-            let node_override_vec = [
-                node_ov.color_tint[0],
-                node_ov.color_tint[1],
-                node_ov.color_tint[2],
-                node_ov.roughness_offset,
-            ];
             let has_custom = mesh.texture.is_some()
                 || mesh.normal_map.is_some()
                 || mesh.ao_map.is_some()
@@ -2037,8 +2059,10 @@ impl ViewportRenderer {
                 || mesh.material != tessel_core::MeshMaterial::default()
                 || !node_ov.is_identity();
             let is_glass = mesh.material.transmission > 0.0;
-            let is_translucent =
-                is_glass || mesh.material.alpha_mode == tessel_core::AlphaMode::Blend;
+            let is_translucent = is_glass
+                || mesh.material.alpha_mode == tessel_core::AlphaMode::Blend
+                || mesh.material.fresnel_fade_power > 1e-4
+                || node_ov.fresnel_fade_power > 1e-4;
 
             let (arena_key, base_tint, base_flags, group_cast_shadow) =
                 resolve_node_group_meta(scene, *node_id, CLAY_TINT_POLY, STRUCTURAL_FLAG_POLY);
@@ -2060,10 +2084,17 @@ impl ViewportRenderer {
                     version: mesh.version(),
                     morph_fp,
                     node_ov_bits: [
-                        node_override_vec[0].to_bits(),
-                        node_override_vec[1].to_bits(),
-                        node_override_vec[2].to_bits(),
-                        node_override_vec[3].to_bits(),
+                        node_ov.color_tint[0].to_bits(),
+                        node_ov.color_tint[1].to_bits(),
+                        node_ov.color_tint[2].to_bits(),
+                        node_ov.roughness_offset.to_bits(),
+                        node_ov.wrap_sss_strength.to_bits(),
+                        node_ov.sss_tint[0].to_bits(),
+                        node_ov.sss_tint[1].to_bits(),
+                        node_ov.sss_tint[2].to_bits(),
+                        node_ov.fresnel_fade_power.to_bits(),
+                        node_ov.dissolve_noise_scale.to_bits(),
+                        node_ov.dissolve_threshold.to_bits(),
                     ],
                     clay_tint,
                     structural_flags,
@@ -2090,7 +2121,7 @@ impl ViewportRenderer {
                 node_skin_fp,
                 morph_fp,
                 has_custom,
-                node_override_vec,
+                node_ov,
                 arena_key,
                 clay_tint,
                 structural_flags,
@@ -2150,9 +2181,10 @@ impl ViewportRenderer {
             }
 
             let mut custom_cache_fp = local_geo_fp;
-            for v in leader.node_override_vec {
+            for v in leader.node_ov.color_tint {
                 custom_cache_fp = fnv1a_f32(custom_cache_fp, v);
             }
+            custom_cache_fp = hash_node_override_c2b(custom_cache_fp, leader.node_ov);
             custom_cache_fp = fnv1a_step(custom_cache_fp, u8::from(leader.cast_shadow));
             custom_cache_fp = fnv1a_u64(
                 custom_cache_fp,
@@ -2442,7 +2474,7 @@ impl ViewportRenderer {
                             face_sdf_map: mesh.face_sdf_map.as_ref(),
                             hatching_ramp_map: mesh.hatching_ramp_map.as_ref(),
                             material: upload_mat,
-                            node_override: leader.node_override_vec,
+                            node_override: leader.node_ov,
                             force_palette_lut: false,
                             instance_start: prep.inst_start,
                             instance_count: prep.inst_count,
@@ -2529,7 +2561,7 @@ impl ViewportRenderer {
                         face_sdf_map: mesh.face_sdf_map.as_ref(),
                         hatching_ramp_map: mesh.hatching_ramp_map.as_ref(),
                         material: upload_mat,
-                        node_override: leader.node_override_vec,
+                        node_override: leader.node_ov,
                         force_palette_lut: false,
                         instance_start: prep.inst_start,
                         instance_count: prep.inst_count,
@@ -2775,7 +2807,7 @@ impl ViewportRenderer {
                     alpha_mode: tessel_core::AlphaMode::Mask { cutoff: 0.1 },
                     ..tessel_core::MeshMaterial::default()
                 },
-                node_override: [1.0, 1.0, 1.0, 0.0],
+                node_override: tessel_core::NodeMaterialOverride::default(),
                 force_palette_lut: false,
                 instance_start: p.instance_start,
                 instance_count: 1,

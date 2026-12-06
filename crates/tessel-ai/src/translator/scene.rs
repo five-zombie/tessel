@@ -228,11 +228,22 @@ pub(super) fn execute(
                 }
                 entry.ior = ior;
             }
-            let out_rough = entry.roughness;
-            let out_metal = entry.metallic;
-            let out_emissive = entry.emissive;
-            let out_trans = entry.transmission;
-            let out_ior = entry.ior;
+            if let Some(v) = read_opt_bounded_f32(args, "wrap_sss_strength", 0.0, 1.0)? {
+                entry.wrap_sss_strength = v;
+            }
+            if let Some(rgb) = read_opt_rgb(args, "sss_tint", 0.0, 1.0)? {
+                entry.sss_tint = rgb;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "fresnel_fade_power", 0.0, 8.0)? {
+                entry.fresnel_fade_power = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "dissolve_noise_scale", 0.5, 64.0)? {
+                entry.dissolve_noise_scale = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "dissolve_threshold", 0.0, 1.0)? {
+                entry.dissolve_threshold = v;
+            }
+            let out_entry = entry.clone();
             history.execute(scene, Command::SetPaletteEntry { index, entry })?;
             Ok(json!({
                 "ok": true,
@@ -240,11 +251,72 @@ pub(super) fn execute(
                 "name": name,
                 "alpha": color.a,
                 "hex": format!("#{:02X}{:02X}{:02X}", color.r, color.g, color.b),
-                "roughness": out_rough,
-                "metallic": out_metal,
-                "emissive": out_emissive,
-                "transmission": out_trans,
-                "ior": out_ior
+                "roughness": out_entry.roughness,
+                "metallic": out_entry.metallic,
+                "emissive": out_entry.emissive,
+                "transmission": out_entry.transmission,
+                "ior": out_entry.ior,
+                "wrap_sss_strength": out_entry.wrap_sss_strength,
+                "sss_tint": out_entry.sss_tint,
+                "fresnel_fade_power": out_entry.fresnel_fade_power,
+                "dissolve_noise_scale": out_entry.dissolve_noise_scale,
+                "dissolve_threshold": out_entry.dissolve_threshold
+            }))
+        }
+        "palette_set_material" => {
+            let index = parse_palette_index(args, 0)?;
+            let mut entry = scene.palette.get(index).cloned().ok_or_else(|| {
+                AiError::InvalidArguments(format!(
+                    "palette slot {} is empty; create it first with palette_set_color",
+                    index.get()
+                ))
+            })?;
+            if let Some(v) = read_opt_bounded_f32(args, "roughness", 0.05, 1.0)? {
+                entry.roughness = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "metallic", 0.0, 1.0)? {
+                entry.metallic = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "emissive", 0.0, 20.0)? {
+                entry.emissive = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "transmission", 0.0, 1.0)? {
+                entry.transmission = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "ior", 1.0, 2.5)? {
+                entry.ior = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "wrap_sss_strength", 0.0, 1.0)? {
+                entry.wrap_sss_strength = v;
+            }
+            if let Some(rgb) = read_opt_rgb(args, "sss_tint", 0.0, 1.0)? {
+                entry.sss_tint = rgb;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "fresnel_fade_power", 0.0, 8.0)? {
+                entry.fresnel_fade_power = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "dissolve_noise_scale", 0.5, 64.0)? {
+                entry.dissolve_noise_scale = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "dissolve_threshold", 0.0, 1.0)? {
+                entry.dissolve_threshold = v;
+            }
+            let out_entry = entry.clone();
+            history.execute(scene, Command::SetPaletteEntry { index, entry })?;
+            Ok(json!({
+                "ok": true,
+                "palette_index": index.get(),
+                "name": out_entry.name,
+                "roughness": out_entry.roughness,
+                "metallic": out_entry.metallic,
+                "emissive": out_entry.emissive,
+                "transmission": out_entry.transmission,
+                "ior": out_entry.ior,
+                "wrap_sss_strength": out_entry.wrap_sss_strength,
+                "sss_tint": out_entry.sss_tint,
+                "fresnel_fade_power": out_entry.fresnel_fade_power,
+                "dissolve_noise_scale": out_entry.dissolve_noise_scale,
+                "dissolve_threshold": out_entry.dissolve_threshold
             }))
         }
         "palette_remap" => {
@@ -323,6 +395,64 @@ pub(super) fn execute(
             Ok(json!({
                 "ok": true,
                 "node_id": node_id.0,
+                "color_tint": effective.color_tint,
+                "roughness_offset": effective.roughness_offset
+            }))
+        }
+        "scene_set_node_shading" => {
+            let node_id = resolve_single_node_id(args, "node_id", "node_name", scene, true)?;
+            let reset = parse_opt_bool_opt(args, "reset")?.unwrap_or(false);
+            let next_ov = if reset {
+                None
+            } else {
+                let mut ov = scene
+                    .node_material_overrides
+                    .get(&node_id)
+                    .copied()
+                    .unwrap_or_default();
+                if let Some(v) = read_opt_bounded_f32(args, "wrap_sss_strength", 0.0, 1.0)? {
+                    ov.wrap_sss_strength = v;
+                }
+                if let Some(rgb) = read_opt_rgb(args, "sss_tint", 0.0, 1.0)? {
+                    ov.sss_tint = rgb;
+                }
+                if let Some(v) = read_opt_bounded_f32(args, "fresnel_fade_power", 0.0, 8.0)? {
+                    ov.fresnel_fade_power = v;
+                }
+                if let Some(v) = read_opt_bounded_f32(args, "dissolve_noise_scale", 0.5, 64.0)? {
+                    ov.dissolve_noise_scale = v;
+                }
+                if let Some(v) = read_opt_bounded_f32(args, "dissolve_threshold", 0.0, 1.0)? {
+                    ov.dissolve_threshold = v;
+                }
+                if let Some(rgb) = read_opt_rgb(args, "color_tint", 0.0, 2.0)? {
+                    ov.color_tint = rgb;
+                }
+                if let Some(ro) = read_opt_bounded_f32(args, "roughness_offset", -1.0, 1.0)? {
+                    ov.roughness_offset = ro;
+                }
+                Some(ov)
+            };
+            history.execute(
+                scene,
+                Command::SetNodeMaterialOverride {
+                    node_id,
+                    override_data: next_ov,
+                },
+            )?;
+            let effective = scene
+                .node_material_overrides
+                .get(&node_id)
+                .copied()
+                .unwrap_or_default();
+            Ok(json!({
+                "ok": true,
+                "node_id": node_id.0,
+                "wrap_sss_strength": effective.wrap_sss_strength,
+                "sss_tint": effective.sss_tint,
+                "fresnel_fade_power": effective.fresnel_fade_power,
+                "dissolve_noise_scale": effective.dissolve_noise_scale,
+                "dissolve_threshold": effective.dissolve_threshold,
                 "color_tint": effective.color_tint,
                 "roughness_offset": effective.roughness_offset
             }))
@@ -2128,7 +2258,7 @@ pub(super) fn execute(
     }
 }
 
-fn read_opt_bounded_f32(
+pub(super) fn read_opt_bounded_f32(
     args: &Value,
     key: &str,
     min: f32,
@@ -2150,7 +2280,12 @@ fn read_opt_bounded_f32(
     }
 }
 
-fn read_opt_rgb(args: &Value, key: &str, min: f32, max: f32) -> Result<Option<[f32; 3]>, AiError> {
+pub(super) fn read_opt_rgb(
+    args: &Value,
+    key: &str,
+    min: f32,
+    max: f32,
+) -> Result<Option<[f32; 3]>, AiError> {
     let Some(val) = args.get(key).filter(|v| !v.is_null()) else {
         return Ok(None);
     };

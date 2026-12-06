@@ -1703,3 +1703,119 @@ fn empty_scene_glb_returns_empty_canvas_instead_of_zero_length_buffer() {
         Err(crate::IoError::EmptyCanvas)
     ));
 }
+
+#[test]
+fn c2b_glb_export_writes_safe_alpha_fallback_and_roundtrips_wrap_sss_and_dissolve_extras() {
+    let mut scene = SceneState::default();
+    let mut history = tessel_core::HistoryStack::new();
+    let pal_idx = PaletteIndex::new(11).unwrap();
+    let mut steam_pal = tessel_core::PaletteEntry::matte("SteamMist", Rgba8::rgb(230, 235, 240));
+    steam_pal.fresnel_fade_power = 2.5;
+    steam_pal.dissolve_noise_scale = 10.0;
+    steam_pal.dissolve_threshold = 0.25;
+    history
+        .execute(
+            &mut scene,
+            Command::SetPaletteEntry {
+                index: pal_idx,
+                entry: steam_pal,
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::CreateVoxelVolume {
+                name: "SteamCloud".into(),
+            },
+        )
+        .unwrap();
+    let vox_id = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::SetVoxels {
+                node_id: vox_id,
+                edits: vec![tessel_core::VoxelEdit {
+                    coord: VoxelCoord::new(0, 0, 0),
+                    color: Some(pal_idx),
+                }],
+            },
+        )
+        .unwrap();
+
+    // Organic low-poly mesh with Wrap/SSS + dissolve (AlphaMode::Opaque -> safe MASK fallback).
+    history
+        .execute(
+            &mut scene,
+            Command::CreatePrimitiveMesh {
+                name: "OrganicLeaf".into(),
+                kind: PrimitiveKind::Sphere,
+                size: 1.0,
+                material: PaletteIndex::new(2).unwrap(),
+            },
+        )
+        .unwrap();
+    let leaf_id = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::SetMeshMaterial {
+                node_id: leaf_id,
+                material: tessel_core::MeshMaterial {
+                    wrap_sss_strength: 0.72,
+                    sss_tint: [0.85, 0.95, 0.25],
+                    dissolve_noise_scale: 14.0,
+                    dissolve_threshold: 0.3,
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+
+    let (glb, _) = export_glb_bytes(&scene, ExportPreset::Godot4).expect("C2b GLB export");
+    let _gltf_doc = gltf::Gltf::from_slice(&glb).expect("GLB must remain valid glTF 2.0");
+    let json_len = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
+    let root: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
+    let mats = root["materials"].as_array().expect("materials array");
+
+    // Steam palette group exports safe alphaMode="BLEND" + fresnel/dissolve extras.
+    assert!(
+        mats.iter().any(|m| {
+            m.get("alphaMode").and_then(|v| v.as_str()) == Some("BLEND")
+                && m.get("extras")
+                    .and_then(|e| e.get("tessel_fresnel_fade_power"))
+                    .and_then(|v| v.as_f64())
+                    .is_some_and(|p| (p - 2.5).abs() < 1e-3)
+        }),
+        "fresnel_fade_power palette group must emit safe glTF alphaMode=BLEND + extras"
+    );
+
+    // OrganicLeaf exports safe alphaMode="MASK" + wrap_sss/sss_tint/dissolve extras.
+    assert!(
+        mats.iter().any(|m| {
+            m.get("alphaMode").and_then(|v| v.as_str()) == Some("MASK")
+                && m.get("extras")
+                    .and_then(|e| e.get("tessel_wrap_sss_strength"))
+                    .and_then(|v| v.as_f64())
+                    .is_some_and(|w| (w - 0.72).abs() < 1e-3)
+                && m.get("extras")
+                    .and_then(|e| e.get("tessel_dissolve_threshold"))
+                    .and_then(|v| v.as_f64())
+                    .is_some_and(|t| (t - 0.3).abs() < 1e-3)
+        }),
+        "wrap_sss + dissolve mesh must emit safe glTF alphaMode=MASK + extras"
+    );
+
+    // Roundtrip GLB module import recovers C2b material extras cleanly.
+    let imported = crate::mesh_io::import_glb_module_bytes(&glb, PaletteIndex::new(1).unwrap())
+        .expect("import C2b GLB");
+    assert!(
+        imported.parts.iter().any(|p| {
+            (p.mesh.material.wrap_sss_strength - 0.72).abs() < 1e-3
+                && (p.mesh.material.dissolve_threshold - 0.3).abs() < 1e-3
+                && (p.mesh.material.dissolve_noise_scale - 14.0).abs() < 1e-3
+        }),
+        "GLB roundtrip must preserve C2b extras into MeshMaterial"
+    );
+}

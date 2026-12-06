@@ -9,7 +9,7 @@ use super::helpers::{
     node_world_matrices,
 };
 
-/// Material grouping key for palette-driven (voxel / default low-poly) triangles in glTF 2.0 export (`H1`).
+/// Material grouping key for palette-driven (voxel / default low-poly) triangles in glTF 2.0 export (`H1`, extended in `C2b`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct PaletteMaterialGroup {
     pub is_default: bool,
@@ -19,6 +19,11 @@ pub(crate) struct PaletteMaterialGroup {
     pub emissive_rgb_bits: [u32; 3],
     pub transmission_bits: u32,
     pub ior_bits: u32,
+    pub wrap_sss_bits: u32,
+    pub sss_tint_bits: [u32; 3],
+    pub fresnel_fade_bits: u32,
+    pub dissolve_scale_bits: u32,
+    pub dissolve_threshold_bits: u32,
 }
 
 impl PaletteMaterialGroup {
@@ -31,6 +36,11 @@ impl PaletteMaterialGroup {
             emissive_rgb_bits: [0.0_f32.to_bits(); 3],
             transmission_bits: 0.0_f32.to_bits(),
             ior_bits: 1.5_f32.to_bits(),
+            wrap_sss_bits: 0.0_f32.to_bits(),
+            sss_tint_bits: [1.0_f32.to_bits(), 0.35_f32.to_bits(), 0.2_f32.to_bits()],
+            fresnel_fade_bits: 0.0_f32.to_bits(),
+            dissolve_scale_bits: 6.0_f32.to_bits(),
+            dissolve_threshold_bits: 0.0_f32.to_bits(),
         }
     }
 
@@ -43,11 +53,22 @@ impl PaletteMaterialGroup {
         let emissive = e.emissive.clamp(0.0, 20.0);
         let transmission = e.transmission.clamp(0.0, 1.0);
         let ior = e.ior.clamp(1.0, 2.5);
+        let wrap_sss = e.wrap_sss_strength.clamp(0.0, 1.0);
+        let sss_tint = [
+            e.sss_tint[0].clamp(0.0, 1.0),
+            e.sss_tint[1].clamp(0.0, 1.0),
+            e.sss_tint[2].clamp(0.0, 1.0),
+        ];
+        let fresnel_fade = e.fresnel_fade_power.clamp(0.0, 8.0);
+        let dissolve_scale = e.dissolve_noise_scale.clamp(0.5, 64.0);
+        let dissolve_threshold = e.dissolve_threshold.clamp(0.0, 1.0);
+        let has_c2b = wrap_sss > 1e-4 || fresnel_fade > 1e-4 || dissolve_threshold > 1e-4;
         let is_default = metallic == 0.0
             && (roughness - 0.85).abs() < 1e-4
             && emissive == 0.0
             && transmission == 0.0
-            && (ior - 1.5).abs() < 1e-4;
+            && (ior - 1.5).abs() < 1e-4
+            && !has_c2b;
         if is_default {
             return Self::default_matte();
         }
@@ -80,6 +101,15 @@ impl PaletteMaterialGroup {
             ],
             transmission_bits: transmission.to_bits(),
             ior_bits: ior.to_bits(),
+            wrap_sss_bits: wrap_sss.to_bits(),
+            sss_tint_bits: [
+                sss_tint[0].to_bits(),
+                sss_tint[1].to_bits(),
+                sss_tint[2].to_bits(),
+            ],
+            fresnel_fade_bits: fresnel_fade.to_bits(),
+            dissolve_scale_bits: dissolve_scale.to_bits(),
+            dissolve_threshold_bits: dissolve_threshold.to_bits(),
         }
     }
 
@@ -109,6 +139,36 @@ impl PaletteMaterialGroup {
 
     pub fn ior(&self) -> f32 {
         f32::from_bits(self.ior_bits)
+    }
+
+    pub fn wrap_sss_strength(&self) -> f32 {
+        f32::from_bits(self.wrap_sss_bits)
+    }
+
+    pub fn sss_tint(&self) -> [f32; 3] {
+        [
+            f32::from_bits(self.sss_tint_bits[0]),
+            f32::from_bits(self.sss_tint_bits[1]),
+            f32::from_bits(self.sss_tint_bits[2]),
+        ]
+    }
+
+    pub fn fresnel_fade_power(&self) -> f32 {
+        f32::from_bits(self.fresnel_fade_bits)
+    }
+
+    pub fn dissolve_noise_scale(&self) -> f32 {
+        f32::from_bits(self.dissolve_scale_bits)
+    }
+
+    pub fn dissolve_threshold(&self) -> f32 {
+        f32::from_bits(self.dissolve_threshold_bits)
+    }
+
+    pub fn has_c2b_shading(&self) -> bool {
+        self.wrap_sss_strength() > 1e-4
+            || self.fresnel_fade_power() > 1e-4
+            || self.dissolve_threshold() > 1e-4
     }
 }
 
