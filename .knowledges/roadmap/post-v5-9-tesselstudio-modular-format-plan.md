@@ -1,6 +1,6 @@
 # [URGENT / P0] Post-v5.9 Modular `.tessel` & `.tesselstudio` Architecture, `type_file`, Two-Tier `tessel_change`, `View Renderer` & Performance Plan
 
-**Status:** `DONE` (**`MF1a–MF6: DONE`** — `0` sub-fase `hydrogen` tersisa, `0` sub-fase `neon` tersisa; seluruh Wave 1 `tessel-core`, Wave 2 `MF2a+MF2b+MF3`, Wave 3 `MF4a+MF4b+MF4c`, dan Wave 4 `MF5a+MF5b+MF5c+MF5d+MF6` selesai melalui commit `30a1cbb`; antrean backlog `C1c–D3b` dapat dilanjutkan kembali saat diminta)
+**Status:** `DONE` (**`MF1a–MF6: DONE`** — `0` sub-fase `hydrogen` tersisa, `0` sub-fase `neon` tersisa; seluruh Wave 1 `tessel-core`, Wave 2 `MF2a+MF2b+MF3`, Wave 3 `MF4a+MF4b+MF4c`, dan Wave 4 `MF5a+MF5b+MF5c+MF5d+MF6` selesai melalui commit `30a1cbb`; antrean backlog `C1c–D3b` berjalan: `C1c: DONE` via commit `ee9c76c`, sisa backlog `C2b–D3b`)
 
 ## Model Routing
 

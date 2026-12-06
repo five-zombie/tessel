@@ -41,17 +41,19 @@
 - `MeshPass.render_shadow_map_with_options` (method, line 1743) calls 1 linked, 1 skipped (external-callee 1)
 - `MeshPass.render_shadow_map_with_culling` (method, line 1778) calls 52 linked, 116 skipped (local-receiver 111, external-callee 5)
 - `MeshPass.update_scene_lights` (method, line 2138) calls 1 linked, 2 skipped (local-receiver 2)
-- `MeshPass.draw_structural_clay` (method, line 2145) calls 1 linked, 0 skipped
-- `MeshPass.draw_structural_clay_culled` (method, line 2150) calls 4 linked, 56 skipped (local-receiver 56)
-- `MeshPass.draw_opaque` (method, line 2276) calls 1 linked, 0 skipped
-- `MeshPass.draw_opaque_culled` (method, line 2285) calls 6 linked, 79 skipped (local-receiver 79)
-- `MeshPass.draw_translucent` (method, line 2480) calls 1 linked, 0 skipped
-- `MeshPass.draw_translucent_with_draft` (method, line 2491) calls 1 linked, 0 skipped
-- `MeshPass.draw_translucent_culled` (method, line 2502) calls 1 linked, 36 skipped (local-receiver 36)
-- `create_glass_opaque_bind_group` (function, line 2561) calls 0 linked, 4 skipped (local-receiver 3, external-callee 1)
-- `sort_back_to_front_indices` (function, line 2584) calls 0 linked, 10 skipped (local-receiver 10)
-- `upload_optional_rgba_texture` (function, line 2597) calls 0 linked, 12 skipped (local-receiver 7, external-callee 5)
-- `f32_to_f16_bits` (function, line 2650) calls 0 linked, 4 skipped (local-receiver 4)
-- `f32_to_f16_bits_encodes_material_values_accurately` (function, line 2686)
-- `sort_back_to_front_orders_farthest_centroid_first` (function, line 2696) calls 0 linked, 1 skipped (local-receiver 1)
-- `compute_light_view_proj_frames_scene_bounds_in_clip_space` (function, line 2707) calls 2 linked, 6 skipped (local-receiver 6)
+- `MeshPass.model_bgl` (method, line 2144) calls 0 linked, 1 skipped (local-receiver 1)
+- `MeshPass.draw_opaque_structural_prepass` (method, line 2150) calls 4 linked, 47 skipped (local-receiver 47)
+- `MeshPass.draw_structural_clay` (method, line 2265) calls 1 linked, 0 skipped
+- `MeshPass.draw_structural_clay_culled` (method, line 2270) calls 4 linked, 56 skipped (local-receiver 56)
+- `MeshPass.draw_opaque` (method, line 2396) calls 1 linked, 0 skipped
+- `MeshPass.draw_opaque_culled` (method, line 2405) calls 6 linked, 79 skipped (local-receiver 79)
+- `MeshPass.draw_translucent` (method, line 2600) calls 1 linked, 0 skipped
+- `MeshPass.draw_translucent_with_draft` (method, line 2611) calls 1 linked, 0 skipped
+- `MeshPass.draw_translucent_culled` (method, line 2622) calls 1 linked, 36 skipped (local-receiver 36)
+- `create_glass_opaque_bind_group` (function, line 2681) calls 0 linked, 4 skipped (local-receiver 3, external-callee 1)
+- `sort_back_to_front_indices` (function, line 2704) calls 0 linked, 10 skipped (local-receiver 10)
+- `upload_optional_rgba_texture` (function, line 2717) calls 0 linked, 12 skipped (local-receiver 7, external-callee 5)
+- `f32_to_f16_bits` (function, line 2770) calls 0 linked, 4 skipped (local-receiver 4)
+- `f32_to_f16_bits_encodes_material_values_accurately` (function, line 2806)
+- `sort_back_to_front_orders_farthest_centroid_first` (function, line 2816) calls 0 linked, 1 skipped (local-receiver 1)
+- `compute_light_view_proj_frames_scene_bounds_in_clip_space` (function, line 2827) calls 2 linked, 6 skipped (local-receiver 6)

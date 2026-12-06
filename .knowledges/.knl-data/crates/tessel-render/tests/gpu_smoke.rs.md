@@ -24,3 +24,4 @@
 - `smoke_mf4c_unified_culling_zone_portal_view_range_and_wall_occluder_vs_transparent_divider` (function, line 2919) calls 12 linked, 72 skipped (local-receiver 47, external-callee 25)
 - `smoke_mf4c_near_mid_shadow_frustum_32_ref_rebuild_budget_and_config_isolation` (function, line 3162) calls 12 linked, 58 skipped (local-receiver 50, external-callee 8)
 - `smoke_mf5c_view_renderer_renders_poly_voxel_pixel_and_capsule_overlay` (function, line 3360) calls 8 linked, 41 skipped (local-receiver 35, external-callee 6)
+- `smoke_c1c_realtime_ssao_contact_shadows_draft_bypass_and_msaa_parity` (function, line 3511) calls 10 linked, 50 skipped (local-receiver 30, external-callee 20)

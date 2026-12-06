@@ -1,0 +1,23 @@
+# crates/tessel-render/src/ssao_pass.rs
+
+- imports: 5 exact, 0 lazy (6 specifiers unresolved)
+- `SsaoGbufferUniform` (struct, line 24)
+- `SsaoUniform` (struct, line 32)
+- `SsaoBlurUniform` (struct, line 45)
+- `halton` (function, line 53)
+- `build_ssao_kernel` (function, line 66) calls 2 linked, 8 skipped (local-receiver 8)
+- `build_ssao_noise_texels` (function, line 86) calls 0 linked, 5 skipped (local-receiver 5)
+- `SsaoTargets` (struct, line 96)
+- `create_ssao_targets` (function, line 109) calls 0 linked, 17 skipped (local-receiver 11, external-callee 6)
+- `create_gbuffer_pipelines` (function, line 175) calls 2 linked, 20 skipped (local-receiver 8, external-callee 12)
+- `SsaoPass` (struct, line 239)
+- `SsaoPass.new` (method, line 266) calls 5 linked, 77 skipped (local-receiver 47, external-callee 30)
+- `SsaoPass.upload_noise_if_needed` (method, line 584) calls 1 linked, 5 skipped (local-receiver 3, external-callee 2)
+- `SsaoPass.output_view` (method, line 611)
+- `SsaoPass.render_count` (method, line 616) calls 0 linked, 1 skipped (local-receiver 1)
+- `SsaoPass.rebind_model_bgl` (method, line 621) calls 1 linked, 0 skipped
+- `SsaoPass.resize` (method, line 629) calls 2 linked, 2 skipped (local-receiver 2)
+- `SsaoPass.execute` (method, line 651) calls 4 linked, 55 skipped (local-receiver 45, external-callee 10)
+- `build_ssao_bind_groups` (function, line 822) calls 0 linked, 19 skipped (local-receiver 16, external-callee 3)
+- `ssao_kernel_and_noise_are_deterministic_and_within_hemisphere` (function, line 914) calls 2 linked, 3 skipped (local-receiver 3)
+- `ssao_uniform_layouts_match_wgsl_alignment` (function, line 936)

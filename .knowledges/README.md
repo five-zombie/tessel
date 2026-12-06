@@ -36,7 +36,7 @@
   - **Tini-Plans Pecahan External Feedback**:
     - `post-v5-9-mcp-timeout-sse-and-chunked-screenshot-plan.md` (`DONE` — `B3a–B3b: DONE`)
     - `post-v5-9-ibl-hemisphere-and-multi-light-plan.md` (`C1a: DONE; C1b: DONE`)
-    - `post-v5-9-realtime-ssao-plan.md` (`C1c: PENDING`)
+    - `post-v5-9-realtime-ssao-plan.md` (`C1c: DONE`, commit `ee9c76c`)
     - `post-v5-9-soft-shadows-sss-and-dissolve-plan.md` (`C2a: DONE; C2b: PENDING`)
     - `post-v5-9-post-process-grading-dof-and-reflections-plan.md` (`C2c–C2d: PENDING`)
     - `post-v5-9-decals-and-static-batching-plan.md` (`C2e–C2f: PENDING`)
