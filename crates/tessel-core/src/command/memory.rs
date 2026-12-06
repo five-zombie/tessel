@@ -273,6 +273,20 @@ pub fn estimate_undo_delta_bytes(delta: &UndoDelta) -> usize {
             .len()
             .saturating_mul(8)
             .saturating_add(previous_palette.len().saturating_mul(64)),
+        UndoDelta::RemoveImportedModuleGroup {
+            inserted_ids,
+            previous_palette,
+            previous_rig,
+            ..
+        } => inserted_ids
+            .len()
+            .saturating_mul(8)
+            .saturating_add(previous_palette.len().saturating_mul(64))
+            .saturating_add(
+                previous_rig
+                    .as_deref()
+                    .map_or(0, estimate_character_rig_bytes),
+            ),
         UndoDelta::RestoreSceneState(scene) => estimate_scene_state_bytes(scene),
         UndoDelta::Transaction(deltas) => deltas.iter().fold(0usize, |acc, d| {
             acc.saturating_add(estimate_undo_delta_bytes(d))
@@ -319,6 +333,22 @@ pub fn estimate_command_bytes(cmd: &Command) -> usize {
             }
             e
         }),
+        Command::ImportModuleGroup { nodes, rig, .. } => {
+            let nodes_bytes = nodes.iter().fold(0usize, |acc, n| {
+                let mut e = acc.saturating_add(128);
+                if let Some(m) = &n.lowpoly_mesh {
+                    e = e.saturating_add(estimate_mesh_bytes(m));
+                }
+                if let Some(v) = &n.voxel_volume {
+                    e = e.saturating_add(estimate_voxel_volume_bytes(v));
+                }
+                if let Some(c) = &n.pixel_canvas {
+                    e = e.saturating_add(estimate_pixel_canvas_bytes(c));
+                }
+                e
+            });
+            nodes_bytes.saturating_add(rig.as_deref().map_or(0, estimate_character_rig_bytes))
+        }
         Command::Transaction(cmds) => cmds.iter().fold(0usize, |acc, c| {
             acc.saturating_add(estimate_command_bytes(c))
         }),

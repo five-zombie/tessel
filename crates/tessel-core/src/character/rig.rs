@@ -394,6 +394,78 @@ pub struct CharacterRig {
 }
 
 impl CharacterRig {
+    /// Remaps all `NodeId` references stored in bindings, masks, overrides, unrigged sets,
+    /// and animation tracks using `id_map` (`old_node_id.0 -> new_node_id`). References whose
+    /// source IDs are absent from `id_map` are dropped so imported rigs never dangle (`MF3`).
+    pub fn remap_node_ids(&mut self, id_map: &BTreeMap<u64, NodeId>) {
+        self.bindings.retain_mut(|b| {
+            if let Some(&mapped) = id_map.get(&b.node_id.0) {
+                b.node_id = mapped;
+                true
+            } else {
+                false
+            }
+        });
+        self.node_bone_masks = std::mem::take(&mut self.node_bone_masks)
+            .into_iter()
+            .filter_map(|(id, mask)| id_map.get(&id.0).map(|&m| (m, mask)))
+            .collect();
+        self.node_visibility = std::mem::take(&mut self.node_visibility)
+            .into_iter()
+            .filter_map(|(id, vis)| id_map.get(&id.0).map(|&m| (m, vis)))
+            .collect();
+        self.node_parent_overrides = std::mem::take(&mut self.node_parent_overrides)
+            .into_iter()
+            .filter_map(|(id, ov)| id_map.get(&id.0).map(|&m| (m, ov)))
+            .collect();
+        self.node_transform_overrides = std::mem::take(&mut self.node_transform_overrides)
+            .into_iter()
+            .filter_map(|(id, ov)| id_map.get(&id.0).map(|&m| (m, ov)))
+            .collect();
+        self.morph_weights = std::mem::take(&mut self.morph_weights)
+            .into_iter()
+            .filter_map(|((id, name), w)| id_map.get(&id.0).map(|&m| ((m, name), w)))
+            .collect();
+        self.unrigged_nodes = std::mem::take(&mut self.unrigged_nodes)
+            .into_iter()
+            .filter_map(|id| id_map.get(&id.0).copied())
+            .collect();
+        for clip in &mut self.animations {
+            clip.morph_tracks.retain_mut(|t| {
+                if let Some(&mapped) = id_map.get(&t.node.0) {
+                    t.node = mapped;
+                    true
+                } else {
+                    false
+                }
+            });
+            clip.visibility_tracks.retain_mut(|t| {
+                if let Some(&mapped) = id_map.get(&t.node.0) {
+                    t.node = mapped;
+                    true
+                } else {
+                    false
+                }
+            });
+            clip.parent_switch_tracks.retain_mut(|t| {
+                if let Some(&mapped) = id_map.get(&t.node.0) {
+                    t.node = mapped;
+                    true
+                } else {
+                    false
+                }
+            });
+            clip.node_transform_tracks.retain_mut(|t| {
+                if let Some(&mapped) = id_map.get(&t.node.0) {
+                    t.node = mapped;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+
     /// Creates a standard 7-bone biped humanoid skeleton with starter Idle & Walk animations.
     pub fn biped_template() -> Self {
         let bone = |id: u32, name: &str, parent: Option<u32>, pos: Vec3| {

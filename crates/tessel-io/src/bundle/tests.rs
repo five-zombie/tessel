@@ -804,3 +804,729 @@ fn mf2b_convert_v1_preserves_existing_bak_and_rejects_non_legacy() {
 
     let _ = fs::remove_dir_all(&work_dir);
 }
+
+#[test]
+fn mf3_contextual_tessel_import_remaps_ids_and_palette_supports_child_group_and_undo_redo() {
+    use crate::bundle::{
+        import_module_into_scene, ContextualGroupPlacement, ImportedSourceKind,
+        ModuleImportOptions, ModuleImportTarget,
+    };
+    use tessel_core::{HistoryStack, PaletteEntry, Transform};
+
+    let work_dir = unique_test_dir("mf3_contextual_tessel");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    // 1. Author standalone `.tessel` asset ("sports_coupe.tessel") with a custom neon palette slot
+    //    on index 4 (deliberately colliding with default studio Amber at index 4) + MidPoly tier + rig.
+    let mut car_scene = SceneState::new();
+    let custom_red_idx = PaletteIndex::new(4).unwrap();
+    let mut custom_red = PaletteEntry::matte("RacingCrimson", Rgba8::rgb(235, 18, 34));
+    custom_red.metallic = 0.7;
+    custom_red.roughness = 0.25;
+    Command::SetPaletteEntry {
+        index: custom_red_idx,
+        entry: custom_red.clone(),
+    }
+    .apply(&mut car_scene)
+    .unwrap();
+    Command::CreatePrimitiveMesh {
+        name: "CoupeBody".into(),
+        kind: PrimitiveKind::Cube,
+        size: 1.2,
+        material: custom_red_idx,
+    }
+    .apply(&mut car_scene)
+    .unwrap();
+    let car_mesh_id = car_scene.selected_node.unwrap();
+    Command::SetMeshTexture {
+        node_id: car_mesh_id,
+        texture: Some(MeshTexture::solid(16, 16, Rgba8::rgb(235, 18, 34))),
+    }
+    .apply(&mut car_scene)
+    .unwrap();
+    Command::ApplyBipedRig.apply(&mut car_scene).unwrap();
+
+    let car_bundle_path = work_dir.join("sports_coupe.tessel");
+    save_asset_bundle(
+        &car_bundle_path,
+        &car_scene,
+        &SaveBundleOptions::default().with_asset_type_file(GroupTypeFile::MidPoly),
+    )
+    .unwrap();
+
+    // 2. Build a `.tesselstudio` workspace with a LowPoly showroom group.
+    let mut studio = SceneState::new();
+    let mut history = HistoryStack::new();
+    let orig_studio_slot4 = studio.palette.get(custom_red_idx).unwrap().clone();
+    history
+        .execute(
+            &mut studio,
+            Command::CreateGroupNode {
+                name: "ShowroomRoot".into(),
+                transform: Transform {
+                    translation: Vec3::new(10.0, 0.0, 0.0),
+                    ..Transform::default()
+                },
+                parent: None,
+            },
+        )
+        .unwrap();
+    let showroom_root = studio.selected_node.unwrap();
+    history
+        .execute(
+            &mut studio,
+            Command::CreatePrimitiveMesh {
+                name: "ShowroomFloor".into(),
+                kind: PrimitiveKind::Cube,
+                size: 8.0,
+                material: custom_red_idx,
+            },
+        )
+        .unwrap();
+    let floor_id = studio.selected_node.unwrap();
+    history
+        .execute(
+            &mut studio,
+            Command::SetNodeParent {
+                node_id: floor_id,
+                parent: Some(showroom_root),
+            },
+        )
+        .unwrap();
+    let showroom_gp = GroupPath::studio_group("zona_f_showroom").unwrap();
+    let mut showroom_ref = RenderRefEntry::new(showroom_gp.clone(), GroupTypeFile::LowPoly);
+    showroom_ref.root_node_id = Some(showroom_root);
+    showroom_ref.member_node_ids = BTreeSet::from([showroom_root, floor_id]);
+    showroom_ref.occluder_role = OccluderRole::Occluder;
+    showroom_ref.collision_profile = CollisionProfile::StaticTrimesh;
+    history
+        .execute(&mut studio, Command::UpsertRenderRef(showroom_ref))
+        .unwrap();
+
+    // 3. Auto placement WITH NO selected node -> creates top-level main `group-scenes/sports_coupe`.
+    studio.selected_node = None;
+    let main_report = import_module_into_scene(
+        &mut studio,
+        Some(&mut history),
+        &car_bundle_path,
+        &ModuleImportOptions {
+            target: ModuleImportTarget::Studio,
+            placement: ContextualGroupPlacement::Auto,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(main_report.source_kind, ImportedSourceKind::TesselAsset);
+    assert_eq!(main_report.group_path.as_str(), "group-scenes/sports_coupe");
+    assert!(!main_report.is_child_group);
+    assert_eq!(main_report.type_file, GroupTypeFile::MidPoly);
+    assert!(main_report.imported_rig);
+    assert!(main_report.animation_count >= 2);
+    // Original studio slot 4 (Amber) must NEVER be clobbered; RacingCrimson remapped to a new free slot!
+    assert_eq!(
+        studio.palette.get(custom_red_idx).unwrap(),
+        &orig_studio_slot4
+    );
+    let remapped_slot = main_report.palette_remap[&custom_red_idx];
+    assert_ne!(remapped_slot, custom_red_idx);
+    assert_eq!(studio.palette.get(remapped_slot).unwrap(), &custom_red);
+    let imported_mesh_id = main_report
+        .allocated_node_ids
+        .iter()
+        .copied()
+        .find(|id| studio.lowpoly_meshes.contains_key(id))
+        .unwrap();
+    assert_eq!(
+        studio.lowpoly_meshes[&imported_mesh_id].faces[0].material,
+        remapped_slot
+    );
+
+    // Undo cleanly removes imported main group, nodes, rig, and newly allocated palette slot!
+    history.undo(&mut studio).unwrap();
+    assert!(!studio.render_refs.contains_key(&main_report.group_path));
+    assert!(studio.character_rig.is_none());
+    assert!(studio.palette.get(remapped_slot).is_none());
+
+    // 4. Auto placement WITH `showroom_root` selected -> automatically creates `child-group`
+    //    `group-scenes/zona_f_showroom/sports_coupe` isolated to `mid-poly` inside `low-poly` parent!
+    studio.selected_node = Some(showroom_root);
+    let child_report = import_module_into_scene(
+        &mut studio,
+        Some(&mut history),
+        &car_bundle_path,
+        &ModuleImportOptions {
+            target: ModuleImportTarget::Studio,
+            placement: ContextualGroupPlacement::Auto,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        child_report.group_path.as_str(),
+        "group-scenes/zona_f_showroom/sports_coupe"
+    );
+    assert!(child_report.is_child_group);
+    assert_eq!(child_report.type_file, GroupTypeFile::MidPoly);
+    assert_eq!(
+        studio.render_refs[&showroom_gp].type_file,
+        GroupTypeFile::LowPoly
+    );
+    assert_eq!(
+        studio.render_refs[&child_report.group_path].type_file,
+        GroupTypeFile::MidPoly
+    );
+    let child_root = child_report.root_node_id.unwrap();
+    assert_eq!(studio.nodes[&child_root].parent, Some(showroom_root));
+
+    // Save & reload `.tesselstudio` bundle after contextual import to verify full storage compliance.
+    let studio_dir = work_dir.join("mall_showroom.tesselstudio");
+    save_studio_bundle(&studio_dir, &studio, &SaveBundleOptions::default()).unwrap();
+    let reloaded = load_studio_bundle(&studio_dir).unwrap();
+    assert_eq!(reloaded.scene.render_refs.len(), 2);
+    assert_eq!(
+        reloaded.scene.render_refs[&child_report.group_path].type_file,
+        GroupTypeFile::MidPoly
+    );
+
+    // 5. Reject nested `.tesselstudio` import explicitly with `UnsupportedNestedStudioImport`!
+    assert!(matches!(
+        import_module_into_scene(
+            &mut studio,
+            Some(&mut history),
+            &studio_dir,
+            &ModuleImportOptions::default(),
+        ),
+        Err(IoError::UnsupportedNestedStudioImport(_))
+    ));
+
+    // 6. Reject import while View Renderer read-only lock is active!
+    studio.view_renderer.active = true;
+    assert!(matches!(
+        import_module_into_scene(
+            &mut studio,
+            Some(&mut history),
+            &car_bundle_path,
+            &ModuleImportOptions::default(),
+        ),
+        Err(IoError::Core(tessel_core::CoreError::ViewRendererReadOnly))
+    ));
+    studio.view_renderer.active = false;
+
+    // 7. Reject legacy v1/v2 `.tessel` archive during module import with `LegacyFormatRequiresConverter`!
+    let legacy_file = work_dir.join("legacy_prop.tessel");
+    save_tessel_project_atomic(&legacy_file, &car_scene).unwrap();
+    assert!(matches!(
+        import_module_into_scene(
+            &mut studio,
+            Some(&mut history),
+            &legacy_file,
+            &ModuleImportOptions::default(),
+        ),
+        Err(IoError::LegacyFormatRequiresConverter { schema_version: 2 })
+    ));
+
+    // Redo/Undo check after child import.
+    history.undo(&mut studio).unwrap();
+    assert!(!studio.render_refs.contains_key(&child_report.group_path));
+    history.redo(&mut studio).unwrap();
+    assert!(studio.render_refs.contains_key(&child_report.group_path));
+
+    let _ = fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn mf3_glb_and_obj_contextual_import_preserves_materials_rig_and_standalone_rules() {
+    use crate::bundle::{
+        import_module_into_scene, ContextualGroupPlacement, ImportedSourceKind,
+        ModuleImportOptions, ModuleImportTarget,
+    };
+    use crate::gltf::export_glb_bytes;
+    use crate::ExportPreset;
+
+    let work_dir = unique_test_dir("mf3_glb_obj_import");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    // 1. Export a rich `.glb` (PBR metallic/roughness/glass/IOR + RGBA texture + biped rig).
+    let mut src = SceneState::new();
+    Command::CreatePrimitiveMesh {
+        name: "GlassLantern".into(),
+        kind: PrimitiveKind::Cube,
+        size: 1.0,
+        material: PaletteIndex::new(2).unwrap(),
+    }
+    .apply(&mut src)
+    .unwrap();
+    let lantern_id = src.selected_node.unwrap();
+    Command::SetMeshTexture {
+        node_id: lantern_id,
+        texture: Some(MeshTexture::solid(16, 16, Rgba8::rgb(120, 210, 255))),
+    }
+    .apply(&mut src)
+    .unwrap();
+    Command::SetMeshMaterial {
+        node_id: lantern_id,
+        material: tessel_core::MeshMaterial {
+            metallic: 0.35,
+            roughness: 0.15,
+            emissive: [0.2, 0.8, 1.0],
+            emissive_intensity: 3.5,
+            transmission: 0.75,
+            ior: 1.48,
+            double_sided: true,
+            ..Default::default()
+        },
+    }
+    .apply(&mut src)
+    .unwrap();
+    Command::ApplyBipedRig.apply(&mut src).unwrap();
+
+    let (glb_bytes, _) = export_glb_bytes(&src, ExportPreset::Godot4).unwrap();
+    let glb_path = work_dir.join("lantern_hero.glb");
+    fs::write(&glb_path, &glb_bytes).unwrap();
+
+    // 2. Import `.glb` into `.tesselstudio` as a single `mid-high-poly` group; verify PBR + texture + rig survive.
+    let mut studio = SceneState::new();
+    let glb_rep = import_module_into_scene(
+        &mut studio,
+        None,
+        &glb_path,
+        &ModuleImportOptions {
+            target: ModuleImportTarget::Studio,
+            placement: ContextualGroupPlacement::MainGroup,
+            type_file_override: Some(GroupTypeFile::MidHighPoly),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(glb_rep.source_kind, ImportedSourceKind::Glb);
+    assert_eq!(glb_rep.group_path.as_str(), "group-scenes/lantern_hero");
+    assert_eq!(glb_rep.type_file, GroupTypeFile::MidHighPoly);
+    assert!(glb_rep.imported_rig);
+    assert!(glb_rep.animation_count >= 2);
+    let imported_mesh = studio.lowpoly_meshes.values().next().unwrap();
+    assert!(imported_mesh.texture.is_some());
+    assert!((imported_mesh.material.metallic - 0.35).abs() < 1e-3);
+    assert!((imported_mesh.material.transmission - 0.75).abs() < 1e-3);
+    assert!((imported_mesh.material.ior - 1.48).abs() < 1e-3);
+    assert!((imported_mesh.material.emissive_intensity - 3.5).abs() < 1e-3);
+    assert!(imported_mesh.material.double_sided);
+
+    // Reject non-poly `type_file_override` (e.g. Pixel) for `.glb` import.
+    assert!(matches!(
+        import_module_into_scene(
+            &mut studio,
+            None,
+            &glb_path,
+            &ModuleImportOptions {
+                target: ModuleImportTarget::Studio,
+                type_file_override: Some(GroupTypeFile::Pixel),
+                ..Default::default()
+            },
+        ),
+        Err(IoError::GroupTypeViolation { .. })
+    ));
+
+    // 3. Multi-object `.obj` imports both parts inside ONE group; standalone `.tessel` puts items
+    //    directly into `group-scene` and rejects `ChildOf`.
+    let obj_text = "\
+o PillarBase
+v 0 0 0
+v 1 0 0
+v 1 1 0
+v 0 1 0
+f 1 2 3 4
+o PillarCap
+v 0 1 0
+v 1 1 0
+v 1 2 0
+v 0 2 0
+f 5 6 7 8
+";
+    let obj_path = work_dir.join("column.obj");
+    fs::write(&obj_path, obj_text).unwrap();
+
+    let mut standalone = SceneState::new();
+    let obj_rep = import_module_into_scene(
+        &mut standalone,
+        None,
+        &obj_path,
+        &ModuleImportOptions {
+            target: ModuleImportTarget::StandaloneAsset,
+            placement: ContextualGroupPlacement::Auto,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(obj_rep.source_kind, ImportedSourceKind::Obj);
+    assert_eq!(obj_rep.group_path.as_str(), "group-scene");
+    assert_eq!(obj_rep.allocated_node_ids.len(), 2);
+    assert_eq!(standalone.render_refs.len(), 1);
+
+    // Standalone `.tessel` rejects `ChildOf` placement.
+    assert!(matches!(
+        import_module_into_scene(
+            &mut standalone,
+            None,
+            &obj_path,
+            &ModuleImportOptions {
+                target: ModuleImportTarget::StandaloneAsset,
+                placement: ContextualGroupPlacement::ChildOf(GroupPath::single_asset_root()),
+                ..Default::default()
+            },
+        ),
+        Err(IoError::InvalidBundleLayout(_))
+    ));
+
+    let _ = fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn mf3_b7_deduplication_png_cache_khr_quantization_and_modular_godot4_export() {
+    use crate::bundle::{
+        export_modular_studio, GodotStudioManifest, ModularExportFormat, ModularExportOptions,
+        GODOT_MODULAR_MANIFEST_FORMAT,
+    };
+    use crate::gltf::{export_glb_bytes_with_glb_options, GlbExportOptions, GlbPngCache};
+    use crate::mesh_io::import_glb_module_bytes;
+    use crate::ExportOptions;
+    use tessel_core::Transform;
+
+    let work_dir = unique_test_dir("mf3_modular_godot4");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    // 1. Verify B7 vertex deduplication, PNG caching, and `KHR_mesh_quantization` directly.
+    let mut test_scene = SceneState::new();
+    let shared_tex = MeshTexture::solid(64, 64, Rgba8::rgb(180, 140, 90));
+    for (idx, x) in [(0, 0.0_f32), (1, 3.0_f32)] {
+        Command::CreatePrimitiveMesh {
+            name: format!("Prop_{idx}"),
+            kind: PrimitiveKind::Cube,
+            size: 1.5,
+            material: PaletteIndex::new(3).unwrap(),
+        }
+        .apply(&mut test_scene)
+        .unwrap();
+        let nid = test_scene.selected_node.unwrap();
+        Command::SetNodeTransform {
+            node_id: nid,
+            transform: Transform {
+                translation: Vec3::new(x, 0.0, 0.0),
+                ..Transform::default()
+            },
+        }
+        .apply(&mut test_scene)
+        .unwrap();
+        Command::SetMeshTexture {
+            node_id: nid,
+            texture: Some(shared_tex.clone()),
+        }
+        .apply(&mut test_scene)
+        .unwrap();
+    }
+
+    let mut png_cache = GlbPngCache::default();
+    let unwelded_opts = GlbExportOptions {
+        base: ExportOptions::default(),
+        deduplicate_vertices: false,
+        quantize_mesh: false,
+    };
+    let dedup_opts = GlbExportOptions {
+        base: ExportOptions::default(),
+        deduplicate_vertices: true,
+        quantize_mesh: false,
+    };
+    let quant_opts = GlbExportOptions {
+        base: ExportOptions::default(),
+        deduplicate_vertices: true,
+        quantize_mesh: true,
+    };
+
+    let (glb_unwelded, tris_unwelded) =
+        export_glb_bytes_with_glb_options(&test_scene, unwelded_opts, Some(&mut png_cache))
+            .unwrap();
+    let (glb_dedup, tris_dedup) =
+        export_glb_bytes_with_glb_options(&test_scene, dedup_opts, Some(&mut png_cache)).unwrap();
+    let (glb_quant, tris_quant) =
+        export_glb_bytes_with_glb_options(&test_scene, quant_opts, Some(&mut png_cache)).unwrap();
+
+    assert_eq!(tris_unwelded, 24);
+    assert_eq!(tris_dedup, 24);
+    assert_eq!(tris_quant, 24);
+    assert!(
+        glb_dedup.len() < glb_unwelded.len(),
+        "deduplicated GLB ({}) must be smaller than unwelded ({})",
+        glb_dedup.len(),
+        glb_unwelded.len()
+    );
+    assert!(
+        glb_quant.len() < glb_dedup.len(),
+        "quantized GLB ({}) must be smaller than unquantized deduplicated ({})",
+        glb_quant.len(),
+        glb_dedup.len()
+    );
+    // Two identical textures in the same export + 3 exports reusing the cache => high cache hit count
+    // and only 1 deduplicated embedded PNG image inside the GLB!
+    assert!(
+        png_cache.hits() >= 4,
+        "expected >= 4 PNG cache hits, got {}",
+        png_cache.hits()
+    );
+    let parsed_dedup = gltf::Gltf::from_slice(&glb_dedup).unwrap();
+    assert_eq!(
+        parsed_dedup.images().count(),
+        1,
+        "identical MeshTextures across multiple nodes must be deduplicated into 1 embedded image"
+    );
+
+    // Inspect quantized GLB JSON for `KHR_mesh_quantization` in BOTH extensionsUsed & extensionsRequired,
+    // BYTE normalized normals, UNSIGNED_SHORT normalized UVs/positions, and verify roundtrip decode!
+    let q_json_len = u32::from_le_bytes(glb_quant[12..16].try_into().unwrap()) as usize;
+    let q_json: serde_json::Value =
+        serde_json::from_slice(&glb_quant[20..20 + q_json_len]).unwrap();
+    let ext_used: Vec<&str> = q_json["extensionsUsed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let ext_req: Vec<&str> = q_json["extensionsRequired"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(ext_used.contains(&"KHR_mesh_quantization"));
+    assert!(ext_req.contains(&"KHR_mesh_quantization"));
+    let accessors = q_json["accessors"].as_array().unwrap();
+    assert!(accessors
+        .iter()
+        .any(|a| { a["componentType"] == 5120 && a["normalized"] == true && a["type"] == "VEC3" }));
+    assert!(accessors
+        .iter()
+        .any(|a| { a["componentType"] == 5123 && a["normalized"] == true && a["type"] == "VEC3" }));
+    // Quantized GLB must also roundtrip back cleanly through `import_glb_module_bytes`!
+    let reimported_quant =
+        import_glb_module_bytes(&glb_quant, PaletteIndex::new(3).unwrap()).unwrap();
+    assert_eq!(reimported_quant.total_triangles, 24);
+    let max_x = reimported_quant
+        .parts
+        .iter()
+        .flat_map(|p| {
+            let m = glam::Mat4::from_scale_rotation_translation(
+                p.transform.scale,
+                p.transform.rotation,
+                p.transform.translation,
+            );
+            p.mesh
+                .vertices
+                .iter()
+                .map(move |v| m.transform_point3(*v).x)
+        })
+        .fold(f32::NEG_INFINITY, f32::max);
+    // Prop_1 sits at x=3.0 with size 1.5 -> max_x == 3.75 within 16-bit quantization tolerance.
+    assert!(
+        (max_x - 3.75).abs() < 1e-3,
+        "quantized GLB world position drifted: max_x={max_x}"
+    );
+
+    // 2. Build a multi-group `.tesselstudio` assembly (LowPoly Occluder showroom, MidPoly child car,
+    //    Instanced Voxel pillar, and Pixel screen) and run `export_modular_studio`!
+    let mut studio = SceneState::new();
+    studio.studio_render_config = StudioRenderConfig::studio_default();
+
+    // Group A: showroom (LowPoly, Occluder, StaticTrimesh)
+    Command::CreateGroupNode {
+        name: "Showroom".into(),
+        transform: Transform {
+            translation: Vec3::new(4.0, 0.0, -2.0),
+            ..Transform::default()
+        },
+        parent: None,
+    }
+    .apply(&mut studio)
+    .unwrap();
+    let show_root = studio.selected_node.unwrap();
+    Command::CreatePrimitiveMesh {
+        name: "Walls".into(),
+        kind: PrimitiveKind::Cube,
+        size: 6.0,
+        material: PaletteIndex::new(2).unwrap(),
+    }
+    .apply(&mut studio)
+    .unwrap();
+    let walls_id = studio.selected_node.unwrap();
+    Command::SetNodeParent {
+        node_id: walls_id,
+        parent: Some(show_root),
+    }
+    .apply(&mut studio)
+    .unwrap();
+    let gp_show = GroupPath::studio_group("zona_f_showroom").unwrap();
+    let mut ref_show = RenderRefEntry::new(gp_show.clone(), GroupTypeFile::LowPoly);
+    ref_show.root_node_id = Some(show_root);
+    ref_show.member_node_ids = BTreeSet::from([show_root, walls_id]);
+    ref_show.zone_id = "zone_atrium".into();
+    ref_show.occluder_role = OccluderRole::Occluder;
+    ref_show.collision_profile = CollisionProfile::StaticTrimesh;
+    ref_show.macro_landmark = true;
+    studio.render_refs.insert(gp_show.clone(), ref_show);
+
+    // Group B: child-group `sports_coupe` (MidPoly, ConvexOrBox, custom view range)
+    Command::CreateGroupNode {
+        name: "SportsCoupe".into(),
+        transform: Transform {
+            translation: Vec3::new(1.5, 0.0, 0.5),
+            ..Transform::default()
+        },
+        parent: Some(show_root),
+    }
+    .apply(&mut studio)
+    .unwrap();
+    let car_root = studio.selected_node.unwrap();
+    Command::CreatePrimitiveMesh {
+        name: "Chassis".into(),
+        kind: PrimitiveKind::Cube,
+        size: 1.0,
+        material: PaletteIndex::new(5).unwrap(),
+    }
+    .apply(&mut studio)
+    .unwrap();
+    let chassis_id = studio.selected_node.unwrap();
+    Command::SetNodeParent {
+        node_id: chassis_id,
+        parent: Some(car_root),
+    }
+    .apply(&mut studio)
+    .unwrap();
+    let gp_car = gp_show.join("sports_coupe").unwrap();
+    let mut ref_car = RenderRefEntry::new(gp_car.clone(), GroupTypeFile::MidPoly);
+    ref_car.root_node_id = Some(car_root);
+    ref_car.member_node_ids = BTreeSet::from([car_root, chassis_id]);
+    ref_car.collision_profile = CollisionProfile::ConvexOrBox;
+    ref_car.view_range_override = Some([10.0, 25.0, 60.0]);
+    studio.render_refs.insert(gp_car.clone(), ref_car);
+
+    // Group C: Voxel pillar (Instanced -> MultiMeshInstance3D hint)
+    Command::CreateVoxelVolume {
+        name: "PillarVoxel".into(),
+    }
+    .apply(&mut studio)
+    .unwrap();
+    let vox_id = studio.selected_node.unwrap();
+    Command::FillVoxelBox {
+        node_id: vox_id,
+        min: VoxelCoord::new(0, 0, 0),
+        max: VoxelCoord::new(1, 3, 1),
+        color: Some(PaletteIndex::new(4).unwrap()),
+        hollow: false,
+    }
+    .apply(&mut studio)
+    .unwrap();
+    let gp_vox = GroupPath::studio_group("pillar_voxel").unwrap();
+    let mut ref_vox = RenderRefEntry::new(gp_vox.clone(), GroupTypeFile::Voxel);
+    ref_vox.member_node_ids = BTreeSet::from([vox_id]);
+    ref_vox.batching_mode = BatchingMode::Instanced;
+    studio.render_refs.insert(gp_vox.clone(), ref_vox);
+
+    // Group D: Pixel 2D signage (skipped cleanly from 3D export)
+    Command::CreatePixelCanvas {
+        name: "MenuScreen".into(),
+        width: 16,
+        height: 16,
+    }
+    .apply(&mut studio)
+    .unwrap();
+    let pix_id = studio.selected_node.unwrap();
+    let gp_pix = GroupPath::studio_group("menu_sign").unwrap();
+    let mut ref_pix = RenderRefEntry::new(gp_pix.clone(), GroupTypeFile::Pixel);
+    ref_pix.member_node_ids = BTreeSet::from([pix_id]);
+    studio.render_refs.insert(gp_pix.clone(), ref_pix);
+
+    // Full modular `.glb` export + Godot 4 manifest!
+    let glb_out_dir = work_dir.join("godot_export_glb");
+    let report = export_modular_studio(
+        &studio,
+        &glb_out_dir,
+        &ModularExportOptions {
+            format: ModularExportFormat::Glb,
+            glb_options: GlbExportOptions::default(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert_eq!(report.manifest.format, GODOT_MODULAR_MANIFEST_FORMAT);
+    assert_eq!(report.manifest.groups.len(), 3);
+    assert_eq!(report.manifest.skipped_non_3d_groups, vec![gp_pix.clone()]);
+    assert!(
+        report.png_cache_hits >= 2,
+        "palette PNG must be reused across all 3 modular groups"
+    );
+
+    let manifest_disk_path = report.manifest_path.as_ref().unwrap();
+    assert!(manifest_disk_path.is_file());
+    let parsed_manifest: GodotStudioManifest =
+        serde_json::from_slice(&fs::read(manifest_disk_path).unwrap()).unwrap();
+    assert_eq!(parsed_manifest, report.manifest);
+
+    // Verify each exported `.glb` parses cleanly and manifest fields match Godot 4 contracts.
+    for g in &parsed_manifest.groups {
+        let asset_path = glb_out_dir.join(&g.asset_file);
+        assert!(
+            asset_path.is_file(),
+            "missing exported asset {}",
+            g.asset_file
+        );
+        let glb_data = fs::read(&asset_path).unwrap();
+        let parsed_glb = gltf::Gltf::from_slice(&glb_data).unwrap();
+        assert!(parsed_glb.meshes().count() >= 1);
+    }
+
+    let show_entry = parsed_manifest
+        .groups
+        .iter()
+        .find(|g| g.group_path == gp_show)
+        .unwrap();
+    assert_eq!(show_entry.godot_node_hint, "OccluderInstance3D");
+    assert_eq!(show_entry.godot_collision_hint, "trimesh_static_body");
+    assert_eq!(show_entry.visibility_range.fade_mode, "disabled");
+    assert!((show_entry.transform.translation - Vec3::new(4.0, 0.0, -2.0)).length() < 1e-4);
+
+    let car_entry = parsed_manifest
+        .groups
+        .iter()
+        .find(|g| g.group_path == gp_car)
+        .unwrap();
+    assert_eq!(car_entry.parent_group, Some(gp_show.clone()));
+    assert_eq!(car_entry.godot_collision_hint, "convex_static_body");
+    assert!((car_entry.visibility_range.end - 60.0).abs() < 1e-3);
+    // Child group world translation is showroom(4,0,-2) + local(1.5,0,0.5) = (5.5, 0, -1.5).
+    assert!((car_entry.transform.translation - Vec3::new(5.5, 0.0, -1.5)).length() < 1e-4);
+
+    let vox_entry = parsed_manifest
+        .groups
+        .iter()
+        .find(|g| g.group_path == gp_vox)
+        .unwrap();
+    assert_eq!(vox_entry.godot_node_hint, "MultiMeshInstance3D");
+
+    // Incremental single-group `.obj` export!
+    let obj_out_dir = work_dir.join("godot_export_obj");
+    let obj_report = export_modular_studio(
+        &studio,
+        &obj_out_dir,
+        &ModularExportOptions {
+            format: ModularExportFormat::Obj,
+            groups: Some(vec![gp_car.clone()]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(obj_report.manifest.groups.len(), 1);
+    assert_eq!(obj_report.manifest.groups[0].group_path, gp_car);
+    let obj_text =
+        fs::read_to_string(obj_out_dir.join(&obj_report.manifest.groups[0].asset_file)).unwrap();
+    assert!(obj_text.contains("v ") && obj_text.contains("f "));
+
+    let _ = fs::remove_dir_all(&work_dir);
+}

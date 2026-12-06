@@ -21,10 +21,10 @@ pub use spatial::{
     SceneRayHit, SceneRaycastCache,
 };
 pub use state::{
-    validate_node_name, CameraBookmark, EnvironmentSettings, LightingSettings, LookDevPreset,
-    NodeMaterialOverride, NprLookParams, PostProcessSettings, PrefabSubtreeNode,
-    ReferenceImagePlane, SceneNode, SceneState, SkyPreset, SumieSettings, ViewportBackgroundMode,
-    ViewportShadingMode, MAX_NODE_HIERARCHY_DEPTH, MAX_NODE_NAME_LEN,
+    remap_prefab_node_palette, validate_node_name, CameraBookmark, EnvironmentSettings,
+    LightingSettings, LookDevPreset, NodeMaterialOverride, NprLookParams, PostProcessSettings,
+    PrefabSubtreeNode, ReferenceImagePlane, SceneNode, SceneState, SkyPreset, SumieSettings,
+    ViewportBackgroundMode, ViewportShadingMode, MAX_NODE_HIERARCHY_DEPTH, MAX_NODE_NAME_LEN,
 };
 pub use studio::{
     BatchingMode, CollisionProfile, GroupPath, GroupTypeFile, OccluderRole, RenderRefEntry,

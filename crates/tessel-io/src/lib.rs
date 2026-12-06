@@ -21,19 +21,29 @@ use serde::{Deserialize, Serialize};
 use tessel_core::{NodeId, SceneState};
 
 pub use bundle::{
-    cleanup_legacy_palette, convert_legacy_tessel, detect_legacy_zip_archive, inspect_bundle_kind,
-    load_asset_bundle, load_modular_bundle, load_studio_bundle, save_asset_bundle,
-    save_modular_bundle, save_studio_bundle, save_studio_bundle_and_mark_clean, BundleKind,
-    BundleSaveReport, LegacyConversionOptions, LegacyConversionReport, LoadedBundle,
-    SaveBundleOptions, ASSET_FORMAT_ID, BUNDLE_SCHEMA_VERSION, DEFAULT_ZSTD_LEVEL,
-    FAST_AUTOSAVE_ZSTD_LEVEL, STUDIO_FORMAT_ID,
+    cleanup_legacy_palette, convert_legacy_tessel, detect_legacy_zip_archive,
+    export_modular_group_bytes, export_modular_studio, import_module_into_scene,
+    inspect_bundle_kind, load_asset_bundle, load_modular_bundle, load_studio_bundle,
+    prepare_module_import, save_asset_bundle, save_modular_bundle, save_studio_bundle,
+    save_studio_bundle_and_mark_clean, BundleKind, BundleSaveReport, ContextualGroupPlacement,
+    GodotGroupManifestEntry, GodotStudioManifest, GodotVisibilityRange, ImportedSourceKind,
+    LegacyConversionOptions, LegacyConversionReport, LoadedBundle, ModularExportFormat,
+    ModularExportOptions, ModularExportReport, ModuleImportOptions, ModuleImportReport,
+    ModuleImportTarget, PreparedModuleImport, SaveBundleOptions, ASSET_FORMAT_ID,
+    BUNDLE_SCHEMA_VERSION, DEFAULT_GODOT_MANIFEST_FILENAME, DEFAULT_ZSTD_LEVEL,
+    FAST_AUTOSAVE_ZSTD_LEVEL, GODOT_MODULAR_MANIFEST_FORMAT, GODOT_MODULAR_MANIFEST_SCHEMA_VERSION,
+    MAX_MODULAR_POLY_TRIANGLES, STUDIO_FORMAT_ID,
 };
 pub use error::IoError;
-pub use gltf::{export_glb_bytes, export_glb_bytes_with_options};
+pub use gltf::{
+    export_glb_bytes, export_glb_bytes_with_glb_options, export_glb_bytes_with_options,
+    GlbExportOptions, GlbPngCache,
+};
 pub use mesh_io::{
     export_obj_string, export_obj_string_with_options, export_stl_bytes,
-    export_stl_bytes_with_options, import_glb_bytes, import_glb_rig_bytes, import_mesh_from_path,
-    import_mesh_texture_from_path, import_obj_str,
+    export_stl_bytes_with_options, import_glb_bytes, import_glb_module_bytes, import_glb_rig_bytes,
+    import_mesh_from_path, import_mesh_texture_from_path, import_obj_parts_str, import_obj_str,
+    ImportedGlbModule, ImportedGlbPart,
 };
 pub use prefab::{
     decode_prefab_json, encode_prefab_json, extract_prefab_from_scene, list_prefabs_in_dir,

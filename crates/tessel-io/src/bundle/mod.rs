@@ -1,6 +1,8 @@
 pub mod asset;
 pub mod codec;
 pub mod converter;
+pub mod export;
+pub mod import;
 pub mod schema;
 pub mod studio;
 
@@ -22,6 +24,17 @@ pub use codec::{
 };
 pub use converter::{
     cleanup_legacy_palette, convert_legacy_tessel, LegacyConversionOptions, LegacyConversionReport,
+};
+pub use export::{
+    export_modular_group_bytes, export_modular_studio, GodotGroupManifestEntry,
+    GodotStudioManifest, GodotVisibilityRange, ModularExportFormat, ModularExportOptions,
+    ModularExportReport, DEFAULT_GODOT_MANIFEST_FILENAME, GODOT_MODULAR_MANIFEST_FORMAT,
+    GODOT_MODULAR_MANIFEST_SCHEMA_VERSION,
+};
+pub use import::{
+    import_module_into_scene, prepare_module_import, ContextualGroupPlacement, ImportedSourceKind,
+    ModuleImportOptions, ModuleImportReport, ModuleImportTarget, PreparedModuleImport,
+    MAX_MODULAR_POLY_TRIANGLES,
 };
 pub use studio::{load_studio_bundle, save_studio_bundle, save_studio_bundle_and_mark_clean};
 

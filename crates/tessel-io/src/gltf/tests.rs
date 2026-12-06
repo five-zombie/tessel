@@ -321,16 +321,21 @@ fn glb_export_writes_morph_targets_for_morphed_mesh() {
     assert_eq!(targets.len(), 1);
     assert_eq!(mesh_json["weights"], serde_json::json!([0.0]));
 
-    // Target deltas land on the triangulated corners of source vertex 0.
+    // Target deltas land on the welded face-corners of source vertex 0 (`24` welded cube vertices
+    // instead of `36` unwelded corners under B7 deduplication; vertex 0 touches 3 cube faces).
     let mesh = scene.lowpoly_meshes.get(&node_id).unwrap();
     let tri = mesh.to_triangulated_flat();
-    let expected: usize = tri.source_indices.iter().filter(|s| **s == 0).count();
-    assert!(expected > 0);
+    let pos_acc_idx = prim["attributes"]["POSITION"].as_u64().unwrap() as usize;
+    let pos_count = json["accessors"].as_array().unwrap()[pos_acc_idx]["count"]
+        .as_u64()
+        .unwrap() as usize;
+    assert_eq!(pos_count, 24);
+    assert!(pos_count < tri.vertices.len());
     let acc_idx = targets[0]["POSITION"].as_u64().unwrap() as usize;
     let acc = json["accessors"].as_array().unwrap()[acc_idx].clone();
-    assert_eq!(acc["count"], tri.vertices.len());
+    assert_eq!(acc["count"], pos_count);
     assert_eq!(acc["type"], "VEC3");
-    // Sum of absolute y deltas equals |delta.y| * corners sharing vertex 0.
+    // Sum of absolute y deltas equals |delta.y| * 3 welded face-corners sharing cube vertex 0.
     // BIN data starts right after the 12-byte header + 8-byte JSON chunk
     // header + padded JSON (BIN chunk header is 8 bytes).
     let bv = acc["bufferView"].as_u64().unwrap() as usize;
@@ -338,12 +343,12 @@ fn glb_export_writes_morph_targets_for_morphed_mesh() {
     let byte_offset: usize = bvs[bv]["byteOffset"].as_u64().unwrap_or(0) as usize;
     let bin_start = 12 + 8 + json_len + 8;
     let mut sum = 0.0f32;
-    for i in 0..tri.vertices.len() {
+    for i in 0..pos_count {
         let off = bin_start + byte_offset + i * 12 + 4; // y component
         let y = f32::from_le_bytes(glb[off..off + 4].try_into().unwrap()).abs();
         sum += y;
     }
-    assert!((sum - 0.5 * expected as f32).abs() < 1e-3, "sum {sum}");
+    assert!((sum - 0.5 * 3.0).abs() < 1e-3, "sum {sum}");
 }
 
 #[test]

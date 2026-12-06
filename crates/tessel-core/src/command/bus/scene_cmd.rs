@@ -952,6 +952,248 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 previous,
             }
         }
+        Command::ImportModuleGroup {
+            group_path,
+            type_file,
+            nodes,
+            palette_entries,
+            root_parent,
+            root_transform,
+            rig,
+            replace_existing_rig,
+            render_ref_template,
+        } => {
+            if nodes.is_empty() || nodes.len() > 2048 {
+                return Err(CoreError::OutOfBounds);
+            }
+            let valid_group_prefix = group_path.is_single_asset_root()
+                || (group_path
+                    .as_str()
+                    .starts_with(crate::scene::STUDIO_GROUPS_PREFIX)
+                    && group_path
+                        .as_str()
+                        .as_bytes()
+                        .get(crate::scene::STUDIO_GROUPS_PREFIX.len())
+                        == Some(&b'/')
+                    && group_path.depth() >= 2);
+            if !valid_group_prefix {
+                return Err(CoreError::InvalidGroupPath(group_path.to_string()));
+            }
+            if let Some(existing) = scene.render_refs.get(group_path) {
+                if existing.type_file != *type_file {
+                    return Err(CoreError::GroupTypeMismatch {
+                        group_path: group_path.to_string(),
+                        expected: existing.type_file.to_string(),
+                        kind: nodes[0].kind,
+                    });
+                }
+            }
+            if let Some(rt) = root_transform {
+                validate_transform_finite(rt)?;
+            }
+            let parent_depth = if let Some(rp) = *root_parent {
+                if !scene.nodes.contains_key(&rp) {
+                    return Err(CoreError::NodeNotFound(rp));
+                }
+                validate_parent_depth(scene, rp, None)? + 1
+            } else {
+                0
+            };
+            if let Some(incoming_rig) = rig {
+                if !type_file.allows_node_kind(NodeKind::RigRoot) {
+                    return Err(CoreError::GroupTypeMismatch {
+                        group_path: group_path.to_string(),
+                        expected: type_file.to_string(),
+                        kind: NodeKind::RigRoot,
+                    });
+                }
+                let mut probe_rig = (**incoming_rig).clone();
+                probe_rig.validate_and_sanitize()?;
+            }
+            if let Some(tpl) = render_ref_template {
+                tpl.validated()?;
+            }
+
+            // Pre-validate every incoming node before mutating SceneState.
+            let mut local_ids = std::collections::BTreeSet::new();
+            let mut parent_map = std::collections::BTreeMap::new();
+            let mut incoming_lights = 0usize;
+            for entry in nodes {
+                let _ = crate::scene::validate_node_name(&entry.name)?;
+                if !local_ids.insert(entry.local_id) {
+                    return Err(CoreError::OutOfBounds);
+                }
+                if !type_file.allows_node_kind(entry.kind) {
+                    return Err(CoreError::GroupTypeMismatch {
+                        group_path: group_path.to_string(),
+                        expected: type_file.to_string(),
+                        kind: entry.kind,
+                    });
+                }
+                validate_transform_finite(&entry.transform)?;
+                if let Some(ov) = entry.material_override {
+                    let _ = ov.validated()?;
+                }
+                if let Some(light) = entry.scene_light {
+                    if entry.kind != NodeKind::Light {
+                        return Err(CoreError::OutOfBounds);
+                    }
+                    let _ = light.validated()?;
+                }
+                if entry.kind == NodeKind::Light {
+                    incoming_lights = incoming_lights.saturating_add(1);
+                }
+                parent_map.insert(entry.local_id, entry.parent_local_id);
+            }
+            if scene.scene_lights.len().saturating_add(incoming_lights)
+                > crate::scene::MAX_SCENE_LIGHT_NODES
+            {
+                return Err(CoreError::OutOfBounds);
+            }
+            for &lid in &local_ids {
+                let mut curr = parent_map.get(&lid).copied().flatten();
+                let mut hops = 0usize;
+                while let Some(pid) = curr {
+                    if !local_ids.contains(&pid)
+                        || pid == lid
+                        || parent_depth + hops + 1 >= crate::scene::MAX_NODE_HIERARCHY_DEPTH
+                    {
+                        return Err(CoreError::OutOfBounds);
+                    }
+                    curr = parent_map.get(&pid).copied().flatten();
+                    hops += 1;
+                }
+            }
+
+            let mut previous_palette = Vec::new();
+            for (idx, entry) in palette_entries {
+                if scene.palette.get(*idx).is_none() {
+                    let prev = scene.palette.set(*idx, entry.clone());
+                    previous_palette.push((*idx, prev));
+                }
+            }
+
+            let previous_selection = scene.selected_node;
+            let previous_render_ref = scene.render_refs.get(group_path).cloned().map(Box::new);
+
+            let mut id_map = std::collections::BTreeMap::new();
+            let mut inserted_ids = Vec::with_capacity(nodes.len());
+            for entry in nodes {
+                let new_id = scene.allocate_node_id();
+                id_map.insert(entry.local_id, new_id);
+                inserted_ids.push(new_id);
+            }
+
+            let mut root_id = None;
+            for entry in nodes {
+                let Some(&new_id) = id_map.get(&entry.local_id) else {
+                    return Err(CoreError::OutOfBounds);
+                };
+                let (mapped_parent, is_module_root) = match entry.parent_local_id {
+                    Some(pid) => (
+                        Some(*id_map.get(&pid).ok_or(CoreError::OutOfBounds)?),
+                        false,
+                    ),
+                    None => {
+                        if root_id.is_none() {
+                            root_id = Some(new_id);
+                        }
+                        (*root_parent, true)
+                    }
+                };
+                let mut transform = if is_module_root {
+                    root_transform.unwrap_or(entry.transform)
+                } else {
+                    entry.transform
+                };
+                transform.rotation = crate::character::safe_quat_normalize(transform.rotation);
+                let valid_name = crate::scene::validate_node_name(&entry.name)?;
+                scene.nodes.insert(
+                    new_id,
+                    SceneNode {
+                        id: new_id,
+                        name: valid_name,
+                        kind: entry.kind,
+                        visible: entry.visible,
+                        parent: mapped_parent,
+                        transform,
+                    },
+                );
+                if let Some(mesh) = &entry.lowpoly_mesh {
+                    scene.lowpoly_meshes.insert(new_id, Arc::new(mesh.clone()));
+                }
+                if let Some(vol) = &entry.voxel_volume {
+                    scene.voxel_volumes.insert(new_id, vol.clone());
+                }
+                if let Some(canvas) = &entry.pixel_canvas {
+                    scene.pixel_canvases.insert(new_id, canvas.clone());
+                }
+                if let Some(ov) = entry.material_override {
+                    let v = ov.validated()?;
+                    if !v.is_identity() {
+                        scene.node_material_overrides.insert(new_id, v);
+                    }
+                }
+                if let Some(ext) = &entry.extras {
+                    scene.node_extras.insert(new_id, ext.clone());
+                }
+                if let Some(hull) = &entry.collision_hull {
+                    scene.collision_hulls.insert(new_id, hull.clone());
+                }
+                if let Some(inst) = &entry.mesh_instances {
+                    scene.mesh_instances.insert(new_id, inst.clone());
+                }
+                if entry.kind == NodeKind::Light {
+                    let light = entry.scene_light.unwrap_or_default().validated()?;
+                    scene.scene_lights.insert(new_id, light);
+                }
+            }
+
+            let mut rig_was_modified = false;
+            let mut previous_rig = None;
+            if let Some(incoming_rig) = rig {
+                if scene.character_rig.is_none() || *replace_existing_rig {
+                    let mut remapped_rig = (**incoming_rig).clone();
+                    remapped_rig.remap_node_ids(&id_map);
+                    remapped_rig.validate_and_sanitize()?;
+                    previous_rig = scene.character_rig.take().map(Box::new);
+                    scene.character_rig = Some(remapped_rig);
+                    rig_was_modified = true;
+                }
+            }
+
+            if let Some(existing) = scene.render_refs.get_mut(group_path) {
+                if existing.root_node_id.is_none() {
+                    existing.root_node_id = root_id;
+                }
+                for &nid in &inserted_ids {
+                    existing.member_node_ids.insert(nid);
+                }
+                existing.dirty = true;
+            } else {
+                let mut ref_entry = render_ref_template.as_deref().cloned().unwrap_or_else(|| {
+                    crate::scene::RenderRefEntry::new(group_path.clone(), *type_file)
+                });
+                ref_entry.group_path = group_path.clone();
+                ref_entry.type_file = *type_file;
+                ref_entry.root_node_id = root_id;
+                ref_entry.member_node_ids = inserted_ids.iter().copied().collect();
+                ref_entry.dirty = true;
+                scene.render_refs.insert(group_path.clone(), ref_entry);
+            }
+            let _ = scene.recompute_render_ref_bounds(group_path);
+            scene.selected_node = root_id.or_else(|| inserted_ids.first().copied());
+
+            UndoDelta::RemoveImportedModuleGroup {
+                inserted_ids,
+                group_path: group_path.clone(),
+                previous_render_ref,
+                previous_selection,
+                previous_palette,
+                previous_rig,
+                rig_was_modified,
+            }
+        }
         _ => return Err(CoreError::OutOfBounds),
     };
     super::bump_generation_counters_for_delta(&delta, scene);

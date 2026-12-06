@@ -1,13 +1,68 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use glam::{Mat4, Vec3};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tessel_core::{AutoSkinSolver, SceneState};
 
 use crate::error::IoError;
 use crate::{prepare_scene_for_export, ExportOptions, ExportPreset};
 
+use super::cache::{with_global_png_cache, GlbPngCache};
 use super::collect::{CollectedMesh, PaletteMaterialGroup};
+use super::quantize::{
+    deduplicate_collected_mesh, dequantization_scale, pack_indices_compact, quantize_normals_i8x4,
+    quantize_positions_u16x4, try_quantize_uvs_u16x2, CustomMorphBuffers, CustomPrimitiveBuffers,
+};
+
+fn default_true() -> bool {
+    true
+}
+
+/// Extended glTF 2.0 Binary (`.glb`) export options controlling vertex welding and
+/// `KHR_mesh_quantization` (`MF3`, `B7`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GlbExportOptions {
+    #[serde(default)]
+    pub base: ExportOptions,
+    /// Weld identical vertices (position + normal + UV + color + skin + morphs) into compact
+    /// indexed buffers (`B7`, default `true`).
+    #[serde(default = "default_true")]
+    pub deduplicate_vertices: bool,
+    /// Emit `KHR_mesh_quantization` (`BYTE` normalized normals, `UNSIGNED_SHORT` normalized UVs
+    /// and static positions with node dequantization transforms) for smaller Godot 4 assets (`B7`).
+    #[serde(default)]
+    pub quantize_mesh: bool,
+}
+
+impl Default for GlbExportOptions {
+    fn default() -> Self {
+        Self {
+            base: ExportOptions::default(),
+            deduplicate_vertices: true,
+            quantize_mesh: false,
+        }
+    }
+}
+
+impl GlbExportOptions {
+    pub fn from_export_options(base: ExportOptions) -> Self {
+        Self {
+            base,
+            deduplicate_vertices: true,
+            quantize_mesh: false,
+        }
+    }
+
+    pub fn quantized(base: ExportOptions) -> Self {
+        Self {
+            base,
+            deduplicate_vertices: true,
+            quantize_mesh: true,
+        }
+    }
+}
 
 #[derive(Default)]
 struct GltfExtensionFlags {
@@ -15,6 +70,7 @@ struct GltfExtensionFlags {
     emissive_strength: bool,
     transmission: bool,
     ior: bool,
+    mesh_quantization: bool,
 }
 
 impl GltfExtensionFlags {
@@ -31,6 +87,17 @@ impl GltfExtensionFlags {
         }
         if self.ior {
             out.push("KHR_materials_ior");
+        }
+        if self.mesh_quantization {
+            out.push("KHR_mesh_quantization");
+        }
+        out
+    }
+
+    fn to_extensions_required(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.mesh_quantization {
+            out.push("KHR_mesh_quantization");
         }
         out
     }
@@ -116,11 +183,173 @@ fn build_palette_group_material_json(
     mat_json
 }
 use super::helpers::{
-    align_quat_hemispheres, build_palette_png, collect_node_transform_animated,
-    collect_visibility_animated_nodes, encode_rgba_png, expand_mixed_step_keyframes,
-    has_group_ancestor, has_hidden_group_ancestor, is_cubic_interpolation, is_morphed_export_node,
-    node_world_matrices, pack_cubicspline, pad4, sample_morph_keys,
+    align_quat_hemispheres, collect_node_transform_animated, collect_visibility_animated_nodes,
+    expand_mixed_step_keyframes, has_group_ancestor, has_hidden_group_ancestor,
+    is_cubic_interpolation, is_morphed_export_node, node_world_matrices, pack_cubicspline, pad4,
+    sample_morph_keys,
 };
+
+fn push_view_strided(
+    bin: &mut Vec<u8>,
+    views: &mut Vec<Value>,
+    bytes: &[u8],
+    target: Option<u32>,
+    byte_stride: Option<usize>,
+) -> usize {
+    let offset = bin.len();
+    bin.extend_from_slice(bytes);
+    let len = bytes.len();
+    pad4(bin, 0);
+    let idx = views.len();
+    let mut entry = json!({
+        "buffer": 0,
+        "byteOffset": offset,
+        "byteLength": len,
+    });
+    if let Some(t) = target {
+        entry["target"] = json!(t);
+    }
+    if let Some(stride) = byte_stride {
+        entry["byteStride"] = json!(stride);
+    }
+    views.push(entry);
+    idx
+}
+
+fn push_positions_accessor(
+    bin: &mut Vec<u8>,
+    views: &mut Vec<Value>,
+    accessors: &mut Vec<Value>,
+    positions: &[[f32; 3]],
+    quantize_bounds: Option<([f32; 3], [f32; 3])>,
+    ext_flags: &mut GltfExtensionFlags,
+) -> usize {
+    if let Some((mesh_min, mesh_max)) = quantize_bounds {
+        let (bytes, q_min, q_max) = quantize_positions_u16x4(positions, mesh_min, mesh_max);
+        let bv = push_view_strided(bin, views, &bytes, Some(34962), Some(8));
+        ext_flags.mesh_quantization = true;
+        let acc = accessors.len();
+        accessors.push(json!({
+            "bufferView": bv,
+            "componentType": 5123,
+            "normalized": true,
+            "count": positions.len(),
+            "type": "VEC3",
+            "min": q_min,
+            "max": q_max
+        }));
+        return acc;
+    }
+    let mut bmin = [f32::INFINITY; 3];
+    let mut bmax = [f32::NEG_INFINITY; 3];
+    for p in positions {
+        for axis in 0..3 {
+            bmin[axis] = bmin[axis].min(p[axis]);
+            bmax[axis] = bmax[axis].max(p[axis]);
+        }
+    }
+    let bv = push_view_strided(
+        bin,
+        views,
+        bytemuck::cast_slice(positions),
+        Some(34962),
+        None,
+    );
+    let acc = accessors.len();
+    accessors.push(json!({
+        "bufferView": bv,
+        "componentType": 5126,
+        "count": positions.len(),
+        "type": "VEC3",
+        "min": bmin,
+        "max": bmax
+    }));
+    acc
+}
+
+fn push_normals_accessor(
+    bin: &mut Vec<u8>,
+    views: &mut Vec<Value>,
+    accessors: &mut Vec<Value>,
+    normals: &[[f32; 3]],
+    quantize: bool,
+    ext_flags: &mut GltfExtensionFlags,
+) -> usize {
+    if quantize {
+        let bytes = quantize_normals_i8x4(normals);
+        let bv = push_view_strided(bin, views, &bytes, Some(34962), Some(4));
+        ext_flags.mesh_quantization = true;
+        let acc = accessors.len();
+        accessors.push(json!({
+            "bufferView": bv,
+            "componentType": 5120,
+            "normalized": true,
+            "count": normals.len(),
+            "type": "VEC3"
+        }));
+        return acc;
+    }
+    let bv = push_view_strided(bin, views, bytemuck::cast_slice(normals), Some(34962), None);
+    let acc = accessors.len();
+    accessors.push(json!({
+        "bufferView": bv,
+        "componentType": 5126,
+        "count": normals.len(),
+        "type": "VEC3"
+    }));
+    acc
+}
+
+fn push_uvs_accessor(
+    bin: &mut Vec<u8>,
+    views: &mut Vec<Value>,
+    accessors: &mut Vec<Value>,
+    uvs: &[[f32; 2]],
+    quantize: bool,
+) -> usize {
+    if quantize {
+        if let Some(bytes) = try_quantize_uvs_u16x2(uvs) {
+            let bv = push_view_strided(bin, views, &bytes, Some(34962), Some(4));
+            let acc = accessors.len();
+            accessors.push(json!({
+                "bufferView": bv,
+                "componentType": 5123,
+                "normalized": true,
+                "count": uvs.len(),
+                "type": "VEC2"
+            }));
+            return acc;
+        }
+    }
+    let bv = push_view_strided(bin, views, bytemuck::cast_slice(uvs), Some(34962), None);
+    let acc = accessors.len();
+    accessors.push(json!({
+        "bufferView": bv,
+        "componentType": 5126,
+        "count": uvs.len(),
+        "type": "VEC2"
+    }));
+    acc
+}
+
+fn push_indices_accessor(
+    bin: &mut Vec<u8>,
+    views: &mut Vec<Value>,
+    accessors: &mut Vec<Value>,
+    indices: &[u32],
+    vertex_count: usize,
+) -> usize {
+    let (bytes, comp_type) = pack_indices_compact(indices, vertex_count);
+    let bv = push_view_strided(bin, views, &bytes, Some(34963), None);
+    let acc = accessors.len();
+    accessors.push(json!({
+        "bufferView": bv,
+        "componentType": comp_type,
+        "count": indices.len(),
+        "type": "SCALAR"
+    }));
+    acc
+}
 
 /// Builds a valid glTF 2.0 Binary (`.glb`) with an embedded 256x1 nearest-neighbor palette PNG,
 /// plus optional `CharacterRig` bone hierarchy nodes and `AnimationClip` channels.
@@ -136,6 +365,32 @@ pub fn export_glb_bytes_with_options(
     orig_scene: &SceneState,
     opts: ExportOptions,
 ) -> Result<(Vec<u8>, usize), IoError> {
+    export_glb_bytes_with_glb_options(
+        orig_scene,
+        GlbExportOptions::from_export_options(opts),
+        None,
+    )
+}
+
+/// Builds a valid glTF 2.0 Binary (`.glb`) with full control over vertex deduplication,
+/// `KHR_mesh_quantization`, and an explicit reusable [`GlbPngCache`] (`MF3`, `B7`).
+pub fn export_glb_bytes_with_glb_options(
+    orig_scene: &SceneState,
+    glb_opts: GlbExportOptions,
+    png_cache: Option<&mut GlbPngCache>,
+) -> Result<(Vec<u8>, usize), IoError> {
+    match png_cache {
+        Some(cache) => export_glb_bytes_inner(orig_scene, glb_opts, cache),
+        None => with_global_png_cache(|cache| export_glb_bytes_inner(orig_scene, glb_opts, cache)),
+    }
+}
+
+fn export_glb_bytes_inner(
+    orig_scene: &SceneState,
+    glb_opts: GlbExportOptions,
+    png_cache: &mut GlbPngCache,
+) -> Result<(Vec<u8>, usize), IoError> {
+    let opts = glb_opts.base;
     let scale = opts.effective_scale()?;
     let prepared = prepare_scene_for_export(orig_scene, &opts)?;
     let inv_weight_xform = Mat4::from_translation(-prepared.pivot_shift * scale)
@@ -179,7 +434,82 @@ pub fn export_glb_bytes_with_options(
     let has_palette_prim = !mesh.positions.is_empty() && !mesh.indices.is_empty();
     let has_static_palette_prim =
         !static_mesh.positions.is_empty() && !static_mesh.indices.is_empty();
-    let palette_png = build_palette_png(&scene.palette)?;
+    let palette_png: Arc<[u8]> = png_cache.get_or_encode_palette(&scene.palette)?;
+
+    // Precompute shared dequantization AABBs for root static mesh (`nodes[0]` when unskinned)
+    // and `TesselStaticAsset` (when a rig exists) so all primitives on each mesh share one exact
+    // node `translation` + `scale` when `KHR_mesh_quantization` is active (`B7`).
+    let vis_animated_pre = collect_visibility_animated_nodes(scene);
+    let node_trs_animated_pre = collect_node_transform_animated(scene);
+    let compute_merged_bounds = |base_positions: &[[f32; 3]],
+                                 want_static_bucket: bool|
+     -> Option<([f32; 3], [f32; 3])> {
+        if !glb_opts.quantize_mesh {
+            return None;
+        }
+        let mut bmin = [f32::INFINITY; 3];
+        let mut bmax = [f32::NEG_INFINITY; 3];
+        let mut any = false;
+        let mut extend = |p: [f32; 3]| {
+            for axis in 0..3 {
+                bmin[axis] = bmin[axis].min(p[axis]);
+                bmax[axis] = bmax[axis].max(p[axis]);
+            }
+            any = true;
+        };
+        for &p in base_positions {
+            extend(p);
+        }
+        for (node_id, lp_mesh) in &scene.lowpoly_meshes {
+            let is_local_trs_node =
+                node_trs_animated_pre.contains(node_id) || has_group_ancestor(scene, *node_id);
+            let is_morphed = is_morphed_export_node(
+                scene,
+                *node_id,
+                lp_mesh,
+                &vis_animated_pre,
+                &node_trs_animated_pre,
+            );
+            let has_custom_material = lp_mesh.texture.is_some()
+                || lp_mesh.normal_map.is_some()
+                || lp_mesh.ao_map.is_some()
+                || !lp_mesh.vertex_colors.is_empty()
+                || lp_mesh.material != tessel_core::MeshMaterial::default();
+            if !(scene.nodes.get(node_id).map(|n| n.visible).unwrap_or(true)
+                || vis_animated_pre.contains(node_id))
+                || lp_mesh.faces.is_empty()
+                || (!has_custom_material && !is_morphed)
+            {
+                continue;
+            }
+            if !lp_mesh.morphs.is_empty() || vis_animated_pre.contains(node_id) || is_local_trs_node
+            {
+                continue;
+            }
+            let is_skinned_node = node_is_skinned(*node_id);
+            let lands_in_static = !is_skinned_node && skin_solver.is_some();
+            if lands_in_static != want_static_bucket {
+                continue;
+            }
+            let (node_mat, _) = node_world_matrices(scene, *node_id);
+            for &v in &lp_mesh.vertices {
+                let wp = (node_mat.transform_point3(v) * scale).to_array();
+                extend(wp);
+            }
+        }
+        (any && bmin.iter().all(|v| v.is_finite()) && bmax.iter().all(|v| v.is_finite()))
+            .then_some((bmin, bmax))
+    };
+    let root_quant_bounds = if skin_solver.is_none() {
+        compute_merged_bounds(&mesh.positions, false)
+    } else {
+        None
+    };
+    let static_quant_bounds = if skin_solver.is_some() {
+        compute_merged_bounds(&static_mesh.positions, true)
+    } else {
+        None
+    };
 
     let mut bin = Vec::new();
     let mut buffer_views: Vec<Value> = Vec::new();
@@ -187,21 +517,7 @@ pub fn export_glb_bytes_with_options(
 
     let push_view =
         |bin: &mut Vec<u8>, views: &mut Vec<Value>, bytes: &[u8], target: Option<u32>| -> usize {
-            let offset = bin.len();
-            bin.extend_from_slice(bytes);
-            let len = bytes.len();
-            pad4(bin, 0);
-            let idx = views.len();
-            let mut entry = json!({
-                "buffer": 0,
-                "byteOffset": offset,
-                "byteLength": len,
-            });
-            if let Some(t) = target {
-                entry["target"] = json!(t);
-            }
-            views.push(entry);
-            idx
+            push_view_strided(bin, views, bytes, target, None)
         };
 
     let mut images: Vec<Value> = Vec::new();
@@ -212,6 +528,7 @@ pub fn export_glb_bytes_with_options(
     let mut palette_tex_index: Option<usize> = None;
     let mut palette_mat_index: Option<usize> = None;
     let mut palette_group_materials: BTreeMap<PaletteMaterialGroup, usize> = BTreeMap::new();
+    let mut png_bytes_to_tex_index: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
     let mut ext_flags = GltfExtensionFlags::default();
     let mut total_triangles = 0usize;
 
@@ -241,41 +558,42 @@ pub fn export_glb_bytes_with_options(
 
     if has_palette_prim {
         let groups = mesh.split_by_palette_material(&scene.palette);
-        for (group, sub) in groups {
+        for (group, mut sub) in groups {
             if sub.positions.is_empty() || sub.indices.is_empty() {
                 continue;
             }
-            let mut g_min = [f32::INFINITY; 3];
-            let mut g_max = [f32::NEG_INFINITY; 3];
-            for p in &sub.positions {
-                for axis in 0..3 {
-                    g_min[axis] = g_min[axis].min(p[axis]);
-                    g_max[axis] = g_max[axis].max(p[axis]);
-                }
+            if glb_opts.deduplicate_vertices {
+                deduplicate_collected_mesh(&mut sub);
             }
-            let pos_bv = push_view(
+            let p_acc = push_positions_accessor(
                 &mut bin,
                 &mut buffer_views,
-                bytemuck::cast_slice(&sub.positions),
-                Some(34962),
+                &mut accessors,
+                &sub.positions,
+                root_quant_bounds,
+                &mut ext_flags,
             );
-            let norm_bv = push_view(
+            let n_acc = push_normals_accessor(
                 &mut bin,
                 &mut buffer_views,
-                bytemuck::cast_slice(&sub.normals),
-                Some(34962),
+                &mut accessors,
+                &sub.normals,
+                glb_opts.quantize_mesh,
+                &mut ext_flags,
             );
-            let uv_bv = push_view(
+            let u_acc = push_uvs_accessor(
                 &mut bin,
                 &mut buffer_views,
-                bytemuck::cast_slice(&sub.uvs),
-                Some(34962),
+                &mut accessors,
+                &sub.uvs,
+                glb_opts.quantize_mesh,
             );
-            let idx_bv = push_view(
+            let i_acc = push_indices_accessor(
                 &mut bin,
                 &mut buffer_views,
-                bytemuck::cast_slice(&sub.indices),
-                Some(34963),
+                &mut accessors,
+                &sub.indices,
+                sub.positions.len(),
             );
             let tex_idx = ensure_palette_tex(
                 &mut palette_tex_index,
@@ -306,36 +624,6 @@ pub fn export_glb_bytes_with_options(
                 m_idx
             };
 
-            let p_acc = accessors.len();
-            accessors.push(json!({
-                "bufferView": pos_bv,
-                "componentType": 5126,
-                "count": sub.positions.len(),
-                "type": "VEC3",
-                "min": g_min,
-                "max": g_max
-            }));
-            let n_acc = accessors.len();
-            accessors.push(json!({
-                "bufferView": norm_bv,
-                "componentType": 5126,
-                "count": sub.normals.len(),
-                "type": "VEC3"
-            }));
-            let u_acc = accessors.len();
-            accessors.push(json!({
-                "bufferView": uv_bv,
-                "componentType": 5126,
-                "count": sub.uvs.len(),
-                "type": "VEC2"
-            }));
-            let i_acc = accessors.len();
-            accessors.push(json!({
-                "bufferView": idx_bv,
-                "componentType": 5125,
-                "count": sub.indices.len(),
-                "type": "SCALAR"
-            }));
             let mut prim_attrs = json!({
                 "POSITION": p_acc,
                 "NORMAL": n_acc,
@@ -382,72 +670,43 @@ pub fn export_glb_bytes_with_options(
 
     if has_static_palette_prim {
         let groups = static_mesh.split_by_palette_material(&scene.palette);
-        for (group, sub) in groups {
+        for (group, mut sub) in groups {
             if sub.positions.is_empty() || sub.indices.is_empty() {
                 continue;
             }
-            let mut s_min = [f32::INFINITY; 3];
-            let mut s_max = [f32::NEG_INFINITY; 3];
-            for p in &sub.positions {
-                for axis in 0..3 {
-                    s_min[axis] = s_min[axis].min(p[axis]);
-                    s_max[axis] = s_max[axis].max(p[axis]);
-                }
+            if glb_opts.deduplicate_vertices {
+                deduplicate_collected_mesh(&mut sub);
             }
-            let pos_bv = push_view(
+            let p_acc = push_positions_accessor(
                 &mut bin,
                 &mut buffer_views,
-                bytemuck::cast_slice(&sub.positions),
-                Some(34962),
+                &mut accessors,
+                &sub.positions,
+                static_quant_bounds,
+                &mut ext_flags,
             );
-            let norm_bv = push_view(
+            let n_acc = push_normals_accessor(
                 &mut bin,
                 &mut buffer_views,
-                bytemuck::cast_slice(&sub.normals),
-                Some(34962),
+                &mut accessors,
+                &sub.normals,
+                glb_opts.quantize_mesh,
+                &mut ext_flags,
             );
-            let uv_bv = push_view(
+            let u_acc = push_uvs_accessor(
                 &mut bin,
                 &mut buffer_views,
-                bytemuck::cast_slice(&sub.uvs),
-                Some(34962),
+                &mut accessors,
+                &sub.uvs,
+                glb_opts.quantize_mesh,
             );
-            let idx_bv = push_view(
+            let i_acc = push_indices_accessor(
                 &mut bin,
                 &mut buffer_views,
-                bytemuck::cast_slice(&sub.indices),
-                Some(34963),
+                &mut accessors,
+                &sub.indices,
+                sub.positions.len(),
             );
-            let p_acc = accessors.len();
-            accessors.push(json!({
-                "bufferView": pos_bv,
-                "componentType": 5126,
-                "count": sub.positions.len(),
-                "type": "VEC3",
-                "min": s_min,
-                "max": s_max
-            }));
-            let n_acc = accessors.len();
-            accessors.push(json!({
-                "bufferView": norm_bv,
-                "componentType": 5126,
-                "count": sub.normals.len(),
-                "type": "VEC3"
-            }));
-            let u_acc = accessors.len();
-            accessors.push(json!({
-                "bufferView": uv_bv,
-                "componentType": 5126,
-                "count": sub.uvs.len(),
-                "type": "VEC2"
-            }));
-            let i_acc = accessors.len();
-            accessors.push(json!({
-                "bufferView": idx_bv,
-                "componentType": 5125,
-                "count": sub.indices.len(),
-                "type": "SCALAR"
-            }));
             let tex_idx = ensure_palette_tex(
                 &mut palette_tex_index,
                 &mut bin,
@@ -1763,19 +2022,12 @@ pub fn export_glb_bytes_with_options(
         } else {
             Vec::new()
         };
-        let mut t_min = [f32::INFINITY; 3];
-        let mut t_max = [f32::NEG_INFINITY; 3];
         for v in &tri.vertices {
             let wp = node_mat.transform_point3(Vec3::from_array(v.position)) * scale;
             let wn = normal_mat
                 .transform_vector3(Vec3::from_array(v.normal))
                 .normalize_or_zero();
-            let p = wp.to_array();
-            for axis in 0..3 {
-                t_min[axis] = t_min[axis].min(p[axis]);
-                t_max[axis] = t_max[axis].max(p[axis]);
-            }
-            t_pos.push(p);
+            t_pos.push(wp.to_array());
             t_norm.push(wn.to_array());
             if lp_mesh.texture.is_some() {
                 t_uv.push(v.uv);
@@ -1786,29 +2038,132 @@ pub fn export_glb_bytes_with_options(
                 }
             }
         }
-        let p_bv = push_view(
+        let t_colors = if !lp_mesh.vertex_colors.is_empty() {
+            let mut cols = Vec::with_capacity(t_pos.len());
+            for corner in 0..t_pos.len() {
+                let c = tri
+                    .source_indices
+                    .get(corner)
+                    .and_then(|src| lp_mesh.vertex_colors.get(src))
+                    .copied()
+                    .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+                cols.push(c);
+            }
+            Some(cols)
+        } else {
+            None
+        };
+        let is_skinned_node = node_is_skinned(*node_id) && !is_local_trs_node;
+        let (t_joints, t_weights) = if is_skinned_node {
+            if let Some(solver) = &skin_solver {
+                let mut j_vec = Vec::with_capacity(t_pos.len());
+                let mut w_vec = Vec::with_capacity(t_pos.len());
+                for (corner, &p) in t_pos.iter().enumerate() {
+                    // Manual weight-paint overrides win over the auto solver.
+                    let sw = tri
+                        .source_indices
+                        .get(corner)
+                        .and_then(|src| lp_mesh.skin_weights.get(src))
+                        .copied()
+                        .unwrap_or_else(|| {
+                            solver.weights_for_vertex(Some(*node_id), Vec3::from_array(p))
+                        });
+                    j_vec.push(sw.joints);
+                    w_vec.push(sw.weights);
+                }
+                (Some(j_vec), Some(w_vec))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        let mut custom_morphs = Vec::with_capacity(lp_mesh.morphs.len());
+        let mut morph_weights = Vec::with_capacity(lp_mesh.morphs.len());
+        for morph in &lp_mesh.morphs {
+            let mut deltas = vec![[0.0f32; 3]; tri.vertices.len()];
+            for (corner, src) in tri.source_indices.iter().enumerate() {
+                if let Some(d) = morph.deltas.get(src) {
+                    deltas[corner] = (node_mat.transform_vector3(*d) * scale).to_array();
+                }
+            }
+            let norm_deltas = if !morph.normal_deltas.is_empty() {
+                let mut n_deltas = vec![[0.0f32; 3]; tri.vertices.len()];
+                for (corner, src) in tri.source_indices.iter().enumerate() {
+                    if let Some(nd) = morph.normal_deltas.get(src) {
+                        let base_n = Vec3::from_array(tri.vertices[corner].normal);
+                        let base_world = normal_mat.transform_vector3(base_n).normalize_or_zero();
+                        let morphed_world = normal_mat
+                            .transform_vector3(base_n + *nd)
+                            .normalize_or_zero();
+                        n_deltas[corner] = (morphed_world - base_world).to_array();
+                    }
+                }
+                Some(n_deltas)
+            } else {
+                None
+            };
+            custom_morphs.push(CustomMorphBuffers {
+                pos_deltas: deltas,
+                norm_deltas,
+            });
+            morph_weights.push(morph.default_weight.clamp(0.0, 1.0) as f64);
+        }
+
+        let mut custom_bufs = CustomPrimitiveBuffers {
+            positions: t_pos,
+            normals: t_norm,
+            uvs: t_uv,
+            uv1s: need_uv1.then_some(t_uv1),
+            colors: t_colors,
+            joints: t_joints,
+            weights: t_weights,
+            morphs: custom_morphs,
+            indices: tri.indices.clone(),
+        };
+        if glb_opts.deduplicate_vertices {
+            custom_bufs.deduplicate();
+        }
+
+        let lands_in_dedicated =
+            !lp_mesh.morphs.is_empty() || vis_animated_nodes.contains(node_id) || is_local_trs_node;
+        let prim_quant_bounds = if lands_in_dedicated {
+            None
+        } else if is_skinned_node || skin_solver.is_none() {
+            root_quant_bounds
+        } else {
+            static_quant_bounds
+        };
+
+        let p_acc = push_positions_accessor(
             &mut bin,
             &mut buffer_views,
-            bytemuck::cast_slice(&t_pos),
-            Some(34962),
+            &mut accessors,
+            &custom_bufs.positions,
+            prim_quant_bounds,
+            &mut ext_flags,
         );
-        let n_bv = push_view(
+        let n_acc = push_normals_accessor(
             &mut bin,
             &mut buffer_views,
-            bytemuck::cast_slice(&t_norm),
-            Some(34962),
+            &mut accessors,
+            &custom_bufs.normals,
+            glb_opts.quantize_mesh,
+            &mut ext_flags,
         );
-        let u_bv = push_view(
+        let u_acc = push_uvs_accessor(
             &mut bin,
             &mut buffer_views,
-            bytemuck::cast_slice(&t_uv),
-            Some(34962),
+            &mut accessors,
+            &custom_bufs.uvs,
+            glb_opts.quantize_mesh,
         );
-        let i_bv = push_view(
+        let i_acc = push_indices_accessor(
             &mut bin,
             &mut buffer_views,
-            bytemuck::cast_slice(&tri.indices),
-            Some(34963),
+            &mut accessors,
+            &custom_bufs.indices,
+            custom_bufs.positions.len(),
         );
 
         let tex_idx = if let Some(tex) = &lp_mesh.texture {
@@ -1817,77 +2172,70 @@ pub fn export_glb_bytes_with_options(
             } else {
                 tex.clone()
             };
-            let tex_png =
-                encode_rgba_png(exported_tex.width, exported_tex.height, &exported_tex.rgba)?;
-            let t_img_bv = push_view(&mut bin, &mut buffer_views, &tex_png, None);
-            let img_idx = images.len();
-            images.push(json!({ "bufferView": t_img_bv, "mimeType": "image/png" }));
-            let idx = textures.len();
-            textures.push(json!({ "sampler": 0, "source": img_idx }));
-            idx
-        } else if let Some(idx) = palette_tex_index {
-            idx
+            let tex_png = png_cache.get_or_encode_rgba(
+                exported_tex.width,
+                exported_tex.height,
+                &exported_tex.rgba,
+            )?;
+            if let Some(&existing) = png_bytes_to_tex_index.get(tex_png.as_ref()) {
+                existing
+            } else {
+                let t_img_bv = push_view(&mut bin, &mut buffer_views, &tex_png, None);
+                let img_idx = images.len();
+                images.push(json!({ "bufferView": t_img_bv, "mimeType": "image/png" }));
+                let idx = textures.len();
+                textures.push(json!({ "sampler": 0, "source": img_idx }));
+                png_bytes_to_tex_index.insert(tex_png.to_vec(), idx);
+                idx
+            }
         } else {
-            let pal_bv = push_view(&mut bin, &mut buffer_views, &palette_png, None);
-            let img_idx = images.len();
-            images.push(json!({ "bufferView": pal_bv, "mimeType": "image/png" }));
-            let idx = textures.len();
-            textures.push(json!({ "sampler": 0, "source": img_idx }));
-            palette_tex_index = Some(idx);
-            idx
-        };
-
-        let p_acc = accessors.len();
-        accessors.push(json!({
-            "bufferView": p_bv, "componentType": 5126, "count": t_pos.len(),
-            "type": "VEC3", "min": t_min, "max": t_max
-        }));
-        let n_acc = accessors.len();
-        accessors.push(json!({
-            "bufferView": n_bv, "componentType": 5126, "count": t_norm.len(), "type": "VEC3"
-        }));
-        let u_acc = accessors.len();
-        accessors.push(json!({
-            "bufferView": u_bv, "componentType": 5126, "count": t_uv.len(), "type": "VEC2"
-        }));
-        let i_acc = accessors.len();
-        accessors.push(json!({
-            "bufferView": i_bv, "componentType": 5125, "count": tri.indices.len(), "type": "SCALAR"
-        }));
-
-        let norm_tex_idx = if let Some(nmap) = &lp_mesh.normal_map {
-            let norm_png = encode_rgba_png(nmap.width, nmap.height, &nmap.rgba)?;
-            let n_img_bv = push_view(&mut bin, &mut buffer_views, &norm_png, None);
-            let n_img_idx = images.len();
-            images.push(json!({ "bufferView": n_img_bv, "mimeType": "image/png" }));
-            let n_tex_idx = textures.len();
-            textures.push(json!({ "sampler": 0, "source": n_img_idx }));
-            Some(n_tex_idx)
-        } else {
-            None
-        };
-        let u1_acc = if need_uv1 {
-            let u1_bv = push_view(
+            ensure_palette_tex(
+                &mut palette_tex_index,
                 &mut bin,
                 &mut buffer_views,
-                bytemuck::cast_slice(&t_uv1),
-                Some(34962),
-            );
-            let idx = accessors.len();
-            accessors.push(json!({
-                "bufferView": u1_bv, "componentType": 5126, "count": t_uv1.len(), "type": "VEC2"
-            }));
-            Some(idx)
+                &mut images,
+                &mut textures,
+            )
+        };
+
+        let norm_tex_idx = if let Some(nmap) = &lp_mesh.normal_map {
+            let norm_png = png_cache.get_or_encode_rgba(nmap.width, nmap.height, &nmap.rgba)?;
+            if let Some(&existing) = png_bytes_to_tex_index.get(norm_png.as_ref()) {
+                Some(existing)
+            } else {
+                let n_img_bv = push_view(&mut bin, &mut buffer_views, &norm_png, None);
+                let n_img_idx = images.len();
+                images.push(json!({ "bufferView": n_img_bv, "mimeType": "image/png" }));
+                let n_tex_idx = textures.len();
+                textures.push(json!({ "sampler": 0, "source": n_img_idx }));
+                png_bytes_to_tex_index.insert(norm_png.to_vec(), n_tex_idx);
+                Some(n_tex_idx)
+            }
         } else {
             None
         };
+        let u1_acc = custom_bufs.uv1s.as_ref().map(|uv1s| {
+            push_uvs_accessor(
+                &mut bin,
+                &mut buffer_views,
+                &mut accessors,
+                uv1s,
+                glb_opts.quantize_mesh,
+            )
+        });
         let ao_tex_info = if let Some(ao_map) = &lp_mesh.ao_map {
-            let ao_png = encode_rgba_png(ao_map.width, ao_map.height, &ao_map.rgba)?;
-            let a_img_bv = push_view(&mut bin, &mut buffer_views, &ao_png, None);
-            let a_img_idx = images.len();
-            images.push(json!({ "bufferView": a_img_bv, "mimeType": "image/png" }));
-            let a_tex_idx = textures.len();
-            textures.push(json!({ "sampler": 0, "source": a_img_idx }));
+            let ao_png = png_cache.get_or_encode_rgba(ao_map.width, ao_map.height, &ao_map.rgba)?;
+            let a_tex_idx = if let Some(&existing) = png_bytes_to_tex_index.get(ao_png.as_ref()) {
+                existing
+            } else {
+                let a_img_bv = push_view(&mut bin, &mut buffer_views, &ao_png, None);
+                let a_img_idx = images.len();
+                images.push(json!({ "bufferView": a_img_bv, "mimeType": "image/png" }));
+                let idx = textures.len();
+                textures.push(json!({ "sampler": 0, "source": a_img_idx }));
+                png_bytes_to_tex_index.insert(ao_png.to_vec(), idx);
+                idx
+            };
             let tex_coord = if need_uv1 { 1u32 } else { 0u32 };
             Some((a_tex_idx, tex_coord))
         } else {
@@ -2021,21 +2369,11 @@ pub fn export_glb_bytes_with_options(
         if let Some(u1_idx) = u1_acc {
             custom_attrs["TEXCOORD_1"] = json!(u1_idx);
         }
-        if !lp_mesh.vertex_colors.is_empty() {
-            let mut t_colors = Vec::with_capacity(t_pos.len());
-            for corner in 0..t_pos.len() {
-                let c = tri
-                    .source_indices
-                    .get(corner)
-                    .and_then(|src| lp_mesh.vertex_colors.get(src))
-                    .copied()
-                    .unwrap_or([1.0, 1.0, 1.0, 1.0]);
-                t_colors.push(c);
-            }
+        if let Some(t_colors) = &custom_bufs.colors {
             let c_bv = push_view(
                 &mut bin,
                 &mut buffer_views,
-                bytemuck::cast_slice(&t_colors),
+                bytemuck::cast_slice(t_colors),
                 Some(34962),
             );
             let c_acc = accessors.len();
@@ -2044,93 +2382,56 @@ pub fn export_glb_bytes_with_options(
             }));
             custom_attrs["COLOR_0"] = json!(c_acc);
         }
-        let is_skinned_node = node_is_skinned(*node_id) && !is_local_trs_node;
-        if is_skinned_node {
-            if let Some(solver) = &skin_solver {
-                let mut t_joints = Vec::with_capacity(t_pos.len());
-                let mut t_weights = Vec::with_capacity(t_pos.len());
-                for (corner, &p) in t_pos.iter().enumerate() {
-                    // Manual weight-paint overrides win over the auto solver.
-                    let sw = tri
-                        .source_indices
-                        .get(corner)
-                        .and_then(|src| lp_mesh.skin_weights.get(src))
-                        .copied()
-                        .unwrap_or_else(|| {
-                            solver.weights_for_vertex(Some(*node_id), Vec3::from_array(p))
-                        });
-                    t_joints.push(sw.joints);
-                    t_weights.push(sw.weights);
-                }
-                let j_bv = push_view(
-                    &mut bin,
-                    &mut buffer_views,
-                    bytemuck::cast_slice(&t_joints),
-                    Some(34962),
-                );
-                let w_bv = push_view(
-                    &mut bin,
-                    &mut buffer_views,
-                    bytemuck::cast_slice(&t_weights),
-                    Some(34962),
-                );
-                let j_acc = accessors.len();
-                accessors.push(json!({
-                    "bufferView": j_bv,
-                    "componentType": 5123,
-                    "count": t_joints.len(),
-                    "type": "VEC4"
-                }));
-                let w_acc = accessors.len();
-                accessors.push(json!({
-                    "bufferView": w_bv,
-                    "componentType": 5126,
-                    "count": t_weights.len(),
-                    "type": "VEC4"
-                }));
-                custom_attrs["JOINTS_0"] = json!(j_acc);
-                custom_attrs["WEIGHTS_0"] = json!(w_acc);
-            }
+        if let (Some(t_joints), Some(t_weights)) = (&custom_bufs.joints, &custom_bufs.weights) {
+            let j_bv = push_view(
+                &mut bin,
+                &mut buffer_views,
+                bytemuck::cast_slice(t_joints),
+                Some(34962),
+            );
+            let w_bv = push_view(
+                &mut bin,
+                &mut buffer_views,
+                bytemuck::cast_slice(t_weights),
+                Some(34962),
+            );
+            let j_acc = accessors.len();
+            accessors.push(json!({
+                "bufferView": j_bv,
+                "componentType": 5123,
+                "count": t_joints.len(),
+                "type": "VEC4"
+            }));
+            let w_acc = accessors.len();
+            accessors.push(json!({
+                "bufferView": w_bv,
+                "componentType": 5126,
+                "count": t_weights.len(),
+                "type": "VEC4"
+            }));
+            custom_attrs["JOINTS_0"] = json!(j_acc);
+            custom_attrs["WEIGHTS_0"] = json!(w_acc);
         }
-        if !lp_mesh.morphs.is_empty() {
-            let mut targets = Vec::with_capacity(lp_mesh.morphs.len());
-            let mut morph_weights = Vec::with_capacity(lp_mesh.morphs.len());
-            for morph in &lp_mesh.morphs {
-                let mut deltas = vec![[0.0f32; 3]; tri.vertices.len()];
-                for (corner, src) in tri.source_indices.iter().enumerate() {
-                    if let Some(d) = morph.deltas.get(src) {
-                        deltas[corner] = (node_mat.transform_vector3(*d) * scale).to_array();
-                    }
-                }
+        if !custom_bufs.morphs.is_empty() {
+            let mut targets = Vec::with_capacity(custom_bufs.morphs.len());
+            for morph_buf in &custom_bufs.morphs {
                 let d_bv = push_view(
                     &mut bin,
                     &mut buffer_views,
-                    bytemuck::cast_slice(&deltas),
+                    bytemuck::cast_slice(&morph_buf.pos_deltas),
                     Some(34962),
                 );
                 let d_acc = accessors.len();
                 accessors.push(json!({
-                    "bufferView": d_bv, "componentType": 5126, "count": deltas.len(),
+                    "bufferView": d_bv, "componentType": 5126, "count": morph_buf.pos_deltas.len(),
                     "type": "VEC3"
                 }));
                 let mut target_obj = json!({ "POSITION": d_acc });
-                if !morph.normal_deltas.is_empty() {
-                    let mut n_deltas = vec![[0.0f32; 3]; tri.vertices.len()];
-                    for (corner, src) in tri.source_indices.iter().enumerate() {
-                        if let Some(nd) = morph.normal_deltas.get(src) {
-                            let base_n = Vec3::from_array(tri.vertices[corner].normal);
-                            let base_world =
-                                normal_mat.transform_vector3(base_n).normalize_or_zero();
-                            let morphed_world = normal_mat
-                                .transform_vector3(base_n + *nd)
-                                .normalize_or_zero();
-                            n_deltas[corner] = (morphed_world - base_world).to_array();
-                        }
-                    }
+                if let Some(n_deltas) = &morph_buf.norm_deltas {
                     let nd_bv = push_view(
                         &mut bin,
                         &mut buffer_views,
-                        bytemuck::cast_slice(&n_deltas),
+                        bytemuck::cast_slice(n_deltas),
                         Some(34962),
                     );
                     let nd_acc = accessors.len();
@@ -2141,7 +2442,6 @@ pub fn export_glb_bytes_with_options(
                     target_obj["NORMAL"] = json!(nd_acc);
                 }
                 targets.push(target_obj);
-                morph_weights.push(morph.default_weight.clamp(0.0, 1.0) as f64);
             }
             // Targets are siblings of "attributes", not entries: morph
             // target dictionaries map attribute -> accessor index.
@@ -2171,7 +2471,7 @@ pub fn export_glb_bytes_with_options(
                 static_primitives.push(prim_val);
             }
         }
-        total_triangles += tri.indices.len() / 3;
+        total_triangles += custom_bufs.indices.len() / 3;
     }
 
     if primitives.is_empty() && static_primitives.is_empty() && morphed.is_empty() {
@@ -2233,6 +2533,9 @@ pub fn export_glb_bytes_with_options(
         nodes[0]["mesh"] = json!(0);
         if has_skin {
             nodes[0]["skin"] = json!(0);
+        } else if let Some((qmin, qmax)) = root_quant_bounds {
+            nodes[0]["translation"] = json!(qmin);
+            nodes[0]["scale"] = json!(dequantization_scale(qmin, qmax));
         }
         vec![json!({
             "name": "TesselMesh",
@@ -2240,6 +2543,10 @@ pub fn export_glb_bytes_with_options(
         })]
     } else if !static_primitives.is_empty() {
         nodes[0]["mesh"] = json!(0);
+        if let Some((qmin, qmax)) = static_quant_bounds {
+            nodes[0]["translation"] = json!(qmin);
+            nodes[0]["scale"] = json!(dequantization_scale(qmin, qmax));
+        }
         static_mesh_assigned_to_root = true;
         vec![json!({
             "name": "TesselMesh",
@@ -2304,10 +2611,15 @@ pub fn export_glb_bytes_with_options(
             "primitives": static_primitives
         }));
         let static_node_idx = nodes.len();
-        nodes.push(json!({
+        let mut static_node = json!({
             "name": "TesselStaticAsset",
             "mesh": static_mesh_idx
-        }));
+        });
+        if let Some((qmin, qmax)) = static_quant_bounds {
+            static_node["translation"] = json!(qmin);
+            static_node["scale"] = json!(dequantization_scale(qmin, qmax));
+        }
+        nodes.push(static_node);
         root_nodes.push(static_node_idx);
     }
 
@@ -2342,6 +2654,10 @@ pub fn export_glb_bytes_with_options(
     let extensions_used = ext_flags.to_extensions_used();
     if !extensions_used.is_empty() {
         gltf_json["extensionsUsed"] = json!(extensions_used);
+    }
+    let extensions_required = ext_flags.to_extensions_required();
+    if !extensions_required.is_empty() {
+        gltf_json["extensionsRequired"] = json!(extensions_required);
     }
     if !skins.is_empty() {
         gltf_json["skins"] = Value::Array(skins);

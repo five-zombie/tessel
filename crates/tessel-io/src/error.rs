@@ -45,6 +45,12 @@ pub enum IoError {
         detail: String,
     },
 
+    #[error("cannot import a .tesselstudio bundle inside another .tesselstudio workspace: '{0}'")]
+    UnsupportedNestedStudioImport(String),
+
+    #[error("core scene error: {0}")]
+    Core(#[from] tessel_core::CoreError),
+
     #[error("unsupported project schema version {0}; please update Tessel")]
     UnsupportedSchemaVersion(u32),
 

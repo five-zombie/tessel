@@ -894,6 +894,43 @@ impl UndoDelta {
                 entry.type_file = *previous;
                 entry.dirty = true;
             }
+            Self::RemoveImportedModuleGroup {
+                inserted_ids,
+                group_path,
+                previous_render_ref,
+                previous_selection,
+                previous_palette,
+                previous_rig,
+                rig_was_modified,
+            } => {
+                for id in inserted_ids.iter().rev() {
+                    remove_node_data(scene, *id);
+                }
+                match previous_render_ref {
+                    Some(prev_entry) => {
+                        scene
+                            .render_refs
+                            .insert(group_path.clone(), (**prev_entry).clone());
+                    }
+                    None => {
+                        scene.render_refs.remove(group_path);
+                    }
+                }
+                for (idx, prev) in previous_palette.iter().rev() {
+                    match prev {
+                        Some(entry) => {
+                            scene.palette.set(*idx, entry.clone());
+                        }
+                        None => {
+                            scene.palette.remove(*idx);
+                        }
+                    }
+                }
+                if *rig_was_modified {
+                    scene.character_rig = previous_rig.as_deref().cloned();
+                }
+                scene.selected_node = *previous_selection;
+            }
             Self::RestorePixelCanvas { node_id, previous } => {
                 if !scene.pixel_canvases.contains_key(node_id) {
                     return Err(CoreError::PixelCanvasNotFound(*node_id));

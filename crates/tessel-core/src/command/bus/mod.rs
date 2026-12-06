@@ -801,6 +801,22 @@ pub enum Command {
         group_path: crate::scene::GroupPath,
         type_file: crate::scene::GroupTypeFile,
     },
+    /// Imports a modular `.tessel`, `.glb`, or `.obj` asset into a target `group-scene` or
+    /// `child-group` atomically with `NodeId`, palette, and optional `CharacterRig` remapping (`MF3`).
+    ImportModuleGroup {
+        group_path: crate::scene::GroupPath,
+        type_file: crate::scene::GroupTypeFile,
+        nodes: Vec<crate::scene::PrefabSubtreeNode>,
+        palette_entries: Vec<(PaletteIndex, PaletteEntry)>,
+        root_parent: Option<NodeId>,
+        root_transform: Option<Transform>,
+        #[serde(default)]
+        rig: Option<Box<CharacterRig>>,
+        #[serde(default)]
+        replace_existing_rig: bool,
+        #[serde(default)]
+        render_ref_template: Option<Box<crate::scene::RenderRefEntry>>,
+    },
     Transaction(Vec<Command>),
 }
 
@@ -1106,6 +1122,15 @@ pub enum UndoDelta {
         group_path: crate::scene::GroupPath,
         previous: crate::scene::GroupTypeFile,
     },
+    RemoveImportedModuleGroup {
+        inserted_ids: Vec<NodeId>,
+        group_path: crate::scene::GroupPath,
+        previous_render_ref: Option<Box<crate::scene::RenderRefEntry>>,
+        previous_selection: Option<NodeId>,
+        previous_palette: Vec<(PaletteIndex, Option<PaletteEntry>)>,
+        previous_rig: Option<Box<CharacterRig>>,
+        rig_was_modified: bool,
+    },
     Transaction(Vec<UndoDelta>),
 }
 
@@ -1187,7 +1212,8 @@ impl Command {
             | Self::SetStudioRenderConfig(..)
             | Self::UpsertRenderRef(..)
             | Self::RemoveRenderRef(..)
-            | Self::SetGroupTypeFile { .. } => scene_cmd::apply(self, scene),
+            | Self::SetGroupTypeFile { .. }
+            | Self::ImportModuleGroup { .. } => scene_cmd::apply(self, scene),
             Self::CreateVoxelVolume { .. }
             | Self::ImportVoxelVolume { .. }
             | Self::SetVoxels { .. }
@@ -1423,7 +1449,7 @@ pub(super) fn bump_generation_counters_for_delta(delta: &UndoDelta, scene: &mut 
             scene.bump_lighting_gen();
             scene.bump_render_settings_gen();
         }
-        UndoDelta::RemovePrefabSubtree { .. } => {
+        UndoDelta::RemovePrefabSubtree { .. } | UndoDelta::RemoveImportedModuleGroup { .. } => {
             scene.bump_geometry_gen();
             scene.bump_transform_gen();
             scene.bump_lighting_gen();

@@ -3,7 +3,7 @@ use std::io::Cursor;
 
 use glam::Mat4;
 use image::{ImageFormat, RgbaImage};
-use tessel_core::{LowPolyMesh, MeshMaterial, NodeId, Palette, PaletteIndex, SceneState};
+use tessel_core::{LowPolyMesh, MeshMaterial, NodeId, SceneState};
 
 use crate::error::IoError;
 
@@ -274,22 +274,6 @@ pub(super) fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Ve
     let mut buf = Cursor::new(Vec::new());
     img.write_to(&mut buf, ImageFormat::Png)?;
     Ok(buf.into_inner())
-}
-
-pub(super) fn build_palette_png(palette: &Palette) -> Result<Vec<u8>, IoError> {
-    let mut rgba = vec![255u8; 256 * 4];
-    for raw in 1u8..=255 {
-        if let Ok(idx) = PaletteIndex::new(raw) {
-            if let Some(entry) = palette.get(idx) {
-                let base = usize::from(raw) * 4;
-                rgba[base] = entry.color.r;
-                rgba[base + 1] = entry.color.g;
-                rgba[base + 2] = entry.color.b;
-                rgba[base + 3] = entry.color.a;
-            }
-        }
-    }
-    encode_rgba_png(256, 1, &rgba)
 }
 
 pub(super) fn pad4(buf: &mut Vec<u8>, pad_byte: u8) {

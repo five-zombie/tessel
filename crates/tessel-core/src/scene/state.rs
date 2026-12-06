@@ -836,6 +836,67 @@ pub struct PrefabSubtreeNode {
     pub scene_light: Option<super::light::SceneLight>,
 }
 
+/// Remaps every `PaletteIndex` referenced by a [`PrefabSubtreeNode`] (mesh faces, voxels, and
+/// pixel canvas layers) according to `remap` (`MF3`).
+pub fn remap_prefab_node_palette(
+    node: &mut PrefabSubtreeNode,
+    remap: &BTreeMap<PaletteIndex, PaletteIndex>,
+) {
+    if remap.is_empty() {
+        return;
+    }
+    if let Some(mesh) = node.lowpoly_mesh.as_mut() {
+        let mut touched = false;
+        for face in &mut mesh.faces {
+            if let Some(&mapped) = remap.get(&face.material) {
+                if mapped != face.material {
+                    face.material = mapped;
+                    touched = true;
+                }
+            }
+        }
+        if touched {
+            mesh.mark_dirty();
+        }
+    }
+    if let Some(vol) = node.voxel_volume.as_mut() {
+        let updates: Vec<_> = vol
+            .iter_voxels()
+            .into_iter()
+            .filter_map(|(coord, idx)| {
+                remap
+                    .get(&idx)
+                    .copied()
+                    .filter(|&mapped| mapped != idx)
+                    .map(|mapped| (coord, mapped))
+            })
+            .collect();
+        for (coord, mapped) in updates {
+            let _ = vol.set(coord, Some(mapped));
+        }
+    }
+    if let Some(canvas) = node.pixel_canvas.as_mut() {
+        let mut touched = false;
+        for frame in &mut canvas.frames {
+            for layer in &mut frame.layers {
+                for cell in layer.pixels_mut().iter_mut() {
+                    if let Some(idx) = *cell {
+                        if let Some(&mapped) = remap.get(&idx) {
+                            if mapped != idx {
+                                *cell = Some(mapped);
+                                touched = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if touched {
+            canvas.mark_full_dirty();
+        }
+    }
+}
+
 /// Maximum character length allowed for a `SceneNode` name.
 pub const MAX_NODE_NAME_LEN: usize = 128;
 

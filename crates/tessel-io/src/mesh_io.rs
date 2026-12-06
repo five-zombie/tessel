@@ -6,8 +6,9 @@ use std::path::Path;
 use glam::{Mat4, Quat, Vec3, Vec4};
 use tessel_core::scene::{validate_node_name, MAX_NODE_NAME_LEN};
 use tessel_core::{
-    AnimationClip, Bone, BoneChannel, BoneId, CharacterRig, Face, Keyframe, KeyframeInterpolation,
-    LowPolyMesh, MeshTexture, MorphTarget, PaletteIndex, SceneState, Transform, VertexSkinWeights,
+    AlphaMode, AnimationClip, Bone, BoneChannel, BoneId, CharacterRig, Face, Keyframe,
+    KeyframeInterpolation, LowPolyMesh, MeshMaterial, MeshTexture, MorphTarget, PaletteIndex,
+    SceneState, Transform, VertexSkinWeights,
 };
 
 use crate::error::IoError;
@@ -236,6 +237,846 @@ pub fn import_obj_str(obj_text: &str, material: PaletteIndex) -> Result<LowPolyM
     Ok(LowPolyMesh::from_geometry(vertices, faces))
 }
 
+/// Imports a Wavefront `.obj` text document into one or more named `(part_name, LowPolyMesh)` parts
+/// based on `o` / `g` directives so multi-part `.obj` files stay organized inside a single group (`MF3`).
+pub fn import_obj_parts_str(
+    obj_text: &str,
+    material: PaletteIndex,
+) -> Result<Vec<(String, LowPolyMesh)>, IoError> {
+    if obj_text.len() > MAX_IMPORT_BYTES {
+        return Err(IoError::PayloadTooLarge(
+            "OBJ text exceeds 64 MiB safety limit".into(),
+        ));
+    }
+    let mut all_vertices = Vec::new();
+    let mut all_tex_coords: Vec<[f32; 2]> = Vec::new();
+    let mut parts_raw: Vec<(String, Vec<Face>)> = Vec::new();
+    let mut current_name = String::from("Mesh");
+    let mut current_faces: Vec<Face> = Vec::new();
+    let mut total_faces = 0usize;
+
+    let flush_part =
+        |parts_raw: &mut Vec<(String, Vec<Face>)>, name: &str, faces: &mut Vec<Face>| {
+            if !faces.is_empty() {
+                parts_raw.push((name.to_string(), std::mem::take(faces)));
+            }
+        };
+
+    for raw_line in obj_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(tag) = parts.next() else {
+            continue;
+        };
+        match tag {
+            "o" | "g" => {
+                let raw_name = parts.collect::<Vec<_>>().join(" ");
+                let cleaned: String = raw_name
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(MAX_NODE_NAME_LEN)
+                    .collect();
+                let next_name = if validate_node_name(&cleaned).is_ok() {
+                    cleaned
+                } else {
+                    format!("Part_{}", parts_raw.len() + 1)
+                };
+                if next_name != current_name {
+                    flush_part(&mut parts_raw, &current_name, &mut current_faces);
+                    current_name = next_name;
+                }
+            }
+            "v" => {
+                let x: f32 = parts
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| IoError::InvalidFormat("invalid OBJ vertex x".into()))?;
+                let y: f32 = parts
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| IoError::InvalidFormat("invalid OBJ vertex y".into()))?;
+                let z: f32 = parts
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| IoError::InvalidFormat("invalid OBJ vertex z".into()))?;
+                let v = Vec3::new(x, y, z);
+                if !v.is_finite() {
+                    return Err(IoError::InvalidFormat(
+                        "non-finite OBJ vertex coordinate".into(),
+                    ));
+                }
+                if all_vertices.len() >= MAX_IMPORT_VERTICES {
+                    return Err(IoError::PayloadTooLarge(format!(
+                        "OBJ vertex count exceeds limit {MAX_IMPORT_VERTICES}"
+                    )));
+                }
+                all_vertices.push(v);
+            }
+            "vt" => {
+                if all_tex_coords.len() >= MAX_IMPORT_ACCESSOR_ITEMS {
+                    return Err(IoError::PayloadTooLarge(format!(
+                        "OBJ texcoord count exceeds limit {MAX_IMPORT_ACCESSOR_ITEMS}"
+                    )));
+                }
+                if let (Some(u), Some(v)) = (
+                    parts.next().and_then(|s| s.parse::<f32>().ok()),
+                    parts.next().and_then(|s| s.parse::<f32>().ok()),
+                ) {
+                    if u.is_finite() && v.is_finite() {
+                        all_tex_coords.push([u, 1.0 - v]);
+                    }
+                }
+            }
+            "f" => {
+                let mut indices = Vec::new();
+                let mut face_uvs = Vec::new();
+                for token in parts {
+                    let mut segs = token.split('/');
+                    let v_str = segs.next().unwrap_or("");
+                    let raw_idx: isize = v_str
+                        .parse()
+                        .map_err(|_| IoError::InvalidFormat("invalid OBJ face index".into()))?;
+                    let resolved = if raw_idx > 0 {
+                        (raw_idx - 1) as usize
+                    } else if raw_idx < 0 {
+                        let back = raw_idx.unsigned_abs();
+                        all_vertices
+                            .len()
+                            .checked_sub(back)
+                            .ok_or_else(|| IoError::InvalidFormat("OBJ index underflow".into()))?
+                    } else {
+                        return Err(IoError::InvalidFormat("OBJ index cannot be 0".into()));
+                    };
+                    if resolved >= all_vertices.len() {
+                        return Err(IoError::InvalidFormat(
+                            "OBJ face index out of bounds".into(),
+                        ));
+                    }
+                    if indices.len() >= MAX_OBJ_FACE_VERTICES {
+                        return Err(IoError::PayloadTooLarge(format!(
+                            "OBJ face vertex count exceeds limit {MAX_OBJ_FACE_VERTICES}"
+                        )));
+                    }
+                    indices.push(resolved);
+                    if let Some(vt_str) = segs.next().filter(|s| !s.is_empty()) {
+                        if let Ok(vt_raw) = vt_str.parse::<isize>() {
+                            let vt_idx = if vt_raw > 0 {
+                                Some((vt_raw - 1) as usize)
+                            } else if vt_raw < 0 {
+                                all_tex_coords.len().checked_sub(vt_raw.unsigned_abs())
+                            } else {
+                                None
+                            };
+                            if let Some(uv) = vt_idx.and_then(|i| all_tex_coords.get(i).copied()) {
+                                face_uvs.push(uv);
+                            }
+                        }
+                    }
+                }
+                if indices.len() >= 3 {
+                    if total_faces >= MAX_IMPORT_FACES {
+                        return Err(IoError::PayloadTooLarge(format!(
+                            "OBJ face count exceeds limit {MAX_IMPORT_FACES}"
+                        )));
+                    }
+                    total_faces += 1;
+                    if face_uvs.len() == indices.len() {
+                        current_faces.push(Face::with_uvs(indices, material, face_uvs));
+                    } else {
+                        current_faces.push(Face::new(indices, material));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    flush_part(&mut parts_raw, &current_name, &mut current_faces);
+
+    if parts_raw.is_empty() {
+        return Err(IoError::InvalidFormat(
+            "OBJ file contains no valid mesh faces".into(),
+        ));
+    }
+
+    // Compact vertex buffers per part so each part owns only its referenced vertices.
+    let mut out = Vec::with_capacity(parts_raw.len());
+    for (part_name, faces) in parts_raw {
+        let mut local_verts = Vec::new();
+        let mut remap: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut remapped_faces = Vec::with_capacity(faces.len());
+        for mut face in faces {
+            for vi in &mut face.vertices {
+                let next_idx = *remap.entry(*vi).or_insert_with(|| {
+                    let idx = local_verts.len();
+                    local_verts.push(all_vertices[*vi]);
+                    idx
+                });
+                *vi = next_idx;
+            }
+            remapped_faces.push(face);
+        }
+        out.push((
+            part_name,
+            LowPolyMesh::from_geometry(local_verts, remapped_faces),
+        ));
+    }
+    Ok(out)
+}
+
+/// Reads a `VEC3` accessor supporting both standard `F32` and `KHR_mesh_quantization`
+/// integer (`I8`, `U8`, `I16`, `U16`) normalized/unnormalized component layouts (`MF3`).
+fn read_glb_vec3_accessor(
+    acc: &gltf::Accessor<'_>,
+    blob: Option<&[u8]>,
+) -> Result<Vec<[f32; 3]>, IoError> {
+    if acc.dimensions() != gltf::accessor::Dimensions::Vec3 {
+        return Err(IoError::InvalidFormat(
+            "expected VEC3 accessor for GLB positions".into(),
+        ));
+    }
+    if acc.count() > MAX_IMPORT_ACCESSOR_ITEMS {
+        return Err(IoError::PayloadTooLarge(format!(
+            "GLB accessor count {} exceeds limit {MAX_IMPORT_ACCESSOR_ITEMS}",
+            acc.count()
+        )));
+    }
+    let Some(view) = acc.view() else {
+        return Ok(vec![[0.0; 3]; acc.count()]);
+    };
+    let Some(buf) = blob else {
+        return Err(IoError::InvalidFormat(
+            "GLB missing binary buffer chunk".into(),
+        ));
+    };
+    let base_offset = view
+        .offset()
+        .checked_add(acc.offset())
+        .ok_or_else(|| IoError::InvalidFormat("GLB accessor offset overflow".into()))?;
+    let comp_size = acc.data_type().size();
+    let elem_size = comp_size * 3;
+    let stride = view.stride().unwrap_or(elem_size);
+    if stride < elem_size {
+        return Err(IoError::InvalidFormat(
+            "GLB bufferView stride smaller than VEC3 element size".into(),
+        ));
+    }
+    let count = acc.count();
+    let normalized = acc.normalized();
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let start = base_offset
+            .checked_add(i.saturating_mul(stride))
+            .ok_or_else(|| IoError::InvalidFormat("GLB accessor byte range overflow".into()))?;
+        let end = start
+            .checked_add(elem_size)
+            .ok_or_else(|| IoError::InvalidFormat("GLB accessor byte range overflow".into()))?;
+        let slice = buf.get(start..end).ok_or_else(|| {
+            IoError::InvalidFormat("GLB accessor extends past binary chunk".into())
+        })?;
+        let decode = |c: usize| -> f32 {
+            let off = c * comp_size;
+            match acc.data_type() {
+                gltf::accessor::DataType::F32 => {
+                    f32::from_le_bytes([slice[off], slice[off + 1], slice[off + 2], slice[off + 3]])
+                }
+                gltf::accessor::DataType::I8 => {
+                    let v = slice[off] as i8;
+                    if normalized {
+                        (f32::from(v) / 127.0).max(-1.0)
+                    } else {
+                        f32::from(v)
+                    }
+                }
+                gltf::accessor::DataType::U8 => {
+                    let v = slice[off];
+                    if normalized {
+                        f32::from(v) / 255.0
+                    } else {
+                        f32::from(v)
+                    }
+                }
+                gltf::accessor::DataType::I16 => {
+                    let v = i16::from_le_bytes([slice[off], slice[off + 1]]);
+                    if normalized {
+                        (f32::from(v) / 32767.0).max(-1.0)
+                    } else {
+                        f32::from(v)
+                    }
+                }
+                gltf::accessor::DataType::U16 => {
+                    let v = u16::from_le_bytes([slice[off], slice[off + 1]]);
+                    if normalized {
+                        f32::from(v) / 65535.0
+                    } else {
+                        f32::from(v)
+                    }
+                }
+                gltf::accessor::DataType::U32 => {
+                    u32::from_le_bytes([slice[off], slice[off + 1], slice[off + 2], slice[off + 3]])
+                        as f32
+                }
+            }
+        };
+        out.push([decode(0), decode(1), decode(2)]);
+    }
+    Ok(out)
+}
+
+/// Decodes a `gltf::Texture` backed by a GLB binary `bufferView` into a bounded [`MeshTexture`].
+fn decode_glb_embedded_texture(
+    tex: &gltf::Texture<'_>,
+    blob: Option<&[u8]>,
+    decoded_cache: &mut BTreeMap<usize, MeshTexture>,
+) -> Result<Option<MeshTexture>, IoError> {
+    let img_idx = tex.source().index();
+    if let Some(existing) = decoded_cache.get(&img_idx) {
+        return Ok(Some(existing.clone()));
+    }
+    let gltf::image::Source::View { view, .. } = tex.source().source() else {
+        return Ok(None);
+    };
+    let Some(buf) = blob else {
+        return Ok(None);
+    };
+    let end = view
+        .offset()
+        .checked_add(view.length())
+        .ok_or_else(|| IoError::InvalidFormat("GLB image bufferView overflow".into()))?;
+    let raw = buf
+        .get(view.offset()..end)
+        .ok_or_else(|| IoError::InvalidFormat("GLB image extends past binary chunk".into()))?;
+    if raw.len() as u64 > MAX_IMPORT_IMAGE_FILE_BYTES {
+        return Err(IoError::PayloadTooLarge(
+            "GLB embedded image exceeds 32 MiB safety limit".into(),
+        ));
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(raw)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMPORT_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMPORT_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_IMPORT_IMAGE_ALLOC_BYTES);
+    reader.limits(limits);
+    let mut img = reader.decode()?;
+    if img.width() > MAX_IMPORT_IMAGE_DIM || img.height() > MAX_IMPORT_IMAGE_DIM {
+        img = img.thumbnail(MAX_IMPORT_IMAGE_DIM, MAX_IMPORT_IMAGE_DIM);
+    }
+    let rgba = img.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    if width == 0 || height == 0 {
+        return Err(IoError::InvalidDimensions(width, height));
+    }
+    let decoded = MeshTexture {
+        width,
+        height,
+        rgba: rgba.into_raw(),
+    };
+    decoded_cache.insert(img_idx, decoded.clone());
+    Ok(Some(decoded))
+}
+
+/// Extracts PBR & optical material properties (`metallic`, `roughness`, `emissive`,
+/// `emissive_intensity`, `transmission`, `ior`, `alpha_mode`, `double_sided`, `unlit`) from a
+/// glTF material and its raw JSON extensions (`MF3`, §6.2).
+fn extract_glb_mesh_material(
+    mat: &gltf::Material<'_>,
+    raw_materials: Option<&[serde_json::Value]>,
+) -> MeshMaterial {
+    let pbr = mat.pbr_metallic_roughness();
+    let mut out = MeshMaterial {
+        metallic: pbr.metallic_factor().clamp(0.0, 1.0),
+        roughness: pbr.roughness_factor().clamp(0.05, 1.0),
+        emissive: mat.emissive_factor(),
+        double_sided: mat.double_sided(),
+        alpha_mode: match mat.alpha_mode() {
+            gltf::material::AlphaMode::Opaque => AlphaMode::Opaque,
+            gltf::material::AlphaMode::Mask => AlphaMode::Mask {
+                cutoff: mat.alpha_cutoff().unwrap_or(0.5).clamp(0.0, 1.0),
+            },
+            gltf::material::AlphaMode::Blend => AlphaMode::Blend,
+        },
+        ..MeshMaterial::default()
+    };
+    if let Some(mat_idx) = mat.index() {
+        if let Some(exts) = raw_materials
+            .and_then(|arr| arr.get(mat_idx))
+            .and_then(|m| m.get("extensions"))
+            .and_then(|e| e.as_object())
+        {
+            if exts.contains_key("KHR_materials_unlit") {
+                out.unlit = true;
+            }
+            if let Some(strength) = exts
+                .get("KHR_materials_emissive_strength")
+                .and_then(|v| v.get("emissiveStrength"))
+                .and_then(|v| v.as_f64())
+            {
+                if strength.is_finite() {
+                    out.emissive_intensity = (strength as f32).clamp(0.0, 20.0);
+                }
+            }
+            if let Some(tf) = exts
+                .get("KHR_materials_transmission")
+                .and_then(|v| v.get("transmissionFactor"))
+                .and_then(|v| v.as_f64())
+            {
+                if tf.is_finite() {
+                    out.transmission = (tf as f32).clamp(0.0, 1.0);
+                }
+            }
+            if let Some(ior) = exts
+                .get("KHR_materials_ior")
+                .and_then(|v| v.get("ior"))
+                .and_then(|v| v.as_f64())
+            {
+                if ior.is_finite() {
+                    out.ior = (ior as f32).clamp(1.0, 2.5);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Single sub-mesh item extracted from a `.glb` file for contextual modular import (`MF3`).
+#[derive(Debug, Clone)]
+pub struct ImportedGlbPart {
+    pub name: String,
+    pub transform: Transform,
+    pub mesh: LowPolyMesh,
+}
+
+/// Complete multi-part `.glb` module extracted into a single group container (`MF3`, §6.2),
+/// preserving full PBR materials, textures, glass/IOR, morphs, skin weights, and optional rig.
+#[derive(Debug, Clone)]
+pub struct ImportedGlbModule {
+    pub parts: Vec<ImportedGlbPart>,
+    pub rig: Option<CharacterRig>,
+    pub total_triangles: usize,
+}
+
+/// Parses a GLB binary container via `gltf::Gltf::from_slice`, cleanly permitting
+/// `KHR_mesh_quantization` in `extensionsRequired` (which `gltf` 1.4 flags as unsupported by
+/// default even though our accessor decoder fully decodes quantized integer attributes) while
+/// still rejecting any other unsupported required extension (`MF3`, `B7`).
+fn parse_glb_allowing_quantization(bytes: &[u8]) -> Result<gltf::Gltf, IoError> {
+    match gltf::Gltf::from_slice(bytes) {
+        Ok(doc) => Ok(doc),
+        Err(gltf::Error::Validation(errs)) => {
+            let glb = gltf::Glb::from_slice(bytes)
+                .map_err(|e| IoError::InvalidFormat(format!("invalid GLB: {e}")))?;
+            let root: gltf::json::Root = serde_json::from_slice(&glb.json)
+                .map_err(|e| IoError::InvalidFormat(format!("invalid GLB JSON: {e}")))?;
+            let has_only_supported_required_exts = !root.extensions_required.is_empty()
+                && root
+                    .extensions_required
+                    .iter()
+                    .all(|ext| ext == "KHR_mesh_quantization");
+            if !has_only_supported_required_exts {
+                return Err(IoError::InvalidFormat(format!("invalid GLB: {:?}", errs)));
+            }
+            // Reject any validation failure that is NOT caused by `KHR_mesh_quantization`
+            // (i.e. unsupported extension error or integer componentType on POSITION/NORMAL/TEXCOORD).
+            let allowed_err = |path: &gltf::json::Path, err: &gltf::json::validation::Error| {
+                let p = path.as_str();
+                matches!(err, gltf::json::validation::Error::Unsupported)
+                    && p.starts_with("extensionsRequired")
+                    || matches!(err, gltf::json::validation::Error::Invalid)
+                        && (p.contains("attributes.POSITION")
+                            || p.contains("attributes.NORMAL")
+                            || p.contains("attributes.TANGENT")
+                            || p.contains("attributes.TEXCOORD_"))
+            };
+            if !errs.iter().all(|(path, err)| allowed_err(path, err)) {
+                return Err(IoError::InvalidFormat(format!("invalid GLB: {:?}", errs)));
+            }
+            Ok(gltf::Gltf {
+                document: gltf::Document::from_json_without_validation(root),
+                blob: glb.bin.map(|b| b.into_owned()),
+            })
+        }
+        Err(e) => Err(IoError::InvalidFormat(format!("invalid GLB: {e}"))),
+    }
+}
+
+/// Imports a binary glTF 2.0 (`.glb`) buffer as a rich multi-part module preserving per-primitive
+/// PBR materials, embedded textures (albedo/normal/AO), glass transmission/IOR, vertex colors,
+/// quantized `KHR_mesh_quantization` positions, morph targets, skin weights, and optional rig (`MF3`).
+pub fn import_glb_module_bytes(
+    bytes: &[u8],
+    default_material: PaletteIndex,
+) -> Result<ImportedGlbModule, IoError> {
+    if bytes.len() > MAX_IMPORT_BYTES {
+        return Err(IoError::PayloadTooLarge(
+            "GLB buffer exceeds 64 MiB safety limit".into(),
+        ));
+    }
+    let gltf = parse_glb_allowing_quantization(bytes)?;
+    let blob = gltf.blob.as_deref();
+
+    // Parse raw JSON chunk (if present) to inspect KHR_materials_* extensions cleanly without
+    // extra gltf crate feature flags.
+    let raw_json: Option<serde_json::Value> = (bytes.len() >= 20)
+        .then(|| {
+            let json_len =
+                u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+            bytes
+                .get(20..20usize.saturating_add(json_len))
+                .and_then(|slice| serde_json::from_slice::<serde_json::Value>(slice).ok())
+        })
+        .flatten();
+    let raw_materials = raw_json
+        .as_ref()
+        .and_then(|v| v.get("materials"))
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice);
+
+    // Compute world matrices for every glTF node in the scene graph (with cycle protection).
+    let mut parent_map: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut node_local_mats: BTreeMap<usize, Mat4> = BTreeMap::new();
+    let mut mesh_nodes: Vec<(usize, Option<String>, usize, bool)> = Vec::new();
+    for node in gltf.nodes() {
+        node_local_mats.insert(
+            node.index(),
+            Mat4::from_cols_array_2d(&node.transform().matrix()),
+        );
+        for child in node.children() {
+            parent_map.entry(child.index()).or_insert(node.index());
+        }
+        if let Some(mesh) = node.mesh() {
+            mesh_nodes.push((
+                node.index(),
+                node.name().map(str::to_string),
+                mesh.index(),
+                node.skin().is_some(),
+            ));
+        }
+    }
+    let world_matrix_for = |node_idx: usize| -> Mat4 {
+        let mut chain = Vec::new();
+        let mut cur = Some(node_idx);
+        let mut hops = 0usize;
+        while let Some(id) = cur {
+            if hops >= 64 {
+                break;
+            }
+            if let Some(&m) = node_local_mats.get(&id) {
+                chain.push(m);
+            }
+            cur = parent_map.get(&id).copied();
+            hops += 1;
+        }
+        let mut mat = Mat4::IDENTITY;
+        for m in chain.into_iter().rev() {
+            mat *= m;
+        }
+        mat
+    };
+
+    let meshes_by_idx: BTreeMap<usize, gltf::Mesh<'_>> =
+        gltf.meshes().map(|m| (m.index(), m)).collect();
+    let mut decoded_tex_cache: BTreeMap<usize, MeshTexture> = BTreeMap::new();
+    let mut parts: Vec<ImportedGlbPart> = Vec::new();
+    let mut total_vertices = 0usize;
+    let mut total_triangles = 0usize;
+
+    let work_items: Vec<(String, usize, Mat4, bool)> = if !mesh_nodes.is_empty() {
+        mesh_nodes
+            .into_iter()
+            .map(|(nidx, nname, midx, is_skinned)| {
+                let label = nname
+                    .or_else(|| {
+                        meshes_by_idx
+                            .get(&midx)
+                            .and_then(|m| m.name().map(str::to_string))
+                    })
+                    .unwrap_or_else(|| format!("Mesh_{nidx}"));
+                let mat = if is_skinned {
+                    Mat4::IDENTITY
+                } else {
+                    world_matrix_for(nidx)
+                };
+                (label, midx, mat, is_skinned)
+            })
+            .collect()
+    } else {
+        meshes_by_idx
+            .iter()
+            .map(|(&midx, m)| {
+                let label = m
+                    .name()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("Mesh_{midx}"));
+                (label, midx, Mat4::IDENTITY, false)
+            })
+            .collect()
+    };
+
+    for (base_name, mesh_idx, world_mat, _is_skinned) in work_items {
+        let Some(mesh) = meshes_by_idx.get(&mesh_idx) else {
+            continue;
+        };
+        let prim_count = mesh.primitives().len();
+        let mesh_weights = mesh.weights().unwrap_or(&[]);
+        for (p_idx, prim) in mesh.primitives().enumerate() {
+            if prim.mode() != gltf::mesh::Mode::Triangles {
+                continue;
+            }
+            let Some(pos_acc) = prim.get(&gltf::Semantic::Positions) else {
+                continue;
+            };
+            if pos_acc.count() > MAX_IMPORT_ACCESSOR_ITEMS
+                || total_vertices.saturating_add(pos_acc.count()) > MAX_IMPORT_VERTICES
+            {
+                return Err(IoError::PayloadTooLarge(format!(
+                    "GLB vertex count exceeds limit {MAX_IMPORT_VERTICES}"
+                )));
+            }
+            if let Some(idx_acc) = prim.indices() {
+                if idx_acc.count() > MAX_IMPORT_ACCESSOR_ITEMS
+                    || total_triangles.saturating_add(idx_acc.count() / 3) > MAX_IMPORT_FACES
+                {
+                    return Err(IoError::PayloadTooLarge(format!(
+                        "GLB face count exceeds limit {MAX_IMPORT_FACES}"
+                    )));
+                }
+            }
+            if prim.morph_targets().len() > MAX_IMPORT_MORPH_TARGETS {
+                return Err(IoError::PayloadTooLarge(format!(
+                    "GLB morph target count exceeds limit {MAX_IMPORT_MORPH_TARGETS}"
+                )));
+            }
+
+            let raw_positions = read_glb_vec3_accessor(&pos_acc, blob)?;
+            if raw_positions.len() < 3 {
+                continue;
+            }
+            // Bake world_mat into vertices when non-decomposable or quantized node scale is used,
+            // otherwise preserve clean positive TRS on the node for Godot/Studio fidelity.
+            let (node_transform, bake_mat) = match decompose_positive_trs(world_mat) {
+                Some(tr) => (tr, None),
+                None => (Transform::default(), Some(world_mat)),
+            };
+            let mut vertices = Vec::with_capacity(raw_positions.len());
+            for p in raw_positions {
+                let mut v = Vec3::from_array(p);
+                if let Some(bm) = bake_mat {
+                    v = bm.transform_point3(v);
+                }
+                if !v.is_finite() {
+                    return Err(IoError::InvalidFormat(
+                        "non-finite GLB vertex position".into(),
+                    ));
+                }
+                vertices.push(v);
+            }
+            total_vertices = total_vertices.saturating_add(vertices.len());
+            let added = vertices.len();
+            let reader = prim.reader(|_| blob);
+
+            let mut skin_weights = BTreeMap::new();
+            if let (Some(joints), Some(weights)) = (reader.read_joints(0), reader.read_weights(0)) {
+                let joints: Vec<[u16; 4]> = joints.into_u16().collect();
+                let weights: Vec<[f32; 4]> = weights.into_f32().collect();
+                for (i, (j, w)) in joints.iter().zip(weights.iter()).enumerate() {
+                    if i >= added || !w.iter().all(|x| x.is_finite()) {
+                        continue;
+                    }
+                    if w.iter().any(|x| *x > 0.0) {
+                        skin_weights.insert(
+                            i,
+                            VertexSkinWeights {
+                                joints: *j,
+                                weights: *w,
+                            },
+                        );
+                    }
+                }
+            }
+
+            let mut vertex_colors = BTreeMap::new();
+            if let Some(colors) = reader.read_colors(0) {
+                for (i, c) in colors.into_rgba_f32().enumerate() {
+                    if i >= added {
+                        break;
+                    }
+                    if c.iter().all(|x| x.is_finite()) {
+                        vertex_colors.insert(
+                            i,
+                            [
+                                c[0].clamp(0.0, 1.0),
+                                c[1].clamp(0.0, 1.0),
+                                c[2].clamp(0.0, 1.0),
+                                c[3].clamp(0.0, 1.0),
+                            ],
+                        );
+                    }
+                }
+            }
+
+            let mut morphs = Vec::new();
+            for (t_idx, (m_pos, m_norm, _)) in reader.read_morph_targets().enumerate() {
+                let Some(m_pos) = m_pos else {
+                    continue;
+                };
+                let mut deltas = BTreeMap::new();
+                for (i, d) in m_pos.enumerate() {
+                    if i >= added {
+                        break;
+                    }
+                    let mut v = Vec3::from_array(d);
+                    if let Some(bm) = bake_mat {
+                        v = bm.transform_vector3(v);
+                    }
+                    if v.is_finite() && v.length_squared() > 1e-12 {
+                        deltas.insert(i, v);
+                    }
+                }
+                let mut normal_deltas = BTreeMap::new();
+                if let Some(m_norm) = m_norm {
+                    for (i, nd) in m_norm.enumerate() {
+                        if i >= added {
+                            break;
+                        }
+                        let v = Vec3::from_array(nd);
+                        if v.is_finite() && v.length_squared() > 1e-12 {
+                            normal_deltas.insert(i, v);
+                        }
+                    }
+                }
+                let default_weight = mesh_weights
+                    .get(t_idx)
+                    .copied()
+                    .filter(|w| w.is_finite())
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0);
+                if !deltas.is_empty() || !normal_deltas.is_empty() {
+                    morphs.push(MorphTarget {
+                        name: format!("Morph{t_idx}"),
+                        deltas,
+                        normal_deltas,
+                        default_weight,
+                    });
+                }
+            }
+
+            let prim_uvs: Vec<[f32; 2]> = reader
+                .read_tex_coords(0)
+                .map(|tc| {
+                    tc.into_f32()
+                        .map(|uv| {
+                            if uv[0].is_finite() && uv[1].is_finite() {
+                                uv
+                            } else {
+                                [0.0, 0.0]
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let indices: Vec<usize> = match reader.read_indices() {
+                Some(iter) => iter.into_u32().map(|i| i as usize).collect(),
+                None => (0..added).collect(),
+            };
+            let mut faces = Vec::with_capacity(indices.len() / 3);
+            for tri in indices.as_chunks::<3>().0 {
+                if total_triangles >= MAX_IMPORT_FACES {
+                    return Err(IoError::PayloadTooLarge(format!(
+                        "GLB face count exceeds limit {MAX_IMPORT_FACES}"
+                    )));
+                }
+                if tri[0] < added && tri[1] < added && tri[2] < added {
+                    if tri[0] < prim_uvs.len() && tri[1] < prim_uvs.len() && tri[2] < prim_uvs.len()
+                    {
+                        faces.push(Face::with_uvs(
+                            vec![tri[0], tri[1], tri[2]],
+                            default_material,
+                            vec![prim_uvs[tri[0]], prim_uvs[tri[1]], prim_uvs[tri[2]]],
+                        ));
+                    } else {
+                        faces.push(Face::new(vec![tri[0], tri[1], tri[2]], default_material));
+                    }
+                    total_triangles += 1;
+                }
+            }
+            if faces.is_empty() {
+                continue;
+            }
+
+            let mut lp = LowPolyMesh::from_geometry(vertices, faces);
+            lp.skin_weights = skin_weights;
+            lp.vertex_colors = vertex_colors;
+            lp.morphs = morphs;
+
+            let mat = prim.material();
+            lp.material = extract_glb_mesh_material(&mat, raw_materials);
+            if let Some(base_info) = mat.pbr_metallic_roughness().base_color_texture() {
+                lp.texture = decode_glb_embedded_texture(
+                    &base_info.texture(),
+                    blob,
+                    &mut decoded_tex_cache,
+                )?;
+            }
+            if let Some(norm_info) = mat.normal_texture() {
+                lp.normal_map = decode_glb_embedded_texture(
+                    &norm_info.texture(),
+                    blob,
+                    &mut decoded_tex_cache,
+                )?;
+            }
+            if let Some(ao_info) = mat.occlusion_texture() {
+                lp.ao_map =
+                    decode_glb_embedded_texture(&ao_info.texture(), blob, &mut decoded_tex_cache)?;
+            }
+
+            let raw_part_name = if prim_count > 1 {
+                format!("{base_name}_p{p_idx}")
+            } else {
+                base_name.clone()
+            };
+            let cleaned_name: String = raw_part_name
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_NODE_NAME_LEN)
+                .collect();
+            let final_name = if validate_node_name(&cleaned_name).is_ok() {
+                cleaned_name
+            } else {
+                format!("GlbPart_{}", parts.len())
+            };
+
+            parts.push(ImportedGlbPart {
+                name: final_name,
+                transform: node_transform,
+                mesh: lp,
+            });
+        }
+    }
+
+    if parts.is_empty() {
+        return Err(IoError::InvalidFormat(
+            "GLB file contains no triangle geometry".into(),
+        ));
+    }
+
+    let rig = if gltf.skins().len() > 0 {
+        Some(import_glb_rig_bytes(bytes)?)
+    } else {
+        None
+    };
+
+    Ok(ImportedGlbModule {
+        parts,
+        rig,
+        total_triangles,
+    })
+}
+
 /// Imports a binary glTF 2.0 (`.glb`) buffer into a `LowPolyMesh`, preserving `TEXCOORD_0` UVs.
 pub fn import_glb_bytes(bytes: &[u8], material: PaletteIndex) -> Result<LowPolyMesh, IoError> {
     if bytes.len() > MAX_IMPORT_BYTES {
@@ -243,8 +1084,7 @@ pub fn import_glb_bytes(bytes: &[u8], material: PaletteIndex) -> Result<LowPolyM
             "GLB buffer exceeds 64 MiB safety limit".into(),
         ));
     }
-    let gltf = gltf::Gltf::from_slice(bytes)
-        .map_err(|e| IoError::InvalidFormat(format!("invalid GLB: {e}")))?;
+    let gltf = parse_glb_allowing_quantization(bytes)?;
     let blob = gltf.blob.as_deref();
 
     let mut vertices = Vec::new();
@@ -295,11 +1135,12 @@ pub fn import_glb_bytes(bytes: &[u8], material: PaletteIndex) -> Result<LowPolyM
                 )));
             }
             let reader = prim.reader(|_| blob);
-            let Some(positions) = reader.read_positions() else {
+            let Some(pos_acc) = prim.get(&gltf::Semantic::Positions) else {
                 continue;
             };
+            let decoded_positions = read_glb_vec3_accessor(&pos_acc, blob)?;
             let base = vertices.len();
-            for p in positions {
+            for p in decoded_positions {
                 if vertices.len() >= MAX_IMPORT_VERTICES {
                     return Err(IoError::PayloadTooLarge(format!(
                         "GLB vertex count exceeds limit {MAX_IMPORT_VERTICES}"
@@ -574,8 +1415,7 @@ pub fn import_glb_rig_bytes(bytes: &[u8]) -> Result<CharacterRig, IoError> {
             "GLB buffer exceeds 64 MiB safety limit".into(),
         ));
     }
-    let gltf = gltf::Gltf::from_slice(bytes)
-        .map_err(|e| IoError::InvalidFormat(format!("invalid GLB: {e}")))?;
+    let gltf = parse_glb_allowing_quantization(bytes)?;
     let blob = gltf.blob.as_deref();
 
     let mut joint_node_indices: Vec<usize> = Vec::new();
@@ -1089,29 +1929,33 @@ mod tests {
 
         let (glb, _) = export_glb_bytes(&scene, ExportPreset::Godot4).unwrap();
         let imported = import_glb_bytes(&glb, mat).unwrap();
-        // Every exported corner round-trips (manual where painted, auto
-        // solver values elsewhere); painted corners keep exact values.
+        // B7 vertex index deduplication welds shared face corners on the cube (36 unwelded -> 24
+        // unique face-corners) while preserving exact manual weights, auto weights, and morph deltas.
         let mesh = scene.lowpoly_meshes.get(&node_id).unwrap();
         let tri = mesh.to_triangulated_flat();
-        assert_eq!(imported.skin_weights.len(), tri.vertices.len());
+        assert_eq!(imported.faces.len(), 12);
+        assert!(
+            imported.vertices.len() < tri.vertices.len(),
+            "expected deduplicated vertex count ({}) < unwelded flat count ({})",
+            imported.vertices.len(),
+            tri.vertices.len()
+        );
+        assert_eq!(imported.skin_weights.len(), imported.vertices.len());
         let painted = imported
             .skin_weights
             .values()
             .filter(|w| w.joints == [2, 0, 0, 0] && w.weights == [1.0, 0.0, 0.0, 0.0])
             .count();
-        let corners01: usize = tri
-            .source_indices
-            .iter()
-            .filter(|s| **s == 0 || **s == 1)
-            .count();
-        assert_eq!(painted, corners01);
+        assert_eq!(
+            painted, 6,
+            "2 painted cube corners * 3 adjacent faces = 6 welded vertices"
+        );
         for w in imported.skin_weights.values() {
             assert!((w.weights.iter().sum::<f32>() - 1.0).abs() < 1e-5);
         }
-        // Morph deltas survive the round trip (renamed Morph0 on import).
+        // Morph deltas survive the round trip (renamed Morph0 on import): 1 corner * 3 faces = 3 welded vertices.
         assert_eq!(imported.morphs.len(), 1);
-        let corners0: usize = tri.source_indices.iter().filter(|s| **s == 0).count();
-        assert_eq!(imported.morphs[0].deltas.len(), corners0);
+        assert_eq!(imported.morphs[0].deltas.len(), 3);
         for d in imported.morphs[0].deltas.values() {
             assert!((d.y - 0.5).abs() < 1e-5);
         }
