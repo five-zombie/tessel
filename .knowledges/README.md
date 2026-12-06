@@ -17,7 +17,7 @@
   - `plan-model-routing-rule.md`: Executable rule penentuan model (`Neon` vs `Hydrogen`) dan schema attachment untuk dokumen plan.
 - **`roadmap/`** — Rencana implementasi bertahap:
   - `plan.md`: Rencana eksekusi milestone Phase 0–7 (v1.0 Foundation).
-  - `tini-plan.md`: Status baseline workspace terkini (`v5.9`, 210 MCP tools / 205 Direct AI, `v1.0`–`v5.9` + Post-v5.3 Phase A–C + Post-v5.4 Phase F–I + Post-v5.9 Phase J–R + Dynamic Settings Parity `S1–S5` + Completed Sub-Phases **B1–B4, B3a, C2a, C3b, D1a, D3a: DONE** + **Phase W (`W1–W4`): DONE** + **Audit v5 Remediation (`X1–X6d: DONE`)** + **IBL/Hemisphere & Multi-Light (`C1a–C1b`): DONE**, 483/483 tests passing).
+  - `tini-plan.md`: Status baseline workspace terkini (`v5.9`, 210 MCP tools / 205 Direct AI, `v1.0`–`v5.9` + Post-v5.3 Phase A–C + Post-v5.4 Phase F–I + Post-v5.9 Phase J–R + Dynamic Settings Parity `S1–S5` + Completed Sub-Phases **B1–B4, B3a, C2a, C3b, D1a, D3a: DONE** + **Phase W (`W1–W4`): DONE** + **Audit v5 Remediation (`X1–X6d: DONE`)** + **IBL/Hemisphere & Multi-Light (`C1a–C1b`): DONE**, **505/505 tests passing**).
   - `post-v5-3-roadmap-plan.md`: Roadmap terpadu pasca-`v5.3` (`DONE`).
   - `post-v5-4-hardening-and-stabilization-plan.md`: Roadmap pasca-`v5.4` (`DONE`).
   - `post-v5-9-audit-and-polish-plan.md`: Roadmap pasca-`v5.9` (`DONE`).
@@ -32,7 +32,7 @@
   - `post-v5-9-audit-v5-remediation-plan.md`: Roadmap & Plan **Full Workspace Audit v5 Remediation** (`DONE` — `X1–X6d: DONE`, diaudit di `roasted/phases-x1-x2-audit_v1.md`, `roasted/phase-x3-audit_v1.md`, `roasted/phases-x4-b2-audit_v1.md`, `roasted/phase-x5a-audit_v1.md`, dan `roasted/phases-x5b-x5c-x6-audit_v1.md`, `452/452` tests passing) hasil kalibrasi `roasted/full-workspace-audit_v5.md` pasca-Phase W.
   - `post-v5-9-viewport-background-options-plan.md`: Roadmap & Plan **Viewport Background Options** (`DONE` — `B1–B4: DONE`, diaudit di `roasted/phases-x4-b2-audit_v1.md`, `roasted/phase-b3-viewport-bg-audit_v1.md`, dan `roasted/phase-b4-viewport-bg-audit_v1.md`, `452/452` tests passing).
   - `post-v5-9-camera-walk-tool-plan.md`: Roadmap & Plan **Camera Walk Tool** (`DONE`).
-  - `post-v5-9-tesselstudio-modular-format-plan.md`: **[URGENT / P0] TOP PRIORITY Roadmap & Plan Tessel & Tessel Studio** — Pemisahan GUI `New → Tessel` vs `New → Tessel Studio`, Modular `.tessel` & `.tesselstudio`, `type_file`, Two-Tier `tessel_change`, *Bounded Pan*, `View Renderer` Walkthrough & Optimisasi (`O1`–`O7`, `A1`–`A8`, `B1`–`B8`) (`URGENT — IN_PROGRESS`, `MF1a–MF3: DONE`, `MF4a–MF6: PENDING`, `2` `hydrogen` + `6` `neon` tersisa dari `5` `hydrogen` + `9` `neon`; Wave 1 & Wave 2 selesai).
+  - `post-v5-9-tesselstudio-modular-format-plan.md`: **[URGENT / P0] TOP PRIORITY Roadmap & Plan Tessel & Tessel Studio** — Pemisahan GUI `New → Tessel` vs `New → Tessel Studio`, Modular `.tessel` & `.tesselstudio`, `type_file`, Two-Tier `tessel_change`, *Bounded Pan*, `View Renderer` Walkthrough & Optimisasi (`O1`–`O7`, `A1`–`A8`, `B1`–`B8`) (`URGENT — IN_PROGRESS`, `MF1a–MF4b: DONE`, `MF4c–MF6: PENDING`, `1` `hydrogen` + `5` `neon` tersisa dari `5` `hydrogen` + `9` `neon`; Wave 1, Wave 2, & Wave 3 (`MF4a+MF4b`) selesai).
   - **Tini-Plans Pecahan External Feedback**:
     - `post-v5-9-mcp-timeout-sse-and-chunked-screenshot-plan.md` (`DONE` — `B3a–B3b: DONE`)
     - `post-v5-9-ibl-hemisphere-and-multi-light-plan.md` (`C1a: DONE; C1b: DONE`)

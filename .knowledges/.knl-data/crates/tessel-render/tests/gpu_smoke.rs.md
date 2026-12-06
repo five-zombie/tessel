@@ -18,3 +18,6 @@
 - `smoke_b4_viewport_background_modes_3d_and_pixel_fallback` (function, line 1679) calls 10 linked, 51 skipped (local-receiver 28, external-callee 23)
 - `smoke_c1a_ibl_and_hemisphere_lighting_3d` (function, line 1845) calls 7 linked, 48 skipped (local-receiver 30, external-callee 18)
 - `smoke_c1b_multi_light_point_spot_rim_3d` (function, line 2046) calls 13 linked, 78 skipped (local-receiver 52, external-callee 26)
+- `smoke_mf4b_structural_clay_bypasses_textures_shadow_glass_bloom` (function, line 2323) calls 12 linked, 53 skipped (local-receiver 46, external-callee 7)
+- `smoke_mf4b_per_group_arena_and_gpu_model_matrix_zero_reupload_on_transform` (function, line 2532) calls 13 linked, 73 skipped (local-receiver 60, external-callee 13)
+- `smoke_mf4b_hardware_gpu_instancing_mesh_instances_and_shared_arc` (function, line 2772) calls 11 linked, 49 skipped (local-receiver 40, external-callee 9)

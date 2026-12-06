@@ -13,6 +13,7 @@
 4. **Referensi & Scope Jelas**: `audit plan ref` wajib mengarah ke file rencana terkait (`./knowledges/{path/tofile}`) dan `phase/wave` diisi nomor/kode fase atau wave yang spesifik.
 5. **Update Status, Bukan Hapus Historis**: Saat audit selesai dijalankan, ubah nilai `0` menjadi `1` pada field yang sesuai dan ringkas hasil/blocker di `notes` tanpa menghapus atau mengubah urutan entri.
 6. **Format Tetap**: Pertahankan penamaan field dan separator `-------------` persis seperti template di bawah agar konsisten dan mudah dibaca maupun diparsing.
+7. **Potensi Peningkatan (`potensi`)**: Catat peluang perbaikan atau peningkatan kualitas yang ditemukan selama audit (misalnya: peningkatan performa dari 30fps ke 60fps, proses lebih efisien, gambar lebih tajam, object lebih detail, dll) agar bisa ditindaklanjuti di wave berikutnya.
 
 ----- audit workspace ----
 
@@ -23,6 +24,7 @@
 - rules <root>/audit.md : 0 | 1
 - raw audit & no knl-view: 0 | 1
 - notes:
+- potensi:
 
 -------------
 - audit code: au-001
@@ -32,6 +34,7 @@
 - rules <root>/audit.md : 0
 - raw audit & no knl-view: 0
 - notes: Commit 9380f02 — Modular Contracts, WorldMatrixTable (A5), TwoLevelBvh (O3), Two-Tier History (tessel_change <-> scene_change) + 128 MiB byte cap (A7), DeltaJournal rollback (B1), ViewRendererReadOnly lock. Seluruh 483/483 test & clippy/fmt/bench lulus; belum diaudit formal.
+- potensi:
 
 -------------
 - audit code: au-002
@@ -41,6 +44,7 @@
 - rules <root>/audit.md : 0
 - raw audit & no knl-view: 0
 - notes: Commit 7e9018d — Modular Bundle I/O MessagePack (named) + Zstd (.tessel 1 group-scene tanpa child-group & .tesselstudio group-scenes/ + child-group, studio/config, studio/ref), parallel Rayon decode/encode, write-only-dirty + atomic swap commit, & penolakan legacy v1/v2 ZIP+JSON di loader utama (A8, O7), plus known-length RLE serde & sync_next_node_id di tessel-core. Seluruh 489/489 test, clippy, fmt, headless tree, & knl-view sources sync lulus; belum diaudit formal.
+- potensi:
 
 -------------
 - audit code: au-003
@@ -50,6 +54,7 @@
 - rules <root>/audit.md : 0
 - raw audit & no knl-view: 0
 - notes: Uncommitted working-tree implementation (`crates/tessel-io/src/bundle/converter.rs` & `crates/tessel-io/src/bundle/tests.rs`) — Legacy `.tessel` v1/v2 (ZIP+JSON) Converter (`convert_legacy_tessel`, `cleanup_legacy_palette`, `LegacyConversionOptions`, `LegacyConversionReport`), backup `.bak`/`.bak.<n>` otomatis, konversi single-medium ke `.tessel` v3 atau pemecahan mixed-medium ke `.tesselstudio` `group-scenes/`, dan pembersihan palette. Terverifikasi `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, & `cargo test --workspace` (492/492 passed). Belum diaudit formal; audit security/adversarial edge-case (symlinked `.bak` destination, path traversal pada entri ZIP legacy, & edge-case flattening grup mixed-scene besar) serta wiring GUI/CLI (`MF5c`, `MF6`) masih unaudited.
+- potensi:
 
 -------------
 - audit code: au-004
@@ -59,6 +64,7 @@
 - rules <root>/audit.md : 0
 - raw audit & no knl-view: 0
 - notes: Remaining `PENDING` scope di `post-v5-9-tesselstudio-modular-format-plan.md` — seluruh fase `MF3` (contextual import & deduplicated `.glb`), `MF4a`/`MF4b`/`MF4c` (`tessel-render` culling/clay/GPU arena), `MF5a`/`MF5b`/`MF5c`/`MF5d` (`tessel-app` workspace split, outliner cache, bounded pan, & `View Renderer`), dan `MF6` (`tessel-ai` paginated `tessel_change`/`scene_inspect` & MCP guards) belum diimplementasikan dan belum diaudit.
+- potensi:
 
 -------------
 - audit code: au-005
@@ -68,6 +74,7 @@
 - rules <root>/audit.md : 0
 - raw audit & no knl-view: 0
 - notes: Commit `b0b7b16` — Contextual Module Import (`.tessel`/`.glb`/`.obj` -> main `group-scene` / selected `child-group`, reject nested `.tesselstudio` via `IoError::UnsupportedNestedStudioImport`, non-destructive `Palette::plan_merge_from` + `NodeId` & `CharacterRig::remap_node_ids`, atomic undoable `Command::ImportModuleGroup`), B7 `.glb` Vertex Index Deduplication + compact `u16` indices + `GlbPngCache` (content-addressed PNG cache + in-export image deduplication) + `KHR_mesh_quantization` option (`extensionsUsed`/`extensionsRequired` + quantized GLB roundtrip decode), and Modular Per-Group `.glb`/`.obj` export + Godot 4 manifest (`studio_manifest.godot.json`). All verification gates passed (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` 495/495 passed, `cargo tree -p tessel-core` headless invariant, `knl-view sources sync`). Belum diaudit formal.
+- potensi:
 
 -------------
 - audit code: au-006
@@ -77,4 +84,14 @@
 - rules <root>/audit.md : 0
 - raw audit & no knl-view: 0
 - notes: Phase MF4a (`A3`, `B3`, `O5`) terverifikasi selesai pada `tessel-render` (`viewport.rs` O(1) generation-cached `resolve_render_settings_hash`, `mesh_pass.rs` `pipeline` `Face::Back` vs `pipeline_double_sided` `None` + `shadow_depth_pipeline` vs `shadow_depth_pipeline_double_sided`, dan `overlay_pass.rs` selected-only wireframe pada scene padat + batas segmen per frame). Seluruh verification gates lulus (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` 495/495 passed, `cargo tree -p tessel-core` headless invariant). Belum diaudit formal.
+- potensi:
 
+-------------
+- audit code: au-007
+- audit wave version: v5.9
+- audit plan ref: .knowledges/roadmap/post-v5-9-tesselstudio-modular-format-plan.md
+- phase/wave: MF4b / Wave 3 (tessel-render + WGSL)
+- rules <root>/audit.md : 0
+- raw audit & no knl-view: 0
+- notes: Commit `b1245bb` — Phase MF4b (`A6`, `O1`, `O2`, `B4`, `B5`) pada `tessel-render` & WGSL: pipeline terpisah `assets/shaders/structural_clay.wgsl` + `ClayUniform` (80B, bypass tekstur/shadow/glass/bloom), packed `StudioVertex3D` (44B, `Snorm8x4`/`Unorm8x4`) + `StructuralVertex` (24B, dipakai clay pass & shadow depth pass), `GroupArenaPool` per-group local-space GPU arenas (`crates/tessel-render/src/arena.rs`), `GpuTransformPool` (`GpuModelMatrix` 64B storage buffer + `InstanceRaw` 84B `VertexStepMode::Instance`), dan hardware GPU instancing untuk `SceneState::mesh_instances` maupun shared `Arc<LowPolyMesh>`. Seluruh verification gates lulus (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` 505/505 passed termasuk 19/19 `gpu_smoke` & Naga WGSL validation, `cargo tree -p tessel-core` headless invariant, `knl-view sources sync`). Belum diaudit formal.
+- potensi: Indirect multi-draw / per-arena frustum & occlusion culling (MF4c), GPU skinning untuk rigged character agar animasi karakter juga bebas CPU vertex re-upload, serta sub-allocation/compaction arena saat banyak grup dihapus atau diedit berulang.
