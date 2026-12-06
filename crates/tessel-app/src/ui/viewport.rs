@@ -7,8 +7,8 @@ use tessel_core::{
 };
 use tessel_render::overlay_pass::GIZMO_AXIS_LEN;
 use tessel_render::{
-    closest_point_on_axis, pick_move_gizmo, CameraPreset, GizmoAxis, OrbitCamera, PixelCamera2D,
-    PlacementGhost, TransformGizmoMode,
+    closest_point_on_axis, pick_move_gizmo, CameraPreset, GizmoAxis, OrbitCamera, PanAxisLock,
+    PanBounds, PixelCamera2D, PlacementGhost, TransformGizmoMode,
 };
 
 use super::icons::{self, ToolIcon};
@@ -224,6 +224,7 @@ pub fn show_viewport(
     interaction_tool: &mut ViewportInteractionTool,
     free_view: &mut bool,
     pan_view: &mut bool,
+    pan_axis_lock: &mut PanAxisLock,
     walk_view: &mut bool,
     render_preview: &mut bool,
 ) -> (
@@ -266,6 +267,7 @@ pub fn show_viewport(
 
         if scene.active_mode == AppMode::Pixel {
             *pan_view = false;
+            *pan_axis_lock = PanAxisLock::Free;
             *walk_view = false;
             cancel_scene_gadget_drag(scene, showcase_camera, scene_gadget_drag);
             cancel_gizmo_drag(scene, gizmo_drag);
@@ -335,12 +337,21 @@ pub fn show_viewport(
             };
             let any_gadget_consumed = gadget_consumed || gizmo_consumed;
             let allow_primary_orbit = *free_view && !any_gadget_consumed;
+            let pan_bounds = PanBounds::from_scene_bounds(scene_bounds);
+            let active_pan_lock = if *free_view && *pan_view {
+                *pan_axis_lock
+            } else {
+                PanAxisLock::Free
+            };
             if !any_gadget_consumed {
                 handle_3d_viewport_input(
                     ui,
                     &response,
                     camera_3d,
                     camera_3d_target,
+                    rect.height(),
+                    pan_bounds,
+                    active_pan_lock,
                     allow_primary_orbit,
                     *free_view && *pan_view,
                 );
@@ -873,10 +884,24 @@ pub fn show_viewport(
             show_viewport_gizmo,
             free_view,
             pan_view,
+            pan_axis_lock,
             walk_view,
             render_preview,
             gadget_visibility,
         );
+        if scene.active_mode != AppMode::Pixel {
+            show_camera_helper_dock(
+                ui,
+                rect,
+                scene,
+                interaction_tool,
+                free_view,
+                pan_view,
+                pan_axis_lock,
+                walk_view,
+                show_rotate_ui,
+            );
+        }
         if scene.active_mode != AppMode::Pixel && !*render_preview {
             draw_camera_compass(ui, rect, camera_3d);
         }
@@ -1670,6 +1695,7 @@ fn show_viewport_hud(
     show_viewport_gizmo: &mut bool,
     free_view: &mut bool,
     pan_view: &mut bool,
+    pan_axis_lock: &mut PanAxisLock,
     walk_view: &mut bool,
     render_preview: &mut bool,
     gadget_visibility: &mut ViewportGadgetVisibility,
@@ -1865,13 +1891,15 @@ fn show_viewport_hud(
                                 "Pan View Mode: drag LMB to pan camera (MMB or Shift+RMB anytime)",
                                 *free_view && *pan_view && !*walk_view,
                             ) {
-                                *free_view = true;
-                                *pan_view = true;
-                                *walk_view = false;
-                                *interaction_tool = ViewportInteractionTool::Select;
-                                scene.lowpoly_paint_mode = false;
-                                scene.sculpt_mode = false;
-                                scene.weight_paint_mode = false;
+                                apply_camera_helper_mode(
+                                    scene,
+                                    interaction_tool,
+                                    free_view,
+                                    pan_view,
+                                    pan_axis_lock,
+                                    walk_view,
+                                    CameraHelperMode::FreePan,
+                                );
                             }
                             if icons::hud_icon_button(
                                 ui,
@@ -2006,11 +2034,15 @@ pub fn focus_camera_on_selection_or_scene(scene: &SceneState, camera: &mut Orbit
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_3d_viewport_input(
     ui: &egui::Ui,
     response: &egui::Response,
     camera: &mut OrbitCamera,
     camera_target: &mut Option<OrbitCamera>,
+    viewport_height_px: f32,
+    pan_bounds: PanBounds,
+    pan_axis_lock: PanAxisLock,
     allow_primary_orbit: bool,
     primary_pan_default: bool,
 ) {
@@ -2024,7 +2056,13 @@ fn handle_3d_viewport_input(
         let use_pan =
             (primary_drag && allow_primary_orbit && primary_pan_default) || shift || middle_drag;
         if use_pan {
-            camera.pan(delta.x, delta.y);
+            camera.pan_bounded(
+                delta.x,
+                delta.y,
+                viewport_height_px,
+                pan_bounds,
+                pan_axis_lock,
+            );
         } else {
             camera.orbit(delta.x, delta.y);
         }
@@ -2037,6 +2075,163 @@ fn handle_3d_viewport_input(
             camera.zoom(scroll);
         }
     }
+}
+
+/// Explicit navigation mode selected from the bottom-right Camera Helper Dock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CameraHelperMode {
+    FreePan,
+    HorizontalPan,
+    VerticalPan,
+    Orbit,
+}
+
+/// Applies one of the 4 bottom-right Camera Helper Dock modes, clearing conflicting authoring modes.
+pub fn apply_camera_helper_mode(
+    scene: &mut SceneState,
+    interaction_tool: &mut ViewportInteractionTool,
+    free_view: &mut bool,
+    pan_view: &mut bool,
+    pan_axis_lock: &mut PanAxisLock,
+    walk_view: &mut bool,
+    mode: CameraHelperMode,
+) {
+    *free_view = true;
+    *walk_view = false;
+    *interaction_tool = ViewportInteractionTool::Select;
+    scene.lowpoly_paint_mode = false;
+    scene.sculpt_mode = false;
+    scene.weight_paint_mode = false;
+    match mode {
+        CameraHelperMode::FreePan => {
+            *pan_view = true;
+            *pan_axis_lock = PanAxisLock::Free;
+        }
+        CameraHelperMode::HorizontalPan => {
+            *pan_view = true;
+            *pan_axis_lock = PanAxisLock::Horizontal;
+        }
+        CameraHelperMode::VerticalPan => {
+            *pan_view = true;
+            *pan_axis_lock = PanAxisLock::Vertical;
+        }
+        CameraHelperMode::Orbit => {
+            *pan_view = false;
+        }
+    }
+}
+
+/// Renders the bottom-right floating Camera Helper Dock:
+/// `[Hand (Bounded Free Pan), Horizontal-Arrow (XZ Pan), Vertical-Arrow (Y Pan), Rotate (Orbit)]`.
+/// Automatically shifts upward when the Rotate Axis & Ruler HUD is visible so they never overlap.
+#[allow(clippy::too_many_arguments)]
+fn show_camera_helper_dock(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    scene: &mut SceneState,
+    interaction_tool: &mut ViewportInteractionTool,
+    free_view: &mut bool,
+    pan_view: &mut bool,
+    pan_axis_lock: &mut PanAxisLock,
+    walk_view: &mut bool,
+    rotate_hud_visible: bool,
+) {
+    if rect.width() < 240.0 || rect.height() < 100.0 {
+        return;
+    }
+    let screen = ui.ctx().screen_rect();
+    let y_offset = if rotate_hud_visible { -96.0 } else { -12.0 };
+    let target = rect.right_bottom() + egui::vec2(-12.0, y_offset);
+
+    let free_pan_active =
+        *free_view && *pan_view && !*walk_view && *pan_axis_lock == PanAxisLock::Free;
+    let horiz_pan_active =
+        *free_view && *pan_view && !*walk_view && *pan_axis_lock == PanAxisLock::Horizontal;
+    let vert_pan_active =
+        *free_view && *pan_view && !*walk_view && *pan_axis_lock == PanAxisLock::Vertical;
+    let orbit_active = *free_view && !*pan_view && !*walk_view;
+
+    egui::Area::new(egui::Id::new("tessel_camera_helper_dock"))
+        .anchor(
+            egui::Align2::RIGHT_BOTTOM,
+            egui::vec2(target.x - screen.right(), target.y - screen.bottom()),
+        )
+        .show(ui.ctx(), |ui| {
+            Frame::NONE
+                .fill(egui::Color32::from_rgba_unmultiplied(0x19, 0x1C, 0x22, 225))
+                .stroke(Stroke::new(1.0_f32, tokens::OUTLINE_VARIANT))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(5, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if icons::hud_icon_button(
+                            ui,
+                            ToolIcon::Hand,
+                            "Bounded Free Pan: drag LMB to pan within scene bounds",
+                            free_pan_active,
+                        ) {
+                            apply_camera_helper_mode(
+                                scene,
+                                interaction_tool,
+                                free_view,
+                                pan_view,
+                                pan_axis_lock,
+                                walk_view,
+                                CameraHelperMode::FreePan,
+                            );
+                        }
+                        if icons::hud_icon_button(
+                            ui,
+                            ToolIcon::PanHorizontal,
+                            "Horizontal XZ Pan: drag LMB across floor plane (Y height locked)",
+                            horiz_pan_active,
+                        ) {
+                            apply_camera_helper_mode(
+                                scene,
+                                interaction_tool,
+                                free_view,
+                                pan_view,
+                                pan_axis_lock,
+                                walk_view,
+                                CameraHelperMode::HorizontalPan,
+                            );
+                        }
+                        if icons::hud_icon_button(
+                            ui,
+                            ToolIcon::PanVertical,
+                            "Vertical Y Pan: drag LMB up/down between floors (XZ locked)",
+                            vert_pan_active,
+                        ) {
+                            apply_camera_helper_mode(
+                                scene,
+                                interaction_tool,
+                                free_view,
+                                pan_view,
+                                pan_axis_lock,
+                                walk_view,
+                                CameraHelperMode::VerticalPan,
+                            );
+                        }
+                        if icons::hud_icon_button(
+                            ui,
+                            ToolIcon::RotateButton,
+                            "Camera Orbit: drag LMB to rotate camera around target",
+                            orbit_active,
+                        ) {
+                            apply_camera_helper_mode(
+                                scene,
+                                interaction_tool,
+                                free_view,
+                                pan_view,
+                                pan_axis_lock,
+                                walk_view,
+                                CameraHelperMode::Orbit,
+                            );
+                        }
+                    });
+                });
+        });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4020,5 +4215,95 @@ mod tests {
         };
         let scaled = compute_scale_gizmo_transform(tx, GizmoAxis::X, 0.5, true);
         assert!(scaled.scale.y > tx.scale.y);
+    }
+
+    #[test]
+    fn camera_helper_dock_switches_pan_axis_and_orbit_modes_and_paints_cleanly() {
+        let mut scene = SceneState::new();
+        scene.lowpoly_paint_mode = true;
+        scene.sculpt_mode = true;
+        scene.weight_paint_mode = true;
+        let mut tool = ViewportInteractionTool::Edit;
+        let mut free_view = false;
+        let mut pan_view = false;
+        let mut pan_axis_lock = PanAxisLock::Free;
+        let mut walk_view = true;
+
+        apply_camera_helper_mode(
+            &mut scene,
+            &mut tool,
+            &mut free_view,
+            &mut pan_view,
+            &mut pan_axis_lock,
+            &mut walk_view,
+            CameraHelperMode::HorizontalPan,
+        );
+        assert!(free_view && pan_view && !walk_view);
+        assert_eq!(pan_axis_lock, PanAxisLock::Horizontal);
+        assert_eq!(tool, ViewportInteractionTool::Select);
+        assert!(!scene.lowpoly_paint_mode && !scene.sculpt_mode && !scene.weight_paint_mode);
+
+        apply_camera_helper_mode(
+            &mut scene,
+            &mut tool,
+            &mut free_view,
+            &mut pan_view,
+            &mut pan_axis_lock,
+            &mut walk_view,
+            CameraHelperMode::VerticalPan,
+        );
+        assert!(free_view && pan_view && !walk_view);
+        assert_eq!(pan_axis_lock, PanAxisLock::Vertical);
+
+        apply_camera_helper_mode(
+            &mut scene,
+            &mut tool,
+            &mut free_view,
+            &mut pan_view,
+            &mut pan_axis_lock,
+            &mut walk_view,
+            CameraHelperMode::FreePan,
+        );
+        assert!(free_view && pan_view && !walk_view);
+        assert_eq!(pan_axis_lock, PanAxisLock::Free);
+
+        apply_camera_helper_mode(
+            &mut scene,
+            &mut tool,
+            &mut free_view,
+            &mut pan_view,
+            &mut pan_axis_lock,
+            &mut walk_view,
+            CameraHelperMode::Orbit,
+        );
+        assert!(free_view && !pan_view && !walk_view);
+
+        // Headless egui smoke test: dock paints without panic both with and without rotate HUD.
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        for rotate_hud_visible in [false, true] {
+            let _ = ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let rect = ui.max_rect();
+                    show_camera_helper_dock(
+                        ui,
+                        rect,
+                        &mut scene,
+                        &mut tool,
+                        &mut free_view,
+                        &mut pan_view,
+                        &mut pan_axis_lock,
+                        &mut walk_view,
+                        rotate_hud_visible,
+                    );
+                });
+            });
+        }
     }
 }

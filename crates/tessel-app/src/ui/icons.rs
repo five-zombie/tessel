@@ -75,6 +75,8 @@ pub enum ToolIcon {
     NewProject,
     Hand,
     Pan,
+    PanHorizontal,
+    PanVertical,
     Walk,
     Select,
     Sun,
@@ -156,6 +158,8 @@ impl ToolIcon {
             Self::NewProject => r::FILE_PLUS,
             Self::Hand => r::HAND,
             Self::Pan => r::ARROWS_OUT_CARDINAL,
+            Self::PanHorizontal => r::ARROWS_LEFT_RIGHT,
+            Self::PanVertical => r::ARROWS_DOWN_UP,
             Self::Walk => r::PERSON_SIMPLE_WALK,
             Self::Select => r::CURSOR,
             Self::Sun => r::SUN,
@@ -168,7 +172,7 @@ impl ToolIcon {
 
 /// Every icon, for the headless paint smoke test below.
 #[cfg(test)]
-pub const ALL: [ToolIcon; 73] = [
+pub const ALL: [ToolIcon; 75] = [
     ToolIcon::Pencil,
     ToolIcon::Eraser,
     ToolIcon::Fill,
@@ -236,6 +240,8 @@ pub const ALL: [ToolIcon; 73] = [
     ToolIcon::NewProject,
     ToolIcon::Hand,
     ToolIcon::Pan,
+    ToolIcon::PanHorizontal,
+    ToolIcon::PanVertical,
     ToolIcon::Walk,
     ToolIcon::Select,
     ToolIcon::Sun,

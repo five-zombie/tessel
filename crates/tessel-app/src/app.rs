@@ -57,6 +57,7 @@ struct StudioState {
     interaction_tool: ui::viewport::ViewportInteractionTool,
     free_view: bool,
     pan_view: bool,
+    pan_axis_lock: tessel_render::PanAxisLock,
     walk_view: bool,
     export_dialog: ui::export_dialog::ExportDialogState,
     settings_dialog: ui::settings_dialog::SettingsDialogState,
@@ -1499,6 +1500,7 @@ impl StudioState {
         self.interaction_tool = ui::viewport::ViewportInteractionTool::Select;
         self.free_view = true;
         self.pan_view = false;
+        self.pan_axis_lock = tessel_render::PanAxisLock::Free;
         self.walk_view = false;
         self.export_dialog.status_message = None;
         self.export_dialog.turntable_clip = None;
@@ -1602,6 +1604,7 @@ impl Default for StudioState {
             interaction_tool: ui::viewport::ViewportInteractionTool::default(),
             free_view: true,
             pan_view: false,
+            pan_axis_lock: tessel_render::PanAxisLock::Free,
             walk_view: false,
             export_dialog,
             settings_dialog,
@@ -2127,6 +2130,7 @@ impl GpuState {
                     &mut studio.interaction_tool,
                     &mut studio.free_view,
                     &mut studio.pan_view,
+                    &mut studio.pan_axis_lock,
                     &mut studio.walk_view,
                     &mut tab.render_preview,
                 )

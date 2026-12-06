@@ -21,8 +21,80 @@ const MAX_PITCH: f32 = 1.52;
 pub const MIN_CAMERA_DISTANCE: f32 = 0.25;
 /// Maximum orbit camera distance from `target` (meters) for large-scale scenes.
 pub const MAX_CAMERA_DISTANCE: f32 = 1000.0;
+/// Default half-extent (meters) for bounded panning when the scene has no geometry.
+pub const DEFAULT_PAN_BOUND_EXTENT: f32 = 150.0;
+const MAX_PAN_DELTA_PX: f32 = 120.0;
+const MIN_PAN_VIEWPORT_HEIGHT_PX: f32 = 64.0;
+const MAX_WORLD_PAN_EXTENT: f32 = 2000.0;
 const MIN_EFFECTIVE_FAR: f32 = 200.0;
 const MAX_EFFECTIVE_FAR: f32 = 5000.0;
+
+/// Axis constraint for bounded 3D camera panning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PanAxisLock {
+    /// Screen-plane pan (`right` + `up`) clamped inside [`PanBounds`].
+    #[default]
+    Free,
+    /// Horizontal XZ plane pan (`Y` locked constant) aligned to camera yaw.
+    Horizontal,
+    /// Vertical world `Y` axis pan (`X` and `Z` locked constant).
+    Vertical,
+}
+
+/// World-space AABB limits for clamping [`OrbitCamera::target`] during bounded panning.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PanBounds {
+    pub min: Vec3,
+    pub max: Vec3,
+}
+
+impl Default for PanBounds {
+    fn default() -> Self {
+        Self {
+            min: Vec3::splat(-DEFAULT_PAN_BOUND_EXTENT),
+            max: Vec3::splat(DEFAULT_PAN_BOUND_EXTENT),
+        }
+    }
+}
+
+impl PanBounds {
+    /// Creates normalized finite pan bounds, falling back to `[-150, +150]` m on non-finite input.
+    pub fn new(min: Vec3, max: Vec3) -> Self {
+        if !min.is_finite() || !max.is_finite() {
+            return Self::default();
+        }
+        let lo = min.min(max).clamp(
+            Vec3::splat(-MAX_WORLD_PAN_EXTENT),
+            Vec3::splat(MAX_WORLD_PAN_EXTENT),
+        );
+        let hi = min.max(max).clamp(
+            Vec3::splat(-MAX_WORLD_PAN_EXTENT),
+            Vec3::splat(MAX_WORLD_PAN_EXTENT),
+        );
+        Self { min: lo, max: hi }
+    }
+
+    /// Derives safe pan bounds from optional scene world AABB `(bmin, bmax)` plus an adaptive margin.
+    /// Falls back to `[-150, +150]` m when the scene is empty or bounds are non-finite.
+    pub fn from_scene_bounds(scene_bounds: Option<(Vec3, Vec3)>) -> Self {
+        let Some((bmin, bmax)) = scene_bounds.filter(|(a, b)| a.is_finite() && b.is_finite())
+        else {
+            return Self::default();
+        };
+        let lo = bmin.min(bmax);
+        let hi = bmin.max(bmax);
+        let extent = hi - lo;
+        let margin = (extent * 0.25).max(Vec3::splat(4.0)).min(Vec3::splat(50.0));
+        Self::new(lo - margin, hi + margin)
+    }
+
+    /// Clamps a world-space point into `[self.min, self.max]`.
+    pub fn clamp_point(&self, point: Vec3) -> Vec3 {
+        let lo = self.min.min(self.max);
+        let hi = self.min.max(self.max);
+        point.clamp(lo, hi)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GizmoAxis {
@@ -150,6 +222,63 @@ impl OrbitCamera {
         let up = right.cross(forward).normalize_or_zero();
         let scale = self.safe_distance() * 0.0018;
         self.target += (-right * delta_x + up * delta_y) * scale;
+    }
+
+    /// Pans `self.target` with 1:1 FOV/viewport-height-calibrated sensitivity, per-frame delta
+    /// spike clamping, optional axis locking ([`PanAxisLock`]), and AABB clamping ([`PanBounds`]).
+    pub fn pan_bounded(
+        &mut self,
+        delta_x: f32,
+        delta_y: f32,
+        viewport_height_px: f32,
+        bounds: PanBounds,
+        axis_lock: PanAxisLock,
+    ) {
+        if !delta_x.is_finite() || !delta_y.is_finite() || !viewport_height_px.is_finite() {
+            return;
+        }
+        if delta_x == 0.0 && delta_y == 0.0 {
+            return;
+        }
+        let dx = delta_x.clamp(-MAX_PAN_DELTA_PX, MAX_PAN_DELTA_PX);
+        let dy = delta_y.clamp(-MAX_PAN_DELTA_PX, MAX_PAN_DELTA_PX);
+        let safe_h = viewport_height_px.max(MIN_PAN_VIEWPORT_HEIGHT_PX);
+        let safe_fov = if self.fov_y_radians.is_finite() {
+            self.fov_y_radians.clamp(0.05, 2.8)
+        } else {
+            Self::DEFAULT_FOV_Y_RADIANS
+        };
+        let world_height = 2.0 * self.safe_distance() * (safe_fov * 0.5).tan();
+        let scale = world_height / safe_h;
+        if !scale.is_finite() {
+            return;
+        }
+
+        let delta_world = match axis_lock {
+            PanAxisLock::Free => {
+                let forward = (self.target - self.position()).normalize_or_zero();
+                let mut right = forward.cross(Vec3::Y);
+                if right.length_squared() < 1e-6 {
+                    right = Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin());
+                }
+                let right = right.normalize_or_zero();
+                let up = right.cross(forward).normalize_or_zero();
+                (-right * dx + up * dy) * scale
+            }
+            PanAxisLock::Horizontal => {
+                let horiz_forward =
+                    Vec3::new(-self.yaw.sin(), 0.0, -self.yaw.cos()).normalize_or_zero();
+                let horiz_right =
+                    Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin()).normalize_or_zero();
+                (-horiz_right * dx + horiz_forward * dy) * scale
+            }
+            PanAxisLock::Vertical => Vec3::new(0.0, dy * scale, 0.0),
+        };
+
+        let next_target = bounds.clamp_point(self.target + delta_world);
+        if next_target.is_finite() {
+            self.target = next_target;
+        }
     }
 
     /// Walks the camera target horizontally across the XZ plane (`Y` stays constant)
@@ -711,5 +840,88 @@ mod tests {
         cam.walk(f32::NAN, 1.0);
         cam.walk(1.0, f32::INFINITY);
         assert_eq!(cam.target, before);
+    }
+
+    #[test]
+    fn pan_bounded_calibrates_fov_clamps_bounds_and_locks_axes() {
+        // Default empty-scene bounds are [-150, +150] m.
+        let empty_bounds = PanBounds::from_scene_bounds(None);
+        assert_eq!(empty_bounds.min, Vec3::splat(-DEFAULT_PAN_BOUND_EXTENT));
+        assert_eq!(empty_bounds.max, Vec3::splat(DEFAULT_PAN_BOUND_EXTENT));
+
+        // Scene bounds include adaptive margin clamped to [4, 50] m.
+        let small = PanBounds::from_scene_bounds(Some((Vec3::ZERO, Vec3::splat(2.0))));
+        assert_eq!(small.min, Vec3::splat(-4.0));
+        assert_eq!(small.max, Vec3::splat(6.0));
+
+        // 1:1 FOV/viewport calibration at pitch = 0, yaw = 0.
+        let mut cam = OrbitCamera::new();
+        cam.target = Vec3::ZERO;
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+        cam.distance = 10.0;
+        cam.fov_y_radians = std::f32::consts::FRAC_PI_2; // tan(45 deg) = 1.0 -> world_height = 20.0
+        let wide = PanBounds::default();
+        cam.pan_bounded(100.0, 50.0, 1000.0, wide, PanAxisLock::Free);
+        // scale = 20 / 1000 = 0.02 m/px -> dx=100 => -2.0 on X, dy=50 => +1.0 on Y.
+        assert!((cam.target.x + 2.0).abs() < 1e-4);
+        assert!((cam.target.y - 1.0).abs() < 1e-4);
+        assert!(cam.target.z.abs() < 1e-4);
+
+        // Per-frame delta spike clamping caps extreme drag_delta at MAX_PAN_DELTA_PX.
+        let mut cam_spike = OrbitCamera::new();
+        cam_spike.target = Vec3::ZERO;
+        cam_spike.yaw = 0.0;
+        cam_spike.pitch = 0.0;
+        cam_spike.distance = 10.0;
+        cam_spike.fov_y_radians = std::f32::consts::FRAC_PI_2;
+        let mut cam_capped = cam_spike;
+        cam_spike.pan_bounded(10_000.0, -9_000.0, 1000.0, wide, PanAxisLock::Free);
+        cam_capped.pan_bounded(
+            MAX_PAN_DELTA_PX,
+            -MAX_PAN_DELTA_PX,
+            1000.0,
+            wide,
+            PanAxisLock::Free,
+        );
+        assert!((cam_spike.target - cam_capped.target).length() < 1e-5);
+
+        // Horizontal XZ lock keeps Y strictly constant even at oblique 3/4 pitch.
+        let mut cam_h = OrbitCamera::new();
+        cam_h.target = Vec3::new(0.0, 3.5, 0.0);
+        cam_h.yaw = 0.72;
+        cam_h.pitch = 0.6;
+        cam_h.distance = 12.0;
+        cam_h.pan_bounded(40.0, 60.0, 800.0, wide, PanAxisLock::Horizontal);
+        assert!((cam_h.target.y - 3.5).abs() < 1e-6);
+        assert!(cam_h.target.x.abs() > 1e-4 || cam_h.target.z.abs() > 1e-4);
+
+        // Vertical Y lock keeps X and Z strictly constant even with non-zero delta_x.
+        let mut cam_v = OrbitCamera::new();
+        cam_v.target = Vec3::new(2.0, 1.0, -3.0);
+        cam_v.yaw = 0.72;
+        cam_v.pitch = 0.6;
+        cam_v.distance = 12.0;
+        cam_v.pan_bounded(80.0, 50.0, 800.0, wide, PanAxisLock::Vertical);
+        assert!((cam_v.target.x - 2.0).abs() < 1e-6);
+        assert!((cam_v.target.z + 3.0).abs() < 1e-6);
+        assert!(cam_v.target.y > 1.0);
+
+        // Bounds clamping prevents target from leaving PanBounds.
+        let tight = PanBounds::new(Vec3::splat(-5.0), Vec3::splat(5.0));
+        let mut cam_tight = OrbitCamera::new();
+        cam_tight.target = Vec3::new(4.9, 4.9, 0.0);
+        cam_tight.distance = 100.0;
+        cam_tight.pan_bounded(-120.0, 120.0, 600.0, tight, PanAxisLock::Free);
+        assert!(cam_tight.target.x <= 5.0 + 1e-6 && cam_tight.target.x >= -5.0 - 1e-6);
+        assert!(cam_tight.target.y <= 5.0 + 1e-6 && cam_tight.target.y >= -5.0 - 1e-6);
+        assert!(cam_tight.target.z <= 5.0 + 1e-6 && cam_tight.target.z >= -5.0 - 1e-6);
+
+        // Non-finite inputs must not mutate camera state.
+        let before = cam_tight.target;
+        cam_tight.pan_bounded(f32::NAN, 10.0, 800.0, tight, PanAxisLock::Free);
+        cam_tight.pan_bounded(10.0, f32::INFINITY, 800.0, tight, PanAxisLock::Horizontal);
+        cam_tight.pan_bounded(10.0, 10.0, f32::NAN, tight, PanAxisLock::Vertical);
+        assert_eq!(cam_tight.target, before);
     }
 }

@@ -15,7 +15,8 @@ pub mod viewport;
 
 pub use camera::{
     closest_point_on_axis, pick_move_gizmo, CameraFramingReport, CameraPreset, GizmoAxis,
-    OrbitCamera, TransformGizmoMode, MAX_CAMERA_DISTANCE, MIN_CAMERA_DISTANCE,
+    OrbitCamera, PanAxisLock, PanBounds, TransformGizmoMode, DEFAULT_PAN_BOUND_EXTENT,
+    MAX_CAMERA_DISTANCE, MIN_CAMERA_DISTANCE,
 };
 pub use error::RenderError;
 pub use image_encode::{
