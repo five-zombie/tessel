@@ -44,6 +44,7 @@ pub(crate) struct GroupGpuArena {
     index_buffer: Option<wgpu::Buffer>,
     index_cap: usize,
     sub_draws: Vec<ArenaSubDraw>,
+    world_aabb: ([f32; 3], [f32; 3]),
 }
 
 impl GroupGpuArena {
@@ -57,7 +58,16 @@ impl GroupGpuArena {
             index_buffer: None,
             index_cap: 0,
             sub_draws: Vec::new(),
+            world_aabb: ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]),
         }
+    }
+
+    pub(crate) const fn geometry_fingerprint(&self) -> u64 {
+        self.geometry_fingerprint
+    }
+
+    pub(crate) const fn world_aabb(&self) -> ([f32; 3], [f32; 3]) {
+        self.world_aabb
     }
 
     pub(crate) const fn matches_geometry(&self, fingerprint: u64) -> bool {
@@ -67,8 +77,17 @@ impl GroupGpuArena {
             && self.geometry_fingerprint == fingerprint
     }
 
-    pub(crate) fn update_sub_draws(&mut self, sub_draws: Vec<ArenaSubDraw>) {
+    pub(crate) fn update_sub_draws(
+        &mut self,
+        sub_draws: Vec<ArenaSubDraw>,
+        world_aabb: ([f32; 3], [f32; 3]),
+    ) {
         self.sub_draws = sub_draws;
+        self.world_aabb = world_aabb;
+    }
+
+    pub(crate) fn clear_sub_draws(&mut self) {
+        self.sub_draws.clear();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -81,9 +100,11 @@ impl GroupGpuArena {
         structural_vertices: &[StructuralVertex],
         indices: &[u32],
         sub_draws: Vec<ArenaSubDraw>,
+        world_aabb: ([f32; 3], [f32; 3]),
     ) {
         self.geometry_fingerprint = geometry_fingerprint;
         self.sub_draws = sub_draws;
+        self.world_aabb = world_aabb;
 
         if studio_vertices.is_empty() || structural_vertices.is_empty() || indices.is_empty() {
             self.sub_draws.clear();
@@ -188,9 +209,20 @@ impl GroupArenaPool {
             .is_some_and(|a| a.matches_geometry(fingerprint))
     }
 
-    pub(crate) fn update_sub_draws(&mut self, key: &GroupArenaKey, sub_draws: Vec<ArenaSubDraw>) {
+    pub(crate) fn update_sub_draws(
+        &mut self,
+        key: &GroupArenaKey,
+        sub_draws: Vec<ArenaSubDraw>,
+        world_aabb: ([f32; 3], [f32; 3]),
+    ) {
         if let Some(arena) = self.arenas.get_mut(key) {
-            arena.update_sub_draws(sub_draws);
+            arena.update_sub_draws(sub_draws, world_aabb);
+        }
+    }
+
+    pub(crate) fn clear_sub_draws(&mut self, key: &GroupArenaKey) {
+        if let Some(arena) = self.arenas.get_mut(key) {
+            arena.clear_sub_draws();
         }
     }
 
@@ -205,6 +237,7 @@ impl GroupArenaPool {
         structural_vertices: &[StructuralVertex],
         indices: &[u32],
         sub_draws: Vec<ArenaSubDraw>,
+        world_aabb: ([f32; 3], [f32; 3]),
     ) {
         let arena = self.arenas.entry(key).or_insert_with(GroupGpuArena::new);
         arena.upload_geometry(
@@ -215,6 +248,7 @@ impl GroupArenaPool {
             structural_vertices,
             indices,
             sub_draws,
+            world_aabb,
         );
         self.upload_count = self.upload_count.saturating_add(1);
     }
@@ -226,18 +260,12 @@ impl GroupArenaPool {
         self.arenas.len() != before
     }
 
-    pub(crate) fn values(&self) -> impl Iterator<Item = &GroupGpuArena> {
-        self.arenas.values()
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&GroupArenaKey, &GroupGpuArena)> {
+        self.arenas.iter()
     }
 
     pub(crate) fn has_any_draws(&self) -> bool {
         self.arenas.values().any(GroupGpuArena::has_draws)
-    }
-
-    pub(crate) fn has_shadow_casters(&self) -> bool {
-        self.arenas
-            .values()
-            .any(|a| a.sub_draws().iter().any(|d| d.cast_shadow))
     }
 }
 

@@ -2914,3 +2914,444 @@ fn smoke_mf4b_hardware_gpu_instancing_mesh_instances_and_shared_arc() {
         "unexpected wgpu validation error on MF4b hardware instancing smoke test: {validation_err:?}"
     );
 }
+
+#[test]
+fn smoke_mf4c_unified_culling_zone_portal_view_range_and_wall_occluder_vs_transparent_divider() {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 64, 64);
+    let mut scene = SceneState::new();
+    let mut history = tessel_core::HistoryStack::new();
+    history
+        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::LowPoly))
+        .unwrap();
+    scene.environment.show_grid = false;
+    scene.environment.show_ground_shadow = false;
+    scene.environment.background_color = [0.02, 0.02, 0.02];
+
+    let c_wall = PaletteIndex::new(2).unwrap();
+    let c_prop = PaletteIndex::new(4).unwrap();
+
+    let add_box_group = |sc: &mut SceneState,
+                         hist: &mut tessel_core::HistoryStack,
+                         name: &str,
+                         pos: Vec3,
+                         scale: Vec3,
+                         color: PaletteIndex,
+                         role: tessel_core::OccluderRole,
+                         zone: &str,
+                         macro_landmark: bool|
+     -> tessel_core::GroupPath {
+        hist.execute(
+            sc,
+            tessel_core::Command::CreatePrimitiveMesh {
+                name: name.into(),
+                kind: tessel_core::PrimitiveKind::Cube,
+                size: 1.0,
+                material: color,
+            },
+        )
+        .unwrap();
+        let nid = sc.selected_node.unwrap();
+        hist.execute(
+            sc,
+            tessel_core::Command::SetNodeTransform {
+                node_id: nid,
+                transform: Transform {
+                    translation: pos,
+                    rotation: glam::Quat::IDENTITY,
+                    scale,
+                },
+            },
+        )
+        .unwrap();
+        let gp = tessel_core::GroupPath::studio_group(name).unwrap();
+        let mut entry =
+            tessel_core::RenderRefEntry::new(gp.clone(), tessel_core::GroupTypeFile::LowPoly);
+        entry.member_node_ids.insert(nid);
+        entry.occluder_role = role;
+        entry.zone_id = zone.to_string();
+        entry.macro_landmark = macro_landmark;
+        hist.execute(sc, tessel_core::Command::UpsertRenderRef(entry))
+            .unwrap();
+        gp
+    };
+
+    // 1. Room A shell enclosing camera at (0, 1.5, 4.0)
+    let _gp_room_a = add_box_group(
+        &mut scene,
+        &mut history,
+        "room_a_shell",
+        Vec3::new(0.0, 0.0, 4.0),
+        Vec3::new(12.0, 6.0, 12.0),
+        c_wall,
+        tessel_core::OccluderRole::IgnoreOcclusion,
+        "zone_a",
+        false,
+    );
+    // 2. Solid Occluder wall at z = -4.0 directly in front of camera
+    let gp_wall = add_box_group(
+        &mut scene,
+        &mut history,
+        "divider_wall",
+        Vec3::new(0.0, 0.0, -4.0),
+        Vec3::new(8.0, 6.0, 0.6),
+        c_wall,
+        tessel_core::OccluderRole::Occluder,
+        "zone_a",
+        false,
+    );
+    // 3. Occludee prop directly behind the wall at z = -8.0 (in same zone_a)
+    let _gp_hidden = add_box_group(
+        &mut scene,
+        &mut history,
+        "hidden_prop",
+        Vec3::new(0.0, 1.0, -8.0),
+        Vec3::new(1.5, 1.5, 1.5),
+        c_prop,
+        tessel_core::OccluderRole::Occludee,
+        "zone_a",
+        false,
+    );
+    // 4. Isolated Room B prop at x = 8.0, z = -12.0 (in zone_b, no portal initially)
+    let gp_zone_b = add_box_group(
+        &mut scene,
+        &mut history,
+        "zone_b_prop",
+        Vec3::new(8.0, 0.5, -12.0),
+        Vec3::new(2.5, 2.5, 2.5),
+        c_prop,
+        tessel_core::OccluderRole::Occludee,
+        "zone_b",
+        false,
+    );
+    // 5. Distant non-landmark group beyond cull_beyond_m (100m) -> culled by view range
+    let _gp_far_culled = add_box_group(
+        &mut scene,
+        &mut history,
+        "far_wing_culled",
+        Vec3::new(-12.0, 0.0, -140.0),
+        Vec3::new(6.0, 6.0, 6.0),
+        c_prop,
+        tessel_core::OccluderRole::Occludee,
+        "",
+        false,
+    );
+    // 6. Distant macro_landmark beyond cull_beyond_m (100m) -> preserved visible!
+    let _gp_landmark = add_box_group(
+        &mut scene,
+        &mut history,
+        "distant_landmark",
+        Vec3::new(14.0, 0.0, -145.0),
+        Vec3::new(8.0, 20.0, 8.0),
+        c_prop,
+        tessel_core::OccluderRole::Occludee,
+        "",
+        true,
+    );
+
+    // Enable Structural Clay + V-Fog studio preset.
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetStudioRenderConfig(
+                tessel_core::StudioRenderConfig::studio_default(),
+            ),
+        )
+        .unwrap();
+
+    // Camera inside `zone_a` at (0, 1.5, 4.0) looking toward -Z.
+    let mut cam = OrbitCamera::new();
+    cam.target = Vec3::new(0.0, 1.5, -10.0);
+    cam.yaw = 0.0;
+    cam.pitch = 0.0;
+    cam.distance = 14.0; // position = (0, 1.5, 4.0)
+    let cam_2d = PixelCamera2D::new();
+
+    let render_once = |vp: &mut ViewportRenderer, sc: &SceneState| {
+        vp.sync_scene(&device, &queue, sc, None, None);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("tessel-smoke-mf4c-culling"),
+        });
+        vp.render(&queue, &mut enc, sc, &cam, &cam_2d, 1.0, true);
+        queue.submit(Some(enc.finish()));
+    };
+
+    // Pass A: Closed portal + Solid Occluder wall
+    render_once(&mut viewport, &scene);
+    let stats_a = viewport.last_culling_stats();
+    assert_eq!(stats_a.active_camera_zone.as_deref(), Some("zone_a"));
+    assert_eq!(
+        stats_a.culled_by_zone, 1,
+        "zone_b must be culled with no open portal"
+    );
+    assert_eq!(
+        stats_a.culled_by_view_range, 1,
+        "far non-landmark > 100m must be view-range culled"
+    );
+    assert_eq!(
+        stats_a.culled_by_occlusion, 1,
+        "solid Occluder wall must cull hidden_prop behind it"
+    );
+    assert_eq!(
+        stats_a.visible_groups, 3,
+        "room_a_shell + divider_wall + distant_landmark visible"
+    );
+    let draws_closed = viewport.last_draw_call_count();
+    assert_eq!(draws_closed, 3);
+
+    // Pass B: Switch wall to `TransparentDivider` AND open portal `zone_b <-> zone_a` ->
+    // both `hidden_prop` and `zone_b_prop` become visible!
+    let mut wall_entry = scene.render_refs[&gp_wall].clone();
+    wall_entry.occluder_role = tessel_core::OccluderRole::TransparentDivider;
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::UpsertRenderRef(wall_entry),
+        )
+        .unwrap();
+    let mut zb_entry = scene.render_refs[&gp_zone_b].clone();
+    zb_entry.connected_zones.insert("zone_a".into());
+    history
+        .execute(&mut scene, tessel_core::Command::UpsertRenderRef(zb_entry))
+        .unwrap();
+
+    render_once(&mut viewport, &scene);
+    let stats_b = viewport.last_culling_stats();
+    assert_eq!(stats_b.culled_by_zone, 0, "open portal must allow zone_b");
+    assert_eq!(
+        stats_b.culled_by_occlusion, 0,
+        "TransparentDivider must NOT occlude hidden_prop behind it"
+    );
+    assert_eq!(
+        stats_b.culled_by_view_range, 1,
+        "far non-landmark still view-range culled"
+    );
+    assert_eq!(stats_b.visible_groups, 5);
+    assert_eq!(viewport.last_draw_call_count(), 5);
+
+    // Pass C: Switch to PBR mode (`structural_clay_only = false`, `fog_enabled = true`) to verify
+    // synchronized V-Fog + culled PBR/shadow execution with zero wgpu validation errors.
+    let mut pbr_studio = tessel_core::StudioRenderConfig::studio_default();
+    pbr_studio.structural_clay_only = false;
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetStudioRenderConfig(pbr_studio),
+        )
+        .unwrap();
+    render_once(&mut viewport, &scene);
+    let (_, _, rgba) = viewport
+        .capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+        .expect("MF4c PBR culling readback must succeed");
+    assert!(rgba.iter().any(|&b| b != 0));
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on MF4c unified culling smoke test: {validation_err:?}"
+    );
+}
+
+#[test]
+fn smoke_mf4c_near_mid_shadow_frustum_32_ref_rebuild_budget_and_config_isolation() {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 64, 64);
+    let mut scene = SceneState::new();
+    let mut history = tessel_core::HistoryStack::new();
+    history
+        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::LowPoly))
+        .unwrap();
+    scene.environment.show_grid = false;
+    scene.environment.show_ground_shadow = false;
+    let c1 = PaletteIndex::new(3).unwrap();
+
+    // Create 44 distinct modular low-poly groups spanning 220m (x = 0..215m) plus 4 multi-chunk
+    // modular voxel groups (total = 48 distinct modular refs > 32 ref/frame budget).
+    for i in 0..44usize {
+        let name = format!("mod_poly_{i:02}");
+        history
+            .execute(
+                &mut scene,
+                tessel_core::Command::CreatePrimitiveMesh {
+                    name: name.clone(),
+                    kind: tessel_core::PrimitiveKind::Cube,
+                    size: 1.0,
+                    material: c1,
+                },
+            )
+            .unwrap();
+        let nid = scene.selected_node.unwrap();
+        history
+            .execute(
+                &mut scene,
+                tessel_core::Command::SetNodeTransform {
+                    node_id: nid,
+                    transform: Transform {
+                        translation: Vec3::new((i as f32) * 5.0, 0.0, 0.0),
+                        ..Transform::default()
+                    },
+                },
+            )
+            .unwrap();
+        let gp = tessel_core::GroupPath::studio_group(&name).unwrap();
+        let mut entry =
+            tessel_core::RenderRefEntry::new(gp.clone(), tessel_core::GroupTypeFile::LowPoly);
+        entry.member_node_ids.insert(nid);
+        history
+            .execute(&mut scene, tessel_core::Command::UpsertRenderRef(entry))
+            .unwrap();
+    }
+    for i in 0..4usize {
+        let name = format!("mod_vox_{i:02}");
+        history
+            .execute(
+                &mut scene,
+                tessel_core::Command::CreateVoxelVolume { name: name.clone() },
+            )
+            .unwrap();
+        let nid = scene.selected_node.unwrap();
+        history
+            .execute(
+                &mut scene,
+                tessel_core::Command::SetVoxels {
+                    node_id: nid,
+                    edits: vec![
+                        tessel_core::VoxelEdit {
+                            coord: VoxelCoord::new(0, 0, 0),
+                            color: Some(c1),
+                        },
+                        tessel_core::VoxelEdit {
+                            coord: VoxelCoord::new(20, 0, 0),
+                            color: Some(c1),
+                        },
+                    ],
+                },
+            )
+            .unwrap();
+        let gp = tessel_core::GroupPath::studio_group(&name).unwrap();
+        let mut entry =
+            tessel_core::RenderRefEntry::new(gp.clone(), tessel_core::GroupTypeFile::Voxel);
+        entry.member_node_ids.insert(nid);
+        history
+            .execute(&mut scene, tessel_core::Command::UpsertRenderRef(entry))
+            .unwrap();
+    }
+
+    // Frame 1 sync with default 32 ref/frame budget (`O7`):
+    // Parallel Rayon meshing builds all dirty meshes/chunks, while VRAM uploads cap at 32 refs!
+    let rep1 = viewport.sync_scene_with_budget(
+        &device,
+        &queue,
+        &scene,
+        None,
+        None,
+        false,
+        Some(tessel_core::MAX_GPU_REBUILD_REFS_PER_FRAME),
+    );
+    assert_eq!(
+        rep1.uploaded_refs, 32,
+        "Frame 1 must cap GPU uploads at <= 32 refs"
+    );
+    assert_eq!(
+        rep1.pending_refs, 16,
+        "16 remaining dirty refs must defer to Frame 2"
+    );
+    assert!(
+        rep1.parallel_triangulated_meshes >= 44,
+        "44 dirty low-poly meshes must triangulate in parallel via Rayon"
+    );
+    assert!(
+        rep1.parallel_meshed_chunks >= 8,
+        "8 dirty voxel chunks must mesh in parallel via Rayon"
+    );
+    assert!(viewport.has_pending_gpu_rebuilds());
+    assert_eq!(viewport.arena_count(), 32);
+
+    // Render Frame 1 mid-streaming while 16 refs are deferred -> must render with zero errors!
+    let mut cam = OrbitCamera::new();
+    cam.target = Vec3::new(5.0, 0.5, 0.0);
+    cam.distance = 10.0;
+    let cam_2d = PixelCamera2D::new();
+    {
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("tessel-smoke-mf4c-frame1"),
+        });
+        viewport.render(&queue, &mut enc, &scene, &cam, &cam_2d, 1.0, true);
+        queue.submit(Some(enc.finish()));
+    }
+
+    // Frame 2 sync drains the remaining 16 deferred refs with ZERO redundant CPU re-triangulation!
+    let lp_before_f2 = viewport.lowpoly_node_rebuild_count();
+    let vox_before_f2 = viewport.voxel_chunk_rebuild_count();
+    let rep2 = viewport.sync_scene_with_budget(
+        &device,
+        &queue,
+        &scene,
+        None,
+        None,
+        false,
+        Some(tessel_core::MAX_GPU_REBUILD_REFS_PER_FRAME),
+    );
+    assert_eq!(rep2.uploaded_refs, 16);
+    assert_eq!(rep2.pending_refs, 0);
+    assert!(!viewport.has_pending_gpu_rebuilds());
+    assert_eq!(viewport.arena_count(), 48);
+    assert_eq!(viewport.lowpoly_node_rebuild_count(), lp_before_f2);
+    assert_eq!(viewport.voxel_chunk_rebuild_count(), vox_before_f2);
+
+    // Render Frame 2 in full PBR mode -> verify O6 Near+Mid shadow frustum (`0..45m`) clamps the
+    // 220m scene tightly around the camera instead of wrapping the entire 220m span!
+    {
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("tessel-smoke-mf4c-frame2"),
+        });
+        viewport.render(&queue, &mut enc, &scene, &cam, &cam_2d, 1.0, true);
+        queue.submit(Some(enc.finish()));
+    }
+    let shadow_r = viewport.last_shadow_frustum_radius_m();
+    assert!(
+        shadow_r > 1.0 && shadow_r <= 80.0,
+        "O6 Near+Mid shadow frustum on 220m scene must clamp to 0–45m half-extent around camera (got radius={shadow_r})"
+    );
+
+    // §5.2 B.2 studio/config isolation: mutating V-Fog / view-range in `studio_render_config`
+    // must trigger ZERO 3D geometry syncs and ZERO GPU arena uploads!
+    let geo_syncs_before = viewport.geometry_sync_count();
+    let arena_uploads_before = viewport.arena_upload_count();
+    let mut cfg = scene.studio_render_config;
+    cfg.fog_enabled = true;
+    cfg.fog_start_m = 28.0;
+    cfg.near_max_m = 12.0;
+    history
+        .execute(&mut scene, tessel_core::Command::SetStudioRenderConfig(cfg))
+        .unwrap();
+    viewport.sync_scene(&device, &queue, &scene, None, None);
+    assert_eq!(
+        viewport.geometry_sync_count(),
+        geo_syncs_before,
+        "editing studio/config fog/view-range must bypass 3D geometry sync completely"
+    );
+    assert_eq!(
+        viewport.arena_upload_count(),
+        arena_uploads_before,
+        "editing studio/config must trigger 0 GPU arena re-uploads"
+    );
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on MF4c O6/O7 budget smoke test: {validation_err:?}"
+    );
+}

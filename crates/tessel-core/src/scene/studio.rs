@@ -6,7 +6,7 @@ use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::scene::{NodeId, NodeKind};
+use crate::scene::{NodeId, NodeKind, PostProcessSettings};
 
 /// Maximum character length allowed for a canonical modular [`GroupPath`].
 pub const MAX_GROUP_PATH_LEN: usize = 256;
@@ -333,6 +333,53 @@ impl StudioRenderConfig {
             fog_enabled: true,
             ..Self::default()
         }
+    }
+
+    /// Synchronizes `StudioRenderConfig` V-Fog into `PostProcessSettings` for PBR/NPR forward
+    /// rendering (`§5.2 A.2`). Preserves explicit user `PostProcessSettings` fog when already
+    /// enabled; otherwise overlays `StudioRenderConfig` V-Fog parameters seamlessly.
+    pub fn effective_fog_for_post_process(
+        &self,
+        post_process: &PostProcessSettings,
+    ) -> PostProcessSettings {
+        if post_process.fog_enabled || !self.fog_enabled {
+            return *post_process;
+        }
+        let mut merged = *post_process;
+        merged.fog_enabled = true;
+        merged.fog_start = if self.fog_start_m.is_finite() {
+            self.fog_start_m.clamp(0.0, 10_000.0)
+        } else {
+            default_studio_fog_start_m()
+        };
+        merged.fog_density = if self.fog_density.is_finite() {
+            self.fog_density.clamp(0.0, 1.0)
+        } else {
+            default_studio_fog_density()
+        };
+        merged.fog_height_falloff = if self.fog_height_falloff.is_finite() {
+            self.fog_height_falloff.clamp(0.0, 5.0)
+        } else {
+            default_studio_fog_height_falloff()
+        };
+        merged.fog_color = [
+            if self.fog_color[0].is_finite() {
+                self.fog_color[0].clamp(0.0, 1.0)
+            } else {
+                0.08
+            },
+            if self.fog_color[1].is_finite() {
+                self.fog_color[1].clamp(0.0, 1.0)
+            } else {
+                0.10
+            },
+            if self.fog_color[2].is_finite() {
+                self.fog_color[2].clamp(0.0, 1.0)
+            } else {
+                0.14
+            },
+        ];
+        merged
     }
 
     /// Validates finiteness and monotonic ring ordering (`0 < near <= mid <= far <= cull_beyond`)
@@ -714,5 +761,24 @@ mod tests {
         entry.view_range_override = None;
         entry.world_aabb = [[2.0, 0.0, 0.0], [1.0, 1.0, 1.0]];
         assert_eq!(entry.validated(), Err(CoreError::OutOfBounds));
+
+        // V-Fog synchronization into PostProcessSettings (`MF4c`).
+        let base_pp = PostProcessSettings::default();
+        assert!(!base_pp.fog_enabled);
+        let synced = studio.effective_fog_for_post_process(&base_pp);
+        assert!(synced.fog_enabled);
+        assert_eq!(synced.fog_start, studio.fog_start_m);
+        assert_eq!(synced.fog_density, studio.fog_density);
+        assert_eq!(synced.fog_height_falloff, studio.fog_height_falloff);
+        assert_eq!(synced.fog_color, studio.fog_color);
+
+        // Explicit user PostProcessSettings fog takes precedence over studio V-Fog defaults.
+        let custom_pp = PostProcessSettings {
+            fog_enabled: true,
+            fog_start: 12.0,
+            ..PostProcessSettings::default()
+        };
+        let preserved = studio.effective_fog_for_post_process(&custom_pp);
+        assert_eq!(preserved.fog_start, 12.0);
     }
 }

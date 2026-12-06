@@ -2,9 +2,9 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use tessel_core::{
-    AlphaMode, EnvironmentSettings, LightingSettings, LookDevPreset, MeshMaterial, MeshTexture,
-    Palette, PaletteIndex, PostProcessSettings, StudioRenderConfig, SumieSettings,
-    ViewportShadingMode,
+    AlphaMode, CullingFrameResult, EnvironmentSettings, LightingSettings, LookDevPreset,
+    MeshMaterial, MeshTexture, Palette, PaletteIndex, PostProcessSettings, StudioRenderConfig,
+    SumieSettings, ViewportShadingMode,
 };
 use wgpu::util::DeviceExt;
 
@@ -55,9 +55,63 @@ pub fn compute_light_view_proj(light_dir: glam::Vec3, min: [f32; 3], max: [f32; 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ShadowCacheKey {
-    geometry_generation: u64,
+    caster_fingerprint: u64,
+    transform_upload_count: u64,
     light_dir_bits: [u32; 3],
     bounds_bits: [u32; 6],
+}
+
+#[inline]
+fn culling_allows_visible(culling: Option<&CullingFrameResult>, key: &GroupArenaKey) -> bool {
+    let Some(cull) = culling else {
+        return true;
+    };
+    match key {
+        GroupArenaKey::ModularGroup(gp) => cull.is_group_visible(gp),
+        GroupArenaKey::Root | GroupArenaKey::NodeGroup(_) => true,
+    }
+}
+
+#[inline]
+fn culling_allows_shadow(culling: Option<&CullingFrameResult>, key: &GroupArenaKey) -> bool {
+    let Some(cull) = culling else {
+        return true;
+    };
+    match key {
+        GroupArenaKey::ModularGroup(gp) => cull.group_casts_shadow(gp),
+        GroupArenaKey::Root | GroupArenaKey::NodeGroup(_) => true,
+    }
+}
+
+#[inline]
+fn is_valid_aabb_arr(b: ([f32; 3], [f32; 3])) -> bool {
+    b.0.iter().all(|v| v.is_finite())
+        && b.1.iter().all(|v| v.is_finite())
+        && b.0[0] <= b.1[0]
+        && b.0[1] <= b.1[1]
+        && b.0[2] <= b.1[2]
+}
+
+#[inline]
+fn aabbs_overlap(a: ([f32; 3], [f32; 3]), b: ([f32; 3], [f32; 3])) -> bool {
+    if !is_valid_aabb_arr(a) || !is_valid_aabb_arr(b) {
+        return true;
+    }
+    a.0[0] <= b.1[0]
+        && a.1[0] >= b.0[0]
+        && a.0[1] <= b.1[1]
+        && a.1[1] >= b.0[1]
+        && a.0[2] <= b.1[2]
+        && a.1[2] >= b.0[2]
+}
+
+#[inline]
+fn shadow_hash_u64(mut h: u64, v: u64) -> u64 {
+    for b in v.to_le_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h
 }
 
 pub struct CustomMeshUpload<'a> {
@@ -65,6 +119,10 @@ pub struct CustomMeshUpload<'a> {
     pub cache_id: u64,
     /// Fingerprint of local geometry + material + textures; unchanged draws skip GPU re-creation (`A3`, `O2`).
     pub cache_fingerprint: u64,
+    /// Owning group arena key for unified modular culling (`MF4c`).
+    pub arena_key: GroupArenaKey,
+    /// Live world-space AABB for Near+Mid shadow frustum filtering (`O6`, `MF4c`).
+    pub world_aabb: ([f32; 3], [f32; 3]),
     pub texture: Option<&'a MeshTexture>,
     pub normal_map: Option<&'a MeshTexture>,
     pub ao_map: Option<&'a MeshTexture>,
@@ -95,6 +153,8 @@ pub struct CustomMeshUpload<'a> {
 struct TexturedMeshDraw {
     cache_id: u64,
     cache_fingerprint: u64,
+    arena_key: GroupArenaKey,
+    world_aabb: ([f32; 3], [f32; 3]),
     _texture: Option<wgpu::Texture>,
     _normal_texture: Option<wgpu::Texture>,
     _ao_texture: Option<wgpu::Texture>,
@@ -161,6 +221,7 @@ pub struct MeshPass {
     geometry_generation: u64,
     cached_shadow_key: Cell<Option<ShadowCacheKey>>,
     shadow_map_render_count: Cell<u64>,
+    last_shadow_frustum_radius_m: Cell<f32>,
     custom_mesh_upload_count: u64,
     last_draw_call_count: Cell<u64>,
     last_instanced_count: Cell<u64>,
@@ -1073,6 +1134,7 @@ impl MeshPass {
             geometry_generation: 1,
             cached_shadow_key: Cell::new(None),
             shadow_map_render_count: Cell::new(0),
+            last_shadow_frustum_radius_m: Cell::new(0.0),
             custom_mesh_upload_count: 0,
             last_draw_call_count: Cell::new(0),
             last_instanced_count: Cell::new(0),
@@ -1086,6 +1148,11 @@ impl MeshPass {
     /// Number of `2048×2048` directional shadow depth passes actually executed (`A3` telemetry/tests).
     pub fn shadow_map_render_count(&self) -> u64 {
         self.shadow_map_render_count.get()
+    }
+
+    /// Active bounding-sphere radius (meters) of the Near+Mid directional shadow map frustum (`O6` telemetry/tests).
+    pub fn last_shadow_frustum_radius_m(&self) -> f32 {
+        self.last_shadow_frustum_radius_m.get()
     }
 
     /// Number of custom/textured GPU mesh uploads performed (`A3` telemetry/tests).
@@ -1263,8 +1330,14 @@ impl MeshPass {
         &mut self,
         key: &GroupArenaKey,
         sub_draws: Vec<ArenaSubDraw>,
+        world_aabb: ([f32; 3], [f32; 3]),
     ) {
-        self.group_arenas.update_sub_draws(key, sub_draws);
+        self.group_arenas
+            .update_sub_draws(key, sub_draws, world_aabb);
+    }
+
+    pub(crate) fn clear_group_arena_sub_draws(&mut self, key: &GroupArenaKey) {
+        self.group_arenas.clear_sub_draws(key);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1278,6 +1351,7 @@ impl MeshPass {
         structural_vertices: &[StructuralVertex],
         indices: &[u32],
         sub_draws: Vec<ArenaSubDraw>,
+        world_aabb: ([f32; 3], [f32; 3]),
     ) {
         self.group_arenas.upload_group(
             device,
@@ -1288,6 +1362,7 @@ impl MeshPass {
             structural_vertices,
             indices,
             sub_draws,
+            world_aabb,
         );
         self.geometry_generation = self.geometry_generation.saturating_add(1);
     }
@@ -1328,6 +1403,15 @@ impl MeshPass {
         queue.write_buffer(&self.clay_uniform_buffer, 0, bytemuck::bytes_of(&uniform));
     }
 
+    /// Returns `true` when `textured_draws` already holds an up-to-date GPU draw for `(cache_id, cache_fingerprint)`.
+    pub(crate) fn has_custom_mesh(&self, cache_id: u64, cache_fingerprint: u64) -> bool {
+        cache_id != 0
+            && self
+                .textured_draws
+                .iter()
+                .any(|d| d.cache_id == cache_id && d.cache_fingerprint == cache_fingerprint)
+    }
+
     /// Synchronizes custom/textured GPU draws while reusing existing GPU textures & local-space
     /// vertex buffers for any draw whose `(cache_id, cache_fingerprint)` is unchanged (`A3`, `O2`).
     pub fn upload_custom_meshes(
@@ -1348,6 +1432,8 @@ impl MeshPass {
             if item.cache_id != 0 {
                 if let Some(mut prev) = existing.remove(&item.cache_id) {
                     if prev.cache_fingerprint == item.cache_fingerprint {
+                        prev.arena_key = item.arena_key.clone();
+                        prev.world_aabb = item.world_aabb;
                         prev.instance_start = item.instance_start;
                         prev.instance_count = item.instance_count;
                         prev.centroid = item.world_centroid;
@@ -1557,6 +1643,8 @@ impl MeshPass {
             next_draws.push(TexturedMeshDraw {
                 cache_id: item.cache_id,
                 cache_fingerprint: item.cache_fingerprint,
+                arena_key: item.arena_key.clone(),
+                world_aabb: item.world_aabb,
                 _texture: gpu_tex,
                 _normal_texture: gpu_norm_tex,
                 _ao_texture: gpu_ao_tex,
@@ -1600,9 +1688,15 @@ impl MeshPass {
     }
 
     pub fn has_translucent_draws(&self) -> bool {
-        self.textured_draws
-            .iter()
-            .any(|d| d.is_glass || d.alpha_blend)
+        self.has_translucent_draws_culled(None)
+    }
+
+    pub fn has_translucent_draws_culled(&self, culling: Option<&CullingFrameResult>) -> bool {
+        self.textured_draws.iter().any(|d| {
+            (d.is_glass || d.alpha_blend)
+                && d.instance_count > 0
+                && culling_allows_visible(culling, &d.arena_key)
+        })
     }
 
     pub fn update_camera(&self, queue: &wgpu::Queue, uniform: &CameraUniform) {
@@ -1661,14 +1755,103 @@ impl MeshPass {
         lookdev_preset: LookDevPreset,
         skip_shadow_pass: bool,
     ) {
-        let has_geo = !skip_shadow_pass
-            && (self.group_arenas.has_shadow_casters()
-                || self
-                    .textured_draws
-                    .iter()
-                    .any(|d| d.cast_shadow && d.instance_count > 0));
+        self.render_shadow_map_with_culling(
+            queue,
+            encoder,
+            light_dir,
+            Some((min, max)),
+            shading_mode,
+            post_process,
+            sumie,
+            environment,
+            lighting,
+            lookdev_preset,
+            skip_shadow_pass,
+            None,
+        );
+    }
+
+    /// Updates lighting/fog/NPR uniforms and executes the Near+Mid focused 2048×2048 directional
+    /// shadow depth pass (`O6`, `MF4c`), filtering out groups excluded by unified culling or outside
+    /// `shadow_bounds`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_shadow_map_with_culling(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        light_dir: glam::Vec3,
+        shadow_bounds: Option<([f32; 3], [f32; 3])>,
+        shading_mode: ViewportShadingMode,
+        post_process: &PostProcessSettings,
+        sumie: &SumieSettings,
+        environment: &EnvironmentSettings,
+        lighting: &LightingSettings,
+        lookdev_preset: LookDevPreset,
+        skip_shadow_pass: bool,
+        culling: Option<&CullingFrameResult>,
+    ) {
+        let (min, max, has_valid_shadow_bounds) = match shadow_bounds {
+            Some((bmin, bmax)) if is_valid_aabb_arr((bmin, bmax)) => (bmin, bmax, true),
+            _ => ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3], false),
+        };
+
+        let mut caster_fingerprint = 0xcbf2_9ce4_8422_2325u64;
+        let mut has_shadow_casters = false;
+        if !skip_shadow_pass && has_valid_shadow_bounds {
+            for (key, arena) in self.group_arenas.iter() {
+                if !culling_allows_shadow(culling, key)
+                    || !aabbs_overlap(arena.world_aabb(), (min, max))
+                {
+                    continue;
+                }
+                let mut arena_contributed = false;
+                for d in arena.sub_draws() {
+                    if !d.cast_shadow || d.index_count == 0 || d.instance_count == 0 {
+                        continue;
+                    }
+                    if !arena_contributed {
+                        caster_fingerprint =
+                            shadow_hash_u64(caster_fingerprint, arena.geometry_fingerprint());
+                        arena_contributed = true;
+                        has_shadow_casters = true;
+                    }
+                    caster_fingerprint = shadow_hash_u64(
+                        caster_fingerprint,
+                        (u64::from(d.index_start) << 32) | u64::from(d.index_count),
+                    );
+                    caster_fingerprint = shadow_hash_u64(
+                        caster_fingerprint,
+                        (u64::from(d.instance_start) << 32)
+                            | (u64::from(d.instance_count) << 1)
+                            | u64::from(d.double_sided),
+                    );
+                }
+            }
+            for draw in &self.textured_draws {
+                if !draw.cast_shadow
+                    || draw.instance_count == 0
+                    || !culling_allows_shadow(culling, &draw.arena_key)
+                    || !aabbs_overlap(draw.world_aabb, (min, max))
+                {
+                    continue;
+                }
+                has_shadow_casters = true;
+                caster_fingerprint = shadow_hash_u64(caster_fingerprint, draw.cache_id);
+                caster_fingerprint = shadow_hash_u64(caster_fingerprint, draw.cache_fingerprint);
+                caster_fingerprint = shadow_hash_u64(
+                    caster_fingerprint,
+                    (u64::from(draw.instance_start) << 32)
+                        | (u64::from(draw.instance_count) << 1)
+                        | u64::from(draw.double_sided),
+                );
+            }
+        }
+
+        let has_geo = !skip_shadow_pass && has_valid_shadow_bounds && has_shadow_casters;
         let light_vp = compute_light_view_proj(light_dir, min, max);
         let (_, scene_radius) = scene_bounds_sphere(min, max);
+        self.last_shadow_frustum_radius_m
+            .set(if has_geo { scene_radius } else { 0.0 });
         let texel_world = (2.5 * scene_radius) / SHADOW_MAP_SIZE as f32;
         let normal_bias_scale = finite_or(environment.shadow_normal_bias, 1.0).clamp(0.0, 4.0);
         let normal_bias = (texel_world * 1.6 * normal_bias_scale).clamp(0.0, 2.0);
@@ -1798,12 +1981,13 @@ impl MeshPass {
         };
         queue.write_buffer(&self.shadow_uniform_buffer, 0, bytemuck::bytes_of(&uniform));
 
-        if skip_shadow_pass {
+        if skip_shadow_pass || !has_valid_shadow_bounds {
             return;
         }
 
         let shadow_key = ShadowCacheKey {
-            geometry_generation: self.geometry_generation,
+            caster_fingerprint,
+            transform_upload_count: self.transform_pool.upload_count(),
             light_dir_bits: [
                 light_dir.x.to_bits(),
                 light_dir.y.to_bits(),
@@ -1846,7 +2030,12 @@ impl MeshPass {
         pass.set_bind_group(0, &self.shadow_depth_bg, &[]);
         pass.set_bind_group(1, self.transform_pool.model_bind_group(), &[]);
         pass.set_vertex_buffer(1, self.transform_pool.instance_buffer().slice(..));
-        for arena in self.group_arenas.values() {
+        for (key, arena) in self.group_arenas.iter() {
+            if !culling_allows_shadow(culling, key)
+                || !aabbs_overlap(arena.world_aabb(), (min, max))
+            {
+                continue;
+            }
             let Some((svb, ib)) = arena.structural_buffers() else {
                 continue;
             };
@@ -1868,7 +2057,12 @@ impl MeshPass {
             }
         }
         for draw in &self.textured_draws {
-            if !draw.cast_shadow || draw.double_sided || draw.instance_count == 0 {
+            if !draw.cast_shadow
+                || draw.double_sided
+                || draw.instance_count == 0
+                || !culling_allows_shadow(culling, &draw.arena_key)
+                || !aabbs_overlap(draw.world_aabb, (min, max))
+            {
                 continue;
             }
             pass.set_vertex_buffer(0, draw.structural_vb.slice(..));
@@ -1880,7 +2074,12 @@ impl MeshPass {
             );
         }
         let mut bound_ds_shadow = false;
-        for arena in self.group_arenas.values() {
+        for (key, arena) in self.group_arenas.iter() {
+            if !culling_allows_shadow(culling, key)
+                || !aabbs_overlap(arena.world_aabb(), (min, max))
+            {
+                continue;
+            }
             let Some((svb, ib)) = arena.structural_buffers() else {
                 continue;
             };
@@ -1910,7 +2109,12 @@ impl MeshPass {
             }
         }
         for draw in &self.textured_draws {
-            if !draw.cast_shadow || !draw.double_sided || draw.instance_count == 0 {
+            if !draw.cast_shadow
+                || !draw.double_sided
+                || draw.instance_count == 0
+                || !culling_allows_shadow(culling, &draw.arena_key)
+                || !aabbs_overlap(draw.world_aabb, (min, max))
+            {
                 continue;
             }
             if !bound_ds_shadow {
@@ -1939,6 +2143,15 @@ impl MeshPass {
     /// Pass 2 (`.tesselstudio` Structural Clay Mode, `A6`): draws all geometry using the lightweight
     /// zero-texture `structural_clay.wgsl` pipeline and 24-byte `StructuralVertex` buffers.
     pub fn draw_structural_clay<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
+        self.draw_structural_clay_culled(pass, None);
+    }
+
+    /// Pass 2 Structural Clay Mode with unified per-group culling (`A6`, `MF4c`).
+    pub fn draw_structural_clay_culled<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        culling: Option<&CullingFrameResult>,
+    ) {
         let mut draw_calls = 0u64;
         let mut instances_drawn = 0u64;
 
@@ -1947,7 +2160,10 @@ impl MeshPass {
         pass.set_bind_group(1, self.transform_pool.model_bind_group(), &[]);
         pass.set_vertex_buffer(1, self.transform_pool.instance_buffer().slice(..));
 
-        for arena in self.group_arenas.values() {
+        for (key, arena) in self.group_arenas.iter() {
+            if !culling_allows_visible(culling, key) {
+                continue;
+            }
             let Some((svb, ib)) = arena.structural_buffers() else {
                 continue;
             };
@@ -1971,7 +2187,10 @@ impl MeshPass {
             }
         }
         for draw in &self.textured_draws {
-            if draw.double_sided || draw.instance_count == 0 {
+            if draw.double_sided
+                || draw.instance_count == 0
+                || !culling_allows_visible(culling, &draw.arena_key)
+            {
                 continue;
             }
             pass.set_vertex_buffer(0, draw.structural_vb.slice(..));
@@ -1986,7 +2205,10 @@ impl MeshPass {
         }
 
         let mut bound_ds_clay = false;
-        for arena in self.group_arenas.values() {
+        for (key, arena) in self.group_arenas.iter() {
+            if !culling_allows_visible(culling, key) {
+                continue;
+            }
             let Some((svb, ib)) = arena.structural_buffers() else {
                 continue;
             };
@@ -2017,7 +2239,10 @@ impl MeshPass {
             }
         }
         for draw in &self.textured_draws {
-            if !draw.double_sided || draw.instance_count == 0 {
+            if !draw.double_sided
+                || draw.instance_count == 0
+                || !culling_allows_visible(culling, &draw.arena_key)
+            {
                 continue;
             }
             if !bound_ds_clay {
@@ -2053,6 +2278,16 @@ impl MeshPass {
         pass: &mut wgpu::RenderPass<'a>,
         shading_mode: ViewportShadingMode,
     ) {
+        self.draw_opaque_culled(pass, shading_mode, None);
+    }
+
+    /// Pass 2 Opaque & NPR outline pass with unified per-group culling (`MF4c`).
+    pub fn draw_opaque_culled<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        shading_mode: ViewportShadingMode,
+        culling: Option<&CullingFrameResult>,
+    ) {
         let mut draw_calls = 0u64;
         let mut instances_drawn = 0u64;
 
@@ -2063,7 +2298,10 @@ impl MeshPass {
         pass.set_vertex_buffer(1, self.transform_pool.instance_buffer().slice(..));
 
         let mut bound_default_bg = false;
-        for arena in self.group_arenas.values() {
+        for (key, arena) in self.group_arenas.iter() {
+            if !culling_allows_visible(culling, key) {
+                continue;
+            }
             let Some((vb, ib)) = arena.studio_buffers() else {
                 continue;
             };
@@ -2091,7 +2329,12 @@ impl MeshPass {
             }
         }
         for draw in &self.textured_draws {
-            if draw.is_glass || draw.alpha_blend || draw.double_sided || draw.instance_count == 0 {
+            if draw.is_glass
+                || draw.alpha_blend
+                || draw.double_sided
+                || draw.instance_count == 0
+                || !culling_allows_visible(culling, &draw.arena_key)
+            {
                 continue;
             }
             pass.set_bind_group(0, &draw.bind_group, &[]);
@@ -2108,7 +2351,10 @@ impl MeshPass {
 
         let mut bound_ds_opaque = false;
         let mut bound_ds_default_bg = false;
-        for arena in self.group_arenas.values() {
+        for (key, arena) in self.group_arenas.iter() {
+            if !culling_allows_visible(culling, key) {
+                continue;
+            }
             let Some((vb, ib)) = arena.studio_buffers() else {
                 continue;
             };
@@ -2143,7 +2389,12 @@ impl MeshPass {
             }
         }
         for draw in &self.textured_draws {
-            if draw.is_glass || draw.alpha_blend || !draw.double_sided || draw.instance_count == 0 {
+            if draw.is_glass
+                || draw.alpha_blend
+                || !draw.double_sided
+                || draw.instance_count == 0
+                || !culling_allows_visible(culling, &draw.arena_key)
+            {
                 continue;
             }
             if !bound_ds_opaque {
@@ -2173,7 +2424,10 @@ impl MeshPass {
             pass.set_vertex_buffer(1, self.transform_pool.instance_buffer().slice(..));
 
             let mut bound_outline_default_bg = false;
-            for arena in self.group_arenas.values() {
+            for (key, arena) in self.group_arenas.iter() {
+                if !culling_allows_visible(culling, key) {
+                    continue;
+                }
                 let Some((vb, ib)) = arena.studio_buffers() else {
                     continue;
                 };
@@ -2199,7 +2453,11 @@ impl MeshPass {
                 }
             }
             for draw in &self.textured_draws {
-                if draw.is_glass || draw.alpha_blend || draw.instance_count == 0 {
+                if draw.is_glass
+                    || draw.alpha_blend
+                    || draw.instance_count == 0
+                    || !culling_allows_visible(culling, &draw.arena_key)
+                {
                     continue;
                 }
                 pass.set_bind_group(0, &draw.bind_group, &[]);
@@ -2237,10 +2495,25 @@ impl MeshPass {
         camera_pos: glam::Vec3,
         draft_mode: bool,
     ) {
+        self.draw_translucent_culled(pass, shading_mode, camera_pos, draft_mode, None);
+    }
+
+    /// Pass 2.5 Translucent & Glass pass with unified per-group culling (`A3`, `MF4c`).
+    pub fn draw_translucent_culled<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        shading_mode: ViewportShadingMode,
+        camera_pos: glam::Vec3,
+        draft_mode: bool,
+        culling: Option<&CullingFrameResult>,
+    ) {
         let mut scratch = self.translucent_sort_scratch.borrow_mut();
         scratch.clear();
         for (i, d) in self.textured_draws.iter().enumerate() {
-            if (d.is_glass || d.alpha_blend) && d.instance_count > 0 {
+            if (d.is_glass || d.alpha_blend)
+                && d.instance_count > 0
+                && culling_allows_visible(culling, &d.arena_key)
+            {
                 let c = glam::Vec3::from_array(d.centroid);
                 scratch.push((i, c.distance_squared(camera_pos)));
             }

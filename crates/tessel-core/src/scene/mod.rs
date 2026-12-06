@@ -1,4 +1,5 @@
 pub mod bvh;
+pub mod culling;
 mod light;
 mod nano;
 pub mod spatial;
@@ -7,6 +8,11 @@ pub mod studio;
 pub mod transform_cache;
 
 pub use bvh::{BvhColliderCandidate, TwoLevelBvh};
+pub use culling::{
+    compute_near_mid_shadow_bounds, evaluate_unified_culling, is_aabb_occluded_by_box,
+    point_to_aabb_distance, CullReason, CullingCameraInput, CullingFrameResult, CullingStats,
+    FrustumPlanes, GroupCullDecision, ViewRangeRing,
+};
 pub use light::{
     is_light_node_effectively_visible, light_direction_from_world_matrix, light_node_world_matrix,
     quat_from_light_direction, select_active_scene_lights, ActiveSceneLight, SceneLight,

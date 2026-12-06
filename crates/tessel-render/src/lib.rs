@@ -26,4 +26,4 @@ pub use pixel_pass::PixelCamera2D;
 pub use vertex::{
     CameraUniform, ClayUniform, GpuModelMatrix, InstanceRaw, StructuralVertex, StudioVertex3D,
 };
-pub use viewport::{ViewportRenderOptions, ViewportRenderer};
+pub use viewport::{SyncBudgetReport, ViewportRenderOptions, ViewportRenderer};
