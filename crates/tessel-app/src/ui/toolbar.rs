@@ -81,8 +81,11 @@ pub fn show_toolbar(
     interaction_tool: &mut ViewportInteractionTool,
     free_view: &mut bool,
 ) -> super::RigIoRequests {
-    poll_texture_load_job(ctx, scene, history);
-    super::inspector_s4::poll_async_bake_job(ctx, scene, history);
+    let view_locked = scene.is_view_renderer_locked();
+    if !view_locked {
+        poll_texture_load_job(ctx, scene, history);
+        super::inspector_s4::poll_async_bake_job(ctx, scene, history);
+    }
     let mut rig_io = super::RigIoRequests::default();
     let frame = Frame::NONE
         .fill(tokens::SURFACE_LOW)
@@ -94,65 +97,34 @@ pub fn show_toolbar(
         .resizable(false)
         .frame(frame)
         .show(ctx, |ui| {
-            ui.vertical_centered(|ui| match scene.active_mode {
-                AppMode::Pixel => {
-                    let items: Vec<IconItem> = tessel_core::PixelTool::ALL
-                        .iter()
-                        .map(|tool| {
-                            let (icon, tip) = icons::pixel_tool_icon(*tool);
-                            IconItem {
-                                icon,
-                                tip,
-                                active: scene.pixel_tool == *tool,
-                                action: ToolbarAction::PixelTool(*tool),
-                            }
-                        })
-                        .collect();
-                    if let Some(action) = icons::icon_group(ui, "pixel_tools", "TOOLS", &items) {
-                        fire_toolbar_action(
-                            ui.ctx(),
-                            action,
-                            scene,
-                            history,
-                            interaction_tool,
-                            free_view,
-                        );
-                    }
-                    ui.separator();
-                    let sym = [
-                        IconItem {
-                            icon: icons::ToolIcon::AxisX,
-                            tip: "Mirror X",
-                            active: scene.pixel_symmetry.x,
-                            action: ToolbarAction::TogglePixelSymX,
-                        },
-                        IconItem {
-                            icon: icons::ToolIcon::AxisY,
-                            tip: "Mirror Y",
-                            active: scene.pixel_symmetry.y,
-                            action: ToolbarAction::TogglePixelSymY,
-                        },
-                    ];
-                    if let Some(action) = icons::icon_group(ui, "pixel_sym", "SYM", &sym) {
-                        fire_toolbar_action(
-                            ui.ctx(),
-                            action,
-                            scene,
-                            history,
-                            interaction_tool,
-                            free_view,
-                        );
-                    }
-                    ui.separator();
-                    if scene.active_pixel_node().is_some() {
-                        let convert = [IconItem {
-                            icon: icons::ToolIcon::ToVoxel,
-                            tip: "To Voxel",
-                            active: false,
-                            action: ToolbarAction::ConvertToVoxel,
-                        }];
-                        if let Some(action) =
-                            icons::icon_group(ui, "pixel_convert", "CONVERT", &convert)
+            if view_locked {
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("READ-ONLY")
+                            .strong()
+                            .monospace()
+                            .size(9.5)
+                            .color(tokens::PRIMARY),
+                    );
+                });
+                ui.separator();
+            }
+            ui.add_enabled_ui(!view_locked, |ui| {
+                ui.vertical_centered(|ui| match scene.active_mode {
+                    AppMode::Pixel => {
+                        let items: Vec<IconItem> = tessel_core::PixelTool::ALL
+                            .iter()
+                            .map(|tool| {
+                                let (icon, tip) = icons::pixel_tool_icon(*tool);
+                                IconItem {
+                                    icon,
+                                    tip,
+                                    active: scene.pixel_tool == *tool,
+                                    action: ToolbarAction::PixelTool(*tool),
+                                }
+                            })
+                            .collect();
+                        if let Some(action) = icons::icon_group(ui, "pixel_tools", "TOOLS", &items)
                         {
                             fire_toolbar_action(
                                 ui.ctx(),
@@ -163,286 +135,22 @@ pub fn show_toolbar(
                                 free_view,
                             );
                         }
-                    }
-                }
-                AppMode::Voxel => {
-                    let select_group = [IconItem {
-                        icon: icons::ToolIcon::Select,
-                        tip: "Select / Transform Object (no voxel edit)",
-                        active: *interaction_tool == ViewportInteractionTool::Select,
-                        action: ToolbarAction::SelectObject,
-                    }];
-                    if let Some(action) =
-                        icons::icon_group(ui, "voxel_select", "OBJECT", &select_group)
-                    {
-                        fire_toolbar_action(
-                            ui.ctx(),
-                            action,
-                            scene,
-                            history,
-                            interaction_tool,
-                            free_view,
-                        );
-                    }
-                    ui.separator();
-                    let items: Vec<IconItem> = tessel_core::VoxelTool::ALL
-                        .iter()
-                        .map(|tool| {
-                            let (icon, tip) = icons::voxel_tool_icon(*tool);
+                        ui.separator();
+                        let sym = [
                             IconItem {
-                                icon,
-                                tip,
-                                active: *interaction_tool == ViewportInteractionTool::Edit
-                                    && scene.voxel_tool == *tool,
-                                action: ToolbarAction::VoxelTool(*tool),
-                            }
-                        })
-                        .collect();
-                    if let Some(action) = icons::icon_group(ui, "voxel_tools", "VOXEL", &items) {
-                        fire_toolbar_action(
-                            ui.ctx(),
-                            action,
-                            scene,
-                            history,
-                            interaction_tool,
-                            free_view,
-                        );
-                    }
-                    if scene.voxel_tool == tessel_core::VoxelTool::EllipsoidFill {
-                        ui.add(
-                            egui::DragValue::new(&mut scene.voxel_ellipsoid_radius)
-                                .range(1..=8)
-                                .prefix("R "),
-                        )
-                        .on_hover_text("Ellipsoid fill radius in voxels (1..=8)");
-                    }
-                    ui.separator();
-                    let mirror = [
-                        IconItem {
-                            icon: icons::ToolIcon::AxisX,
-                            tip: "Mirror X",
-                            active: scene.voxel_symmetry.x,
-                            action: ToolbarAction::ToggleVoxelSymX,
-                        },
-                        IconItem {
-                            icon: icons::ToolIcon::AxisY,
-                            tip: "Mirror Y",
-                            active: scene.voxel_symmetry.y,
-                            action: ToolbarAction::ToggleVoxelSymY,
-                        },
-                        IconItem {
-                            icon: icons::ToolIcon::AxisZ,
-                            tip: "Mirror Z",
-                            active: scene.voxel_symmetry.z,
-                            action: ToolbarAction::ToggleVoxelSymZ,
-                        },
-                    ];
-                    if let Some(action) = icons::icon_group(ui, "voxel_mirror", "MIRROR", &mirror) {
-                        fire_toolbar_action(
-                            ui.ctx(),
-                            action,
-                            scene,
-                            history,
-                            interaction_tool,
-                            free_view,
-                        );
-                    }
-                    ui.separator();
-                    if scene.active_voxel_node().is_some() {
-                        let convert = [IconItem {
-                            icon: icons::ToolIcon::ToMesh,
-                            tip: "To Mesh",
-                            active: false,
-                            action: ToolbarAction::ConvertToMesh,
-                        }];
-                        if let Some(action) =
-                            icons::icon_group(ui, "voxel_convert", "CONVERT", &convert)
-                        {
-                            fire_toolbar_action(
-                                ui.ctx(),
-                                action,
-                                scene,
-                                history,
-                                interaction_tool,
-                                free_view,
-                            );
-                        }
-                    }
-                }
-                AppMode::LowPoly => {
-                    let select_group = [IconItem {
-                        icon: icons::ToolIcon::Select,
-                        tip: "Select / Transform Object",
-                        active: *interaction_tool == ViewportInteractionTool::Select
-                            && !scene.lowpoly_paint_mode
-                            && !scene.sculpt_mode,
-                        action: ToolbarAction::SelectObject,
-                    }];
-                    if let Some(action) =
-                        icons::icon_group(ui, "lowpoly_select", "OBJECT", &select_group)
-                    {
-                        fire_toolbar_action(
-                            ui.ctx(),
-                            action,
-                            scene,
-                            history,
-                            interaction_tool,
-                            free_view,
-                        );
-                    }
-                    ui.separator();
-                    let shapes: Vec<IconItem> = tessel_core::PrimitiveKind::ALL
-                        .iter()
-                        .map(|kind| {
-                            let (icon, tip) = icons::primitive_icon(*kind);
-                            IconItem {
-                                icon,
-                                tip,
-                                active: *interaction_tool
-                                    == ViewportInteractionTool::PlacePrimitive(*kind),
-                                action: ToolbarAction::Primitive(*kind),
-                            }
-                        })
-                        .collect();
-                    if let Some(action) = icons::icon_group(ui, "prim_shapes", "PLACE", &shapes) {
-                        fire_toolbar_action(
-                            ui.ctx(),
-                            action,
-                            scene,
-                            history,
-                            interaction_tool,
-                            free_view,
-                        );
-                    }
-                    if icons::text_icon_button(
-                        ui,
-                        "Terrain",
-                        "Create Low-Poly Terrain (v4.1)",
-                        false,
-                    ) {
-                        fire_toolbar_action(
-                            ui.ctx(),
-                            ToolbarAction::CreateTerrain,
-                            scene,
-                            history,
-                            interaction_tool,
-                            free_view,
-                        );
-                    }
-                    ui.separator();
-                    if scene.active_lowpoly_node().is_some() {
-                        let mut paint: Vec<IconItem> = vec![
-                            IconItem {
-                                icon: icons::ToolIcon::Brush,
-                                tip: "Paint",
-                                active: scene.lowpoly_paint_mode,
-                                action: ToolbarAction::TogglePaint,
-                            },
-                            IconItem {
-                                icon: icons::ToolIcon::Picture,
-                                tip: "Load Tex",
-                                active: false,
-                                action: ToolbarAction::LoadTexture { normal: false },
-                            },
-                            IconItem {
-                                icon: icons::ToolIcon::PictureWave,
-                                tip: "Load Norm",
-                                active: false,
-                                action: ToolbarAction::LoadTexture { normal: true },
-                            },
-                        ];
-                        if scene.lowpoly_paint_mode {
-                            paint.push(IconItem {
-                                icon: icons::ToolIcon::PaintBucket,
-                                tip: "Fill Tex",
-                                active: false,
-                                action: ToolbarAction::FillTexture,
-                            });
-                            paint.push(IconItem {
                                 icon: icons::ToolIcon::AxisX,
                                 tip: "Mirror X",
-                                active: scene.lowpoly_mirror_x,
-                                action: ToolbarAction::ToggleMirrorX,
-                            });
-                        }
-                        if let Some(action) = icons::icon_group(ui, "mesh_paint", "PAINT", &paint) {
-                            fire_toolbar_action(
-                                ui.ctx(),
-                                action,
-                                scene,
-                                history,
-                                interaction_tool,
-                                free_view,
-                            );
-                        }
-                        ui.separator();
-                        let is_smooth = scene
-                            .active_lowpoly_node()
-                            .and_then(|id| scene.lowpoly_meshes.get(&id))
-                            .is_some_and(|m| m.smooth_shading);
-                        let edit = [
-                            IconItem {
-                                icon: icons::ToolIcon::Extrude,
-                                tip: "Extrude",
-                                active: false,
-                                action: ToolbarAction::Extrude,
+                                active: scene.pixel_symmetry.x,
+                                action: ToolbarAction::TogglePixelSymX,
                             },
                             IconItem {
-                                icon: icons::ToolIcon::Inset,
-                                tip: "Inset",
-                                active: false,
-                                action: ToolbarAction::Inset,
-                            },
-                            IconItem {
-                                icon: icons::ToolIcon::Bevel,
-                                tip: "Bevel",
-                                active: false,
-                                action: ToolbarAction::Bevel,
-                            },
-                            IconItem {
-                                icon: icons::ToolIcon::Smooth,
-                                tip: "Smooth",
-                                active: false,
-                                action: ToolbarAction::Smooth,
-                            },
-                            IconItem {
-                                icon: icons::ToolIcon::Decimate,
-                                tip: "Decimate",
-                                active: false,
-                                action: ToolbarAction::Decimate,
-                            },
-                            IconItem {
-                                icon: icons::ToolIcon::ShadeSmooth,
-                                tip: "Shade Smooth",
-                                active: is_smooth,
-                                action: ToolbarAction::ToggleShade,
-                            },
-                            IconItem {
-                                icon: icons::ToolIcon::BoxFill,
-                                tip: "Subdiv Face",
-                                active: false,
-                                action: ToolbarAction::SubdivideFace,
-                            },
-                            IconItem {
-                                icon: icons::ToolIcon::AxisX,
-                                tip: "Mirror Mesh X",
-                                active: false,
-                                action: ToolbarAction::MirrorMeshX,
-                            },
-                            IconItem {
-                                icon: icons::ToolIcon::Reset,
-                                tip: "Apply Xform",
-                                active: false,
-                                action: ToolbarAction::ApplyTransform,
-                            },
-                            IconItem {
-                                icon: icons::ToolIcon::Picture,
-                                tip: "Project UVs",
-                                active: false,
-                                action: ToolbarAction::ProjectUvs,
+                                icon: icons::ToolIcon::AxisY,
+                                tip: "Mirror Y",
+                                active: scene.pixel_symmetry.y,
+                                action: ToolbarAction::TogglePixelSymY,
                             },
                         ];
-                        if let Some(action) = icons::icon_group(ui, "mesh_edit", "EDIT", &edit) {
+                        if let Some(action) = icons::icon_group(ui, "pixel_sym", "SYM", &sym) {
                             fire_toolbar_action(
                                 ui.ctx(),
                                 action,
@@ -452,169 +160,37 @@ pub fn show_toolbar(
                                 free_view,
                             );
                         }
-                        if scene.lowpoly_paint_mode {
-                            ui.label(
-                                RichText::new(format!("R: {:.0}", scene.lowpoly_brush_radius))
-                                    .monospace()
-                                    .size(10.0)
-                                    .color(tokens::ON_SURFACE_VARIANT),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut scene.lowpoly_brush_radius, 2.0..=40.0)
-                                    .show_value(false),
-                            );
-                        }
                         ui.separator();
-                        if ui
-                            .selectable_label(scene.sculpt_mode, "Sculpt")
-                            .on_hover_text(
-                                "Toggle organic sculpting brush (Smooth/Inflate/Grab/Crease)",
-                            )
-                            .clicked()
-                        {
-                            scene.sculpt_mode = !scene.sculpt_mode;
-                            if scene.sculpt_mode {
-                                scene.lowpoly_paint_mode = false;
-                                *interaction_tool = ViewportInteractionTool::Edit;
-                                *free_view = false;
-                            } else {
-                                *interaction_tool = ViewportInteractionTool::Select;
-                            }
-                        }
-                        if scene.sculpt_mode {
-                            for brush in tessel_core::SculptBrushKind::ALL {
-                                if ui
-                                    .selectable_label(scene.sculpt_brush == brush, brush.label())
-                                    .clicked()
-                                {
-                                    scene.sculpt_brush = brush;
-                                }
-                            }
-                            ui.label(
-                                RichText::new(format!("R:{:.2}", scene.sculpt_radius))
-                                    .monospace()
-                                    .size(10.0)
-                                    .color(tokens::ON_SURFACE_VARIANT),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut scene.sculpt_radius, 0.05..=2.0)
-                                    .show_value(false),
-                            );
-                            ui.label(
-                                RichText::new(format!("S:{:.2}", scene.sculpt_strength))
-                                    .monospace()
-                                    .size(10.0)
-                                    .color(tokens::ON_SURFACE_VARIANT),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut scene.sculpt_strength, 0.05..=1.0)
-                                    .show_value(false),
-                            );
-                            ui.label(
-                                RichText::new("FALLOFF")
-                                    .size(9.5)
-                                    .color(tokens::ON_SURFACE_VARIANT),
-                            );
-                            for curve in tessel_core::SculptFalloff::ALL {
-                                if ui
-                                    .selectable_label(scene.sculpt_falloff == curve, curve.label())
-                                    .clicked()
-                                {
-                                    scene.sculpt_falloff = curve;
-                                }
-                            }
-                            if ui
-                                .selectable_label(scene.lowpoly_mirror_x, "Sym X")
-                                .on_hover_text("Toggle X-mirror symmetry during sculpting")
-                                .clicked()
+                        if scene.active_pixel_node().is_some() {
+                            let convert = [IconItem {
+                                icon: icons::ToolIcon::ToVoxel,
+                                tip: "To Voxel",
+                                active: false,
+                                action: ToolbarAction::ConvertToVoxel,
+                            }];
+                            if let Some(action) =
+                                icons::icon_group(ui, "pixel_convert", "CONVERT", &convert)
                             {
-                                scene.lowpoly_mirror_x = !scene.lowpoly_mirror_x;
-                            }
-                        }
-                        if ui
-                            .button("TD")
-                            .on_hover_text("Normalize UV Texel Density")
-                            .clicked()
-                        {
-                            if let Some(node_id) = scene.active_lowpoly_node() {
-                                super::exec_history(
+                                fire_toolbar_action(
                                     ui.ctx(),
-                                    history,
+                                    action,
                                     scene,
-                                    Command::NormalizeMeshTexelDensity {
-                                        node_id,
-                                        texture_size: tessel_core::DEFAULT_MESH_TEX_SIZE,
-                                        target_px_per_unit: None,
-                                        padding_uv: 0.01,
-                                    },
+                                    history,
+                                    interaction_tool,
+                                    free_view,
                                 );
                             }
                         }
                     }
-                }
-                AppMode::Character => {
-                    let mut rig = vec![
-                        IconItem {
-                            icon: icons::ToolIcon::BipedRig,
-                            tip: "Biped 7",
-                            active: false,
-                            action: ToolbarAction::ApplyBipedRig,
-                        },
-                        IconItem {
-                            icon: icons::ToolIcon::ModeCharacter,
-                            tip: "Humanoid 19",
-                            active: false,
-                            action: ToolbarAction::ApplyHumanoidRig,
-                        },
-                        IconItem {
-                            icon: icons::ToolIcon::NewProject,
-                            tip: "New Empty Rig",
-                            active: false,
-                            action: ToolbarAction::NewEmptyRig,
-                        },
-                        IconItem {
-                            icon: icons::ToolIcon::Import,
-                            tip: "Import Rig (.tesselrig.json / .glb)",
-                            active: false,
-                            action: ToolbarAction::ImportRig,
-                        },
-                    ];
-                    if scene.character_rig.is_some() {
-                        rig.push(IconItem {
-                            icon: icons::ToolIcon::Export,
-                            tip: "Export Rig (.tesselrig.json)",
-                            active: false,
-                            action: ToolbarAction::ExportRig,
-                        });
-                    }
-                    if let Some(action) = icons::icon_group(ui, "char_rig", "RIG", &rig) {
-                        rig_io.merge(fire_toolbar_action(
-                            ui.ctx(),
-                            action,
-                            scene,
-                            history,
-                            interaction_tool,
-                            free_view,
-                        ));
-                    }
-                    if scene.character_rig.is_some() && scene.active_lowpoly_node().is_some() {
-                        ui.separator();
-                        let weight_tools = [
-                            IconItem {
-                                icon: icons::ToolIcon::Brush,
-                                tip: "Weight Paint",
-                                active: scene.weight_paint_mode,
-                                action: ToolbarAction::ToggleWeightPaint,
-                            },
-                            IconItem {
-                                icon: icons::ToolIcon::Eraser,
-                                tip: "Clear Weights",
-                                active: false,
-                                action: ToolbarAction::ClearMeshWeights,
-                            },
-                        ];
+                    AppMode::Voxel => {
+                        let select_group = [IconItem {
+                            icon: icons::ToolIcon::Select,
+                            tip: "Select / Transform Object (no voxel edit)",
+                            active: *interaction_tool == ViewportInteractionTool::Select,
+                            action: ToolbarAction::SelectObject,
+                        }];
                         if let Some(action) =
-                            icons::icon_group(ui, "char_weights", "WEIGHT", &weight_tools)
+                            icons::icon_group(ui, "voxel_select", "OBJECT", &select_group)
                         {
                             fire_toolbar_action(
                                 ui.ctx(),
@@ -625,33 +201,488 @@ pub fn show_toolbar(
                                 free_view,
                             );
                         }
-                        if scene.weight_paint_mode {
-                            ui.label(
-                                RichText::new(format!("R: {:.2}m", scene.weight_brush_radius))
+                        ui.separator();
+                        let items: Vec<IconItem> = tessel_core::VoxelTool::ALL
+                            .iter()
+                            .map(|tool| {
+                                let (icon, tip) = icons::voxel_tool_icon(*tool);
+                                IconItem {
+                                    icon,
+                                    tip,
+                                    active: *interaction_tool == ViewportInteractionTool::Edit
+                                        && scene.voxel_tool == *tool,
+                                    action: ToolbarAction::VoxelTool(*tool),
+                                }
+                            })
+                            .collect();
+                        if let Some(action) = icons::icon_group(ui, "voxel_tools", "VOXEL", &items)
+                        {
+                            fire_toolbar_action(
+                                ui.ctx(),
+                                action,
+                                scene,
+                                history,
+                                interaction_tool,
+                                free_view,
+                            );
+                        }
+                        if scene.voxel_tool == tessel_core::VoxelTool::EllipsoidFill {
+                            ui.add(
+                                egui::DragValue::new(&mut scene.voxel_ellipsoid_radius)
+                                    .range(1..=8)
+                                    .prefix("R "),
+                            )
+                            .on_hover_text("Ellipsoid fill radius in voxels (1..=8)");
+                        }
+                        ui.separator();
+                        let mirror = [
+                            IconItem {
+                                icon: icons::ToolIcon::AxisX,
+                                tip: "Mirror X",
+                                active: scene.voxel_symmetry.x,
+                                action: ToolbarAction::ToggleVoxelSymX,
+                            },
+                            IconItem {
+                                icon: icons::ToolIcon::AxisY,
+                                tip: "Mirror Y",
+                                active: scene.voxel_symmetry.y,
+                                action: ToolbarAction::ToggleVoxelSymY,
+                            },
+                            IconItem {
+                                icon: icons::ToolIcon::AxisZ,
+                                tip: "Mirror Z",
+                                active: scene.voxel_symmetry.z,
+                                action: ToolbarAction::ToggleVoxelSymZ,
+                            },
+                        ];
+                        if let Some(action) =
+                            icons::icon_group(ui, "voxel_mirror", "MIRROR", &mirror)
+                        {
+                            fire_toolbar_action(
+                                ui.ctx(),
+                                action,
+                                scene,
+                                history,
+                                interaction_tool,
+                                free_view,
+                            );
+                        }
+                        ui.separator();
+                        if scene.active_voxel_node().is_some() {
+                            let convert = [IconItem {
+                                icon: icons::ToolIcon::ToMesh,
+                                tip: "To Mesh",
+                                active: false,
+                                action: ToolbarAction::ConvertToMesh,
+                            }];
+                            if let Some(action) =
+                                icons::icon_group(ui, "voxel_convert", "CONVERT", &convert)
+                            {
+                                fire_toolbar_action(
+                                    ui.ctx(),
+                                    action,
+                                    scene,
+                                    history,
+                                    interaction_tool,
+                                    free_view,
+                                );
+                            }
+                        }
+                    }
+                    AppMode::LowPoly => {
+                        let select_group = [IconItem {
+                            icon: icons::ToolIcon::Select,
+                            tip: "Select / Transform Object",
+                            active: *interaction_tool == ViewportInteractionTool::Select
+                                && !scene.lowpoly_paint_mode
+                                && !scene.sculpt_mode,
+                            action: ToolbarAction::SelectObject,
+                        }];
+                        if let Some(action) =
+                            icons::icon_group(ui, "lowpoly_select", "OBJECT", &select_group)
+                        {
+                            fire_toolbar_action(
+                                ui.ctx(),
+                                action,
+                                scene,
+                                history,
+                                interaction_tool,
+                                free_view,
+                            );
+                        }
+                        ui.separator();
+                        let shapes: Vec<IconItem> = tessel_core::PrimitiveKind::ALL
+                            .iter()
+                            .map(|kind| {
+                                let (icon, tip) = icons::primitive_icon(*kind);
+                                IconItem {
+                                    icon,
+                                    tip,
+                                    active: *interaction_tool
+                                        == ViewportInteractionTool::PlacePrimitive(*kind),
+                                    action: ToolbarAction::Primitive(*kind),
+                                }
+                            })
+                            .collect();
+                        if let Some(action) = icons::icon_group(ui, "prim_shapes", "PLACE", &shapes)
+                        {
+                            fire_toolbar_action(
+                                ui.ctx(),
+                                action,
+                                scene,
+                                history,
+                                interaction_tool,
+                                free_view,
+                            );
+                        }
+                        if icons::text_icon_button(
+                            ui,
+                            "Terrain",
+                            "Create Low-Poly Terrain (v4.1)",
+                            false,
+                        ) {
+                            fire_toolbar_action(
+                                ui.ctx(),
+                                ToolbarAction::CreateTerrain,
+                                scene,
+                                history,
+                                interaction_tool,
+                                free_view,
+                            );
+                        }
+                        ui.separator();
+                        if scene.active_lowpoly_node().is_some() {
+                            let mut paint: Vec<IconItem> = vec![
+                                IconItem {
+                                    icon: icons::ToolIcon::Brush,
+                                    tip: "Paint",
+                                    active: scene.lowpoly_paint_mode,
+                                    action: ToolbarAction::TogglePaint,
+                                },
+                                IconItem {
+                                    icon: icons::ToolIcon::Picture,
+                                    tip: "Load Tex",
+                                    active: false,
+                                    action: ToolbarAction::LoadTexture { normal: false },
+                                },
+                                IconItem {
+                                    icon: icons::ToolIcon::PictureWave,
+                                    tip: "Load Norm",
+                                    active: false,
+                                    action: ToolbarAction::LoadTexture { normal: true },
+                                },
+                            ];
+                            if scene.lowpoly_paint_mode {
+                                paint.push(IconItem {
+                                    icon: icons::ToolIcon::PaintBucket,
+                                    tip: "Fill Tex",
+                                    active: false,
+                                    action: ToolbarAction::FillTexture,
+                                });
+                                paint.push(IconItem {
+                                    icon: icons::ToolIcon::AxisX,
+                                    tip: "Mirror X",
+                                    active: scene.lowpoly_mirror_x,
+                                    action: ToolbarAction::ToggleMirrorX,
+                                });
+                            }
+                            if let Some(action) =
+                                icons::icon_group(ui, "mesh_paint", "PAINT", &paint)
+                            {
+                                fire_toolbar_action(
+                                    ui.ctx(),
+                                    action,
+                                    scene,
+                                    history,
+                                    interaction_tool,
+                                    free_view,
+                                );
+                            }
+                            ui.separator();
+                            let is_smooth = scene
+                                .active_lowpoly_node()
+                                .and_then(|id| scene.lowpoly_meshes.get(&id))
+                                .is_some_and(|m| m.smooth_shading);
+                            let edit = [
+                                IconItem {
+                                    icon: icons::ToolIcon::Extrude,
+                                    tip: "Extrude",
+                                    active: false,
+                                    action: ToolbarAction::Extrude,
+                                },
+                                IconItem {
+                                    icon: icons::ToolIcon::Inset,
+                                    tip: "Inset",
+                                    active: false,
+                                    action: ToolbarAction::Inset,
+                                },
+                                IconItem {
+                                    icon: icons::ToolIcon::Bevel,
+                                    tip: "Bevel",
+                                    active: false,
+                                    action: ToolbarAction::Bevel,
+                                },
+                                IconItem {
+                                    icon: icons::ToolIcon::Smooth,
+                                    tip: "Smooth",
+                                    active: false,
+                                    action: ToolbarAction::Smooth,
+                                },
+                                IconItem {
+                                    icon: icons::ToolIcon::Decimate,
+                                    tip: "Decimate",
+                                    active: false,
+                                    action: ToolbarAction::Decimate,
+                                },
+                                IconItem {
+                                    icon: icons::ToolIcon::ShadeSmooth,
+                                    tip: "Shade Smooth",
+                                    active: is_smooth,
+                                    action: ToolbarAction::ToggleShade,
+                                },
+                                IconItem {
+                                    icon: icons::ToolIcon::BoxFill,
+                                    tip: "Subdiv Face",
+                                    active: false,
+                                    action: ToolbarAction::SubdivideFace,
+                                },
+                                IconItem {
+                                    icon: icons::ToolIcon::AxisX,
+                                    tip: "Mirror Mesh X",
+                                    active: false,
+                                    action: ToolbarAction::MirrorMeshX,
+                                },
+                                IconItem {
+                                    icon: icons::ToolIcon::Reset,
+                                    tip: "Apply Xform",
+                                    active: false,
+                                    action: ToolbarAction::ApplyTransform,
+                                },
+                                IconItem {
+                                    icon: icons::ToolIcon::Picture,
+                                    tip: "Project UVs",
+                                    active: false,
+                                    action: ToolbarAction::ProjectUvs,
+                                },
+                            ];
+                            if let Some(action) = icons::icon_group(ui, "mesh_edit", "EDIT", &edit)
+                            {
+                                fire_toolbar_action(
+                                    ui.ctx(),
+                                    action,
+                                    scene,
+                                    history,
+                                    interaction_tool,
+                                    free_view,
+                                );
+                            }
+                            if scene.lowpoly_paint_mode {
+                                ui.label(
+                                    RichText::new(format!("R: {:.0}", scene.lowpoly_brush_radius))
+                                        .monospace()
+                                        .size(10.0)
+                                        .color(tokens::ON_SURFACE_VARIANT),
+                                );
+                                ui.add(
+                                    egui::Slider::new(&mut scene.lowpoly_brush_radius, 2.0..=40.0)
+                                        .show_value(false),
+                                );
+                            }
+                            ui.separator();
+                            if ui
+                                .selectable_label(scene.sculpt_mode, "Sculpt")
+                                .on_hover_text(
+                                    "Toggle organic sculpting brush (Smooth/Inflate/Grab/Crease)",
+                                )
+                                .clicked()
+                            {
+                                scene.sculpt_mode = !scene.sculpt_mode;
+                                if scene.sculpt_mode {
+                                    scene.lowpoly_paint_mode = false;
+                                    *interaction_tool = ViewportInteractionTool::Edit;
+                                    *free_view = false;
+                                } else {
+                                    *interaction_tool = ViewportInteractionTool::Select;
+                                }
+                            }
+                            if scene.sculpt_mode {
+                                for brush in tessel_core::SculptBrushKind::ALL {
+                                    if ui
+                                        .selectable_label(
+                                            scene.sculpt_brush == brush,
+                                            brush.label(),
+                                        )
+                                        .clicked()
+                                    {
+                                        scene.sculpt_brush = brush;
+                                    }
+                                }
+                                ui.label(
+                                    RichText::new(format!("R:{:.2}", scene.sculpt_radius))
+                                        .monospace()
+                                        .size(10.0)
+                                        .color(tokens::ON_SURFACE_VARIANT),
+                                );
+                                ui.add(
+                                    egui::Slider::new(&mut scene.sculpt_radius, 0.05..=2.0)
+                                        .show_value(false),
+                                );
+                                ui.label(
+                                    RichText::new(format!("S:{:.2}", scene.sculpt_strength))
+                                        .monospace()
+                                        .size(10.0)
+                                        .color(tokens::ON_SURFACE_VARIANT),
+                                );
+                                ui.add(
+                                    egui::Slider::new(&mut scene.sculpt_strength, 0.05..=1.0)
+                                        .show_value(false),
+                                );
+                                ui.label(
+                                    RichText::new("FALLOFF")
+                                        .size(9.5)
+                                        .color(tokens::ON_SURFACE_VARIANT),
+                                );
+                                for curve in tessel_core::SculptFalloff::ALL {
+                                    if ui
+                                        .selectable_label(
+                                            scene.sculpt_falloff == curve,
+                                            curve.label(),
+                                        )
+                                        .clicked()
+                                    {
+                                        scene.sculpt_falloff = curve;
+                                    }
+                                }
+                                if ui
+                                    .selectable_label(scene.lowpoly_mirror_x, "Sym X")
+                                    .on_hover_text("Toggle X-mirror symmetry during sculpting")
+                                    .clicked()
+                                {
+                                    scene.lowpoly_mirror_x = !scene.lowpoly_mirror_x;
+                                }
+                            }
+                            if ui
+                                .button("TD")
+                                .on_hover_text("Normalize UV Texel Density")
+                                .clicked()
+                            {
+                                if let Some(node_id) = scene.active_lowpoly_node() {
+                                    super::exec_history(
+                                        ui.ctx(),
+                                        history,
+                                        scene,
+                                        Command::NormalizeMeshTexelDensity {
+                                            node_id,
+                                            texture_size: tessel_core::DEFAULT_MESH_TEX_SIZE,
+                                            target_px_per_unit: None,
+                                            padding_uv: 0.01,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    AppMode::Character => {
+                        let mut rig = vec![
+                            IconItem {
+                                icon: icons::ToolIcon::BipedRig,
+                                tip: "Biped 7",
+                                active: false,
+                                action: ToolbarAction::ApplyBipedRig,
+                            },
+                            IconItem {
+                                icon: icons::ToolIcon::ModeCharacter,
+                                tip: "Humanoid 19",
+                                active: false,
+                                action: ToolbarAction::ApplyHumanoidRig,
+                            },
+                            IconItem {
+                                icon: icons::ToolIcon::NewProject,
+                                tip: "New Empty Rig",
+                                active: false,
+                                action: ToolbarAction::NewEmptyRig,
+                            },
+                            IconItem {
+                                icon: icons::ToolIcon::Import,
+                                tip: "Import Rig (.tesselrig.json / .glb)",
+                                active: false,
+                                action: ToolbarAction::ImportRig,
+                            },
+                        ];
+                        if scene.character_rig.is_some() {
+                            rig.push(IconItem {
+                                icon: icons::ToolIcon::Export,
+                                tip: "Export Rig (.tesselrig.json)",
+                                active: false,
+                                action: ToolbarAction::ExportRig,
+                            });
+                        }
+                        if let Some(action) = icons::icon_group(ui, "char_rig", "RIG", &rig) {
+                            rig_io.merge(fire_toolbar_action(
+                                ui.ctx(),
+                                action,
+                                scene,
+                                history,
+                                interaction_tool,
+                                free_view,
+                            ));
+                        }
+                        if scene.character_rig.is_some() && scene.active_lowpoly_node().is_some() {
+                            ui.separator();
+                            let weight_tools = [
+                                IconItem {
+                                    icon: icons::ToolIcon::Brush,
+                                    tip: "Weight Paint",
+                                    active: scene.weight_paint_mode,
+                                    action: ToolbarAction::ToggleWeightPaint,
+                                },
+                                IconItem {
+                                    icon: icons::ToolIcon::Eraser,
+                                    tip: "Clear Weights",
+                                    active: false,
+                                    action: ToolbarAction::ClearMeshWeights,
+                                },
+                            ];
+                            if let Some(action) =
+                                icons::icon_group(ui, "char_weights", "WEIGHT", &weight_tools)
+                            {
+                                fire_toolbar_action(
+                                    ui.ctx(),
+                                    action,
+                                    scene,
+                                    history,
+                                    interaction_tool,
+                                    free_view,
+                                );
+                            }
+                            if scene.weight_paint_mode {
+                                ui.label(
+                                    RichText::new(format!("R: {:.2}m", scene.weight_brush_radius))
+                                        .monospace()
+                                        .size(10.0)
+                                        .color(tokens::ON_SURFACE_VARIANT),
+                                );
+                                ui.add(
+                                    egui::Slider::new(&mut scene.weight_brush_radius, 0.05..=2.0)
+                                        .show_value(false),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "S: {:.0}%",
+                                        scene.weight_brush_strength * 100.0
+                                    ))
                                     .monospace()
                                     .size(10.0)
                                     .color(tokens::ON_SURFACE_VARIANT),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut scene.weight_brush_radius, 0.05..=2.0)
-                                    .show_value(false),
-                            );
-                            ui.label(
-                                RichText::new(format!(
-                                    "S: {:.0}%",
-                                    scene.weight_brush_strength * 100.0
-                                ))
-                                .monospace()
-                                .size(10.0)
-                                .color(tokens::ON_SURFACE_VARIANT),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut scene.weight_brush_strength, 0.05..=1.0)
-                                    .show_value(false),
-                            );
+                                );
+                                ui.add(
+                                    egui::Slider::new(&mut scene.weight_brush_strength, 0.05..=1.0)
+                                        .show_value(false),
+                                );
+                            }
                         }
                     }
-                }
+                });
             });
         });
     rig_io

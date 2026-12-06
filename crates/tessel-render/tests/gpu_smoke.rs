@@ -3355,3 +3355,154 @@ fn smoke_mf4c_near_mid_shadow_frustum_32_ref_rebuild_budget_and_config_isolation
         "unexpected wgpu validation error on MF4c O6/O7 budget smoke test: {validation_err:?}"
     );
 }
+
+#[test]
+fn smoke_mf5c_view_renderer_renders_poly_voxel_pixel_and_capsule_overlay() {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 128, 128);
+    let mut scene = SceneState::new();
+    let mut history = tessel_core::HistoryStack::new();
+    let c1 = PaletteIndex::new(2).unwrap();
+    let c2 = PaletteIndex::new(4).unwrap();
+
+    // Author all 3 modalities: Low-Poly + Voxel + Pixel Canvas.
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::CreatePrimitiveMesh {
+                name: "FloorPoly".into(),
+                kind: tessel_core::PrimitiveKind::Cube,
+                size: 1.4,
+                material: c1,
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::CreateVoxelVolume {
+                name: "WallVox".into(),
+            },
+        )
+        .unwrap();
+    let vox_id = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetVoxels {
+                node_id: vox_id,
+                edits: vec![tessel_core::VoxelEdit {
+                    coord: VoxelCoord::new(1, 0, 0),
+                    color: Some(c2),
+                }],
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::CreatePixelCanvas {
+                name: "SignPixel".into(),
+                width: 16,
+                height: 16,
+            },
+        )
+        .unwrap();
+    let pix_id = scene.active_pixel_node().unwrap();
+    let lid = scene.pixel_canvases[&pix_id].frames[0].layers[0].id;
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::DrawPixels {
+                node_id: pix_id,
+                frame: tessel_core::FrameIndex(0),
+                layer_id: lid,
+                edits: vec![
+                    tessel_core::PixelEdit {
+                        coord: tessel_core::PixelCoord::new(4, 4),
+                        color: Some(c1),
+                    },
+                    tessel_core::PixelEdit {
+                        coord: tessel_core::PixelCoord::new(5, 5),
+                        color: Some(c2),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+    // Even when active_mode is Pixel, activating View Renderer switches into 3D unified view
+    // rendering Poly + Voxel + Pixel together plus the Spawn Character Helper capsule overlay.
+    history
+        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::Pixel))
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetViewRenderer {
+                active: true,
+                helper: Some(tessel_core::ViewRendererHelper::SpawnCharacterHelper),
+            },
+        )
+        .unwrap();
+
+    viewport.set_walkthrough_capsule(Some(tessel_render::WalkthroughCapsuleOverlay {
+        feet_position: [0.0, 0.0, 1.5],
+        height: 1.75,
+        radius: 0.30,
+        yaw: 0.4,
+        grounded: true,
+        blocked_by_wall: false,
+    }));
+
+    viewport.sync_scene_with_draft(&device, &queue, &scene, None, None, false);
+
+    let mut cam = OrbitCamera::new();
+    cam.target = Vec3::new(0.0, 0.6, 0.0);
+    cam.distance = 4.5;
+    let cam_2d = PixelCamera2D::new();
+
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("tessel-smoke-mf5c-view-renderer"),
+    });
+    viewport.render_with_options(
+        &queue,
+        &mut enc,
+        &scene,
+        &cam,
+        &cam_2d,
+        1.0,
+        tessel_render::ViewportRenderOptions {
+            render_preview: true,
+            draft_mode: false,
+        },
+        scene.light_azimuth,
+        scene.light_elevation,
+    );
+    queue.submit(Some(enc.finish()));
+    let (w, h, rgba) = viewport
+        .capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+        .expect("View Renderer unified 3D readback must succeed");
+    assert_eq!((w, h), (128, 128));
+    assert_eq!(rgba.len(), 128 * 128 * 4);
+    // Ensure non-flat rendered image (Poly + Voxel + Pixel + capsule visible in 3D).
+    let first_px = &rgba[0..4];
+    assert!(
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px.as_slice() != first_px),
+        "View Renderer unified 3D render must contain visible scene content"
+    );
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on MF5c View Renderer smoke test: {validation_err:?}"
+    );
+}

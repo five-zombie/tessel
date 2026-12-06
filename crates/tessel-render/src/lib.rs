@@ -22,7 +22,7 @@ pub use error::RenderError;
 pub use image_encode::{
     compose_rgba_grid_2x2, encode_rgba_image, resize_rgba_image, ImageOutputFormat,
 };
-pub use overlay_pass::{PlacementGhost, GIZMO_AXIS_LEN};
+pub use overlay_pass::{PlacementGhost, WalkthroughCapsuleOverlay, GIZMO_AXIS_LEN};
 pub use pixel_pass::PixelCamera2D;
 pub use vertex::{
     CameraUniform, ClayUniform, GpuModelMatrix, InstanceRaw, StructuralVertex, StudioVertex3D,

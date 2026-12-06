@@ -188,6 +188,10 @@ pub fn scrub_x_to_time(x: f32, rect_left: f32, rect_width: f32, duration_secs: f
 }
 
 pub fn show_timeline(ctx: &egui::Context, scene: &mut SceneState, history: &mut HistoryStack) {
+    // View Renderer enforces a strict 100% read-only lock: hide editing timeline & freeze playback mutations.
+    if scene.is_view_renderer_locked() {
+        return;
+    }
     // Advance live character/rig animation in every 3D mode (not only Character mode)
     // so playback started via MCP or timeline stays animated in Low-Poly / Voxel views.
     if scene.active_mode != AppMode::Pixel {

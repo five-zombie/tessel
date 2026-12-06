@@ -74,6 +74,8 @@ pub(crate) fn pack_rgba_unorm8(rgba: [f32; 4]) -> [u8; 4] {
 pub const STRUCTURAL_FLAG_POLY: u32 = 0;
 /// Structural flag: Voxel volume geometry.
 pub const STRUCTURAL_FLAG_VOXEL: u32 = 1;
+/// Structural flag: 2D Pixel canvas signage rendered in 3D unified/View Renderer space.
+pub const STRUCTURAL_FLAG_PIXEL: u32 = 2;
 /// Structural flag bit 8: Transparent divider / glass geometry rendered structurally without refraction.
 pub const STRUCTURAL_FLAG_TRANSPARENT_DIVIDER: u32 = 1 << 8;
 
@@ -81,6 +83,8 @@ pub const STRUCTURAL_FLAG_TRANSPARENT_DIVIDER: u32 = 1 << 8;
 pub const CLAY_TINT_POLY: [u8; 4] = [216, 212, 206, 255];
 /// Default cool architectural plaster clay tint for voxel volumes (`#CCD4DA`).
 pub const CLAY_TINT_VOXEL: [u8; 4] = [204, 212, 218, 255];
+/// Default muted sage-slate clay tint for 2D Pixel canvases displayed in 3D studio / View Renderer.
+pub const CLAY_TINT_PIXEL: [u8; 4] = [194, 214, 208, 255];
 /// Default cool slate-cyan clay tint for glass / `TransparentDivider` geometry.
 pub const CLAY_TINT_TRANSPARENT: [u8; 4] = [168, 202, 218, 255];
 /// Default concrete-gray clay tint for `Occluder` structural walls/slabs.

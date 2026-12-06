@@ -43,6 +43,31 @@ const SECTIONS: &[ShortcutSection] = &[
         ],
     },
     ShortcutSection {
+        title: "View Renderer Walkthrough (Read-Only)",
+        entries: &[
+            ShortcutEntry {
+                keys: "WASD / Arrows",
+                action: "Move horizontally (Camera Walk Noclip & Spawn Character Helper)",
+            },
+            ShortcutEntry {
+                keys: "Q / E (Camera Walk Noclip)",
+                action: "Move vertically down / up through walls and interiors",
+            },
+            ShortcutEntry {
+                keys: "Space (Spawn Character Helper)",
+                action: "Jump with gravity & collision (1.75m human capsule, step <= 0.35m)",
+            },
+            ShortcutEntry {
+                keys: "Shift",
+                action: "Sprint faster while inspecting in View Renderer",
+            },
+            ShortcutEntry {
+                keys: "Esc",
+                action: "Exit View Renderer and return to authoring mode",
+            },
+        ],
+    },
+    ShortcutSection {
         title: "3D Gizmos, Gadgets & Authoring",
         entries: &[
             ShortcutEntry {

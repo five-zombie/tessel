@@ -1,8 +1,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use tessel_core::{Command, HistoryStack, SceneState};
-use tessel_io::WorkspaceEntry;
+use tessel_core::{
+    Command, GroupPath, GroupTypeFile, HistoryStack, RenderRefEntry, SceneState,
+    StudioRenderConfig, VirtualStudioExtraction, VirtualStudioOrigin, VirtualStudioStage,
+};
+use tessel_io::{BundleKind, WorkspaceEntry};
 use tessel_render::{OrbitCamera, PixelCamera2D};
 
 use crate::project_files::ProjectFileManager;
@@ -76,10 +79,14 @@ pub enum NewProjectKind {
     #[default]
     Voxel,
     LowPoly,
+    MidPoly,
+    TesselStudio,
 }
 
 impl NewProjectKind {
-    pub const ALL: [Self; 3] = [Self::Pixel, Self::Voxel, Self::LowPoly];
+    /// Standalone `.tessel` asset creation kinds (`MF5d`).
+    pub const TESSEL_ASSET_KINDS: [Self; 4] =
+        [Self::Pixel, Self::Voxel, Self::LowPoly, Self::MidPoly];
 
     pub fn from_app_mode(mode: tessel_core::AppMode) -> Option<Self> {
         match mode {
@@ -90,21 +97,45 @@ impl NewProjectKind {
         }
     }
 
+    pub fn from_poly_entry_tier(tier: GroupTypeFile) -> Self {
+        match tier {
+            GroupTypeFile::MidPoly | GroupTypeFile::MidHighPoly => Self::MidPoly,
+            _ => Self::LowPoly,
+        }
+    }
+
+    pub fn is_studio(self) -> bool {
+        matches!(self, Self::TesselStudio)
+    }
+
+    pub fn bundle_kind(self) -> BundleKind {
+        if self.is_studio() {
+            BundleKind::Studio
+        } else {
+            BundleKind::Asset
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Pixel => "Pixel",
             Self::Voxel => "Voxel",
             Self::LowPoly => "Low-Poly",
+            Self::MidPoly => "Mid-Poly",
+            Self::TesselStudio => "Tessel Studio",
         }
     }
 }
 
 pub fn infer_canvas_origin(scene: &SceneState) -> NewProjectKind {
+    if scene.active_mode == tessel_core::AppMode::LowPoly {
+        return NewProjectKind::from_poly_entry_tier(scene.single_asset_type_file());
+    }
     if let Some(kind) = NewProjectKind::from_app_mode(scene.active_mode) {
         return kind;
     }
     if !scene.lowpoly_meshes.is_empty() {
-        NewProjectKind::LowPoly
+        NewProjectKind::from_poly_entry_tier(scene.single_asset_type_file())
     } else if scene.active_voxel_node().is_some() {
         NewProjectKind::Voxel
     } else if scene.active_pixel_node().is_some() {
@@ -117,6 +148,7 @@ pub fn infer_canvas_origin(scene: &SceneState) -> NewProjectKind {
 pub fn create_project_scene(kind: NewProjectKind) -> Result<(SceneState, HistoryStack), String> {
     let mut scene = SceneState::new();
     let mut history = HistoryStack::new();
+    let root = GroupPath::single_asset_root();
     let cmd = match kind {
         NewProjectKind::Pixel => Command::Transaction(vec![
             Command::CreatePixelCanvas {
@@ -125,14 +157,27 @@ pub fn create_project_scene(kind: NewProjectKind) -> Result<(SceneState, History
                 height: 32,
             },
             Command::SetMode(tessel_core::AppMode::Pixel),
+            Command::UpsertRenderRef(RenderRefEntry::new(root, GroupTypeFile::Pixel)),
         ]),
         NewProjectKind::Voxel => Command::Transaction(vec![
             Command::CreateVoxelVolume {
                 name: "Voxel Volume".into(),
             },
             Command::SetMode(tessel_core::AppMode::Voxel),
+            Command::UpsertRenderRef(RenderRefEntry::new(root, GroupTypeFile::Voxel)),
         ]),
-        NewProjectKind::LowPoly => Command::SetMode(tessel_core::AppMode::LowPoly),
+        NewProjectKind::LowPoly => Command::Transaction(vec![
+            Command::SetMode(tessel_core::AppMode::LowPoly),
+            Command::UpsertRenderRef(RenderRefEntry::new(root, GroupTypeFile::LowPoly)),
+        ]),
+        NewProjectKind::MidPoly => Command::Transaction(vec![
+            Command::SetMode(tessel_core::AppMode::LowPoly),
+            Command::UpsertRenderRef(RenderRefEntry::new(root, GroupTypeFile::MidPoly)),
+        ]),
+        NewProjectKind::TesselStudio => Command::Transaction(vec![
+            Command::SetMode(tessel_core::AppMode::LowPoly),
+            Command::SetStudioRenderConfig(StudioRenderConfig::studio_default()),
+        ]),
     };
     history
         .execute(&mut scene, cmd)
@@ -155,6 +200,39 @@ pub fn create_character_project_scene() -> Result<(SceneState, HistoryStack), St
     Ok((scene, HistoryStack::new()))
 }
 
+/// Virtual Studio isolated editing metadata attached to a child [`TabSession`] (`MF5c`).
+#[derive(Debug, Clone)]
+pub struct VirtualStudioSession {
+    pub parent_tab_id: TabId,
+    pub origin: VirtualStudioOrigin,
+    pub stage: VirtualStudioStage,
+}
+
+/// Infers whether a scene / path corresponds to a standalone `.tessel` asset bundle
+/// or a modular `.tesselstudio` assembly.
+pub fn infer_bundle_kind(scene: &SceneState, path: Option<&Path>) -> BundleKind {
+    if let Some(ext) = path.and_then(|p| p.extension()).and_then(|e| e.to_str()) {
+        if ext.eq_ignore_ascii_case("tesselstudio") {
+            return BundleKind::Studio;
+        }
+    }
+    if scene
+        .render_refs
+        .keys()
+        .any(|gp| !gp.is_single_asset_root())
+    {
+        return BundleKind::Studio;
+    }
+    if scene.studio_render_config.structural_clay_only
+        && !scene
+            .render_refs
+            .contains_key(&GroupPath::single_asset_root())
+    {
+        return BundleKind::Studio;
+    }
+    BundleKind::Asset
+}
+
 /// Isolated per-tab editor document session (`W3b` multi-tab refactor).
 ///
 /// Each tab owns its own `SceneState`, `HistoryStack`, file path & dirty tracking (via
@@ -162,6 +240,8 @@ pub fn create_character_project_scene() -> Result<(SceneState, HistoryStack), St
 pub struct TabSession {
     pub tab_id: TabId,
     pub mcp_scope: TabMcpScope,
+    pub bundle_kind: BundleKind,
+    pub virtual_studio: Option<VirtualStudioSession>,
     pub scene: SceneState,
     pub history: HistoryStack,
     pub project_files: ProjectFileManager,
@@ -188,6 +268,7 @@ impl TabSession {
         file_path: Option<PathBuf>,
         recovery_path: PathBuf,
     ) -> Self {
+        let bundle_kind = infer_bundle_kind(&scene, file_path.as_deref());
         let mut project_files = ProjectFileManager::with_recovery_path(recovery_path);
         project_files.current_path = file_path;
         project_files.mark_baseline_revision(scene.revision);
@@ -197,6 +278,8 @@ impl TabSession {
         Self {
             tab_id,
             mcp_scope: TabMcpScope::from_workspace_opt(workspace_id),
+            bundle_kind,
+            virtual_studio: None,
             scene,
             history,
             project_files,
@@ -213,6 +296,15 @@ impl TabSession {
             character_origin,
             scene_generation: 0,
         }
+    }
+
+    pub fn is_virtual_studio(&self) -> bool {
+        self.virtual_studio.is_some()
+    }
+
+    /// Returns `true` when this tab is an assembly workspace for `.tesselstudio` (`MF5d`).
+    pub fn is_studio_workspace(&self) -> bool {
+        self.bundle_kind == BundleKind::Studio && !self.is_virtual_studio()
     }
 
     pub fn workspace_id(&self) -> Option<&str> {
@@ -232,14 +324,29 @@ impl TabSession {
     }
 
     pub fn finish_open(&mut self, path: PathBuf, loaded_revision: u64) {
+        let kind = infer_bundle_kind(&self.scene, Some(&path));
+        self.finish_open_bundle(path, kind, loaded_revision);
+    }
+
+    pub fn finish_open_bundle(&mut self, path: PathBuf, kind: BundleKind, loaded_revision: u64) {
+        self.bundle_kind = kind;
         self.project_files.finish_open(path, loaded_revision);
     }
 
     pub fn finish_save(&mut self, path: PathBuf, saved_revision: u64) {
+        let kind = infer_bundle_kind(&self.scene, Some(&path));
+        self.finish_save_bundle(path, kind, saved_revision);
+    }
+
+    pub fn finish_save_bundle(&mut self, path: PathBuf, kind: BundleKind, saved_revision: u64) {
+        self.bundle_kind = kind;
         self.project_files.finish_save(path, saved_revision);
     }
 
     pub fn title(&self) -> String {
+        if let Some(vs) = &self.virtual_studio {
+            return format!("VS: {} [{}]", vs.origin.group_label, vs.stage.short_label());
+        }
         self.project_files
             .current_path
             .as_deref()
@@ -276,6 +383,9 @@ impl TabSession {
     ) {
         self.scene = scene;
         self.history = history;
+        if !self.is_virtual_studio() {
+            self.bundle_kind = infer_bundle_kind(&self.scene, self.file_path());
+        }
         self.scene_generation = self.scene_generation.wrapping_add(1);
         self.clear_mcp_chunk_store();
         self.reset_view_state();
@@ -418,21 +528,70 @@ impl TabManager {
         Ok(tab_id)
     }
 
-    /// Opens a `.tessel` file in the GUI:
+    /// Opens an isolated Virtual Studio tab linked to `parent_tab_id`.
+    /// If a Virtual Studio tab for the same parent & group/nodes is already open, focuses it.
+    pub fn open_virtual_studio_tab(
+        &mut self,
+        parent_tab_id: TabId,
+        extraction: VirtualStudioExtraction,
+    ) -> Result<TabId, String> {
+        if let Some(idx) = self.tabs.iter().position(|t| {
+            t.virtual_studio.as_ref().is_some_and(|vs| {
+                vs.parent_tab_id == parent_tab_id
+                    && vs.origin.group_path == extraction.origin.group_path
+                    && vs.origin.source_node_ids == extraction.origin.source_node_ids
+            })
+        }) {
+            self.active_index = idx;
+            self.tabs[idx].scene.dirty_viewport = true;
+            return Ok(self.tabs[idx].tab_id);
+        }
+
+        if self.tabs.len() >= MAX_OPEN_TABS {
+            return Err(format!(
+                "Maximum of {MAX_OPEN_TABS} open tabs reached. Close an existing tab first."
+            ));
+        }
+        let tab_id = self.alloc_id();
+        let rec_path = self.tab_recovery_path(tab_id);
+        let mut session = TabSession::new(
+            tab_id,
+            None,
+            extraction.isolated_scene,
+            HistoryStack::new(),
+            None,
+            rec_path,
+        );
+        session.mcp_scope = TabMcpScope::DetachedLocal;
+        session.bundle_kind = BundleKind::Asset;
+        session.virtual_studio = Some(VirtualStudioSession {
+            parent_tab_id,
+            origin: extraction.origin,
+            stage: VirtualStudioStage::Modeling,
+        });
+        session.scene.dirty_viewport = true;
+        self.tabs.push(session);
+        self.active_index = self.tabs.len() - 1;
+        Ok(tab_id)
+    }
+
+    /// Opens a modular v3 `.tessel` / `.tesselstudio` bundle (or project) in the GUI:
     /// - If already open (matching canonical path and scope): focuses it; reloads from disk ONLY if
     ///   it has no unsaved edits (`F-01`) so unsaved work is never clobbered.
-    /// - Reuses the active tab if it is a clean, empty untitled tab with matching scope.
-    /// - Otherwise opens the file in a brand-new tab (VS Code style).
-    pub fn open_file_in_tab(
+    /// - Reuses the active tab if it is a clean, empty untitled non-Virtual-Studio tab with matching scope.
+    /// - Otherwise opens the bundle in a brand-new tab (VS Code style).
+    pub fn open_bundle_in_tab(
         &mut self,
         workspace_id: Option<String>,
         path: PathBuf,
+        kind: BundleKind,
         scene: SceneState,
     ) -> Result<TabId, String> {
         let canon_path = std::fs::canonicalize(&path).unwrap_or(path);
         let desired_scope = TabMcpScope::from_workspace_opt(workspace_id.clone());
         if let Some(idx) = self.tabs.iter().position(|t| {
-            t.mcp_scope == desired_scope
+            !t.is_virtual_studio()
+                && t.mcp_scope == desired_scope
                 && t.file_path()
                     .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
                     .as_deref()
@@ -441,7 +600,7 @@ impl TabManager {
             if !self.tabs[idx].is_dirty() {
                 let rev = scene.revision;
                 self.tabs[idx].replace_scene(scene, HistoryStack::new(), false);
-                self.tabs[idx].finish_open(canon_path, rev);
+                self.tabs[idx].finish_open_bundle(canon_path, kind, rev);
             } else {
                 self.tabs[idx].scene.dirty_viewport = true;
             }
@@ -451,7 +610,8 @@ impl TabManager {
 
         let reuse_active = {
             let active = self.active();
-            active.mcp_scope == desired_scope
+            !active.is_virtual_studio()
+                && active.mcp_scope == desired_scope
                 && active.project_files.current_path.is_none()
                 && !active.is_dirty()
                 && !active.scene.has_authored_content()
@@ -461,7 +621,7 @@ impl TabManager {
             let rev = scene.revision;
             let active = self.active_mut();
             active.replace_scene(scene, HistoryStack::new(), false);
-            active.finish_open(canon_path, rev);
+            active.finish_open_bundle(canon_path, kind, rev);
             return Ok(active.tab_id);
         }
 
@@ -473,9 +633,20 @@ impl TabManager {
             Some(canon_path.clone()),
         )?;
         if let Some(tab) = self.by_id_mut(tab_id) {
-            tab.finish_open(canon_path, rev);
+            tab.finish_open_bundle(canon_path, kind, rev);
         }
         Ok(tab_id)
+    }
+
+    #[cfg(test)]
+    pub fn open_file_in_tab(
+        &mut self,
+        workspace_id: Option<String>,
+        path: PathBuf,
+        scene: SceneState,
+    ) -> Result<TabId, String> {
+        let kind = infer_bundle_kind(&scene, Some(&path));
+        self.open_bundle_in_tab(workspace_id, path, kind, scene)
     }
 
     /// Workspace-scoped GUI load (`workspace_load_to_gui`):
@@ -777,5 +948,78 @@ mod tests {
         assert!(mgr.by_id(opened_id).unwrap().is_dirty());
 
         let _ = std::fs::remove_file(&tmp_file);
+    }
+
+    #[test]
+    fn virtual_studio_tab_opens_deduplicates_and_formats_title() {
+        let mut mgr = make_manager();
+        let parent_id = mgr.active_id();
+        let tab = mgr.active_mut();
+        tab.history
+            .execute(
+                &mut tab.scene,
+                Command::CreatePrimitiveMesh {
+                    name: "Tower".into(),
+                    kind: tessel_core::PrimitiveKind::Cube,
+                    size: 1.0,
+                    material: tessel_core::PaletteIndex::DEFAULT_ACTIVE,
+                },
+            )
+            .unwrap();
+        let nid = tab.scene.selected_node.unwrap();
+        let gp = tessel_core::GroupPath::studio_group("tower").unwrap();
+        let mut entry =
+            tessel_core::RenderRefEntry::new(gp.clone(), tessel_core::GroupTypeFile::LowPoly);
+        entry.member_node_ids.insert(nid);
+        tab.history
+            .execute(&mut tab.scene, Command::UpsertRenderRef(entry))
+            .unwrap();
+
+        let ext1 = tessel_core::extract_virtual_studio_group(&tab.scene, Some(&gp), None).unwrap();
+        let vs_id = mgr.open_virtual_studio_tab(parent_id, ext1).unwrap();
+        assert_eq!(mgr.len(), 2);
+        assert_eq!(mgr.active_id(), vs_id);
+        assert!(mgr.active().is_virtual_studio());
+        assert_eq!(mgr.active().mcp_scope, TabMcpScope::DetachedLocal);
+        assert_eq!(mgr.active().title(), "VS: tower [Modeling]");
+
+        // Opening the same group again focuses the existing Virtual Studio tab instead of duplicating.
+        let parent_scene = mgr.by_id(parent_id).unwrap().scene.clone();
+        let ext2 =
+            tessel_core::extract_virtual_studio_group(&parent_scene, Some(&gp), None).unwrap();
+        let vs_id_2 = mgr.open_virtual_studio_tab(parent_id, ext2).unwrap();
+        assert_eq!(vs_id_2, vs_id);
+        assert_eq!(mgr.len(), 2);
+    }
+
+    #[test]
+    fn mf5d_new_project_kinds_separate_tessel_poly_tiers_and_tessel_studio() {
+        let (lp_scene, _) = create_project_scene(NewProjectKind::LowPoly).unwrap();
+        assert_eq!(lp_scene.single_asset_type_file(), GroupTypeFile::LowPoly);
+        assert_eq!(infer_bundle_kind(&lp_scene, None), BundleKind::Asset);
+        assert!(!lp_scene.studio_render_config.structural_clay_only);
+
+        let (mp_scene, _) = create_project_scene(NewProjectKind::MidPoly).unwrap();
+        assert_eq!(mp_scene.single_asset_type_file(), GroupTypeFile::MidPoly);
+        assert_eq!(infer_bundle_kind(&mp_scene, None), BundleKind::Asset);
+        assert!(!mp_scene.studio_render_config.structural_clay_only);
+
+        let (studio_scene, _) = create_project_scene(NewProjectKind::TesselStudio).unwrap();
+        assert!(studio_scene.studio_render_config.structural_clay_only);
+        assert!(studio_scene.studio_render_config.fog_enabled);
+        assert_eq!(infer_bundle_kind(&studio_scene, None), BundleKind::Studio);
+
+        let mut mgr = make_manager();
+        let studio_tab_id = mgr
+            .open_new_tab(None, studio_scene, HistoryStack::new(), None)
+            .unwrap();
+        assert_eq!(mgr.active_id(), studio_tab_id);
+        assert!(mgr.active().is_studio_workspace());
+
+        let asset_tab_id = mgr
+            .open_new_tab(None, mp_scene, HistoryStack::new(), None)
+            .unwrap();
+        assert_eq!(mgr.active_id(), asset_tab_id);
+        assert!(!mgr.active().is_studio_workspace());
     }
 }

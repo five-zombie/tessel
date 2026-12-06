@@ -147,6 +147,7 @@ pub fn is_transform_gizmo_enabled(
     show_viewport_gizmo: bool,
 ) -> bool {
     show_viewport_gizmo
+        && !scene.is_view_renderer_locked()
         && scene.active_mode != AppMode::Pixel
         && !free_view
         && !render_preview
@@ -256,7 +257,10 @@ pub fn show_viewport(
             egui::Color32::WHITE,
         );
 
-        if scene.active_mode != AppMode::LowPoly
+        let view_locked = scene.is_view_renderer_locked();
+        let is_pixel_2d = scene.active_mode == AppMode::Pixel && !view_locked;
+
+        if (scene.active_mode != AppMode::LowPoly || view_locked)
             && matches!(
                 *interaction_tool,
                 ViewportInteractionTool::PlacePrimitive(_)
@@ -265,7 +269,7 @@ pub fn show_viewport(
             *interaction_tool = ViewportInteractionTool::Select;
         }
 
-        if scene.active_mode == AppMode::Pixel {
+        if is_pixel_2d {
             *pan_view = false;
             *pan_axis_lock = PanAxisLock::Free;
             *walk_view = false;
@@ -280,6 +284,27 @@ pub fn show_viewport(
                 history,
                 camera_2d,
                 pixel_drag_start,
+            );
+        } else if view_locked {
+            // View Renderer: 100% read-only lock — allow ONLY 3D orbit/look/zoom camera navigation.
+            *pan_view = false;
+            *pan_axis_lock = PanAxisLock::Free;
+            *walk_view = false;
+            cancel_scene_gadget_drag(scene, showcase_camera, scene_gadget_drag);
+            cancel_gizmo_drag(scene, gizmo_drag);
+            active_gizmo_axis = None;
+            let scene_bounds = cached_scene_world_bounds(ui.ctx(), scene, false);
+            let pan_bounds = PanBounds::from_scene_bounds(scene_bounds);
+            handle_3d_viewport_input(
+                ui,
+                &response,
+                camera_3d,
+                camera_3d_target,
+                rect.height(),
+                pan_bounds,
+                PanAxisLock::Free,
+                true,
+                false,
             );
         } else {
             if !*free_view {
@@ -804,7 +829,7 @@ pub fn show_viewport(
             );
         }
 
-        if scene.active_mode != AppMode::Pixel && !*render_preview {
+        if !is_pixel_2d && !*render_preview && !view_locked {
             let selected_bounds = scene.selected_node.and_then(|id| {
                 if gizmo_drag.is_some() {
                     return selected_node_world_bounds(scene, id);
@@ -889,7 +914,7 @@ pub fn show_viewport(
             render_preview,
             gadget_visibility,
         );
-        if scene.active_mode != AppMode::Pixel {
+        if !is_pixel_2d && !view_locked {
             show_camera_helper_dock(
                 ui,
                 rect,
@@ -902,7 +927,7 @@ pub fn show_viewport(
                 show_rotate_ui,
             );
         }
-        if scene.active_mode != AppMode::Pixel && !*render_preview {
+        if !is_pixel_2d && !*render_preview && !view_locked {
             draw_camera_compass(ui, rect, camera_3d);
         }
     });
@@ -1700,7 +1725,8 @@ fn show_viewport_hud(
     render_preview: &mut bool,
     gadget_visibility: &mut ViewportGadgetVisibility,
 ) {
-    let mode = scene.active_mode;
+    let view_locked = scene.is_view_renderer_locked();
+    let is_pixel_2d = scene.active_mode == AppMode::Pixel && !view_locked;
     let hud_pos = rect.right_top() + egui::vec2(-10.0, 10.0);
     let max_hud_width = (rect.width() - 28.0).max(180.0);
     egui::Area::new(egui::Id::new("tessel_viewport_hud"))
@@ -1718,12 +1744,11 @@ fn show_viewport_hud(
                     ui.set_max_width(max_hud_width);
                     ui.horizontal_wrapped(|ui| {
                         if icons::hud_icon_button(ui, ToolIcon::ZoomOut, "Zoom Out", false) {
-                            match mode {
-                                AppMode::Pixel => camera_2d.zoom_step(0.8),
-                                _ => {
-                                    *camera_3d_target = None;
-                                    camera_3d.zoom_step(1.2);
-                                }
+                            if is_pixel_2d {
+                                camera_2d.zoom_step(0.8);
+                            } else {
+                                *camera_3d_target = None;
+                                camera_3d.zoom_step(1.2);
                             }
                         }
                         if icons::hud_icon_button(
@@ -1732,198 +1757,199 @@ fn show_viewport_hud(
                             "Focus Selected / Scene (F) — Shift+click or Shift+F to Reset",
                             false,
                         ) {
-                            match mode {
-                                AppMode::Pixel => camera_2d
-                                    .fit_active_canvas([rect.width(), rect.height()], scene),
-                                _ => {
-                                    if ui.input(|i| i.modifiers.shift) {
-                                        *camera_3d_target = Some(OrbitCamera::new());
-                                    } else {
-                                        let mut goal = *camera_3d;
-                                        focus_camera_on_selection_or_scene(scene, &mut goal);
-                                        *camera_3d_target = Some(goal);
-                                    }
-                                }
+                            if is_pixel_2d {
+                                camera_2d.fit_active_canvas([rect.width(), rect.height()], scene);
+                            } else if ui.input(|i| i.modifiers.shift) {
+                                *camera_3d_target = Some(OrbitCamera::new());
+                            } else {
+                                let mut goal = *camera_3d;
+                                focus_camera_on_selection_or_scene(scene, &mut goal);
+                                *camera_3d_target = Some(goal);
                             }
                         }
                         if icons::hud_icon_button(ui, ToolIcon::ZoomIn, "Zoom In", false) {
-                            match mode {
-                                AppMode::Pixel => camera_2d.zoom_step(1.25),
-                                _ => {
-                                    *camera_3d_target = None;
-                                    camera_3d.zoom_step(0.82);
-                                }
+                            if is_pixel_2d {
+                                camera_2d.zoom_step(1.25);
+                            } else {
+                                *camera_3d_target = None;
+                                camera_3d.zoom_step(0.82);
                             }
                         }
 
-                        ui.separator();
-                        let bg_btn = ui.menu_button(
-                            egui::RichText::new("BG")
-                                .strong()
-                                .size(10.5)
-                                .color(tokens::ON_SURFACE),
-                            |ui| {
-                                ui.set_min_width(240.0);
-                                ui.label(
-                                    egui::RichText::new("Viewport Background")
-                                        .strong()
-                                        .size(11.5)
-                                        .color(tokens::ON_SURFACE),
-                                );
-                                ui.add_space(4.0);
-                                super::show_background_controls(
-                                    ui,
-                                    scene,
-                                    history,
-                                    "viewport_hud_bg_debounce",
-                                );
-                            },
-                        );
-                        let bg_tip = if mode == AppMode::Pixel {
-                            "Viewport Background (Solid / Gradient / Checkerboard)"
-                        } else {
-                            "Viewport Background (Solid / Gradient / Checkerboard / Sky)"
-                        };
-                        bg_btn.response.on_hover_text(bg_tip);
-
-                        if mode != AppMode::Pixel {
+                        if !view_locked {
                             ui.separator();
-                            if icons::hud_icon_button(
-                                ui,
-                                ToolIcon::Select,
-                                "Move Gizmo: select objects & drag X/Y/Z arrows to translate",
-                                is_transform_gizmo_enabled(
-                                    scene,
-                                    *interaction_tool,
-                                    *free_view,
-                                    *render_preview,
-                                    *show_viewport_gizmo,
-                                ) && *gizmo_mode == TransformGizmoMode::Move,
-                            ) {
-                                activate_transform_gizmo(
-                                    scene,
-                                    show_viewport_gizmo,
-                                    free_view,
-                                    render_preview,
-                                    interaction_tool,
-                                );
-                                *gizmo_mode = TransformGizmoMode::Move;
-                            }
-                            if icons::hud_icon_button(
-                                ui,
-                                ToolIcon::RotateButton,
-                                "Rotate Gizmo: drag floating disc (Free / X / Y / Z, Shift snap 15°)",
-                                is_transform_gizmo_enabled(
-                                    scene,
-                                    *interaction_tool,
-                                    *free_view,
-                                    *render_preview,
-                                    *show_viewport_gizmo,
-                                ) && *gizmo_mode == TransformGizmoMode::Rotate,
-                            ) {
-                                activate_transform_gizmo(
-                                    scene,
-                                    show_viewport_gizmo,
-                                    free_view,
-                                    render_preview,
-                                    interaction_tool,
-                                );
-                                *gizmo_mode = TransformGizmoMode::Rotate;
-                            }
-                            if icons::hud_icon_button(
-                                ui,
-                                ToolIcon::ScaleButton,
-                                "Scale Gizmo: drag X/Y/Z handles to resize object (Shift for uniform)",
-                                is_transform_gizmo_enabled(
-                                    scene,
-                                    *interaction_tool,
-                                    *free_view,
-                                    *render_preview,
-                                    *show_viewport_gizmo,
-                                ) && *gizmo_mode == TransformGizmoMode::Scale,
-                            ) {
-                                activate_transform_gizmo(
-                                    scene,
-                                    show_viewport_gizmo,
-                                    free_view,
-                                    render_preview,
-                                    interaction_tool,
-                                );
-                                *gizmo_mode = TransformGizmoMode::Scale;
-                            }
-                            if let ViewportInteractionTool::PlacePrimitive(kind) =
-                                *interaction_tool
-                            {
-                                if ui
-                                    .button(
-                                        egui::RichText::new(format!(
-                                            "Placing {} (Esc)",
-                                            kind.label()
-                                        ))
-                                        .size(10.5)
-                                        .color(tokens::PRIMARY),
-                                    )
-                                    .on_hover_text(
-                                        "Click viewport to place (Shift+click to repeat, Esc to cancel)",
-                                    )
-                                    .clicked()
-                                {
-                                    *interaction_tool = ViewportInteractionTool::Select;
+                            let bg_btn = ui.menu_button(
+                                egui::RichText::new("BG")
+                                    .strong()
+                                    .size(10.5)
+                                    .color(tokens::ON_SURFACE),
+                                |ui| {
+                                    ui.set_min_width(240.0);
+                                    ui.label(
+                                        egui::RichText::new("Viewport Background")
+                                            .strong()
+                                            .size(11.5)
+                                            .color(tokens::ON_SURFACE),
+                                    );
+                                    ui.add_space(4.0);
+                                    super::show_background_controls(
+                                        ui,
+                                        scene,
+                                        history,
+                                        "viewport_hud_bg_debounce",
+                                    );
+                                },
+                            );
+                            let bg_tip = if is_pixel_2d {
+                                "Viewport Background (Solid / Gradient / Checkerboard)"
+                            } else {
+                                "Viewport Background (Solid / Gradient / Checkerboard / Sky)"
+                            };
+                            bg_btn.response.on_hover_text(bg_tip);
+                        }
+
+                        if !is_pixel_2d {
+                            if !view_locked {
+                                ui.separator();
+                                if icons::hud_icon_button(
+                                    ui,
+                                    ToolIcon::Select,
+                                    "Move Gizmo: select objects & drag X/Y/Z arrows to translate",
+                                    is_transform_gizmo_enabled(
+                                        scene,
+                                        *interaction_tool,
+                                        *free_view,
+                                        *render_preview,
+                                        *show_viewport_gizmo,
+                                    ) && *gizmo_mode == TransformGizmoMode::Move,
+                                ) {
+                                    activate_transform_gizmo(
+                                        scene,
+                                        show_viewport_gizmo,
+                                        free_view,
+                                        render_preview,
+                                        interaction_tool,
+                                    );
+                                    *gizmo_mode = TransformGizmoMode::Move;
                                 }
-                            }
-                            if icons::hud_icon_button(
-                                ui,
-                                ToolIcon::Hand,
-                                "Handfree Orbit Mode: drag LMB to orbit camera (objects locked)",
-                                *free_view && !*pan_view && !*walk_view,
-                            ) {
-                                *free_view = true;
-                                *pan_view = false;
-                                *walk_view = false;
-                                *interaction_tool = ViewportInteractionTool::Select;
-                                scene.lowpoly_paint_mode = false;
-                                scene.sculpt_mode = false;
-                                scene.weight_paint_mode = false;
-                            }
-                            if icons::hud_icon_button(
-                                ui,
-                                ToolIcon::Pan,
-                                "Pan View Mode: drag LMB to pan camera (MMB or Shift+RMB anytime)",
-                                *free_view && *pan_view && !*walk_view,
-                            ) {
-                                apply_camera_helper_mode(
-                                    scene,
-                                    interaction_tool,
-                                    free_view,
-                                    pan_view,
-                                    pan_axis_lock,
-                                    walk_view,
-                                    CameraHelperMode::FreePan,
-                                );
-                            }
-                            if icons::hud_icon_button(
-                                ui,
-                                ToolIcon::Walk,
-                                "Camera Walk Mode: WASD / Arrow keys to walk, Shift to sprint, Drag to look, Esc to exit",
-                                *walk_view,
-                            ) {
-                                *walk_view = !*walk_view;
-                                if *walk_view {
+                                if icons::hud_icon_button(
+                                    ui,
+                                    ToolIcon::RotateButton,
+                                    "Rotate Gizmo: drag floating disc (Free / X / Y / Z, Shift snap 15°)",
+                                    is_transform_gizmo_enabled(
+                                        scene,
+                                        *interaction_tool,
+                                        *free_view,
+                                        *render_preview,
+                                        *show_viewport_gizmo,
+                                    ) && *gizmo_mode == TransformGizmoMode::Rotate,
+                                ) {
+                                    activate_transform_gizmo(
+                                        scene,
+                                        show_viewport_gizmo,
+                                        free_view,
+                                        render_preview,
+                                        interaction_tool,
+                                    );
+                                    *gizmo_mode = TransformGizmoMode::Rotate;
+                                }
+                                if icons::hud_icon_button(
+                                    ui,
+                                    ToolIcon::ScaleButton,
+                                    "Scale Gizmo: drag X/Y/Z handles to resize object (Shift for uniform)",
+                                    is_transform_gizmo_enabled(
+                                        scene,
+                                        *interaction_tool,
+                                        *free_view,
+                                        *render_preview,
+                                        *show_viewport_gizmo,
+                                    ) && *gizmo_mode == TransformGizmoMode::Scale,
+                                ) {
+                                    activate_transform_gizmo(
+                                        scene,
+                                        show_viewport_gizmo,
+                                        free_view,
+                                        render_preview,
+                                        interaction_tool,
+                                    );
+                                    *gizmo_mode = TransformGizmoMode::Scale;
+                                }
+                                if let ViewportInteractionTool::PlacePrimitive(kind) =
+                                    *interaction_tool
+                                {
+                                    if ui
+                                        .button(
+                                            egui::RichText::new(format!(
+                                                "Placing {} (Esc)",
+                                                kind.label()
+                                            ))
+                                            .size(10.5)
+                                            .color(tokens::PRIMARY),
+                                        )
+                                        .on_hover_text(
+                                            "Click viewport to place (Shift+click to repeat, Esc to cancel)",
+                                        )
+                                        .clicked()
+                                    {
+                                        *interaction_tool = ViewportInteractionTool::Select;
+                                    }
+                                }
+                                if icons::hud_icon_button(
+                                    ui,
+                                    ToolIcon::Hand,
+                                    "Handfree Orbit Mode: drag LMB to orbit camera (objects locked)",
+                                    *free_view && !*pan_view && !*walk_view,
+                                ) {
                                     *free_view = true;
                                     *pan_view = false;
+                                    *walk_view = false;
                                     *interaction_tool = ViewportInteractionTool::Select;
                                     scene.lowpoly_paint_mode = false;
                                     scene.sculpt_mode = false;
                                     scene.weight_paint_mode = false;
                                 }
-                            }
-                            if icons::hud_icon_button(
-                                ui,
-                                ToolIcon::Preview,
-                                "Render Preview: hide grid, wireframe, gizmo, and compass",
-                                *render_preview,
-                            ) {
-                                *render_preview = !*render_preview;
+                                if icons::hud_icon_button(
+                                    ui,
+                                    ToolIcon::Pan,
+                                    "Pan View Mode: drag LMB to pan camera (MMB or Shift+RMB anytime)",
+                                    *free_view && *pan_view && !*walk_view,
+                                ) {
+                                    apply_camera_helper_mode(
+                                        scene,
+                                        interaction_tool,
+                                        free_view,
+                                        pan_view,
+                                        pan_axis_lock,
+                                        walk_view,
+                                        CameraHelperMode::FreePan,
+                                    );
+                                }
+                                if icons::hud_icon_button(
+                                    ui,
+                                    ToolIcon::Walk,
+                                    "Camera Walk Mode: WASD / Arrow keys to walk, Shift to sprint, Drag to look, Esc to exit",
+                                    *walk_view,
+                                ) {
+                                    *walk_view = !*walk_view;
+                                    if *walk_view {
+                                        *free_view = true;
+                                        *pan_view = false;
+                                        *interaction_tool = ViewportInteractionTool::Select;
+                                        scene.lowpoly_paint_mode = false;
+                                        scene.sculpt_mode = false;
+                                        scene.weight_paint_mode = false;
+                                    }
+                                }
+                                if icons::hud_icon_button(
+                                    ui,
+                                    ToolIcon::Preview,
+                                    "Render Preview: hide grid, wireframe, gizmo, and compass",
+                                    *render_preview,
+                                ) {
+                                    *render_preview = !*render_preview;
+                                }
+                            } else {
+                                ui.separator();
                             }
                             let presets = [
                                 (ToolIcon::ViewIso, "Iso view", CameraPreset::Iso),
@@ -1946,32 +1972,34 @@ fn show_viewport_hud(
                             ) {
                                 *camera_3d_target = Some(*showcase_camera);
                             }
-                            ui.separator();
-                            let cam_tip = if gadget_visibility.camera {
-                                "Hide Camera Gizmo"
-                            } else {
-                                "Show Camera Gizmo"
-                            };
-                            if icons::hud_icon_button(
-                                ui,
-                                ToolIcon::CameraGizmo,
-                                cam_tip,
-                                gadget_visibility.camera,
-                            ) {
-                                gadget_visibility.camera = !gadget_visibility.camera;
-                            }
-                            let sun_tip = if gadget_visibility.sun {
-                                "Hide Sun Gizmo"
-                            } else {
-                                "Show Sun Gizmo"
-                            };
-                            if icons::hud_icon_button(
-                                ui,
-                                ToolIcon::Sun,
-                                sun_tip,
-                                gadget_visibility.sun,
-                            ) {
-                                gadget_visibility.sun = !gadget_visibility.sun;
+                            if !view_locked {
+                                ui.separator();
+                                let cam_tip = if gadget_visibility.camera {
+                                    "Hide Camera Gizmo"
+                                } else {
+                                    "Show Camera Gizmo"
+                                };
+                                if icons::hud_icon_button(
+                                    ui,
+                                    ToolIcon::CameraGizmo,
+                                    cam_tip,
+                                    gadget_visibility.camera,
+                                ) {
+                                    gadget_visibility.camera = !gadget_visibility.camera;
+                                }
+                                let sun_tip = if gadget_visibility.sun {
+                                    "Hide Sun Gizmo"
+                                } else {
+                                    "Show Sun Gizmo"
+                                };
+                                if icons::hud_icon_button(
+                                    ui,
+                                    ToolIcon::Sun,
+                                    sun_tip,
+                                    gadget_visibility.sun,
+                                ) {
+                                    gadget_visibility.sun = !gadget_visibility.sun;
+                                }
                             }
                         }
                     });

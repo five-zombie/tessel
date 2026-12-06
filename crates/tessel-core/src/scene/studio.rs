@@ -45,6 +45,9 @@ impl GroupTypeFile {
         Self::MidHighPoly,
     ];
 
+    /// The 2 starting polygonal tiers exposed in the standalone Tessel `Poly ▾` dropdown (`MF5d`).
+    pub const POLY_ENTRY_TIERS: [Self; 2] = [Self::LowPoly, Self::MidPoly];
+
     /// Canonical kebab-case string written to `type_file` on disk.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -54,6 +57,18 @@ impl GroupTypeFile {
             Self::LowMidPoly => "low-mid-poly",
             Self::MidPoly => "mid-poly",
             Self::MidHighPoly => "mid-high-poly",
+        }
+    }
+
+    /// Human-readable display label for GUI menus and inspector badges (`MF5d`).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Pixel => "Pixel",
+            Self::Voxel => "Voxel",
+            Self::LowPoly => "Low-Poly",
+            Self::LowMidPoly => "Low-Mid-Poly",
+            Self::MidPoly => "Mid-Poly",
+            Self::MidHighPoly => "Mid-High-Poly",
         }
     }
 
@@ -99,6 +114,15 @@ impl GroupTypeFile {
         match self {
             Self::LowPoly => Some(Self::LowMidPoly),
             Self::MidPoly => Some(Self::MidHighPoly),
+            Self::Pixel | Self::Voxel | Self::LowMidPoly | Self::MidHighPoly => None,
+        }
+    }
+
+    /// Button label for the 1-click polygon tier upgrade in the standalone Tessel inspector (`MF5d`).
+    pub const fn upgrade_button_label(self) -> Option<&'static str> {
+        match self {
+            Self::LowPoly => Some("Upgrade to Low-Mid-Poly"),
+            Self::MidPoly => Some("Upgrade to Mid-High-Poly"),
             Self::Pixel | Self::Voxel | Self::LowMidPoly | Self::MidHighPoly => None,
         }
     }
@@ -638,15 +662,29 @@ mod tests {
         assert!(GroupTypeFile::parse("sculpt").is_err());
 
         assert_eq!(
+            GroupTypeFile::POLY_ENTRY_TIERS,
+            [GroupTypeFile::LowPoly, GroupTypeFile::MidPoly]
+        );
+        assert_eq!(
             GroupTypeFile::LowPoly.upgrade_target(),
             Some(GroupTypeFile::LowMidPoly)
+        );
+        assert_eq!(
+            GroupTypeFile::LowPoly.upgrade_button_label(),
+            Some("Upgrade to Low-Mid-Poly")
         );
         assert_eq!(
             GroupTypeFile::MidPoly.upgrade_target(),
             Some(GroupTypeFile::MidHighPoly)
         );
+        assert_eq!(
+            GroupTypeFile::MidPoly.upgrade_button_label(),
+            Some("Upgrade to Mid-High-Poly")
+        );
         assert_eq!(GroupTypeFile::LowMidPoly.upgrade_target(), None);
+        assert_eq!(GroupTypeFile::LowMidPoly.upgrade_button_label(), None);
         assert_eq!(GroupTypeFile::MidHighPoly.upgrade_target(), None);
+        assert_eq!(GroupTypeFile::MidHighPoly.upgrade_button_label(), None);
         assert_eq!(GroupTypeFile::Pixel.upgrade_target(), None);
         assert_eq!(GroupTypeFile::Voxel.upgrade_target(), None);
 

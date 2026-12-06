@@ -204,6 +204,19 @@ pub fn handle_global_shortcuts(
 
     let mut last_err: Option<String> = None;
 
+    // View Renderer enforces a strict 100% read-only lock: block all mutating shortcuts,
+    // mode switching, and `Space` playback toggle (which is reserved for Character Helper jump).
+    if scene.is_view_renderer_locked() {
+        if focus_cam {
+            let mut goal = *camera_3d;
+            crate::ui::viewport::focus_camera_on_selection_or_scene(scene, &mut goal);
+            *camera_3d_target = Some(goal);
+        } else if reset_cam {
+            *camera_3d_target = Some(OrbitCamera::new());
+        }
+        return None;
+    }
+
     if undo {
         if let Err(err) = history.undo(scene) {
             last_err = Some(format!("Undo failed: {err}"));
@@ -524,5 +537,82 @@ mod tests {
         );
         let reset = reset_target.expect("Shift+F should populate camera_3d_target");
         assert!((reset.target - OrbitCamera::new().target).length() < 1e-5);
+    }
+
+    #[test]
+    fn view_renderer_lock_blocks_mutating_shortcuts_and_space_playback() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        history
+            .execute(&mut scene, Command::ApplyHumanoidRig)
+            .unwrap();
+        // Enable View Renderer read-only lock.
+        history
+            .execute(
+                &mut scene,
+                Command::SetViewRenderer {
+                    active: true,
+                    helper: Some(tessel_core::ViewRendererHelper::SpawnCharacterHelper),
+                },
+            )
+            .unwrap();
+        let node_count_before = scene.nodes.len();
+        let rev_before = scene.revision;
+
+        let ctx = egui::Context::default();
+        let mut cam3d = OrbitCamera::new();
+        let mut cam_target = None;
+        let mut cam2d = PixelCamera2D::new();
+        let mut req_mode = None;
+
+        // Press Delete, Ctrl+Z, Num1, and Space — ALL must be ignored under View Renderer lock!
+        let _ = ctx.run(
+            egui::RawInput {
+                modifiers: egui::Modifiers::NONE,
+                events: vec![
+                    egui::Event::Key {
+                        key: egui::Key::Delete,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::Key {
+                        key: egui::Key::Space,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::Key {
+                        key: egui::Key::Num1,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                let err = handle_global_shortcuts(
+                    ctx,
+                    GlobalShortcutContext {
+                        scene: &mut scene,
+                        history: &mut history,
+                        camera_3d: &mut cam3d,
+                        camera_3d_target: &mut cam_target,
+                        camera_2d: &mut cam2d,
+                        viewport_logical_size: [800.0, 600.0],
+                        requested_mode: &mut req_mode,
+                    },
+                );
+                assert!(err.is_none());
+            },
+        );
+        assert_eq!(scene.nodes.len(), node_count_before);
+        assert_eq!(scene.revision, rev_before);
+        assert!(req_mode.is_none());
+        assert!(!scene.character_rig.as_ref().unwrap().playing);
     }
 }

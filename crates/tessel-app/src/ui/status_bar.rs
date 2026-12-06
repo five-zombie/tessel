@@ -1,5 +1,5 @@
 use egui::{Frame, Margin, RichText, Stroke};
-use tessel_core::{AppMode, HistoryStack, SceneState};
+use tessel_core::{AppMode, HistoryStack, SceneState, ViewRendererHelper};
 use tessel_render::{OrbitCamera, PixelCamera2D};
 
 use super::theme::tokens;
@@ -76,8 +76,22 @@ pub fn show_status_bar(
         .exact_height(24.0)
         .frame(frame)
         .show(ctx, |ui| {
+            let view_locked = scene.is_view_renderer_locked();
             ui.horizontal_centered(|ui| {
-                if scene.active_mode != AppMode::Pixel {
+                if view_locked {
+                    let badge = match scene.view_renderer.active_helper {
+                        ViewRendererHelper::CameraWalkNoclip => "VIEW RENDERER · NOCLIP",
+                        ViewRendererHelper::SpawnCharacterHelper => "VIEW RENDERER · CHARACTER",
+                    };
+                    ui.label(
+                        RichText::new(badge)
+                            .strong()
+                            .monospace()
+                            .size(10.5)
+                            .color(tokens::PRIMARY),
+                    );
+                    ui.separator();
+                } else if scene.active_mode != AppMode::Pixel {
                     let (badge, color) = if walk_view {
                         ("WALK", tokens::PRIMARY)
                     } else if free_view && pan_view {
@@ -91,15 +105,22 @@ pub fn show_status_bar(
                     ui.separator();
                 }
 
+                let hints = if view_locked {
+                    match scene.view_renderer.active_helper {
+                        ViewRendererHelper::CameraWalkNoclip => {
+                            "WASD / Arrows: Fly  |  Q / E: Down / Up  |  Shift: Sprint  |  Drag: Look  |  Esc: Exit View Renderer"
+                        }
+                        ViewRendererHelper::SpawnCharacterHelper => {
+                            "WASD / Arrows: Walk  |  Space: Jump  |  Shift: Sprint  |  Drag: Look  |  Esc: Exit View Renderer"
+                        }
+                    }
+                } else {
+                    status_bar_hints(scene.active_mode, free_view, pan_view, walk_view)
+                };
                 ui.label(
-                    RichText::new(status_bar_hints(
-                        scene.active_mode,
-                        free_view,
-                        pan_view,
-                        walk_view,
-                    ))
-                    .size(11.0)
-                    .color(tokens::ON_SURFACE_VARIANT),
+                    RichText::new(hints)
+                        .size(11.0)
+                        .color(tokens::ON_SURFACE_VARIANT),
                 );
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -114,33 +135,34 @@ pub fn show_status_bar(
                         ui.separator();
                     }
 
-                    let right_text = match scene.active_mode {
-                        AppMode::Pixel => {
-                            let zoom_label = if camera_2d.zoom < 1.0 {
-                                format!("{:.0}%", camera_2d.zoom * 100.0)
-                            } else {
-                                format!("{:.1}x", camera_2d.zoom)
-                            };
-                            format!(
-                                "Mode: Pixel  |  Zoom: {zoom_label}  |  Nodes: {}  |  Undo: {}",
-                                scene.nodes.len(),
-                                history.undo_len()
-                            )
-                        }
-                        _ => {
-                            let pos = camera_3d.position();
-                            let tris = compute_scene_triangle_count(scene);
-                            format!(
-                                "Mode: {}  |  Nodes: {}  |  Tris: {}  |  Undo: {}  |  Cam: ({:.1}, {:.1}, {:.1})",
-                                scene.active_mode.label(),
-                                scene.nodes.len(),
-                                tris,
-                                history.undo_len(),
-                                pos.x,
-                                pos.y,
-                                pos.z
-                            )
-                        }
+                    let right_text = if !view_locked && scene.active_mode == AppMode::Pixel {
+                        let zoom_label = if camera_2d.zoom < 1.0 {
+                            format!("{:.0}%", camera_2d.zoom * 100.0)
+                        } else {
+                            format!("{:.1}x", camera_2d.zoom)
+                        };
+                        format!(
+                            "Mode: Pixel  |  Zoom: {zoom_label}  |  Nodes: {}  |  Undo: {}",
+                            scene.nodes.len(),
+                            history.undo_len()
+                        )
+                    } else {
+                        let pos = camera_3d.position();
+                        let tris = compute_scene_triangle_count(scene);
+                        let mode_lbl = if view_locked {
+                            "View Renderer (Read-Only)"
+                        } else {
+                            scene.active_mode.label()
+                        };
+                        format!(
+                            "Mode: {mode_lbl}  |  Nodes: {}  |  Tris: {}  |  Undo: {}  |  Cam: ({:.1}, {:.1}, {:.1})",
+                            scene.nodes.len(),
+                            tris,
+                            history.undo_len(),
+                            pos.x,
+                            pos.y,
+                            pos.z
+                        )
                     };
                     ui.label(
                         RichText::new(right_text)

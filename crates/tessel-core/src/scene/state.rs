@@ -11,7 +11,9 @@ use crate::pixel::{PixelCanvas, PixelTool, Symmetry2D};
 use crate::voxel::{Symmetry3D, VoxelTool, VoxelVolume};
 
 use super::nano::{AppMode, NodeId, NodeKind, Transform};
-use super::studio::{GroupPath, RenderRefEntry, StudioRenderConfig, ViewRendererState};
+use super::studio::{
+    GroupPath, GroupTypeFile, RenderRefEntry, StudioRenderConfig, ViewRendererState,
+};
 use super::transform_cache::{compute_node_local_matrix, WorldMatrixTable};
 
 /// Maximum supported parent-child nesting depth for scene nodes.
@@ -1313,6 +1315,19 @@ impl SceneState {
     pub fn render_ref_for_node(&self, node_id: NodeId) -> Option<&RenderRefEntry> {
         let path = self.group_path_for_node(node_id)?;
         self.render_refs.get(path)
+    }
+
+    /// Resolves the active `type_file` for a standalone `.tessel` asset scene (`group-scene`),
+    /// falling back to `active_mode` when no `render_refs` entry has been registered yet (`MF5d`).
+    pub fn single_asset_type_file(&self) -> GroupTypeFile {
+        if let Some(entry) = self.render_refs.get(&GroupPath::single_asset_root()) {
+            return entry.type_file;
+        }
+        match self.active_mode {
+            AppMode::Pixel => GroupTypeFile::Pixel,
+            AppMode::Voxel => GroupTypeFile::Voxel,
+            AppMode::LowPoly | AppMode::Character => GroupTypeFile::LowPoly,
+        }
     }
 
     /// Recomputes and stores the accumulative `world_aabb` for `group_path` using cached world matrices.

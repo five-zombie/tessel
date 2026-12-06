@@ -293,6 +293,21 @@ impl OrbitCamera {
         self.target += (forward * forward_delta + right * right_delta) * scale;
     }
 
+    /// Free-cam 3D noclip walkthrough (`§5.1`): translates `self.target` in world meters along
+    /// camera-aligned horizontal `forward` / `right` and vertical world `+Y` (`Q`/`E`) without
+    /// collision clamping, allowing creators to fly through walls and inspect internal joints.
+    pub fn walk_noclip(&mut self, forward_m: f32, right_m: f32, up_m: f32) {
+        if !forward_m.is_finite() || !right_m.is_finite() || !up_m.is_finite() {
+            return;
+        }
+        let forward = Vec3::new(-self.yaw.sin(), 0.0, -self.yaw.cos()).normalize_or_zero();
+        let right = Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin()).normalize_or_zero();
+        let next = self.target + forward * forward_m + right * right_m + Vec3::Y * up_m;
+        if next.is_finite() {
+            self.target = next;
+        }
+    }
+
     pub fn zoom(&mut self, scroll_delta: f32) {
         if !scroll_delta.is_finite() {
             return;
@@ -839,6 +854,25 @@ mod tests {
         let before = cam.target;
         cam.walk(f32::NAN, 1.0);
         cam.walk(1.0, f32::INFINITY);
+        assert_eq!(cam.target, before);
+    }
+
+    #[test]
+    fn walk_noclip_moves_freely_in_3d_including_vertical_qe_and_guards_non_finite() {
+        let mut cam = OrbitCamera::new();
+        cam.target = Vec3::new(1.0, 2.0, 3.0);
+        cam.yaw = 0.0;
+        cam.distance = 0.5;
+
+        cam.walk_noclip(2.0, -1.5, 0.75);
+        assert!((cam.target.x - (1.0 - 1.5)).abs() < 1e-5);
+        assert!((cam.target.y - (2.0 + 0.75)).abs() < 1e-5);
+        assert!((cam.target.z - (3.0 - 2.0)).abs() < 1e-5);
+
+        let before = cam.target;
+        cam.walk_noclip(f32::NAN, 1.0, 1.0);
+        cam.walk_noclip(1.0, f32::INFINITY, 1.0);
+        cam.walk_noclip(1.0, 1.0, f32::NEG_INFINITY);
         assert_eq!(cam.target, before);
     }
 

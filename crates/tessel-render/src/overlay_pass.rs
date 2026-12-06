@@ -40,6 +40,17 @@ pub struct PlacementGhost {
     pub half_extents: [f32; 3],
 }
 
+/// 3D capsule visual representation for `Spawn Character Helper` during `View Renderer` walkthroughs (`§5.1`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WalkthroughCapsuleOverlay {
+    pub feet_position: [f32; 3],
+    pub height: f32,
+    pub radius: f32,
+    pub yaw: f32,
+    pub grounded: bool,
+    pub blocked_by_wall: bool,
+}
+
 impl OverlayPass {
     pub fn new(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> Self {
         let overlay_src = shaders::overlay_wgsl();
@@ -156,232 +167,244 @@ impl OverlayPass {
         gizmo_mode: TransformGizmoMode,
         show_gizmo: bool,
         placement_ghost: Option<PlacementGhost>,
+        walkthrough_capsule: Option<WalkthroughCapsuleOverlay>,
     ) {
         let mut lines = Vec::new();
         let amber = [0.90, 0.54, 0.24, 0.95];
         let wire_color = [0.85, 0.76, 0.70, 0.45];
 
-        match scene.active_mode {
-            AppMode::Voxel => {
-                if let Some(c) = hover_voxel {
-                    let s = scene.unit_scale;
-                    let min = Vec3::new(c.x as f32 * s, c.y as f32 * s, c.z as f32 * s);
-                    let max = min + Vec3::splat(s);
-                    push_wire_box(&mut lines, min, max, amber);
+        if scene.view_renderer.active {
+            // Read-only View Renderer walkthrough: suppress authoring overlays (wireframes, bones,
+            // gizmos, placement ghosts) and draw only the spawned test character capsule when active.
+            if let Some(capsule) = walkthrough_capsule {
+                push_walkthrough_capsule(&mut lines, capsule);
+            }
+        } else {
+            match scene.active_mode {
+                AppMode::Voxel => {
+                    if let Some(c) = hover_voxel {
+                        let s = scene.unit_scale;
+                        let min = Vec3::new(c.x as f32 * s, c.y as f32 * s, c.z as f32 * s);
+                        let max = min + Vec3::splat(s);
+                        push_wire_box(&mut lines, min, max, amber);
+                    }
                 }
-            }
-            AppMode::LowPoly => {
-                append_lowpoly_wireframe_lines(scene, &mut lines, amber, wire_color);
-            }
-            AppMode::Character => {
-                if let Some(rig) = &scene.character_rig {
-                    let mats = rig.world_pose_matrices();
-                    for bone in &rig.bones {
-                        let Some(&mat) = mats.get(&bone.id) else {
-                            continue;
-                        };
-                        let joint = mat.transform_point3(Vec3::ZERO);
-                        let is_selected = scene.selected_bone == Some(bone.id);
-                        let side_color = if bone.name.starts_with("Left")
-                            || bone.name.contains("_Left")
-                            || bone.name.ends_with("_L")
-                        {
-                            [0.35, 0.72, 1.0, 1.0]
-                        } else if bone.name.starts_with("Right")
-                            || bone.name.contains("_Right")
-                            || bone.name.ends_with("_R")
-                        {
-                            [1.0, 0.42, 0.42, 1.0]
-                        } else {
-                            amber
-                        };
-                        let r = if is_selected { 0.08 } else { 0.04 };
-                        let joint_color = if is_selected {
-                            [1.0, 0.95, 0.70, 1.0]
-                        } else {
-                            side_color
-                        };
-                        if is_selected {
-                            let axis_len = 0.16;
-                            let rx = mat.transform_vector3(Vec3::X).normalize_or_zero() * axis_len;
-                            let ry = mat.transform_vector3(Vec3::Y).normalize_or_zero() * axis_len;
-                            let rz = mat.transform_vector3(Vec3::Z).normalize_or_zero() * axis_len;
-                            push_line(&mut lines, joint, joint + rx, [1.0, 0.25, 0.25, 1.0]);
-                            push_line(&mut lines, joint, joint + ry, [0.25, 1.0, 0.35, 1.0]);
-                            push_line(&mut lines, joint, joint + rz, [0.30, 0.60, 1.0, 1.0]);
-                        }
-                        push_line(
-                            &mut lines,
-                            joint - Vec3::X * r,
-                            joint + Vec3::X * r,
-                            joint_color,
-                        );
-                        push_line(
-                            &mut lines,
-                            joint - Vec3::Y * r,
-                            joint + Vec3::Y * r,
-                            joint_color,
-                        );
-                        push_line(
-                            &mut lines,
-                            joint - Vec3::Z * r,
-                            joint + Vec3::Z * r,
-                            joint_color,
-                        );
-                        if let Some(pid) = bone.parent {
-                            if let Some(&pmat) = mats.get(&pid) {
-                                let parent_pos = pmat.transform_point3(Vec3::ZERO);
-                                if scene.stick_gizmo.enabled {
-                                    let stick_color = if is_selected {
-                                        [1.0, 0.92, 0.45, 1.0]
+                AppMode::LowPoly => {
+                    append_lowpoly_wireframe_lines(scene, &mut lines, amber, wire_color);
+                }
+                AppMode::Character => {
+                    if let Some(rig) = &scene.character_rig {
+                        let mats = rig.world_pose_matrices();
+                        for bone in &rig.bones {
+                            let Some(&mat) = mats.get(&bone.id) else {
+                                continue;
+                            };
+                            let joint = mat.transform_point3(Vec3::ZERO);
+                            let is_selected = scene.selected_bone == Some(bone.id);
+                            let side_color = if bone.name.starts_with("Left")
+                                || bone.name.contains("_Left")
+                                || bone.name.ends_with("_L")
+                            {
+                                [0.35, 0.72, 1.0, 1.0]
+                            } else if bone.name.starts_with("Right")
+                                || bone.name.contains("_Right")
+                                || bone.name.ends_with("_R")
+                            {
+                                [1.0, 0.42, 0.42, 1.0]
+                            } else {
+                                amber
+                            };
+                            let r = if is_selected { 0.08 } else { 0.04 };
+                            let joint_color = if is_selected {
+                                [1.0, 0.95, 0.70, 1.0]
+                            } else {
+                                side_color
+                            };
+                            if is_selected {
+                                let axis_len = 0.16;
+                                let rx =
+                                    mat.transform_vector3(Vec3::X).normalize_or_zero() * axis_len;
+                                let ry =
+                                    mat.transform_vector3(Vec3::Y).normalize_or_zero() * axis_len;
+                                let rz =
+                                    mat.transform_vector3(Vec3::Z).normalize_or_zero() * axis_len;
+                                push_line(&mut lines, joint, joint + rx, [1.0, 0.25, 0.25, 1.0]);
+                                push_line(&mut lines, joint, joint + ry, [0.25, 1.0, 0.35, 1.0]);
+                                push_line(&mut lines, joint, joint + rz, [0.30, 0.60, 1.0, 1.0]);
+                            }
+                            push_line(
+                                &mut lines,
+                                joint - Vec3::X * r,
+                                joint + Vec3::X * r,
+                                joint_color,
+                            );
+                            push_line(
+                                &mut lines,
+                                joint - Vec3::Y * r,
+                                joint + Vec3::Y * r,
+                                joint_color,
+                            );
+                            push_line(
+                                &mut lines,
+                                joint - Vec3::Z * r,
+                                joint + Vec3::Z * r,
+                                joint_color,
+                            );
+                            if let Some(pid) = bone.parent {
+                                if let Some(&pmat) = mats.get(&pid) {
+                                    let parent_pos = pmat.transform_point3(Vec3::ZERO);
+                                    if scene.stick_gizmo.enabled {
+                                        let stick_color = if is_selected {
+                                            [1.0, 0.92, 0.45, 1.0]
+                                        } else {
+                                            side_color
+                                        };
+                                        push_octahedral_stick(
+                                            &mut lines,
+                                            parent_pos,
+                                            joint,
+                                            stick_color,
+                                            is_selected,
+                                        );
                                     } else {
-                                        side_color
-                                    };
-                                    push_octahedral_stick(
-                                        &mut lines,
-                                        parent_pos,
-                                        joint,
-                                        stick_color,
-                                        is_selected,
-                                    );
-                                } else {
-                                    push_line(&mut lines, parent_pos, joint, side_color);
+                                        push_line(&mut lines, parent_pos, joint, side_color);
+                                    }
                                 }
                             }
                         }
                     }
                 }
+                AppMode::Pixel => {}
             }
-            AppMode::Pixel => {}
-        }
 
-        if scene.active_mode != AppMode::Pixel {
-            for (&light_id, light) in &scene.scene_lights {
-                if !tessel_core::is_light_node_effectively_visible(scene, light_id) {
-                    continue;
-                }
-                let world_mat = tessel_core::light_node_world_matrix(scene, light_id);
-                let pos = world_mat.transform_point3(Vec3::ZERO);
-                if !pos.is_finite() {
-                    continue;
-                }
-                let is_selected = scene.selected_node == Some(light_id);
-                let alpha = if !light.enabled {
-                    0.35
-                } else if is_selected {
-                    1.0
-                } else {
-                    0.85
-                };
-                let col = if is_selected {
-                    [
-                        (light.color[0] * 0.65 + 0.35).clamp(0.0, 1.0),
-                        (light.color[1] * 0.65 + 0.35).clamp(0.0, 1.0),
-                        (light.color[2] * 0.65 + 0.35).clamp(0.0, 1.0),
-                        alpha,
-                    ]
-                } else {
-                    [
-                        light.color[0].clamp(0.15, 1.0),
-                        light.color[1].clamp(0.15, 1.0),
-                        light.color[2].clamp(0.15, 1.0),
-                        alpha,
-                    ]
-                };
-                let r = if is_selected { 0.18 } else { 0.12 };
-                let pts = [
-                    pos + Vec3::X * r,
-                    pos - Vec3::X * r,
-                    pos + Vec3::Y * r,
-                    pos - Vec3::Y * r,
-                    pos + Vec3::Z * r,
-                    pos - Vec3::Z * r,
-                ];
-                for &tip in &[pts[2], pts[3]] {
-                    for &ring in &[pts[0], pts[1], pts[4], pts[5]] {
-                        push_line(&mut lines, tip, ring, col);
+            if scene.active_mode != AppMode::Pixel {
+                for (&light_id, light) in &scene.scene_lights {
+                    if !tessel_core::is_light_node_effectively_visible(scene, light_id) {
+                        continue;
                     }
-                }
-                push_line(&mut lines, pts[0], pts[4], col);
-                push_line(&mut lines, pts[4], pts[1], col);
-                push_line(&mut lines, pts[1], pts[5], col);
-                push_line(&mut lines, pts[5], pts[0], col);
+                    let world_mat = tessel_core::light_node_world_matrix(scene, light_id);
+                    let pos = world_mat.transform_point3(Vec3::ZERO);
+                    if !pos.is_finite() {
+                        continue;
+                    }
+                    let is_selected = scene.selected_node == Some(light_id);
+                    let alpha = if !light.enabled {
+                        0.35
+                    } else if is_selected {
+                        1.0
+                    } else {
+                        0.85
+                    };
+                    let col = if is_selected {
+                        [
+                            (light.color[0] * 0.65 + 0.35).clamp(0.0, 1.0),
+                            (light.color[1] * 0.65 + 0.35).clamp(0.0, 1.0),
+                            (light.color[2] * 0.65 + 0.35).clamp(0.0, 1.0),
+                            alpha,
+                        ]
+                    } else {
+                        [
+                            light.color[0].clamp(0.15, 1.0),
+                            light.color[1].clamp(0.15, 1.0),
+                            light.color[2].clamp(0.15, 1.0),
+                            alpha,
+                        ]
+                    };
+                    let r = if is_selected { 0.18 } else { 0.12 };
+                    let pts = [
+                        pos + Vec3::X * r,
+                        pos - Vec3::X * r,
+                        pos + Vec3::Y * r,
+                        pos - Vec3::Y * r,
+                        pos + Vec3::Z * r,
+                        pos - Vec3::Z * r,
+                    ];
+                    for &tip in &[pts[2], pts[3]] {
+                        for &ring in &[pts[0], pts[1], pts[4], pts[5]] {
+                            push_line(&mut lines, tip, ring, col);
+                        }
+                    }
+                    push_line(&mut lines, pts[0], pts[4], col);
+                    push_line(&mut lines, pts[4], pts[1], col);
+                    push_line(&mut lines, pts[1], pts[5], col);
+                    push_line(&mut lines, pts[5], pts[0], col);
 
-                if matches!(
-                    light.kind,
-                    tessel_core::SceneLightKind::Spot | tessel_core::SceneLightKind::Rim
-                ) {
-                    let dir = tessel_core::light_direction_from_world_matrix(world_mat);
-                    let arrow_len = if is_selected { 0.75 } else { 0.50 };
-                    push_line(&mut lines, pos, pos + dir * arrow_len, col);
-                    if light.kind == tessel_core::SceneLightKind::Spot {
-                        let ref_up = if dir.y.abs() > 0.95 { Vec3::X } else { Vec3::Y };
-                        let right = ref_up.cross(dir).normalize_or_zero();
-                        let up = dir.cross(right).normalize_or_zero();
-                        let cone_len = arrow_len * 0.85;
-                        let cone_rad =
-                            cone_len * light.outer_cone_deg.clamp(1.0, 75.0).to_radians().tan();
-                        let center = pos + dir * cone_len;
-                        let ring_pts = [
-                            center + right * cone_rad,
-                            center + up * cone_rad,
-                            center - right * cone_rad,
-                            center - up * cone_rad,
-                        ];
-                        for i in 0..4 {
-                            push_line(&mut lines, pos, ring_pts[i], col);
-                            push_line(&mut lines, ring_pts[i], ring_pts[(i + 1) % 4], col);
+                    if matches!(
+                        light.kind,
+                        tessel_core::SceneLightKind::Spot | tessel_core::SceneLightKind::Rim
+                    ) {
+                        let dir = tessel_core::light_direction_from_world_matrix(world_mat);
+                        let arrow_len = if is_selected { 0.75 } else { 0.50 };
+                        push_line(&mut lines, pos, pos + dir * arrow_len, col);
+                        if light.kind == tessel_core::SceneLightKind::Spot {
+                            let ref_up = if dir.y.abs() > 0.95 { Vec3::X } else { Vec3::Y };
+                            let right = ref_up.cross(dir).normalize_or_zero();
+                            let up = dir.cross(right).normalize_or_zero();
+                            let cone_len = arrow_len * 0.85;
+                            let cone_rad =
+                                cone_len * light.outer_cone_deg.clamp(1.0, 75.0).to_radians().tan();
+                            let center = pos + dir * cone_len;
+                            let ring_pts = [
+                                center + right * cone_rad,
+                                center + up * cone_rad,
+                                center - right * cone_rad,
+                                center - up * cone_rad,
+                            ];
+                            for i in 0..4 {
+                                push_line(&mut lines, pos, ring_pts[i], col);
+                                push_line(&mut lines, ring_pts[i], ring_pts[(i + 1) % 4], col);
+                            }
                         }
                     }
                 }
-            }
-            if let Some(ghost) = placement_ghost {
-                let p = Vec3::from_array(ghost.position);
-                let he = Vec3::from_array(ghost.half_extents).max(Vec3::splat(0.05));
-                let ghost_color = [0.28, 0.90, 0.96, 0.95];
-                let min = Vec3::new(p.x - he.x, p.y, p.z - he.z);
-                let max = Vec3::new(p.x + he.x, p.y + he.y * 2.0, p.z + he.z);
-                push_wire_box(&mut lines, min, max, ghost_color);
-                let cross = he.x.max(he.z) * 0.6;
-                push_line(
-                    &mut lines,
-                    p - Vec3::X * cross,
-                    p + Vec3::X * cross,
-                    ghost_color,
-                );
-                push_line(
-                    &mut lines,
-                    p - Vec3::Z * cross,
-                    p + Vec3::Z * cross,
-                    ghost_color,
-                );
-            }
-            if show_gizmo {
-                if let Some(selected_id) = scene.selected_node {
-                    let rig_visible = scene
-                        .character_rig
-                        .as_ref()
-                        .and_then(|r| r.node_visibility.get(&selected_id).copied())
-                        .unwrap_or(true);
-                    if rig_visible && scene.nodes.get(&selected_id).is_some_and(|n| n.visible) {
-                        let world_origin = scene
-                            .node_world_matrix(selected_id)
-                            .transform_point3(Vec3::ZERO);
-                        match gizmo_mode {
-                            TransformGizmoMode::Move => {
-                                push_move_gizmo(&mut lines, world_origin, active_gizmo_axis);
-                            }
-                            TransformGizmoMode::Rotate => {
-                                // Rendered in screen-space as a floating circular trackball disc in tessel-app.
-                            }
-                            TransformGizmoMode::Scale => {
-                                let world_rot = node_world_rotation(scene, selected_id);
-                                push_scale_gizmo(
-                                    &mut lines,
-                                    world_origin,
-                                    world_rot,
-                                    active_gizmo_axis,
-                                );
+                if let Some(ghost) = placement_ghost {
+                    let p = Vec3::from_array(ghost.position);
+                    let he = Vec3::from_array(ghost.half_extents).max(Vec3::splat(0.05));
+                    let ghost_color = [0.28, 0.90, 0.96, 0.95];
+                    let min = Vec3::new(p.x - he.x, p.y, p.z - he.z);
+                    let max = Vec3::new(p.x + he.x, p.y + he.y * 2.0, p.z + he.z);
+                    push_wire_box(&mut lines, min, max, ghost_color);
+                    let cross = he.x.max(he.z) * 0.6;
+                    push_line(
+                        &mut lines,
+                        p - Vec3::X * cross,
+                        p + Vec3::X * cross,
+                        ghost_color,
+                    );
+                    push_line(
+                        &mut lines,
+                        p - Vec3::Z * cross,
+                        p + Vec3::Z * cross,
+                        ghost_color,
+                    );
+                }
+                if show_gizmo {
+                    if let Some(selected_id) = scene.selected_node {
+                        let rig_visible = scene
+                            .character_rig
+                            .as_ref()
+                            .and_then(|r| r.node_visibility.get(&selected_id).copied())
+                            .unwrap_or(true);
+                        if rig_visible && scene.nodes.get(&selected_id).is_some_and(|n| n.visible) {
+                            let world_origin = scene
+                                .node_world_matrix(selected_id)
+                                .transform_point3(Vec3::ZERO);
+                            match gizmo_mode {
+                                TransformGizmoMode::Move => {
+                                    push_move_gizmo(&mut lines, world_origin, active_gizmo_axis);
+                                }
+                                TransformGizmoMode::Rotate => {
+                                    // Rendered in screen-space as a floating circular trackball disc in tessel-app.
+                                }
+                                TransformGizmoMode::Scale => {
+                                    let world_rot = node_world_rotation(scene, selected_id);
+                                    push_scale_gizmo(
+                                        &mut lines,
+                                        world_origin,
+                                        world_rot,
+                                        active_gizmo_axis,
+                                    );
+                                }
                             }
                         }
                     }
@@ -483,6 +506,94 @@ fn push_line(out: &mut Vec<OverlayVertex>, a: Vec3, b: Vec3, color: [f32; 4]) {
         position: b.to_array(),
         color,
     });
+}
+
+fn push_walkthrough_capsule(out: &mut Vec<OverlayVertex>, capsule: WalkthroughCapsuleOverlay) {
+    let feet = Vec3::from_array(capsule.feet_position);
+    if !feet.is_finite() || !capsule.height.is_finite() || !capsule.radius.is_finite() {
+        return;
+    }
+    let r = capsule.radius.clamp(0.10, 1.50);
+    let h = capsule.height.clamp(r * 2.0 + 0.05, 5.0);
+    let body_color = if capsule.blocked_by_wall {
+        [0.98, 0.34, 0.34, 0.98]
+    } else if capsule.grounded {
+        [0.24, 0.90, 0.86, 0.96]
+    } else {
+        [0.98, 0.80, 0.26, 0.96]
+    };
+    let accent_color = [1.0, 0.96, 0.82, 0.98];
+
+    let ring_heights = [0.02, r, h * 0.55, (h - r).max(r), h];
+    let ring_radii = [r * 0.95, r, r, r * 0.88, r * 0.42];
+    const SEGS: usize = 16;
+    for (&ry, &rr) in ring_heights.iter().zip(ring_radii.iter()) {
+        for i in 0..SEGS {
+            let a0 = (i as f32 / SEGS as f32) * std::f32::consts::TAU;
+            let a1 = ((i + 1) as f32 / SEGS as f32) * std::f32::consts::TAU;
+            let p0 = feet + Vec3::new(a0.cos() * rr, ry, a0.sin() * rr);
+            let p1 = feet + Vec3::new(a1.cos() * rr, ry, a1.sin() * rr);
+            push_line(out, p0, p1, body_color);
+        }
+    }
+
+    // 4 vertical silhouette ribs + dome arcs at feet/head
+    for k in 0..4 {
+        let ang = (k as f32) * std::f32::consts::FRAC_PI_2;
+        let dir = Vec3::new(ang.cos(), 0.0, ang.sin());
+        let p_bot = feet + dir * (r * 0.95) + Vec3::Y * 0.02;
+        let p_low = feet + dir * r + Vec3::Y * r;
+        let p_hi = feet + dir * (r * 0.88) + Vec3::Y * (h - r).max(r);
+        let p_top = feet + Vec3::Y * h;
+        push_line(out, p_bot, p_low, body_color);
+        push_line(out, p_low, p_hi, body_color);
+        push_line(out, p_hi, p_top, body_color);
+    }
+
+    // Simple internal spine + shoulder bar + forward facing arrow at eye level
+    let yaw = if capsule.yaw.is_finite() {
+        capsule.yaw
+    } else {
+        0.0
+    };
+    let forward = Vec3::new(-yaw.sin(), 0.0, -yaw.cos()).normalize_or_zero();
+    let right = Vec3::new(yaw.cos(), 0.0, -yaw.sin()).normalize_or_zero();
+    let hip = feet + Vec3::Y * (h * 0.52);
+    let shoulder = feet + Vec3::Y * (h * 0.78);
+    let eye = feet + Vec3::Y * (h * 0.90);
+    push_line(out, hip, eye, accent_color);
+    push_line(
+        out,
+        hip,
+        feet - right * (r * 0.45) + Vec3::Y * 0.02,
+        accent_color,
+    );
+    push_line(
+        out,
+        hip,
+        feet + right * (r * 0.45) + Vec3::Y * 0.02,
+        accent_color,
+    );
+    push_line(
+        out,
+        shoulder - right * (r * 0.85),
+        shoulder + right * (r * 0.85),
+        accent_color,
+    );
+    let arrow_tip = eye + forward * (r * 2.1);
+    push_line(out, eye, arrow_tip, accent_color);
+    push_line(
+        out,
+        arrow_tip,
+        arrow_tip - forward * 0.12 + right * 0.08,
+        accent_color,
+    );
+    push_line(
+        out,
+        arrow_tip,
+        arrow_tip - forward * 0.12 - right * 0.08,
+        accent_color,
+    );
 }
 
 fn push_wire_box(out: &mut Vec<OverlayVertex>, min: Vec3, max: Vec3, color: [f32; 4]) {

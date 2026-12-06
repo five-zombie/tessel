@@ -1,4 +1,5 @@
 pub mod bvh;
+pub mod character_physics;
 pub mod culling;
 mod light;
 mod nano;
@@ -6,8 +7,16 @@ pub mod spatial;
 mod state;
 pub mod studio;
 pub mod transform_cache;
+pub mod virtual_studio;
 
 pub use bvh::{BvhColliderCandidate, TwoLevelBvh};
+pub use character_physics::{
+    spawn_walkthrough_character, step_walkthrough_character, WalkthroughCharacterConfig,
+    WalkthroughCharacterState, WalkthroughInput, DEFAULT_CHARACTER_HEIGHT_M,
+    DEFAULT_CHARACTER_RADIUS_M, DEFAULT_GRAVITY_MPS2, DEFAULT_JUMP_VELOCITY_MPS,
+    DEFAULT_MAX_SLOPE_DEG, DEFAULT_SPRINT_MULTIPLIER, DEFAULT_STEP_UP_HEIGHT_M,
+    DEFAULT_WALK_SPEED_MPS,
+};
 pub use culling::{
     compute_near_mid_shadow_bounds, evaluate_unified_culling, is_aabb_occluded_by_box,
     point_to_aabb_distance, CullReason, CullingCameraInput, CullingFrameResult, CullingStats,
@@ -38,3 +47,7 @@ pub use studio::{
     MAX_GROUP_PATH_LEN, SINGLE_ASSET_GROUP_PATH, STUDIO_GROUPS_PREFIX,
 };
 pub use transform_cache::WorldMatrixTable;
+pub use virtual_studio::{
+    apply_virtual_studio_stage, extract_virtual_studio_group, merge_virtual_studio_into_main,
+    VirtualStudioExtraction, VirtualStudioOrigin, VirtualStudioStage,
+};

@@ -24,6 +24,9 @@ enum PaletteAction {
     FocusCamera,
     ResetCamera,
     ToggleCameraWalk,
+    ToggleViewRenderer,
+    OpenVirtualStudio,
+    OpenLegacyConverter,
     SpawnStarterBipedVoxel,
     NewPixelCanvas,
     NewLowPolyCube,
@@ -159,6 +162,21 @@ const ACTIONS: &[ActionEntry] = &[
         shortcut: "",
         action: PaletteAction::ToggleCameraWalk,
     },
+    ActionEntry {
+        label: "View Renderer: Toggle Unified Read-Only Walkthrough",
+        shortcut: "",
+        action: PaletteAction::ToggleViewRenderer,
+    },
+    ActionEntry {
+        label: "Virtual Studio: Isolate Selected Group / Object",
+        shortcut: "",
+        action: PaletteAction::OpenVirtualStudio,
+    },
+    ActionEntry {
+        label: "Project: Convert Legacy .tessel (v1/v2 -> Modular v3)...",
+        shortcut: "",
+        action: PaletteAction::OpenLegacyConverter,
+    },
 ];
 
 fn filter_actions(query: &str) -> Vec<&'static ActionEntry> {
@@ -192,6 +210,9 @@ pub struct CommandPaletteContext<'a> {
     pub free_view: &'a mut bool,
     pub pan_view: &'a mut bool,
     pub walk_view: &'a mut bool,
+    pub toggle_view_renderer: &'a mut bool,
+    pub open_virtual_studio: &'a mut bool,
+    pub open_converter: &'a mut bool,
 }
 
 pub fn show_command_palette(ctx: &egui::Context, c: CommandPaletteContext<'_>) {
@@ -210,6 +231,9 @@ pub fn show_command_palette(ctx: &egui::Context, c: CommandPaletteContext<'_>) {
         free_view,
         pan_view,
         walk_view,
+        toggle_view_renderer,
+        open_virtual_studio,
+        open_converter,
     } = c;
     if !state.open {
         return;
@@ -319,6 +343,9 @@ pub fn show_command_palette(ctx: &egui::Context, c: CommandPaletteContext<'_>) {
                 free_view,
                 pan_view,
                 walk_view,
+                toggle_view_renderer,
+                open_virtual_studio,
+                open_converter,
             },
         );
         state.open = false;
@@ -343,6 +370,9 @@ struct CommandPaletteExec<'a> {
     free_view: &'a mut bool,
     pan_view: &'a mut bool,
     walk_view: &'a mut bool,
+    toggle_view_renderer: &'a mut bool,
+    open_virtual_studio: &'a mut bool,
+    open_converter: &'a mut bool,
 }
 
 fn execute_action(ctx: &egui::Context, action: PaletteAction, e: CommandPaletteExec<'_>) {
@@ -360,7 +390,26 @@ fn execute_action(ctx: &egui::Context, action: PaletteAction, e: CommandPaletteE
         free_view,
         pan_view,
         walk_view,
+        toggle_view_renderer,
+        open_virtual_studio,
+        open_converter,
     } = e;
+    if scene.is_view_renderer_locked()
+        && !matches!(
+            action,
+            PaletteAction::ToggleViewRenderer
+                | PaletteAction::FocusCamera
+                | PaletteAction::ResetCamera
+                | PaletteAction::OpenExport
+                | PaletteAction::OpenLegacyConverter
+        )
+    {
+        super::push_ui_error(
+            ctx,
+            "View Renderer is read-only; exit View Renderer (Esc) before editing.",
+        );
+        return;
+    }
     match action {
         PaletteAction::Mode(mode) => {
             if scene.active_mode != mode {
@@ -382,18 +431,31 @@ fn execute_action(ctx: &egui::Context, action: PaletteAction, e: CommandPaletteE
         PaletteAction::Redo => {
             super::redo_history(ctx, history, scene);
         }
-        PaletteAction::FocusCamera => match scene.active_mode {
-            AppMode::Pixel => camera_2d.fit_active_canvas(viewport_logical_size, scene),
-            _ => {
+        PaletteAction::FocusCamera => {
+            if !scene.is_view_renderer_locked() && scene.active_mode == AppMode::Pixel {
+                camera_2d.fit_active_canvas(viewport_logical_size, scene);
+            } else {
                 let mut goal = *camera_3d;
                 super::viewport::focus_camera_on_selection_or_scene(scene, &mut goal);
                 *camera_3d_target = Some(goal);
             }
-        },
-        PaletteAction::ResetCamera => match scene.active_mode {
-            AppMode::Pixel => camera_2d.fit_active_canvas(viewport_logical_size, scene),
-            _ => *camera_3d_target = Some(OrbitCamera::new()),
-        },
+        }
+        PaletteAction::ResetCamera => {
+            if !scene.is_view_renderer_locked() && scene.active_mode == AppMode::Pixel {
+                camera_2d.fit_active_canvas(viewport_logical_size, scene);
+            } else {
+                *camera_3d_target = Some(OrbitCamera::new());
+            }
+        }
+        PaletteAction::ToggleViewRenderer => {
+            *toggle_view_renderer = true;
+        }
+        PaletteAction::OpenVirtualStudio => {
+            *open_virtual_studio = true;
+        }
+        PaletteAction::OpenLegacyConverter => {
+            *open_converter = true;
+        }
         PaletteAction::ToggleCameraWalk => {
             if scene.active_mode != AppMode::Pixel {
                 *walk_view = !*walk_view;
@@ -616,6 +678,9 @@ mod tests {
         let mut free_view = true;
         let mut pan_view = false;
         let mut walk_view = false;
+        let mut toggle_view_renderer = false;
+        let mut open_virtual_studio = false;
+        let mut open_converter = false;
 
         let ctx = egui::Context::default();
         execute_action(
@@ -635,6 +700,9 @@ mod tests {
                 free_view: &mut free_view,
                 pan_view: &mut pan_view,
                 walk_view: &mut walk_view,
+                toggle_view_renderer: &mut toggle_view_renderer,
+                open_virtual_studio: &mut open_virtual_studio,
+                open_converter: &mut open_converter,
             },
         );
         assert_eq!(scene.active_mode, AppMode::Character);
@@ -660,6 +728,9 @@ mod tests {
                 free_view: &mut free_view,
                 pan_view: &mut pan_view,
                 walk_view: &mut walk_view,
+                toggle_view_renderer: &mut toggle_view_renderer,
+                open_virtual_studio: &mut open_virtual_studio,
+                open_converter: &mut open_converter,
             },
         );
         assert!(new_project);
@@ -681,6 +752,9 @@ mod tests {
                 free_view: &mut free_view,
                 pan_view: &mut pan_view,
                 walk_view: &mut walk_view,
+                toggle_view_renderer: &mut toggle_view_renderer,
+                open_virtual_studio: &mut open_virtual_studio,
+                open_converter: &mut open_converter,
             },
         );
         assert_eq!(requested_mode, Some(AppMode::Pixel));
@@ -729,6 +803,9 @@ mod tests {
                 free_view: &mut free_view,
                 pan_view: &mut pan_view,
                 walk_view: &mut walk_view,
+                toggle_view_renderer: &mut toggle_view_renderer,
+                open_virtual_studio: &mut open_virtual_studio,
+                open_converter: &mut open_converter,
             },
         );
         let goal = cam3d_target.expect("FocusCamera should set camera_3d_target");
@@ -752,10 +829,37 @@ mod tests {
                 free_view: &mut free_view,
                 pan_view: &mut pan_view,
                 walk_view: &mut walk_view,
+                toggle_view_renderer: &mut toggle_view_renderer,
+                open_virtual_studio: &mut open_virtual_studio,
+                open_converter: &mut open_converter,
             },
         );
         assert!(walk_view);
         assert!(free_view);
         assert!(!pan_view);
+
+        execute_action(
+            &ctx,
+            PaletteAction::ToggleViewRenderer,
+            CommandPaletteExec {
+                scene: &mut scene,
+                history: &mut history,
+                camera_3d: &mut cam3d,
+                camera_3d_target: &mut cam3d_target,
+                camera_2d: &mut cam2d,
+                viewport_logical_size: [1280.0, 720.0],
+                export_open: &mut export_open,
+                import_mesh: &mut import_mesh,
+                new_project: &mut new_project,
+                requested_mode: &mut requested_mode,
+                free_view: &mut free_view,
+                pan_view: &mut pan_view,
+                walk_view: &mut walk_view,
+                toggle_view_renderer: &mut toggle_view_renderer,
+                open_virtual_studio: &mut open_virtual_studio,
+                open_converter: &mut open_converter,
+            },
+        );
+        assert!(toggle_view_renderer);
     }
 }

@@ -20,14 +20,15 @@ use crate::camera::{GizmoAxis, OrbitCamera, TransformGizmoMode};
 use crate::error::RenderError;
 use crate::grid_pass::GridPass;
 use crate::mesh_pass::MeshPass;
-use crate::overlay_pass::{OverlayPass, PlacementGhost};
+use crate::overlay_pass::{OverlayPass, PlacementGhost, WalkthroughCapsuleOverlay};
 use crate::pixel_pass::{PixelCamera2D, PixelPass};
 use crate::post_process_pass::PostProcessPass;
 use crate::shadow_pass::{ShadowPass, ShadowUniform};
 use crate::vertex::{
     srgb_rgb_to_linear, GpuModelMatrix, InstanceRaw, StructuralVertex, StudioVertex3D,
-    CLAY_TINT_OCCLUDER, CLAY_TINT_POLY, CLAY_TINT_TRANSPARENT, CLAY_TINT_VOXEL,
-    STRUCTURAL_FLAG_POLY, STRUCTURAL_FLAG_TRANSPARENT_DIVIDER, STRUCTURAL_FLAG_VOXEL,
+    CLAY_TINT_OCCLUDER, CLAY_TINT_PIXEL, CLAY_TINT_POLY, CLAY_TINT_TRANSPARENT, CLAY_TINT_VOXEL,
+    STRUCTURAL_FLAG_PIXEL, STRUCTURAL_FLAG_POLY, STRUCTURAL_FLAG_TRANSPARENT_DIVIDER,
+    STRUCTURAL_FLAG_VOXEL,
 };
 
 /// Converts an sRGB `[r, g, b]` color (`0.0..=1.0`) to a linear `wgpu::Color` for clear ops.
@@ -234,6 +235,11 @@ fn make_lowpoly_draw_id(node_id: NodeId) -> u64 {
     (node_id.0 & !(1u64 << 63)).max(1)
 }
 
+fn make_pixel_3d_draw_id(node_id: NodeId) -> u64 {
+    // Bit 63 = 0, bit 61 = 1 distinguishes 3D PixelCanvas billboard quads from low-poly and chunk IDs.
+    ((node_id.0 & !(7u64 << 61)) | (1u64 << 61)).max(1)
+}
+
 fn compute_bounds_of(verts: &[StudioVertex3D]) -> ([f32; 3], [f32; 3]) {
     let mut bmin = [f32::INFINITY; 3];
     let mut bmax = [f32::NEG_INFINITY; 3];
@@ -344,6 +350,7 @@ type RenderSettingsCacheKey = (u64, u64, u64, u64);
 struct ViewportFrameCacheKey {
     size: (u32, u32),
     active_mode: AppMode,
+    view_renderer_active: bool,
     has_active_pixel_canvas: bool,
     geometry_sync_generation: u64,
     overlay_generation: u64,
@@ -604,6 +611,7 @@ pub struct ViewportRenderer {
     last_uploaded_geometry_gen: u64,
     last_uploaded_transform_gen: u64,
     last_uploaded_shading_mode: ViewportShadingMode,
+    last_uploaded_view_renderer_active: bool,
     gpu_rebuild_budget: Option<usize>,
     pending_gpu_ref_rebuilds: usize,
     last_sync_report: SyncBudgetReport,
@@ -625,10 +633,13 @@ pub struct ViewportRenderer {
     last_show_gizmo: bool,
     placement_ghost: Option<PlacementGhost>,
     last_placement_ghost: Option<PlacementGhost>,
+    walkthrough_capsule: Option<WalkthroughCapsuleOverlay>,
+    last_walkthrough_capsule: Option<WalkthroughCapsuleOverlay>,
     last_light_angles: (f32, f32),
     scene_bounds: ([f32; 3], [f32; 3]),
     cached_voxel_chunks: HashMap<(NodeId, ChunkCoord), CachedVoxelChunk>,
     cached_lowpoly_nodes: HashMap<NodeId, CachedLowPolyNode>,
+    cached_pixel_3d_textures: HashMap<NodeId, (u64, tessel_core::MeshTexture)>,
     voxel_chunk_rebuild_count: u64,
     lowpoly_node_rebuild_count: u64,
     geometry_sync_generation: u64,
@@ -703,6 +714,7 @@ impl ViewportRenderer {
             last_uploaded_geometry_gen: u64::MAX,
             last_uploaded_transform_gen: u64::MAX,
             last_uploaded_shading_mode: ViewportShadingMode::Pbr,
+            last_uploaded_view_renderer_active: false,
             gpu_rebuild_budget: Some(MAX_GPU_REBUILD_REFS_PER_FRAME),
             pending_gpu_ref_rebuilds: 0,
             last_sync_report: SyncBudgetReport::default(),
@@ -724,10 +736,13 @@ impl ViewportRenderer {
             last_show_gizmo: true,
             placement_ghost: None,
             last_placement_ghost: None,
+            walkthrough_capsule: None,
+            last_walkthrough_capsule: None,
             last_light_angles: (f32::NAN, f32::NAN),
             scene_bounds: ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]),
             cached_voxel_chunks: HashMap::new(),
             cached_lowpoly_nodes: HashMap::new(),
+            cached_pixel_3d_textures: HashMap::new(),
             voxel_chunk_rebuild_count: 0,
             lowpoly_node_rebuild_count: 0,
             geometry_sync_generation: 1,
@@ -987,6 +1002,12 @@ impl ViewportRenderer {
         self.placement_ghost = ghost;
     }
 
+    /// Sets or clears the 3D test character capsule overlay rendered during `View Renderer`
+    /// `Spawn Character Helper` walkthroughs (`§5.1`).
+    pub fn set_walkthrough_capsule(&mut self, capsule: Option<WalkthroughCapsuleOverlay>) {
+        self.walkthrough_capsule = capsule;
+    }
+
     pub fn sync_scene(
         &mut self,
         device: &wgpu::Device,
@@ -1035,7 +1056,7 @@ impl ViewportRenderer {
         draft_mode: bool,
         max_ref_uploads: Option<usize>,
     ) -> SyncBudgetReport {
-        let is_pixel_mode = scene.active_mode == AppMode::Pixel;
+        let is_pixel_mode = scene.active_mode == AppMode::Pixel && !scene.view_renderer.active;
         let requested_msaa =
             if is_pixel_mode || draft_mode || scene.studio_render_config.structural_clay_only {
                 1
@@ -1054,8 +1075,11 @@ impl ViewportRenderer {
         let shading_needs_outline_changed = (self.last_uploaded_shading_mode
             == ViewportShadingMode::NprSumie)
             != (scene.shading_mode == ViewportShadingMode::NprSumie);
+        let view_renderer_changed =
+            self.last_uploaded_view_renderer_active != scene.view_renderer.active;
         let scene_changed = msaa_changed
             || shading_needs_outline_changed
+            || view_renderer_changed
             || self.last_uploaded_scene_uid != scene.scene_uid()
             || self.last_uploaded_revision != scene.revision
             || self.last_playback_time_bits != playback_time_bits
@@ -1063,6 +1087,7 @@ impl ViewportRenderer {
             || self.pending_gpu_ref_rebuilds > 0;
         let geometry_sync_needed = msaa_changed
             || shading_needs_outline_changed
+            || view_renderer_changed
             || self.last_uploaded_scene_uid != scene.scene_uid()
             || self.last_uploaded_geometry_gen != scene.geometry_gen()
             || self.last_uploaded_transform_gen != scene.transform_gen()
@@ -1074,9 +1099,16 @@ impl ViewportRenderer {
                 || self.last_gizmo_mode != self.gizmo_mode
                 || self.last_show_gizmo != self.show_gizmo;
             let ghost_changed = self.last_placement_ghost != self.placement_ghost;
+            let capsule_changed = self.last_walkthrough_capsule != self.walkthrough_capsule;
             let light_angles = (scene.light_azimuth, scene.light_elevation);
             let light_changed = self.last_light_angles != light_angles;
-            if scene_changed || hover_changed || gizmo_changed || ghost_changed || light_changed {
+            if scene_changed
+                || hover_changed
+                || gizmo_changed
+                || ghost_changed
+                || capsule_changed
+                || light_changed
+            {
                 self.overlay_pass.update_lines(
                     device,
                     queue,
@@ -1086,18 +1118,20 @@ impl ViewportRenderer {
                     self.gizmo_mode,
                     self.show_gizmo,
                     self.placement_ghost,
+                    self.walkthrough_capsule,
                 );
                 self.last_hover_voxel = hover_voxel;
                 self.last_gizmo_axis = active_gizmo_axis;
                 self.last_gizmo_mode = self.gizmo_mode;
                 self.last_show_gizmo = self.show_gizmo;
                 self.last_placement_ghost = self.placement_ghost;
+                self.last_walkthrough_capsule = self.walkthrough_capsule;
                 self.last_light_angles = light_angles;
                 self.overlay_generation = self.overlay_generation.saturating_add(1);
             }
         }
         const SHRINK_THRESHOLD_BYTES: usize = 4 * 1024 * 1024;
-        if scene.active_mode != AppMode::Pixel {
+        if !is_pixel_mode {
             if self.scratch_pixel_rgba.capacity() > SHRINK_THRESHOLD_BYTES {
                 self.scratch_pixel_rgba.clear();
                 self.scratch_pixel_rgba.shrink_to_fit();
@@ -1113,8 +1147,8 @@ impl ViewportRenderer {
         }
         let active_pixel_node = scene.active_pixel_node();
         let pixel_key = (scene.scene_uid(), scene.revision, active_pixel_node);
-        let pixel_needs_sync = scene.active_mode == AppMode::Pixel
-            && (self.last_pixel_cache_key != Some(pixel_key) || scene.dirty_viewport);
+        let pixel_needs_sync =
+            is_pixel_mode && (self.last_pixel_cache_key != Some(pixel_key) || scene.dirty_viewport);
         if !scene_changed && !pixel_needs_sync {
             let report = SyncBudgetReport {
                 uploaded_refs: 0,
@@ -1281,12 +1315,14 @@ impl ViewportRenderer {
         if self.last_uploaded_scene_uid != scene.scene_uid() {
             self.cached_voxel_chunks.clear();
             self.cached_lowpoly_nodes.clear();
+            self.cached_pixel_3d_textures.clear();
             self.live_group_world_bounds.clear();
             self.pending_gpu_ref_rebuilds = 0;
             self.mesh_pass.clear_group_arenas();
         }
         self.last_uploaded_scene_uid = scene.scene_uid();
         self.last_uploaded_shading_mode = scene.shading_mode;
+        self.last_uploaded_view_renderer_active = scene.view_renderer.active;
         self.last_playback_time_bits = playback_time_bits;
         self.mesh_pass.upload_palette(queue, &scene.palette);
 
@@ -2533,6 +2569,200 @@ impl ViewportRenderer {
         self.cached_lowpoly_nodes
             .retain(|k, _| live_lowpoly_nodes.contains(k));
 
+        // Phase 4 (3D PixelCanvas Quads): when `View Renderer` is active or a `.tesselstudio` scene
+        // hosts modular groups (`Poly + Voxel + Pixel` unified 3D view, §5.1), render visible
+        // `PixelCanvas` nodes as double-sided upright 3D quads so 2D signage/sprites appear live in 3D.
+        let render_pixel_in_3d = !scene.pixel_canvases.is_empty()
+            && (scene.view_renderer.active || !scene.render_refs.is_empty());
+        let mut live_pixel_3d_nodes: HashSet<NodeId> = HashSet::new();
+        struct PreparedPixel3D {
+            node_id: NodeId,
+            draw_id: u64,
+            cache_fp: u64,
+            arena_key: GroupArenaKey,
+            world_aabb: ([f32; 3], [f32; 3]),
+            world_centroid: [f32; 3],
+            instance_start: u32,
+            flipped_winding: bool,
+            cast_shadow: bool,
+            clay_tint: [u8; 4],
+            structural_flags: u32,
+            half_w: f32,
+            height: f32,
+            needs_upload: bool,
+        }
+        let mut prepared_pixel_3d: Vec<PreparedPixel3D> = Vec::new();
+        if render_pixel_in_3d {
+            let palette_rgba_hash = hash_palette_rgba(&scene.palette);
+            for (&node_id, canvas) in &scene.pixel_canvases {
+                if !is_visible(node_id) || canvas.width == 0 || canvas.height == 0 {
+                    continue;
+                }
+                live_pixel_3d_nodes.insert(node_id);
+                let (node_mat, _) = effective_node_world(node_id);
+                let flipped_winding = node_mat.determinant() < 0.0;
+                let (arena_key, clay_tint, structural_flags, cast_shadow) =
+                    resolve_node_group_meta(scene, node_id, CLAY_TINT_PIXEL, STRUCTURAL_FLAG_PIXEL);
+                let tex_fp = {
+                    let mut h = 0xcbf2_9ce4_8422_2325u64;
+                    h = fnv1a_u64(h, canvas.dirty_tracker_uid());
+                    h = fnv1a_u64(h, canvas.dirty_seq());
+                    h = fnv1a_u64(h, u64::from(canvas.width));
+                    h = fnv1a_u64(h, u64::from(canvas.height));
+                    h = fnv1a_u64(h, canvas.active_frame as u64);
+                    h = fnv1a_u64(h, palette_rgba_hash);
+                    h
+                };
+                if self
+                    .cached_pixel_3d_textures
+                    .get(&node_id)
+                    .is_none_or(|(prev_fp, _)| *prev_fp != tex_fp)
+                {
+                    let rgba = canvas.composite_frame_rgba(canvas.active_frame, &scene.palette);
+                    let tex = tessel_core::MeshTexture {
+                        width: canvas.width,
+                        height: canvas.height,
+                        rgba,
+                    };
+                    self.cached_pixel_3d_textures.insert(node_id, (tex_fp, tex));
+                }
+
+                let scale = scene.unit_scale.max(0.01);
+                let half_w = (canvas.width as f32 * scale * 0.5).clamp(0.05, 100.0);
+                let height = (canvas.height as f32 * scale).clamp(0.05, 100.0);
+                let local_bounds = ([-half_w, 0.0, -0.01], [half_w, height, 0.01]);
+                let world_aabb = transform_aabb(node_mat, local_bounds);
+                let world_centroid = node_mat
+                    .transform_point3(glam::Vec3::new(0.0, height * 0.5, 0.0))
+                    .to_array();
+                merge_bounds(&mut scene_bounds, world_aabb);
+                let gbounds = group_world_bounds
+                    .entry(arena_key.clone())
+                    .or_insert(([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]));
+                merge_bounds(gbounds, world_aabb);
+
+                let model_index = self.scratch_model_matrices.len() as u32;
+                self.scratch_model_matrices
+                    .push(GpuModelMatrix::from_mat4(node_mat));
+                let instance_start = self.scratch_instances.len() as u32;
+                self.scratch_instances
+                    .push(InstanceRaw::identity_with_model(
+                        model_index,
+                        [1.0, 1.0, 1.0, 1.0],
+                    ));
+
+                let draw_id = make_pixel_3d_draw_id(node_id);
+                let mut cache_fp = fnv1a_f32(fnv1a_f32(tex_fp, half_w), height);
+                cache_fp = fnv1a_step(cache_fp, u8::from(cast_shadow));
+                cache_fp = fnv1a_u64(
+                    cache_fp,
+                    u64::from(u32::from_le_bytes(clay_tint)) ^ (u64::from(structural_flags) << 32),
+                );
+                let needs_upload = !self.mesh_pass.has_custom_mesh(draw_id, cache_fp);
+                prepared_pixel_3d.push(PreparedPixel3D {
+                    node_id,
+                    draw_id,
+                    cache_fp,
+                    arena_key,
+                    world_aabb,
+                    world_centroid,
+                    instance_start,
+                    flipped_winding,
+                    cast_shadow,
+                    clay_tint,
+                    structural_flags,
+                    half_w,
+                    height,
+                    needs_upload,
+                });
+            }
+        }
+        self.cached_pixel_3d_textures
+            .retain(|k, _| live_pixel_3d_nodes.contains(k));
+        for p in prepared_pixel_3d {
+            let Some((_, tex)) = self.cached_pixel_3d_textures.get(&p.node_id) else {
+                continue;
+            };
+            let (vertices, indices) = if p.needs_upload {
+                let n = [0.0, 0.0, 1.0];
+                let t = [1.0, 0.0, 0.0, 1.0];
+                let white = [1.0, 1.0, 1.0, 1.0];
+                let verts = vec![
+                    StudioVertex3D::new(
+                        [-p.half_w, 0.0, 0.0],
+                        n,
+                        [0.0, 1.0],
+                        1.0,
+                        t,
+                        n,
+                        [0.0, 1.0],
+                        white,
+                    ),
+                    StudioVertex3D::new(
+                        [p.half_w, 0.0, 0.0],
+                        n,
+                        [1.0, 1.0],
+                        1.0,
+                        t,
+                        n,
+                        [1.0, 1.0],
+                        white,
+                    ),
+                    StudioVertex3D::new(
+                        [p.half_w, p.height, 0.0],
+                        n,
+                        [1.0, 0.0],
+                        1.0,
+                        t,
+                        n,
+                        [1.0, 0.0],
+                        white,
+                    ),
+                    StudioVertex3D::new(
+                        [-p.half_w, p.height, 0.0],
+                        n,
+                        [0.0, 0.0],
+                        1.0,
+                        t,
+                        n,
+                        [0.0, 0.0],
+                        white,
+                    ),
+                ];
+                (verts, vec![0, 1, 2, 0, 2, 3])
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            custom_items.push(crate::mesh_pass::CustomMeshUpload {
+                cache_id: p.draw_id,
+                cache_fingerprint: p.cache_fp,
+                arena_key: p.arena_key,
+                world_aabb: p.world_aabb,
+                texture: Some(tex),
+                normal_map: None,
+                ao_map: None,
+                matcap_map: None,
+                face_sdf_map: None,
+                hatching_ramp_map: None,
+                material: tessel_core::MeshMaterial {
+                    double_sided: true,
+                    cast_shadow: p.cast_shadow,
+                    alpha_mode: tessel_core::AlphaMode::Mask { cutoff: 0.1 },
+                    ..tessel_core::MeshMaterial::default()
+                },
+                node_override: [1.0, 1.0, 1.0, 0.0],
+                force_palette_lut: false,
+                instance_start: p.instance_start,
+                instance_count: 1,
+                world_centroid: p.world_centroid,
+                flipped_winding: p.flipped_winding,
+                structural_tint: p.clay_tint,
+                structural_flags: p.structural_flags,
+                vertices,
+                indices,
+            });
+        }
+
         // Refresh live world AABBs per modular `GroupPath` for unified culling (`MF4c`).
         self.live_group_world_bounds.clear();
         for (key, &(bmin, bmax)) in &group_world_bounds {
@@ -2818,9 +3048,11 @@ impl ViewportRenderer {
         let render_preview = options.render_preview;
         let draft_mode = options.draft_mode;
         let structural_clay_only = scene.studio_render_config.structural_clay_only;
-        let camera_hash = match scene.active_mode {
-            AppMode::Pixel => hash_camera_2d(camera_2d, pixels_per_point),
-            _ => hash_camera_3d(camera_3d),
+        let is_pixel_2d_mode = scene.active_mode == AppMode::Pixel && !scene.view_renderer.active;
+        let camera_hash = if is_pixel_2d_mode {
+            hash_camera_2d(camera_2d, pixels_per_point)
+        } else {
+            hash_camera_3d(camera_3d)
         };
         let mut light_hash = 0xcbf2_9ce4_8422_2325u64;
         light_hash = fnv1a_f32(light_hash, light_azimuth);
@@ -2828,9 +3060,10 @@ impl ViewportRenderer {
         let frame_key = ViewportFrameCacheKey {
             size: self.size,
             active_mode: scene.active_mode,
+            view_renderer_active: scene.view_renderer.active,
             has_active_pixel_canvas: self.has_active_pixel_canvas,
             geometry_sync_generation: self.geometry_sync_generation,
-            overlay_generation: if scene.active_mode == AppMode::Pixel {
+            overlay_generation: if is_pixel_2d_mode {
                 0
             } else {
                 self.overlay_generation
@@ -2852,25 +3085,269 @@ impl ViewportRenderer {
 
         let clear_color = srgb_rgb_to_wgpu_clear_color(scene.environment.background_color);
         let bg_mode = scene.environment.background_mode;
-        match scene.active_mode {
-            AppMode::Pixel => {
-                let draw_2d_bg = matches!(
-                    bg_mode,
-                    ViewportBackgroundMode::Gradient | ViewportBackgroundMode::Checkerboard
+        if is_pixel_2d_mode {
+            let draw_2d_bg = matches!(
+                bg_mode,
+                ViewportBackgroundMode::Gradient | ViewportBackgroundMode::Checkerboard
+            );
+            if draw_2d_bg {
+                self.background_pass
+                    .update_2d(queue, &scene.environment, self.size);
+            }
+            self.pixel_pass
+                .update_view(queue, self.size, camera_2d, pixels_per_point);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("tessel-pixel-viewport-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.color_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(clear_color),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+            });
+            if draw_2d_bg {
+                self.background_pass.draw_ldr(&mut pass);
+            }
+            if self.has_active_pixel_canvas {
+                self.pixel_pass.draw(&mut pass);
+            }
+        } else {
+            let aspect = self.size.0 as f32 / self.size.1.max(1) as f32;
+            let uniform = camera_3d.to_uniform(aspect, light_azimuth, light_elevation);
+            let cam_pos = glam::Vec3::new(
+                uniform.camera_pos[0],
+                uniform.camera_pos[1],
+                uniform.camera_pos[2],
+            );
+            let cam_forward = (camera_3d.target - cam_pos).normalize_or_zero();
+            let view_proj = camera_3d.view_proj(aspect);
+
+            // Stage 3–6 Unified Culling Pipeline (`MF4c`): Zone/Portal -> Frustum ->
+            // 3-Ring View-Range -> Wall Occluder vs TransparentDivider -> Shadow Policy.
+            let culling = if !scene.render_refs.is_empty() {
+                let res = evaluate_unified_culling(
+                    &scene.render_refs,
+                    &scene.studio_render_config,
+                    CullingCameraInput {
+                        position: cam_pos,
+                        forward: cam_forward,
+                        view_proj,
+                        orthographic: camera_3d.orthographic,
+                    },
+                    |gp, _entry| self.live_group_world_bounds.get(gp.as_str()).copied(),
                 );
-                if draw_2d_bg {
-                    self.background_pass
-                        .update_2d(queue, &scene.environment, self.size);
-                }
-                self.pixel_pass
-                    .update_view(queue, self.size, camera_2d, pixels_per_point);
+                *self.last_culling_stats.borrow_mut() = res.stats.clone();
+                Some(res)
+            } else {
+                *self.last_culling_stats.borrow_mut() = CullingStats::default();
+                None
+            };
+
+            let draw_3d_bg = bg_mode != ViewportBackgroundMode::Solid;
+            if draw_3d_bg {
+                self.background_pass
+                    .update_3d(queue, &uniform, &scene.environment, self.size);
+            }
+            self.grid_pass.update_camera(queue, &uniform);
+            self.grid_pass.update_settings(queue, &scene.environment);
+            self.shadow_pass.update_camera(queue, &uniform);
+            self.shadow_pass.update_bounds(
+                queue,
+                &ShadowUniform::from_bounds_with_env(
+                    self.scene_bounds.0,
+                    self.scene_bounds.1,
+                    &scene.environment,
+                ),
+            );
+            self.mesh_pass.update_camera(queue, &uniform);
+            self.overlay_pass.update_camera(queue, &uniform);
+
+            if structural_clay_only {
+                self.mesh_pass
+                    .update_clay_uniform(queue, &scene.studio_render_config);
+            } else {
+                let light_dir = glam::Vec3::new(
+                    uniform.light_dir[0],
+                    uniform.light_dir[1],
+                    uniform.light_dir[2],
+                );
+                // Synchronize `StudioRenderConfig` V-Fog into PBR/NPR forward fog (`§5.2 A.2`).
+                let effective_fog_pp = scene
+                    .studio_render_config
+                    .effective_fog_for_post_process(&scene.post_process);
+                // Focus directional shadow frustum on Near+Mid ring (`0..mid_max_m`, `O6`).
+                let near_mid_shadow_bounds = compute_near_mid_shadow_bounds(
+                    self.scene_bounds.0,
+                    self.scene_bounds.1,
+                    cam_pos,
+                    scene.studio_render_config.mid_max_m,
+                );
+                self.mesh_pass.update_scene_lights(queue, scene);
+                self.mesh_pass.render_shadow_map_with_culling(
+                    queue,
+                    encoder,
+                    light_dir,
+                    near_mid_shadow_bounds,
+                    scene.shading_mode,
+                    &effective_fog_pp,
+                    &scene.sumie,
+                    &scene.environment,
+                    &scene.lighting,
+                    scene.lookdev_preset,
+                    draft_mode,
+                    culling.as_ref(),
+                );
+            }
+
+            // Pass 2: Main 3D HDR Opaque Pass (or Structural Clay Pass when `structural_clay_only == true`)
+            let (hdr_target, resolve_target) =
+                if let Some(msaa_view) = self.msaa_hdr_color_view.as_ref() {
+                    (msaa_view, Some(&self.hdr_color_view))
+                } else {
+                    (&self.hdr_color_view, None)
+                };
+            {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("tessel-pixel-viewport-pass"),
+                    label: Some(if structural_clay_only {
+                        "tessel-3d-structural-clay-pass"
+                    } else {
+                        "tessel-3d-hdr-viewport-pass"
+                    }),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: hdr_target,
+                        resolve_target,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(clear_color),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                });
+                if draw_3d_bg {
+                    self.background_pass.draw_hdr(&mut pass);
+                }
+                if !render_preview && scene.environment.show_grid {
+                    self.grid_pass.draw(&mut pass);
+                }
+                if scene.environment.show_ground_shadow {
+                    self.shadow_pass.draw(&mut pass);
+                }
+                if structural_clay_only {
+                    self.mesh_pass
+                        .draw_structural_clay_culled(&mut pass, culling.as_ref());
+                } else {
+                    self.mesh_pass.draw_opaque_culled(
+                        &mut pass,
+                        scene.shading_mode,
+                        culling.as_ref(),
+                    );
+                }
+            }
+
+            // Pass 2.5: Glass Refraction & Back-to-Front Translucent Pass
+            // Completely bypassed in `.tesselstudio` Structural Clay mode (`A6`) where glass
+            // dividers are already rendered structurally in Pass 2.
+            if !structural_clay_only
+                && self
+                    .mesh_pass
+                    .has_translucent_draws_culled(culling.as_ref())
+            {
+                if !draft_mode {
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &self.hdr_color_texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &self.opaque_copy_texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: self.size.0,
+                            height: self.size.1,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("tessel-3d-glass-translucent-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: hdr_target,
+                        resolve_target,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                });
+                self.mesh_pass.draw_translucent_culled(
+                    &mut pass,
+                    scene.shading_mode,
+                    cam_pos,
+                    draft_mode,
+                    culling.as_ref(),
+                );
+            }
+
+            // Pass 3 & 4: Dual-Kawase Bloom (bypassed in Draft & Structural Clay mode) + HDR -> LDR Composite
+            let effective_pp = if draft_mode || structural_clay_only {
+                let mut pp = scene.post_process;
+                pp.bloom_enabled = false;
+                pp.bloom_intensity = 0.0;
+                pp
+            } else {
+                scene.post_process
+            };
+            let composite_shading_mode = if structural_clay_only {
+                ViewportShadingMode::Pbr
+            } else {
+                scene.shading_mode
+            };
+            self.post_process_pass.execute(
+                queue,
+                encoder,
+                &effective_pp,
+                composite_shading_mode,
+                &self.color_view,
+            );
+
+            // Pass 5: Crisp UI & Overlay Pass directly over post-ACES LDR color_view
+            if !render_preview {
+                let mut overlay = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("tessel-3d-overlay-ldr-pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: &self.color_view,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(clear_color),
+                            load: wgpu::LoadOp::Load,
                             store: wgpu::StoreOp::Store,
                         },
                     })],
@@ -2878,254 +3355,7 @@ impl ViewportRenderer {
                     occlusion_query_set: None,
                     timestamp_writes: None,
                 });
-                if draw_2d_bg {
-                    self.background_pass.draw_ldr(&mut pass);
-                }
-                if self.has_active_pixel_canvas {
-                    self.pixel_pass.draw(&mut pass);
-                }
-            }
-            AppMode::Voxel | AppMode::LowPoly | AppMode::Character => {
-                let aspect = self.size.0 as f32 / self.size.1.max(1) as f32;
-                let uniform = camera_3d.to_uniform(aspect, light_azimuth, light_elevation);
-                let cam_pos = glam::Vec3::new(
-                    uniform.camera_pos[0],
-                    uniform.camera_pos[1],
-                    uniform.camera_pos[2],
-                );
-                let cam_forward = (camera_3d.target - cam_pos).normalize_or_zero();
-                let view_proj = camera_3d.view_proj(aspect);
-
-                // Stage 3–6 Unified Culling Pipeline (`MF4c`): Zone/Portal -> Frustum ->
-                // 3-Ring View-Range -> Wall Occluder vs TransparentDivider -> Shadow Policy.
-                let culling = if !scene.render_refs.is_empty() {
-                    let res = evaluate_unified_culling(
-                        &scene.render_refs,
-                        &scene.studio_render_config,
-                        CullingCameraInput {
-                            position: cam_pos,
-                            forward: cam_forward,
-                            view_proj,
-                            orthographic: camera_3d.orthographic,
-                        },
-                        |gp, _entry| self.live_group_world_bounds.get(gp.as_str()).copied(),
-                    );
-                    *self.last_culling_stats.borrow_mut() = res.stats.clone();
-                    Some(res)
-                } else {
-                    *self.last_culling_stats.borrow_mut() = CullingStats::default();
-                    None
-                };
-
-                let draw_3d_bg = bg_mode != ViewportBackgroundMode::Solid;
-                if draw_3d_bg {
-                    self.background_pass
-                        .update_3d(queue, &uniform, &scene.environment, self.size);
-                }
-                self.grid_pass.update_camera(queue, &uniform);
-                self.grid_pass.update_settings(queue, &scene.environment);
-                self.shadow_pass.update_camera(queue, &uniform);
-                self.shadow_pass.update_bounds(
-                    queue,
-                    &ShadowUniform::from_bounds_with_env(
-                        self.scene_bounds.0,
-                        self.scene_bounds.1,
-                        &scene.environment,
-                    ),
-                );
-                self.mesh_pass.update_camera(queue, &uniform);
-                self.overlay_pass.update_camera(queue, &uniform);
-
-                if structural_clay_only {
-                    self.mesh_pass
-                        .update_clay_uniform(queue, &scene.studio_render_config);
-                } else {
-                    let light_dir = glam::Vec3::new(
-                        uniform.light_dir[0],
-                        uniform.light_dir[1],
-                        uniform.light_dir[2],
-                    );
-                    // Synchronize `StudioRenderConfig` V-Fog into PBR/NPR forward fog (`§5.2 A.2`).
-                    let effective_fog_pp = scene
-                        .studio_render_config
-                        .effective_fog_for_post_process(&scene.post_process);
-                    // Focus directional shadow frustum on Near+Mid ring (`0..mid_max_m`, `O6`).
-                    let near_mid_shadow_bounds = compute_near_mid_shadow_bounds(
-                        self.scene_bounds.0,
-                        self.scene_bounds.1,
-                        cam_pos,
-                        scene.studio_render_config.mid_max_m,
-                    );
-                    self.mesh_pass.update_scene_lights(queue, scene);
-                    self.mesh_pass.render_shadow_map_with_culling(
-                        queue,
-                        encoder,
-                        light_dir,
-                        near_mid_shadow_bounds,
-                        scene.shading_mode,
-                        &effective_fog_pp,
-                        &scene.sumie,
-                        &scene.environment,
-                        &scene.lighting,
-                        scene.lookdev_preset,
-                        draft_mode,
-                        culling.as_ref(),
-                    );
-                }
-
-                // Pass 2: Main 3D HDR Opaque Pass (or Structural Clay Pass when `structural_clay_only == true`)
-                let (hdr_target, resolve_target) =
-                    if let Some(msaa_view) = self.msaa_hdr_color_view.as_ref() {
-                        (msaa_view, Some(&self.hdr_color_view))
-                    } else {
-                        (&self.hdr_color_view, None)
-                    };
-                {
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some(if structural_clay_only {
-                            "tessel-3d-structural-clay-pass"
-                        } else {
-                            "tessel-3d-hdr-viewport-pass"
-                        }),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: hdr_target,
-                            resolve_target,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(clear_color),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                            view: &self.depth_view,
-                            depth_ops: Some(wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(1.0),
-                                store: wgpu::StoreOp::Store,
-                            }),
-                            stencil_ops: None,
-                        }),
-                        occlusion_query_set: None,
-                        timestamp_writes: None,
-                    });
-                    if draw_3d_bg {
-                        self.background_pass.draw_hdr(&mut pass);
-                    }
-                    if !render_preview && scene.environment.show_grid {
-                        self.grid_pass.draw(&mut pass);
-                    }
-                    if scene.environment.show_ground_shadow {
-                        self.shadow_pass.draw(&mut pass);
-                    }
-                    if structural_clay_only {
-                        self.mesh_pass
-                            .draw_structural_clay_culled(&mut pass, culling.as_ref());
-                    } else {
-                        self.mesh_pass.draw_opaque_culled(
-                            &mut pass,
-                            scene.shading_mode,
-                            culling.as_ref(),
-                        );
-                    }
-                }
-
-                // Pass 2.5: Glass Refraction & Back-to-Front Translucent Pass
-                // Completely bypassed in `.tesselstudio` Structural Clay mode (`A6`) where glass
-                // dividers are already rendered structurally in Pass 2.
-                if !structural_clay_only
-                    && self
-                        .mesh_pass
-                        .has_translucent_draws_culled(culling.as_ref())
-                {
-                    if !draft_mode {
-                        encoder.copy_texture_to_texture(
-                            wgpu::TexelCopyTextureInfo {
-                                texture: &self.hdr_color_texture,
-                                mip_level: 0,
-                                origin: wgpu::Origin3d::ZERO,
-                                aspect: wgpu::TextureAspect::All,
-                            },
-                            wgpu::TexelCopyTextureInfo {
-                                texture: &self.opaque_copy_texture,
-                                mip_level: 0,
-                                origin: wgpu::Origin3d::ZERO,
-                                aspect: wgpu::TextureAspect::All,
-                            },
-                            wgpu::Extent3d {
-                                width: self.size.0,
-                                height: self.size.1,
-                                depth_or_array_layers: 1,
-                            },
-                        );
-                    }
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("tessel-3d-glass-translucent-pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: hdr_target,
-                            resolve_target,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                            view: &self.depth_view,
-                            depth_ops: Some(wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            }),
-                            stencil_ops: None,
-                        }),
-                        occlusion_query_set: None,
-                        timestamp_writes: None,
-                    });
-                    self.mesh_pass.draw_translucent_culled(
-                        &mut pass,
-                        scene.shading_mode,
-                        cam_pos,
-                        draft_mode,
-                        culling.as_ref(),
-                    );
-                }
-
-                // Pass 3 & 4: Dual-Kawase Bloom (bypassed in Draft & Structural Clay mode) + HDR -> LDR Composite
-                let effective_pp = if draft_mode || structural_clay_only {
-                    let mut pp = scene.post_process;
-                    pp.bloom_enabled = false;
-                    pp.bloom_intensity = 0.0;
-                    pp
-                } else {
-                    scene.post_process
-                };
-                let composite_shading_mode = if structural_clay_only {
-                    ViewportShadingMode::Pbr
-                } else {
-                    scene.shading_mode
-                };
-                self.post_process_pass.execute(
-                    queue,
-                    encoder,
-                    &effective_pp,
-                    composite_shading_mode,
-                    &self.color_view,
-                );
-
-                // Pass 5: Crisp UI & Overlay Pass directly over post-ACES LDR color_view
-                if !render_preview {
-                    let mut overlay = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("tessel-3d-overlay-ldr-pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &self.color_view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        occlusion_query_set: None,
-                        timestamp_writes: None,
-                    });
-                    self.overlay_pass.draw(&mut overlay);
-                }
+                self.overlay_pass.draw(&mut overlay);
             }
         }
     }

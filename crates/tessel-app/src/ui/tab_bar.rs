@@ -47,9 +47,16 @@ pub fn show_tab_bar(
                             });
                             let base_title = tab.title();
                             let dirty_mark = if tab.is_dirty() { "*" } else { "" };
+                            let studio_prefix = if tab.is_studio_workspace() {
+                                "[Studio] "
+                            } else {
+                                ""
+                            };
                             let label = match ws_name {
-                                Some(wn) => format!("[{wn}] {base_title}{dirty_mark}"),
-                                None => format!("{base_title}{dirty_mark}"),
+                                Some(wn) => {
+                                    format!("[{wn}] {studio_prefix}{base_title}{dirty_mark}")
+                                }
+                                None => format!("{studio_prefix}{base_title}{dirty_mark}"),
                             };
 
                             let bg = if is_active {

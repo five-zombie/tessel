@@ -10,8 +10,14 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
 use tessel_ai::LiveMcpServerHandle;
-use tessel_core::{Command, HistoryStack, PixelCoord, SceneState};
-use tessel_render::{CameraPreset, OrbitCamera, RenderError, ViewportRenderer};
+use tessel_core::{
+    Command, GroupPath, GroupTypeFile, HistoryStack, NodeId, PixelCoord, RenderRefEntry,
+    SceneState, TwoLevelBvh, ViewRendererHelper, WalkthroughCharacterConfig,
+    WalkthroughCharacterState, WalkthroughInput,
+};
+use tessel_render::{
+    CameraPreset, OrbitCamera, RenderError, ViewportRenderer, WalkthroughCapsuleOverlay,
+};
 
 use crate::input::{handle_global_shortcuts, GlobalShortcutContext};
 use crate::mcp_debounce::McpRedrawDebouncer;
@@ -60,11 +66,14 @@ struct StudioState {
     pan_axis_lock: tessel_render::PanAxisLock,
     walk_view: bool,
     export_dialog: ui::export_dialog::ExportDialogState,
+    converter_dialog: ui::converter_dialog::ConverterDialogState,
     settings_dialog: ui::settings_dialog::SettingsDialogState,
     mcp_dialog: ui::mcp_dialog::McpDialogState,
     ai_state: ui::inspector::DirectAiUiState,
     command_palette: ui::command_palette::CommandPaletteState,
     quick_start: ui::quick_start::QuickStartState,
+    walkthrough_bvh: TwoLevelBvh,
+    walkthrough_character: Option<WalkthroughCharacterState>,
     about_open: bool,
     shortcuts_open: bool,
     confirm_new_project: bool,
@@ -152,6 +161,7 @@ enum SaveJobOutcome {
     Saved {
         tab_id: TabId,
         path: std::path::PathBuf,
+        kind: tessel_io::BundleKind,
         revision: u64,
         generation: u64,
         save_and_quit: bool,
@@ -162,6 +172,17 @@ enum SaveJobOutcome {
     },
 }
 
+enum OpenBundleError {
+    Legacy { schema_version: u32 },
+    Other(String),
+}
+
+type ImportStudioModuleJobResult = Option<(
+    TabId,
+    u64,
+    std::path::PathBuf,
+    Result<tessel_io::PreparedModuleImport, String>,
+)>;
 type ImportMeshJobResult = Option<(
     TabId,
     u64,
@@ -174,7 +195,10 @@ type ImportVoxJobResult = Option<(
     std::path::PathBuf,
     Result<(String, tessel_core::VoxelVolume, tessel_core::Palette), String>,
 )>;
-type OpenProjectJobResult = Option<(std::path::PathBuf, Result<SceneState, String>)>;
+type OpenProjectJobResult = Option<(
+    std::path::PathBuf,
+    Result<tessel_io::LoadedBundle, OpenBundleError>,
+)>;
 type ImportRigJobResult = Option<(
     TabId,
     u64,
@@ -185,6 +209,7 @@ type ExportRigJobResult = Option<(std::path::PathBuf, Result<(), String>)>;
 
 #[derive(Default)]
 struct BackgroundJobs {
+    import_studio_module: ui::AsyncJobSlot<ImportStudioModuleJobResult>,
     import_mesh: ui::AsyncJobSlot<ImportMeshJobResult>,
     import_vox: ui::AsyncJobSlot<ImportVoxJobResult>,
     open_project: ui::AsyncJobSlot<OpenProjectJobResult>,
@@ -195,11 +220,15 @@ struct BackgroundJobs {
     sprite_sheet: ui::AsyncJobSlot<Result<String, String>>,
     import_rig: ui::AsyncJobSlot<ImportRigJobResult>,
     export_rig: ui::AsyncJobSlot<ExportRigJobResult>,
+    browse_converter_files: ui::AsyncJobSlot<Option<Vec<std::path::PathBuf>>>,
+    browse_converter_output_dir: ui::AsyncJobSlot<Option<std::path::PathBuf>>,
+    convert_legacy: ui::AsyncJobSlot<Vec<ui::converter_dialog::ConverterFileOutcome>>,
 }
 
 impl BackgroundJobs {
     fn any_busy(&self) -> bool {
-        self.import_mesh.is_busy()
+        self.import_studio_module.is_busy()
+            || self.import_mesh.is_busy()
             || self.import_vox.is_busy()
             || self.open_project.is_busy()
             || self.save_project.is_busy()
@@ -209,7 +238,88 @@ impl BackgroundJobs {
             || self.sprite_sheet.is_busy()
             || self.import_rig.is_busy()
             || self.export_rig.is_busy()
+            || self.browse_converter_files.is_busy()
+            || self.browse_converter_output_dir.is_busy()
+            || self.convert_legacy.is_busy()
     }
+}
+
+fn load_project_or_detect_legacy(
+    path: &std::path::Path,
+) -> Result<tessel_io::LoadedBundle, OpenBundleError> {
+    match tessel_io::load_modular_bundle(path) {
+        Ok(bundle) => Ok(bundle),
+        Err(tessel_io::IoError::LegacyFormatRequiresConverter { schema_version }) => {
+            Err(OpenBundleError::Legacy { schema_version })
+        }
+        Err(err) => Err(OpenBundleError::Other(err.to_string())),
+    }
+}
+
+fn normalize_bundle_save_path(
+    path: std::path::PathBuf,
+    kind: tessel_io::BundleKind,
+) -> std::path::PathBuf {
+    let expected = match kind {
+        tessel_io::BundleKind::Asset => "tessel",
+        tessel_io::BundleKind::Studio => "tesselstudio",
+    };
+    let matches_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(expected));
+    if matches_ext {
+        path
+    } else {
+        path.with_extension(expected)
+    }
+}
+
+fn prepare_scene_for_bundle_save(scene: &mut SceneState, kind: tessel_io::BundleKind) {
+    if kind != tessel_io::BundleKind::Studio
+        || !scene.render_refs.is_empty()
+        || scene.nodes.is_empty()
+    {
+        return;
+    }
+    let has_pixel = !scene.pixel_canvases.is_empty();
+    let has_voxel = !scene.voxel_volumes.is_empty();
+    let has_poly = !scene.lowpoly_meshes.is_empty();
+    let inferred = if has_poly || scene.character_rig.is_some() {
+        GroupTypeFile::LowPoly
+    } else if has_voxel {
+        GroupTypeFile::Voxel
+    } else if has_pixel {
+        GroupTypeFile::Pixel
+    } else {
+        GroupTypeFile::LowPoly
+    };
+    if let Ok(gp) = GroupPath::studio_group("main") {
+        let mut entry = RenderRefEntry::new(gp.clone(), inferred);
+        entry.member_node_ids = scene.nodes.keys().copied().collect();
+        entry.dirty = true;
+        scene.render_refs.insert(gp.clone(), entry);
+        let _ = scene.recompute_render_ref_bounds(&gp);
+    }
+}
+
+fn save_scene_bundle_to_path(
+    path: &std::path::Path,
+    kind: tessel_io::BundleKind,
+    scene: &SceneState,
+    thumb: Option<&[u8]>,
+) -> Result<tessel_io::BundleSaveReport, String> {
+    let mut prepared = scene.clone();
+    prepare_scene_for_bundle_save(&mut prepared, kind);
+    let mut opts = if kind == tessel_io::BundleKind::Studio {
+        tessel_io::SaveBundleOptions::incremental_dirty_only()
+    } else {
+        tessel_io::SaveBundleOptions::default()
+    };
+    if let Some(png) = thumb {
+        opts = opts.with_thumbnail(png.to_vec());
+    }
+    tessel_io::save_modular_bundle(path, kind, &prepared, &opts).map_err(|e| e.to_string())
 }
 
 fn write_bytes_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
@@ -1515,6 +1625,182 @@ impl StudioState {
         self.pending_mode_switch = None;
         self.pending_quick_start_confirm = None;
         self.pending_close_tab = None;
+        self.walkthrough_character = None;
+    }
+
+    fn open_loaded_bundle_in_gui(
+        &mut self,
+        path: std::path::PathBuf,
+        bundle: tessel_io::LoadedBundle,
+        ctx: Option<&egui::Context>,
+    ) {
+        self.finalize_active_tab_interactions(ctx);
+        let ws_id = crate::tabs::workspace_for_path(&path, &self.settings.workspaces);
+        match self
+            .tabs
+            .open_bundle_in_tab(ws_id, path.clone(), bundle.kind, bundle.scene)
+        {
+            Ok(_) => {
+                self.quick_start.open = false;
+                self.reset_transient_ui_state();
+                if let Some(kind) =
+                    NewProjectKind::from_app_mode(self.tabs.active().scene.active_mode)
+                {
+                    self.new_project_kind = kind;
+                }
+                self.settings.record_recent_project(path);
+                if let Err(err) = self.settings.save(&self.paths) {
+                    tracing::error!("{err}");
+                    self.last_error = Some(err.to_string());
+                }
+            }
+            Err(err) => {
+                self.last_error = Some(err);
+            }
+        }
+    }
+
+    fn set_view_renderer_mode(
+        &mut self,
+        active: bool,
+        helper: Option<ViewRendererHelper>,
+        ctx: Option<&egui::Context>,
+    ) {
+        self.finalize_active_tab_interactions(ctx);
+        let tab = self.tabs.active_mut();
+        let next_helper = helper.unwrap_or(tab.scene.view_renderer.active_helper);
+        if let Err(err) = tab.history.execute(
+            &mut tab.scene,
+            Command::SetViewRenderer {
+                active,
+                helper: Some(next_helper),
+            },
+        ) {
+            self.last_error = Some(format!("View Renderer switch failed: {err}"));
+            return;
+        }
+        if active {
+            self.free_view = true;
+            self.pan_view = false;
+            self.walk_view = false;
+            self.interaction_tool = ui::viewport::ViewportInteractionTool::Select;
+            tab.scene.lowpoly_paint_mode = false;
+            tab.scene.sculpt_mode = false;
+            tab.scene.weight_paint_mode = false;
+            self.walkthrough_bvh.sync(&tab.scene);
+            if next_helper == ViewRendererHelper::SpawnCharacterHelper {
+                let target = tab.camera_3d.target;
+                let yaw = tab.camera_3d.yaw;
+                self.walkthrough_character = Some(tessel_core::spawn_walkthrough_character(
+                    &tab.scene,
+                    &self.walkthrough_bvh,
+                    [target.x, target.z],
+                    target.y,
+                    yaw,
+                    WalkthroughCharacterConfig::default(),
+                ));
+            } else {
+                self.walkthrough_character = None;
+            }
+        } else {
+            self.walkthrough_character = None;
+        }
+    }
+
+    fn respawn_walkthrough_character(&mut self) {
+        let tab = self.tabs.active();
+        self.walkthrough_bvh.sync(&tab.scene);
+        let target = tab.camera_3d.target;
+        let yaw = tab.camera_3d.yaw;
+        self.walkthrough_character = Some(tessel_core::spawn_walkthrough_character(
+            &tab.scene,
+            &self.walkthrough_bvh,
+            [target.x, target.z],
+            target.y,
+            yaw,
+            WalkthroughCharacterConfig::default(),
+        ));
+    }
+
+    fn open_virtual_studio_for_node(
+        &mut self,
+        node_id: NodeId,
+        ctx: Option<&egui::Context>,
+    ) -> Result<TabId, String> {
+        if self.tabs.active().is_virtual_studio() {
+            return Err("Already editing inside Virtual Studio.".into());
+        }
+        if self.tabs.active().scene.is_view_renderer_locked() {
+            return Err("Exit View Renderer before opening Virtual Studio.".into());
+        }
+        let parent_id = self.tabs.active_id();
+        let extraction = tessel_core::extract_virtual_studio_group(
+            &self.tabs.active().scene,
+            None,
+            Some(node_id),
+        )
+        .map_err(|e| e.to_string())?;
+        self.finalize_active_tab_interactions(ctx);
+        let vs_tab_id = self.tabs.open_virtual_studio_tab(parent_id, extraction)?;
+        self.reset_transient_ui_state();
+        if let Some(kind) = NewProjectKind::from_app_mode(self.tabs.active().scene.active_mode) {
+            self.new_project_kind = kind;
+        }
+        let tab = self.tabs.active_mut();
+        ui::viewport::focus_camera_on_selection_or_scene(&tab.scene, &mut tab.camera_3d);
+        Ok(vs_tab_id)
+    }
+
+    fn commit_active_virtual_studio(&mut self, ctx: Option<&egui::Context>) -> Result<(), String> {
+        let vs_tab_id = self.tabs.active_id();
+        let (parent_id, origin, edited_scene) = {
+            let tab = self.tabs.active();
+            let Some(vs) = tab.virtual_studio.as_ref() else {
+                return Err("Active tab is not a Virtual Studio session.".into());
+            };
+            if tab.scene.is_view_renderer_locked() {
+                return Err("Exit View Renderer before committing Virtual Studio edits.".into());
+            }
+            (vs.parent_tab_id, vs.origin.clone(), tab.scene.clone())
+        };
+        self.finalize_active_tab_interactions(ctx);
+        let merged = {
+            let Some(parent) = self.tabs.by_id(parent_id) else {
+                return Err(
+                    "Parent Studio tab was closed; use Save As to export this Virtual Studio scene standalone or Discard & Close."
+                        .into(),
+                );
+            };
+            tessel_core::merge_virtual_studio_into_main(&parent.scene, &origin, &edited_scene)
+                .map_err(|e| e.to_string())?
+        };
+        if let Some(parent) = self.tabs.by_id_mut(parent_id) {
+            parent
+                .history
+                .execute(
+                    &mut parent.scene,
+                    Command::ReplaceSceneState(Arc::new(merged)),
+                )
+                .map_err(|e| format!("Commit Virtual Studio to Main Studio failed: {e}"))?;
+            parent.scene.dirty_viewport = true;
+        }
+        self.close_tab_cleanly(vs_tab_id, ctx);
+        let _ = self.switch_to_tab(parent_id, ctx);
+        Ok(())
+    }
+
+    fn discard_active_virtual_studio(&mut self, ctx: Option<&egui::Context>) {
+        let vs_tab_id = self.tabs.active_id();
+        let parent_id = self
+            .tabs
+            .active()
+            .virtual_studio
+            .as_ref()
+            .map(|vs| vs.parent_tab_id);
+        self.close_tab_cleanly(vs_tab_id, ctx);
+        if let Some(pid) = parent_id {
+            let _ = self.switch_to_tab(pid, ctx);
+        }
     }
 
     fn any_blocking_modal_open(&self) -> bool {
@@ -1528,6 +1814,7 @@ impl StudioState {
             || self.about_open
             || self.command_palette.open
             || self.export_dialog.open
+            || self.converter_dialog.open
             || self.settings_dialog.open
             || self.mcp_dialog.open
             || self.last_error.is_some()
@@ -1607,6 +1894,7 @@ impl Default for StudioState {
             pan_axis_lock: tessel_render::PanAxisLock::Free,
             walk_view: false,
             export_dialog,
+            converter_dialog: ui::converter_dialog::ConverterDialogState::default(),
             settings_dialog,
             mcp_dialog: ui::mcp_dialog::McpDialogState::default(),
             ai_state,
@@ -1617,6 +1905,8 @@ impl Default for StudioState {
                 error_message: None,
                 example_thumbs: None,
             },
+            walkthrough_bvh: TwoLevelBvh::new(),
+            walkthrough_character: None,
             about_open: false,
             shortcuts_open: false,
             confirm_new_project: false,
@@ -1821,11 +2111,17 @@ impl GpuState {
         let mut save_and_quit = std::mem::take(&mut studio.pending_save_and_quit);
         let mut quick_action_confirmed = false;
         let mut export_action = ui::export_dialog::ExportAction::None;
+        let mut converter_action = ui::converter_dialog::ConverterAction::None;
+        let mut vs_bar_action = ui::virtual_studio_bar::VirtualStudioBarAction::None;
+        let mut vr_bar_action = ui::view_renderer_bar::ViewRendererBarAction::None;
+        let mut open_vs_node: Option<NodeId> = None;
+        let mut palette_open_vs = false;
         let mut rig_io = ui::RigIoRequests::default();
         let mut tab_bar_actions = ui::tab_bar::TabBarActions::default();
         let mut removed_workspace_id: Option<String> = None;
 
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
+            ui::set_active_tab_is_virtual_studio(ctx, studio.tabs.active().is_virtual_studio());
             let scene_uid_key = egui::Id::new("tessel_last_scene_uid");
             let cur_uid = studio.tabs.active().scene.scene_uid();
             let prev_uid = ctx.data(|d| d.get_temp::<u64>(scene_uid_key));
@@ -1880,6 +2176,7 @@ impl GpuState {
                 || studio.about_open
                 || studio.command_palette.open
                 || studio.export_dialog.open
+                || studio.converter_dialog.open
                 || studio.settings_dialog.open
                 || studio.mcp_dialog.open
                 || studio.last_error.is_some();
@@ -1892,16 +2189,118 @@ impl GpuState {
                 || studio.shortcuts_open
                 || studio.about_open
                 || studio.export_dialog.open
+                || studio.converter_dialog.open
                 || studio.settings_dialog.open
                 || studio.mcp_dialog.open
                 || studio.last_error.is_some();
             let vp_phys = self.viewport_renderer.size();
             let ppp_cur = ctx.pixels_per_point().max(0.5);
             let viewport_logical_size = [vp_phys.0 as f32 / ppp_cur, vp_phys.1 as f32 / ppp_cur];
-            if studio.tabs.active().scene.active_mode == tessel_core::AppMode::Pixel {
+            let view_renderer_active = studio.tabs.active().scene.view_renderer.active;
+            if view_renderer_active {
+                studio.walk_view = false;
+                if !ctx.wants_keyboard_input() && !modal_blocking_shortcuts {
+                    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        vr_bar_action = ui::view_renderer_bar::ViewRendererBarAction::ExitViewRenderer;
+                    } else {
+                        let helper = studio.tabs.active().scene.view_renderer.active_helper;
+                        let (forward, right, up, sprint, jump_pressed, step_dt) = ctx.input(|i| {
+                            let mut f = 0.0_f32;
+                            let mut r = 0.0_f32;
+                            let mut u = 0.0_f32;
+                            if i.key_down(egui::Key::W) || i.key_down(egui::Key::ArrowUp) {
+                                f += 1.0;
+                            }
+                            if i.key_down(egui::Key::S) || i.key_down(egui::Key::ArrowDown) {
+                                f -= 1.0;
+                            }
+                            if i.key_down(egui::Key::D) || i.key_down(egui::Key::ArrowRight) {
+                                r += 1.0;
+                            }
+                            if i.key_down(egui::Key::A) || i.key_down(egui::Key::ArrowLeft) {
+                                r -= 1.0;
+                            }
+                            if i.key_down(egui::Key::E) {
+                                u += 1.0;
+                            }
+                            if i.key_down(egui::Key::Q) {
+                                u -= 1.0;
+                            }
+                            (
+                                f,
+                                r,
+                                u,
+                                i.modifiers.shift,
+                                i.key_pressed(egui::Key::Space),
+                                i.stable_dt.clamp(0.0, 0.1),
+                            )
+                        });
+                        match helper {
+                            ViewRendererHelper::CameraWalkNoclip => {
+                                studio.walkthrough_character = None;
+                                if forward != 0.0 || right != 0.0 || up != 0.0 {
+                                    let speed = if sprint { 11.25_f32 } else { 4.5_f32 };
+                                    let tab = studio.tabs.active_mut();
+                                    tab.camera_3d_target = None;
+                                    tab.camera_3d.walk_noclip(
+                                        forward * speed * step_dt,
+                                        right * speed * step_dt,
+                                        up * speed * step_dt,
+                                    );
+                                    ctx.request_repaint();
+                                }
+                            }
+                            ViewRendererHelper::SpawnCharacterHelper => {
+                                let tab = studio.tabs.active_mut();
+                                studio.walkthrough_bvh.sync(&tab.scene);
+                                if studio.walkthrough_character.is_none() {
+                                    let t = tab.camera_3d.target;
+                                    studio.walkthrough_character =
+                                        Some(tessel_core::spawn_walkthrough_character(
+                                            &tab.scene,
+                                            &studio.walkthrough_bvh,
+                                            [t.x, t.z],
+                                            t.y,
+                                            tab.camera_3d.yaw,
+                                            WalkthroughCharacterConfig::default(),
+                                        ));
+                                }
+                                if let Some(ch) = studio.walkthrough_character.as_mut() {
+                                    let input = WalkthroughInput {
+                                        move_forward: forward,
+                                        move_right: right,
+                                        sprint,
+                                        jump_pressed,
+                                        yaw: tab.camera_3d.yaw,
+                                    };
+                                    tessel_core::step_walkthrough_character(
+                                        ch,
+                                        &tab.scene,
+                                        &studio.walkthrough_bvh,
+                                        input,
+                                        step_dt,
+                                    );
+                                    tab.camera_3d_target = None;
+                                    tab.camera_3d.target = ch.feet_position
+                                        + glam::Vec3::Y * (ch.config.height * 0.78);
+                                    if forward != 0.0
+                                        || right != 0.0
+                                        || jump_pressed
+                                        || !ch.grounded
+                                        || ch.velocity.length_squared() > 1e-4
+                                    {
+                                        ctx.request_repaint();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if studio.tabs.active().scene.active_mode == tessel_core::AppMode::Pixel {
                 studio.walk_view = false;
             }
-            if studio.walk_view
+            if !view_renderer_active
+                && studio.walk_view
                 && studio.tabs.active().scene.active_mode != tessel_core::AppMode::Pixel
                 && !ctx.wants_keyboard_input()
                 && !modal_blocking_shortcuts
@@ -2000,16 +2399,21 @@ impl GpuState {
                     top_actions.save_project = true;
                 }
                 if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::O)) {
-                    top_actions.open_project = true;
+                    top_actions.open_bundle_folder = true;
                 }
-                if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::I)) {
-                    top_actions.import_mesh = true;
-                }
-                if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::N)) {
-                    top_actions.new_project = true;
+                if !view_renderer_active {
+                    if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::I)) {
+                        top_actions.import_mesh = true;
+                    }
+                    if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::N)) {
+                        top_actions.new_project = true;
+                    }
                 }
             }
             let mcp_port = studio.live_mcp.as_ref().map(|h| h.port);
+            let is_studio_workspace = studio.tabs.active().is_studio_workspace();
+            ui::set_active_tab_is_studio_workspace(ctx, is_studio_workspace);
+            let mut requested_poly_entry = None;
             let bar = {
                 let tab = studio.tabs.active_mut();
                 ui::top_bar::show_top_bar(
@@ -2019,21 +2423,31 @@ impl GpuState {
                     self.software_fallback,
                     &mut studio.export_dialog.open,
                     mcp_port,
+                    is_studio_workspace,
                 )
             };
             top_actions.open_mcp |= bar.open_mcp;
             top_actions.save_project |= bar.save_project;
             top_actions.save_as_project |= bar.save_as_project;
             top_actions.open_project |= bar.open_project;
+            top_actions.open_bundle_folder |= bar.open_bundle_folder;
+            top_actions.open_converter |= bar.open_converter;
+            top_actions.toggle_view_renderer |= bar.toggle_view_renderer;
             top_actions.new_project |= bar.new_project;
+            top_actions.new_studio_project |= bar.new_studio_project;
             top_actions.import_mesh |= bar.import_mesh;
             top_actions.import_vox |= bar.import_vox;
+            top_actions.import_studio_tessel_folder |= bar.import_studio_tessel_folder;
+            top_actions.import_studio_mesh_module |= bar.import_studio_mesh_module;
             top_actions.open_settings |= bar.open_settings;
             top_actions.open_welcome |= bar.open_welcome;
             top_actions.open_about |= bar.open_about;
             top_actions.open_shortcuts |= bar.open_shortcuts;
             if let Some(mode) = bar.request_mode_switch {
                 requested_mode = Some(mode);
+            }
+            if let Some(tier) = bar.request_poly_entry {
+                requested_poly_entry = Some(tier);
             }
 
             tab_bar_actions = ui::tab_bar::show_tab_bar(
@@ -2042,6 +2456,24 @@ impl GpuState {
                 studio.tabs.active_id(),
                 &studio.settings.workspaces,
             );
+
+            if let Some(vs_session) = studio.tabs.active().virtual_studio.as_ref() {
+                vs_bar_action = ui::virtual_studio_bar::show_virtual_studio_bar(
+                    ctx,
+                    vs_session,
+                    studio.tabs.active().scene.is_view_renderer_locked(),
+                );
+            }
+            if studio.tabs.active().scene.view_renderer.active {
+                let bar_act = ui::view_renderer_bar::show_view_renderer_bar(
+                    ctx,
+                    studio.tabs.active().scene.view_renderer,
+                    studio.walkthrough_character.as_ref(),
+                );
+                if bar_act != ui::view_renderer_bar::ViewRendererBarAction::None {
+                    vr_bar_action = bar_act;
+                }
+            }
 
             {
                 let tab = studio.tabs.active();
@@ -2060,13 +2492,28 @@ impl GpuState {
             {
                 let tab = studio.tabs.active_mut();
                 ui::timeline::show_timeline(ctx, &mut tab.scene, &mut tab.history);
-                rig_io.merge(ui::toolbar::show_toolbar(
-                    ctx,
-                    &mut tab.scene,
-                    &mut tab.history,
-                    &mut studio.interaction_tool,
-                    &mut studio.free_view,
-                ));
+                if tab.is_studio_workspace() {
+                    let studio_tb = ui::studio_panel::show_studio_left_toolbar(
+                        ctx,
+                        &mut tab.scene,
+                        &mut tab.history,
+                        &mut studio.interaction_tool,
+                        &mut studio.show_transform_gizmo,
+                        &mut studio.gizmo_mode,
+                        &mut studio.free_view,
+                    );
+                    top_actions.import_studio_tessel_folder |= studio_tb.import_tessel_folder;
+                    top_actions.import_studio_mesh_module |= studio_tb.import_mesh_module;
+                    top_actions.toggle_view_renderer |= studio_tb.toggle_view_renderer;
+                } else {
+                    rig_io.merge(ui::toolbar::show_toolbar(
+                        ctx,
+                        &mut tab.scene,
+                        &mut tab.history,
+                        &mut studio.interaction_tool,
+                        &mut studio.free_view,
+                    ));
+                }
             }
             let prev_uid_before_inspector = studio.tabs.active().scene.scene_uid();
             {
@@ -2096,6 +2543,9 @@ impl GpuState {
             }
             if studio.tabs.active().scene.scene_uid() != prev_uid_before_inspector {
                 studio.sync_after_external_scene_replace();
+            }
+            if let Some(nid) = ui::take_open_virtual_studio_request(ctx) {
+                open_vs_node = Some(nid);
             }
             if let Some(saved_path) = studio.ai_state.last_saved_path.take() {
                 let tab = studio.tabs.active_mut();
@@ -2145,6 +2595,8 @@ impl GpuState {
                 &studio.tabs.active().camera_3d,
                 &mut studio.export_dialog,
             );
+            converter_action =
+                ui::converter_dialog::show_converter_dialog(ctx, &mut studio.converter_dialog);
             removed_workspace_id = ui::settings_dialog::show_settings_dialog(
                 ctx,
                 ui::settings_dialog::SettingsDialogContext {
@@ -2205,6 +2657,9 @@ impl GpuState {
                         free_view: &mut studio.free_view,
                         pan_view: &mut studio.pan_view,
                         walk_view: &mut studio.walk_view,
+                        toggle_view_renderer: &mut top_actions.toggle_view_renderer,
+                        open_virtual_studio: &mut palette_open_vs,
+                        open_converter: &mut top_actions.open_converter,
                     },
                 );
             }
@@ -2212,6 +2667,39 @@ impl GpuState {
                 NewProjectKind::from_app_mode(studio.tabs.active().scene.active_mode)
             {
                 studio.tabs.active_mut().character_origin = current_kind;
+            }
+            if let Some(target_tier) = requested_poly_entry {
+                let target_kind = NewProjectKind::from_poly_entry_tier(target_tier);
+                let tab = studio.tabs.active();
+                let already_active = !tab.is_studio_workspace()
+                    && tab.scene.active_mode == tessel_core::AppMode::LowPoly
+                    && tab.scene.single_asset_type_file() == target_tier;
+                if !already_active {
+                    let has_unsaved = tab.is_dirty();
+                    let has_saved_file = tab.project_files.current_path.is_some();
+                    if should_confirm_discard(&tab.scene, has_unsaved, has_saved_file) {
+                        studio.pending_mode_switch = Some(PendingModeSwitch { target_kind });
+                    } else {
+                        studio.pending_mode_switch = None;
+                        studio.new_project_kind = target_kind;
+                        studio.pending_new_project = Some(target_kind);
+                    }
+                }
+            }
+            if top_actions.new_studio_project {
+                top_actions.new_studio_project = false;
+                let tab = studio.tabs.active();
+                let has_unsaved = tab.is_dirty();
+                let has_saved_file = tab.project_files.current_path.is_some();
+                if should_confirm_discard(&tab.scene, has_unsaved, has_saved_file) {
+                    studio.pending_mode_switch = Some(PendingModeSwitch {
+                        target_kind: NewProjectKind::TesselStudio,
+                    });
+                } else {
+                    studio.pending_mode_switch = None;
+                    studio.new_project_kind = NewProjectKind::TesselStudio;
+                    studio.pending_new_project = Some(NewProjectKind::TesselStudio);
+                }
             }
             if let Some(target_mode) = requested_mode {
                 let tab = studio.tabs.active_mut();
@@ -2306,23 +2794,56 @@ impl GpuState {
                         .collapsible(false)
                         .resizable(false)
                         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                        .fixed_size(egui::vec2(380.0, 165.0))
+                        .fixed_size(egui::vec2(420.0, 210.0))
                         .show(ctx, |ui| {
                             ui.label(
-                                egui::RichText::new("Select project type:")
+                                egui::RichText::new("Select workspace:")
                                     .strong()
                                     .size(12.0)
                                     .color(ui::theme::tokens::ON_SURFACE),
                             );
-                            ui.add_space(6.0);
+                            ui.add_space(4.0);
                             ui.horizontal(|ui| {
-                                for kind in NewProjectKind::ALL {
-                                    let selected = studio.new_project_kind == kind;
-                                    if ui.selectable_label(selected, kind.label()).clicked() {
-                                        studio.new_project_kind = kind;
-                                    }
+                                let is_tessel = !studio.new_project_kind.is_studio();
+                                if ui
+                                    .selectable_label(is_tessel, "Tessel (.tessel Asset)")
+                                    .clicked()
+                                    && !is_tessel
+                                {
+                                    studio.new_project_kind = NewProjectKind::Voxel;
+                                }
+                                if ui
+                                    .selectable_label(!is_tessel, "Tessel Studio (.tesselstudio)")
+                                    .clicked()
+                                {
+                                    studio.new_project_kind = NewProjectKind::TesselStudio;
                                 }
                             });
+                            ui.add_space(8.0);
+                            if studio.new_project_kind.is_studio() {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Modular multi-group assembly workspace: all mediums render together with Structural Clay Pass & View Renderer walkthrough.",
+                                    )
+                                    .size(11.0)
+                                    .color(ui::theme::tokens::ON_SURFACE_VARIANT),
+                                );
+                            } else {
+                                ui.label(
+                                    egui::RichText::new("Asset medium / poly entry tier:")
+                                        .size(11.0)
+                                        .color(ui::theme::tokens::ON_SURFACE_VARIANT),
+                                );
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    for kind in NewProjectKind::TESSEL_ASSET_KINDS {
+                                        let selected = studio.new_project_kind == kind;
+                                        if ui.selectable_label(selected, kind.label()).clicked() {
+                                            studio.new_project_kind = kind;
+                                        }
+                                    }
+                                });
+                            }
                             if has_unsaved {
                                 ui.add_space(8.0);
                                 ui.label(
@@ -2644,33 +3165,19 @@ impl GpuState {
                     }
                 }
                 ui::quick_start::QuickStartAction::OpenRecent(path) => {
-                    match tessel_io::load_tessel_project(&path).map_err(|e| e.to_string()) {
-                        Ok(loaded) => {
-                            studio.finalize_active_tab_interactions(Some(&self.egui_ctx));
-                            let ws_id =
-                                crate::tabs::workspace_for_path(&path, &studio.settings.workspaces);
-                            match studio.tabs.open_file_in_tab(ws_id, path.clone(), loaded) {
-                                Ok(_) => {
-                                    studio.quick_start.open = false;
-                                    studio.reset_transient_ui_state();
-                                    if let Some(kind) = NewProjectKind::from_app_mode(
-                                        studio.tabs.active().scene.active_mode,
-                                    ) {
-                                        studio.new_project_kind = kind;
-                                    }
-                                    studio.settings.record_recent_project(path);
-                                    if let Err(err) = studio.settings.save(&studio.paths) {
-                                        tracing::error!("{err}");
-                                        studio.last_error = Some(err.to_string());
-                                    }
-                                }
-                                Err(err) => {
-                                    studio.last_error = Some(err);
-                                }
-                            }
+                    match load_project_or_detect_legacy(&path) {
+                        Ok(bundle) => {
+                            studio.open_loaded_bundle_in_gui(path, bundle, Some(&self.egui_ctx));
                             ui_dirty_post_ui = true;
                         }
-                        Err(err) => {
+                        Err(OpenBundleError::Legacy { schema_version }) => {
+                            studio.quick_start.open = false;
+                            studio
+                                .converter_dialog
+                                .open_for_legacy_file(path, schema_version);
+                            ui_dirty_post_ui = true;
+                        }
+                        Err(OpenBundleError::Other(err)) => {
                             studio.quick_start.open = true;
                             studio.quick_start.error_message = Some(err);
                             ui_dirty_post_ui = true;
@@ -2831,6 +3338,37 @@ impl GpuState {
                 ui_dirty_post_ui = true;
             }
         }
+        match studio.jobs.import_studio_module.poll() {
+            Ok(Some(Some((origin_tab_id, origin_gen, _path, res)))) => {
+                match res {
+                    Ok(prepared) => {
+                        if let Some(tab) = studio
+                            .tabs
+                            .by_id_mut(origin_tab_id)
+                            .filter(|t| t.scene_generation == origin_gen)
+                        {
+                            if let Err(err) = tab.history.execute(&mut tab.scene, prepared.command)
+                            {
+                                let msg = format!("Import studio module failed: {err}");
+                                tracing::error!("{msg}");
+                                studio.last_error = Some(msg);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format!("Import studio module failed: {err}");
+                        tracing::error!("{msg}");
+                        studio.last_error = Some(msg);
+                    }
+                }
+                ui_dirty_post_ui = true;
+            }
+            Ok(Some(None)) | Ok(None) => {}
+            Err(err) => {
+                studio.last_error = Some(err.into());
+                ui_dirty_post_ui = true;
+            }
+        }
         match studio.jobs.import_mesh.poll() {
             Ok(Some(Some((origin_tab_id, origin_gen, _path, res)))) => {
                 match res {
@@ -2873,31 +3411,16 @@ impl GpuState {
         match studio.jobs.open_project.poll() {
             Ok(Some(Some((path, res)))) => {
                 match res {
-                    Ok(loaded) => {
-                        studio.finalize_active_tab_interactions(Some(&self.egui_ctx));
-                        let ws_id =
-                            crate::tabs::workspace_for_path(&path, &studio.settings.workspaces);
-                        match studio.tabs.open_file_in_tab(ws_id, path.clone(), loaded) {
-                            Ok(_) => {
-                                studio.quick_start.open = false;
-                                studio.reset_transient_ui_state();
-                                if let Some(kind) = NewProjectKind::from_app_mode(
-                                    studio.tabs.active().scene.active_mode,
-                                ) {
-                                    studio.new_project_kind = kind;
-                                }
-                                studio.settings.record_recent_project(path);
-                                if let Err(err) = studio.settings.save(&studio.paths) {
-                                    tracing::error!("{err}");
-                                    studio.last_error = Some(err.to_string());
-                                }
-                            }
-                            Err(err) => {
-                                studio.last_error = Some(err);
-                            }
-                        }
+                    Ok(bundle) => {
+                        studio.open_loaded_bundle_in_gui(path, bundle, Some(&self.egui_ctx));
                     }
-                    Err(err) => {
+                    Err(OpenBundleError::Legacy { schema_version }) => {
+                        studio.quick_start.open = false;
+                        studio
+                            .converter_dialog
+                            .open_for_legacy_file(path, schema_version);
+                    }
+                    Err(OpenBundleError::Other(err)) => {
                         let msg = format!("Open project failed: {err}");
                         tracing::error!("{msg}");
                         studio.last_error = Some(msg);
@@ -2911,10 +3434,73 @@ impl GpuState {
                 ui_dirty_post_ui = true;
             }
         }
+        match studio.jobs.browse_converter_files.poll() {
+            Ok(Some(Some(paths))) => {
+                studio.converter_dialog.add_source_paths(paths);
+                ui_dirty_post_ui = true;
+            }
+            Ok(Some(None)) | Ok(None) => {}
+            Err(err) => {
+                studio.last_error = Some(err.into());
+                ui_dirty_post_ui = true;
+            }
+        }
+        match studio.jobs.browse_converter_output_dir.poll() {
+            Ok(Some(Some(dir))) => {
+                studio.converter_dialog.output_dir = Some(dir);
+                ui_dirty_post_ui = true;
+            }
+            Ok(Some(None)) | Ok(None) => {}
+            Err(err) => {
+                studio.last_error = Some(err.into());
+                ui_dirty_post_ui = true;
+            }
+        }
+        match studio.jobs.convert_legacy.poll() {
+            Ok(Some(outcomes)) => {
+                studio.converter_dialog.is_running = false;
+                let auto_open_target =
+                    if studio.converter_dialog.auto_open_converted && outcomes.len() == 1 {
+                        outcomes[0]
+                            .result
+                            .as_ref()
+                            .ok()
+                            .map(|rep| rep.output_path.clone())
+                    } else {
+                        None
+                    };
+                studio.converter_dialog.results = outcomes;
+                if let Some(out_path) = auto_open_target {
+                    match load_project_or_detect_legacy(&out_path) {
+                        Ok(bundle) => {
+                            studio.open_loaded_bundle_in_gui(
+                                out_path,
+                                bundle,
+                                Some(&self.egui_ctx),
+                            );
+                            studio.converter_dialog.open = false;
+                        }
+                        Err(OpenBundleError::Other(err)) => {
+                            studio.last_error =
+                                Some(format!("Converted bundle failed to open: {err}"));
+                        }
+                        Err(OpenBundleError::Legacy { .. }) => {}
+                    }
+                }
+                ui_dirty_post_ui = true;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                studio.converter_dialog.is_running = false;
+                studio.last_error = Some(err.into());
+                ui_dirty_post_ui = true;
+            }
+        }
         match studio.jobs.save_project.poll() {
             Ok(Some(Some(SaveJobOutcome::Saved {
                 tab_id,
                 path,
+                kind,
                 revision,
                 generation,
                 save_and_quit,
@@ -2928,10 +3514,14 @@ impl GpuState {
                             up_to_date = same_gen && tab.scene.revision == revision;
                             if same_gen {
                                 if up_to_date {
-                                    tab.finish_save(path.clone(), revision);
+                                    tab.finish_save_bundle(path.clone(), kind, revision);
+                                    for entry in tab.scene.render_refs.values_mut() {
+                                        entry.dirty = false;
+                                    }
                                     studio.quick_start.has_recovery =
                                         tab.project_files.has_recovery_snapshot();
                                 } else {
+                                    tab.bundle_kind = kind;
                                     tab.set_file_path(Some(path.clone()));
                                 }
                                 studio.settings.record_recent_project(path);
@@ -3245,6 +3835,141 @@ impl GpuState {
             }
         }
 
+        if top_actions.toggle_view_renderer {
+            let currently_active = studio.tabs.active().scene.view_renderer.active;
+            studio.set_view_renderer_mode(!currently_active, None, Some(&self.egui_ctx));
+            ui_dirty_post_ui = true;
+        }
+        match vr_bar_action {
+            ui::view_renderer_bar::ViewRendererBarAction::None => {}
+            ui::view_renderer_bar::ViewRendererBarAction::SetHelper(helper) => {
+                studio.set_view_renderer_mode(true, Some(helper), Some(&self.egui_ctx));
+                ui_dirty_post_ui = true;
+            }
+            ui::view_renderer_bar::ViewRendererBarAction::RespawnCharacter => {
+                studio.respawn_walkthrough_character();
+                ui_dirty_post_ui = true;
+            }
+            ui::view_renderer_bar::ViewRendererBarAction::ExitViewRenderer => {
+                studio.set_view_renderer_mode(false, None, Some(&self.egui_ctx));
+                ui_dirty_post_ui = true;
+            }
+        }
+        match vs_bar_action {
+            ui::virtual_studio_bar::VirtualStudioBarAction::None => {}
+            ui::virtual_studio_bar::VirtualStudioBarAction::SwitchStage(stage) => {
+                let tab = studio.tabs.active_mut();
+                tessel_core::apply_virtual_studio_stage(&mut tab.scene, stage);
+                if let Some(vs) = tab.virtual_studio.as_mut() {
+                    vs.stage = stage;
+                }
+                ui_dirty_post_ui = true;
+            }
+            ui::virtual_studio_bar::VirtualStudioBarAction::SaveAndClose => {
+                if let Err(err) = studio.commit_active_virtual_studio(Some(&self.egui_ctx)) {
+                    studio.last_error = Some(err);
+                }
+                ui_dirty_post_ui = true;
+            }
+            ui::virtual_studio_bar::VirtualStudioBarAction::DiscardAndClose => {
+                studio.discard_active_virtual_studio(Some(&self.egui_ctx));
+                ui_dirty_post_ui = true;
+            }
+        }
+        if palette_open_vs && open_vs_node.is_none() {
+            open_vs_node = studio.tabs.active().scene.selected_node;
+            if open_vs_node.is_none() {
+                studio.last_error =
+                    Some("Select a node or group in the Scene Outliner first.".into());
+                ui_dirty_post_ui = true;
+            }
+        }
+        if let Some(nid) = open_vs_node {
+            if let Err(err) = studio.open_virtual_studio_for_node(nid, Some(&self.egui_ctx)) {
+                studio.last_error = Some(err);
+            }
+            ui_dirty_post_ui = true;
+        }
+        if top_actions.open_converter {
+            studio.converter_dialog.open_batch_dialog();
+            ui_dirty_post_ui = true;
+        }
+        match converter_action {
+            ui::converter_dialog::ConverterAction::None => {}
+            ui::converter_dialog::ConverterAction::BrowseFiles => {
+                if !studio.jobs.browse_converter_files.is_busy() {
+                    studio.jobs.browse_converter_files.spawn(|| {
+                        rfd::FileDialog::new()
+                            .set_title("Select Legacy .tessel (v1/v2) Files")
+                            .add_filter("Legacy Tessel (.tessel)", &["tessel"])
+                            .pick_files()
+                    });
+                }
+            }
+            ui::converter_dialog::ConverterAction::BrowseOutputDir => {
+                if !studio.jobs.browse_converter_output_dir.is_busy() {
+                    studio.jobs.browse_converter_output_dir.spawn(|| {
+                        rfd::FileDialog::new()
+                            .set_title("Select Converter Output Directory")
+                            .pick_folder()
+                    });
+                }
+            }
+            ui::converter_dialog::ConverterAction::RunConversion => {
+                if !studio.jobs.convert_legacy.is_busy()
+                    && !studio.converter_dialog.source_paths.is_empty()
+                {
+                    let sources = studio.converter_dialog.source_paths.clone();
+                    let output_dir = studio.converter_dialog.output_dir.clone();
+                    let opts = studio.converter_dialog.to_conversion_options();
+                    studio.converter_dialog.is_running = true;
+                    studio.converter_dialog.results.clear();
+                    studio.jobs.convert_legacy.spawn(move || {
+                        sources
+                            .into_iter()
+                            .map(|src| {
+                                let explicit_out = output_dir.as_ref().map(|dir| {
+                                    let fname = src
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or("converted.tessel");
+                                    dir.join(fname)
+                                });
+                                let result = tessel_io::convert_legacy_tessel(
+                                    &src,
+                                    explicit_out.as_deref(),
+                                    &opts,
+                                )
+                                .map_err(|e| e.to_string());
+                                ui::converter_dialog::ConverterFileOutcome {
+                                    source_path: src,
+                                    result,
+                                }
+                            })
+                            .collect()
+                    });
+                    ui_dirty_post_ui = true;
+                }
+            }
+            ui::converter_dialog::ConverterAction::OpenConverted(path) => {
+                match load_project_or_detect_legacy(&path) {
+                    Ok(bundle) => {
+                        studio.open_loaded_bundle_in_gui(path, bundle, Some(&self.egui_ctx));
+                        studio.converter_dialog.open = false;
+                    }
+                    Err(OpenBundleError::Other(err)) => {
+                        studio.last_error = Some(format!("Open converted bundle failed: {err}"));
+                    }
+                    Err(OpenBundleError::Legacy { schema_version }) => {
+                        studio
+                            .converter_dialog
+                            .open_for_legacy_file(path, schema_version);
+                    }
+                }
+                ui_dirty_post_ui = true;
+            }
+        }
         if top_actions.open_settings {
             studio.settings_dialog.open = true;
         }
@@ -3291,6 +4016,37 @@ impl GpuState {
                 });
             }
         }
+        if top_actions.import_studio_tessel_folder || top_actions.import_studio_mesh_module {
+            if studio.jobs.import_studio_module.is_busy() {
+                studio.last_error = Some("A studio module import dialog is already open.".into());
+                ui_dirty_post_ui = true;
+            } else {
+                let pick_folder = top_actions.import_studio_tessel_folder;
+                let origin_tab_id = studio.tabs.active_id();
+                let origin_gen = studio.tabs.active().scene_generation;
+                let scene_snapshot = studio.tabs.active().scene.clone();
+                let opts = tessel_io::ModuleImportOptions {
+                    target: tessel_io::ModuleImportTarget::Studio,
+                    placement: tessel_io::ContextualGroupPlacement::Auto,
+                    ..tessel_io::ModuleImportOptions::default()
+                };
+                studio.jobs.import_studio_module.spawn(move || {
+                    let path = if pick_folder {
+                        rfd::FileDialog::new()
+                            .set_title("Import Standalone .tessel Asset Folder")
+                            .pick_folder()?
+                    } else {
+                        rfd::FileDialog::new()
+                            .set_title("Import 3D Studio Module (.glb / .obj)")
+                            .add_filter("3D Module (.glb, .obj)", &["glb", "obj"])
+                            .pick_file()?
+                    };
+                    let res = tessel_io::prepare_module_import(&scene_snapshot, &path, &opts)
+                        .map_err(|e| e.to_string());
+                    Some((origin_tab_id, origin_gen, path, res))
+                });
+            }
+        }
         if top_actions.import_mesh {
             if studio.jobs.import_mesh.is_busy() {
                 studio.last_error = Some("A mesh import dialog is already open.".into());
@@ -3325,7 +4081,15 @@ impl GpuState {
                 Some("Rotated MCP token. Update your client config.".into());
         }
         if top_actions.save_project || top_actions.save_as_project || save_and_quit {
-            if studio.jobs.save_project.is_busy() {
+            if studio.tabs.active().is_virtual_studio()
+                && !top_actions.save_as_project
+                && !save_and_quit
+            {
+                if let Err(err) = studio.commit_active_virtual_studio(Some(&self.egui_ctx)) {
+                    studio.last_error = Some(err);
+                }
+                ui_dirty_post_ui = true;
+            } else if studio.jobs.save_project.is_busy() {
                 if save_and_quit {
                     studio.confirm_exit = true;
                 }
@@ -3339,39 +4103,74 @@ impl GpuState {
                 let force_save_as = top_actions.save_as_project && !save_and_quit;
                 let active_tab = studio.tabs.active();
                 let tab_id = active_tab.tab_id;
-                let current_path = if force_save_as {
+                let raw_current_path = if force_save_as {
                     None
                 } else {
                     active_tab.project_files.current_path.clone()
                 };
+                // Refuse overwriting a legacy regular file directly; prompt Save As to create a v3 directory bundle.
+                let current_path = raw_current_path.filter(|p| !p.exists() || p.is_dir());
+                let kind =
+                    crate::tabs::infer_bundle_kind(&active_tab.scene, current_path.as_deref());
                 let scene_snapshot = active_tab.scene.clone();
                 let generation = active_tab.scene_generation;
                 studio.jobs.save_project.spawn(move || {
                     let target = match current_path {
                         Some(p) => Some(p),
-                        None => rfd::FileDialog::new()
-                            .add_filter("Tessel Project", &["tessel"])
-                            .set_file_name("untitled.tessel")
-                            .save_file(),
+                        None => {
+                            let (filter_name, ext, default_name) = match kind {
+                                tessel_io::BundleKind::Studio => (
+                                    "Tessel Studio Bundle (.tesselstudio)",
+                                    "tesselstudio",
+                                    "untitled.tesselstudio",
+                                ),
+                                tessel_io::BundleKind::Asset => {
+                                    ("Tessel Asset Bundle (.tessel)", "tessel", "untitled.tessel")
+                                }
+                            };
+                            rfd::FileDialog::new()
+                                .add_filter(filter_name, &[ext])
+                                .set_file_name(default_name)
+                                .save_file()
+                                .map(|p| normalize_bundle_save_path(p, kind))
+                        }
                     };
                     let Some(path) = target else {
                         return Some(SaveJobOutcome::Cancelled { save_and_quit });
                     };
+                    let effective_kind =
+                        crate::tabs::infer_bundle_kind(&scene_snapshot, Some(&path));
                     let revision = scene_snapshot.revision;
-                    let result = tessel_io::save_tessel_project_with_thumbnail(
+                    let result = save_scene_bundle_to_path(
                         &path,
+                        effective_kind,
                         &scene_snapshot,
                         thumb.as_deref(),
                     )
-                    .map_err(|e| e.to_string());
+                    .map(|_| ());
                     Some(SaveJobOutcome::Saved {
                         tab_id,
                         path,
+                        kind: effective_kind,
                         revision,
                         generation,
                         save_and_quit,
                         result,
                     })
+                });
+            }
+        }
+        if top_actions.open_bundle_folder {
+            if studio.jobs.open_project.is_busy() {
+                studio.last_error = Some("A project open dialog is already open.".into());
+                ui_dirty_post_ui = true;
+            } else {
+                studio.jobs.open_project.spawn(|| {
+                    let path = rfd::FileDialog::new()
+                        .set_title("Open Tessel Bundle Folder (.tessel / .tesselstudio)")
+                        .pick_folder()?;
+                    let res = load_project_or_detect_legacy(&path);
+                    Some((path, res))
                 });
             }
         }
@@ -3382,9 +4181,10 @@ impl GpuState {
             } else {
                 studio.jobs.open_project.spawn(|| {
                     let path = rfd::FileDialog::new()
-                        .add_filter("Tessel Project", &["tessel"])
+                        .set_title("Open Legacy .tessel File (v1/v2)")
+                        .add_filter("Tessel Project (.tessel)", &["tessel"])
                         .pick_file()?;
-                    let res = tessel_io::load_tessel_project(&path).map_err(|e| e.to_string());
+                    let res = load_project_or_detect_legacy(&path);
                     Some((path, res))
                 });
             }
@@ -3440,6 +4240,7 @@ impl GpuState {
                     studio.settings.apply_default_environment(&mut next_scene);
                     studio.replace_scene(next_scene, next_history, true);
                     let tab = studio.tabs.active_mut();
+                    tab.bundle_kind = kind.bundle_kind();
                     tab.set_file_path(None);
                     tab.project_files.mark_baseline_revision(tab.scene.revision);
                     ui_dirty_post_ui = true;
@@ -3492,9 +4293,28 @@ impl GpuState {
             studio.tabs.active().render_preview,
             studio.show_transform_gizmo,
         );
+        let walkthrough_capsule = {
+            let vr = studio.tabs.active().scene.view_renderer;
+            if vr.active && vr.active_helper == ViewRendererHelper::SpawnCharacterHelper {
+                studio
+                    .walkthrough_character
+                    .map(|ch| WalkthroughCapsuleOverlay {
+                        feet_position: ch.feet_position.to_array(),
+                        height: ch.config.height,
+                        radius: ch.config.radius,
+                        yaw: ch.yaw,
+                        grounded: ch.grounded,
+                        blocked_by_wall: ch.blocked_by_wall,
+                    })
+            } else {
+                None
+            }
+        };
         self.viewport_renderer.set_gizmo_mode(studio.gizmo_mode);
         self.viewport_renderer.set_show_gizmo(show_3d_gizmo);
         self.viewport_renderer.set_placement_ghost(placement_ghost);
+        self.viewport_renderer
+            .set_walkthrough_capsule(walkthrough_capsule);
         studio.mcp_debouncer.flush();
         {
             let tab = studio.tabs.active_mut();
@@ -3508,8 +4328,14 @@ impl GpuState {
             );
             tab.scene.dirty_viewport = false;
         }
+        // MF5c / au-008: when GPU upload budget defers remaining dirty refs to the next frame,
+        // automatically request an immediate repaint so progressive streaming drains seamlessly.
+        let has_pending_gpu_rebuilds = self.viewport_renderer.has_pending_gpu_rebuilds();
+        if has_pending_gpu_rebuilds {
+            self.egui_ctx.request_repaint();
+        }
 
-        let egui_repaint = if ui_dirty_post_ui {
+        let egui_repaint = if ui_dirty_post_ui || has_pending_gpu_rebuilds {
             Duration::ZERO
         } else {
             full_output
@@ -3555,7 +4381,9 @@ impl GpuState {
         let pixels_per_point = full_output.pixels_per_point;
         {
             let tab = studio.tabs.active_mut();
-            if tab.scene.active_mode == tessel_core::AppMode::Pixel {
+            if tab.scene.active_mode == tessel_core::AppMode::Pixel
+                && !tab.scene.is_view_renderer_locked()
+            {
                 let active_key = tab.scene.active_pixel_node().and_then(|nid| {
                     tab.scene
                         .pixel_canvases
@@ -4971,5 +5799,164 @@ mod tests {
             ));
         let raw = client.join().unwrap();
         assert!(raw.contains("chunk not found"));
+    }
+
+    #[test]
+    fn mf5c_open_detects_legacy_zip_and_roundtrips_modular_v3_bundles() {
+        let base =
+            std::env::temp_dir().join(format!("tessel_mf5c_bundle_io_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. Legacy v1/v2 ZIP .tessel file must trigger OpenBundleError::Legacy so Converter opens!
+        let legacy_path = base.join("old_asset.tessel");
+        let mut legacy_scene = SceneState::new();
+        Command::CreatePrimitiveMesh {
+            name: "LegacyCube".into(),
+            kind: tessel_core::PrimitiveKind::Cube,
+            size: 1.0,
+            material: tessel_core::PaletteIndex::DEFAULT_ACTIVE,
+        }
+        .apply(&mut legacy_scene)
+        .unwrap();
+        tessel_io::save_tessel_project_atomic(&legacy_path, &legacy_scene).unwrap();
+        assert!(matches!(
+            load_project_or_detect_legacy(&legacy_path),
+            Err(OpenBundleError::Legacy { schema_version: 2 })
+        ));
+
+        // 2. Modular v3 .tesselstudio bundle saves and loads cleanly via app helpers.
+        let mut studio_scene = SceneState::new();
+        Command::CreatePrimitiveMesh {
+            name: "HouseMesh".into(),
+            kind: tessel_core::PrimitiveKind::Cube,
+            size: 2.0,
+            material: tessel_core::PaletteIndex::DEFAULT_ACTIVE,
+        }
+        .apply(&mut studio_scene)
+        .unwrap();
+        let studio_path =
+            normalize_bundle_save_path(base.join("town"), tessel_io::BundleKind::Studio);
+        assert_eq!(
+            studio_path.extension().and_then(|e| e.to_str()),
+            Some("tesselstudio")
+        );
+        save_scene_bundle_to_path(
+            &studio_path,
+            tessel_io::BundleKind::Studio,
+            &studio_scene,
+            None,
+        )
+        .unwrap();
+        let loaded = load_project_or_detect_legacy(&studio_path)
+            .ok()
+            .expect("modular v3 .tesselstudio bundle must load cleanly");
+        assert_eq!(loaded.kind, tessel_io::BundleKind::Studio);
+        assert_eq!(loaded.scene.nodes.len(), 1);
+        assert!(!loaded.scene.render_refs.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mf5c_virtual_studio_roundtrip_commits_atomically_and_view_renderer_locks() {
+        let mut studio = StudioState::default();
+        let main_tab_id = studio.tabs.active_id();
+
+        // Author a Studio scene with 2 separate groups: 'house' and 'tree'.
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        history
+            .execute(
+                &mut scene,
+                Command::CreatePrimitiveMesh {
+                    name: "House".into(),
+                    kind: tessel_core::PrimitiveKind::Cube,
+                    size: 2.0,
+                    material: tessel_core::PaletteIndex::DEFAULT_ACTIVE,
+                },
+            )
+            .unwrap();
+        let house_id = scene.selected_node.unwrap();
+        let gp_house = GroupPath::studio_group("house").unwrap();
+        let mut ref_house = RenderRefEntry::new(gp_house.clone(), GroupTypeFile::LowPoly);
+        ref_house.member_node_ids.insert(house_id);
+        ref_house.dirty = false;
+        history
+            .execute(&mut scene, Command::UpsertRenderRef(ref_house))
+            .unwrap();
+
+        history
+            .execute(
+                &mut scene,
+                Command::CreatePrimitiveMesh {
+                    name: "Tree".into(),
+                    kind: tessel_core::PrimitiveKind::Cube,
+                    size: 1.0,
+                    material: tessel_core::PaletteIndex::DEFAULT_ACTIVE,
+                },
+            )
+            .unwrap();
+        let tree_id = scene.selected_node.unwrap();
+        let gp_tree = GroupPath::studio_group("tree").unwrap();
+        let mut ref_tree = RenderRefEntry::new(gp_tree.clone(), GroupTypeFile::LowPoly);
+        ref_tree.member_node_ids.insert(tree_id);
+        ref_tree.dirty = false;
+        history
+            .execute(&mut scene, Command::UpsertRenderRef(ref_tree))
+            .unwrap();
+        // Reset dirty flags after UpsertRenderRef.
+        for e in scene.render_refs.values_mut() {
+            e.dirty = false;
+        }
+        studio.replace_scene(scene, history, true);
+
+        // Open 'house' in Virtual Studio -> switches to isolated VS tab.
+        let vs_id = studio.open_virtual_studio_for_node(house_id, None).unwrap();
+        assert_eq!(studio.tabs.active_id(), vs_id);
+        assert!(studio.tabs.active().is_virtual_studio());
+        assert_eq!(studio.tabs.active().scene.nodes.len(), 1);
+
+        // Step through Virtual Studio stages and edit the house node.
+        {
+            let tab = studio.tabs.active_mut();
+            tessel_core::apply_virtual_studio_stage(
+                &mut tab.scene,
+                tessel_core::VirtualStudioStage::TexturingStudio,
+            );
+            tab.history
+                .execute(
+                    &mut tab.scene,
+                    Command::RenameNode {
+                        node_id: house_id,
+                        name: "HouseEdited".into(),
+                    },
+                )
+                .unwrap();
+        }
+
+        // Save & Close -> merges atomically into Main Studio with only 'house' marked dirty!
+        let undo_before = studio.tabs.by_id(main_tab_id).unwrap().history.undo_len();
+        studio.commit_active_virtual_studio(None).unwrap();
+        assert_eq!(studio.tabs.active_id(), main_tab_id);
+        assert!(!studio.tabs.active().is_virtual_studio());
+        assert_eq!(
+            studio.tabs.active().scene.nodes[&house_id].name,
+            "HouseEdited"
+        );
+        assert!(studio.tabs.active().scene.render_refs[&gp_house].dirty);
+        assert!(!studio.tabs.active().scene.render_refs[&gp_tree].dirty);
+        assert_eq!(studio.tabs.active().history.undo_len(), undo_before + 1);
+
+        // Entering View Renderer with SpawnCharacterHelper spawns capsule and enforces read-only lock.
+        studio.set_view_renderer_mode(true, Some(ViewRendererHelper::SpawnCharacterHelper), None);
+        assert!(studio.tabs.active().scene.is_view_renderer_locked());
+        assert!(studio.walkthrough_character.is_some());
+        assert!(studio.open_virtual_studio_for_node(house_id, None).is_err());
+
+        // Exiting View Renderer clears capsule and unlocks authoring.
+        studio.set_view_renderer_mode(false, None, None);
+        assert!(!studio.tabs.active().scene.is_view_renderer_locked());
+        assert!(studio.walkthrough_character.is_none());
     }
 }

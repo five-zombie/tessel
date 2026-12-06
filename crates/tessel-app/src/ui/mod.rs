@@ -1,4 +1,5 @@
 pub mod command_palette;
+pub mod converter_dialog;
 pub mod export_dialog;
 pub mod icons;
 pub mod inspector;
@@ -10,12 +11,15 @@ pub mod rotate_gizmo;
 pub mod settings_dialog;
 pub mod shortcuts_dialog;
 pub mod status_bar;
+pub mod studio_panel;
 pub mod tab_bar;
 pub mod theme;
 pub mod timeline;
 pub mod toolbar;
 pub mod top_bar;
+pub mod view_renderer_bar;
 pub mod viewport;
+pub mod virtual_studio_bar;
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use tessel_core::{AppMode, Command, HistoryStack, SceneState, SkyPreset, ViewportBackgroundMode};
@@ -73,6 +77,9 @@ impl<T: Send + 'static> AsyncJobSlot<T> {
 const UI_LAST_ERROR_ID: &str = "tessel_ui_last_error";
 const UI_RIG_STATUS_ID: &str = "tessel_ui_rig_status";
 const UI_ACTIVE_DEBOUNCES_ID: &str = "tessel_active_debounces";
+const UI_VIRTUAL_STUDIO_REQ_ID: &str = "tessel_virtual_studio_open_req";
+const UI_ACTIVE_TAB_IS_VS_ID: &str = "tessel_active_tab_is_virtual_studio";
+const UI_ACTIVE_TAB_IS_STUDIO_ID: &str = "tessel_active_tab_is_studio_workspace";
 
 /// Shared label lookup for optional `BoneId` combos.
 pub(crate) fn bone_label_or(
@@ -351,6 +358,40 @@ pub fn push_ui_error(ctx: &egui::Context, err: impl std::fmt::Display) {
     let msg = err.to_string();
     tracing::warn!("UI command error: {msg}");
     ctx.data_mut(|d| d.insert_temp(egui::Id::new(UI_LAST_ERROR_ID), msg));
+}
+
+/// Records whether the currently rendered tab is a Virtual Studio tab so nested UI panels
+/// (such as the Outliner) can disable recursive Virtual Studio isolation.
+pub fn set_active_tab_is_virtual_studio(ctx: &egui::Context, is_vs: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(UI_ACTIVE_TAB_IS_VS_ID), is_vs));
+}
+
+/// Reads whether the currently rendered tab is a Virtual Studio tab.
+pub fn active_tab_is_virtual_studio(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::new(UI_ACTIVE_TAB_IS_VS_ID)))
+        .unwrap_or(false)
+}
+
+/// Records whether the currently rendered tab is a `.tesselstudio` Assembly workspace (`MF5d`).
+pub fn set_active_tab_is_studio_workspace(ctx: &egui::Context, is_studio: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(UI_ACTIVE_TAB_IS_STUDIO_ID), is_studio));
+}
+
+/// Reads whether the currently rendered tab is a `.tesselstudio` Assembly workspace (`MF5d`).
+pub fn active_tab_is_studio_workspace(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::new(UI_ACTIVE_TAB_IS_STUDIO_ID)))
+        .unwrap_or(false)
+}
+
+/// Requests opening the given `NodeId` (and its owning Studio group, if any) in Virtual Studio.
+pub fn request_open_virtual_studio(ctx: &egui::Context, node_id: tessel_core::NodeId) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(UI_VIRTUAL_STUDIO_REQ_ID), node_id.0));
+}
+
+/// Drains any pending Virtual Studio open request triggered during the current frame.
+pub fn take_open_virtual_studio_request(ctx: &egui::Context) -> Option<tessel_core::NodeId> {
+    ctx.data_mut(|d| d.remove_temp::<u64>(egui::Id::new(UI_VIRTUAL_STUDIO_REQ_ID)))
+        .map(tessel_core::NodeId)
 }
 
 /// Drains any pending UI command error recorded during the current frame.

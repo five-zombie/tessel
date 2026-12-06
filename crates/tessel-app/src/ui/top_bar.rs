@@ -1,5 +1,5 @@
 use egui::{CornerRadius, Frame, Margin, RichText, Stroke};
-use tessel_core::{AppMode, Command, HistoryStack, SceneState, ViewportShadingMode};
+use tessel_core::{AppMode, Command, GroupTypeFile, HistoryStack, SceneState, ViewportShadingMode};
 
 use super::icons::{self, ToolIcon};
 use super::theme::tokens;
@@ -10,14 +10,21 @@ pub struct TopBarActions {
     pub save_project: bool,
     pub save_as_project: bool,
     pub open_project: bool,
+    pub open_bundle_folder: bool,
+    pub open_converter: bool,
+    pub toggle_view_renderer: bool,
     pub new_project: bool,
+    pub new_studio_project: bool,
     pub import_mesh: bool,
     pub import_vox: bool,
+    pub import_studio_tessel_folder: bool,
+    pub import_studio_mesh_module: bool,
     pub open_settings: bool,
     pub open_welcome: bool,
     pub open_about: bool,
     pub open_shortcuts: bool,
     pub request_mode_switch: Option<AppMode>,
+    pub request_poly_entry: Option<GroupTypeFile>,
 }
 
 pub fn show_top_bar(
@@ -27,6 +34,7 @@ pub fn show_top_bar(
     software_fallback: bool,
     export_open: &mut bool,
     mcp_port: Option<u16>,
+    is_studio_workspace: bool,
 ) -> TopBarActions {
     let mut actions = TopBarActions::default();
     let frame = Frame::NONE
@@ -38,19 +46,85 @@ pub fn show_top_bar(
         .exact_height(40.0)
         .frame(frame)
         .show(ctx, |ui| {
+            let view_locked = scene.is_view_renderer_locked();
             ui.horizontal_centered(|ui| {
                 ui.label(
-                    RichText::new("TESSEL")
-                        .strong()
-                        .size(13.5)
-                        .color(tokens::ON_SURFACE),
+                    RichText::new(if is_studio_workspace {
+                        "TESSEL STUDIO"
+                    } else {
+                        "TESSEL"
+                    })
+                    .strong()
+                    .size(13.5)
+                    .color(if is_studio_workspace {
+                        tokens::PRIMARY
+                    } else {
+                        tokens::ON_SURFACE
+                    }),
                 );
-                if icons::hud_icon_button(ui, ToolIcon::NewProject, "New project", false) {
-                    actions.new_project = true;
-                }
-                if icons::hud_icon_button(ui, ToolIcon::Open, "Open project", false) {
-                    actions.open_project = true;
-                }
+                ui.add_enabled_ui(!view_locked, |ui| {
+                    let new_btn = ui.menu_button(
+                        RichText::new(ToolIcon::NewProject.glyph())
+                            .size(16.0)
+                            .color(tokens::ON_SURFACE),
+                        |ui| {
+                            ui.set_min_width(240.0);
+                            if ui
+                                .button("New → Tessel (.tessel Asset)... (Ctrl+N)")
+                                .on_hover_text(
+                                    "Standalone single-asset workspace (Pixel / Voxel / Low-Poly / Mid-Poly / Character)",
+                                )
+                                .clicked()
+                            {
+                                actions.new_project = true;
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button("New → Tessel Studio (.tesselstudio Assembly)")
+                                .on_hover_text(
+                                    "Modular multi-group assembly workspace (all mediums together + Structural Clay + View Renderer)",
+                                )
+                                .clicked()
+                            {
+                                actions.new_studio_project = true;
+                                ui.close_menu();
+                            }
+                        },
+                    );
+                    new_btn
+                        .response
+                        .on_hover_text("New → Tessel (.tessel) or Tessel Studio (.tesselstudio)");
+                });
+                let open_btn = ui.menu_button(
+                    RichText::new(ToolIcon::Open.glyph())
+                        .size(16.0)
+                        .color(tokens::ON_SURFACE),
+                    |ui| {
+                        ui.set_min_width(240.0);
+                        if ui
+                            .button("Open Bundle Folder (.tessel / .tesselstudio)... (Ctrl+O)")
+                            .clicked()
+                        {
+                            actions.open_bundle_folder = true;
+                            ui.close_menu();
+                        }
+                        if ui.button("Open Legacy .tessel File (v1/v2)...").clicked() {
+                            actions.open_project = true;
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui
+                            .button("Convert Legacy .tessel (v1/v2 -> v3)...")
+                            .clicked()
+                        {
+                            actions.open_converter = true;
+                            ui.close_menu();
+                        }
+                    },
+                );
+                open_btn
+                    .response
+                    .on_hover_text("Open Bundle Folder / Legacy .tessel / Converter");
                 let save_btn = ui.menu_button(
                     RichText::new(ToolIcon::Save.glyph())
                         .size(16.0)
@@ -68,37 +142,181 @@ pub fn show_top_bar(
                     },
                 );
                 save_btn.response.on_hover_text("Save / Save As");
-                let import_btn = ui.menu_button(
-                    RichText::new(ToolIcon::Import.glyph())
-                        .size(16.0)
-                        .color(tokens::ON_SURFACE),
-                    |ui| {
-                        ui.set_min_width(175.0);
-                        if ui.button("Import 3D Mesh (.obj / .glb)").clicked() {
-                            actions.import_mesh = true;
-                            ui.close_menu();
-                        }
-                        if ui.button("Import Voxel (.vox)").clicked() {
-                            actions.import_vox = true;
-                            ui.close_menu();
-                        }
-                    },
-                );
-                import_btn
-                    .response
-                    .on_hover_text("Import (.obj / .glb / .vox)");
+                ui.add_enabled_ui(!view_locked, |ui| {
+                    let import_btn = ui.menu_button(
+                        RichText::new(ToolIcon::Import.glyph())
+                            .size(16.0)
+                            .color(tokens::ON_SURFACE),
+                        |ui| {
+                            if is_studio_workspace {
+                                ui.set_min_width(230.0);
+                                if ui
+                                    .button("Import .tessel Asset Folder...")
+                                    .on_hover_text(
+                                        "Import standalone .tessel asset into main group-scene or selected child-group (rejects nested .tesselstudio)",
+                                    )
+                                    .clicked()
+                                {
+                                    actions.import_studio_tessel_folder = true;
+                                    ui.close_menu();
+                                }
+                                if ui
+                                    .button("Import 3D Module (.glb / .obj)...")
+                                    .on_hover_text(
+                                        "Import .glb or .obj module into main group-scene or selected child-group",
+                                    )
+                                    .clicked()
+                                {
+                                    actions.import_studio_mesh_module = true;
+                                    ui.close_menu();
+                                }
+                            } else {
+                                ui.set_min_width(175.0);
+                                if ui.button("Import 3D Mesh (.obj / .glb)").clicked() {
+                                    actions.import_mesh = true;
+                                    ui.close_menu();
+                                }
+                                if ui.button("Import Voxel (.vox)").clicked() {
+                                    actions.import_vox = true;
+                                    ui.close_menu();
+                                }
+                            }
+                        },
+                    );
+                    import_btn.response.on_hover_text(if is_studio_workspace {
+                        "Import Studio Module (.tessel / .glb / .obj)"
+                    } else {
+                        "Import (.obj / .glb / .vox)"
+                    });
+                });
                 ui.separator();
 
-                for mode in AppMode::ALL {
-                    let icon = match mode {
-                        AppMode::Pixel => ToolIcon::ModePixel,
-                        AppMode::Voxel => ToolIcon::ModeVoxel,
-                        AppMode::LowPoly => ToolIcon::ModeLowPoly,
-                        AppMode::Character => ToolIcon::ModeCharacter,
+                if is_studio_workspace {
+                    // Tessel Studio: no Pixel/Voxel/Poly switcher; all mediums render together
+                    // and each group-scene/child-group carries its own `type_file`.
+                    ui.label(
+                        RichText::new("ASSEMBLY · ALL MEDIUMS")
+                            .strong()
+                            .size(10.5)
+                            .color(tokens::ON_SURFACE_VARIANT),
+                    );
+                    ui.add_enabled_ui(!view_locked, |ui| {
+                        let clay_active = scene.studio_render_config.structural_clay_only;
+                        let clay_btn = egui::Button::new(
+                            RichText::new("Clay Pass")
+                                .strong()
+                                .size(11.0)
+                                .color(if clay_active {
+                                    tokens::ON_PRIMARY
+                                } else {
+                                    tokens::ON_SURFACE_VARIANT
+                                }),
+                        )
+                        .fill(if clay_active {
+                            tokens::PRIMARY_CONTAINER
+                        } else {
+                            tokens::SURFACE_HIGH
+                        })
+                        .corner_radius(CornerRadius::same(4));
+                        if ui
+                            .add(clay_btn)
+                            .on_hover_text(
+                                "Structural Clay Pass — bypasses heavy textures, glass refraction, and bloom for high-FPS modular assembly",
+                            )
+                            .clicked()
+                        {
+                            let mut next = scene.studio_render_config;
+                            next.structural_clay_only = !clay_active;
+                            super::exec_history(
+                                ui.ctx(),
+                                history,
+                                scene,
+                                Command::SetStudioRenderConfig(next),
+                            );
+                        }
+                    });
+                } else {
+                    // Standalone Tessel: Pixel | Voxel | Poly ▾ (Low-Poly / Mid-Poly) | Character
+                    let pixel_selected = scene.active_mode == AppMode::Pixel;
+                    if icons::hud_icon_button_enabled(
+                        ui,
+                        ToolIcon::ModePixel,
+                        "Pixel",
+                        pixel_selected,
+                        !view_locked,
+                    ) && !pixel_selected
+                    {
+                        actions.request_mode_switch = Some(AppMode::Pixel);
+                    }
+
+                    let voxel_selected = scene.active_mode == AppMode::Voxel;
+                    if icons::hud_icon_button_enabled(
+                        ui,
+                        ToolIcon::ModeVoxel,
+                        "Voxel",
+                        voxel_selected,
+                        !view_locked,
+                    ) && !voxel_selected
+                    {
+                        actions.request_mode_switch = Some(AppMode::Voxel);
+                    }
+
+                    let poly_selected = scene.active_mode == AppMode::LowPoly;
+                    let active_tier = scene.single_asset_type_file();
+                    let poly_label = if poly_selected {
+                        format!("{} {} ▾", ToolIcon::ModeLowPoly.glyph(), active_tier.label())
+                    } else {
+                        format!("{} Poly ▾", ToolIcon::ModeLowPoly.glyph())
                     };
-                    let selected = scene.active_mode == mode;
-                    if icons::hud_icon_button(ui, icon, mode.label(), selected) && !selected {
-                        actions.request_mode_switch = Some(mode);
+                    ui.add_enabled_ui(!view_locked, |ui| {
+                        let poly_btn = ui.menu_button(
+                            RichText::new(poly_label)
+                                .strong()
+                                .size(11.5)
+                                .color(if poly_selected {
+                                    tokens::PRIMARY
+                                } else {
+                                    tokens::ON_SURFACE
+                                }),
+                            |ui| {
+                                ui.set_min_width(185.0);
+                                for tier in GroupTypeFile::POLY_ENTRY_TIERS {
+                                    let is_cur = poly_selected && active_tier == tier;
+                                    let desc = match tier {
+                                        GroupTypeFile::LowPoly => {
+                                            "Hard-edge & low-polygon silhouette (upgradeable to Low-Mid-Poly)"
+                                        }
+                                        GroupTypeFile::MidPoly => {
+                                            "Smooth bevels & normal control (upgradeable to Mid-High-Poly)"
+                                        }
+                                        _ => "",
+                                    };
+                                    if ui
+                                        .selectable_label(is_cur, tier.label())
+                                        .on_hover_text(desc)
+                                        .clicked()
+                                    {
+                                        actions.request_poly_entry = Some(tier);
+                                        ui.close_menu();
+                                    }
+                                }
+                            },
+                        );
+                        poly_btn.response.on_hover_text(
+                            "Poly ▾ — Start in Low-Poly or Mid-Poly (1-click upgrade available in Inspector)",
+                        );
+                    });
+
+                    let char_selected = scene.active_mode == AppMode::Character;
+                    if icons::hud_icon_button_enabled(
+                        ui,
+                        ToolIcon::ModeCharacter,
+                        "Character",
+                        char_selected,
+                        !view_locked,
+                    ) && !char_selected
+                    {
+                        actions.request_mode_switch = Some(AppMode::Character);
                     }
                 }
 
@@ -109,7 +327,7 @@ pub fn show_top_bar(
                     ToolIcon::Undo,
                     "Undo",
                     false,
-                    history.can_undo(),
+                    !view_locked && history.can_undo(),
                 ) {
                     super::undo_history(ui.ctx(), history, scene);
                 }
@@ -119,69 +337,98 @@ pub fn show_top_bar(
                     ToolIcon::Redo,
                     "Redo",
                     false,
-                    history.can_redo(),
+                    !view_locked && history.can_redo(),
                 ) {
                     super::redo_history(ui.ctx(), history, scene);
                 }
 
-                if scene.active_mode != AppMode::Pixel {
+                if !is_studio_workspace && scene.active_mode != AppMode::Pixel {
                     ui.separator();
-                    let cur = scene.shading_mode;
-                    egui::ComboBox::from_id_salt("top_bar_shading_mode")
-                        .width(96.0)
-                        .selected_text(shading_mode_label(cur))
-                        .show_ui(ui, |ui| {
-                            for mode in [
-                                ViewportShadingMode::Pbr,
-                                ViewportShadingMode::NprSumie,
-                                ViewportShadingMode::SilhouetteCheck,
-                                ViewportShadingMode::LuminanceValueCheck,
-                            ] {
-                                if ui
-                                    .selectable_label(cur == mode, shading_mode_label(mode))
-                                    .clicked()
-                                    && cur != mode
-                                {
-                                    super::exec_history(
-                                        ui.ctx(),
-                                        history,
-                                        scene,
-                                        Command::SetShadingMode(mode),
-                                    );
+                    ui.add_enabled_ui(!view_locked, |ui| {
+                        let cur = scene.shading_mode;
+                        egui::ComboBox::from_id_salt("top_bar_shading_mode")
+                            .width(96.0)
+                            .selected_text(shading_mode_label(cur))
+                            .show_ui(ui, |ui| {
+                                for mode in [
+                                    ViewportShadingMode::Pbr,
+                                    ViewportShadingMode::NprSumie,
+                                    ViewportShadingMode::SilhouetteCheck,
+                                    ViewportShadingMode::LuminanceValueCheck,
+                                ] {
+                                    if ui
+                                        .selectable_label(cur == mode, shading_mode_label(mode))
+                                        .clicked()
+                                        && cur != mode
+                                    {
+                                        super::exec_history(
+                                            ui.ctx(),
+                                            history,
+                                            scene,
+                                            Command::SetShadingMode(mode),
+                                        );
+                                    }
                                 }
-                            }
-                        });
-                    let draft_active = scene.draft_mode;
-                    let draft_btn = egui::Button::new(
-                        RichText::new("Draft")
-                            .strong()
-                            .size(11.0)
-                            .color(if draft_active {
-                                tokens::ON_PRIMARY
-                            } else {
-                                tokens::ON_SURFACE_VARIANT
-                            }),
-                    )
-                    .fill(if draft_active {
-                        tokens::PRIMARY_CONTAINER
-                    } else {
-                        tokens::SURFACE_HIGH
-                    })
-                    .corner_radius(CornerRadius::same(4));
-                    if ui
-                        .add(draft_btn)
-                        .on_hover_text(
-                            "Draft / Solid Mode — bypasses 4× MSAA, shadow map, glass refraction, fog & bloom for cooler/faster 3D modeling",
+                            });
+                        let draft_active = scene.draft_mode;
+                        let draft_btn = egui::Button::new(
+                            RichText::new("Draft")
+                                .strong()
+                                .size(11.0)
+                                .color(if draft_active {
+                                    tokens::ON_PRIMARY
+                                } else {
+                                    tokens::ON_SURFACE_VARIANT
+                                }),
                         )
-                        .clicked()
-                    {
-                        super::exec_history(
-                            ui.ctx(),
-                            history,
-                            scene,
-                            Command::SetDraftMode(!draft_active),
-                        );
-                    }
+                        .fill(if draft_active {
+                            tokens::PRIMARY_CONTAINER
+                        } else {
+                            tokens::SURFACE_HIGH
+                        })
+                        .corner_radius(CornerRadius::same(4));
+                        if ui
+                            .add(draft_btn)
+                            .on_hover_text(
+                                "Draft / Solid Mode — bypasses 4× MSAA, shadow map, glass refraction, fog & bloom for cooler/faster 3D modeling",
+                            )
+                            .clicked()
+                        {
+                            super::exec_history(
+                                ui.ctx(),
+                                history,
+                                scene,
+                                Command::SetDraftMode(!draft_active),
+                            );
+                        }
+                    });
+                }
+
+                ui.separator();
+                let vr_btn = egui::Button::new(
+                    RichText::new("View Renderer")
+                        .strong()
+                        .size(11.0)
+                        .color(if view_locked {
+                            tokens::ON_PRIMARY
+                        } else {
+                            tokens::ON_SURFACE
+                        }),
+                )
+                .fill(if view_locked {
+                    tokens::PRIMARY_CONTAINER
+                } else {
+                    tokens::SURFACE_HIGH
+                })
+                .corner_radius(CornerRadius::same(4));
+                if ui
+                    .add(vr_btn)
+                    .on_hover_text(
+                        "View Renderer — unified Poly + Voxel + Pixel 3D walkthrough (100% read-only lock, Camera Walk Noclip & Spawn Character Helper)",
+                    )
+                    .clicked()
+                {
+                    actions.toggle_view_renderer = true;
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -260,5 +507,51 @@ fn shading_mode_label(mode: ViewportShadingMode) -> &'static str {
         ViewportShadingMode::NprSumie => "NPR Sumi-e",
         ViewportShadingMode::SilhouetteCheck => "Silhouette",
         ViewportShadingMode::LuminanceValueCheck => "Luminance",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tabs::{create_project_scene, NewProjectKind};
+
+    #[test]
+    fn mf5d_top_bar_renders_both_tessel_and_tessel_studio_workspaces_cleanly() {
+        let ctx = egui::Context::default();
+
+        // 1. Standalone Tessel (Mid-Poly entry)
+        let (mut asset_scene, mut asset_history) =
+            create_project_scene(NewProjectKind::MidPoly).unwrap();
+        let mut export_open = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let act = show_top_bar(
+                ctx,
+                &mut asset_scene,
+                &mut asset_history,
+                false,
+                &mut export_open,
+                None,
+                false,
+            );
+            assert!(!act.new_studio_project);
+            assert_eq!(act.request_poly_entry, None);
+        });
+
+        // 2. Tessel Studio workspace
+        let (mut studio_scene, mut studio_history) =
+            create_project_scene(NewProjectKind::TesselStudio).unwrap();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let act = show_top_bar(
+                ctx,
+                &mut studio_scene,
+                &mut studio_history,
+                false,
+                &mut export_open,
+                Some(8765),
+                true,
+            );
+            assert!(!act.import_studio_tessel_folder);
+            assert!(!act.import_studio_mesh_module);
+        });
     }
 }
