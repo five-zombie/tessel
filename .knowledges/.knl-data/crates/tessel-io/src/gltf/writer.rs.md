@@ -10,14 +10,15 @@
 - `GltfExtensionFlags.to_extensions_used` (method, line 77) calls 0 linked, 6 skipped (local-receiver 6)
 - `GltfExtensionFlags.to_extensions_required` (method, line 97) calls 0 linked, 2 skipped (local-receiver 2)
 - `build_material_extensions` (function, line 106) calls 0 linked, 11 skipped (local-receiver 11)
-- `build_palette_group_material_json` (function, line 140) calls 1 linked, 6 skipped (local-receiver 5, external-callee 1)
-- `push_view_strided` (function, line 192) calls 1 linked, 5 skipped (local-receiver 5)
-- `push_positions_accessor` (function, line 219) calls 3 linked, 10 skipped (external-callee 3, local-receiver 7)
-- `push_normals_accessor` (function, line 270) calls 3 linked, 8 skipped (external-callee 3, local-receiver 5)
-- `push_uvs_accessor` (function, line 303) calls 3 linked, 8 skipped (external-callee 3, local-receiver 5)
-- `push_indices_accessor` (function, line 335) calls 2 linked, 3 skipped (external-callee 1, local-receiver 2)
-- `export_glb_bytes` (function, line 356) calls 2 linked, 0 skipped
-- `export_glb_bytes_with_options` (function, line 364) calls 2 linked, 0 skipped
-- `export_glb_bytes_with_glb_options` (function, line 377) calls 3 linked, 0 skipped
-- `export_glb_bytes_inner` (function, line 388) calls 56 linked, 983 skipped (local-receiver 890, external-callee 93)
-- `MaterialKey` (type, line 1947)
+- `append_c2b_material_extras` (function, line 141) calls 0 linked, 10 skipped (local-receiver 10)
+- `build_palette_group_material_json` (function, line 171) calls 2 linked, 17 skipped (local-receiver 15, external-callee 2)
+- `push_view_strided` (function, line 244) calls 1 linked, 5 skipped (local-receiver 5)
+- `push_positions_accessor` (function, line 271) calls 3 linked, 10 skipped (external-callee 3, local-receiver 7)
+- `push_normals_accessor` (function, line 322) calls 3 linked, 8 skipped (external-callee 3, local-receiver 5)
+- `push_uvs_accessor` (function, line 355) calls 3 linked, 8 skipped (external-callee 3, local-receiver 5)
+- `push_indices_accessor` (function, line 387) calls 2 linked, 3 skipped (external-callee 1, local-receiver 2)
+- `export_glb_bytes` (function, line 408) calls 2 linked, 0 skipped
+- `export_glb_bytes_with_options` (function, line 416) calls 2 linked, 0 skipped
+- `export_glb_bytes_with_glb_options` (function, line 429) calls 3 linked, 0 skipped
+- `export_glb_bytes_inner` (function, line 440) calls 57 linked, 984 skipped (local-receiver 891, external-callee 93)
+- `MaterialKey` (type, line 1999)

@@ -22,3 +22,4 @@
 - `g1_glb_export_separates_unrigged_nodes_from_skinned_nodes` (function, line 1455) calls 5 linked, 58 skipped (local-receiver 58)
 - `h1_glb_export_writes_hdr_emissive_transmission_and_ior_extensions` (function, line 1553) calls 9 linked, 45 skipped (local-receiver 45)
 - `empty_scene_glb_returns_empty_canvas_instead_of_zero_length_buffer` (function, line 1699) calls 1 linked, 0 skipped
+- `c2b_glb_export_writes_safe_alpha_fallback_and_roundtrips_wrap_sss_and_dissolve_extras` (function, line 1708) calls 8 linked, 28 skipped (local-receiver 28)

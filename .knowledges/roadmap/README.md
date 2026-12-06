@@ -3,7 +3,7 @@
 Indeks rencana pengembangan bertahap untuk **Tessel**:
 
 - [`plan.md`](./plan.md) — Milestone engineering dari Phase 0 (Fondasi Workspace) hingga Phase 7 (v1.0 Foundation).
-- [`tini-plan.md`](./tini-plan.md) — Status baseline workspace terkini (`v5.9`, 214 MCP tools / 209 Direct AI, `v1.0`–`v5.9` + Post-v5.3 Phase A–C + Post-v5.4 Phase F–I + Post-v5.9 Phase J–R + Dynamic Settings Parity **S1–S5** + Phase **W (`W1–W4`)** + Audit v5 Remediation **`X1–X6d`: DONE** + Viewport Background Options **`B1–B4`: DONE** + IBL/Hemisphere & Multi-Light **`C1a–C1b`: DONE** + Real-Time SSAO **`C1c`: DONE** + Tessel & Tessel Studio Modular Format **`MF1a–MF6`: DONE**, **543/543 tests passing**, **23/23 `gpu_smoke`**).
+- [`tini-plan.md`](./tini-plan.md) — Status baseline workspace terkini (`v5.9`, **216 MCP tools** / **211 Direct AI**, `v1.0`–`v5.9` + Post-v5.3 Phase A–C + Post-v5.4 Phase F–I + Post-v5.9 Phase J–R + Dynamic Settings Parity **S1–S5** + Phase **W (`W1–W4`)** + Audit v5 Remediation **`X1–X6d`: DONE** + Viewport Background Options **`B1–B4`: DONE** + IBL/Hemisphere & Multi-Light **`C1a–C1b`: DONE** + Real-Time SSAO **`C1c`: DONE** + Soft Shadows, Wrap/SSS & Dissolve **`C2a–C2b`: DONE** + Tessel & Tessel Studio Modular Format **`MF1a–MF6`: DONE**, **547/547 tests passing**, **24/24 `gpu_smoke`**).
 - [`post-v5-3-roadmap-plan.md`](./post-v5-3-roadmap-plan.md) — Roadmap terpadu pasca-`v5.3` (`DONE` — Phase A–C & `v5.4` selesai; sisa `E3`/`E4`/`E6`–`E8` & `v5.5`–`v5.9` diselesaikan melalui `post-v5-4-hardening-and-stabilization-plan.md`).
 - [`post-v5-4-hardening-and-stabilization-plan.md`](./post-v5-4-hardening-and-stabilization-plan.md) — Roadmap pasca-`v5.4` (`DONE` — Phase F–I selesai) hasil sintesis seluruh audit, limitasi, dan sisa item `PROPOSED`, dengan evaluasi routing `plan-model-routing-v1`.
 - [`post-v5-9-audit-and-polish-plan.md`](./post-v5-9-audit-and-polish-plan.md) — Roadmap pasca-`v5.9` (`DONE` — Phase J–M selesai) hasil sintesis sisa temuan audit (`full-workspace-audit_v3.md`) dan limitasi opsional (`known-limitations.md`), dengan evaluasi routing `plan-model-routing-v1`.
@@ -24,7 +24,7 @@ Indeks rencana pengembangan bertahap untuk **Tessel**:
   - [`post-v5-9-mcp-timeout-sse-and-chunked-screenshot-plan.md`](./post-v5-9-mcp-timeout-sse-and-chunked-screenshot-plan.md) (`B3a–B3b: neon`)
   - [`post-v5-9-ibl-hemisphere-and-multi-light-plan.md`](./post-v5-9-ibl-hemisphere-and-multi-light-plan.md) (`C1a–C1b: DONE`, diaudit di [`roasted/phase-c1a-ibl-hemisphere-audit_v1.md`](../roasted/phase-c1a-ibl-hemisphere-audit_v1.md) & [`roasted/phase-c1b-multi-light-audit_v1.md`](../roasted/phase-c1b-multi-light-audit_v1.md))
   - [`post-v5-9-realtime-ssao-plan.md`](./post-v5-9-realtime-ssao-plan.md) (`C1c: DONE`, commit `ee9c76c`)
-  - [`post-v5-9-soft-shadows-sss-and-dissolve-plan.md`](./post-v5-9-soft-shadows-sss-and-dissolve-plan.md) (`C2a–C2b: neon`)
+  - [`post-v5-9-soft-shadows-sss-and-dissolve-plan.md`](./post-v5-9-soft-shadows-sss-and-dissolve-plan.md) (`C2a–C2b: DONE`, commit `0e9cb7e`)
   - [`post-v5-9-post-process-grading-dof-and-reflections-plan.md`](./post-v5-9-post-process-grading-dof-and-reflections-plan.md) (`C2c–C2d: neon`)
   - [`post-v5-9-decals-and-static-batching-plan.md`](./post-v5-9-decals-and-static-batching-plan.md) (`C2e–C2f: neon`)
   - [`post-v5-9-smart-materials-gradient-and-palette-utils-plan.md`](./post-v5-9-smart-materials-gradient-and-palette-utils-plan.md) (`C3a–C3b: neon`)

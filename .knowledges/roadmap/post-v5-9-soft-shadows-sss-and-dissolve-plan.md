@@ -1,6 +1,6 @@
 # Post-v5.9 Soft Shadows (PCF/PCSS), Wrap/SSS & Fresnel Dissolve Plan
 
-**Status:** `PARTIAL` (`C2a: DONE; C2b: PENDING`)
+**Status:** `DONE` (`C2a: DONE; C2b: DONE`, commit `0e9cb7e`)
 
 ## Model Routing
 
@@ -28,7 +28,7 @@ Memperhalus bayangan sudut rendah (*sunset*), menghilangkan kesan tanah liat pad
 | Fase | Ruang Lingkup Utama | Crates | Contract Change | `required_model` | `effort` | Status |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | **C2a** | Soft Shadows (PCF/PCSS) & kontrol `shadow_bias` dinamis di shader, MCP, & GUI | 3 (`core`, `render`, `ai`) + WGSL | `true` | **`neon`** | **`medium`** | `DONE` |
-| **C2b** | Wrap Lighting / Cheap SSS & Alpha-Blend Fresnel Soft-Edge + Procedural Noise Dissolve | 3 (`core`, `render`, `ai`) + WGSL | `true` | **`neon`** | **`high`** | `PENDING` |
+| **C2b** | Wrap Lighting / Cheap SSS & Alpha-Blend Fresnel Soft-Edge + Procedural Noise Dissolve | 4 (`core`, `render`, `io`, `ai`) + WGSL | `true` | **`neon`** | **`high`** | `DONE` (`0e9cb7e`) |
 
 ---
 
@@ -39,17 +39,18 @@ Memperhalus bayangan sudut rendah (*sunset*), menghilangkan kesan tanah liat pad
 2. Perluas sampling shadow map di `tessel-render` (Poisson disk / variable penumbra PCF) untuk menghilangkan *peter-panning* dan tepi bergerigi.
 3. Ekspos parameter pada `scene_set_environment`.
 
-### Fase C2b — Wrap Lighting / SSS & Fresnel Dissolve (`PENDING`)
-1. Tambah properti material/node: `wrap_sss_strength` + `sss_tint`, serta `fresnel_fade_power` + `dissolve_noise_scale`/`dissolve_threshold`.
-2. Evaluasi wrap diffuse warm-shift dan Fresnel alpha falloff + noise dissolve di shader PBR/transparent `tessel-render` (termasuk fallback aman untuk glTF export).
-3. Ekspos via `palette_set_material` / `scene_set_node_shading` (`tessel-ai`).
+### Fase C2b — Wrap Lighting / SSS & Fresnel Dissolve (`DONE` — commit `0e9cb7e`)
+1. Tambah properti material/node: `wrap_sss_strength` (`0.0..=1.0`), `sss_tint` (`[1.0, 0.35, 0.2]`), `fresnel_fade_power` (`0.0..=8.0`), `dissolve_noise_scale` (`0.5..=64.0`, default `6.0`), `dissolve_threshold` (`0.0..=1.0`) pada `PaletteEntry`, `MeshMaterial`, dan `NodeMaterialOverride` dengan `#[serde(default)]`, validasi finite/clamp di command bus, serta chunk splitting untuk translucent mesh.
+2. Evaluasi wrap diffuse warm-shift dan Fresnel alpha falloff + FBM noise dissolve (`assets/shaders/common/wrap_sss_and_dissolve.wgsl`) di `mesh_3d.wgsl` & `glass_3d.wgsl` (LUT 256×4 `Rgba16Float`, `MaterialUniform` 128B, otomatis `alpha_blend` saat `fresnel_fade_power > 0.0`), serta uji GPU smoke `smoke_c2b_wrap_sss_warm_shift_and_fresnel_noise_dissolve`.
+3. Safe glTF 2.0 export/import fallback (`alphaMode: "BLEND"` / `"MASK"`, `extras` metadata, `c2b_glb_export_writes_safe_alpha_fallback_and_roundtrips_wrap_sss_and_dissolve_extras`).
+4. Ekspos via tool MCP baru `palette_set_material` & `scene_set_node_shading`, serta paritas penuh pada `palette_set_color` & `mesh_set_material` (`tessel-ai`, total 216 MCP / 211 Direct AI).
 
 ---
 
-## 4. Verification Gates
+## 4. Verification Gates (`0e9cb7e`)
 
-1. `cargo fmt --check`
-2. `cargo clippy --workspace --all-targets -- -D warnings`
-3. `cargo test --workspace`
-4. `cargo tree -p tessel-core`
-5. `knl-view sources sync`
+1. `cargo fmt --check`: **PASS**
+2. `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings)
+3. `cargo test --workspace`: **PASS** (**547 passed / 0 failed / 0 ignored** — `tessel-core`: 166, `tessel-app`: 132, `tessel-ai`: 119, `tessel-io`: 72, `tessel-render`: 58 including 24 `gpu_smoke`)
+4. `cargo tree -p tessel-core --depth 1`: **PASS** (`glam`, `serde`, `thiserror` only)
+5. `knl-view sources sync`: **PASS** (`74676 files, 3345 symbols, 8536 edges`)
