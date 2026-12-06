@@ -27,7 +27,7 @@
 - `TwoLevelBvh.query_groups_aabb` (method, line 609) calls 1 linked, 3 skipped (external-callee 1, local-receiver 2)
 - `TwoLevelBvh.for_each_entry` (method, line 622) calls 0 linked, 1 skipped (external-callee 1)
 - `TwoLevelBvh.visit_aabb_entries` (method, line 632) calls 1 linked, 1 skipped (external-callee 1)
-- `TwoLevelBvh.visit_aabb` (method, line 641) calls 2 linked, 10 skipped (local-receiver 9, external-callee 1)
+- `TwoLevelBvh.visit_aabb` (method, line 641) calls 0 linked, 12 skipped (local-receiver 9, ambiguous-callee 2, external-callee 1)
 - `build_direct_ref_lookup` (function, line 689) calls 0 linked, 12 skipped (external-callee 3, local-receiver 9)
 - `resolve_ref_for_node` (function, line 715) calls 0 linked, 6 skipped (local-receiver 4, external-callee 2)
 - `orient_world_normal` (function, line 739) calls 0 linked, 4 skipped (local-receiver 4)

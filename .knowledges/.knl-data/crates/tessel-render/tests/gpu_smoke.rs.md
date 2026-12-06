@@ -21,3 +21,6 @@
 - `smoke_mf4b_structural_clay_bypasses_textures_shadow_glass_bloom` (function, line 2323) calls 12 linked, 53 skipped (local-receiver 46, external-callee 7)
 - `smoke_mf4b_per_group_arena_and_gpu_model_matrix_zero_reupload_on_transform` (function, line 2532) calls 13 linked, 73 skipped (local-receiver 60, external-callee 13)
 - `smoke_mf4b_hardware_gpu_instancing_mesh_instances_and_shared_arc` (function, line 2772) calls 11 linked, 49 skipped (local-receiver 40, external-callee 9)
+- `smoke_mf4c_unified_culling_zone_portal_view_range_and_wall_occluder_vs_transparent_divider` (function, line 2919) calls 12 linked, 72 skipped (local-receiver 47, external-callee 25)
+- `smoke_mf4c_near_mid_shadow_frustum_32_ref_rebuild_budget_and_config_isolation` (function, line 3162) calls 12 linked, 58 skipped (local-receiver 50, external-callee 8)
+- `smoke_mf5c_view_renderer_renders_poly_voxel_pixel_and_capsule_overlay` (function, line 3360) calls 8 linked, 41 skipped (local-receiver 35, external-callee 6)

@@ -20,7 +20,7 @@
 - `SceneRaycastCache.y_bounds` (method, line 409)
 - `SceneRaycastCache.raycast` (method, line 414) calls 0 linked, 2 skipped (local-receiver 2)
 - `expand_node_subtrees` (function, line 434) calls 0 linked, 3 skipped (external-callee 1, local-receiver 2)
-- `raycast_voxel_volume_chunked` (function, line 446) calls 2 linked, 21 skipped (local-receiver 16, external-callee 5)
+- `raycast_voxel_volume_chunked` (function, line 446) calls 1 linked, 22 skipped (local-receiver 16, external-callee 5, ambiguous-callee 1)
 - `raycast_scene` (function, line 507) calls 4 linked, 5 skipped (local-receiver 5)
 - `compute_snap_to_surface_transform` (function, line 532) calls 10 linked, 41 skipped (local-receiver 34, external-callee 4, ambiguous-callee 3)
 - `compute_ground_node_transform` (function, line 666) calls 3 linked, 4 skipped (local-receiver 2, external-callee 2)

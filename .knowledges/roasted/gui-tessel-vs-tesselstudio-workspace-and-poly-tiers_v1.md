@@ -2,6 +2,7 @@
 
 - **Severity:** `P1` (`URGENT`)
 - **Class:** `UX` / `ARCH`
+- **Status:** `CLOSED / FIXED` (implemented in Phase `MF5d`)
 
 Tanggal: 2026-12-04.
 Lokasi kode terkait:

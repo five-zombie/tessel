@@ -125,3 +125,14 @@
 - raw audit & no knl-view: 0
 - notes: Commit `15fd83d` — Phase MF5b (`B2`: Outliner Tree Cache & Virtual Scrolling) pada `crates/tessel-app/src/ui/inspector.rs`: `OutlinerRowCache` keyed by `(scene_uid, revision, collapsed_hash)` dengan `Arc<Vec<OutlinerRow>>` + FNV-1a `hash_collapsed_nodes`, `egui::ScrollArea::show_rows` virtual scrolling pada `show_outliner_section` dan `Rig Target Objects` di `show_character_rig_section` dengan cache `Arc<Vec<(NodeId, String, bool)>>` per `(scene_uid, revision)`. Seluruh verification gates lulus (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` 515/515 passed termasuk 2 unit test baru `mf5b_outliner_row_cache_invalidates_on_uid_revision_and_collapsed_hash` dan `mf5b_outliner_and_rig_targets_virtual_scroll_limits_visible_widgets`, `cargo tree -p tessel-core --depth 1` headless invariant terjaga); `knl-view sources sync` gagal koneksi karena AnchorDB `127.0.0.1:7448` offline (`ECONNREFUSED`). Belum diaudit formal.
 - potensi: Sinkronisasi `knl-view sources sync` setelah AnchorDB kembali aktif.
+
+
+-------------
+- audit code: au-011
+- audit wave version: v5.9
+- audit plan ref: .knowledges/roadmap/post-v5-9-tesselstudio-modular-format-plan.md
+- phase/wave: MF5d / Wave 4 (tessel-core, tessel-app)
+- rules <root>/audit.md : 0
+- raw audit & no knl-view: 0
+- notes: Phase MF5d (GUI Workspace Split Tessel vs Tessel Studio & Poly 2-Entry + 1-Click Upgrade) pada tessel-core & tessel-app — `GroupTypeFile::POLY_ENTRY_TIERS`/`label`/`upgrade_button_label`, `SceneState::single_asset_type_file`, `NewProjectKind::{MidPoly, TesselStudio}`, `TabSession::is_studio_workspace`, `top_bar.rs` dropdown `New -> Tessel / Tessel Studio` & `Poly ▾` 2-entry dropdown (`Low-Poly` & `Mid-Poly`) vs Tessel Studio `ASSEMBLY · ALL MEDIUMS` + `Clay Pass` bar, `ui/studio_panel.rs` dedicated Tessel Studio left toolbar & `studio/config` + `studio/ref` inspector + standalone 1-click poly upgrade, `tab_bar.rs` `[Studio]` badge, serta `app.rs` contextual studio module import job. Seluruh verification gates lulus (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` 534/534 passed di seluruh 5 crate, `cargo tree -p tessel-core --depth 1` headless invariant). Belum diaudit formal.
+- potensi: Drag-and-drop berkas `.tessel`/`.glb`/`.obj` langsung ke viewport Tessel Studio serta indikator workspace switcher pada status bar.
