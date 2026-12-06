@@ -5218,9 +5218,10 @@ fn b1_mesh_fill_smart_material_subdivided_sculpted_and_error_includes_node_id() 
             transform: tessel_core::Transform::default(),
         },
     );
-    scene
-        .lowpoly_meshes
-        .insert(empty_id, tessel_core::LowPolyMesh::new());
+    scene.lowpoly_meshes.insert(
+        empty_id,
+        std::sync::Arc::new(tessel_core::LowPolyMesh::new()),
+    );
     let err = execute_tool_call(
         "mesh_fill_smart_material",
         &json!({ "node_id": empty_id.0, "resolution": 32, "samples": 8 }),

@@ -520,12 +520,12 @@ pub fn show_viewport(
                                                             - cam_up * (d.y * scale);
                                                         let local_drag =
                                                             inv.transform_vector3(world_drag);
-                                                        if let Some(mesh) =
+                                                        if let Some(mesh_arc) =
                                                             scene.lowpoly_meshes.get_mut(&node_id)
                                                         {
                                                             let prev =
                                                                 tessel_core::apply_sculpt_stroke(
-                                                                    mesh,
+                                                                    tessel_core::LowPolyMesh::cow_mut(mesh_arc),
                                                                     tessel_core::SculptStrokeParams {
                                                                         brush: scene.sculpt_brush,
                                                                         center: h.point.to_array(),
@@ -674,9 +674,10 @@ pub fn show_viewport(
                                             })
                                             .unwrap_or_default();
                                         if !updates.is_empty() {
-                                            if let Some(mesh) =
+                                            if let Some(mesh_arc) =
                                                 scene.lowpoly_meshes.get_mut(&sess.node_id)
                                             {
+                                                let mesh = tessel_core::LowPolyMesh::cow_mut(mesh_arc);
                                                 mesh.vertices = sess.original_vertices;
                                                 mesh.mark_dirty();
                                             }

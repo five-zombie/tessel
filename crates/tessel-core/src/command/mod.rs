@@ -1,6 +1,9 @@
 mod bus;
 pub mod diff;
 mod history;
+pub mod journal;
+pub mod memory;
+pub mod tessel_change;
 
 pub use bus::{Command, PropertyPatch, UndoDelta};
 pub use diff::{
@@ -9,3 +12,14 @@ pub use diff::{
     MAX_DIFF_SNAPSHOTS,
 };
 pub use history::HistoryStack;
+pub use journal::DeltaJournal;
+pub use memory::{
+    estimate_command_bytes, estimate_mesh_bytes, estimate_scene_state_bytes,
+    estimate_undo_delta_bytes, DEFAULT_MAX_HISTORY_BYTES,
+};
+pub use tessel_change::{
+    ChangeId, GlobalChangeNode, LocalTurnRecord, SceneChangeLog, TesselChangeBudget,
+    TesselChangeHistory, TesselChangePageResult, TesselChangeTarget, DEFAULT_EXECUTION_DEADLINE_MS,
+    DEFAULT_TESSEL_CHANGE_MAX_TARGETS, HARD_MAX_TESSEL_CHANGE_TARGETS,
+    MAX_GPU_REBUILD_REFS_PER_FRAME,
+};

@@ -785,6 +785,22 @@ pub enum Command {
     },
     /// Replaces the entire scene state (e.g. restoring a named checkpoint) while preserving `SceneUid` and Undo/Redo.
     ReplaceSceneState(#[serde(with = "arc_scene_serde")] Arc<SceneState>),
+    /// Toggles strict read-only `View Renderer` walkthrough mode and/or active helper (`MF1c`, `§5.1`).
+    SetViewRenderer {
+        active: bool,
+        helper: Option<crate::scene::ViewRendererHelper>,
+    },
+    /// Updates studio-wide structural clay, 3-ring view-range, and V-Fog settings (`MF1c`, `§5.2`).
+    SetStudioRenderConfig(crate::scene::StudioRenderConfig),
+    /// Registers or updates a modular `RenderRefEntry` (`studio/ref`) after validating `type_file` compatibility (`MF1c`).
+    UpsertRenderRef(crate::scene::RenderRefEntry),
+    /// Removes a modular `RenderRefEntry` by [`crate::scene::GroupPath`] (`MF1c`).
+    RemoveRenderRef(crate::scene::GroupPath),
+    /// Updates (or upgrades) a group's `type_file` after validating all member node kinds (`MF1c`, `§3`).
+    SetGroupTypeFile {
+        group_path: crate::scene::GroupPath,
+        type_file: crate::scene::GroupTypeFile,
+    },
     Transaction(Vec<Command>),
 }
 
@@ -799,8 +815,8 @@ pub enum UndoDelta {
     RestoreNode {
         node: Box<SceneNode>,
         pixel_canvas: Option<Box<PixelCanvas>>,
-        voxel_volume: Option<Box<VoxelVolume>>,
-        lowpoly_mesh: Option<Box<LowPolyMesh>>,
+        voxel_volume: Option<Arc<VoxelVolume>>,
+        lowpoly_mesh: Option<Arc<LowPolyMesh>>,
         previous_selection: Option<NodeId>,
         previous_selected_face: Option<FaceId>,
         orphaned_children: Vec<NodeId>,
@@ -810,6 +826,7 @@ pub enum UndoDelta {
         previous_mesh_instances: Option<Vec<Transform>>,
         previous_material_override: Option<crate::scene::NodeMaterialOverride>,
         previous_light: Option<crate::scene::SceneLight>,
+        previous_render_refs: Vec<(crate::scene::GroupPath, bool, bool)>,
     },
     RestoreSelection(Option<NodeId>),
     RestoreNodeTransform {
@@ -877,7 +894,7 @@ pub enum UndoDelta {
     },
     RestoreLowPolyMesh {
         node_id: NodeId,
-        previous_mesh: LowPolyMesh,
+        previous_mesh: Arc<LowPolyMesh>,
     },
     RestoreMeshTexturePixels {
         node_id: NodeId,
@@ -886,20 +903,20 @@ pub enum UndoDelta {
     },
     RestoreMeshTextureFull {
         node_id: NodeId,
-        previous: Option<MeshTexture>,
+        previous: Option<Arc<MeshTexture>>,
     },
     RestoreMeshNormalMap {
         node_id: NodeId,
-        previous: Option<MeshTexture>,
+        previous: Option<Arc<MeshTexture>>,
     },
     RestoreMeshAoMap {
         node_id: NodeId,
-        previous: Option<MeshTexture>,
+        previous: Option<Arc<MeshTexture>>,
     },
     RestoreMeshNprSlot {
         node_id: NodeId,
         slot: crate::mesh::NprTextureSlot,
-        previous: Option<MeshTexture>,
+        previous: Option<Arc<MeshTexture>>,
     },
     RestoreMeshVertexPositions {
         node_id: NodeId,
@@ -909,7 +926,7 @@ pub enum UndoDelta {
         node_id: NodeId,
         previous_layers: Vec<MeshPaintLayer>,
         previous_active: Option<u32>,
-        previous_texture: Option<MeshTexture>,
+        previous_texture: Option<Arc<MeshTexture>>,
     },
     RestoreMeshPaintLayerPixels {
         node_id: NodeId,
@@ -956,7 +973,7 @@ pub enum UndoDelta {
     RestoreMorphDefaultWeight {
         node_id: NodeId,
         name: String,
-        previous_mesh: LowPolyMesh,
+        previous_mesh: Arc<LowPolyMesh>,
         previous_rig_weight: Option<Option<f32>>,
     },
     RestoreBoneTranslation {
@@ -1079,6 +1096,16 @@ pub enum UndoDelta {
         previous_palette: Vec<(PaletteIndex, Option<PaletteEntry>)>,
     },
     RestoreSceneState(Arc<SceneState>),
+    RestoreViewRenderer(crate::scene::ViewRendererState),
+    RestoreStudioRenderConfig(crate::scene::StudioRenderConfig),
+    RestoreRenderRef {
+        group_path: crate::scene::GroupPath,
+        previous: Option<crate::scene::RenderRefEntry>,
+    },
+    RestoreGroupTypeFile {
+        group_path: crate::scene::GroupPath,
+        previous: crate::scene::GroupTypeFile,
+    },
     Transaction(Vec<UndoDelta>),
 }
 
@@ -1108,8 +1135,19 @@ pub(super) fn insert_validated_scene_node(
 }
 
 impl Command {
+    /// Returns `true` when this command is permitted while strict read-only `View Renderer` mode is active.
+    pub const fn allowed_in_view_renderer(&self) -> bool {
+        matches!(self, Self::SetViewRenderer { .. })
+    }
+
     /// Applies this command to `scene`, returning an `UndoDelta` for deterministic undo.
     pub fn apply(&self, scene: &mut SceneState) -> Result<UndoDelta, CoreError> {
+        if scene.view_renderer.active
+            && !self.allowed_in_view_renderer()
+            && !matches!(self, Self::Transaction(_))
+        {
+            return Err(CoreError::ViewRendererReadOnly);
+        }
         match self {
             Self::SetMode(..)
             | Self::CreateNode { .. }
@@ -1144,7 +1182,12 @@ impl Command {
             | Self::RemapPaletteIndex { .. }
             | Self::PruneUnusedPalette
             | Self::InsertPrefabSubtree { .. }
-            | Self::ReplaceSceneState(..) => scene_cmd::apply(self, scene),
+            | Self::ReplaceSceneState(..)
+            | Self::SetViewRenderer { .. }
+            | Self::SetStudioRenderConfig(..)
+            | Self::UpsertRenderRef(..)
+            | Self::RemoveRenderRef(..)
+            | Self::SetGroupTypeFile { .. } => scene_cmd::apply(self, scene),
             Self::CreateVoxelVolume { .. }
             | Self::ImportVoxelVolume { .. }
             | Self::SetVoxels { .. }
@@ -1319,12 +1362,12 @@ pub(super) fn bump_mesh_versions_for_delta(delta: &UndoDelta, scene: &mut SceneS
         | UndoDelta::RestoreMeshProxyNormals { node_id, .. }
         | UndoDelta::RestoreMorphDefaultWeight { node_id, .. } => {
             if let Some(mesh) = scene.lowpoly_meshes.get_mut(node_id) {
-                mesh.mark_dirty();
+                LowPolyMesh::cow_mut(mesh).mark_dirty();
             }
         }
         UndoDelta::RemoveNode { id, .. } => {
             if let Some(mesh) = scene.lowpoly_meshes.get_mut(id) {
-                mesh.mark_dirty();
+                LowPolyMesh::cow_mut(mesh).mark_dirty();
             }
         }
         UndoDelta::Transaction(deltas) => {
@@ -1333,5 +1376,122 @@ pub(super) fn bump_mesh_versions_for_delta(delta: &UndoDelta, scene: &mut SceneS
             }
         }
         _ => {}
+    }
+}
+
+/// Monotonically advances domain generation counters (`A3`) touched by `delta` during both
+/// `Command::apply` and `UndoDelta::revert`.
+pub(super) fn bump_generation_counters_for_delta(delta: &UndoDelta, scene: &mut SceneState) {
+    match delta {
+        UndoDelta::RestoreLightDirection { .. }
+        | UndoDelta::RestoreEnvironmentSettings(..)
+        | UndoDelta::RestoreLightingSettings(..) => {
+            scene.bump_lighting_gen();
+            scene.bump_render_settings_gen();
+        }
+        UndoDelta::RestoreShadingMode(..)
+        | UndoDelta::RestoreDraftMode(..)
+        | UndoDelta::RestoreLookDevPreset(..)
+        | UndoDelta::RestoreNprLookParams { .. }
+        | UndoDelta::RestorePostProcess { .. }
+        | UndoDelta::RestoreSumieSettings(..)
+        | UndoDelta::RestoreViewRenderer(..)
+        | UndoDelta::RestoreStudioRenderConfig(..) => {
+            scene.bump_render_settings_gen();
+        }
+        UndoDelta::RestoreRenderRef { .. } | UndoDelta::RestoreGroupTypeFile { .. } => {
+            scene.bump_render_settings_gen();
+            scene.bump_geometry_gen();
+        }
+        UndoDelta::RestoreLightNode { .. }
+        | UndoDelta::RestoreNodeVisibility { .. }
+        | UndoDelta::RestoreAnimationPlayback { .. } => {
+            scene.bump_lighting_gen();
+            scene.bump_render_settings_gen();
+            scene.bump_transform_gen();
+            scene.bump_geometry_gen();
+        }
+        UndoDelta::RestoreNodeTransform { .. } | UndoDelta::RestoreNodeParent { .. } => {
+            scene.bump_transform_gen();
+            scene.bump_geometry_gen();
+            scene.bump_lighting_gen();
+            scene.bump_render_settings_gen();
+        }
+        UndoDelta::RemoveNode { .. } | UndoDelta::RestoreNode { .. } => {
+            scene.bump_geometry_gen();
+            scene.bump_transform_gen();
+            scene.bump_lighting_gen();
+            scene.bump_render_settings_gen();
+        }
+        UndoDelta::RemovePrefabSubtree { .. } => {
+            scene.bump_geometry_gen();
+            scene.bump_transform_gen();
+            scene.bump_lighting_gen();
+            scene.bump_render_settings_gen();
+        }
+        UndoDelta::RestoreMode(..)
+        | UndoDelta::RestoreSelection(..)
+        | UndoDelta::RestorePaletteEntry { .. }
+        | UndoDelta::RestorePixels { .. }
+        | UndoDelta::RemovePixelLayer { .. }
+        | UndoDelta::RestorePixelLayerVisible { .. }
+        | UndoDelta::RestorePixelTiles { .. }
+        | UndoDelta::PopPixelFrame { .. }
+        | UndoDelta::RestoreActivePixelFrame { .. }
+        | UndoDelta::RestoreActivePixelLayer { .. }
+        | UndoDelta::RestorePixelFps { .. }
+        | UndoDelta::RestoreVoxels { .. }
+        | UndoDelta::RestoreLowPolyMesh { .. }
+        | UndoDelta::RestoreMeshTexturePixels { .. }
+        | UndoDelta::RestoreMeshTextureFull { .. }
+        | UndoDelta::RestoreMeshNormalMap { .. }
+        | UndoDelta::RestoreMeshAoMap { .. }
+        | UndoDelta::RestoreMeshNprSlot { .. }
+        | UndoDelta::RestoreMeshVertexPositions { .. }
+        | UndoDelta::RestoreMeshPaintLayers { .. }
+        | UndoDelta::RestoreMeshPaintLayerPixels { .. }
+        | UndoDelta::RestoreMeshVertexColors { .. }
+        | UndoDelta::RestoreMeshCreaseEdges { .. }
+        | UndoDelta::RestoreMeshSmoothShading { .. }
+        | UndoDelta::RestoreMeshMaterial { .. }
+        | UndoDelta::RestoreCharacterRig(..)
+        | UndoDelta::RestoreBoneName { .. }
+        | UndoDelta::RestoreBoneRotation { .. }
+        | UndoDelta::RestoreBoneRotations(..)
+        | UndoDelta::RestoreMorphDefaultWeight { .. }
+        | UndoDelta::RestoreBoneTranslation { .. }
+        | UndoDelta::RestoreBoneScale { .. }
+        | UndoDelta::RestoreBone { .. }
+        | UndoDelta::RestoreSelectedBone(..)
+        | UndoDelta::RestoreBoneRestPosition { .. }
+        | UndoDelta::RestoreBoneRestRotation { .. }
+        | UndoDelta::RestoreClipLayers(..)
+        | UndoDelta::RestoreNodeBoneBinding { .. }
+        | UndoDelta::RestoreNodeRigSkinned { .. }
+        | UndoDelta::PopAnimationClip { .. }
+        | UndoDelta::RestoreAnimationClip { .. }
+        | UndoDelta::RestoreNodeName { .. }
+        | UndoDelta::RestorePixelLayerOpacity { .. }
+        | UndoDelta::RestorePixelOnionSkin { .. }
+        | UndoDelta::RestorePixelOnionSkinSettings { .. }
+        | UndoDelta::RestorePixelCanvas { .. }
+        | UndoDelta::RestoreMeshProxyNormals { .. }
+        | UndoDelta::RestoreNodeExtras { .. }
+        | UndoDelta::RestoreCollisionHull { .. }
+        | UndoDelta::RestoreMeshInstances { .. }
+        | UndoDelta::RestoreNodeMaterialOverride { .. }
+        | UndoDelta::RestorePaletteRemap { .. }
+        | UndoDelta::RestorePrunedPalette(..) => {
+            scene.bump_geometry_gen();
+        }
+        UndoDelta::RestoreCameraBookmarks(_) | UndoDelta::RestoreReferencePlanes(_) => {}
+        UndoDelta::RestoreSceneState(_) => {
+            // `replace_preserving_uid` already advances all domain counters monotonically.
+        }
+        UndoDelta::Transaction(deltas) => {
+            for d in deltas {
+                bump_generation_counters_for_delta(d, scene);
+            }
+        }
     }
 }

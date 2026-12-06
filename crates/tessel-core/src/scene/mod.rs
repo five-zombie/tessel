@@ -1,8 +1,12 @@
+pub mod bvh;
 mod light;
 mod nano;
 pub mod spatial;
 mod state;
+pub mod studio;
+pub mod transform_cache;
 
+pub use bvh::{BvhColliderCandidate, TwoLevelBvh};
 pub use light::{
     is_light_node_effectively_visible, light_direction_from_world_matrix, light_node_world_matrix,
     quat_from_light_direction, select_active_scene_lights, ActiveSceneLight, SceneLight,
@@ -22,3 +26,9 @@ pub use state::{
     ReferenceImagePlane, SceneNode, SceneState, SkyPreset, SumieSettings, ViewportBackgroundMode,
     ViewportShadingMode, MAX_NODE_HIERARCHY_DEPTH, MAX_NODE_NAME_LEN,
 };
+pub use studio::{
+    BatchingMode, CollisionProfile, GroupPath, GroupTypeFile, OccluderRole, RenderRefEntry,
+    StudioRenderConfig, ViewRendererHelper, ViewRendererState, MAX_GROUP_PATH_DEPTH,
+    MAX_GROUP_PATH_LEN, SINGLE_ASSET_GROUP_PATH, STUDIO_GROUPS_PREFIX,
+};
+pub use transform_cache::WorldMatrixTable;

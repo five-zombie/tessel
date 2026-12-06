@@ -17,7 +17,7 @@ pub mod uv_seam;
 pub mod vat;
 
 pub use bake::{bake_mesh_maps, BakeMapKind, BakeParams, BakedMaps};
-pub use bvh::MeshBvh;
+pub use bvh::{MeshBvh, MeshBvhTriangle};
 pub use cage::ProxyCage;
 pub use face::Face;
 pub use layer::{composite_paint_layers, MeshPaintLayer};

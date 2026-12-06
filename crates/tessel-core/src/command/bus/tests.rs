@@ -1199,10 +1199,7 @@ fn audit_command_bus_regressions_clips_bones_rollback_and_pixel_layer() {
         .unwrap();
     let mesh_id = scene.selected_node.unwrap();
     // Bone index 5 -> LeftLeg, index 6 -> RightLeg; attach skin weights to bone 6 and remove bone 5
-    scene
-        .lowpoly_meshes
-        .get_mut(&mesh_id)
-        .unwrap()
+    crate::LowPolyMesh::cow_mut(scene.lowpoly_meshes.get_mut(&mesh_id).unwrap())
         .skin_weights
         .insert(
             0,
@@ -1453,7 +1450,7 @@ fn audit_regressions_dirty_tracker_uid_tiles_depth_join_cap_and_mesh_version() {
     let mid = scene.selected_node.unwrap();
     let v0 = scene.lowpoly_meshes[&mid].version();
     let moved = crate::mesh::apply_sculpt_stroke(
-        scene.lowpoly_meshes.get_mut(&mid).unwrap(),
+        crate::LowPolyMesh::cow_mut(scene.lowpoly_meshes.get_mut(&mid).unwrap()),
         crate::mesh::SculptStrokeParams {
             brush: crate::mesh::SculptBrushKind::Inflate,
             center: [0.0, 0.5, 0.0],
@@ -1470,10 +1467,7 @@ fn audit_regressions_dirty_tracker_uid_tiles_depth_join_cap_and_mesh_version() {
     assert!(v1 > v0, "apply_sculpt_stroke must bump mesh version");
 
     // Attach manual skin weights so ReparentBone (reordering bones) & RemoveBone mutate mesh.skin_weights
-    scene
-        .lowpoly_meshes
-        .get_mut(&mid)
-        .unwrap()
+    crate::LowPolyMesh::cow_mut(scene.lowpoly_meshes.get_mut(&mid).unwrap())
         .skin_weights
         .insert(
             0,
@@ -1645,6 +1639,182 @@ fn set_animation_playback_time_undo_redo_and_ephemeral_tick() {
         assert!((rig.playback_time - 0.4).abs() < 1e-6);
         assert!(rig.playing);
     }
+}
+
+#[test]
+fn mf1a_cow_sharing_and_version_preservation_across_clone() {
+    use std::sync::Arc;
+
+    let mut vol = VoxelVolume::new();
+    let c1 = PaletteIndex::new(2).unwrap();
+    let c2 = PaletteIndex::new(5).unwrap();
+    let coord_a = VoxelCoord::new(1, 2, 3); // chunk (0, 0, 0)
+    let coord_b = VoxelCoord::new(20, 2, 3); // chunk (1, 0, 0)
+    vol.set(coord_a, Some(c1));
+    vol.set(coord_b, Some(c1));
+
+    let chunk_a = crate::voxel::ChunkCoord::new(0, 0, 0);
+    let chunk_b = crate::voxel::ChunkCoord::new(1, 0, 0);
+    let ver_a_before = vol.chunk_version(chunk_a);
+    let ver_b_before = vol.chunk_version(chunk_b);
+
+    // Cloning VoxelVolume shares chunk Arc pointers and preserves chunk versions (A1, A2).
+    let mut cloned_vol = vol.clone();
+    assert!(Arc::ptr_eq(
+        &vol.chunks()[&chunk_a],
+        &cloned_vol.chunks()[&chunk_a]
+    ));
+    assert!(Arc::ptr_eq(
+        &vol.chunks()[&chunk_b],
+        &cloned_vol.chunks()[&chunk_b]
+    ));
+    assert_eq!(cloned_vol.chunk_version(chunk_a), ver_a_before);
+    assert_eq!(cloned_vol.chunk_version(chunk_b), ver_b_before);
+
+    // Mutating chunk_a in cloned_vol detaches only chunk_a via CoW; chunk_b remains shared.
+    cloned_vol.set(coord_a, Some(c2));
+    assert!(!Arc::ptr_eq(
+        &vol.chunks()[&chunk_a],
+        &cloned_vol.chunks()[&chunk_a]
+    ));
+    assert!(Arc::ptr_eq(
+        &vol.chunks()[&chunk_b],
+        &cloned_vol.chunks()[&chunk_b]
+    ));
+    assert_eq!(vol.get(coord_a), Some(c1));
+    assert_eq!(cloned_vol.get(coord_a), Some(c2));
+    assert!(cloned_vol.chunk_version(chunk_a) > ver_a_before);
+    assert_eq!(cloned_vol.chunk_version(chunk_b), ver_b_before);
+
+    // LowPolyMesh preserves version across Clone and supports Arc CoW helpers.
+    let mesh = crate::mesh::ops::create_primitive(crate::mesh::PrimitiveKind::Cube, 1.0, c1);
+    let v0 = mesh.version();
+    let mesh_clone = mesh.clone();
+    assert_eq!(mesh_clone.version(), v0);
+
+    let mut shared_mesh = mesh.share();
+    let shared_mesh_2 = Arc::clone(&shared_mesh);
+    assert!(Arc::ptr_eq(&shared_mesh, &shared_mesh_2));
+    crate::LowPolyMesh::cow_mut(&mut shared_mesh).mark_dirty();
+    assert!(!Arc::ptr_eq(&shared_mesh, &shared_mesh_2));
+    assert!(shared_mesh.version() > v0);
+
+    // MeshTexture supports Arc CoW sharing & detachment.
+    let tex = crate::MeshTexture::solid(16, 16, crate::Rgba8::rgb(10, 20, 30));
+    let mut shared_tex = tex.share();
+    let shared_tex_2 = Arc::clone(&shared_tex);
+    assert!(Arc::ptr_eq(&shared_tex, &shared_tex_2));
+    crate::MeshTexture::cow_mut(&mut shared_tex).fill(crate::Rgba8::rgb(40, 50, 60));
+    assert!(!Arc::ptr_eq(&shared_tex, &shared_tex_2));
+    assert_eq!(&shared_tex_2.rgba[0..3], &[10, 20, 30]);
+    assert_eq!(&shared_tex.rgba[0..3], &[40, 50, 60]);
+}
+
+#[test]
+fn mf1a_cached_local_bounds_and_generation_counters() {
+    let mut scene = SceneState::default();
+    let mut history = crate::HistoryStack::default();
+    let c1 = PaletteIndex::new(3).unwrap();
+
+    let g_render_0 = scene.render_settings_gen();
+    let g_geom_0 = scene.geometry_gen();
+    let g_xform_0 = scene.transform_gen();
+    let g_light_0 = scene.lighting_gen();
+
+    // Lighting command advances lighting_gen & render_settings_gen without bumping geometry_gen.
+    history
+        .execute(
+            &mut scene,
+            Command::SetLightDirection {
+                azimuth: 1.1,
+                elevation: 0.7,
+            },
+        )
+        .unwrap();
+    assert!(scene.lighting_gen() > g_light_0);
+    assert!(scene.render_settings_gen() > g_render_0);
+    assert_eq!(scene.geometry_gen(), g_geom_0);
+    assert_eq!(scene.transform_gen(), g_xform_0);
+
+    // Creating a primitive mesh advances geometry_gen and caches local bounds.
+    history
+        .execute(
+            &mut scene,
+            Command::CreatePrimitiveMesh {
+                name: "BoundsCube".into(),
+                kind: crate::mesh::PrimitiveKind::Cube,
+                size: 2.0,
+                material: c1,
+            },
+        )
+        .unwrap();
+    let mid = scene.selected_node.unwrap();
+    assert!(scene.geometry_gen() > g_geom_0);
+    let (bmin, bmax) = scene.lowpoly_meshes[&mid].bounds();
+    assert!((bmin - glam::Vec3::new(-1.0, 0.0, -1.0)).length() < 1e-5);
+    assert!((bmax - glam::Vec3::new(1.0, 2.0, 1.0)).length() < 1e-5);
+
+    // Scaling mesh vertices invalidates cached_local_bounds cleanly.
+    history
+        .execute(
+            &mut scene,
+            Command::SetMeshVertex {
+                node_id: mid,
+                vertex_id: 0,
+                position: glam::Vec3::new(-3.0, 0.0, -1.0),
+            },
+        )
+        .unwrap();
+    let (bmin2, _) = scene.lowpoly_meshes[&mid].bounds();
+    assert!((bmin2.x - -3.0).abs() < 1e-5);
+
+    // Transform & visibility commands advance transform_gen + render_settings_gen (for attached/grouped lights).
+    let g_render_1 = scene.render_settings_gen();
+    let g_xform_1 = scene.transform_gen();
+    history
+        .execute(
+            &mut scene,
+            Command::SetNodeTransform {
+                node_id: mid,
+                transform: Transform {
+                    translation: glam::Vec3::new(4.0, 0.0, 0.0),
+                    rotation: Quat::IDENTITY,
+                    scale: glam::Vec3::ONE,
+                },
+            },
+        )
+        .unwrap();
+    assert!(scene.transform_gen() > g_xform_1);
+    assert!(scene.render_settings_gen() > g_render_1);
+
+    let g_render_2 = scene.render_settings_gen();
+    history
+        .execute(
+            &mut scene,
+            Command::SetNodeVisibility {
+                node_id: mid,
+                visible: false,
+            },
+        )
+        .unwrap();
+    assert!(scene.render_settings_gen() > g_render_2);
+
+    // VoxelVolume incremental cached bounds on insert & boundary removal.
+    let mut vol = VoxelVolume::new();
+    assert_eq!(vol.bounds(), None);
+    vol.set(VoxelCoord::new(-2, 1, 0), Some(c1));
+    vol.set(VoxelCoord::new(5, 4, 3), Some(c1));
+    assert_eq!(
+        vol.bounds(),
+        Some((VoxelCoord::new(-2, 1, 0), VoxelCoord::new(5, 4, 3)))
+    );
+    vol.set(VoxelCoord::new(5, 4, 3), None);
+    assert_eq!(
+        vol.bounds(),
+        Some((VoxelCoord::new(-2, 1, 0), VoxelCoord::new(-2, 1, 0)))
+    );
+    vol.set(VoxelCoord::new(-2, 1, 0), None);
+    assert_eq!(vol.bounds(), None);
 }
 
 #[test]

@@ -1,0 +1,718 @@
+use std::collections::BTreeSet;
+use std::fmt;
+use std::str::FromStr;
+
+use glam::Vec3;
+use serde::{Deserialize, Serialize};
+
+use crate::error::CoreError;
+use crate::scene::{NodeId, NodeKind};
+
+/// Maximum character length allowed for a canonical modular [`GroupPath`].
+pub const MAX_GROUP_PATH_LEN: usize = 256;
+
+/// Maximum slash-delimited segment depth allowed for a [`GroupPath`].
+pub const MAX_GROUP_PATH_DEPTH: usize = 16;
+
+/// Canonical root group path inside a standalone `.tessel` asset bundle (1 group, no child-groups).
+pub const SINGLE_ASSET_GROUP_PATH: &str = "group-scene";
+
+/// Canonical parent prefix for groups inside a modular `.tesselstudio` assembly bundle.
+pub const STUDIO_GROUPS_PREFIX: &str = "group-scenes";
+
+/// Nano-Unit: Cross-medium and geometry-tier contract stored in each group's `type_file`.
+///
+/// Locks a `group-scene` or `child-group` to exactly one medium/tier and explicitly excludes
+/// `high-poly` (million-polygon sculpting is a non-goal for Tessel).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GroupTypeFile {
+    Pixel,
+    Voxel,
+    LowPoly,
+    LowMidPoly,
+    MidPoly,
+    MidHighPoly,
+}
+
+impl GroupTypeFile {
+    pub const ALL: [Self; 6] = [
+        Self::Pixel,
+        Self::Voxel,
+        Self::LowPoly,
+        Self::LowMidPoly,
+        Self::MidPoly,
+        Self::MidHighPoly,
+    ];
+
+    /// Canonical kebab-case string written to `type_file` on disk.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pixel => "pixel",
+            Self::Voxel => "voxel",
+            Self::LowPoly => "low-poly",
+            Self::LowMidPoly => "low-mid-poly",
+            Self::MidPoly => "mid-poly",
+            Self::MidHighPoly => "mid-high-poly",
+        }
+    }
+
+    /// Parses a `type_file` value, explicitly rejecting `high-poly` and unknown identifiers.
+    pub fn parse(raw: &str) -> Result<Self, CoreError> {
+        let normalized = raw.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "pixel" => Ok(Self::Pixel),
+            "voxel" => Ok(Self::Voxel),
+            "low-poly" | "low_poly" => Ok(Self::LowPoly),
+            "low-mid-poly" | "low_mid_poly" => Ok(Self::LowMidPoly),
+            "mid-poly" | "mid_poly" => Ok(Self::MidPoly),
+            "mid-high-poly" | "mid_high_poly" => Ok(Self::MidHighPoly),
+            _ => Err(CoreError::InvalidGroupTypeFile(raw.trim().to_string())),
+        }
+    }
+
+    /// Returns `true` for the four polygonal 3D mesh tiers (`low-poly` through `mid-high-poly`).
+    pub const fn is_poly(self) -> bool {
+        matches!(
+            self,
+            Self::LowPoly | Self::LowMidPoly | Self::MidPoly | Self::MidHighPoly
+        )
+    }
+
+    /// Returns `true` when `kind` is permitted inside a group locked to this `type_file`.
+    pub const fn allows_node_kind(self, kind: NodeKind) -> bool {
+        match self {
+            Self::Pixel => matches!(kind, NodeKind::Group | NodeKind::PixelCanvas),
+            Self::Voxel => matches!(
+                kind,
+                NodeKind::Group | NodeKind::VoxelVolume | NodeKind::RigRoot | NodeKind::Light
+            ),
+            Self::LowPoly | Self::LowMidPoly | Self::MidPoly | Self::MidHighPoly => matches!(
+                kind,
+                NodeKind::Group | NodeKind::LowPolyMesh | NodeKind::RigRoot | NodeKind::Light
+            ),
+        }
+    }
+
+    /// One-click polygon tier upgrade path exposed in the standalone Tessel asset editor (`MF5d`).
+    pub const fn upgrade_target(self) -> Option<Self> {
+        match self {
+            Self::LowPoly => Some(Self::LowMidPoly),
+            Self::MidPoly => Some(Self::MidHighPoly),
+            Self::Pixel | Self::Voxel | Self::LowMidPoly | Self::MidHighPoly => None,
+        }
+    }
+}
+
+impl fmt::Display for GroupTypeFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for GroupTypeFile {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+fn validate_group_segment(seg: &str, full_raw: &str) -> Result<(), CoreError> {
+    if seg.is_empty() || seg == "." || seg == ".." || seg.trim() != seg {
+        return Err(CoreError::InvalidGroupPath(full_raw.to_string()));
+    }
+    if seg.chars().any(|c| {
+        c.is_control() || matches!(c, '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '/')
+    }) {
+        return Err(CoreError::InvalidGroupPath(full_raw.to_string()));
+    }
+    Ok(())
+}
+
+/// Nano-Unit: Validated canonical relative path identifying a `group-scene` or `child-group`
+/// (e.g. `"group-scene"`, `"group-scenes/zona_f_showroom"`, or
+/// `"group-scenes/zona_f_showroom/sports_coupe"`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct GroupPath(String);
+
+impl GroupPath {
+    /// Validates and constructs a canonical POSIX-style relative `GroupPath`.
+    pub fn new(raw: impl Into<String>) -> Result<Self, CoreError> {
+        let s = raw.into();
+        if s.is_empty()
+            || s.chars().count() > MAX_GROUP_PATH_LEN
+            || s.starts_with('/')
+            || s.ends_with('/')
+            || s.contains('\\')
+        {
+            return Err(CoreError::InvalidGroupPath(s));
+        }
+        let mut depth = 0usize;
+        for seg in s.split('/') {
+            depth += 1;
+            if depth > MAX_GROUP_PATH_DEPTH {
+                return Err(CoreError::InvalidGroupPath(s));
+            }
+            validate_group_segment(seg, &s)?;
+        }
+        if depth == 0 {
+            return Err(CoreError::InvalidGroupPath(s));
+        }
+        Ok(Self(s))
+    }
+
+    /// Returns the canonical `"group-scene"` root path used by standalone `.tessel` assets.
+    pub fn single_asset_root() -> Self {
+        Self(SINGLE_ASSET_GROUP_PATH.to_string())
+    }
+
+    /// Constructs a top-level `.tesselstudio` group path `"group-scenes/<name>"`.
+    pub fn studio_group(name: &str) -> Result<Self, CoreError> {
+        validate_group_segment(name, name)?;
+        Self::new(format!("{STUDIO_GROUPS_PREFIX}/{name}"))
+    }
+
+    /// Appends a single validated child-group segment to this path.
+    pub fn join(&self, child_segment: &str) -> Result<Self, CoreError> {
+        validate_group_segment(child_segment, child_segment)?;
+        Self::new(format!("{}/{child_segment}", self.0))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn segments(&self) -> std::str::Split<'_, char> {
+        self.0.split('/')
+    }
+
+    pub fn depth(&self) -> usize {
+        self.0.split('/').count()
+    }
+
+    /// Returns the final path segment (group directory name).
+    pub fn leaf(&self) -> &str {
+        self.0.rsplit('/').next().unwrap_or(&self.0)
+    }
+
+    /// Returns the parent path if this path has at least two segments.
+    pub fn parent(&self) -> Option<Self> {
+        let idx = self.0.rfind('/')?;
+        Some(Self(self.0[..idx].to_string()))
+    }
+
+    pub fn is_single_asset_root(&self) -> bool {
+        self.0 == SINGLE_ASSET_GROUP_PATH
+    }
+
+    /// Returns `true` when this path represents a nested `child-group` under `group-scenes/<root>/<child>...`.
+    pub fn is_child_group(&self) -> bool {
+        self.0.starts_with(STUDIO_GROUPS_PREFIX)
+            && self.0.as_bytes().get(STUDIO_GROUPS_PREFIX.len()) == Some(&b'/')
+            && self.depth() >= 3
+    }
+}
+
+impl fmt::Display for GroupPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for GroupPath {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for GroupPath {
+    type Error = CoreError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<GroupPath> for String {
+    fn from(value: GroupPath) -> Self {
+        value.0
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_near_max_m() -> f32 {
+    15.0
+}
+fn default_mid_max_m() -> f32 {
+    45.0
+}
+fn default_far_max_m() -> f32 {
+    100.0
+}
+fn default_cull_beyond_m() -> f32 {
+    100.0
+}
+fn default_studio_fog_start_m() -> f32 {
+    40.0
+}
+fn default_studio_fog_density() -> f32 {
+    0.015
+}
+fn default_studio_fog_height_falloff() -> f32 {
+    0.12
+}
+fn default_studio_fog_color() -> [f32; 3] {
+    [0.08, 0.10, 0.14]
+}
+fn default_shadow_cull_distance_m() -> f32 {
+    45.0
+}
+
+/// Sub-Unit: Studio-wide lightweight render pipeline, 3-ring view-range, and V-Fog settings
+/// persisted in `studio/config`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StudioRenderConfig {
+    /// Bypass heavy textures, coloring, glass refraction, and bloom (default `true` in `.tesselstudio`).
+    #[serde(default)]
+    pub structural_clay_only: bool,
+    /// Ring 1 upper bound in meters (full detail according to `type_file`, default `15.0`).
+    #[serde(default = "default_near_max_m")]
+    pub near_max_m: f32,
+    /// Ring 2 upper bound in meters (main geometry, detail shadows off, default `45.0`).
+    #[serde(default = "default_mid_max_m")]
+    pub mid_max_m: f32,
+    /// Ring 3 upper bound in meters (macro structures only, small props culled, default `100.0`).
+    #[serde(default = "default_far_max_m")]
+    pub far_max_m: f32,
+    /// Hard cull threshold in meters beyond which non-landmark groups are skipped (default `100.0`).
+    #[serde(default = "default_cull_beyond_m")]
+    pub cull_beyond_m: f32,
+    /// Enables V-Fog synchronized with `PostProcessSettings` distance + height fog.
+    #[serde(default)]
+    pub fog_enabled: bool,
+    /// Distance in meters where V-Fog begins (typically slightly before `mid_max_m`, default `40.0`).
+    #[serde(default = "default_studio_fog_start_m")]
+    pub fog_start_m: f32,
+    /// Distance fog density blending the Mid -> Far cull boundary smoothly (`0.0..=1.0`).
+    #[serde(default = "default_studio_fog_density")]
+    pub fog_density: f32,
+    /// Vertical height-fog falloff across floors/elevations (`0.0..=5.0`).
+    #[serde(default = "default_studio_fog_height_falloff")]
+    pub fog_height_falloff: f32,
+    /// V-Fog sRGB color `[r, g, b]` (`0.0..=1.0`).
+    #[serde(default = "default_studio_fog_color")]
+    pub fog_color: [f32; 3],
+}
+
+impl Default for StudioRenderConfig {
+    fn default() -> Self {
+        Self {
+            structural_clay_only: false,
+            near_max_m: default_near_max_m(),
+            mid_max_m: default_mid_max_m(),
+            far_max_m: default_far_max_m(),
+            cull_beyond_m: default_cull_beyond_m(),
+            fog_enabled: false,
+            fog_start_m: default_studio_fog_start_m(),
+            fog_density: default_studio_fog_density(),
+            fog_height_falloff: default_studio_fog_height_falloff(),
+            fog_color: default_studio_fog_color(),
+        }
+    }
+}
+
+impl StudioRenderConfig {
+    /// Preset for `.tesselstudio` assembly workspaces (`structural_clay_only = true`, V-Fog active).
+    pub fn studio_default() -> Self {
+        Self {
+            structural_clay_only: true,
+            fog_enabled: true,
+            ..Self::default()
+        }
+    }
+
+    /// Validates finiteness and monotonic ring ordering (`0 < near <= mid <= far <= cull_beyond`)
+    /// and clamps fog channels to safe rendering bounds.
+    pub fn validated(self) -> Result<Self, CoreError> {
+        if !self.near_max_m.is_finite()
+            || !self.mid_max_m.is_finite()
+            || !self.far_max_m.is_finite()
+            || !self.cull_beyond_m.is_finite()
+            || !self.fog_start_m.is_finite()
+            || !self.fog_density.is_finite()
+            || !self.fog_height_falloff.is_finite()
+            || self.fog_color.iter().any(|c| !c.is_finite())
+        {
+            return Err(CoreError::OutOfBounds);
+        }
+        if self.near_max_m <= 0.0
+            || self.mid_max_m < self.near_max_m
+            || self.far_max_m < self.mid_max_m
+            || self.cull_beyond_m < self.far_max_m
+            || self.fog_start_m < 0.0
+        {
+            return Err(CoreError::OutOfBounds);
+        }
+        Ok(Self {
+            structural_clay_only: self.structural_clay_only,
+            near_max_m: self.near_max_m.min(10_000.0),
+            mid_max_m: self.mid_max_m.min(10_000.0),
+            far_max_m: self.far_max_m.min(10_000.0),
+            cull_beyond_m: self.cull_beyond_m.min(10_000.0),
+            fog_enabled: self.fog_enabled,
+            fog_start_m: self.fog_start_m.min(10_000.0),
+            fog_density: self.fog_density.clamp(0.0, 1.0),
+            fog_height_falloff: self.fog_height_falloff.clamp(0.0, 5.0),
+            fog_color: [
+                self.fog_color[0].clamp(0.0, 1.0),
+                self.fog_color[1].clamp(0.0, 1.0),
+                self.fog_color[2].clamp(0.0, 1.0),
+            ],
+        })
+    }
+}
+
+/// Role of a group or divider during Wall Occlusion & Transparent Divider culling (`§5.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OccluderRole {
+    /// Solid wall, slab, or structural core that occludes `Occludee` groups behind it.
+    Occluder,
+    /// Glass pane, balcony rail, or atrium void: does NOT occlude geometry behind it.
+    TransparentDivider,
+    /// Room contents, tenants, or props eligible for occlusion culling behind an `Occluder`.
+    #[default]
+    Occludee,
+    /// Exempt from occlusion culling (e.g. sky elements or exterior macro landmarks).
+    IgnoreOcclusion,
+}
+
+/// Draw-call batching & Godot 4 instancing strategy for a group (`§5.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchingMode {
+    #[default]
+    None,
+    /// Merge compatible static meshes within a zone/block.
+    StaticBatch,
+    /// Repeating props (chairs, pillars, lamps) -> hardware GPU instancing / `MultiMeshInstance3D`.
+    Instanced,
+}
+
+/// Physics collider generation profile for `Spawn Character Helper` and Godot 4 export (`§5.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollisionProfile {
+    #[default]
+    None,
+    /// Exact static triangle mesh collider (walls, floors, stairs, ramps).
+    StaticTrimesh,
+    /// Convex hull or box collider (props, vehicles, obstacles).
+    ConvexOrBox,
+}
+
+/// Sub-Unit: Unified composable render, occlusion, batching, and collision metadata per
+/// `group-scene` / `child-group` persisted in `studio/ref`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RenderRefEntry {
+    pub group_path: GroupPath,
+    /// Medium and geometry tier lock for all direct items inside this group.
+    pub type_file: GroupTypeFile,
+    /// Optional `SceneNode` root anchoring this group in `SceneState::nodes`.
+    #[serde(default)]
+    pub root_node_id: Option<NodeId>,
+    /// Direct scene node IDs owned by this group (deterministic sorted set).
+    #[serde(default)]
+    pub member_node_ids: BTreeSet<NodeId>,
+    /// Block rendering zone/floor identifier (e.g. `"floor_1_atrium"`).
+    #[serde(default)]
+    pub zone_id: String,
+    /// Adjacent zones reachable through open portals from `zone_id`.
+    #[serde(default)]
+    pub connected_zones: BTreeSet<String>,
+    /// Accumulative world-space AABB `[[min_x, min_y, min_z], [max_x, max_y, max_z]]`.
+    #[serde(default)]
+    pub world_aabb: [[f32; 3]; 2],
+    /// Keeps this group visible past small-prop far cull distance.
+    #[serde(default)]
+    pub macro_landmark: bool,
+    /// Wall occlusion vs transparent divider policy.
+    #[serde(default)]
+    pub occluder_role: OccluderRole,
+    /// Optional per-group `[near, mid, far]` view-range override in meters.
+    #[serde(default)]
+    pub view_range_override: Option<[f32; 3]>,
+    /// Enables directional shadow casting for this group.
+    #[serde(default = "default_true")]
+    pub cast_shadow: bool,
+    /// Enables directional shadow receiving for this group.
+    #[serde(default = "default_true")]
+    pub receive_shadow: bool,
+    /// Maximum distance in meters at which this group casts shadows.
+    #[serde(default = "default_shadow_cull_distance_m")]
+    pub shadow_cull_distance_m: f32,
+    /// Static batching or GPU instancing policy.
+    #[serde(default)]
+    pub batching_mode: BatchingMode,
+    /// Physics collider policy for `Spawn Character Helper` and Godot 4 export.
+    #[serde(default)]
+    pub collision_profile: CollisionProfile,
+    /// Marks this group as needing incremental GPU buffer rebuild and disk flush.
+    #[serde(default)]
+    pub dirty: bool,
+}
+
+impl RenderRefEntry {
+    /// Creates a new `RenderRefEntry` with default composable policies for `group_path` and `type_file`.
+    pub fn new(group_path: GroupPath, type_file: GroupTypeFile) -> Self {
+        Self {
+            group_path,
+            type_file,
+            root_node_id: None,
+            member_node_ids: BTreeSet::new(),
+            zone_id: String::new(),
+            connected_zones: BTreeSet::new(),
+            world_aabb: [[0.0; 3]; 2],
+            macro_landmark: false,
+            occluder_role: OccluderRole::Occludee,
+            view_range_override: None,
+            cast_shadow: true,
+            receive_shadow: true,
+            shadow_cull_distance_m: default_shadow_cull_distance_m(),
+            batching_mode: BatchingMode::None,
+            collision_profile: CollisionProfile::None,
+            dirty: true,
+        }
+    }
+
+    /// Validates numeric finiteness and monotonic distance bounds.
+    pub fn validated(&self) -> Result<(), CoreError> {
+        let [bmin, bmax] = self.world_aabb;
+        for axis in 0..3 {
+            if !bmin[axis].is_finite() || !bmax[axis].is_finite() || bmin[axis] > bmax[axis] {
+                return Err(CoreError::OutOfBounds);
+            }
+        }
+        if !self.shadow_cull_distance_m.is_finite() || self.shadow_cull_distance_m < 0.0 {
+            return Err(CoreError::OutOfBounds);
+        }
+        if let Some([near, mid, far]) = self.view_range_override {
+            if !near.is_finite()
+                || !mid.is_finite()
+                || !far.is_finite()
+                || near <= 0.0
+                || mid < near
+                || far < mid
+            {
+                return Err(CoreError::OutOfBounds);
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves effective `[near, mid, far]` view-range thresholds combining override and studio config.
+    pub fn effective_view_ranges(&self, studio: &StudioRenderConfig) -> [f32; 3] {
+        self.view_range_override
+            .unwrap_or([studio.near_max_m, studio.mid_max_m, studio.far_max_m])
+    }
+
+    pub fn world_aabb_vecs(&self) -> (Vec3, Vec3) {
+        (
+            Vec3::from_array(self.world_aabb[0]),
+            Vec3::from_array(self.world_aabb[1]),
+        )
+    }
+
+    pub fn set_world_aabb(&mut self, min: Vec3, max: Vec3) {
+        if min.is_finite() && max.is_finite() {
+            self.world_aabb = [min.to_array(), max.to_array()];
+        }
+    }
+
+    /// Returns `true` when this group participates in `Spawn Character Helper` physical collision
+    /// (`collision_profile != None` or structural barrier `Occluder` / `TransparentDivider`).
+    pub const fn is_collidable(&self) -> bool {
+        !matches!(self.collision_profile, CollisionProfile::None)
+            || matches!(
+                self.occluder_role,
+                OccluderRole::Occluder | OccluderRole::TransparentDivider
+            )
+    }
+}
+
+/// Active walkthrough helper permitted while `.tesselstudio` is in `View Renderer` (`Rendered`) mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewRendererHelper {
+    /// Free-cam walkthrough (`WASD` / `Shift` / `Q`/`E`) with noclip (passes through walls).
+    #[default]
+    CameraWalkNoclip,
+    /// Grounded physics capsule (`1.75 m` height, `0.30 m` radius): wall collision, stair step-up, jump.
+    SpawnCharacterHelper,
+}
+
+/// Sub-Unit: Strict read-only inspection lock state for `.tesselstudio` `View Renderer` mode (`§5.1`).
+///
+/// While `active == true`:
+/// - All mediums (`Poly` all tiers + `Voxel` + `Pixel`) render together.
+/// - Every scene/geometry/transform mutation command and undo/redo operation is blocked with
+///   [`CoreError::ViewRendererReadOnly`] until `View Renderer` mode is exited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ViewRendererState {
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub active_helper: ViewRendererHelper,
+}
+
+impl ViewRendererState {
+    pub const fn is_read_only(&self) -> bool {
+        self.active
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mf1c_group_type_file_contracts_reject_high_poly_and_enforce_mediums() {
+        assert_eq!(GroupTypeFile::ALL.len(), 6);
+        for tf in GroupTypeFile::ALL {
+            assert_eq!(GroupTypeFile::parse(tf.as_str()).unwrap(), tf);
+            assert_eq!(tf.to_string(), tf.as_str());
+        }
+        assert!(GroupTypeFile::parse("high-poly").is_err());
+        assert!(GroupTypeFile::parse("high_poly").is_err());
+        assert!(GroupTypeFile::parse("sculpt").is_err());
+
+        assert_eq!(
+            GroupTypeFile::LowPoly.upgrade_target(),
+            Some(GroupTypeFile::LowMidPoly)
+        );
+        assert_eq!(
+            GroupTypeFile::MidPoly.upgrade_target(),
+            Some(GroupTypeFile::MidHighPoly)
+        );
+        assert_eq!(GroupTypeFile::LowMidPoly.upgrade_target(), None);
+        assert_eq!(GroupTypeFile::MidHighPoly.upgrade_target(), None);
+        assert_eq!(GroupTypeFile::Pixel.upgrade_target(), None);
+        assert_eq!(GroupTypeFile::Voxel.upgrade_target(), None);
+
+        assert!(GroupTypeFile::Pixel.allows_node_kind(NodeKind::PixelCanvas));
+        assert!(!GroupTypeFile::Pixel.allows_node_kind(NodeKind::LowPolyMesh));
+        assert!(!GroupTypeFile::Pixel.allows_node_kind(NodeKind::VoxelVolume));
+
+        assert!(GroupTypeFile::Voxel.allows_node_kind(NodeKind::VoxelVolume));
+        assert!(GroupTypeFile::Voxel.allows_node_kind(NodeKind::RigRoot));
+        assert!(!GroupTypeFile::Voxel.allows_node_kind(NodeKind::LowPolyMesh));
+
+        assert!(GroupTypeFile::MidPoly.allows_node_kind(NodeKind::LowPolyMesh));
+        assert!(GroupTypeFile::MidPoly.allows_node_kind(NodeKind::Light));
+        assert!(!GroupTypeFile::MidPoly.allows_node_kind(NodeKind::PixelCanvas));
+        assert!(!GroupTypeFile::MidPoly.allows_node_kind(NodeKind::VoxelVolume));
+    }
+
+    #[test]
+    fn mf1c_group_path_validation_and_hierarchy_helpers() {
+        let single = GroupPath::single_asset_root();
+        assert!(single.is_single_asset_root());
+        assert!(!single.is_child_group());
+        assert_eq!(single.depth(), 1);
+        assert_eq!(single.leaf(), "group-scene");
+        assert_eq!(single.parent(), None);
+
+        let showroom = GroupPath::studio_group("zona_f_showroom").unwrap();
+        assert_eq!(showroom.as_str(), "group-scenes/zona_f_showroom");
+        assert!(!showroom.is_child_group());
+        assert_eq!(showroom.depth(), 2);
+
+        let car = showroom.join("sports_coupe").unwrap();
+        assert_eq!(car.as_str(), "group-scenes/zona_f_showroom/sports_coupe");
+        assert!(car.is_child_group());
+        assert_eq!(car.depth(), 3);
+        assert_eq!(car.leaf(), "sports_coupe");
+        assert_eq!(car.parent(), Some(showroom));
+
+        for invalid in [
+            "",
+            "/leading",
+            "trailing/",
+            "a//b",
+            "../escape",
+            "group-scenes/../etc",
+            "group-scenes/./foo",
+            "group-scenes\\win",
+            "group-scenes/bad:name",
+            "group-scenes/ bad",
+            "group-scenes/ctrl\0char",
+        ] {
+            assert!(
+                GroupPath::new(invalid).is_err(),
+                "expected invalid GroupPath for {invalid:?}"
+            );
+        }
+        let too_deep = (0..=MAX_GROUP_PATH_DEPTH)
+            .map(|i| format!("g{i}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        assert!(GroupPath::new(too_deep).is_err());
+
+        let too_long = "a".repeat(MAX_GROUP_PATH_LEN + 1);
+        assert!(GroupPath::new(too_long).is_err());
+    }
+
+    #[test]
+    fn mf1c_studio_render_config_and_render_ref_entry_validation() {
+        let standalone = StudioRenderConfig::default();
+        assert!(!standalone.structural_clay_only);
+        assert!(standalone.validated().is_ok());
+
+        let studio = StudioRenderConfig::studio_default();
+        assert!(studio.structural_clay_only);
+        assert!(studio.fog_enabled);
+        assert_eq!(studio.near_max_m, 15.0);
+        assert_eq!(studio.mid_max_m, 45.0);
+        assert_eq!(studio.far_max_m, 100.0);
+        assert_eq!(studio.cull_beyond_m, 100.0);
+        assert!(studio.validated().is_ok());
+
+        let inverted = StudioRenderConfig {
+            near_max_m: 50.0,
+            mid_max_m: 45.0,
+            ..studio
+        };
+        assert_eq!(inverted.validated(), Err(CoreError::OutOfBounds));
+
+        let nan_cfg = StudioRenderConfig {
+            fog_density: f32::NAN,
+            ..studio
+        };
+        assert_eq!(nan_cfg.validated(), Err(CoreError::OutOfBounds));
+
+        let gp = GroupPath::studio_group("wall_zone").unwrap();
+        let mut entry = RenderRefEntry::new(gp, GroupTypeFile::LowPoly);
+        assert!(!entry.is_collidable());
+        entry.occluder_role = OccluderRole::Occluder;
+        assert!(entry.is_collidable());
+        entry.occluder_role = OccluderRole::TransparentDivider;
+        assert!(entry.is_collidable());
+        entry.occluder_role = OccluderRole::Occludee;
+        entry.collision_profile = CollisionProfile::StaticTrimesh;
+        assert!(entry.is_collidable());
+        assert_eq!(entry.effective_view_ranges(&studio), [15.0, 45.0, 100.0]);
+        entry.view_range_override = Some([10.0, 30.0, 80.0]);
+        assert_eq!(entry.effective_view_ranges(&studio), [10.0, 30.0, 80.0]);
+        assert!(entry.validated().is_ok());
+
+        entry.view_range_override = Some([40.0, 30.0, 80.0]);
+        assert_eq!(entry.validated(), Err(CoreError::OutOfBounds));
+        entry.view_range_override = None;
+        entry.world_aabb = [[2.0, 0.0, 0.0], [1.0, 1.0, 1.0]];
+        assert_eq!(entry.validated(), Err(CoreError::OutOfBounds));
+    }
+}

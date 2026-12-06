@@ -122,7 +122,9 @@ fn smoke_nonfiltering_sampler_3d_pipelines_and_readback() {
             128, 128, 255, 255, 128, 128, 255, 255, 128, 128, 255, 255, 128, 128, 255, 255,
         ],
     });
-    scene.lowpoly_meshes.insert(mesh_id, mesh);
+    scene
+        .lowpoly_meshes
+        .insert(mesh_id, std::sync::Arc::new(mesh));
     scene.mark_modified();
 
     viewport.sync_scene(&device, &queue, &scene, None, None);
@@ -285,7 +287,9 @@ fn smoke_4x_msaa_and_npr_slots_pipeline_and_readback() {
     mesh.material.matcap_strength = 0.5;
     mesh.material.hatching_scale = 4.0;
     mesh.material.face_sdf_light_override = Some([0.6, 0.3, 0.7]);
-    scene.lowpoly_meshes.insert(mesh_id, mesh);
+    scene
+        .lowpoly_meshes
+        .insert(mesh_id, std::sync::Arc::new(mesh));
     scene.mark_modified();
 
     viewport.sync_scene(&device, &queue, &scene, None, None);
@@ -577,7 +581,7 @@ fn smoke_h3_glass_refraction_split_voxel_and_4x_msaa() {
         } else {
             mesh.material.alpha_mode = tessel_core::AlphaMode::Blend;
         }
-        scene.lowpoly_meshes.insert(mid, mesh);
+        scene.lowpoly_meshes.insert(mid, std::sync::Arc::new(mesh));
     }
     scene.character_rig = Some(tessel_core::CharacterRig::biped_template());
     scene.mark_modified();

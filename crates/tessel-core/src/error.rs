@@ -1,7 +1,7 @@
 use thiserror::Error;
 
 use crate::pixel::{FrameIndex, LayerId};
-use crate::scene::NodeId;
+use crate::scene::{NodeId, NodeKind};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum CoreError {
@@ -40,4 +40,29 @@ pub enum CoreError {
 
     #[error("transaction contains no commands")]
     EmptyTransaction,
+
+    #[error("scene is locked read-only while View Renderer mode is active")]
+    ViewRendererReadOnly,
+
+    #[error("invalid group path: {0}")]
+    InvalidGroupPath(String),
+
+    #[error("invalid or unsupported group type_file: {0}")]
+    InvalidGroupTypeFile(String),
+
+    #[error("group '{group_path}' has type_file '{expected}' and cannot host {kind:?}")]
+    GroupTypeMismatch {
+        group_path: String,
+        expected: String,
+        kind: NodeKind,
+    },
+
+    #[error("render ref not found for group path '{0}'")]
+    RenderRefNotFound(String),
+
+    #[error("rollback batch is not active")]
+    RollbackBatchNotActive,
+
+    #[error("rollback batch is already active")]
+    RollbackBatchAlreadyActive,
 }

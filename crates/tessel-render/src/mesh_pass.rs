@@ -93,6 +93,7 @@ struct TexturedMeshDraw {
     index_buffer: wgpu::Buffer,
     index_count: u32,
     cast_shadow: bool,
+    double_sided: bool,
     is_glass: bool,
     alpha_blend: bool,
     centroid: [f32; 3],
@@ -103,10 +104,12 @@ struct TexturedMeshDraw {
 /// NPR / Sumi-e preview + inverted-hull outlines, Pass 2.5 glass refraction + back-to-front sorting, and depth testing.
 pub struct MeshPass {
     pipeline: wgpu::RenderPipeline,
+    pipeline_double_sided: wgpu::RenderPipeline,
     blend_pipeline: wgpu::RenderPipeline,
     glass_pipeline: wgpu::RenderPipeline,
     outline_pipeline: wgpu::RenderPipeline,
     shadow_depth_pipeline: wgpu::RenderPipeline,
+    shadow_depth_pipeline_double_sided: wgpu::RenderPipeline,
     bgl: wgpu::BindGroupLayout,
     glass_opaque_bgl: wgpu::BindGroupLayout,
     glass_opaque_sampler: wgpu::Sampler,
@@ -141,6 +144,7 @@ pub struct MeshPass {
     custom_mesh_upload_count: u64,
     defaults_uploaded: Cell<bool>,
     last_palette_hash: Cell<Option<u64>>,
+    translucent_sort_scratch: std::cell::RefCell<Vec<(usize, f32)>>,
 }
 
 impl MeshPass {
@@ -549,7 +553,7 @@ impl MeshPass {
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             }),
             primitive: wgpu::PrimitiveState {
-                cull_mode: None,
+                cull_mode: Some(wgpu::Face::Back),
                 front_face: wgpu::FrontFace::Ccw,
                 ..Default::default()
             },
@@ -568,6 +572,46 @@ impl MeshPass {
             multiview: None,
             cache: None,
         });
+        let pipeline_double_sided =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("tessel-mesh-3d-double-sided-pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[StudioVertex3D::vertex_layout()],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_format,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    cull_mode: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: depth_format,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::Less,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: sample_count,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                multiview: None,
+                cache: None,
+            });
 
         let shadow_shader_src = shaders::shadow_depth_wgsl();
         let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -583,6 +627,37 @@ impl MeshPass {
         let shadow_depth_pipeline =
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("tessel-shadow-depth-pipeline"),
+                layout: Some(&shadow_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shadow_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[StudioVertex3D::vertex_layout()],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: None,
+                primitive: wgpu::PrimitiveState {
+                    cull_mode: Some(wgpu::Face::Back),
+                    front_face: wgpu::FrontFace::Ccw,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::Less,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState {
+                        constant: 2,
+                        slope_scale: 2.0,
+                        clamp: 0.0,
+                    },
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            });
+        let shadow_depth_pipeline_double_sided =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("tessel-shadow-depth-double-sided-pipeline"),
                 layout: Some(&shadow_pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &shadow_shader,
@@ -786,10 +861,12 @@ impl MeshPass {
 
         Self {
             pipeline,
+            pipeline_double_sided,
             blend_pipeline,
             glass_pipeline,
             outline_pipeline,
             shadow_depth_pipeline,
+            shadow_depth_pipeline_double_sided,
             bgl,
             glass_opaque_bgl,
             glass_opaque_sampler,
@@ -824,6 +901,7 @@ impl MeshPass {
             custom_mesh_upload_count: 0,
             defaults_uploaded: Cell::new(false),
             last_palette_hash: Cell::new(None),
+            translucent_sort_scratch: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -1237,6 +1315,7 @@ impl MeshPass {
                 index_buffer,
                 index_count: indices.len() as u32,
                 cast_shadow: mat.cast_shadow && !is_glass,
+                double_sided: mat.double_sided,
                 is_glass,
                 alpha_blend: !is_glass && mat.alpha_mode == AlphaMode::Blend,
                 centroid,
@@ -1511,8 +1590,22 @@ impl MeshPass {
             }
         }
         for draw in &self.textured_draws {
-            if !draw.cast_shadow {
+            if !draw.cast_shadow || draw.double_sided {
                 continue;
+            }
+            pass.set_vertex_buffer(0, draw.vertex_buffer.slice(..));
+            pass.set_index_buffer(draw.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..draw.index_count, 0, 0..1);
+        }
+        let mut bound_ds_shadow = false;
+        for draw in &self.textured_draws {
+            if !draw.cast_shadow || !draw.double_sided {
+                continue;
+            }
+            if !bound_ds_shadow {
+                pass.set_pipeline(&self.shadow_depth_pipeline_double_sided);
+                pass.set_bind_group(0, &self.shadow_depth_bg, &[]);
+                bound_ds_shadow = true;
             }
             pass.set_vertex_buffer(0, draw.vertex_buffer.slice(..));
             pass.set_index_buffer(draw.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
@@ -1532,7 +1625,7 @@ impl MeshPass {
         pass: &mut wgpu::RenderPass<'a>,
         shading_mode: ViewportShadingMode,
     ) {
-        // 1. Opaque & Alpha-Mask geometry pass
+        // 1. Opaque & Alpha-Mask geometry pass (back-face culled by default)
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(1, &self.shadow_sample_bg, &[]);
         if let (Some(vb), Some(ib)) = (&self.vertex_buffer, &self.index_buffer) {
@@ -1544,8 +1637,23 @@ impl MeshPass {
             }
         }
         for draw in &self.textured_draws {
-            if draw.is_glass || draw.alpha_blend {
+            if draw.is_glass || draw.alpha_blend || draw.double_sided {
                 continue;
+            }
+            pass.set_bind_group(0, &draw.bind_group, &[]);
+            pass.set_vertex_buffer(0, draw.vertex_buffer.slice(..));
+            pass.set_index_buffer(draw.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..draw.index_count, 0, 0..1);
+        }
+        let mut bound_ds_opaque = false;
+        for draw in &self.textured_draws {
+            if draw.is_glass || draw.alpha_blend || !draw.double_sided {
+                continue;
+            }
+            if !bound_ds_opaque {
+                pass.set_pipeline(&self.pipeline_double_sided);
+                pass.set_bind_group(1, &self.shadow_sample_bg, &[]);
+                bound_ds_opaque = true;
             }
             pass.set_bind_group(0, &draw.bind_group, &[]);
             pass.set_vertex_buffer(0, draw.vertex_buffer.slice(..));
@@ -1597,20 +1705,19 @@ impl MeshPass {
         camera_pos: glam::Vec3,
         draft_mode: bool,
     ) {
-        let mut items: Vec<(usize, [f32; 3])> = self
-            .textured_draws
-            .iter()
-            .enumerate()
-            .filter(|(_, d)| d.is_glass || d.alpha_blend)
-            .map(|(i, d)| (i, d.centroid))
-            .collect();
-        if items.is_empty() {
+        let mut scratch = self.translucent_sort_scratch.borrow_mut();
+        scratch.clear();
+        for (i, d) in self.textured_draws.iter().enumerate() {
+            if d.is_glass || d.alpha_blend {
+                let c = glam::Vec3::from_array(d.centroid);
+                scratch.push((i, c.distance_squared(camera_pos)));
+            }
+        }
+        if scratch.is_empty() {
             return;
         }
-        let centroids: Vec<[f32; 3]> = items.iter().map(|(_, c)| *c).collect();
-        let order = sort_back_to_front_indices(&centroids, camera_pos);
-        for ord in order {
-            let (draw_idx, _) = items[ord];
+        scratch.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        for &(draw_idx, _) in scratch.iter() {
             let draw = &self.textured_draws[draw_idx];
             if !draft_mode && draw.is_glass && shading_mode == ViewportShadingMode::Pbr {
                 pass.set_pipeline(&self.glass_pipeline);
@@ -1625,7 +1732,6 @@ impl MeshPass {
             pass.set_index_buffer(draw.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..draw.index_count, 0, 0..1);
         }
-        items.clear();
     }
 }
 
@@ -1662,6 +1768,7 @@ fn compute_vertices_centroid(vertices: &[StudioVertex3D]) -> [f32; 3] {
     (sum / (vertices.len() as f32)).to_array()
 }
 
+#[cfg(test)]
 pub(crate) fn sort_back_to_front_indices(
     centroids: &[[f32; 3]],
     camera_pos: glam::Vec3,

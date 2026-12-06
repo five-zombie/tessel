@@ -2154,7 +2154,7 @@ fn total_scene_triangles(scene: &SceneState) -> usize {
     scene
         .lowpoly_meshes
         .values()
-        .map(tessel_core::LowPolyMesh::triangle_count)
+        .map(|m| m.triangle_count())
         .sum()
 }
 

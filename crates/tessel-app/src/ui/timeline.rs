@@ -2405,9 +2405,10 @@ mod tests {
                 transform: tessel_core::Transform::default(),
             },
         );
-        scene
-            .lowpoly_meshes
-            .insert(empty_mesh_id, tessel_core::LowPolyMesh::default());
+        scene.lowpoly_meshes.insert(
+            empty_mesh_id,
+            std::sync::Arc::new(tessel_core::LowPolyMesh::default()),
+        );
         let s5 = TimelineS5State {
             floor_surface_node: Some(empty_mesh_id),
             ..Default::default()

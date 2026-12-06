@@ -2125,7 +2125,11 @@ mod tests {
         );
         scene.lowpoly_meshes.insert(
             floor_id,
-            crate::mesh::ops::create_primitive(crate::mesh::PrimitiveKind::Plane, 6.0, mat),
+            std::sync::Arc::new(crate::mesh::ops::create_primitive(
+                crate::mesh::PrimitiveKind::Plane,
+                6.0,
+                mat,
+            )),
         );
         // Overhead bridge deck at y = 3.0
         let bridge_id = scene.allocate_node_id();
@@ -2145,7 +2149,11 @@ mod tests {
         );
         scene.lowpoly_meshes.insert(
             bridge_id,
-            crate::mesh::ops::create_primitive(crate::mesh::PrimitiveKind::Plane, 6.0, mat),
+            std::sync::Arc::new(crate::mesh::ops::create_primitive(
+                crate::mesh::PrimitiveKind::Plane,
+                6.0,
+                mat,
+            )),
         );
 
         let surf = SurfaceTarget::from_scene_nodes(&scene, &[floor_id, bridge_id]).unwrap();

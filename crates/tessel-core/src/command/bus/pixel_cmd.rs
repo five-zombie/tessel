@@ -374,6 +374,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
         }
         _ => return Err(CoreError::OutOfBounds),
     };
-    scene.mark_modified();
+    super::bump_generation_counters_for_delta(&delta, scene);
+    scene.mark_command_revision();
     Ok(delta)
 }

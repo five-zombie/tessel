@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -16,7 +17,7 @@ fn next_voxel_gen() -> u64 {
 
 /// Transparent per-chunk version map excluded from serialization and logical equality (`A3`),
 /// allowing renderers to rebuild only chunks whose voxels or AO neighbors actually changed.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct VoxelChunkVersions {
     base_gen: u64,
     per_chunk: BTreeMap<ChunkCoord, u64>,
@@ -28,12 +29,6 @@ impl Default for VoxelChunkVersions {
             base_gen: next_voxel_gen(),
             per_chunk: BTreeMap::new(),
         }
-    }
-}
-
-impl Clone for VoxelChunkVersions {
-    fn clone(&self) -> Self {
-        Self::default()
     }
 }
 
@@ -55,23 +50,46 @@ impl VoxelChunkVersions {
     }
 }
 
-/// Unit Anchor: Sparse chunked 3D voxel volume with deterministic ordering & dirty tracking.
+/// Transparent cached local voxel bounds excluded from serialization and logical equality (`A4`, `O4`).
+#[derive(Debug, Clone, Default)]
+struct CachedVoxelBounds(OnceLock<Option<(VoxelCoord, VoxelCoord)>>);
+
+impl CachedVoxelBounds {
+    fn with_value(val: Option<(VoxelCoord, VoxelCoord)>) -> Self {
+        let lock = OnceLock::new();
+        let _ = lock.set(val);
+        Self(lock)
+    }
+}
+
+impl PartialEq for CachedVoxelBounds {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for CachedVoxelBounds {}
+
+/// Unit Anchor: Sparse chunked 3D voxel volume with deterministic ordering, Arc CoW chunks (`A1`),
+/// cached local bounds (`A4`, `O4`), & dirty tracking.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "VoxelVolumeRaw")]
 pub struct VoxelVolume {
     #[serde(with = "chunks_serde")]
-    chunks: BTreeMap<ChunkCoord, VoxelChunk>,
+    chunks: BTreeMap<ChunkCoord, Arc<VoxelChunk>>,
     #[serde(skip)]
     dirty_chunks: BTreeSet<ChunkCoord>,
     #[serde(skip)]
     chunk_versions: VoxelChunkVersions,
+    #[serde(skip)]
+    cached_local_bounds: CachedVoxelBounds,
     voxel_count: usize,
 }
 
 #[derive(Deserialize)]
 struct VoxelVolumeRaw {
     #[serde(with = "chunks_serde")]
-    chunks: BTreeMap<ChunkCoord, VoxelChunk>,
+    chunks: BTreeMap<ChunkCoord, Arc<VoxelChunk>>,
     #[serde(default)]
     #[allow(dead_code)]
     voxel_count: usize,
@@ -88,6 +106,7 @@ impl From<VoxelVolumeRaw> for VoxelVolume {
             chunks: raw.chunks,
             dirty_chunks: BTreeSet::new(),
             chunk_versions: VoxelChunkVersions::default(),
+            cached_local_bounds: CachedVoxelBounds::default(),
             voxel_count,
         }
     }
@@ -95,30 +114,32 @@ impl From<VoxelVolumeRaw> for VoxelVolume {
 
 mod chunks_serde {
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     use super::{ChunkCoord, VoxelChunk};
 
     pub fn serialize<S>(
-        map: &BTreeMap<ChunkCoord, VoxelChunk>,
+        map: &BTreeMap<ChunkCoord, Arc<VoxelChunk>>,
         serializer: S,
     ) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        let entries: Vec<(&ChunkCoord, &VoxelChunk)> = map.iter().collect();
+        let entries: Vec<(&ChunkCoord, &VoxelChunk)> =
+            map.iter().map(|(k, v)| (k, v.as_ref())).collect();
         entries.serialize(serializer)
     }
 
     pub fn deserialize<'de, D>(
         deserializer: D,
-    ) -> Result<BTreeMap<ChunkCoord, VoxelChunk>, D::Error>
+    ) -> Result<BTreeMap<ChunkCoord, Arc<VoxelChunk>>, D::Error>
     where
         D: Deserializer<'de>,
     {
         let entries: Vec<(ChunkCoord, VoxelChunk)> = Vec::deserialize(deserializer)?;
-        Ok(entries.into_iter().collect())
+        Ok(entries.into_iter().map(|(k, v)| (k, Arc::new(v))).collect())
     }
 }
 
@@ -128,6 +149,7 @@ impl VoxelVolume {
             chunks: BTreeMap::new(),
             dirty_chunks: BTreeSet::new(),
             chunk_versions: VoxelChunkVersions::default(),
+            cached_local_bounds: CachedVoxelBounds::with_value(None),
             voxel_count: 0,
         }
     }
@@ -143,19 +165,25 @@ impl VoxelVolume {
         let (chunk_coord, (lx, ly, lz)) = coord.chunk_and_local();
         let prev = match color {
             Some(idx) => {
-                let chunk = self.chunks.entry(chunk_coord).or_default();
-                chunk.set(lx, ly, lz, Some(idx))
+                if let Some(existing) = self.chunks.get(&chunk_coord) {
+                    if existing.get(lx, ly, lz) == Some(idx) {
+                        return Some(idx);
+                    }
+                }
+                let chunk = self
+                    .chunks
+                    .entry(chunk_coord)
+                    .or_insert_with(|| Arc::new(VoxelChunk::new()));
+                Arc::make_mut(chunk).set(lx, ly, lz, Some(idx))
             }
             None => {
-                let prev = self
-                    .chunks
-                    .get_mut(&chunk_coord)
-                    .and_then(|c| c.set(lx, ly, lz, None));
-                if self
-                    .chunks
-                    .get(&chunk_coord)
-                    .is_some_and(VoxelChunk::is_empty)
-                {
+                let prev = match self.chunks.get_mut(&chunk_coord) {
+                    Some(chunk) if chunk.get(lx, ly, lz).is_some() => {
+                        Arc::make_mut(chunk).set(lx, ly, lz, None)
+                    }
+                    _ => return None,
+                };
+                if self.chunks.get(&chunk_coord).is_some_and(|c| c.is_empty()) {
                     self.chunks.remove(&chunk_coord);
                     self.chunk_versions.per_chunk.remove(&chunk_coord);
                 }
@@ -165,13 +193,58 @@ impl VoxelVolume {
 
         if prev != color {
             match (prev, color) {
-                (None, Some(_)) => self.voxel_count = self.voxel_count.saturating_add(1),
-                (Some(_), None) => self.voxel_count = self.voxel_count.saturating_sub(1),
+                (None, Some(_)) => {
+                    self.voxel_count = self.voxel_count.saturating_add(1);
+                    self.update_bounds_on_insert(coord);
+                }
+                (Some(_), None) => {
+                    self.voxel_count = self.voxel_count.saturating_sub(1);
+                    self.update_bounds_on_remove(coord);
+                }
                 _ => {}
             }
             self.mark_dirty_with_neighbors(chunk_coord, lx, ly, lz);
         }
         prev
+    }
+
+    fn update_bounds_on_insert(&mut self, coord: VoxelCoord) {
+        if let Some(cached) = self.cached_local_bounds.0.get().copied() {
+            let next = match cached {
+                Some((min_v, max_v)) => Some((
+                    VoxelCoord::new(
+                        min_v.x.min(coord.x),
+                        min_v.y.min(coord.y),
+                        min_v.z.min(coord.z),
+                    ),
+                    VoxelCoord::new(
+                        max_v.x.max(coord.x),
+                        max_v.y.max(coord.y),
+                        max_v.z.max(coord.z),
+                    ),
+                )),
+                None => Some((coord, coord)),
+            };
+            self.cached_local_bounds = CachedVoxelBounds::with_value(next);
+        }
+    }
+
+    fn update_bounds_on_remove(&mut self, coord: VoxelCoord) {
+        if self.voxel_count == 0 {
+            self.cached_local_bounds = CachedVoxelBounds::with_value(None);
+            return;
+        }
+        if let Some(Some((min_v, max_v))) = self.cached_local_bounds.0.get().copied() {
+            let on_boundary = coord.x <= min_v.x
+                || coord.x >= max_v.x
+                || coord.y <= min_v.y
+                || coord.y >= max_v.y
+                || coord.z <= min_v.z
+                || coord.z >= max_v.z;
+            if on_boundary {
+                self.cached_local_bounds = CachedVoxelBounds::default();
+            }
+        }
     }
 
     fn mark_dirty_with_neighbors(&mut self, c: ChunkCoord, lx: usize, ly: usize, lz: usize) {
@@ -229,8 +302,13 @@ impl VoxelVolume {
         self.voxel_count == 0
     }
 
-    pub fn chunks(&self) -> &BTreeMap<ChunkCoord, VoxelChunk> {
+    pub fn chunks(&self) -> &BTreeMap<ChunkCoord, Arc<VoxelChunk>> {
         &self.chunks
+    }
+
+    /// Returns an `Arc` handle to the chunk at `coord` without cloning voxel cells (`A1`).
+    pub fn share_chunk(&self, coord: ChunkCoord) -> Option<Arc<VoxelChunk>> {
+        self.chunks.get(&coord).cloned()
     }
 
     pub fn dirty_chunks(&self) -> &BTreeSet<ChunkCoord> {
@@ -241,8 +319,15 @@ impl VoxelVolume {
         self.dirty_chunks.clear();
     }
 
-    /// Computes inclusive min/max bounds of all occupied voxels.
+    /// Returns cached inclusive min/max bounds of all occupied voxels (`A4`, `O4`).
     pub fn bounds(&self) -> Option<(VoxelCoord, VoxelCoord)> {
+        *self
+            .cached_local_bounds
+            .0
+            .get_or_init(|| self.compute_bounds_uncached())
+    }
+
+    fn compute_bounds_uncached(&self) -> Option<(VoxelCoord, VoxelCoord)> {
         let mut min_v = [i32::MAX; 3];
         let mut max_v = [i32::MIN; 3];
         let mut found = false;

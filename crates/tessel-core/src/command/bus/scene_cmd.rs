@@ -1,4 +1,6 @@
 #![allow(unused_imports, unused_variables)]
+use std::sync::Arc;
+
 use glam::Quat;
 use serde::{Deserialize, Serialize};
 
@@ -69,6 +71,18 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             let previous_mesh_instances = scene.mesh_instances.remove(id);
             let previous_material_override = scene.node_material_overrides.remove(id);
             let previous_light = scene.scene_lights.remove(id);
+            let mut previous_render_refs = Vec::new();
+            for (group_path, entry) in scene.render_refs.iter_mut() {
+                let was_root = entry.root_node_id == Some(*id);
+                let was_member = entry.member_node_ids.remove(id);
+                if was_root {
+                    entry.root_node_id = None;
+                }
+                if was_root || was_member {
+                    entry.dirty = true;
+                    previous_render_refs.push((group_path.clone(), was_root, was_member));
+                }
+            }
             let previous_selection = scene.selected_node;
             let previous_selected_face = scene.selected_face;
             if scene.selected_node == Some(*id) {
@@ -117,8 +131,8 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             UndoDelta::RestoreNode {
                 node: Box::new(node),
                 pixel_canvas: pixel_canvas.map(Box::new),
-                voxel_volume: voxel_volume.map(Box::new),
-                lowpoly_mesh: lowpoly_mesh.map(Box::new),
+                voxel_volume: voxel_volume.map(Arc::new),
+                lowpoly_mesh,
                 previous_selection,
                 previous_selected_face,
                 orphaned_children,
@@ -128,6 +142,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 previous_mesh_instances,
                 previous_material_override,
                 previous_light,
+                previous_render_refs,
             }
         }
         Command::SelectNode(target) => {
@@ -647,7 +662,11 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                         voxel_coords.push((nid, coord));
                     }
                 }
-                for (&nid, mesh) in scene.lowpoly_meshes.iter_mut() {
+                for (&nid, mesh_arc) in scene.lowpoly_meshes.iter_mut() {
+                    if !mesh_arc.faces.iter().any(|f| f.material == *from) {
+                        continue;
+                    }
+                    let mesh = LowPolyMesh::cow_mut(mesh_arc);
                     let mut touched = false;
                     for (fi, face) in mesh.faces.iter_mut().enumerate() {
                         if face.material == *from {
@@ -818,7 +837,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     },
                 );
                 if let Some(mesh) = &entry.lowpoly_mesh {
-                    scene.lowpoly_meshes.insert(new_id, mesh.clone());
+                    scene.lowpoly_meshes.insert(new_id, Arc::new(mesh.clone()));
                 }
                 if let Some(vol) = &entry.voxel_volume {
                     scene.voxel_volumes.insert(new_id, vol.clone());
@@ -858,9 +877,85 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             scene.replace_preserving_uid((**next_scene).clone());
             UndoDelta::RestoreSceneState(previous)
         }
+        Command::SetViewRenderer { active, helper } => {
+            let previous = scene.view_renderer;
+            scene.view_renderer.active = *active;
+            if let Some(h) = helper {
+                scene.view_renderer.active_helper = *h;
+            }
+            UndoDelta::RestoreViewRenderer(previous)
+        }
+        Command::SetStudioRenderConfig(config) => {
+            let validated = config.validated()?;
+            let previous = scene.studio_render_config;
+            scene.studio_render_config = validated;
+            UndoDelta::RestoreStudioRenderConfig(previous)
+        }
+        Command::UpsertRenderRef(entry) => {
+            entry.validated()?;
+            for &nid in &entry.member_node_ids {
+                if let Some(node) = scene.nodes.get(&nid) {
+                    if !entry.type_file.allows_node_kind(node.kind) {
+                        return Err(CoreError::GroupTypeMismatch {
+                            group_path: entry.group_path.to_string(),
+                            expected: entry.type_file.to_string(),
+                            kind: node.kind,
+                        });
+                    }
+                }
+            }
+            let group_path = entry.group_path.clone();
+            let previous = scene.render_refs.insert(group_path.clone(), entry.clone());
+            UndoDelta::RestoreRenderRef {
+                group_path,
+                previous,
+            }
+        }
+        Command::RemoveRenderRef(group_path) => {
+            let previous = scene
+                .render_refs
+                .remove(group_path)
+                .ok_or_else(|| CoreError::RenderRefNotFound(group_path.to_string()))?;
+            UndoDelta::RestoreRenderRef {
+                group_path: group_path.clone(),
+                previous: Some(previous),
+            }
+        }
+        Command::SetGroupTypeFile {
+            group_path,
+            type_file,
+        } => {
+            let entry = scene
+                .render_refs
+                .get(group_path)
+                .ok_or_else(|| CoreError::RenderRefNotFound(group_path.to_string()))?;
+            for &nid in &entry.member_node_ids {
+                if let Some(node) = scene.nodes.get(&nid) {
+                    if !type_file.allows_node_kind(node.kind) {
+                        return Err(CoreError::GroupTypeMismatch {
+                            group_path: group_path.to_string(),
+                            expected: type_file.to_string(),
+                            kind: node.kind,
+                        });
+                    }
+                }
+            }
+            let entry_mut = scene
+                .render_refs
+                .get_mut(group_path)
+                .ok_or_else(|| CoreError::RenderRefNotFound(group_path.to_string()))?;
+            let previous = entry_mut.type_file;
+            entry_mut.type_file = *type_file;
+            entry_mut.dirty = true;
+            UndoDelta::RestoreGroupTypeFile {
+                group_path: group_path.clone(),
+                previous,
+            }
+        }
         _ => return Err(CoreError::OutOfBounds),
     };
-    scene.mark_modified();
+    super::bump_generation_counters_for_delta(&delta, scene);
+    scene.mark_command_revision();
     Ok(delta)
 }
 

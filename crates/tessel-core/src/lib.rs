@@ -22,9 +22,14 @@ pub use character::{
     VertexSkinWeights, VisibilityKey, VisibilityTrack, MIXAMO_TO_TESSEL_MAP,
 };
 pub use command::{
-    compute_scene_diff, CheckpointMeta, Command, DiffNodeSummary, HistoryStack, ModifiedNodeDiff,
-    NodeDiffMeta, PropertyPatch, SceneCheckpoint, SceneDiffReport, SceneDiffSnapshot, UndoDelta,
-    MAX_CHECKPOINTS, MAX_CHECKPOINT_NAME_LEN, MAX_DIFF_SNAPSHOTS,
+    compute_scene_diff, estimate_command_bytes, estimate_mesh_bytes, estimate_scene_state_bytes,
+    estimate_undo_delta_bytes, ChangeId, CheckpointMeta, Command, DeltaJournal, DiffNodeSummary,
+    GlobalChangeNode, HistoryStack, LocalTurnRecord, ModifiedNodeDiff, NodeDiffMeta, PropertyPatch,
+    SceneChangeLog, SceneCheckpoint, SceneDiffReport, SceneDiffSnapshot, TesselChangeBudget,
+    TesselChangeHistory, TesselChangePageResult, TesselChangeTarget, UndoDelta,
+    DEFAULT_EXECUTION_DEADLINE_MS, DEFAULT_MAX_HISTORY_BYTES, DEFAULT_TESSEL_CHANGE_MAX_TARGETS,
+    HARD_MAX_TESSEL_CHANGE_TARGETS, MAX_CHECKPOINTS, MAX_CHECKPOINT_NAME_LEN, MAX_DIFF_SNAPSHOTS,
+    MAX_GPU_REBUILD_REFS_PER_FRAME,
 };
 pub use error::CoreError;
 pub use mesh::{
@@ -36,7 +41,7 @@ pub use mesh::{
     pack_orm_texture, paint_mesh_gradient, paint_mesh_spot_3d, preflight_check_scene,
     sample_trajectory_points, sample_vat_position, unwrap_with_uv_seams, validate_mesh_topology,
     with_mesh_tex_decode_budget, AlphaMode, BakeMapKind, BakeParams, BakedMaps, CollisionHull,
-    Face, FaceId, GradientBlendMode, ImageSilhouettePalette, LowPolyMesh, MeshBvh,
+    Face, FaceId, GradientBlendMode, ImageSilhouettePalette, LowPolyMesh, MeshBvh, MeshBvhTriangle,
     MeshImportNormalizeOptions, MeshMaterial, MeshModifier, MeshNormalizeReport, MeshPaintLayer,
     MeshTexture, MorphTarget, NprTextureSlot, PaintGradientParams, PaintSpot3DParams,
     PreflightIssue, PreflightReport, PreflightSeverity, PrimitiveAnchor, PrimitiveKind, ProxyCage,
@@ -58,12 +63,15 @@ pub use scene::{
     light_direction_from_world_matrix, light_node_world_matrix, node_world_bounds_with_override,
     quat_from_light_direction, raycast_scene, scene_visible_world_bounds,
     select_active_scene_lights, validate_node_name, world_delta_to_local_translation,
-    ActiveSceneLight, AlignSide, AppMode, CameraBookmark, EnvironmentSettings, LightingSettings,
-    LookDevPreset, NodeId, NodeKind, NodeMaterialOverride, NprLookParams, PostProcessSettings,
-    PrefabSubtreeNode, ReferenceImagePlane, SceneLight, SceneLightKind, SceneNode,
-    SceneOverlapPair, SceneRayHit, SceneRaycastCache, SceneState, SkyPreset, SumieSettings,
-    Transform, ViewportBackgroundMode, ViewportShadingMode, MAX_ACTIVE_SCENE_LIGHTS,
-    MAX_NODE_HIERARCHY_DEPTH, MAX_NODE_NAME_LEN, MAX_SCENE_LIGHT_NODES,
+    ActiveSceneLight, AlignSide, AppMode, BatchingMode, BvhColliderCandidate, CameraBookmark,
+    CollisionProfile, EnvironmentSettings, GroupPath, GroupTypeFile, LightingSettings,
+    LookDevPreset, NodeId, NodeKind, NodeMaterialOverride, NprLookParams, OccluderRole,
+    PostProcessSettings, PrefabSubtreeNode, ReferenceImagePlane, RenderRefEntry, SceneLight,
+    SceneLightKind, SceneNode, SceneOverlapPair, SceneRayHit, SceneRaycastCache, SceneState,
+    SkyPreset, StudioRenderConfig, SumieSettings, Transform, TwoLevelBvh, ViewRendererHelper,
+    ViewRendererState, ViewportBackgroundMode, ViewportShadingMode, WorldMatrixTable,
+    MAX_ACTIVE_SCENE_LIGHTS, MAX_GROUP_PATH_DEPTH, MAX_GROUP_PATH_LEN, MAX_NODE_HIERARCHY_DEPTH,
+    MAX_NODE_NAME_LEN, MAX_SCENE_LIGHT_NODES, SINGLE_ASSET_GROUP_PATH, STUDIO_GROUPS_PREFIX,
 };
 pub use voxel::{
     greedy_mesh_chunk_split, greedy_mesh_volume, greedy_mesh_volume_split, ChunkCoord,

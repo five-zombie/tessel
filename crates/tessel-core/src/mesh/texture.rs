@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::sync::Arc;
 
 use glam::Vec3;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -353,6 +354,16 @@ mod compact_rgba {
 }
 
 impl MeshTexture {
+    /// Wraps this texture in a shared `Arc` handle for Copy-on-Write snapshots (`A1`).
+    pub fn share(&self) -> Arc<Self> {
+        Arc::new(self.clone())
+    }
+
+    /// Returns a mutable reference to the inner `MeshTexture`, cloning only when shared (`A1`).
+    pub fn cow_mut(shared: &mut Arc<Self>) -> &mut Self {
+        Arc::make_mut(shared)
+    }
+
     pub fn solid(width: u32, height: u32, color: Rgba8) -> Self {
         let w = width.clamp(16, MAX_MESH_TEX_SIZE);
         let h = height.clamp(16, MAX_MESH_TEX_SIZE);

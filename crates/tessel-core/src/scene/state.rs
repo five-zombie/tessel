@@ -1,14 +1,18 @@
 use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
 use crate::character::{BoneId, CharacterRig};
+use crate::error::CoreError;
 use crate::mesh::{FaceId, LowPolyMesh};
 use crate::palette::{Palette, PaletteIndex};
 use crate::pixel::{PixelCanvas, PixelTool, Symmetry2D};
 use crate::voxel::{Symmetry3D, VoxelTool, VoxelVolume};
 
 use super::nano::{AppMode, NodeId, NodeKind, Transform};
+use super::studio::{GroupPath, RenderRefEntry, StudioRenderConfig, ViewRendererState};
+use super::transform_cache::{compute_node_local_matrix, WorldMatrixTable};
 
 /// Maximum supported parent-child nesting depth for scene nodes.
 pub const MAX_NODE_HIERARCHY_DEPTH: usize = 64;
@@ -919,10 +923,19 @@ pub struct SceneState {
     pub environment: EnvironmentSettings,
     #[serde(default)]
     pub lighting: LightingSettings,
+    /// Studio-wide lightweight render pipeline, 3-ring view-range, and V-Fog settings (`studio/config`).
+    #[serde(default)]
+    pub studio_render_config: StudioRenderConfig,
+    /// Modular per-group render, occlusion, batching, collision, and `type_file` index (`studio/ref`).
+    #[serde(default)]
+    pub render_refs: BTreeMap<GroupPath, RenderRefEntry>,
+    /// Strict read-only `View Renderer` walkthrough lock state (`§5.1`).
+    #[serde(default)]
+    pub view_renderer: ViewRendererState,
     pub nodes: BTreeMap<NodeId, SceneNode>,
     pub pixel_canvases: BTreeMap<NodeId, PixelCanvas>,
     pub voxel_volumes: BTreeMap<NodeId, VoxelVolume>,
-    pub lowpoly_meshes: BTreeMap<NodeId, LowPolyMesh>,
+    pub lowpoly_meshes: BTreeMap<NodeId, Arc<LowPolyMesh>>,
     #[serde(default)]
     pub scene_lights: BTreeMap<NodeId, super::light::SceneLight>,
     pub character_rig: Option<CharacterRig>,
@@ -934,6 +947,63 @@ pub struct SceneState {
     pub dirty_viewport: bool,
     #[serde(skip, default = "SceneUid::next")]
     scene_uid: SceneUid,
+    #[serde(skip, default = "SceneGenerationCounters::new")]
+    generations: SceneGenerationCounters,
+    #[serde(skip, default)]
+    cached_world_matrices: CachedWorldMatrices,
+}
+
+/// Transparent cached world-matrix table excluded from serialization and logical equality (`A5`).
+#[derive(Debug, Default)]
+struct CachedWorldMatrices(OnceLock<WorldMatrixTable>);
+
+impl Clone for CachedWorldMatrices {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for CachedWorldMatrices {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+/// Monotonic domain generation counters (`A3`) excluded from serialization and logical equality,
+/// enabling O(1) idle frame & subsystem cache checks without per-frame FNV hashing.
+#[derive(Debug, Clone, Copy)]
+struct SceneGenerationCounters {
+    render_settings: u64,
+    geometry: u64,
+    transform: u64,
+    lighting: u64,
+}
+
+impl SceneGenerationCounters {
+    pub const fn new() -> Self {
+        Self {
+            render_settings: 1,
+            geometry: 1,
+            transform: 1,
+            lighting: 1,
+        }
+    }
+
+    fn advance_past(&mut self, other: &Self) {
+        self.render_settings = self
+            .render_settings
+            .max(other.render_settings)
+            .saturating_add(1);
+        self.geometry = self.geometry.max(other.geometry).saturating_add(1);
+        self.transform = self.transform.max(other.transform).saturating_add(1);
+        self.lighting = self.lighting.max(other.lighting).saturating_add(1);
+    }
+}
+
+impl PartialEq for SceneGenerationCounters {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
 }
 
 /// Process-unique monotonic scene identity excluded from serialization and logical equality,
@@ -948,7 +1018,7 @@ impl Clone for SceneUid {
 }
 
 impl SceneUid {
-    fn next() -> Self {
+    pub fn next() -> Self {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self(COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
     }
@@ -1033,6 +1103,9 @@ impl SceneState {
             sumie: SumieSettings::default(),
             environment: EnvironmentSettings::default(),
             lighting: LightingSettings::default(),
+            studio_render_config: StudioRenderConfig::default(),
+            render_refs: BTreeMap::new(),
+            view_renderer: ViewRendererState::default(),
             nodes: BTreeMap::new(),
             pixel_canvases: BTreeMap::new(),
             voxel_volumes: BTreeMap::new(),
@@ -1046,6 +1119,8 @@ impl SceneState {
             revision: 0,
             dirty_viewport: true,
             scene_uid: SceneUid::next(),
+            generations: SceneGenerationCounters::new(),
+            cached_world_matrices: CachedWorldMatrices::default(),
         }
     }
 
@@ -1054,15 +1129,177 @@ impl SceneState {
         self.scene_uid.0
     }
 
+    /// Monotonic generation counter for environment, lighting, post-process, Sumi-e, look-dev,
+    /// shading/draft mode, and scene light nodes (`A3`).
+    pub const fn render_settings_gen(&self) -> u64 {
+        self.generations.render_settings
+    }
+
+    /// Monotonic generation counter for node graph, meshes, voxels, canvases, palette, and rig (`A3`).
+    pub const fn geometry_gen(&self) -> u64 {
+        self.generations.geometry
+    }
+
+    /// Monotonic generation counter for node transforms and parent hierarchy changes (`A3`).
+    pub const fn transform_gen(&self) -> u64 {
+        self.generations.transform
+    }
+
+    /// Monotonic generation counter for directional sun angles, studio lighting, environment, and lights (`A3`).
+    pub const fn lighting_gen(&self) -> u64 {
+        self.generations.lighting
+    }
+
+    pub(crate) fn bump_render_settings_gen(&mut self) {
+        self.generations.render_settings = self.generations.render_settings.saturating_add(1);
+    }
+
+    pub(crate) fn bump_geometry_gen(&mut self) {
+        self.generations.geometry = self.generations.geometry.saturating_add(1);
+    }
+
+    pub(crate) fn bump_transform_gen(&mut self) {
+        self.generations.transform = self.generations.transform.saturating_add(1);
+        self.cached_world_matrices = CachedWorldMatrices::default();
+    }
+
+    pub(crate) fn bump_lighting_gen(&mut self) {
+        self.generations.lighting = self.generations.lighting.saturating_add(1);
+    }
+
+    /// Invalidates the lazy cached world-matrix table after direct `nodes` field mutations (`A5`).
+    pub fn invalidate_world_matrix_cache(&mut self) {
+        self.cached_world_matrices = CachedWorldMatrices::default();
+    }
+
+    /// Returns a lazily-populated, memoized world-matrix table for live node transforms (`A5`).
+    ///
+    /// Automatically invalidated whenever `transform_gen` advances via the Command Bus,
+    /// `preview_node_transform`, `advance_animation_playback`, or `mark_modified`.
+    pub fn cached_world_matrices(&self) -> &WorldMatrixTable {
+        self.cached_world_matrices
+            .0
+            .get_or_init(|| WorldMatrixTable::build(self, true))
+    }
+
+    /// Builds a fresh standalone [`WorldMatrixTable`] for either live or rest-pose transforms (`A5`).
+    pub fn build_world_matrix_table(&self, apply_anim_overrides: bool) -> WorldMatrixTable {
+        WorldMatrixTable::build(self, apply_anim_overrides)
+    }
+
+    /// Returns `true` when strict read-only `View Renderer` walkthrough mode is active (`§5.1`).
+    pub const fn is_view_renderer_locked(&self) -> bool {
+        self.view_renderer.active
+    }
+
+    /// Updates `View Renderer` walkthrough state without polluting Undo/Redo (ephemeral viewport toggle).
+    pub fn set_view_renderer_state(&mut self, state: ViewRendererState) {
+        self.view_renderer = state;
+        self.bump_render_settings_gen();
+        self.dirty_viewport = true;
+    }
+
+    /// Validates whether `kind` is allowed under `group_path`'s registered `type_file` contract.
+    pub fn validate_node_for_group(
+        &self,
+        group_path: &GroupPath,
+        kind: NodeKind,
+    ) -> Result<(), CoreError> {
+        let entry = self
+            .render_refs
+            .get(group_path)
+            .ok_or_else(|| CoreError::RenderRefNotFound(group_path.to_string()))?;
+        if !entry.type_file.allows_node_kind(kind) {
+            return Err(CoreError::GroupTypeMismatch {
+                group_path: group_path.to_string(),
+                expected: entry.type_file.to_string(),
+                kind,
+            });
+        }
+        Ok(())
+    }
+
+    /// Resolves the most specific modular [`GroupPath`] owning `node_id`, checking direct
+    /// membership first and then walking `parent` ancestors up to [`MAX_NODE_HIERARCHY_DEPTH`].
+    pub fn group_path_for_node(&self, node_id: NodeId) -> Option<&GroupPath> {
+        let mut curr = Some(node_id);
+        let mut hops = 0usize;
+        while let Some(nid) = curr {
+            if hops >= MAX_NODE_HIERARCHY_DEPTH {
+                break;
+            }
+            if let Some((path, _)) = self
+                .render_refs
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.member_node_ids.contains(&nid) || entry.root_node_id == Some(nid)
+                })
+                .max_by(|(pa, _), (pb, _)| {
+                    pa.depth()
+                        .cmp(&pb.depth())
+                        .then_with(|| pa.as_str().cmp(pb.as_str()))
+                })
+            {
+                return Some(path);
+            }
+            curr = self.nodes.get(&nid).and_then(|n| n.parent);
+            hops += 1;
+        }
+        None
+    }
+
+    /// Resolves the [`RenderRefEntry`] owning `node_id`, if any.
+    pub fn render_ref_for_node(&self, node_id: NodeId) -> Option<&RenderRefEntry> {
+        let path = self.group_path_for_node(node_id)?;
+        self.render_refs.get(path)
+    }
+
+    /// Recomputes and stores the accumulative `world_aabb` for `group_path` using cached world matrices.
+    pub fn recompute_render_ref_bounds(
+        &mut self,
+        group_path: &GroupPath,
+    ) -> Option<(glam::Vec3, glam::Vec3)> {
+        let (root_id, members) = {
+            let entry = self.render_refs.get(group_path)?;
+            (entry.root_node_id, entry.member_node_ids.clone())
+        };
+        let table = WorldMatrixTable::build(self, true);
+        let mut wmin = glam::Vec3::splat(f32::INFINITY);
+        let mut wmax = glam::Vec3::splat(f32::NEG_INFINITY);
+        let mut any = false;
+        let mut visit = |nid: NodeId| {
+            if let Some((nmin, nmax)) = self.node_world_bounds_with_table(nid, &table) {
+                wmin = wmin.min(nmin);
+                wmax = wmax.max(nmax);
+                any = true;
+            }
+        };
+        if let Some(rid) = root_id {
+            visit(rid);
+        }
+        for mid in members {
+            visit(mid);
+        }
+        let bounds = (any && wmin.is_finite() && wmax.is_finite()).then_some((wmin, wmax))?;
+        if let Some(entry) = self.render_refs.get_mut(group_path) {
+            entry.set_world_aabb(bounds.0, bounds.1);
+        }
+        Some(bounds)
+    }
+
     /// Replaces this scene's contents with `next` while preserving `self.scene_uid` and ensuring
-    /// `revision` never moves backward (used by in-project checkpoint restore & undo so live GUI
-    /// keeps its open file path, camera, and dirty tracking intact).
+    /// `revision` and domain generation counters never move backward (used by in-project checkpoint
+    /// restore & undo so live GUI keeps its open file path, camera, and dirty tracking intact).
     pub(crate) fn replace_preserving_uid(&mut self, mut next: SceneState) {
         let preserved_uid = SceneUid(self.scene_uid.0);
         let floor_rev = self.revision;
+        let mut merged_gens = self.generations;
+        merged_gens.advance_past(&next.generations);
         next.scene_uid = preserved_uid;
         next.revision = floor_rev.max(next.revision);
+        next.generations = merged_gens;
         next.dirty_viewport = true;
+        next.cached_world_matrices = CachedWorldMatrices::default();
         *self = next;
     }
 
@@ -1080,6 +1317,17 @@ impl SceneState {
     }
 
     pub fn mark_modified(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+        self.bump_render_settings_gen();
+        self.bump_geometry_gen();
+        self.bump_transform_gen();
+        self.bump_lighting_gen();
+        self.dirty_viewport = true;
+    }
+
+    /// Advances `revision` and `dirty_viewport` after Command Bus mutations that already
+    /// bumped exact domain generation counters via `bump_generation_counters_for_delta`.
+    pub(crate) fn mark_command_revision(&mut self) {
         self.revision = self.revision.saturating_add(1);
         self.dirty_viewport = true;
     }
@@ -1116,11 +1364,34 @@ impl SceneState {
         self.dirty_viewport = dirty;
     }
 
+    pub const fn render_settings_generation(&self) -> u64 {
+        self.generations.render_settings
+    }
+
+    pub const fn geometry_generation(&self) -> u64 {
+        self.generations.geometry
+    }
+
+    pub const fn transform_generation(&self) -> u64 {
+        self.generations.transform
+    }
+
+    pub const fn lighting_generation(&self) -> u64 {
+        self.generations.lighting
+    }
+
     /// Ephemeral gizmo-drag preview: mutates a node's transform without bumping `revision`
     /// so the caller can restore and commit a single `Command::SetNodeTransform` on drag release.
+    /// Strictly blocked while `View Renderer` read-only mode is active (`§5.1`).
     pub fn preview_node_transform(&mut self, id: NodeId, transform: Transform) {
+        if self.view_renderer.active {
+            return;
+        }
         if let Some(node) = self.nodes.get_mut(&id) {
             node.transform = transform;
+            self.bump_transform_gen();
+            self.bump_lighting_gen();
+            self.bump_render_settings_gen();
             self.dirty_viewport = true;
         }
     }
@@ -1130,6 +1401,8 @@ impl SceneState {
     pub fn preview_lighting(&mut self, azimuth: f32, elevation: f32) {
         self.light_azimuth = azimuth;
         self.light_elevation = elevation;
+        self.bump_lighting_gen();
+        self.bump_render_settings_gen();
         self.dirty_viewport = true;
     }
 
@@ -1154,6 +1427,10 @@ impl SceneState {
             .map_or(1.0, |c| c.duration_secs.max(0.05));
         rig.playback_time = (rig.playback_time + dt_secs).rem_euclid(dur);
         rig.apply_active_animation();
+        self.bump_geometry_gen();
+        self.bump_transform_gen();
+        self.bump_lighting_gen();
+        self.bump_render_settings_gen();
         self.dirty_viewport = true;
         true
     }
@@ -1229,39 +1506,33 @@ impl SceneState {
     }
 
     fn compute_node_world_matrix(&self, id: NodeId, apply_anim_overrides: bool) -> glam::Mat4 {
-        let mut chain = Vec::new();
+        // Fast path for root nodes: zero stack-walk loop, zero heap allocation.
+        let Some(first_node) = self.nodes.get(&id) else {
+            return glam::Mat4::IDENTITY;
+        };
+        if first_node.parent.is_none() {
+            return compute_node_local_matrix(self, id, apply_anim_overrides)
+                .unwrap_or(glam::Mat4::IDENTITY);
+        }
+
+        let mut chain = [NodeId(0); MAX_NODE_HIERARCHY_DEPTH];
+        let mut chain_len = 0usize;
         let mut curr = Some(id);
         while let Some(nid) = curr {
-            if chain.len() >= MAX_NODE_HIERARCHY_DEPTH || chain.contains(&nid) {
+            if chain_len >= MAX_NODE_HIERARCHY_DEPTH || chain[..chain_len].contains(&nid) {
                 break;
             }
             let Some(node) = self.nodes.get(&nid) else {
                 break;
             };
-            chain.push(nid);
+            chain[chain_len] = nid;
+            chain_len += 1;
             curr = node.parent;
         }
         let mut mat = glam::Mat4::IDENTITY;
-        for nid in chain.into_iter().rev() {
-            if let Some(node) = self.nodes.get(&nid) {
-                let mut tr = node.transform;
-                if apply_anim_overrides {
-                    if let Some(delta) = self
-                        .character_rig
-                        .as_ref()
-                        .and_then(|r| r.node_transform_overrides.get(&nid))
-                    {
-                        tr.translation += delta.translation;
-                        tr.rotation =
-                            crate::character::safe_quat_normalize(tr.rotation * delta.rotation);
-                        tr.scale *= delta.scale;
-                    }
-                }
-                mat *= glam::Mat4::from_scale_rotation_translation(
-                    tr.scale,
-                    crate::character::safe_quat_normalize(tr.rotation),
-                    tr.translation,
-                );
+        for idx in (0..chain_len).rev() {
+            if let Some(local) = compute_node_local_matrix(self, chain[idx], apply_anim_overrides) {
+                mat *= local;
             }
         }
         mat
@@ -1306,53 +1577,53 @@ impl SceneState {
     /// its descendants' world bounds. Returns `None` for non-3D or empty nodes.
     pub fn node_world_bounds(&self, id: NodeId) -> Option<(glam::Vec3, glam::Vec3)> {
         let mut visited = std::collections::BTreeSet::new();
-        self.node_world_bounds_inner(id, 0, &mut visited)
+        self.node_world_bounds_inner(id, 0, None, &mut visited)
+    }
+
+    /// Computes the world-space AABB `(min, max)` of `id` using a precomputed [`WorldMatrixTable`] (`A5`).
+    pub fn node_world_bounds_with_table(
+        &self,
+        id: NodeId,
+        table: &WorldMatrixTable,
+    ) -> Option<(glam::Vec3, glam::Vec3)> {
+        let mut visited = std::collections::BTreeSet::new();
+        self.node_world_bounds_inner(id, 0, Some(table), &mut visited)
     }
 
     fn node_world_bounds_inner(
         &self,
         id: NodeId,
         depth: usize,
+        table: Option<&WorldMatrixTable>,
         visited: &mut std::collections::BTreeSet<NodeId>,
     ) -> Option<(glam::Vec3, glam::Vec3)> {
         if depth >= MAX_NODE_HIERARCHY_DEPTH || !visited.insert(id) {
             return None;
         }
         let node = self.nodes.get(&id)?;
-        let mat = self.node_world_matrix(id);
+        let mat = match table {
+            Some(t) => t.matrix_or_identity(id),
+            None => self.node_world_matrix(id),
+        };
         match node.kind {
             NodeKind::LowPolyMesh => {
                 let mesh = self.lowpoly_meshes.get(&id)?;
                 if mesh.vertices.is_empty() {
                     return None;
                 }
-                let mut wmin = glam::Vec3::splat(f32::INFINITY);
-                let mut wmax = glam::Vec3::splat(f32::NEG_INFINITY);
-                let mut any = false;
-                for &v in &mesh.vertices {
-                    let wp = mat.transform_point3(v);
-                    if wp.is_finite() {
-                        wmin = wmin.min(wp);
-                        wmax = wmax.max(wp);
-                        any = true;
-                    }
-                }
-                any.then_some((wmin, wmax))
+                let (lmin, lmax) = mesh.bounds();
+                transform_aabb_finite(mat, lmin, lmax)
             }
             NodeKind::VoxelVolume => {
                 let vol = self.voxel_volumes.get(&id)?;
-                if vol.is_empty() {
-                    return None;
-                }
-                let mut min_c = glam::IVec3::splat(i32::MAX);
-                let mut max_c = glam::IVec3::splat(i32::MIN);
-                for (coord, _) in vol.iter_voxels() {
-                    min_c = min_c.min(glam::IVec3::new(coord.x, coord.y, coord.z));
-                    max_c = max_c.max(glam::IVec3::new(coord.x, coord.y, coord.z));
-                }
+                let (bmin, bmax) = vol.bounds()?;
                 let s = self.unit_scale;
-                let lmin = min_c.as_vec3() * s;
-                let lmax = (max_c + glam::IVec3::ONE).as_vec3() * s;
+                let lmin = glam::Vec3::new(bmin.x as f32, bmin.y as f32, bmin.z as f32) * s;
+                let lmax = glam::Vec3::new(
+                    (bmax.x + 1) as f32,
+                    (bmax.y + 1) as f32,
+                    (bmax.z + 1) as f32,
+                ) * s;
                 transform_aabb_finite(mat, lmin, lmax)
             }
             NodeKind::Group => {
@@ -1366,7 +1637,7 @@ impl SceneState {
                     .collect();
                 for cid in children {
                     if let Some((cmin, cmax)) =
-                        self.node_world_bounds_inner(cid, depth + 1, visited)
+                        self.node_world_bounds_inner(cid, depth + 1, table, visited)
                     {
                         wmin = wmin.min(cmin);
                         wmax = wmax.max(cmax);
@@ -1508,10 +1779,10 @@ mod tests {
 
         let mesh_id = state.allocate_node_id();
         let mut mesh = LowPolyMesh::new();
-        state.lowpoly_meshes.insert(mesh_id, mesh.clone());
+        state.lowpoly_meshes.insert(mesh_id, Arc::new(mesh.clone()));
         assert!(!state.has_authored_content());
         mesh.vertices.push(glam::Vec3::ZERO);
-        state.lowpoly_meshes.insert(mesh_id, mesh);
+        state.lowpoly_meshes.insert(mesh_id, Arc::new(mesh));
         assert!(state.has_authored_content());
     }
 
@@ -1568,7 +1839,7 @@ mod tests {
             1.0,
             PaletteIndex::DEFAULT_ACTIVE,
         );
-        state.lowpoly_meshes.insert(grand_id, mesh);
+        state.lowpoly_meshes.insert(grand_id, Arc::new(mesh));
 
         // Post-order: grandchild -> child -> root
         assert_eq!(

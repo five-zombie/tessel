@@ -1,4 +1,6 @@
 #![allow(unused_imports, unused_variables)]
+use std::sync::Arc;
+
 use glam::Quat;
 use serde::{Deserialize, Serialize};
 
@@ -218,14 +220,15 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     }
                 }
                 let mut deltas = vec![UndoDelta::RestoreCharacterRig(previous)];
-                for (&nid, mesh) in &mut scene.lowpoly_meshes {
-                    if mesh.skin_weights.is_empty() {
+                for (&nid, mesh_arc) in &mut scene.lowpoly_meshes {
+                    if mesh_arc.skin_weights.is_empty() {
                         continue;
                     }
                     deltas.push(UndoDelta::RestoreLowPolyMesh {
                         node_id: nid,
-                        previous_mesh: mesh.clone(),
+                        previous_mesh: Arc::clone(mesh_arc),
                     });
+                    let mesh = LowPolyMesh::cow_mut(mesh_arc);
                     for sw in mesh.skin_weights.values_mut() {
                         for k in 0..4 {
                             if sw.weights[k] > 0.0 {
@@ -1050,14 +1053,15 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             if scene.selected_bone != previous_selected_bone {
                 deltas.push(UndoDelta::RestoreSelectedBone(previous_selected_bone));
             }
-            for (&nid, mesh) in &mut scene.lowpoly_meshes {
-                if mesh.skin_weights.is_empty() {
+            for (&nid, mesh_arc) in &mut scene.lowpoly_meshes {
+                if mesh_arc.skin_weights.is_empty() {
                     continue;
                 }
                 deltas.push(UndoDelta::RestoreLowPolyMesh {
                     node_id: nid,
-                    previous_mesh: mesh.clone(),
+                    previous_mesh: Arc::clone(mesh_arc),
                 });
+                let mesh = LowPolyMesh::cow_mut(mesh_arc);
                 if !has_remaining_bones {
                     mesh.skin_weights.clear();
                 } else {
@@ -1739,6 +1743,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
         _ => return Err(CoreError::OutOfBounds),
     };
     super::bump_mesh_versions_for_delta(&delta, scene);
-    scene.mark_modified();
+    super::bump_generation_counters_for_delta(&delta, scene);
+    scene.mark_command_revision();
     Ok(delta)
 }

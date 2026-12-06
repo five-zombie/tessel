@@ -1,6 +1,8 @@
+use std::collections::HashSet;
+
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
-use tessel_core::{AppMode, SceneState, VoxelCoord};
+use tessel_core::{AppMode, NodeId, SceneState, VoxelCoord};
 use wgpu::util::DeviceExt;
 
 use crate::camera::{GizmoAxis, TransformGizmoMode};
@@ -8,6 +10,11 @@ use crate::shaders;
 use crate::vertex::CameraUniform;
 
 pub const GIZMO_AXIS_LEN: f32 = 0.85;
+/// Total visible low-poly face count above which `AppMode::LowPoly` switches to
+/// selected-only wireframe (`O5`) to keep overlay vertex buffers & overdraw bounded.
+pub const LOWPOLY_SELECTED_ONLY_FACE_THRESHOLD: usize = 512;
+/// Hard per-frame line-segment budget for `AppMode::LowPoly` wireframe overlays (`O5`).
+pub const MAX_LOWPOLY_WIREFRAME_SEGMENTS: usize = 8_192;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
@@ -164,105 +171,7 @@ impl OverlayPass {
                 }
             }
             AppMode::LowPoly => {
-                let skin_solver = scene
-                    .character_rig
-                    .as_ref()
-                    .and_then(|r| tessel_core::AutoSkinSolver::from_rig(r, 1.0));
-                let skin_mats = skin_solver
-                    .as_ref()
-                    .zip(scene.character_rig.as_ref())
-                    .map(|(solver, rig)| solver.skin_matrices(rig));
-                let rig_pose_mats = scene
-                    .character_rig
-                    .as_ref()
-                    .filter(|r| !r.node_parent_overrides.is_empty())
-                    .map(|r| (r.world_pose_matrices(), r.world_rest_matrices()));
-
-                for (node_id, mesh) in &scene.lowpoly_meshes {
-                    let visible = scene
-                        .character_rig
-                        .as_ref()
-                        .and_then(|r| r.node_visibility.get(node_id).copied())
-                        .unwrap_or_else(|| {
-                            scene.nodes.get(node_id).map(|n| n.visible).unwrap_or(true)
-                        });
-                    if !visible || mesh.faces.is_empty() {
-                        continue;
-                    }
-                    let base_node_mat = scene.node_world_matrix(*node_id);
-                    let parent_override = scene
-                        .character_rig
-                        .as_ref()
-                        .and_then(|r| r.node_parent_overrides.get(node_id).copied());
-                    let node_mat = match (parent_override, &rig_pose_mats) {
-                        (Some(ps_key), Some((world_mats, rest_mats))) => {
-                            tessel_core::CharacterRig::compute_node_override_matrix(
-                                ps_key,
-                                base_node_mat,
-                                world_mats,
-                                rest_mats,
-                            )
-                        }
-                        _ => base_node_mat,
-                    };
-                    let skip_skin = parent_override.is_some()
-                        || !scene
-                            .character_rig
-                            .as_ref()
-                            .is_some_and(|r| r.should_skin_node(*node_id));
-                    let rest_node_mat = scene.node_rest_world_matrix(*node_id);
-
-                    let mut world_verts: Vec<Vec3> = Vec::with_capacity(mesh.vertices.len());
-                    for (vi, &v) in mesh.vertices.iter().enumerate() {
-                        let mut lv = v;
-                        for morph in &mesh.morphs {
-                            let w = scene
-                                .character_rig
-                                .as_ref()
-                                .and_then(|rig| {
-                                    rig.morph_weights
-                                        .get(&(*node_id, morph.name.clone()))
-                                        .copied()
-                                })
-                                .unwrap_or(morph.default_weight);
-                            if w.abs() > 1e-5 {
-                                if let Some(&delta) = morph.deltas.get(&vi) {
-                                    lv += delta * w;
-                                }
-                            }
-                        }
-                        let mut wp = node_mat.transform_point3(lv);
-                        if !skip_skin {
-                            if let (Some(solver), Some(mats)) = (&skin_solver, &skin_mats) {
-                                let w = mesh.skin_weights.get(&vi).copied().unwrap_or_else(|| {
-                                    let rest_wp = rest_node_mat.transform_point3(v);
-                                    solver.weights_for_vertex(Some(*node_id), rest_wp)
-                                });
-                                let (sp, _) = solver.deform_point_normal(mats, w, wp, Vec3::Y);
-                                wp = sp;
-                            }
-                        }
-                        world_verts.push(wp);
-                    }
-
-                    for (fi, face) in mesh.faces.iter().enumerate() {
-                        let color = if scene.selected_node == Some(*node_id)
-                            && scene.selected_face == Some(tessel_core::FaceId(fi))
-                        {
-                            amber
-                        } else {
-                            wire_color
-                        };
-                        let n = face.vertices.len();
-                        for i in 0..n {
-                            let a = world_verts.get(face.vertices[i]);
-                            let b = world_verts.get(face.vertices[(i + 1) % n]);
-                            if let (Some(&pa), Some(&pb)) = (a, b) {
-                                push_line(&mut lines, pa, pb, color);
-                            }
-                        }
-                    }
-                }
+                append_lowpoly_wireframe_lines(scene, &mut lines, amber, wire_color);
             }
             AppMode::Character => {
                 if let Some(rig) = &scene.character_rig {
@@ -687,5 +596,367 @@ fn push_scale_gizmo(
         let tip = origin + dir * GIZMO_AXIS_LEN;
         push_line(out, origin, tip, color);
         push_wire_box(out, tip - half, tip + half, color);
+    }
+}
+
+fn collect_selected_subtree(scene: &SceneState) -> HashSet<NodeId> {
+    let mut subtree = HashSet::new();
+    let Some(root_id) = scene.selected_node else {
+        return subtree;
+    };
+    subtree.insert(root_id);
+    for &nid in scene.nodes.keys() {
+        let mut curr = Some(nid);
+        let mut depth = 0usize;
+        while let Some(id) = curr {
+            if depth >= tessel_core::MAX_NODE_HIERARCHY_DEPTH {
+                break;
+            }
+            if id == root_id {
+                subtree.insert(nid);
+                break;
+            }
+            curr = scene.nodes.get(&id).and_then(|n| n.parent);
+            depth += 1;
+        }
+    }
+    subtree
+}
+
+fn is_lowpoly_node_effectively_visible(scene: &SceneState, node_id: NodeId) -> bool {
+    let mut curr = Some(node_id);
+    let mut depth = 0usize;
+    while let Some(id) = curr {
+        if depth >= tessel_core::MAX_NODE_HIERARCHY_DEPTH {
+            break;
+        }
+        let vis = scene
+            .character_rig
+            .as_ref()
+            .and_then(|r| r.node_visibility.get(&id).copied())
+            .unwrap_or_else(|| scene.nodes.get(&id).map(|n| n.visible).unwrap_or(true));
+        if !vis {
+            return false;
+        }
+        curr = scene.nodes.get(&id).and_then(|n| n.parent);
+        depth += 1;
+    }
+    true
+}
+
+fn append_lowpoly_wireframe_lines(
+    scene: &SceneState,
+    lines: &mut Vec<OverlayVertex>,
+    amber: [f32; 4],
+    wire_color: [f32; 4],
+) {
+    let selected_subtree = collect_selected_subtree(scene);
+    let mut visible_selected_nodes: Vec<NodeId> = Vec::new();
+    let mut visible_other_nodes: Vec<NodeId> = Vec::new();
+    let mut total_visible_faces = 0usize;
+
+    for (&node_id, mesh) in &scene.lowpoly_meshes {
+        if mesh.faces.is_empty() || !is_lowpoly_node_effectively_visible(scene, node_id) {
+            continue;
+        }
+        total_visible_faces = total_visible_faces.saturating_add(mesh.faces.len());
+        if selected_subtree.contains(&node_id) {
+            visible_selected_nodes.push(node_id);
+        } else {
+            visible_other_nodes.push(node_id);
+        }
+    }
+
+    if visible_selected_nodes.is_empty() && visible_other_nodes.is_empty() {
+        return;
+    }
+
+    // Selected-only mode (`O5`): on dense scenes (> threshold faces) with an active selection,
+    // render wireframe solely for the selected node / group subtree; otherwise prioritize
+    // selected nodes first and cap total segments at `MAX_LOWPOLY_WIREFRAME_SEGMENTS`.
+    let selected_only = total_visible_faces > LOWPOLY_SELECTED_ONLY_FACE_THRESHOLD
+        && !visible_selected_nodes.is_empty();
+    let ordered_nodes: Vec<NodeId> = if selected_only {
+        visible_selected_nodes
+    } else {
+        visible_selected_nodes.extend(visible_other_nodes);
+        visible_selected_nodes
+    };
+
+    let skin_solver = scene
+        .character_rig
+        .as_ref()
+        .and_then(|r| tessel_core::AutoSkinSolver::from_rig(r, 1.0));
+    let skin_mats = skin_solver
+        .as_ref()
+        .zip(scene.character_rig.as_ref())
+        .map(|(solver, rig)| solver.skin_matrices(rig));
+    let rig_pose_mats = scene
+        .character_rig
+        .as_ref()
+        .filter(|r| !r.node_parent_overrides.is_empty())
+        .map(|r| (r.world_pose_matrices(), r.world_rest_matrices()));
+
+    let mut emitted_segments = 0usize;
+    let mut seen_edges: HashSet<(usize, usize)> = HashSet::new();
+
+    for node_id in ordered_nodes {
+        if emitted_segments >= MAX_LOWPOLY_WIREFRAME_SEGMENTS {
+            break;
+        }
+        let Some(mesh) = scene.lowpoly_meshes.get(&node_id) else {
+            continue;
+        };
+        let base_node_mat = scene.node_world_matrix(node_id);
+        let parent_override = scene
+            .character_rig
+            .as_ref()
+            .and_then(|r| r.node_parent_overrides.get(&node_id).copied());
+        let node_mat = match (parent_override, &rig_pose_mats) {
+            (Some(ps_key), Some((world_mats, rest_mats))) => {
+                tessel_core::CharacterRig::compute_node_override_matrix(
+                    ps_key,
+                    base_node_mat,
+                    world_mats,
+                    rest_mats,
+                )
+            }
+            _ => base_node_mat,
+        };
+        let skip_skin = parent_override.is_some()
+            || !scene
+                .character_rig
+                .as_ref()
+                .is_some_and(|r| r.should_skin_node(node_id));
+        let rest_node_mat = scene.node_rest_world_matrix(node_id);
+
+        let mut world_verts: Vec<Vec3> = Vec::with_capacity(mesh.vertices.len());
+        for (vi, &v) in mesh.vertices.iter().enumerate() {
+            let mut lv = v;
+            for morph in &mesh.morphs {
+                let w = scene
+                    .character_rig
+                    .as_ref()
+                    .and_then(|rig| {
+                        rig.morph_weights
+                            .get(&(node_id, morph.name.clone()))
+                            .copied()
+                    })
+                    .unwrap_or(morph.default_weight);
+                if w.abs() > 1e-5 {
+                    if let Some(&delta) = morph.deltas.get(&vi) {
+                        lv += delta * w;
+                    }
+                }
+            }
+            let mut wp = node_mat.transform_point3(lv);
+            if !skip_skin {
+                if let (Some(solver), Some(mats)) = (&skin_solver, &skin_mats) {
+                    let w = mesh.skin_weights.get(&vi).copied().unwrap_or_else(|| {
+                        let rest_wp = rest_node_mat.transform_point3(v);
+                        solver.weights_for_vertex(Some(node_id), rest_wp)
+                    });
+                    let (sp, _) = solver.deform_point_normal(mats, w, wp, Vec3::Y);
+                    wp = sp;
+                }
+            }
+            world_verts.push(wp);
+        }
+
+        seen_edges.clear();
+        let selected_face_idx = if scene.selected_node == Some(node_id) {
+            scene.selected_face.map(|f| f.0)
+        } else {
+            None
+        };
+
+        // Emit selected face edges first in amber so active face highlight is never clipped by budget.
+        if let Some(sel_fi) = selected_face_idx {
+            if let Some(face) = mesh.faces.get(sel_fi) {
+                let n = face.vertices.len();
+                for i in 0..n {
+                    if emitted_segments >= MAX_LOWPOLY_WIREFRAME_SEGMENTS {
+                        break;
+                    }
+                    let va = face.vertices[i];
+                    let vb = face.vertices[(i + 1) % n];
+                    let edge = (va.min(vb), va.max(vb));
+                    if !seen_edges.insert(edge) {
+                        continue;
+                    }
+                    if let (Some(&pa), Some(&pb)) = (world_verts.get(va), world_verts.get(vb)) {
+                        push_line(lines, pa, pb, amber);
+                        emitted_segments += 1;
+                    }
+                }
+            }
+        }
+
+        for (fi, face) in mesh.faces.iter().enumerate() {
+            if emitted_segments >= MAX_LOWPOLY_WIREFRAME_SEGMENTS {
+                break;
+            }
+            if selected_face_idx == Some(fi) {
+                continue;
+            }
+            let n = face.vertices.len();
+            for i in 0..n {
+                if emitted_segments >= MAX_LOWPOLY_WIREFRAME_SEGMENTS {
+                    break;
+                }
+                let va = face.vertices[i];
+                let vb = face.vertices[(i + 1) % n];
+                let edge = (va.min(vb), va.max(vb));
+                if !seen_edges.insert(edge) {
+                    continue;
+                }
+                if let (Some(&pa), Some(&pb)) = (world_verts.get(va), world_verts.get(vb)) {
+                    push_line(lines, pa, pb, wire_color);
+                    emitted_segments += 1;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tessel_core::{Command, FaceId, HistoryStack, LowPolyMesh, PaletteIndex, PrimitiveKind};
+
+    #[test]
+    fn lowpoly_wireframe_deduplicates_shared_edges_and_highlights_selected_face() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        history
+            .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+            .unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::CreatePrimitiveMesh {
+                    name: "BoxA".into(),
+                    kind: PrimitiveKind::Cube,
+                    size: 1.0,
+                    material: PaletteIndex::DEFAULT_ACTIVE,
+                },
+            )
+            .unwrap();
+        let box_id = scene.selected_node.unwrap();
+        scene.select_face_ui(Some(FaceId(0)));
+
+        let mut lines = Vec::new();
+        let amber = [1.0, 0.5, 0.0, 1.0];
+        let wire = [0.8, 0.8, 0.8, 0.5];
+        append_lowpoly_wireframe_lines(&scene, &mut lines, amber, wire);
+
+        // A cube has 6 quad faces (24 half-edges) -> 12 unique undirected edges = 24 vertices.
+        assert_eq!(lines.len(), 24, "12 unique cube edges = 24 line vertices");
+        let amber_verts = lines.iter().filter(|v| v.color == amber).count();
+        assert_eq!(
+            amber_verts, 8,
+            "selected quad face has 4 edges = 8 amber vertices"
+        );
+        let _ = box_id;
+    }
+
+    #[test]
+    fn lowpoly_wireframe_dense_scene_uses_selected_subtree_only_and_caps_segment_budget() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        history
+            .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+            .unwrap();
+
+        // Create a small selected cube (6 faces) and a dense background mesh (> 512 faces).
+        history
+            .execute(
+                &mut scene,
+                Command::CreatePrimitiveMesh {
+                    name: "SelectedHero".into(),
+                    kind: PrimitiveKind::Cube,
+                    size: 1.0,
+                    material: PaletteIndex::DEFAULT_ACTIVE,
+                },
+            )
+            .unwrap();
+        let hero_id = scene.selected_node.unwrap();
+
+        let dense_id = scene.allocate_node_id();
+        scene.nodes.insert(
+            dense_id,
+            tessel_core::SceneNode {
+                id: dense_id,
+                name: "DenseBackdrop".into(),
+                kind: tessel_core::NodeKind::LowPolyMesh,
+                visible: true,
+                parent: None,
+                transform: tessel_core::Transform::default(),
+            },
+        );
+        let mut dense_mesh = LowPolyMesh::new();
+        for i in 0..700 {
+            let x = i as f32 * 0.1;
+            let base = dense_mesh.vertices.len();
+            dense_mesh.vertices.push(glam::Vec3::new(x, 0.0, 0.0));
+            dense_mesh
+                .vertices
+                .push(glam::Vec3::new(x + 0.05, 0.0, 0.0));
+            dense_mesh.vertices.push(glam::Vec3::new(x, 0.05, 0.0));
+            dense_mesh.faces.push(tessel_core::Face::new(
+                vec![base, base + 1, base + 2],
+                PaletteIndex::DEFAULT_ACTIVE,
+            ));
+        }
+        scene.lowpoly_meshes.insert(dense_id, Arc::new(dense_mesh));
+        scene.selected_node = Some(hero_id);
+
+        let mut lines = Vec::new();
+        append_lowpoly_wireframe_lines(
+            &scene,
+            &mut lines,
+            [1.0, 0.5, 0.0, 1.0],
+            [0.8, 0.8, 0.8, 0.5],
+        );
+        // Only SelectedHero (12 unique edges = 24 vertices) must be emitted, skipping DenseBackdrop.
+        assert_eq!(lines.len(), 24);
+
+        // When nothing is selected, total segments must still be bounded by MAX_LOWPOLY_WIREFRAME_SEGMENTS.
+        scene.selected_node = None;
+        let huge_id = scene.allocate_node_id();
+        scene.nodes.insert(
+            huge_id,
+            tessel_core::SceneNode {
+                id: huge_id,
+                name: "HugeUnselected".into(),
+                kind: tessel_core::NodeKind::LowPolyMesh,
+                visible: true,
+                parent: None,
+                transform: tessel_core::Transform::default(),
+            },
+        );
+        let mut huge_mesh = LowPolyMesh::new();
+        for i in 0..5_000 {
+            let x = i as f32 * 0.1;
+            let base = huge_mesh.vertices.len();
+            huge_mesh.vertices.push(glam::Vec3::new(x, 1.0, 0.0));
+            huge_mesh.vertices.push(glam::Vec3::new(x + 0.05, 1.0, 0.0));
+            huge_mesh.vertices.push(glam::Vec3::new(x, 1.05, 0.0));
+            huge_mesh.faces.push(tessel_core::Face::new(
+                vec![base, base + 1, base + 2],
+                PaletteIndex::DEFAULT_ACTIVE,
+            ));
+        }
+        scene.lowpoly_meshes.insert(huge_id, Arc::new(huge_mesh));
+
+        let mut budgeted_lines = Vec::new();
+        append_lowpoly_wireframe_lines(
+            &scene,
+            &mut budgeted_lines,
+            [1.0, 0.5, 0.0, 1.0],
+            [0.8, 0.8, 0.8, 0.5],
+        );
+        assert_eq!(budgeted_lines.len(), MAX_LOWPOLY_WIREFRAME_SEGMENTS * 2);
     }
 }

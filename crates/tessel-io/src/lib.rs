@@ -1030,10 +1030,7 @@ mod tests {
         let hero_id = scene.selected_node.unwrap();
         let mut morph_deltas = std::collections::BTreeMap::new();
         morph_deltas.insert(0usize, Vec3::new(0.0, 1.0, 0.0));
-        scene
-            .lowpoly_meshes
-            .get_mut(&hero_id)
-            .unwrap()
+        tessel_core::LowPolyMesh::cow_mut(scene.lowpoly_meshes.get_mut(&hero_id).unwrap())
             .morphs
             .push(tessel_core::MorphTarget {
                 name: "LiftY".into(),

@@ -70,7 +70,7 @@ pub fn extract_prefab_from_scene(
             node.parent.map(|p| p.0)
         };
         scene.collect_node_palette_indices(*nid, &mut used_palette);
-        let lowpoly_mesh = scene.lowpoly_meshes.get(nid).cloned();
+        let lowpoly_mesh = scene.lowpoly_meshes.get(nid).map(|m| (**m).clone());
         let voxel_volume = scene.voxel_volumes.get(nid).cloned();
         let pixel_canvas = scene.pixel_canvases.get(nid).cloned();
         nodes.push(PrefabSubtreeNode {

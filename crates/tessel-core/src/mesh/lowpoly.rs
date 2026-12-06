@@ -1,14 +1,15 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
 static NEXT_MESH_VERSION: AtomicU64 = AtomicU64::new(1);
 
-/// Monotonic per-mesh edit version excluded from serialization and logical equality (`A3`),
-/// enabling renderers to skip re-triangulating and re-uploading unchanged low-poly meshes.
-#[derive(Debug)]
+/// Monotonic per-mesh edit version excluded from serialization and logical equality (`A2`, `A3`),
+/// preserved across `Clone` so offscreen/autosave snapshots reuse GPU mesh caches.
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct MeshVersion(u64);
 
 impl MeshVersion {
@@ -23,13 +24,39 @@ impl Default for MeshVersion {
     }
 }
 
-impl Clone for MeshVersion {
-    fn clone(&self) -> Self {
-        Self::next()
+impl PartialEq for MeshVersion {
+    fn eq(&self, _other: &Self) -> bool {
+        true
     }
 }
 
-impl PartialEq for MeshVersion {
+/// Transparent cached local-space AABB excluded from serialization and logical equality (`A4`, `O4`).
+#[derive(Debug, Default)]
+pub(crate) struct CachedMeshBounds(OnceLock<(Vec3, Vec3)>);
+
+impl Clone for CachedMeshBounds {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for CachedMeshBounds {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+/// Transparent cached local-space `Arc<MeshBvh>` excluded from serialization and logical equality (`O3`).
+#[derive(Debug, Default)]
+pub(crate) struct CachedMeshBvh(OnceLock<Arc<super::bvh::MeshBvh>>);
+
+impl Clone for CachedMeshBvh {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for CachedMeshBvh {
     fn eq(&self, _other: &Self) -> bool {
         true
     }
@@ -213,11 +240,25 @@ pub struct LowPolyMesh {
     pub modifiers: Vec<super::pipeline::MeshModifier>,
     #[serde(skip, default)]
     pub(crate) version: MeshVersion,
+    #[serde(skip, default)]
+    pub(crate) cached_local_bounds: CachedMeshBounds,
+    #[serde(skip, default)]
+    pub(crate) cached_bvh: CachedMeshBvh,
 }
 
 impl LowPolyMesh {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Wraps this mesh in a shared `Arc` handle for Copy-on-Write snapshots (`A1`).
+    pub fn share(&self) -> Arc<Self> {
+        Arc::new(self.clone())
+    }
+
+    /// Returns a mutable reference to the inner `LowPolyMesh`, cloning only when shared (`A1`).
+    pub fn cow_mut(shared: &mut Arc<Self>) -> &mut Self {
+        Arc::make_mut(shared)
     }
 
     /// Constructs a `LowPolyMesh` from vertices and faces with default material/metadata and a fresh version.
@@ -234,9 +275,26 @@ impl LowPolyMesh {
         self.version.0
     }
 
+    /// Invalidates cached local bounds and cached BLAS BVH when geometry is mutated directly.
+    pub fn invalidate_bounds(&mut self) {
+        self.cached_local_bounds = CachedMeshBounds::default();
+        self.cached_bvh = CachedMeshBvh::default();
+    }
+
+    /// Returns a shared, lazily-built local-space [`super::bvh::MeshBvh`] (`O3`), invalidated on
+    /// `mark_dirty()` / `invalidate_bounds()`.
+    pub fn bvh(&self) -> Arc<super::bvh::MeshBvh> {
+        Arc::clone(
+            self.cached_bvh
+                .0
+                .get_or_init(|| Arc::new(super::bvh::MeshBvh::from_mesh(self))),
+        )
+    }
+
     /// Marks this mesh's geometry/material/textures as modified so renderer caches rebuild it (`A3`).
     pub fn mark_dirty(&mut self) {
         self.version = MeshVersion::next();
+        self.invalidate_bounds();
     }
 
     /// Recomputes the flattened `texture` cache from `paint_layers` when layers exist.
@@ -269,7 +327,15 @@ impl LowPolyMesh {
             .saturating_add(1)
     }
 
+    /// Returns cached local-space `(min, max)` bounds, recomputing only after `mark_dirty()`/`invalidate_bounds()` (`A4`, `O4`).
     pub fn bounds(&self) -> (Vec3, Vec3) {
+        *self
+            .cached_local_bounds
+            .0
+            .get_or_init(|| self.compute_bounds_uncached())
+    }
+
+    fn compute_bounds_uncached(&self) -> (Vec3, Vec3) {
         let mut min = Vec3::splat(f32::INFINITY);
         let mut max = Vec3::splat(f32::NEG_INFINITY);
         for &v in &self.vertices {

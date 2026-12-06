@@ -262,6 +262,10 @@ struct CachedLowPolyNode {
     bounds: ([f32; 3], [f32; 3]),
 }
 
+/// `(scene_uid, render_settings_gen, lighting_gen, transform_gen)` key enabling O(1) reuse
+/// of `hash_render_settings(scene)` across frames when render/lighting/transform state is unchanged (`MF4a`).
+type RenderSettingsCacheKey = (u64, u64, u64, u64);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ViewportFrameCacheKey {
     size: (u32, u32),
@@ -482,6 +486,8 @@ pub struct ViewportRenderer {
     lowpoly_node_rebuild_count: u64,
     geometry_sync_generation: u64,
     overlay_generation: u64,
+    cached_render_settings_hash: Cell<Option<(RenderSettingsCacheKey, u64)>>,
+    render_settings_hash_compute_count: Cell<u64>,
     last_rendered_frame_key: Cell<Option<ViewportFrameCacheKey>>,
     viewport_render_count: Cell<u64>,
     scratch_vertices: Vec<StudioVertex3D>,
@@ -569,6 +575,8 @@ impl ViewportRenderer {
             lowpoly_node_rebuild_count: 0,
             geometry_sync_generation: 1,
             overlay_generation: 1,
+            cached_render_settings_hash: Cell::new(None),
+            render_settings_hash_compute_count: Cell::new(0),
             last_rendered_frame_key: Cell::new(None),
             viewport_render_count: Cell::new(0),
             scratch_vertices: Vec::new(),
@@ -609,6 +617,35 @@ impl ViewportRenderer {
     /// Number of full viewport render executions (excluding skipped cached frames) (`A3` telemetry/tests).
     pub fn viewport_render_count(&self) -> u64 {
         self.viewport_render_count.get()
+    }
+
+    /// Number of times `hash_render_settings` was recomputed on generation cache miss (`MF4a` telemetry/tests).
+    pub fn render_settings_hash_compute_count(&self) -> u64 {
+        self.render_settings_hash_compute_count.get()
+    }
+
+    /// O(1) generation-counter lookup for `hash_render_settings(scene)` (`MF4a`).
+    /// Recomputes the FNV-1a hash only when `(scene_uid, render_settings_gen, lighting_gen, transform_gen)` changes.
+    fn resolve_render_settings_hash(&self, scene: &SceneState) -> u64 {
+        let key: RenderSettingsCacheKey = (
+            scene.scene_uid(),
+            scene.render_settings_generation(),
+            scene.lighting_generation(),
+            scene.transform_generation(),
+        );
+        if let Some((cached_key, cached_hash)) = self.cached_render_settings_hash.get() {
+            if cached_key == key {
+                return cached_hash;
+            }
+        }
+        self.render_settings_hash_compute_count.set(
+            self.render_settings_hash_compute_count
+                .get()
+                .saturating_add(1),
+        );
+        let computed = hash_render_settings(scene);
+        self.cached_render_settings_hash.set(Some((key, computed)));
+        computed
     }
 
     /// Number of individual voxel chunks re-meshed via `greedy_mesh_chunk_split` (`A3` telemetry/tests).
@@ -1352,7 +1389,7 @@ impl ViewportRenderer {
                     if !has_active_morph {
                         None
                     } else {
-                        let mut deformed = mesh.clone();
+                        let mut deformed: tessel_core::LowPolyMesh = (**mesh).clone();
                         let has_normal_deltas =
                             mesh.morphs.iter().any(|m| !m.normal_deltas.is_empty());
                         let computed_base_normals = if has_normal_deltas {
@@ -1674,7 +1711,7 @@ impl ViewportRenderer {
             shading_mode: scene.shading_mode,
             camera_hash,
             light_hash,
-            render_settings_hash: hash_render_settings(scene),
+            render_settings_hash: self.resolve_render_settings_hash(scene),
         };
         if self.last_rendered_frame_key.get() == Some(frame_key) {
             return;
@@ -2349,5 +2386,104 @@ mod tests {
         let err_map =
             wait_for_map_with_timeout(&rx_err, Duration::from_millis(50), || {}).unwrap_err();
         assert!(matches!(err_map, RenderError::PreviewEncode(msg) if msg.contains("map failed")));
+    }
+
+    #[test]
+    fn render_settings_generation_cache_hits_on_unchanged_generations_and_invalidates_on_mutations()
+    {
+        let mut scene = SceneState::new();
+        let cache: Cell<Option<(RenderSettingsCacheKey, u64)>> = Cell::new(None);
+        let compute_count = Cell::new(0u64);
+
+        let lookup = |sc: &SceneState| -> u64 {
+            let key: RenderSettingsCacheKey = (
+                sc.scene_uid(),
+                sc.render_settings_generation(),
+                sc.lighting_generation(),
+                sc.transform_generation(),
+            );
+            if let Some((cached_key, cached_hash)) = cache.get() {
+                if cached_key == key {
+                    return cached_hash;
+                }
+            }
+            compute_count.set(compute_count.get() + 1);
+            let h = hash_render_settings(sc);
+            cache.set(Some((key, h)));
+            h
+        };
+
+        let h0 = lookup(&scene);
+        assert_eq!(compute_count.get(), 1);
+
+        // Repeated lookups with unchanged generation counters must be O(1) cache hits.
+        assert_eq!(lookup(&scene), h0);
+        assert_eq!(lookup(&scene), h0);
+        assert_eq!(compute_count.get(), 1);
+
+        let mut history = tessel_core::HistoryStack::new();
+        history
+            .execute(
+                &mut scene,
+                tessel_core::Command::CreateVoxelVolume { name: "Vol".into() },
+            )
+            .unwrap();
+        let h_after_node = lookup(&scene);
+        assert_eq!(compute_count.get(), 2);
+        assert_eq!(lookup(&scene), h_after_node);
+        assert_eq!(compute_count.get(), 2);
+
+        let vol_id = scene.selected_node.unwrap();
+        history
+            .execute(
+                &mut scene,
+                tessel_core::Command::SetVoxels {
+                    node_id: vol_id,
+                    edits: vec![tessel_core::VoxelEdit {
+                        coord: VoxelCoord::new(1, 1, 1),
+                        color: Some(tessel_core::PaletteIndex::new(2).unwrap()),
+                    }],
+                },
+            )
+            .unwrap();
+        // Pure voxel edit bumps geometry_gen only, keeping render_settings_hash cache warm.
+        assert_eq!(lookup(&scene), h_after_node);
+        assert_eq!(compute_count.get(), 2);
+
+        // Mutating post-process settings bumps render_settings_gen -> invalidates cache & updates hash.
+        history
+            .execute(
+                &mut scene,
+                tessel_core::Command::SetPostProcess(tessel_core::PostProcessSettings {
+                    bloom_enabled: true,
+                    bloom_intensity: 1.4,
+                    ..tessel_core::PostProcessSettings::default()
+                }),
+            )
+            .unwrap();
+        let h_after_pp = lookup(&scene);
+        assert_eq!(compute_count.get(), 3);
+        assert_ne!(h_after_pp, h_after_node);
+        assert_eq!(lookup(&scene), h_after_pp);
+        assert_eq!(compute_count.get(), 3);
+
+        // Mutating lighting bumps lighting_gen -> invalidates cache & updates hash.
+        history
+            .execute(
+                &mut scene,
+                tessel_core::Command::SetLightingSettings(tessel_core::LightingSettings {
+                    key_intensity: 1.75,
+                    ..tessel_core::LightingSettings::default()
+                }),
+            )
+            .unwrap();
+        let h_after_light = lookup(&scene);
+        assert_eq!(compute_count.get(), 4);
+        assert_ne!(h_after_light, h_after_pp);
+
+        // A brand-new SceneState with identical default counters has a distinct scene_uid -> cache miss.
+        let fresh_scene = SceneState::new();
+        let _ = lookup(&fresh_scene);
+        assert_eq!(compute_count.get(), 5);
     }
 }

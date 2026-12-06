@@ -677,7 +677,9 @@ mod tests {
                 transform: crate::scene::Transform::default(),
             },
         );
-        scene.lowpoly_meshes.insert(node_id, mesh);
+        scene
+            .lowpoly_meshes
+            .insert(node_id, std::sync::Arc::new(mesh));
 
         let mut rig = CharacterRig::humanoid_template();
         let cache = SkinnedBoundsCache::from_scene(&scene, &rig).unwrap();
@@ -784,7 +786,9 @@ mod tests {
                 transform: crate::scene::Transform::default(),
             },
         );
-        scene.lowpoly_meshes.insert(node_id, mesh);
+        scene
+            .lowpoly_meshes
+            .insert(node_id, std::sync::Arc::new(mesh));
 
         let mut rig = CharacterRig::humanoid_template();
         rig.unrigged_nodes.insert(node_id);

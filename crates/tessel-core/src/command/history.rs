@@ -9,6 +9,7 @@ use super::diff::{
     CheckpointMeta, SceneCheckpoint, SceneDiffSnapshot, MAX_CHECKPOINTS, MAX_CHECKPOINT_NAME_LEN,
     MAX_DIFF_SNAPSHOTS,
 };
+use super::memory::{estimate_command_bytes, estimate_undo_delta_bytes, DEFAULT_MAX_HISTORY_BYTES};
 
 const DEFAULT_MAX_HISTORY: usize = 256;
 
@@ -16,36 +17,85 @@ const DEFAULT_MAX_HISTORY: usize = 256;
 struct HistoryRecord {
     command: Command,
     delta: UndoDelta,
+    estimated_bytes: usize,
 }
 
-/// Deterministic Undo/Redo stack bound to the single Command Bus, plus bounded
-/// in-memory named checkpoints (`project_checkpoint`/`project_restore`) and
-/// lightweight revision snapshots (`scene_diff`).
+impl HistoryRecord {
+    fn new(command: Command, delta: UndoDelta) -> Self {
+        let estimated_bytes =
+            estimate_command_bytes(&command).saturating_add(estimate_undo_delta_bytes(&delta));
+        Self {
+            command,
+            delta,
+            estimated_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum RollbackBatchOp {
+    Execute {
+        cleared_redo: Vec<Command>,
+    },
+    Undo,
+    Redo,
+    SaveCheckpoint {
+        name: String,
+        previous: Option<SceneCheckpoint>,
+        evicted: Option<(String, SceneCheckpoint)>,
+        previous_next_order: u64,
+    },
+    DeleteCheckpoint {
+        name: String,
+        previous: SceneCheckpoint,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+struct HistoryRollbackBatch {
+    ops: Vec<RollbackBatchOp>,
+}
+
+/// Deterministic Undo/Redo stack bound to the single Command Bus, with bounded memory byte cap
+/// (`A7`, default `128 MiB`), zero-clone Delta-Journal atomic batch rollback (`B1`), bounded
+/// in-memory named checkpoints (`project_checkpoint`/`project_restore`), and lightweight
+/// revision snapshots (`scene_diff`).
 ///
 /// Note: This is a bounded, mutable in-memory editor history (`DEFAULT_MAX_HISTORY = 256`,
-/// oldest entries evicted FIFO) for interactive undo/redo — it is **not** a durable,
-/// append-only security or compliance audit trail.
+/// `DEFAULT_MAX_HISTORY_BYTES = 128 MiB`, oldest entries evicted FIFO) for interactive undo/redo —
+/// it is **not** a durable, append-only security or compliance audit trail.
 #[derive(Debug, Clone)]
 pub struct HistoryStack {
     undo_stack: Vec<HistoryRecord>,
     redo_stack: Vec<Command>,
     max_depth: usize,
+    max_bytes: usize,
+    undo_bytes: usize,
     checkpoints: BTreeMap<String, SceneCheckpoint>,
     next_checkpoint_order: u64,
     diff_snapshots: VecDeque<SceneDiffSnapshot>,
     diff_batch_depth: usize,
+    rollback_batch: Option<HistoryRollbackBatch>,
 }
 
 impl HistoryStack {
     pub fn new() -> Self {
+        Self::with_limits(DEFAULT_MAX_HISTORY, DEFAULT_MAX_HISTORY_BYTES)
+    }
+
+    /// Creates a `HistoryStack` with explicit depth and heap byte limits (`A7`).
+    pub fn with_limits(max_depth: usize, max_bytes: usize) -> Self {
         Self {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
-            max_depth: DEFAULT_MAX_HISTORY,
+            max_depth: max_depth.max(1),
+            max_bytes,
+            undo_bytes: 0,
             checkpoints: BTreeMap::new(),
             next_checkpoint_order: 1,
             diff_snapshots: VecDeque::new(),
             diff_batch_depth: 0,
+            rollback_batch: None,
         }
     }
 
@@ -66,16 +116,180 @@ impl HistoryStack {
         }
     }
 
+    /// Begins a zero-clone Delta-Journal rollback batch (`B1`).
+    ///
+    /// While active, FIFO eviction is deferred and every history mutation (`execute`, `undo`,
+    /// `redo`, checkpoint save/delete) is journaled by move without cloning `HistoryStack` or
+    /// `SceneState`. Call [`Self::commit_rollback_batch`] on success or [`Self::rollback_batch`]
+    /// on failure to restore both `scene` and `self` losslessly.
+    pub fn begin_rollback_batch(&mut self, scene: &SceneState) -> Result<(), CoreError> {
+        if self.rollback_batch.is_some() {
+            return Err(CoreError::RollbackBatchAlreadyActive);
+        }
+        self.begin_diff_batch(scene);
+        self.rollback_batch = Some(HistoryRollbackBatch::default());
+        Ok(())
+    }
+
+    /// Returns `true` when an atomic Delta-Journal rollback batch is currently open.
+    pub const fn is_in_rollback_batch(&self) -> bool {
+        self.rollback_batch.is_some()
+    }
+
+    /// Commits the active rollback batch, applying deferred depth/byte FIFO limits and closing
+    /// the diff batch (`B1`, `A7`).
+    pub fn commit_rollback_batch(&mut self, scene: &SceneState) -> Result<(), CoreError> {
+        if self.rollback_batch.take().is_none() {
+            return Err(CoreError::RollbackBatchNotActive);
+        }
+        self.enforce_limits();
+        self.end_diff_batch(scene);
+        Ok(())
+    }
+
+    /// Aborts the active rollback batch, reverting every journaled mutation in exact reverse
+    /// order and restoring pre-batch `undo_stack`, `redo_stack`, and `checkpoints` without ever
+    /// cloning `HistoryStack` or `SceneState` (`B1`).
+    pub fn rollback_batch(&mut self, scene: &mut SceneState) -> Result<usize, CoreError> {
+        let batch = self
+            .rollback_batch
+            .take()
+            .ok_or(CoreError::RollbackBatchNotActive)?;
+        let mut reverted = 0usize;
+        let mut first_err: Option<CoreError> = None;
+
+        for op in batch.ops.into_iter().rev() {
+            match op {
+                RollbackBatchOp::Execute { cleared_redo } => {
+                    if let Some(record) = self.undo_stack.pop() {
+                        self.undo_bytes = self.undo_bytes.saturating_sub(record.estimated_bytes);
+                        if let Err(err) = record.delta.revert(scene) {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        } else {
+                            reverted += 1;
+                        }
+                    }
+                    self.redo_stack = cleared_redo;
+                }
+                RollbackBatchOp::Undo => {
+                    if let Some(cmd) = self.redo_stack.pop() {
+                        match cmd.apply(scene) {
+                            Ok(delta) => {
+                                let rec = HistoryRecord::new(cmd, delta);
+                                self.undo_bytes =
+                                    self.undo_bytes.saturating_add(rec.estimated_bytes);
+                                self.undo_stack.push(rec);
+                                reverted += 1;
+                            }
+                            Err(err) => {
+                                self.redo_stack.push(cmd);
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
+                            }
+                        }
+                    }
+                }
+                RollbackBatchOp::Redo => {
+                    if let Some(record) = self.undo_stack.pop() {
+                        self.undo_bytes = self.undo_bytes.saturating_sub(record.estimated_bytes);
+                        if let Err(err) = record.delta.revert(scene) {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        } else {
+                            reverted += 1;
+                        }
+                        self.redo_stack.push(record.command);
+                    }
+                }
+                RollbackBatchOp::SaveCheckpoint {
+                    name,
+                    previous,
+                    evicted,
+                    previous_next_order,
+                } => {
+                    self.next_checkpoint_order = previous_next_order;
+                    match previous {
+                        Some(prev) => {
+                            self.checkpoints.insert(name, prev);
+                        }
+                        None => {
+                            self.checkpoints.remove(&name);
+                        }
+                    }
+                    if let Some((ev_name, ev_cp)) = evicted {
+                        self.checkpoints.insert(ev_name, ev_cp);
+                    }
+                    reverted += 1;
+                }
+                RollbackBatchOp::DeleteCheckpoint { name, previous } => {
+                    self.checkpoints.insert(name, previous);
+                    reverted += 1;
+                }
+            }
+        }
+
+        self.diff_batch_depth = self.diff_batch_depth.saturating_sub(1);
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(reverted)
+    }
+
+    /// Executes closure `f` inside a zero-clone atomic Delta-Journal rollback batch (`B1`),
+    /// committing on `Ok` or rolling back all mutations on `Err`.
+    pub fn run_atomic_batch<T, E, F>(&mut self, scene: &mut SceneState, f: F) -> Result<T, E>
+    where
+        E: From<CoreError>,
+        F: FnOnce(&mut SceneState, &mut Self) -> Result<T, E>,
+    {
+        self.begin_rollback_batch(scene)?;
+        match f(scene, self) {
+            Ok(val) => {
+                self.commit_rollback_batch(scene)?;
+                Ok(val)
+            }
+            Err(err) => {
+                let _ = self.rollback_batch(scene);
+                Err(err)
+            }
+        }
+    }
+
+    fn enforce_limits(&mut self) {
+        if self.rollback_batch.is_some() {
+            return;
+        }
+        while self.undo_stack.len() > self.max_depth
+            || (self.undo_bytes > self.max_bytes && self.undo_stack.len() > 1)
+        {
+            let evicted = self.undo_stack.remove(0);
+            self.undo_bytes = self.undo_bytes.saturating_sub(evicted.estimated_bytes);
+        }
+    }
+
     pub fn execute(&mut self, scene: &mut SceneState, command: Command) -> Result<(), CoreError> {
         if self.diff_batch_depth == 0 && self.diff_snapshots.is_empty() {
             self.record_diff_snapshot(scene);
         }
         let delta = command.apply(scene)?;
-        self.redo_stack.clear();
-        if self.undo_stack.len() >= self.max_depth {
-            self.undo_stack.remove(0);
+        let cleared_redo = if self.rollback_batch.is_some() {
+            std::mem::take(&mut self.redo_stack)
+        } else {
+            self.redo_stack.clear();
+            Vec::new()
+        };
+        let record = HistoryRecord::new(command, delta);
+        self.undo_bytes = self.undo_bytes.saturating_add(record.estimated_bytes);
+        self.undo_stack.push(record);
+        if let Some(batch) = self.rollback_batch.as_mut() {
+            batch.ops.push(RollbackBatchOp::Execute { cleared_redo });
+        } else {
+            self.enforce_limits();
         }
-        self.undo_stack.push(HistoryRecord { command, delta });
         if self.diff_batch_depth == 0 {
             self.record_diff_snapshot(scene);
         }
@@ -88,7 +302,11 @@ impl HistoryStack {
             self.undo_stack.push(record);
             return Err(err);
         }
+        self.undo_bytes = self.undo_bytes.saturating_sub(record.estimated_bytes);
         self.redo_stack.push(record.command);
+        if let Some(batch) = self.rollback_batch.as_mut() {
+            batch.ops.push(RollbackBatchOp::Undo);
+        }
         if self.diff_batch_depth == 0 {
             self.record_diff_snapshot(scene);
         }
@@ -104,7 +322,14 @@ impl HistoryStack {
                 return Err(err);
             }
         };
-        self.undo_stack.push(HistoryRecord { command, delta });
+        let record = HistoryRecord::new(command, delta);
+        self.undo_bytes = self.undo_bytes.saturating_add(record.estimated_bytes);
+        self.undo_stack.push(record);
+        if let Some(batch) = self.rollback_batch.as_mut() {
+            batch.ops.push(RollbackBatchOp::Redo);
+        } else {
+            self.enforce_limits();
+        }
         if self.diff_batch_depth == 0 {
             self.record_diff_snapshot(scene);
         }
@@ -127,6 +352,24 @@ impl HistoryStack {
         self.redo_stack.len()
     }
 
+    pub const fn undo_bytes(&self) -> usize {
+        self.undo_bytes
+    }
+
+    pub const fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    pub const fn max_depth(&self) -> usize {
+        self.max_depth
+    }
+
+    /// Updates the undo heap byte cap (`A7`) and immediately evicts oldest entries FIFO if needed.
+    pub fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes;
+        self.enforce_limits();
+    }
+
     /// Saves (or overwrites) a named in-memory checkpoint of `scene`.
     /// Evicts the oldest checkpoint if `MAX_CHECKPOINTS` would be exceeded.
     pub fn save_checkpoint(
@@ -138,6 +381,7 @@ impl HistoryStack {
         if name.is_empty() || name.chars().count() > MAX_CHECKPOINT_NAME_LEN {
             return Err(CoreError::OutOfBounds);
         }
+        let mut evicted: Option<(String, SceneCheckpoint)> = None;
         if !self.checkpoints.contains_key(name) && self.checkpoints.len() >= MAX_CHECKPOINTS {
             if let Some(oldest_key) = self
                 .checkpoints
@@ -145,15 +389,18 @@ impl HistoryStack {
                 .min_by_key(|(_, cp)| cp.order)
                 .map(|(k, _)| k.clone())
             {
-                self.checkpoints.remove(&oldest_key);
+                if let Some(ev) = self.checkpoints.remove(&oldest_key) {
+                    evicted = Some((oldest_key, ev));
+                }
             }
         }
+        let previous_next_order = self.next_checkpoint_order;
         let order = self.next_checkpoint_order;
         self.next_checkpoint_order = self.next_checkpoint_order.saturating_add(1);
         let triangle_count = scene
             .lowpoly_meshes
             .values()
-            .map(crate::mesh::LowPolyMesh::triangle_count)
+            .map(|m| m.triangle_count())
             .sum();
         let entry = SceneCheckpoint {
             name: name.to_string(),
@@ -164,7 +411,15 @@ impl HistoryStack {
             snapshot: Arc::new(scene.clone()),
         };
         let meta = entry.meta();
-        self.checkpoints.insert(name.to_string(), entry);
+        let previous = self.checkpoints.insert(name.to_string(), entry);
+        if let Some(batch) = self.rollback_batch.as_mut() {
+            batch.ops.push(RollbackBatchOp::SaveCheckpoint {
+                name: name.to_string(),
+                previous,
+                evicted,
+                previous_next_order,
+            });
+        }
         Ok(meta)
     }
 
@@ -175,7 +430,18 @@ impl HistoryStack {
 
     /// Removes a saved checkpoint by name. Returns `true` if one existed.
     pub fn delete_checkpoint(&mut self, name: &str) -> bool {
-        self.checkpoints.remove(name.trim()).is_some()
+        let key = name.trim();
+        if let Some(previous) = self.checkpoints.remove(key) {
+            if let Some(batch) = self.rollback_batch.as_mut() {
+                batch.ops.push(RollbackBatchOp::DeleteCheckpoint {
+                    name: key.to_string(),
+                    previous,
+                });
+            }
+            true
+        } else {
+            false
+        }
     }
 
     /// Lists all saved checkpoints in deterministic name order.
@@ -723,5 +989,320 @@ mod tests {
 
         history.redo(&mut scene).unwrap();
         assert!(scene.lowpoly_meshes[&id].texture.is_some());
+    }
+
+    #[test]
+    fn mf1c_view_renderer_read_only_lock_and_modular_commands_roundtrip() {
+        use crate::scene::{
+            GroupPath, GroupTypeFile, OccluderRole, RenderRefEntry, StudioRenderConfig,
+            ViewRendererHelper,
+        };
+
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        let mat = PaletteIndex::new(4).unwrap();
+
+        // 1. StudioRenderConfig Undo/Redo roundtrip.
+        let studio_cfg = StudioRenderConfig::studio_default();
+        history
+            .execute(&mut scene, Command::SetStudioRenderConfig(studio_cfg))
+            .unwrap();
+        assert!(scene.studio_render_config.structural_clay_only);
+        history.undo(&mut scene).unwrap();
+        assert!(!scene.studio_render_config.structural_clay_only);
+        history.redo(&mut scene).unwrap();
+        assert!(scene.studio_render_config.structural_clay_only);
+
+        // 2. RenderRefEntry + GroupTypeFile validation, 1-click upgrade, and DeleteNode restoration.
+        history
+            .execute(
+                &mut scene,
+                Command::CreatePrimitiveMesh {
+                    name: "Chassis".into(),
+                    kind: crate::mesh::PrimitiveKind::Cube,
+                    size: 1.0,
+                    material: mat,
+                },
+            )
+            .unwrap();
+        let mesh_id = scene.selected_node.unwrap();
+
+        let car_path = GroupPath::studio_group("showroom")
+            .unwrap()
+            .join("sports_coupe")
+            .unwrap();
+        let mut car_ref = RenderRefEntry::new(car_path.clone(), GroupTypeFile::LowPoly);
+        car_ref.member_node_ids.insert(mesh_id);
+        car_ref.occluder_role = OccluderRole::Occludee;
+        history
+            .execute(&mut scene, Command::UpsertRenderRef(car_ref))
+            .unwrap();
+        assert_eq!(scene.group_path_for_node(mesh_id), Some(&car_path));
+
+        // Incompatible type_file switch (LowPolyMesh group -> Pixel) is rejected.
+        assert!(matches!(
+            history.execute(
+                &mut scene,
+                Command::SetGroupTypeFile {
+                    group_path: car_path.clone(),
+                    type_file: GroupTypeFile::Pixel,
+                },
+            ),
+            Err(CoreError::GroupTypeMismatch { .. })
+        ));
+
+        // Compatible 1-click upgrade (LowPoly -> LowMidPoly) succeeds and roundtrips.
+        history
+            .execute(
+                &mut scene,
+                Command::SetGroupTypeFile {
+                    group_path: car_path.clone(),
+                    type_file: GroupTypeFile::LowMidPoly,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            scene.render_refs[&car_path].type_file,
+            GroupTypeFile::LowMidPoly
+        );
+        history.undo(&mut scene).unwrap();
+        assert_eq!(
+            scene.render_refs[&car_path].type_file,
+            GroupTypeFile::LowPoly
+        );
+
+        // DeleteNode removes member_node_ids reference and Undo restores it.
+        history
+            .execute(&mut scene, Command::DeleteNode(mesh_id))
+            .unwrap();
+        assert!(!scene.render_refs[&car_path]
+            .member_node_ids
+            .contains(&mesh_id));
+        history.undo(&mut scene).unwrap();
+        assert!(scene.render_refs[&car_path]
+            .member_node_ids
+            .contains(&mesh_id));
+
+        // 3. View Renderer read-only lock blocks all mutations, gizmo preview, and undo/redo.
+        history
+            .execute(
+                &mut scene,
+                Command::SetViewRenderer {
+                    active: true,
+                    helper: Some(ViewRendererHelper::CameraWalkNoclip),
+                },
+            )
+            .unwrap();
+        assert!(scene.is_view_renderer_locked());
+        assert_eq!(
+            scene.view_renderer.active_helper,
+            ViewRendererHelper::CameraWalkNoclip
+        );
+
+        assert_eq!(
+            history.execute(&mut scene, Command::SetMode(AppMode::Pixel)),
+            Err(CoreError::ViewRendererReadOnly)
+        );
+        assert_eq!(
+            history.execute(&mut scene, Command::DeleteNode(mesh_id)),
+            Err(CoreError::ViewRendererReadOnly)
+        );
+
+        // Gizmo preview is strictly blocked while View Renderer is active.
+        scene.preview_node_transform(
+            mesh_id,
+            Transform {
+                translation: glam::Vec3::new(9.0, 0.0, 0.0),
+                ..Transform::default()
+            },
+        );
+        assert_eq!(scene.nodes[&mesh_id].transform.translation.x, 0.0);
+
+        // Switching active walkthrough helper is allowed while locked.
+        history
+            .execute(
+                &mut scene,
+                Command::SetViewRenderer {
+                    active: true,
+                    helper: Some(ViewRendererHelper::SpawnCharacterHelper),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            scene.view_renderer.active_helper,
+            ViewRendererHelper::SpawnCharacterHelper
+        );
+
+        // Undoing the helper switch (remains locked), then undoing entry unlocks it!
+        history.undo(&mut scene).unwrap();
+        assert!(scene.is_view_renderer_locked());
+        assert_eq!(
+            scene.view_renderer.active_helper,
+            ViewRendererHelper::CameraWalkNoclip
+        );
+        history.undo(&mut scene).unwrap();
+        assert!(!scene.is_view_renderer_locked());
+
+        // Transaction entering ViewRenderer followed by a mutation rolls back atomically.
+        let tx_err = history
+            .execute(
+                &mut scene,
+                Command::Transaction(vec![
+                    Command::SetMode(AppMode::LowPoly),
+                    Command::SetViewRenderer {
+                        active: true,
+                        helper: None,
+                    },
+                    Command::CreateNode {
+                        name: "Forbidden".into(),
+                        kind: NodeKind::Group,
+                        transform: Transform::default(),
+                    },
+                ]),
+            )
+            .unwrap_err();
+        assert_eq!(tx_err, CoreError::ViewRendererReadOnly);
+        assert!(!scene.is_view_renderer_locked());
+        assert_eq!(scene.active_mode, AppMode::Voxel);
+
+        // Direct lock without Undo entry blocks HistoryStack::undo and redo of non-ViewRenderer edits.
+        history
+            .execute(&mut scene, Command::SetMode(AppMode::Pixel))
+            .unwrap();
+        history.undo(&mut scene).unwrap();
+        scene.set_view_renderer_state(crate::scene::ViewRendererState {
+            active: true,
+            active_helper: ViewRendererHelper::SpawnCharacterHelper,
+        });
+        assert_eq!(
+            history.undo(&mut scene),
+            Err(CoreError::ViewRendererReadOnly)
+        );
+        assert_eq!(
+            history.redo(&mut scene),
+            Err(CoreError::ViewRendererReadOnly)
+        );
+        scene.set_view_renderer_state(crate::scene::ViewRendererState {
+            active: false,
+            active_helper: ViewRendererHelper::CameraWalkNoclip,
+        });
+        history.redo(&mut scene).unwrap();
+        assert_eq!(scene.active_mode, AppMode::Pixel);
+    }
+
+    #[test]
+    fn mf1c_history_byte_cap_and_zero_clone_delta_journal_rollback() {
+        use crate::command::DeltaJournal;
+
+        let mut scene = SceneState::new();
+        // Tight depth (3) + byte cap to verify both A7 eviction and B1 lossless rollback.
+        let mut history = HistoryStack::with_limits(3, 8 * 1024);
+
+        // Fill undo stack to max_depth = 3 and create a non-empty redo stack + checkpoint.
+        history
+            .execute(&mut scene, Command::SetMode(AppMode::Pixel))
+            .unwrap();
+        history
+            .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+            .unwrap();
+        history
+            .execute(&mut scene, Command::SetMode(AppMode::Character))
+            .unwrap();
+        history
+            .execute(&mut scene, Command::SetMode(AppMode::Voxel))
+            .unwrap();
+        assert_eq!(history.undo_len(), 3); // oldest evicted FIFO
+        history.undo(&mut scene).unwrap();
+        assert_eq!(history.undo_len(), 2);
+        assert_eq!(history.redo_len(), 1);
+        history.save_checkpoint("baseline", &scene).unwrap();
+
+        let undo_len_before = history.undo_len();
+        let redo_len_before = history.redo_len();
+        let undo_bytes_before = history.undo_bytes();
+        let mode_before = scene.active_mode;
+
+        // Run an atomic batch that exceeds max_depth, alters checkpoints, creates nodes, then fails!
+        let err = history
+            .run_atomic_batch(&mut scene, |s, h| -> Result<(), CoreError> {
+                h.execute(s, Command::SetMode(AppMode::Pixel))?;
+                h.execute(
+                    s,
+                    Command::CreatePrimitiveMesh {
+                        name: "Temp1".into(),
+                        kind: crate::mesh::PrimitiveKind::Cube,
+                        size: 1.0,
+                        material: PaletteIndex::DEFAULT_ACTIVE,
+                    },
+                )?;
+                h.execute(
+                    s,
+                    Command::CreatePrimitiveMesh {
+                        name: "Temp2".into(),
+                        kind: crate::mesh::PrimitiveKind::Sphere,
+                        size: 1.0,
+                        material: PaletteIndex::DEFAULT_ACTIVE,
+                    },
+                )?;
+                h.save_checkpoint("ephemeral", s)?;
+                h.delete_checkpoint("baseline");
+                h.execute(s, Command::DeleteNode(NodeId(9999)))?;
+                Ok(())
+            })
+            .unwrap_err();
+
+        assert_eq!(err, CoreError::NodeNotFound(NodeId(9999)));
+        assert!(!history.is_in_rollback_batch());
+        assert!(scene.nodes.is_empty());
+        assert_eq!(scene.active_mode, mode_before);
+        assert_eq!(history.undo_len(), undo_len_before);
+        assert_eq!(history.redo_len(), redo_len_before);
+        assert_eq!(history.undo_bytes(), undo_bytes_before);
+        assert!(history.get_checkpoint("baseline").is_some());
+        assert!(history.get_checkpoint("ephemeral").is_none());
+
+        // Redo from pre-batch state still works cleanly after rollback!
+        history.redo(&mut scene).unwrap();
+        assert_eq!(scene.active_mode, AppMode::Voxel);
+
+        // Byte-cap eviction (`A7`): heavy mesh creations stay bounded under a small byte budget.
+        let mut byte_capped = HistoryStack::with_limits(64, 4 * 1024);
+        for i in 0..6 {
+            byte_capped
+                .execute(
+                    &mut scene,
+                    Command::CreatePrimitiveMesh {
+                        name: format!("Sphere_{i}"),
+                        kind: crate::mesh::PrimitiveKind::Sphere,
+                        size: 1.0,
+                        material: PaletteIndex::DEFAULT_ACTIVE,
+                    },
+                )
+                .unwrap();
+        }
+        assert!(byte_capped.undo_len() >= 1);
+        assert!(byte_capped.undo_len() < 6);
+        assert!(byte_capped.undo_bytes() <= byte_capped.max_bytes() || byte_capped.undo_len() == 1);
+
+        // Standalone DeltaJournal rollback test (`B1`).
+        let count_before = scene.nodes.len();
+        let mut journal = DeltaJournal::new();
+        journal
+            .apply(
+                &mut scene,
+                &Command::CreateVoxelVolume {
+                    name: "JournalVox".into(),
+                },
+            )
+            .unwrap();
+        journal
+            .apply(&mut scene, &Command::SetMode(AppMode::Pixel))
+            .unwrap();
+        assert_eq!(scene.nodes.len(), count_before + 1);
+        assert_eq!(journal.len(), 2);
+        let reverted = journal.rollback(&mut scene).unwrap();
+        assert_eq!(reverted, 2);
+        assert_eq!(scene.nodes.len(), count_before);
+        assert_eq!(scene.active_mode, AppMode::Voxel);
     }
 }

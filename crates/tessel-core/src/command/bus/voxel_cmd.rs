@@ -1,4 +1,6 @@
 #![allow(unused_imports, unused_variables)]
+use std::sync::Arc;
+
 use glam::Quat;
 use serde::{Deserialize, Serialize};
 
@@ -134,7 +136,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 None,
                 Transform::default(),
             )?;
-            scene.lowpoly_meshes.insert(id, mesh);
+            scene.lowpoly_meshes.insert(id, Arc::new(mesh));
             UndoDelta::RemoveNode {
                 id,
                 previous_selection,
@@ -142,6 +144,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
         }
         _ => return Err(CoreError::OutOfBounds),
     };
-    scene.mark_modified();
+    super::bump_generation_counters_for_delta(&delta, scene);
+    scene.mark_command_revision();
     Ok(delta)
 }

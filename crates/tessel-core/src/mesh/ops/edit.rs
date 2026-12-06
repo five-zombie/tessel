@@ -649,6 +649,7 @@ pub fn normalize_imported_mesh(
             for n in mesh.proxy_normals.values_mut() {
                 *n = rot_vec(*n).normalize_or_zero();
             }
+            mesh.invalidate_bounds();
             rotated_z_to_y = true;
         }
     }
@@ -667,6 +668,7 @@ pub fn normalize_imported_mesh(
                     *delta *= s;
                 }
             }
+            mesh.invalidate_bounds();
             applied_scale = s;
         }
     }

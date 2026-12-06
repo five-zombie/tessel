@@ -91,6 +91,8 @@ pub fn decimate_mesh(mesh: &LowPolyMesh, target_ratio: f32) -> Result<LowPolyMes
         proxy_normals: BTreeMap::new(),
         modifiers: Vec::new(),
         version: Default::default(),
+        cached_local_bounds: Default::default(),
+        cached_bvh: Default::default(),
         smooth_shading: mesh.smooth_shading,
         material: mesh.material,
         skin_weights: BTreeMap::new(),
@@ -327,6 +329,8 @@ pub fn bevel_mesh(mesh: &LowPolyMesh, amount: f32) -> Result<LowPolyMesh, CoreEr
         proxy_normals: BTreeMap::new(),
         modifiers: Vec::new(),
         version: Default::default(),
+        cached_local_bounds: Default::default(),
+        cached_bvh: Default::default(),
         smooth_shading: mesh.smooth_shading,
         material: mesh.material,
         skin_weights: BTreeMap::new(),
@@ -478,6 +482,8 @@ pub fn smooth_subdivide_mesh(mesh: &LowPolyMesh) -> Result<LowPolyMesh, CoreErro
         proxy_normals: BTreeMap::new(),
         modifiers: Vec::new(),
         version: Default::default(),
+        cached_local_bounds: Default::default(),
+        cached_bvh: Default::default(),
         smooth_shading: mesh.smooth_shading,
         material: mesh.material,
         skin_weights: BTreeMap::new(),
@@ -546,6 +552,8 @@ pub fn join_meshes(
         proxy_normals: first.proxy_normals.clone(),
         modifiers: Vec::new(),
         version: Default::default(),
+        cached_local_bounds: Default::default(),
+        cached_bvh: Default::default(),
         smooth_shading: first.smooth_shading,
         material: first.material,
         skin_weights: BTreeMap::new(),
@@ -685,6 +693,7 @@ pub fn weld_vertices(
     let mut out = mesh.clone();
     out.vertices = new_verts;
     out.faces = new_faces;
+    out.invalidate_bounds();
     if removed > 0 {
         out.skin_weights.clear();
         out.morphs.clear();
