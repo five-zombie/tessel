@@ -23,3 +23,4 @@
 - `c1b_scene_light_commands_lifecycle_undo_redo_and_limits` (function, line 2198) calls 6 linked, 29 skipped (local-receiver 28, external-callee 1)
 - `c2c_post_process_grading_vignette_dof_validation_serde_and_undo` (function, line 2352) calls 2 linked, 16 skipped (local-receiver 16)
 - `c2d_environment_reflection_probe_and_planar_validation_and_undo` (function, line 2426) calls 2 linked, 13 skipped (local-receiver 13)
+- `c2e_add_update_duplicate_delete_decal_node_undo_redo_and_cap` (function, line 2482) calls 5 linked, 34 skipped (external-callee 2, local-receiver 32)

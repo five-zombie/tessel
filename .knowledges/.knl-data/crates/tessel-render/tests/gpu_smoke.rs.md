@@ -28,3 +28,5 @@
 - `smoke_c2b_wrap_sss_warm_shift_and_fresnel_noise_dissolve` (function, line 3723) calls 9 linked, 52 skipped (local-receiver 39, external-callee 13)
 - `smoke_c2c_color_grading_split_toning_vignette_and_dof` (function, line 3914) calls 13 linked, 83 skipped (local-receiver 62, external-callee 21)
 - `smoke_c2d_mipmaps_anisotropy_cubemap_and_planar_reflections` (function, line 4226) calls 18 linked, 75 skipped (local-receiver 58, external-callee 17)
+- `smoke_c2e_projected_decals_crack_moss_stain_zero_zfighting_and_msaa_parity` (function, line 4524) calls 14 linked, 51 skipped (local-receiver 37, external-callee 14)
+- `smoke_c2f_static_draw_call_batching_reduces_draws_preserves_hierarchy_outlines_and_dirty_rebuild` (function, line 4748) calls 9 linked, 60 skipped (local-receiver 49, external-callee 11)

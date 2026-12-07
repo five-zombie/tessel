@@ -11,5 +11,5 @@
 - `SceneInspectOptions<'_>.default` (method, line 273)
 - `scene_summary_json` (function, line 287) calls 1 linked, 1 skipped (external-callee 1)
 - `render_ref_summary_json` (function, line 291)
-- `scene_summary_json_with_options` (function, line 315) calls 1 linked, 62 skipped (local-receiver 59, external-callee 3)
-- `palette_summary_json` (function, line 587) calls 0 linked, 3 skipped (local-receiver 3)
+- `scene_summary_json_with_options` (function, line 315) calls 1 linked, 64 skipped (local-receiver 61, external-callee 3)
+- `palette_summary_json` (function, line 612) calls 0 linked, 3 skipped (local-receiver 3)
