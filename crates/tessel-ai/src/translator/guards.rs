@@ -203,7 +203,8 @@ fn validate_poly_tier_tool_limits(
                 }));
             }
             let levels = args
-                .get("levels")
+                .get("iterations")
+                .or_else(|| args.get("levels"))
                 .and_then(Value::as_u64)
                 .unwrap_or(1)
                 .min(u64::from(u32::MAX)) as u32;
@@ -216,8 +217,8 @@ fn validate_poly_tier_tool_limits(
             }
             if let Some(nid) = target_node.or_else(|| scene.active_lowpoly_node()) {
                 if let Some(mesh) = scene.lowpoly_meshes.get(&nid) {
-                    let mult = 4usize.saturating_pow(levels.min(4));
-                    let est_tris = mesh.triangle_count().saturating_mul(mult);
+                    let (_, est_tris) =
+                        tessel_core::estimate_smooth_subdivide_counts(mesh, levels.clamp(1, 3));
                     if est_tris > entry.type_file.max_triangles_per_mesh() {
                         return Err(AiError::Core(CoreError::GroupTypeMismatch {
                             group_path: entry.group_path.to_string(),

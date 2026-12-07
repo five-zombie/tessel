@@ -68,4 +68,12 @@ pub enum CoreError {
 
     #[error("rollback batch is already active")]
     RollbackBatchAlreadyActive,
+
+    #[error("polycount guard blocked '{operation}': estimated {estimated} exceeds safe limit {limit} ({reason})")]
+    PolycountGuardExceeded {
+        operation: String,
+        estimated: u64,
+        limit: u64,
+        reason: String,
+    },
 }

@@ -896,7 +896,10 @@ fn fire_toolbar_action(
                     ctx,
                     history,
                     scene,
-                    Command::SmoothSubdivideMesh { node_id },
+                    Command::SmoothSubdivideMesh {
+                        node_id,
+                        max_triangles: None,
+                    },
                 );
             }
         }

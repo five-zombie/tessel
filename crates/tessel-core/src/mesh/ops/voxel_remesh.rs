@@ -80,6 +80,9 @@ pub struct VoxelRemeshParams {
     /// Optional auto-smooth dihedral angle threshold in degrees (`0.0..=180.0`).
     #[serde(default)]
     pub auto_smooth_angle_deg: Option<f32>,
+    /// Optional Polycount Guard triangle limit override (`D2c`).
+    #[serde(default)]
+    pub max_triangles: Option<usize>,
 }
 
 impl Default for VoxelRemeshParams {
@@ -91,6 +94,7 @@ impl Default for VoxelRemeshParams {
             preserve_volume: true,
             smooth_shading: None,
             auto_smooth_angle_deg: None,
+            max_triangles: None,
         }
     }
 }
@@ -131,6 +135,9 @@ pub fn voxel_to_lowpoly_with_params(
         return Err(CoreError::OutOfBounds);
     }
 
+    crate::mesh::polyguard::evaluate_voxel_remesh_guard(volume, params, params.max_triangles)
+        .into_result()?;
+
     let mut mesh = match params.mode {
         VoxelRemeshMode::Greedy => voxel_to_lowpoly(volume, unit_scale),
         VoxelRemeshMode::DualContouring => {
@@ -138,6 +145,12 @@ pub fn voxel_to_lowpoly_with_params(
         }
         VoxelRemeshMode::Laplacian => laplacian_voxel_remesh(volume, unit_scale, params)?,
     };
+
+    crate::mesh::polyguard::check_generated_triangle_limit(
+        "voxel_convert_to_lowpoly",
+        mesh.triangle_count(),
+        params.max_triangles,
+    )?;
 
     mesh.smooth_shading = params.effective_smooth_shading();
     mesh.auto_smooth_angle_deg = params.auto_smooth_angle_deg;
@@ -668,6 +681,7 @@ mod tests {
                 preserve_volume: true,
                 smooth_shading: None,
                 auto_smooth_angle_deg: Some(45.0),
+                max_triangles: None,
             },
         )
         .unwrap();
@@ -715,6 +729,7 @@ mod tests {
                 preserve_volume: true,
                 smooth_shading: None,
                 auto_smooth_angle_deg: None,
+                max_triangles: None,
             },
         )
         .unwrap();
@@ -748,6 +763,7 @@ mod tests {
                 preserve_volume: true,
                 smooth_shading: None,
                 auto_smooth_angle_deg: None,
+                max_triangles: None,
             },
         )
         .unwrap();

@@ -735,12 +735,40 @@ mod tests {
         history
             .execute(
                 &mut scene,
-                Command::SmoothSubdivideMesh { node_id: mesh_id },
+                Command::SmoothSubdivideMesh {
+                    node_id: mesh_id,
+                    max_triangles: None,
+                },
             )
             .unwrap();
         assert_eq!(scene.lowpoly_meshes[&mesh_id].faces.len(), 24);
         history.undo(&mut scene).unwrap();
         assert_eq!(scene.lowpoly_meshes[&mesh_id].faces.len(), 6);
+
+        history
+            .execute(
+                &mut scene,
+                Command::AutoUnwrapMesh {
+                    node_id: mesh_id,
+                    params: crate::mesh::AutoUnwrapParams::default(),
+                },
+            )
+            .unwrap();
+        assert!(scene.lowpoly_meshes[&mesh_id]
+            .faces
+            .iter()
+            .all(|f| f.uvs.len() == f.vertices.len()));
+        history.undo(&mut scene).unwrap();
+        assert!(scene.lowpoly_meshes[&mesh_id]
+            .faces
+            .iter()
+            .all(|f| f.uvs.is_empty()));
+        history.redo(&mut scene).unwrap();
+        assert!(scene.lowpoly_meshes[&mesh_id]
+            .faces
+            .iter()
+            .all(|f| f.uvs.len() == f.vertices.len()));
+        history.undo(&mut scene).unwrap();
 
         history.execute(&mut scene, Command::ApplyBipedRig).unwrap();
         assert!(scene.character_rig.is_some());

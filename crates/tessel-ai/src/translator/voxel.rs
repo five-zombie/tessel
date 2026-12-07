@@ -347,6 +347,7 @@ pub(super) fn execute(
                     Some(deg)
                 }
             };
+            let max_triangles = super::mesh_d2::parse_opt_max_triangles(args)?;
             let remesh = tessel_core::VoxelRemeshParams {
                 mode,
                 smooth_iterations,
@@ -354,6 +355,17 @@ pub(super) fn execute(
                 preserve_volume,
                 smooth_shading,
                 auto_smooth_angle_deg,
+                max_triangles,
+            };
+            let guard_report = {
+                let vol = scene.voxel_volumes.get(&voxel_node_id).ok_or_else(|| {
+                    AiError::InvalidArguments(format!(
+                        "voxel volume not found for node_id {}",
+                        voxel_node_id.0
+                    ))
+                })?;
+                tessel_core::evaluate_voxel_remesh_guard(vol, &remesh, max_triangles)
+                    .into_result()?
             };
             let eff_iters = remesh.effective_smooth_iterations();
             history.execute(
@@ -376,7 +388,7 @@ pub(super) fn execute(
                     )
                 })
                 .unwrap_or((0, 0, 0, false));
-            Ok(json!({
+            let mut resp = json!({
                 "ok": true,
                 "new_node_id": new_id.map(|n| n.0),
                 "mode": mode.as_str(),
@@ -384,8 +396,13 @@ pub(super) fn execute(
                 "smooth_shading": out_smooth,
                 "vertices": vertices,
                 "faces": faces,
-                "triangles": triangles
-            }))
+                "triangles": triangles,
+                "polyguard": super::mesh_d2::polyguard_summary_json(&guard_report)
+            });
+            if !guard_report.warnings.is_empty() {
+                resp["warnings"] = json!(guard_report.warnings);
+            }
+            Ok(resp)
         }
         other => Err(AiError::UnknownTool(other.to_string())),
     }

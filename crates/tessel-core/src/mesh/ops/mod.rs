@@ -1,4 +1,5 @@
 mod array;
+mod auto_unwrap;
 mod billboard;
 mod bridge;
 mod csg;
@@ -15,6 +16,7 @@ mod voxel_remesh;
 mod tests;
 
 pub use array::*;
+pub use auto_unwrap::*;
 pub use billboard::*;
 pub use bridge::*;
 pub use csg::*;

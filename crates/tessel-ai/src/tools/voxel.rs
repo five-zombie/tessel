@@ -111,7 +111,8 @@ pub(super) fn voxel_tools() -> Vec<Value> {
                     "smooth_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Smoothing step strength lambda (0.0..=1.0, default 0.5)" },
                     "preserve_volume": { "type": "boolean", "description": "Use volume-preserving Taubin smoothing instead of shrinking Laplacian (default true)" },
                     "smooth_shading": { "type": "boolean", "description": "Enable smooth vertex normals on output mesh (defaults false for greedy, true for organic modes)" },
-                    "auto_smooth_angle_deg": { "type": "number", "minimum": 0.0, "maximum": 180.0, "description": "Optional auto-smooth dihedral angle threshold in degrees (e.g. 45.0)" }
+                    "auto_smooth_angle_deg": { "type": "number", "minimum": 0.0, "maximum": 180.0, "description": "Optional auto-smooth dihedral angle threshold in degrees (e.g. 45.0)" },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000, "description": "Optional Polycount Guard triangle safety ceiling (default 65536, max 250000)" }
                 }
             }
         }),

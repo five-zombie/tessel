@@ -2,11 +2,14 @@ use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 use tessel_core::{
-    expand_faces_mirror_x, validate_mesh_topology, AlphaMode, BillboardParams, BillboardStyle,
-    BillboardTexturePreset, Command, CsgOperation, HistoryStack, LowPolyMesh, MeshBridgeMode,
-    MeshBridgeParams, NodeId, PaletteIndex, PrimitiveAnchor, SceneState, Transform,
-    DEFAULT_BILLBOARD_TEX_SIZE, MAX_BILLBOARD_TEX_SIZE, MAX_BRIDGE_REMESH_RESOLUTION,
-    MAX_BRIDGE_SEGMENTS, MAX_BRIDGE_SMOOTH_ITERATIONS, MIN_BILLBOARD_TEX_SIZE,
+    audit_mesh_uvs, evaluate_bridge_remesh_guard, expand_faces_mirror_x, validate_mesh_topology,
+    AlphaMode, AutoUnwrapParams, BillboardParams, BillboardStyle, BillboardTexturePreset, Command,
+    CsgOperation, HistoryStack, LowPolyMesh, MeshBridgeMode, MeshBridgeParams, NodeId,
+    PaletteIndex, PolyGuardReport, PrimitiveAnchor, SceneState, Transform,
+    ABSOLUTE_POLYGUARD_MAX_TRIANGLES, DEFAULT_AUTO_UNWRAP_ANGLE_DEG, DEFAULT_AUTO_UNWRAP_MARGIN,
+    DEFAULT_BILLBOARD_TEX_SIZE, MAX_AUTO_UNWRAP_ANGLE_DEG, MAX_AUTO_UNWRAP_MARGIN,
+    MAX_BILLBOARD_TEX_SIZE, MAX_BRIDGE_REMESH_RESOLUTION, MAX_BRIDGE_SEGMENTS,
+    MAX_BRIDGE_SMOOTH_ITERATIONS, MIN_AUTO_UNWRAP_ANGLE_DEG, MIN_BILLBOARD_TEX_SIZE,
     MIN_BRIDGE_REMESH_RESOLUTION,
 };
 
@@ -16,6 +19,70 @@ use super::helpers::{
     resolve_single_node_id,
 };
 use crate::error::AiError;
+
+/// Parses an optional `max_triangles` Polycount Guard ceiling in `1..=ABSOLUTE_POLYGUARD_MAX_TRIANGLES` (`D2c`).
+pub(super) fn parse_opt_max_triangles(args: &Value) -> Result<Option<usize>, AiError> {
+    match args.get("max_triangles").filter(|v| !v.is_null()) {
+        None => Ok(None),
+        Some(v) => {
+            let raw = v.as_u64().ok_or_else(|| {
+                AiError::InvalidArguments(format!(
+                    "'max_triangles' must be an integer in 1..={ABSOLUTE_POLYGUARD_MAX_TRIANGLES}"
+                ))
+            })?;
+            let max_u64 = ABSOLUTE_POLYGUARD_MAX_TRIANGLES as u64;
+            if !(1..=max_u64).contains(&raw) {
+                return Err(AiError::InvalidArguments(format!(
+                    "'max_triangles' must be in 1..={ABSOLUTE_POLYGUARD_MAX_TRIANGLES}"
+                )));
+            }
+            Ok(Some(raw as usize))
+        }
+    }
+}
+
+/// Tightens an optional `max_triangles` override against the owning group's `GroupTypeFile` triangle ceiling (`D2c`).
+pub(super) fn effective_node_max_triangles(
+    scene: &SceneState,
+    node_id: NodeId,
+    explicit_max: Option<usize>,
+) -> Option<usize> {
+    let tier_cap = scene
+        .render_ref_for_node(node_id)
+        .filter(|entry| entry.type_file.is_poly())
+        .map(|entry| entry.type_file.max_triangles_per_mesh())
+        .filter(|&cap| cap > 0);
+    match (explicit_max, tier_cap) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Formats a [`PolyGuardReport`] into a compact structured JSON summary for MCP tool responses (`D2c`).
+pub(super) fn polyguard_summary_json(report: &PolyGuardReport) -> Value {
+    let mut obj = json!({
+        "status": if report.blocked {
+            "blocked"
+        } else if !report.warnings.is_empty() {
+            "warn"
+        } else {
+            "ok"
+        },
+        "current_triangles": report.current_triangles,
+        "estimated_triangles": report.estimated_triangles,
+        "warn_threshold": report.warn_threshold,
+        "hard_limit": report.hard_limit,
+    });
+    if let Some(work) = report.estimated_work {
+        obj["estimated_work"] = json!(work);
+    }
+    if let Some(limit) = report.work_limit {
+        obj["work_limit"] = json!(limit);
+    }
+    obj
+}
 
 fn count_mesh_boundary_edges(mesh: &LowPolyMesh) -> usize {
     let mut counts: BTreeMap<(usize, usize), u32> = BTreeMap::new();
@@ -239,6 +306,8 @@ pub(super) fn execute_bridge(
         )));
     }
     let material = parse_opt_palette_index(args, None)?;
+    let explicit_max = parse_opt_max_triangles(args)?;
+    let max_triangles = effective_node_max_triangles(scene, target_node_id, explicit_max);
 
     let output_name = parse_opt_str(args, "output_name")?
         .map(str::trim)
@@ -257,6 +326,18 @@ pub(super) fn execute_bridge(
         blend_radius,
         smooth_iterations,
         material,
+        max_triangles,
+    };
+
+    let guard_report = {
+        let target_mesh = scene
+            .lowpoly_meshes
+            .get(&target_node_id)
+            .ok_or_else(|| AiError::InvalidArguments("target mesh not found".into()))?;
+        let other_mesh =
+            other_node_id.and_then(|oid| scene.lowpoly_meshes.get(&oid).map(|m| m.as_ref()));
+        evaluate_bridge_remesh_guard(target_mesh, other_mesh, &params, max_triangles)
+            .into_result()?
     };
 
     history.execute(
@@ -291,7 +372,7 @@ pub(super) fn execute_bridge(
         })
         .unwrap_or((0, 0, 0, 0, 0));
 
-    Ok(json!({
+    let mut out = json!({
         "ok": true,
         "mode": mode.as_str(),
         "node_id": result_node_id.0,
@@ -303,8 +384,13 @@ pub(super) fn execute_bridge(
         "triangles": tris,
         "non_manifold_edges": non_manifold,
         "boundary_edges": boundary,
-        "is_watertight": non_manifold == 0 && boundary == 0
-    }))
+        "is_watertight": non_manifold == 0 && boundary == 0,
+        "polyguard": polyguard_summary_json(&guard_report)
+    });
+    if !guard_report.warnings.is_empty() {
+        out["warnings"] = json!(guard_report.warnings);
+    }
+    Ok(out)
 }
 
 pub(super) fn execute_extrude_face(
@@ -615,5 +701,84 @@ pub(super) fn execute_create_billboard(
         "vertices": verts,
         "faces": faces,
         "has_texture": has_texture
+    }))
+}
+
+pub(super) fn execute_unwrap_auto(
+    args: &Value,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+) -> Result<Value, AiError> {
+    let node_id = args
+        .get("node_id")
+        .and_then(Value::as_u64)
+        .map(NodeId)
+        .or_else(|| scene.active_lowpoly_node())
+        .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
+    if !scene.lowpoly_meshes.contains_key(&node_id) {
+        return Err(AiError::InvalidArguments(format!(
+            "low-poly mesh not found for node_id {}",
+            node_id.0
+        )));
+    }
+
+    let angle_limit_deg =
+        parse_opt_f32_finite(args, "angle_limit_deg", DEFAULT_AUTO_UNWRAP_ANGLE_DEG)?;
+    if !(MIN_AUTO_UNWRAP_ANGLE_DEG..=MAX_AUTO_UNWRAP_ANGLE_DEG).contains(&angle_limit_deg) {
+        return Err(AiError::InvalidArguments(format!(
+            "'angle_limit_deg' must be in {MIN_AUTO_UNWRAP_ANGLE_DEG}..={MAX_AUTO_UNWRAP_ANGLE_DEG}"
+        )));
+    }
+    let island_margin = parse_opt_f32_finite(args, "island_margin", DEFAULT_AUTO_UNWRAP_MARGIN)?;
+    if !(0.0..=MAX_AUTO_UNWRAP_MARGIN).contains(&island_margin) {
+        return Err(AiError::InvalidArguments(format!(
+            "'island_margin' must be in 0.0..={MAX_AUTO_UNWRAP_MARGIN}"
+        )));
+    }
+    let conformal = parse_opt_bool_default(args, "conformal", true)?;
+    let normalize_texel_density = parse_opt_bool_default(args, "normalize_texel_density", true)?;
+    let respect_manual_seams = parse_opt_bool_default(args, "respect_manual_seams", true)?;
+    let write_seams = parse_opt_bool_default(args, "write_seams", false)?;
+
+    let params = AutoUnwrapParams {
+        angle_limit_deg,
+        island_margin,
+        conformal,
+        normalize_texel_density,
+        respect_manual_seams,
+        write_seams,
+    };
+
+    history.execute(scene, Command::AutoUnwrapMesh { node_id, params })?;
+
+    let audit = scene
+        .lowpoly_meshes
+        .get(&node_id)
+        .map(|m| audit_mesh_uvs(m))
+        .unwrap_or(tessel_core::AutoUnwrapReport {
+            face_count: 0,
+            island_count: 0,
+            seam_edge_count: 0,
+            uv_coverage: 0.0,
+            max_stretch: 1.0,
+            overlapping_triangles: 0,
+            used_conformal_islands: 0,
+            split_overlap_islands: 0,
+        });
+
+    Ok(json!({
+        "ok": true,
+        "node_id": node_id.0,
+        "angle_limit_deg": angle_limit_deg,
+        "island_margin": island_margin,
+        "conformal": conformal,
+        "normalize_texel_density": normalize_texel_density,
+        "write_seams": write_seams,
+        "face_count": audit.face_count,
+        "island_count": audit.island_count,
+        "seam_edge_count": audit.seam_edge_count,
+        "uv_coverage": audit.uv_coverage,
+        "max_stretch": audit.max_stretch,
+        "overlapping_triangles": audit.overlapping_triangles
     }))
 }

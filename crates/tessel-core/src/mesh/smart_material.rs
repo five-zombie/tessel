@@ -104,6 +104,9 @@ pub struct SmartMaterialParams {
     /// Micro-roughness variation strength (`0.0..=0.5`, default `0.0`, `C3a`).
     #[serde(default)]
     pub roughness_variation: f32,
+    /// Optional Polycount Guard triangle cap override (`D2c`).
+    #[serde(default)]
+    pub max_triangles: Option<usize>,
 }
 
 impl SmartMaterialParams {
@@ -142,6 +145,7 @@ impl SmartMaterialParams {
             triplanar_sharpness: default_triplanar_sharpness(),
             seed: 0,
             roughness_variation: 0.0,
+            max_triangles: None,
         }
     }
 }
@@ -174,6 +178,7 @@ pub fn generate_smart_material_texture(
         bias: 1e-3,
         dilation_px,
         maps: vec![BakeMapKind::Ao, BakeMapKind::Curvature],
+        max_triangles: params.max_triangles,
     };
     let baked = bake_mesh_maps(mesh, &bake_params)?;
     let mut ao_tex = baked.ao.ok_or(CoreError::OutOfBounds)?;

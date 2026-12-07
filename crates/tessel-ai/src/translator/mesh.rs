@@ -1257,16 +1257,28 @@ pub(super) fn execute(
                 parse_opt_bool_strict("enable_gpu_triplanar")?.unwrap_or(false);
             let gpu_triplanar_scale =
                 parse_opt_f32_clamped("triplanar_scale", 0.05, 64.0)?.unwrap_or(1.0);
+            let explicit_max = super::mesh_d2::parse_opt_max_triangles(args)?;
+            let max_triangles =
+                super::mesh_d2::effective_node_max_triangles(scene, node_id, explicit_max);
+            params.max_triangles = max_triangles;
+
+            let guard_report = tessel_core::evaluate_texture_bake_guard(
+                "mesh_fill_smart_material",
+                mesh.triangle_count(),
+                params.resolution,
+                params.samples,
+                1,
+                max_triangles,
+            )
+            .into_result()?;
 
             let out = generate_smart_material_texture(mesh, &params).map_err(|err| {
+                if matches!(err, tessel_core::CoreError::PolycountGuardExceeded { .. }) {
+                    return AiError::Core(err);
+                }
                 let tri_count = mesh.triangle_count();
                 let cause = if tri_count == 0 {
                     "mesh has zero triangles (empty geometry)".to_string()
-                } else if matches!(err, tessel_core::CoreError::OutOfBounds) {
-                    format!(
-                        "bake ray budget exceeded or invalid bake dimensions (resolution={}, samples={}, triangles={tri_count})",
-                        params.resolution, params.samples
-                    )
                 } else {
                     err.to_string()
                 };
@@ -1323,7 +1335,7 @@ pub(super) fn execute(
                 history.execute(scene, Command::Transaction(cmds))?;
             }
 
-            Ok(json!({
+            let mut resp = json!({
                 "ok": true,
                 "node_id": node_id.0,
                 "width": w,
@@ -1335,8 +1347,13 @@ pub(super) fn execute(
                 "triplanar": params.triplanar,
                 "gpu_triplanar": enable_gpu_triplanar,
                 "suggested_roughness_offset": out.suggested_roughness_offset,
-                "preset": preset.map(tessel_core::PbrMaterialPreset::as_str)
-            }))
+                "preset": preset.map(tessel_core::PbrMaterialPreset::as_str),
+                "polyguard": super::mesh_d2::polyguard_summary_json(&guard_report)
+            });
+            if !guard_report.warnings.is_empty() {
+                resp["warnings"] = json!(guard_report.warnings);
+            }
+            Ok(resp)
         }
         "mesh_fill_pattern" => {
             let node_id = args
@@ -1534,6 +1551,18 @@ pub(super) fn execute(
             let triplanar_scale =
                 parse_opt_f32_bounded("triplanar_scale", 0.05, 64.0)?.unwrap_or(1.0);
             let attach_normal = parse_opt_bool_strict("attach_normal")?.unwrap_or(true);
+            let explicit_max = super::mesh_d2::parse_opt_max_triangles(args)?;
+            let max_triangles =
+                super::mesh_d2::effective_node_max_triangles(scene, node_id, explicit_max);
+            let guard_report = tessel_core::evaluate_texture_bake_guard(
+                "mesh_fill_pattern",
+                mesh.triangle_count(),
+                params.resolution,
+                1,
+                0,
+                max_triangles,
+            )
+            .into_result()?;
 
             let out = tessel_core::generate_pattern_texture(Some(mesh), &params)?;
             let (w, h) = (out.albedo.width, out.albedo.height);
@@ -1569,7 +1598,7 @@ pub(super) fn execute(
                 history.execute(scene, Command::Transaction(cmds))?;
             }
 
-            Ok(json!({
+            let mut resp = json!({
                 "ok": true,
                 "node_id": node_id.0,
                 "pattern": pattern.as_str(),
@@ -1577,8 +1606,13 @@ pub(super) fn execute(
                 "height": h,
                 "normal_attached": normal_attached,
                 "triplanar": params.triplanar,
-                "gpu_triplanar": gpu_triplanar
-            }))
+                "gpu_triplanar": gpu_triplanar,
+                "polyguard": super::mesh_d2::polyguard_summary_json(&guard_report)
+            });
+            if !guard_report.warnings.is_empty() {
+                resp["warnings"] = json!(guard_report.warnings);
+            }
+            Ok(resp)
         }
         "mesh_load_texture" => {
             let node_id = args
@@ -2164,6 +2198,11 @@ pub(super) fn execute(
                 }
             };
 
+            let explicit_max = super::mesh_d2::parse_opt_max_triangles(args)?;
+            let max_triangles =
+                super::mesh_d2::effective_node_max_triangles(scene, node_id, explicit_max);
+            let ray_maps = u32::from(maps.contains(&BakeMapKind::Ao))
+                + u32::from(maps.contains(&BakeMapKind::Thickness));
             let params = BakeParams {
                 resolution,
                 samples,
@@ -2171,6 +2210,7 @@ pub(super) fn execute(
                 bias,
                 dilation_px,
                 maps,
+                max_triangles,
             };
             let mesh = scene.lowpoly_meshes.get(&node_id).ok_or_else(|| {
                 AiError::InvalidArguments(format!(
@@ -2178,6 +2218,15 @@ pub(super) fn execute(
                     node_id.0
                 ))
             })?;
+            let guard_report = tessel_core::evaluate_texture_bake_guard(
+                "mesh_bake_maps",
+                mesh.triangle_count(),
+                resolution,
+                samples,
+                ray_maps,
+                max_triangles,
+            )
+            .into_result()?;
             let baked = bake_mesh_maps(mesh, &params)?;
 
             // Pre-validate all output paths and encode PNG bytes BEFORE mutating scene or writing disk
@@ -2247,7 +2296,7 @@ pub(super) fn execute(
                 files.insert(suffix.into(), json!(out_path));
             }
 
-            Ok(json!({
+            let mut resp = json!({
                 "ok": true,
                 "node_id": node_id.0,
                 "resolution": resolution,
@@ -2255,8 +2304,13 @@ pub(super) fn execute(
                 "covered_texels": baked.covered_texels,
                 "ao_attached": ao_attached,
                 "normal_attached": normal_attached,
-                "files": files
-            }))
+                "files": files,
+                "polyguard": super::mesh_d2::polyguard_summary_json(&guard_report)
+            });
+            if !guard_report.warnings.is_empty() {
+                resp["warnings"] = json!(guard_report.warnings);
+            }
+            Ok(resp)
         }
         "mesh_layer_add" => {
             let node_id = args
@@ -3716,13 +3770,43 @@ pub(super) fn execute(
                 .and_then(Value::as_u64)
                 .unwrap_or(1)
                 .clamp(1, 3) as usize;
-            let cmds = vec![Command::SmoothSubdivideMesh { node_id }; iterations];
+            let explicit_max = super::mesh_d2::parse_opt_max_triangles(args)?;
+            let max_triangles =
+                super::mesh_d2::effective_node_max_triangles(scene, node_id, explicit_max);
+            let guard_report = {
+                let mesh = scene.lowpoly_meshes.get(&node_id).ok_or_else(|| {
+                    AiError::InvalidArguments(format!(
+                        "low-poly mesh not found for node_id {}",
+                        node_id.0
+                    ))
+                })?;
+                tessel_core::evaluate_smooth_subdivide_guard(mesh, iterations as u32, max_triangles)
+                    .into_result()?
+            };
+            let cmds = vec![
+                Command::SmoothSubdivideMesh {
+                    node_id,
+                    max_triangles,
+                };
+                iterations
+            ];
             history.execute(scene, Command::Transaction(cmds))?;
-            let faces = scene
+            let (faces, triangles) = scene
                 .lowpoly_meshes
                 .get(&node_id)
-                .map_or(0, |m| m.faces.len());
-            Ok(json!({ "ok": true, "node_id": node_id.0, "faces": faces }))
+                .map_or((0, 0), |m| (m.faces.len(), m.triangle_count()));
+            let mut resp = json!({
+                "ok": true,
+                "node_id": node_id.0,
+                "iterations": iterations,
+                "faces": faces,
+                "triangles": triangles,
+                "polyguard": super::mesh_d2::polyguard_summary_json(&guard_report)
+            });
+            if !guard_report.warnings.is_empty() {
+                resp["warnings"] = json!(guard_report.warnings);
+            }
+            Ok(resp)
         }
         "mesh_decimate" => {
             let node_id = args
@@ -4789,6 +4873,7 @@ pub(super) fn execute(
         "mesh_boolean" => super::mesh_d2::execute_boolean(args, scene, history),
         "mesh_bridge" => super::mesh_d2::execute_bridge(args, scene, history),
         "mesh_create_billboard" => super::mesh_d2::execute_create_billboard(args, scene, history),
+        "mesh_unwrap_auto" => super::mesh_d2::execute_unwrap_auto(args, scene, history),
         other => Err(AiError::UnknownTool(other.to_string())),
     }
 }

@@ -8151,3 +8151,290 @@ fn d2b_sculpt_brushes_soft_paint_organic_voxel_remesh_and_billboard_roundtrip() 
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn phase_d2c_auto_unwrap_and_polyguard_mcp_roundtrip_warnings_and_blocks() {
+    let dir = std::env::temp_dir().join("tessel_phase_d2c_tests");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // 1. mesh_unwrap_auto on sculpted sphere -> 0 overlapping triangles, write_seams, undo/redo, Smart Material + 3D paint
+    let sphere = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "OrganicHead", "kind": "sphere", "size": 1.4 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let sphere_id = sphere["node_id"].as_u64().unwrap();
+
+    execute_tool_call(
+        "mesh_displace_noise",
+        &json!({ "node_id": sphere_id, "strength": 0.18, "scale": 2.2, "octaves": 2, "seed": 11 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    let unwrap = execute_tool_call(
+        "mesh_unwrap_auto",
+        &json!({
+            "node_id": sphere_id,
+            "angle_limit_deg": 66.0,
+            "island_margin": 0.015,
+            "conformal": true,
+            "normalize_texel_density": true,
+            "write_seams": true
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(unwrap["ok"], json!(true));
+    assert!(unwrap["island_count"].as_u64().unwrap() >= 2);
+    assert_eq!(unwrap["overlapping_triangles"], json!(0));
+    assert!(unwrap["uv_coverage"].as_f64().unwrap() > 0.2);
+    assert!(!scene.lowpoly_meshes[&NodeId(sphere_id)].uv_seams.is_empty());
+
+    // Smart Material bake after auto-unwrap succeeds with polyguard metadata and zero warnings at 64px
+    let sm = execute_tool_call(
+        "mesh_fill_smart_material",
+        &json!({ "node_id": sphere_id, "resolution": 64, "samples": 8 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(sm["ok"], json!(true));
+    assert!(sm["covered_texels"].as_u64().unwrap() > 500);
+    assert_eq!(sm["polyguard"]["status"], json!("ok"));
+
+    // Undo Smart Material and Undo AutoUnwrap restores original empty seams
+    history.undo(&mut scene).unwrap();
+    history.undo(&mut scene).unwrap();
+    assert!(scene.lowpoly_meshes[&NodeId(sphere_id)].uv_seams.is_empty());
+
+    // View Renderer read-only lock blocks mesh_unwrap_auto
+    scene.view_renderer.active = true;
+    let locked = execute_tool_call(
+        "mesh_unwrap_auto",
+        &json!({ "node_id": sphere_id }),
+        &mut scene,
+        &mut history,
+        &dir,
+    );
+    assert!(matches!(
+        locked,
+        Err(AiError::Core(tessel_core::CoreError::ViewRendererReadOnly))
+    ));
+    scene.view_renderer.active = false;
+
+    // 2. Polycount Guard on mesh_smooth_subdivide: warning + hard block with structured POLYCOUNT_LIMIT_EXCEEDED
+    let cube = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "GuardCube", "kind": "cube", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let cube_id = cube["node_id"].as_u64().unwrap();
+
+    // 1 iteration: 12 -> 48 triangles; requesting max_triangles=30 must block before mutating mesh!
+    let sub_blocked = execute_tool_call(
+        "mesh_smooth_subdivide",
+        &json!({ "node_id": cube_id, "iterations": 1, "max_triangles": 30 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(sub_blocked.structured_code(), "POLYCOUNT_LIMIT_EXCEEDED");
+    let err_json = sub_blocked.to_structured_json();
+    assert_eq!(err_json["code"], json!("POLYCOUNT_LIMIT_EXCEEDED"));
+    assert_eq!(err_json["polyguard"]["blocked"], json!(true));
+    assert_eq!(err_json["polyguard"]["estimated"], json!(48));
+    assert_eq!(err_json["polyguard"]["limit"], json!(30));
+    assert_eq!(scene.lowpoly_meshes[&NodeId(cube_id)].triangle_count(), 12);
+
+    // Subdivide 3x -> 12 * 64 = 768 tris succeeds cleanly with polyguard status "ok"
+    let sub_ok = execute_tool_call(
+        "mesh_smooth_subdivide",
+        &json!({ "node_id": cube_id, "iterations": 3 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(sub_ok["ok"], json!(true));
+    assert_eq!(sub_ok["triangles"], json!(768));
+    assert_eq!(sub_ok["polyguard"]["status"], json!("ok"));
+
+    // Next 3x would be 768 * 64 = 49,152 tris (>= 16,000 soft warn, <= 65,536 hard cap) -> emits structured warning!
+    // Use 2 iterations first (768 * 16 = 12,288 tris), then 1 iteration (12,288 * 4 = 49,152 tris -> warning!)
+    // And verify 3 iterations from 12,288 tris (= 786,432 tris) is blocked by default 65,536 cap!
+    let sub2 = execute_tool_call(
+        "mesh_smooth_subdivide",
+        &json!({ "node_id": cube_id, "iterations": 2 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(sub2["triangles"], json!(12_288));
+
+    let explode_blocked = execute_tool_call(
+        "mesh_smooth_subdivide",
+        &json!({ "node_id": cube_id, "iterations": 3 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(
+        explode_blocked.structured_code(),
+        "POLYCOUNT_LIMIT_EXCEEDED"
+    );
+
+    let sub_warn = execute_tool_call(
+        "mesh_smooth_subdivide",
+        &json!({ "node_id": cube_id, "iterations": 1 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(sub_warn["triangles"], json!(49_152));
+    assert_eq!(sub_warn["polyguard"]["status"], json!("warn"));
+    assert!(!sub_warn["warnings"].as_array().unwrap().is_empty());
+
+    // 3. Polycount Guard on texture bakers (mesh_bake_maps & mesh_fill_pattern)
+    let bake_blocked = execute_tool_call(
+        "mesh_bake_maps",
+        &json!({ "node_id": cube_id, "maps": ["ao", "thickness"], "resolution": 4096, "samples": 64 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(bake_blocked.structured_code(), "POLYCOUNT_LIMIT_EXCEEDED");
+
+    let bake_tri_blocked = execute_tool_call(
+        "mesh_bake_maps",
+        &json!({ "node_id": cube_id, "maps": ["curvature"], "resolution": 64, "max_triangles": 1000 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(
+        bake_tri_blocked.structured_code(),
+        "POLYCOUNT_LIMIT_EXCEEDED"
+    );
+
+    let pattern_warn = execute_tool_call(
+        "mesh_fill_pattern",
+        &json!({ "node_id": sphere_id, "pattern": "brick", "resolution": 2048 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(pattern_warn["ok"], json!(true));
+    assert_eq!(pattern_warn["polyguard"]["status"], json!("warn"));
+    assert!(pattern_warn["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w["code"] == json!("polyguard_bake_high_resolution")));
+
+    // 4. Polycount Guard on voxel_convert_to_lowpoly remesh & mesh_bridge voxel_remesh
+    let vox = execute_tool_call(
+        "voxel_create_volume",
+        &json!({ "name": "RemeshBox" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let vox_id = vox["node_id"].as_u64().unwrap();
+    execute_tool_call(
+        "voxel_fill_box",
+        &json!({ "node_id": vox_id, "min": [0, 0, 0], "max": [3, 3, 3], "palette_index": 4 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let remesh_blocked = execute_tool_call(
+        "voxel_convert_to_lowpoly",
+        &json!({
+            "node_id": vox_id,
+            "mode": "dual_contouring",
+            "max_triangles": 50
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(remesh_blocked.structured_code(), "POLYCOUNT_LIMIT_EXCEEDED");
+
+    let remesh_ok = execute_tool_call(
+        "voxel_convert_to_lowpoly",
+        &json!({
+            "node_id": vox_id,
+            "mode": "dual_contouring",
+            "smooth_iterations": 2
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(remesh_ok["ok"], json!(true));
+    assert_eq!(remesh_ok["polyguard"]["status"], json!("ok"));
+
+    let b1 = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "BridgeA", "kind": "cube", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+    let b2 = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "BridgeB", "kind": "cube", "size": 1.0, "position": [0.8, 0.0, 0.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+    let bridge_blocked = execute_tool_call(
+        "mesh_bridge",
+        &json!({
+            "mode": "voxel_remesh",
+            "target_node_id": b1,
+            "other_node_id": b2,
+            "resolution": 48,
+            "max_triangles": 1000
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(bridge_blocked.structured_code(), "POLYCOUNT_LIMIT_EXCEEDED");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

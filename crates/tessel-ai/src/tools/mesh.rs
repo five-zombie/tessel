@@ -267,7 +267,8 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                     "samples": { "type": "integer", "minimum": 4, "maximum": 64 },
                     "dilation_px": { "type": "integer", "minimum": 0, "maximum": 16 },
                     "attach_ao": { "type": "boolean" },
-                    "attach_normal": { "type": "boolean", "description": "Attach auto-generated normal/bump map to the mesh (default true when bump_strength > 0)" }
+                    "attach_normal": { "type": "boolean", "description": "Attach auto-generated normal/bump map to the mesh (default true when bump_strength > 0)" },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000, "description": "Optional Polycount Guard triangle safety ceiling (default 65536, max 250000)" }
                 }
             }
         }),
@@ -299,7 +300,8 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                     "triplanar_scale": { "type": "number", "minimum": 0.05, "maximum": 64.0, "description": "GPU triplanar tiling scale when gpu_triplanar=true (default 1.0)" },
                     "triplanar_sharpness": { "type": "number", "minimum": 1.0, "maximum": 16.0, "description": "Triplanar axis blend sharpness exponent (default 4.0)" },
                     "dilation_px": { "type": "integer", "minimum": 0, "maximum": 16, "description": "UV island border dilation when triplanar=true (default 4)" },
-                    "attach_normal": { "type": "boolean", "description": "Attach auto-generated normal map to mesh (default true when bump_strength > 0)" }
+                    "attach_normal": { "type": "boolean", "description": "Attach auto-generated normal map to mesh (default true when bump_strength > 0)" },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000, "description": "Optional Polycount Guard triangle safety ceiling (default 65536, max 250000)" }
                 },
                 "required": ["pattern"]
             }
@@ -346,7 +348,8 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                     "dilation_px": { "type": "integer", "minimum": 0, "maximum": 16 },
                     "output_prefix": { "type": "string" },
                     "attach_ao": { "type": "boolean" },
-                    "attach_normal": { "type": "boolean" }
+                    "attach_normal": { "type": "boolean" },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000, "description": "Optional Polycount Guard triangle safety ceiling (default 65536, max 250000)" }
                 }
             }
         }),
@@ -809,12 +812,13 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_smooth_subdivide",
-            "description": "Apply Catmull-Clark smooth subdivision to round sharp edges on a Low-Poly mesh (1-3 iterations).",
+            "description": "Apply Catmull-Clark smooth subdivision to round sharp edges on a Low-Poly mesh (1-3 iterations), protected by the Polycount Guard (structured warnings and safe triangle cap).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer" },
-                    "iterations": { "type": "integer", "minimum": 1, "maximum": 3 }
+                    "iterations": { "type": "integer", "minimum": 1, "maximum": 3 },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000, "description": "Optional Polycount Guard triangle safety ceiling (default 65536, max 250000; further bounded by active group type_file)" }
                 }
             }
         }),
@@ -1343,7 +1347,8 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                     "smooth_iterations": { "type": "integer", "minimum": 0, "maximum": 10, "description": "Volume-preserving Taubin smoothing passes (default 2)" },
                     "palette_index": { "type": "integer", "minimum": 1, "maximum": 255, "description": "Optional palette index override for bridge faces" },
                     "delete_other": { "type": "boolean", "description": "Delete other_node_id after bridging (default true when mutating target in place, false when output_name is set)" },
-                    "output_name": { "type": "string", "description": "Optional name for a newly created output node instead of replacing target_node_id in place" }
+                    "output_name": { "type": "string", "description": "Optional name for a newly created output node instead of replacing target_node_id in place" },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000, "description": "Optional Polycount Guard triangle safety ceiling (default 65536, max 250000)" }
                 }
             }
         }),
@@ -1370,6 +1375,22 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                     "cast_shadow": { "type": "boolean", "description": "Optional shadow casting override (defaults true for crossed foliage, false for alpha-blend/camera billboards)" },
                     "seed": { "type": "integer", "minimum": 0, "description": "Deterministic procedural texture seed (default 0)" },
                     "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional world placement position [x, y, z]" }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_unwrap_auto",
+            "description": "Automatically unwrap a Low-Poly/organic mesh into non-overlapping UV islands using angle-based chart segmentation, LSCM conformal flattening (with foldover/self-overlap auto-splitting), optional uniform texel-density scaling, and Skyline island packing into [0, 1] for overlap-free Smart Material baking and 3D painting (undoable) (Phase D2c).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "angle_limit_deg": { "type": "number", "minimum": 5.0, "maximum": 175.0, "description": "Dihedral angle threshold in degrees separating UV islands (default 66.0)" },
+                    "island_margin": { "type": "number", "minimum": 0.0, "maximum": 0.05, "description": "Padding margin between packed UV islands in [0, 1] UV units (default 0.01)" },
+                    "conformal": { "type": "boolean", "description": "Use LSCM conformal flattening for curved charts instead of rigid tangent projection (default true)" },
+                    "normalize_texel_density": { "type": "boolean", "description": "Equalize world-to-UV texel density across all islands before packing (default true)" },
+                    "respect_manual_seams": { "type": "boolean", "description": "Honor existing manual mesh.uv_seams as additional chart cuts (default true)" },
+                    "write_seams": { "type": "boolean", "description": "Persist detected chart boundary seams into mesh.uv_seams (default false)" }
                 }
             }
         }),

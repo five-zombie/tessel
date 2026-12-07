@@ -30,6 +30,9 @@ pub struct BakeParams {
     /// UV island border padding in pixels.
     pub dilation_px: u32,
     pub maps: Vec<BakeMapKind>,
+    /// Optional Polycount Guard triangle limit override (`None` = `DEFAULT_POLYGUARD_HARD_MAX_TRIANGLES`, capped at `ABSOLUTE_POLYGUARD_MAX_TRIANGLES`) (`D2c`).
+    #[serde(default)]
+    pub max_triangles: Option<usize>,
 }
 
 impl Default for BakeParams {
@@ -45,6 +48,7 @@ impl Default for BakeParams {
                 BakeMapKind::Curvature,
                 BakeMapKind::Thickness,
             ],
+            max_triangles: None,
         }
     }
 }
@@ -365,21 +369,18 @@ pub fn bake_mesh_maps(mesh: &LowPolyMesh, params: &BakeParams) -> Result<BakedMa
     let want_thickness = params.maps.contains(&BakeMapKind::Thickness);
     let want_normal = params.maps.contains(&BakeMapKind::Normal);
 
-    // Deterministic CPU work budget scaled by BVH O(log T) traversal cost so 2K/4K low-poly
-    // bakes succeed while pathological multi-million-ray jobs remain bounded.
-    const MAX_BAKE_RAY_BVH_BUDGET: u64 = 3_000_000_000;
-    let ray_maps = u64::from(want_ao) + u64::from(want_thickness);
-    if ray_maps > 0 {
-        let log_cost = u64::from(tri_count.max(1).ilog2()) + 2;
-        let est_work = u64::from(res)
-            .saturating_mul(u64::from(res))
-            .saturating_mul(u64::from(samples))
-            .saturating_mul(log_cost)
-            .saturating_mul(ray_maps);
-        if est_work > MAX_BAKE_RAY_BVH_BUDGET {
-            return Err(CoreError::OutOfBounds);
-        }
-    }
+    // Enforce Polycount & CPU BVH Ray-Budget Guard (`D2c`) so multi-million-ray or dense-mesh
+    // bakes fail fast with a structured `PolycountGuardExceeded` error instead of freezing.
+    let ray_maps = u32::from(want_ao) + u32::from(want_thickness);
+    super::polyguard::evaluate_texture_bake_guard(
+        "mesh_bake_maps",
+        tri_count,
+        res,
+        samples,
+        ray_maps,
+        params.max_triangles,
+    )
+    .into_result()?;
 
     let mut tris = Vec::with_capacity(tri_count);
     let mut geo_normals = Vec::with_capacity(tri_count);
@@ -1047,6 +1048,7 @@ mod tests {
                 BakeMapKind::Curvature,
                 BakeMapKind::Thickness,
             ],
+            max_triangles: None,
         };
         let a = bake_mesh_maps(&cube, &params).unwrap();
         let b = bake_mesh_maps(&cube, &params).unwrap();
@@ -1083,6 +1085,7 @@ mod tests {
             bias: 1e-3,
             dilation_px: 0,
             maps: vec![BakeMapKind::Ao],
+            max_triangles: None,
         };
         let ao_plane = avg_luma(
             bake_mesh_maps(&plane, &params)
@@ -1155,6 +1158,7 @@ mod tests {
             bias: 1e-3,
             dilation_px: 0,
             maps: vec![BakeMapKind::Thickness],
+            max_triangles: None,
         };
         let t_thick = avg_luma(
             bake_mesh_maps(&thick, &params)
@@ -1194,6 +1198,7 @@ mod tests {
             bias: 1e-3,
             dilation_px: 4,
             maps: vec![BakeMapKind::Normal],
+            max_triangles: None,
         };
         let baked_smooth = bake_mesh_maps(&smooth_cube, &params).unwrap();
         let norm_smooth = baked_smooth.normal.as_ref().unwrap();

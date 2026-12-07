@@ -344,9 +344,20 @@ pub fn bevel_mesh(mesh: &LowPolyMesh, amount: f32) -> Result<LowPolyMesh, CoreEr
 /// Turns sharp corners (e.g. a Cube) into a rounded box and progressively into a smooth sphere.
 /// Clears manual skin weights (full rebuild reindexes every vertex).
 pub fn smooth_subdivide_mesh(mesh: &LowPolyMesh) -> Result<LowPolyMesh, CoreError> {
-    if mesh.faces.is_empty() || mesh.faces.len() > 8_000 {
+    smooth_subdivide_mesh_with_limit(mesh, None)
+}
+
+/// Applies one iteration of Catmull-Clark smooth subdivision to `mesh`, enforcing an optional
+/// Polycount Guard triangle cap (`max_triangles`, bounded by `ABSOLUTE_POLYGUARD_MAX_TRIANGLES`) (`D2c`).
+pub fn smooth_subdivide_mesh_with_limit(
+    mesh: &LowPolyMesh,
+    max_triangles: Option<usize>,
+) -> Result<LowPolyMesh, CoreError> {
+    if mesh.faces.is_empty() {
         return Err(CoreError::OutOfBounds);
     }
+    crate::mesh::polyguard::evaluate_smooth_subdivide_guard(mesh, 1, max_triangles)
+        .into_result()?;
 
     let num_verts = mesh.vertices.len();
     let num_faces = mesh.faces.len();

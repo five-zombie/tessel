@@ -615,13 +615,16 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 previous_mesh: current,
             }
         }
-        Command::SmoothSubdivideMesh { node_id } => {
+        Command::SmoothSubdivideMesh {
+            node_id,
+            max_triangles,
+        } => {
             let current = scene
                 .lowpoly_meshes
                 .get(node_id)
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
-            let next = mesh_ops::smooth_subdivide_mesh(&current)?;
+            let next = mesh_ops::smooth_subdivide_mesh_with_limit(&current, *max_triangles)?;
             scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
@@ -973,6 +976,20 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: current,
+            }
+        }
+        Command::AutoUnwrapMesh { node_id, params } => {
+            let mesh_arc = scene
+                .lowpoly_meshes
+                .get_mut(node_id)
+                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+            let previous = Arc::clone(mesh_arc);
+            let mut next = (**mesh_arc).clone();
+            let _ = mesh_ops::auto_unwrap_mesh(&mut next, params)?;
+            *mesh_arc = Arc::new(next);
+            UndoDelta::RestoreLowPolyMesh {
+                node_id: *node_id,
+                previous_mesh: previous,
             }
         }
         Command::SubdivideMeshFace { node_id, face_id } => {

@@ -421,6 +421,8 @@ fn is_heavy_tool_name(tool_name: &str) -> bool {
             | "mesh_fill_smart_material"
             | "mesh_boolean"
             | "mesh_bridge"
+            | "mesh_unwrap_auto"
+            | "mesh_smooth_subdivide"
             | "voxel_convert_to_lowpoly"
     )
 }
@@ -505,8 +507,13 @@ fn timeout_hint_for_tool(tool_name: &str) -> &'static str {
         "project_import_module" | "project_convert_legacy" | "project_open" | "project_save" => {
             "Large modular bundles or legacy archives may take longer; retry or split heavy groups into smaller .tessel modules."
         }
-        "project_export" | "mesh_bake_maps" | "mesh_bake_vat" | "mesh_fill_smart_material" => {
-            "Reduce texture resolution or mesh complexity, or split the operation into smaller steps."
+        "project_export"
+        | "mesh_bake_maps"
+        | "mesh_bake_vat"
+        | "mesh_fill_smart_material"
+        | "mesh_unwrap_auto"
+        | "mesh_smooth_subdivide" => {
+            "Reduce texture resolution, subdivision iterations, or mesh complexity, or decimate the mesh first."
         }
         _ => "The studio main thread did not finish in time; verify Tessel is responsive and retry.",
     }

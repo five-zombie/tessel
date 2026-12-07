@@ -97,6 +97,9 @@ pub struct MeshBridgeParams {
     /// Optional override palette index for newly created bridge faces.
     #[serde(default)]
     pub material: Option<PaletteIndex>,
+    /// Optional Polycount Guard triangle limit override (`D2c`).
+    #[serde(default)]
+    pub max_triangles: Option<usize>,
 }
 
 impl Default for MeshBridgeParams {
@@ -111,6 +114,7 @@ impl Default for MeshBridgeParams {
             blend_radius: default_blend_radius(),
             smooth_iterations: default_smooth_iterations(),
             material: None,
+            max_triangles: None,
         }
     }
 }
@@ -1734,7 +1738,15 @@ pub fn bridge_meshes(
     }
     let world_a_inv = world_a.inverse();
 
-    match params.mode {
+    crate::mesh::polyguard::evaluate_bridge_remesh_guard(
+        mesh_a,
+        other.map(|(mb, _)| mb),
+        params,
+        params.max_triangles,
+    )
+    .into_result()?;
+
+    let result = match params.mode {
         MeshBridgeMode::EdgeLoop => {
             let rel_other = match other {
                 Some((mb, wb)) => {
@@ -1745,7 +1757,7 @@ pub fn bridge_meshes(
                 }
                 None => None,
             };
-            bridge_edge_loops_internal(mesh_a, rel_other, params)
+            bridge_edge_loops_internal(mesh_a, rel_other, params)?
         }
         MeshBridgeMode::VoxelRemesh => {
             let Some((mb, wb)) = other else {
@@ -1754,9 +1766,16 @@ pub fn bridge_meshes(
             if mb.vertices.is_empty() || mb.faces.is_empty() || !wb.is_finite() {
                 return Err(CoreError::OutOfBounds);
             }
-            bridge_voxel_remesh_internal(mesh_a, mb, world_a_inv * wb, params)
+            bridge_voxel_remesh_internal(mesh_a, mb, world_a_inv * wb, params)?
         }
-    }
+    };
+
+    crate::mesh::polyguard::check_generated_triangle_limit(
+        "mesh_bridge",
+        result.mesh.triangle_count(),
+        params.max_triangles,
+    )?;
+    Ok(result)
 }
 
 #[cfg(test)]

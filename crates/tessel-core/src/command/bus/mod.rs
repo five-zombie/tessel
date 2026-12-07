@@ -339,6 +339,8 @@ pub enum Command {
     },
     SmoothSubdivideMesh {
         node_id: NodeId,
+        #[serde(default)]
+        max_triangles: Option<usize>,
     },
     BevelMesh {
         node_id: NodeId,
@@ -400,6 +402,11 @@ pub enum Command {
     ProjectMeshUvs {
         node_id: NodeId,
         mode: UvProjection,
+    },
+    /// Angle-based automatic UV unwrap + non-overlapping Skyline island packing (`D2c`).
+    AutoUnwrapMesh {
+        node_id: NodeId,
+        params: crate::mesh::AutoUnwrapParams,
     },
     SubdivideMeshFace {
         node_id: NodeId,
@@ -1386,6 +1393,7 @@ impl Command {
             | Self::PaintMeshLine { .. }
             | Self::PaintMeshRect { .. }
             | Self::ProjectMeshUvs { .. }
+            | Self::AutoUnwrapMesh { .. }
             | Self::SubdivideMeshFace { .. }
             | Self::FillMeshTexture { .. }
             | Self::SetMeshTexture { .. }
