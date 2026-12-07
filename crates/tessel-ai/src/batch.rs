@@ -3,10 +3,11 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tessel_core::{HistoryStack, SceneState};
+use tessel_core::{GroupPath, GroupTypeFile, HistoryStack, RenderRefEntry, SceneState};
 use tessel_io::{
-    export_scene_to_dir, load_tessel_project, save_tessel_project_atomic, ExportFormat,
-    ExportPreset, ExportReport,
+    export_scene_to_dir, inspect_bundle_kind, load_modular_bundle, load_tessel_project,
+    save_modular_bundle, save_tessel_project_atomic, BundleKind, ExportFormat, ExportPreset,
+    ExportReport, SaveBundleOptions,
 };
 
 use crate::error::AiError;
@@ -115,6 +116,28 @@ pub fn parse_export_preset(name: &str) -> Result<ExportPreset, AiError> {
     }
 }
 
+fn prepare_scene_for_studio_save(scene: &mut SceneState) {
+    if !scene.render_refs.is_empty() || scene.nodes.is_empty() {
+        return;
+    }
+    let inferred = if !scene.lowpoly_meshes.is_empty() || scene.character_rig.is_some() {
+        GroupTypeFile::LowPoly
+    } else if !scene.voxel_volumes.is_empty() {
+        GroupTypeFile::Voxel
+    } else if !scene.pixel_canvases.is_empty() {
+        GroupTypeFile::Pixel
+    } else {
+        GroupTypeFile::LowPoly
+    };
+    if let Ok(gp) = GroupPath::studio_group("main") {
+        let mut entry = RenderRefEntry::new(gp.clone(), inferred);
+        entry.member_node_ids = scene.nodes.keys().copied().collect();
+        entry.dirty = true;
+        scene.render_refs.insert(gp.clone(), entry);
+        let _ = scene.recompute_render_ref_bounds(&gp);
+    }
+}
+
 /// Executes a headless `open -> operations -> save -> export` pipeline deterministically.
 pub fn run_batch(config: &BatchConfig) -> Result<BatchReport, AiError> {
     if config.operations.len() > MAX_BATCH_OPERATIONS {
@@ -137,11 +160,17 @@ pub fn run_batch(config: &BatchConfig) -> Result<BatchReport, AiError> {
     let mut opened = None;
     let mut scene = if let Some(open_path) = &config.open_path {
         opened = Some(open_path.display().to_string());
-        load_tessel_project(open_path)?
+        if open_path.is_dir() {
+            load_modular_bundle(open_path)?.scene
+        } else {
+            load_tessel_project(open_path)?
+        }
     } else {
         SceneState::new()
     };
 
+    let mut history = HistoryStack::new();
+    history.record_diff_snapshot(&scene);
     let mut results = Vec::with_capacity(config.operations.len());
     for (idx, op) in config.operations.iter().enumerate() {
         if op.tool == "scene_batch" {
@@ -149,7 +178,6 @@ pub fn run_batch(config: &BatchConfig) -> Result<BatchReport, AiError> {
                 "batch operation #{idx}: nested 'scene_batch' is not allowed inside tessel batch"
             )));
         }
-        let mut history = HistoryStack::new();
         let res = execute_tool_call(
             &op.tool,
             &op.args,
@@ -167,7 +195,27 @@ pub fn run_batch(config: &BatchConfig) -> Result<BatchReport, AiError> {
     }
 
     let saved = if let Some(save_path) = &config.save_path {
-        save_tessel_project_atomic(save_path, &scene)?;
+        let is_studio = save_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("tesselstudio"));
+        if is_studio {
+            prepare_scene_for_studio_save(&mut scene);
+            save_modular_bundle(
+                save_path,
+                BundleKind::Studio,
+                &scene,
+                &SaveBundleOptions::default(),
+            )?;
+        } else if save_path.is_dir() {
+            let kind = inspect_bundle_kind(save_path).unwrap_or(BundleKind::Asset);
+            if kind == BundleKind::Studio {
+                prepare_scene_for_studio_save(&mut scene);
+            }
+            save_modular_bundle(save_path, kind, &scene, &SaveBundleOptions::default())?;
+        } else {
+            save_tessel_project_atomic(save_path, &scene)?;
+        }
         Some(save_path.display().to_string())
     } else {
         None
@@ -264,6 +312,49 @@ mod tests {
         let exp = rep2.exported.expect("expected glb export report");
         assert!(exp.file_size_bytes > 0);
         assert!(dir.join("crate_final.glb").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_batch_supports_modular_tesselstudio_bundle_roundtrip() {
+        let dir = std::env::temp_dir().join("tessel_t4_batch_studio_roundtrip_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let studio_path = dir.join("assembly.tesselstudio");
+
+        let stage1 = BatchConfig {
+            open_path: None,
+            export_dir: dir.clone(),
+            save_path: Some(studio_path.clone()),
+            export_filename: None,
+            export_preset: ExportPreset::Godot4,
+            operations: parse_batch_script(
+                r#"[
+                    {"tool":"mesh_create_primitive","args":{"name":"Pillar","primitive":"cube","size":1.0,"palette_index":1}}
+                ]"#,
+            )
+            .unwrap(),
+        };
+        let rep1 = run_batch(&stage1).unwrap();
+        assert!(rep1.ok);
+        assert!(studio_path.is_dir());
+
+        let stage2 = BatchConfig {
+            open_path: Some(studio_path.clone()),
+            export_dir: dir.clone(),
+            save_path: Some(studio_path.clone()),
+            export_filename: Some("assembly_out.glb".into()),
+            export_preset: ExportPreset::Godot4,
+            operations: parse_batch_script(
+                r#"[{"tool":"scene_inspect","args":{"limit":10,"offset":0}}]"#,
+            )
+            .unwrap(),
+        };
+        let rep2 = run_batch(&stage2).unwrap();
+        assert!(rep2.ok);
+        assert!(rep2.opened.is_some());
+        assert!(dir.join("assembly_out.glb").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

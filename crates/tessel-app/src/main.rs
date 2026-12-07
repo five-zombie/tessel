@@ -203,10 +203,10 @@ fn run_batch_cli(args: &[String]) -> Result<(), String> {
             "Usage: tessel batch [OPTIONS]\n\
              \n\
              Options:\n\
-               --open <file.tessel>      Load existing .tessel project before running script\n\
+               --open <path>             Load existing .tessel or .tesselstudio project before running script\n\
                --script <ops.json|->     JSON batch operations file (or '-' for stdin)\n\
                --export-dir <dir>        Sandbox directory for exports (default: ./exports)\n\
-               --save <out.tessel>       Save resulting .tessel project atomically\n\
+               --save <out>              Save resulting .tessel or .tesselstudio project atomically\n\
                --export <filename>       Export asset into --export-dir (.glb|.obj|.stl|.vox|.png|.gif)\n\
                --preset <preset>         Export preset: godot4|unity|unreal|threejs|print3d\n\
                -h, --help                Show this help"
