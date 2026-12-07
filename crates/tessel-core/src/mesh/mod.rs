@@ -8,7 +8,9 @@ mod nano;
 pub mod npr;
 pub mod ops;
 pub mod paint;
+pub mod pattern;
 pub mod pipeline;
+pub mod preset;
 pub mod ribbon;
 pub mod sculpt;
 pub mod smart_material;
@@ -37,17 +39,22 @@ pub use paint::{
     paint_mesh_gradient, paint_mesh_spot_3d, GradientBlendMode, PaintGradientParams,
     PaintSpot3DParams,
 };
+pub use pattern::{
+    generate_pattern_texture, PatternFillOutput, PatternFillParams, ProceduralPatternKind,
+};
 pub use pipeline::{
     cleanup_mesh, evaluate_modifier_stack, extract_rgba_silhouette_and_palette, pack_orm_texture,
     preflight_check_scene, CollisionHull, ImageSilhouettePalette, MeshModifier, PreflightIssue,
     PreflightReport, PreflightSeverity,
 };
+pub use preset::PbrMaterialPreset;
 pub use ribbon::{
     build_ribbon_visibility_track, generate_ribbon_mesh, sample_trajectory_points, RibbonParams,
 };
 pub use sculpt::{apply_sculpt_stroke, SculptBrushKind, SculptFalloff, SculptStrokeParams};
 pub use smart_material::{
-    generate_smart_material_texture, SmartMaterialOutput, SmartMaterialParams,
+    generate_smart_material_texture, SmartMaterialNoiseKind, SmartMaterialOutput,
+    SmartMaterialParams,
 };
 pub use texture::{
     box_atlas_uv, with_mesh_tex_decode_budget, MeshTexture, UvProjection, DEFAULT_MESH_TEX_SIZE,

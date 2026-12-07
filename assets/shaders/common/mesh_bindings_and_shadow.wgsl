@@ -15,6 +15,8 @@ struct MaterialUniform {
     sss_params: vec4<f32>,
     /// Fresnel soft-edge & dissolve [fresnel_fade_power, dissolve_noise_scale, dissolve_threshold, has_c2b_override] (`C2b`)
     dissolve_params: vec4<f32>,
+    /// World-space triplanar mapping [triplanar_scale (0=off), triplanar_sharpness, has_custom_albedo, has_custom_normal] (`C3a`)
+    triplanar_params: vec4<f32>,
 };
 
 @group(0) @binding(1)
@@ -135,4 +137,47 @@ fn sample_shadow_pcf(world_pos: vec3<f32>, geom_n: vec3<f32>, ndl: f32, frag_xy:
     }
     let pcf = vis / 16.0;
     return mix(1.0 - shadow_strength, 1.0, pcf);
+}
+
+fn eval_triplanar_weights(geom_n: vec3<f32>, sharpness: f32) -> vec3<f32> {
+    let w = pow(max(abs(geom_n), vec3<f32>(1e-4)), vec3<f32>(max(sharpness, 1.0)));
+    return w / max(w.x + w.y + w.z, 1e-5);
+}
+
+fn sample_triplanar_albedo(
+    tri_pos: vec3<f32>,
+    tri_w: vec3<f32>,
+    dpdx_x: vec2<f32>,
+    dpdy_x: vec2<f32>,
+    dpdx_y: vec2<f32>,
+    dpdy_y: vec2<f32>,
+    dpdx_z: vec2<f32>,
+    dpdy_z: vec2<f32>,
+) -> vec4<f32> {
+    let sx = textureSampleGrad(palette_tex, palette_sampler, tri_pos.zy, dpdx_x, dpdy_x);
+    let sy = textureSampleGrad(palette_tex, palette_sampler, tri_pos.xz, dpdx_y, dpdy_y);
+    let sz = textureSampleGrad(palette_tex, palette_sampler, tri_pos.xy, dpdx_z, dpdy_z);
+    return sx * tri_w.x + sy * tri_w.y + sz * tri_w.z;
+}
+
+fn sample_triplanar_normal_whiteout(
+    tri_pos: vec3<f32>,
+    geom_n: vec3<f32>,
+    tri_w: vec3<f32>,
+    dpdx_x: vec2<f32>,
+    dpdy_x: vec2<f32>,
+    dpdx_y: vec2<f32>,
+    dpdy_y: vec2<f32>,
+    dpdx_z: vec2<f32>,
+    dpdy_z: vec2<f32>,
+) -> vec3<f32> {
+    let tnx = textureSampleGrad(normal_tex, surface_sampler, tri_pos.zy, dpdx_x, dpdy_x).xyz * 2.0 - vec3<f32>(1.0);
+    let tny = textureSampleGrad(normal_tex, surface_sampler, tri_pos.xz, dpdx_y, dpdy_y).xyz * 2.0 - vec3<f32>(1.0);
+    let tnz = textureSampleGrad(normal_tex, surface_sampler, tri_pos.xy, dpdx_z, dpdy_z).xyz * 2.0 - vec3<f32>(1.0);
+    let nx = vec3<f32>(abs(tnx.z) * geom_n.x, tnx.y + geom_n.y, tnx.x + geom_n.z);
+    let ny = vec3<f32>(tny.x + geom_n.x, abs(tny.z) * geom_n.y, tny.y + geom_n.z);
+    let nz = vec3<f32>(tnz.x + geom_n.x, tnz.y + geom_n.y, abs(tnz.z) * geom_n.z);
+    let blended = nx * tri_w.x + ny * tri_w.y + nz * tri_w.z;
+    let len = length(blended);
+    return select(geom_n, blended / max(len, 1e-5), len > 1e-5);
 }

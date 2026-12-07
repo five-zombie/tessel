@@ -234,6 +234,7 @@ pub struct MeshPass {
     default_white_view: wgpu::TextureView,
     sampler: wgpu::Sampler,
     aniso_sampler: wgpu::Sampler,
+    aniso_repeat_sampler: wgpu::Sampler,
     reflection_sampler: wgpu::Sampler,
     bind_group: wgpu::BindGroup,
     _shadow_depth_texture: wgpu::Texture,
@@ -340,6 +341,17 @@ impl MeshPass {
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            anisotropy_clamp: 16,
+            ..Default::default()
+        });
+        let aniso_repeat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("tessel-surface-aniso16-repeat-sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::FilterMode::Linear,
@@ -1276,6 +1288,7 @@ impl MeshPass {
             default_white_view,
             sampler,
             aniso_sampler,
+            aniso_repeat_sampler,
             reflection_sampler,
             bind_group,
             _shadow_depth_texture: shadow_depth_texture,
@@ -1693,8 +1706,44 @@ impl MeshPass {
                     finite_or(mat.dissolve_threshold, 0.0).clamp(0.0, 1.0),
                 )
             };
+            let albedo_mip_filter = if item.pixel_art_nearest {
+                None
+            } else {
+                Some(MipmapFilter::SrgbColor)
+            };
+            let (gpu_tex, custom_view) = upload_optional_rgba_texture(
+                device,
+                queue,
+                "tessel-lowpoly-rgba-tex",
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                opt_tex,
+                albedo_mip_filter,
+            );
+            let (gpu_norm_tex, custom_norm_view) = upload_optional_rgba_texture(
+                device,
+                queue,
+                "tessel-lowpoly-normal-tex",
+                wgpu::TextureFormat::Rgba8Unorm,
+                item.normal_map,
+                Some(MipmapFilter::NormalMap),
+            );
+            let (gpu_ao_tex, custom_ao_view) = upload_optional_rgba_texture(
+                device,
+                queue,
+                "tessel-lowpoly-ao-tex",
+                wgpu::TextureFormat::Rgba8Unorm,
+                item.ao_map,
+                Some(MipmapFilter::LinearData),
+            );
+
+            let tri_scale = if mat.triplanar_mapping {
+                finite_or(mat.triplanar_scale, 1.0).clamp(0.05, 64.0)
+            } else {
+                0.0
+            };
+            let tri_sharpness = finite_or(mat.triplanar_sharpness, 4.0).clamp(1.0, 16.0);
             let use_palette_mat_lut = item.force_palette_lut
-                || (item.texture.is_none()
+                || (custom_view.is_none()
                     && mat.metallic == 0.0
                     && (mat.roughness - 0.85).abs() < 1e-4
                     && mat.emissive == [0.0, 0.0, 0.0]
@@ -1748,6 +1797,12 @@ impl MeshPass {
                     dissolve_thresh,
                     if has_c2b_override { 1.0 } else { 0.0 },
                 ],
+                triplanar_params: [
+                    tri_scale,
+                    tri_sharpness,
+                    if custom_view.is_some() { 1.0 } else { 0.0 },
+                    if custom_norm_view.is_some() { 1.0 } else { 0.0 },
+                ],
             };
             let material_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("tessel-custom-material-uniform"),
@@ -1755,39 +1810,14 @@ impl MeshPass {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
 
-            let albedo_mip_filter = if item.pixel_art_nearest {
-                None
-            } else {
-                Some(MipmapFilter::SrgbColor)
-            };
-            let (gpu_tex, custom_view) = upload_optional_rgba_texture(
-                device,
-                queue,
-                "tessel-lowpoly-rgba-tex",
-                wgpu::TextureFormat::Rgba8UnormSrgb,
-                opt_tex,
-                albedo_mip_filter,
-            );
-            let (gpu_norm_tex, custom_norm_view) = upload_optional_rgba_texture(
-                device,
-                queue,
-                "tessel-lowpoly-normal-tex",
-                wgpu::TextureFormat::Rgba8Unorm,
-                item.normal_map,
-                Some(MipmapFilter::NormalMap),
-            );
-            let (gpu_ao_tex, custom_ao_view) = upload_optional_rgba_texture(
-                device,
-                queue,
-                "tessel-lowpoly-ao-tex",
-                wgpu::TextureFormat::Rgba8Unorm,
-                item.ao_map,
-                Some(MipmapFilter::LinearData),
-            );
-
             let tex_view_ref = custom_view.as_ref().unwrap_or(&self.palette_view);
-            let albedo_sampler_ref = if custom_view.is_some() && !item.pixel_art_nearest {
+            let surface_sampler_ref = if mat.triplanar_mapping {
+                &self.aniso_repeat_sampler
+            } else {
                 &self.aniso_sampler
+            };
+            let albedo_sampler_ref = if custom_view.is_some() && !item.pixel_art_nearest {
+                surface_sampler_ref
             } else {
                 &self.sampler
             };
@@ -1848,7 +1878,7 @@ impl MeshPass {
                     },
                     wgpu::BindGroupEntry {
                         binding: 10,
-                        resource: wgpu::BindingResource::Sampler(&self.aniso_sampler),
+                        resource: wgpu::BindingResource::Sampler(surface_sampler_ref),
                     },
                     wgpu::BindGroupEntry {
                         binding: 11,

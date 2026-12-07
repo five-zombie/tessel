@@ -332,6 +332,12 @@ pub fn poll_async_bake_job(
                     ao_map: Some(ao_tex),
                 });
             }
+            if let Some(normal_tex) = out.normal_map {
+                cmds.push(Command::SetMeshNormalMap {
+                    node_id: outcome.node_id,
+                    normal_map: Some(normal_tex),
+                });
+            }
             let res = if cmds.len() == 1 {
                 if let Some(c) = cmds.into_iter().next() {
                     history.execute(scene, c)

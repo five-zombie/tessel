@@ -637,6 +637,8 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 || !material.fresnel_fade_power.is_finite()
                 || !material.dissolve_noise_scale.is_finite()
                 || !material.dissolve_threshold.is_finite()
+                || !material.triplanar_scale.is_finite()
+                || !material.triplanar_sharpness.is_finite()
             {
                 return Err(CoreError::OutOfBounds);
             }
@@ -678,6 +680,9 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 fresnel_fade_power: material.fresnel_fade_power.clamp(0.0, 8.0),
                 dissolve_noise_scale: material.dissolve_noise_scale.clamp(0.5, 64.0),
                 dissolve_threshold: material.dissolve_threshold.clamp(0.0, 1.0),
+                triplanar_mapping: material.triplanar_mapping,
+                triplanar_scale: material.triplanar_scale.clamp(0.05, 64.0),
+                triplanar_sharpness: material.triplanar_sharpness.clamp(1.0, 16.0),
             };
             let mesh = LowPolyMesh::cow_mut(
                 scene

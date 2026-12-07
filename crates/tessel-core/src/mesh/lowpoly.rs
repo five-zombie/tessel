@@ -158,6 +158,15 @@ pub struct MeshMaterial {
     /// Procedural noise dissolve clip threshold (`0.0..=1.0`, default `0.0` = disabled, `C2b`).
     #[serde(default)]
     pub dissolve_threshold: f32,
+    /// Enable world-space triplanar texture & normal projection on custom-textured meshes (`C3a`).
+    #[serde(default)]
+    pub triplanar_mapping: bool,
+    /// World-space tiling scale (cycles per meter) when `triplanar_mapping` is enabled (`0.05..=64.0`, default `1.0`, `C3a`).
+    #[serde(default = "default_one")]
+    pub triplanar_scale: f32,
+    /// Triplanar axis blend sharpness exponent (`1.0..=16.0`, default `4.0`, `C3a`).
+    #[serde(default = "default_triplanar_sharpness")]
+    pub triplanar_sharpness: f32,
 }
 
 fn default_sss_tint() -> [f32; 3] {
@@ -166,6 +175,10 @@ fn default_sss_tint() -> [f32; 3] {
 
 fn default_dissolve_noise_scale() -> f32 {
     6.0
+}
+
+fn default_triplanar_sharpness() -> f32 {
+    4.0
 }
 
 impl MeshMaterial {
@@ -199,6 +212,9 @@ impl Default for MeshMaterial {
             fresnel_fade_power: 0.0,
             dissolve_noise_scale: default_dissolve_noise_scale(),
             dissolve_threshold: 0.0,
+            triplanar_mapping: false,
+            triplanar_scale: 1.0,
+            triplanar_sharpness: default_triplanar_sharpness(),
         }
     }
 }

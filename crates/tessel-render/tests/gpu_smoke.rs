@@ -4958,3 +4958,226 @@ fn smoke_c2f_static_draw_call_batching_reduces_draws_preserves_hierarchy_outline
         "unexpected wgpu validation error on C2f static batching smoke test: {validation_err:?}"
     );
 }
+
+#[test]
+fn smoke_c3a_smart_material_noise_triplanar_patterns_and_pbr_presets() {
+    let Some((device, queue, info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping C3a GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+    eprintln!(
+        "C3a GPU smoke adapter: {} ({:?}, {:?})",
+        info.name, info.backend, info.device_type
+    );
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 128, 128);
+    let mut scene = SceneState::new();
+    let mut history = tessel_core::HistoryStack::new();
+    scene.active_mode = AppMode::LowPoly;
+    scene.npr_look.msaa_samples = 1;
+
+    let cam = OrbitCamera {
+        target: Vec3::new(0.0, 1.0, 0.0),
+        distance: 4.2,
+        yaw: 0.65,
+        pitch: 0.35,
+        ..Default::default()
+    };
+    let cam_2d = PixelCamera2D::default();
+
+    let render_capture = |vp: &mut ViewportRenderer, sc: &SceneState| -> Vec<u8> {
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("tessel-smoke-c3a-materials"),
+        });
+        vp.render(&queue, &mut enc, sc, &cam, &cam_2d, 1.0, true);
+        queue.submit(Some(enc.finish()));
+        vp.capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+            .expect("C3a readback must succeed")
+            .2
+    };
+
+    let pixel_luma_stddev = |rgba: &[u8]| -> f32 {
+        let mut vals = Vec::new();
+        for px in rgba.as_chunks::<4>().0 {
+            let l =
+                (0.2126 * f32::from(px[0]) + 0.7152 * f32::from(px[1]) + 0.0722 * f32::from(px[2]))
+                    / 255.0;
+            if l > 0.08 {
+                vals.push(l);
+            }
+        }
+        if vals.is_empty() {
+            return 0.0;
+        }
+        let mean = vals.iter().sum::<f32>() / vals.len() as f32;
+        let var = vals.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / vals.len() as f32;
+        var.sqrt()
+    };
+
+    // 1. Create a cube with intentionally collapsed/degenerate UVs ([0.05, 0.05] everywhere)
+    //    to prove GPU triplanar mapping projects procedural Brick pattern + auto-normal cleanly.
+    let stone_idx = PaletteIndex::new(10).unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetPaletteEntry {
+                index: stone_idx,
+                entry: tessel_core::PbrMaterialPreset::StoneWeathered.to_palette_entry(None),
+            },
+        )
+        .unwrap();
+    let mut collapsed_cube =
+        tessel_core::mesh::ops::create_primitive(tessel_core::PrimitiveKind::Cube, 2.0, stone_idx);
+    for face in &mut collapsed_cube.faces {
+        face.uvs = vec![[0.05, 0.05]; face.vertices.len()];
+    }
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::ImportLowPolyMesh {
+                name: "WallBlock".into(),
+                mesh: Box::new(collapsed_cube),
+            },
+        )
+        .unwrap();
+    let wall_id = scene.selected_node.unwrap();
+
+    let mut pat_params = tessel_core::PatternFillParams::from_primary(
+        tessel_core::ProceduralPatternKind::Brick,
+        tessel_core::PbrMaterialPreset::Terracotta.base_color(),
+    );
+    pat_params.secondary_color = tessel_core::Rgba8::rgb(112, 54, 38);
+    pat_params.mortar_color = tessel_core::Rgba8::rgb(42, 38, 36);
+    pat_params.resolution = 128;
+    pat_params.repeat_x = 4.0;
+    pat_params.repeat_y = 4.0;
+    pat_params.bump_strength = 2.0;
+    let brick_out = tessel_core::generate_pattern_texture(None, &pat_params).unwrap();
+
+    // First render with standard UV mapping (collapsed UVs -> uniform flat texel).
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::Transaction(vec![
+                tessel_core::Command::SetMeshTexture {
+                    node_id: wall_id,
+                    texture: Some(brick_out.albedo.clone()),
+                },
+                tessel_core::Command::SetMeshNormalMap {
+                    node_id: wall_id,
+                    normal_map: brick_out.normal_map.clone(),
+                },
+                tessel_core::Command::SetMeshMaterial {
+                    node_id: wall_id,
+                    material: tessel_core::MeshMaterial {
+                        triplanar_mapping: false,
+                        ..tessel_core::PbrMaterialPreset::Terracotta.to_mesh_material()
+                    },
+                },
+            ]),
+        )
+        .unwrap();
+    viewport.sync_scene(&device, &queue, &scene, None, None);
+    let collapsed_uv_rgba = render_capture(&mut viewport, &scene);
+
+    // Enable GPU triplanar mapping -> bricks & mortar + whiteout normals appear cleanly across all faces.
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetMeshMaterial {
+                node_id: wall_id,
+                material: tessel_core::MeshMaterial {
+                    triplanar_mapping: true,
+                    triplanar_scale: 1.5,
+                    triplanar_sharpness: 4.0,
+                    ..tessel_core::PbrMaterialPreset::Terracotta.to_mesh_material()
+                },
+            },
+        )
+        .unwrap();
+    viewport.sync_scene(&device, &queue, &scene, None, None);
+    let triplanar_rgba = render_capture(&mut viewport, &scene);
+
+    assert_ne!(
+        collapsed_uv_rgba, triplanar_rgba,
+        "GPU triplanar mapping must visibly project pattern + normal relief even on degenerate UVs"
+    );
+    let tri_std = pixel_luma_stddev(&triplanar_rgba);
+    assert!(
+        tri_std > 0.03,
+        "GPU triplanar brick render must show strong brick/mortar luminance variation (std={tri_std:.4})"
+    );
+
+    // 2. Smart Material procedural StoneGrain + auto-normal + Water PBR preset (Pass 2.5 refraction).
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::CreatePrimitiveMesh {
+                name: "WaterSlab".into(),
+                kind: tessel_core::PrimitiveKind::Cube,
+                size: 1.4,
+                material: stone_idx,
+            },
+        )
+        .unwrap();
+    let water_id = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetNodeTransform {
+                node_id: water_id,
+                transform: Transform {
+                    translation: Vec3::new(1.5, 0.0, 0.5),
+                    ..Transform::default()
+                },
+            },
+        )
+        .unwrap();
+    let water_mesh = scene.lowpoly_meshes[&water_id].clone();
+    let mut sm_params = tessel_core::SmartMaterialParams::from_base(
+        tessel_core::PbrMaterialPreset::StoneWeathered.base_color(),
+    );
+    sm_params.resolution = 64;
+    sm_params.samples = 8;
+    sm_params.noise_kind = tessel_core::SmartMaterialNoiseKind::StoneGrain;
+    sm_params.bump_strength = 1.5;
+    sm_params.triplanar = true;
+    let sm_out = tessel_core::generate_smart_material_texture(&water_mesh, &sm_params).unwrap();
+    assert!(sm_out.normal_map.is_some());
+
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::Transaction(vec![
+                tessel_core::Command::SetMeshTexture {
+                    node_id: water_id,
+                    texture: Some(sm_out.albedo),
+                },
+                tessel_core::Command::SetMeshNormalMap {
+                    node_id: water_id,
+                    normal_map: sm_out.normal_map,
+                },
+                tessel_core::Command::SetMeshMaterial {
+                    node_id: water_id,
+                    material: tessel_core::MeshMaterial {
+                        triplanar_mapping: true,
+                        triplanar_scale: 1.2,
+                        triplanar_sharpness: 4.0,
+                        ..tessel_core::PbrMaterialPreset::Water.to_mesh_material()
+                    },
+                },
+            ]),
+        )
+        .unwrap();
+    viewport.sync_scene(&device, &queue, &scene, None, None);
+    let final_rgba = render_capture(&mut viewport, &scene);
+    assert!(final_rgba.iter().any(|&b| b > 25));
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on C3a GPU smoke test: {validation_err:?}"
+    );
+}

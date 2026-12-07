@@ -22,6 +22,7 @@ pub(super) fn is_allowed_in_view_renderer(name: &str, args: &Value) -> bool {
         | "scene_raycast"
         | "scene_check_overlaps"
         | "scene_diff"
+        | "palette_list_presets"
         | "pixel_inspect"
         | "pixel_export_sprite_sheet"
         | "voxel_inspect"

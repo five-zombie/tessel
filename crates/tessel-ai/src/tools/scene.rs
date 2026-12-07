@@ -68,11 +68,12 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "palette_set_color",
-            "description": "Add or update a color in the 255-slot palette (1..=255) using rgb [r,g,b] or hex '#RRGGBB'/'#RRGGBBAA', with optional alpha, roughness, metallic, HDR emissive (0..20), glass transmission (0..1), IOR (1.0..2.5), wrap/SSS, and Fresnel/noise dissolve.",
+            "description": "Add or update a color in the 255-slot palette (1..=255) using a built-in PBR preset ('stone_weathered', 'terracotta', 'dark_iron', 'organic_matte', 'water'), rgb [r,g,b], or hex '#RRGGBB'/'#RRGGBBAA', with optional alpha, roughness, metallic, HDR emissive (0..20), glass transmission (0..1), IOR (1.0..2.5), wrap/SSS, and Fresnel/noise dissolve.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "preset": { "type": "string", "enum": ["stone_weathered", "terracotta", "dark_iron", "organic_matte", "water"], "description": "Optional built-in PBR material preset seeding color, name, and physical PBR/optical properties (explicit fields override preset)" },
                     "name": { "type": "string" },
                     "rgb": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 255 }, "minItems": 3, "maxItems": 3 },
                     "hex": { "type": "string" },
@@ -93,11 +94,12 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "palette_set_material",
-            "description": "Update PBR, optical, wrap/SSS, and Fresnel/noise dissolve material properties on an existing palette slot (1..=255) without altering its base RGB color (undoable).",
+            "description": "Update PBR, optical, wrap/SSS, and Fresnel/noise dissolve material properties on an existing palette slot (1..=255) directly or from a built-in PBR preset without altering its base RGB color (undoable).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "preset": { "type": "string", "enum": ["stone_weathered", "terracotta", "dark_iron", "organic_matte", "water"], "description": "Optional built-in PBR preset applied before explicit field overrides" },
                     "roughness": { "type": "number", "minimum": 0.05, "maximum": 1.0 },
                     "metallic": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
                     "emissive": { "type": "number", "minimum": 0.0, "maximum": 20.0 },
@@ -128,6 +130,14 @@ pub(super) fn scene_tools() -> Vec<Value> {
         json!({
             "name": "palette_prune",
             "description": "Remove all unused palette slots that are not referenced by any voxel, low-poly face, pixel canvas, or active_color (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "palette_list_presets",
+            "description": "List all built-in PBR material presets ('stone_weathered', 'terracotta', 'dark_iron', 'organic_matte', 'water') with their physical hex, roughness, metallic, transmission, IOR, wrap/SSS, and recommended Smart Material noise parameters.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}

@@ -1136,9 +1136,37 @@ pub(super) fn execute(
                         }
                     }
                 };
+            let parse_opt_bool_strict = |field: &str| -> Result<Option<bool>, AiError> {
+                match args.get(field) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::Bool(b)) => Ok(Some(*b)),
+                    Some(_) => Err(AiError::InvalidArguments(format!(
+                        "'{field}' must be a boolean"
+                    ))),
+                }
+            };
+
+            let preset = match args.get("preset") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let p = tessel_core::PbrMaterialPreset::parse(s).ok_or_else(|| {
+                        AiError::InvalidArguments(format!(
+                            "unknown preset '{s}'; expected stone_weathered|terracotta|dark_iron|organic_matte|water"
+                        ))
+                    })?;
+                    Some(p)
+                }
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'preset' must be a string".into(),
+                    ));
+                }
+            };
 
             let base_color = if let Some(c) = resolve_opt_color("base_palette_index")? {
                 c
+            } else if let Some(p) = preset {
+                p.base_color()
             } else {
                 mesh.faces
                     .first()
@@ -1178,15 +1206,57 @@ pub(super) fn execute(
             if let Some(v) = parse_opt_u32_range("dilation_px", 0, 16)? {
                 params.dilation_px = v;
             }
-            let attach_ao = match args.get("attach_ao") {
-                None | Some(Value::Null) => true,
-                Some(Value::Bool(b)) => *b,
+
+            let explicit_noise_kind = match args.get("noise_kind") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let nk = tessel_core::SmartMaterialNoiseKind::parse(s).ok_or_else(|| {
+                        AiError::InvalidArguments(format!(
+                            "unknown noise_kind '{s}'; expected none|stone_grain|plaster|wood|organic_muscle"
+                        ))
+                    })?;
+                    Some(nk)
+                }
                 Some(_) => {
                     return Err(AiError::InvalidArguments(
-                        "'attach_ao' must be a boolean".into(),
-                    ))
+                        "'noise_kind' must be a string".into(),
+                    ));
                 }
             };
+            params.noise_kind = explicit_noise_kind
+                .or_else(|| preset.map(tessel_core::PbrMaterialPreset::recommended_noise_kind))
+                .unwrap_or(tessel_core::SmartMaterialNoiseKind::None);
+            if let Some(v) = parse_opt_f32_clamped("noise_scale", 0.25, 128.0)? {
+                params.noise_scale = v;
+            }
+            if let Some(v) = parse_opt_f32_clamped("noise_strength", 0.0, 1.0)? {
+                params.noise_strength = v;
+            }
+            if let Some(v) = parse_opt_f32_clamped("bump_strength", 0.0, 4.0)? {
+                params.bump_strength = v;
+            } else if params.noise_kind != tessel_core::SmartMaterialNoiseKind::None {
+                params.bump_strength = preset
+                    .map(tessel_core::PbrMaterialPreset::recommended_bump_strength)
+                    .filter(|&b| b > 0.0)
+                    .unwrap_or(0.65);
+            }
+            params.triplanar = parse_opt_bool_strict("triplanar")?
+                .unwrap_or(params.noise_kind != tessel_core::SmartMaterialNoiseKind::None);
+            if let Some(v) = parse_opt_f32_clamped("triplanar_sharpness", 1.0, 16.0)? {
+                params.triplanar_sharpness = v;
+            }
+            if let Some(v) = parse_opt_f32_clamped("roughness_variation", 0.0, 0.5)? {
+                params.roughness_variation = v;
+            }
+            if let Some(v) = parse_opt_u32_range("seed", 0, u32::MAX)? {
+                params.seed = v;
+            }
+            let attach_ao = parse_opt_bool_strict("attach_ao")?.unwrap_or(true);
+            let attach_normal = parse_opt_bool_strict("attach_normal")?.unwrap_or(true);
+            let enable_gpu_triplanar =
+                parse_opt_bool_strict("enable_gpu_triplanar")?.unwrap_or(false);
+            let gpu_triplanar_scale =
+                parse_opt_f32_clamped("triplanar_scale", 0.05, 64.0)?.unwrap_or(1.0);
 
             let out = generate_smart_material_texture(mesh, &params).map_err(|err| {
                 let tri_count = mesh.triangle_count();
@@ -1206,40 +1276,51 @@ pub(super) fn execute(
                 ))
             })?;
             let (w, h) = (out.albedo.width, out.albedo.height);
+            let mut cmds = vec![Command::SetMeshTexture {
+                node_id,
+                texture: Some(out.albedo),
+            }];
             let mut ao_attached = false;
             if attach_ao {
                 if let Some(ao_tex) = out.ao_map {
-                    history.execute(
-                        scene,
-                        Command::Transaction(vec![
-                            Command::SetMeshTexture {
-                                node_id,
-                                texture: Some(out.albedo),
-                            },
-                            Command::SetMeshAoMap {
-                                node_id,
-                                ao_map: Some(ao_tex),
-                            },
-                        ]),
-                    )?;
+                    cmds.push(Command::SetMeshAoMap {
+                        node_id,
+                        ao_map: Some(ao_tex),
+                    });
                     ao_attached = true;
-                } else {
-                    history.execute(
-                        scene,
-                        Command::SetMeshTexture {
-                            node_id,
-                            texture: Some(out.albedo),
-                        },
-                    )?;
+                }
+            }
+            let mut normal_attached = false;
+            if attach_normal {
+                if let Some(norm_tex) = out.normal_map {
+                    cmds.push(Command::SetMeshNormalMap {
+                        node_id,
+                        normal_map: Some(norm_tex),
+                    });
+                    normal_attached = true;
+                }
+            }
+            if preset.is_some() || enable_gpu_triplanar {
+                let mut mat = mesh.material;
+                if let Some(p) = preset {
+                    p.apply_to_mesh_material(&mut mat);
+                }
+                if enable_gpu_triplanar {
+                    mat.triplanar_mapping = true;
+                    mat.triplanar_scale = gpu_triplanar_scale;
+                    mat.triplanar_sharpness = params.triplanar_sharpness;
+                }
+                cmds.push(Command::SetMeshMaterial {
+                    node_id,
+                    material: mat,
+                });
+            }
+            if cmds.len() == 1 {
+                if let Some(c) = cmds.into_iter().next() {
+                    history.execute(scene, c)?;
                 }
             } else {
-                history.execute(
-                    scene,
-                    Command::SetMeshTexture {
-                        node_id,
-                        texture: Some(out.albedo),
-                    },
-                )?;
+                history.execute(scene, Command::Transaction(cmds))?;
             }
 
             Ok(json!({
@@ -1248,7 +1329,255 @@ pub(super) fn execute(
                 "width": w,
                 "height": h,
                 "covered_texels": out.covered_texels,
-                "ao_attached": ao_attached
+                "ao_attached": ao_attached,
+                "normal_attached": normal_attached,
+                "noise_kind": params.noise_kind.as_str(),
+                "triplanar": params.triplanar,
+                "gpu_triplanar": enable_gpu_triplanar,
+                "suggested_roughness_offset": out.suggested_roughness_offset,
+                "preset": preset.map(tessel_core::PbrMaterialPreset::as_str)
+            }))
+        }
+        "mesh_fill_pattern" => {
+            let node_id = args
+                .get("node_id")
+                .and_then(Value::as_u64)
+                .map(NodeId)
+                .or_else(|| scene.active_lowpoly_node())
+                .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
+            let mesh = scene.lowpoly_meshes.get(&node_id).ok_or_else(|| {
+                AiError::InvalidArguments(format!(
+                    "low-poly mesh not found for node_id {}",
+                    node_id.0
+                ))
+            })?;
+            let pattern_raw = args
+                .get("pattern")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AiError::InvalidArguments("missing 'pattern'".into()))?;
+            let pattern =
+                tessel_core::ProceduralPatternKind::parse(pattern_raw).ok_or_else(|| {
+                    AiError::InvalidArguments(format!(
+                        "unknown pattern '{pattern_raw}'; expected brick|shingles|cobblestone|stripes"
+                    ))
+                })?;
+
+            let parse_hex = |field: &str| -> Result<Option<Rgba8>, AiError> {
+                match args.get(field) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::String(raw)) => {
+                        let hex = raw.trim().trim_start_matches('#');
+                        if hex.len() != 6 && hex.len() != 8 {
+                            return Err(AiError::InvalidArguments(format!(
+                                "'{field}' must be '#RRGGBB' or '#RRGGBBAA'"
+                            )));
+                        }
+                        let r = u8::from_str_radix(&hex[0..2], 16).map_err(|_| {
+                            AiError::InvalidArguments(format!("invalid '{field}' red"))
+                        })?;
+                        let g = u8::from_str_radix(&hex[2..4], 16).map_err(|_| {
+                            AiError::InvalidArguments(format!("invalid '{field}' green"))
+                        })?;
+                        let b = u8::from_str_radix(&hex[4..6], 16).map_err(|_| {
+                            AiError::InvalidArguments(format!("invalid '{field}' blue"))
+                        })?;
+                        let a = if hex.len() == 8 {
+                            u8::from_str_radix(&hex[6..8], 16).map_err(|_| {
+                                AiError::InvalidArguments(format!("invalid '{field}' alpha"))
+                            })?
+                        } else {
+                            255
+                        };
+                        Ok(Some(Rgba8::rgba(r, g, b, a)))
+                    }
+                    Some(_) => Err(AiError::InvalidArguments(format!(
+                        "'{field}' must be a hex string"
+                    ))),
+                }
+            };
+            let parse_pal_color = |field: &str| -> Result<Option<Rgba8>, AiError> {
+                match args.get(field) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(v) => {
+                        let raw = v.as_u64().ok_or_else(|| {
+                            AiError::InvalidArguments(format!(
+                                "'{field}' must be an integer 1..=255"
+                            ))
+                        })?;
+                        let idx = u8::try_from(raw)
+                            .ok()
+                            .and_then(|b| PaletteIndex::new(b).ok())
+                            .ok_or_else(|| {
+                                AiError::InvalidArguments(format!("invalid '{field}'"))
+                            })?;
+                        let c = scene.palette.get(idx).map(|e| e.color).ok_or_else(|| {
+                            AiError::InvalidArguments(format!(
+                                "palette index for '{field}' not defined"
+                            ))
+                        })?;
+                        Ok(Some(c))
+                    }
+                }
+            };
+            let parse_opt_f32_bounded = |field: &str,
+                                         lo: f32,
+                                         hi: f32|
+             -> Result<Option<f32>, AiError> {
+                match args.get(field) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(v) => {
+                        let f = v.as_f64().ok_or_else(|| {
+                            AiError::InvalidArguments(format!("'{field}' must be a finite number"))
+                        })? as f32;
+                        if !f.is_finite() || !(lo..=hi).contains(&f) {
+                            return Err(AiError::InvalidArguments(format!(
+                                "'{field}' must be a finite number in {lo}..={hi}"
+                            )));
+                        }
+                        Ok(Some(f))
+                    }
+                }
+            };
+            let parse_opt_bool_strict = |field: &str| -> Result<Option<bool>, AiError> {
+                match args.get(field) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::Bool(b)) => Ok(Some(*b)),
+                    Some(_) => Err(AiError::InvalidArguments(format!(
+                        "'{field}' must be a boolean"
+                    ))),
+                }
+            };
+
+            let primary = parse_hex("primary_hex")?
+                .or(parse_pal_color("primary_palette_index")?)
+                .unwrap_or_else(|| {
+                    mesh.faces
+                        .first()
+                        .and_then(|f| scene.palette.get(f.material))
+                        .map(|e| e.color)
+                        .unwrap_or(Rgba8::rgb(172, 108, 84))
+                });
+            let mut params = tessel_core::PatternFillParams::from_primary(pattern, primary);
+            if let Some(c) =
+                parse_hex("secondary_hex")?.or(parse_pal_color("secondary_palette_index")?)
+            {
+                params.secondary_color = c;
+            }
+            if let Some(c) = parse_hex("mortar_hex")?.or(parse_pal_color("mortar_palette_index")?) {
+                params.mortar_color = c;
+            }
+            if let Some(v) = parse_opt_f32_bounded("repeat_x", 1.0, 64.0)? {
+                params.repeat_x = v;
+            }
+            if let Some(v) = parse_opt_f32_bounded("repeat_y", 1.0, 64.0)? {
+                params.repeat_y = v;
+            }
+            if let Some(v) = parse_opt_f32_bounded("mortar_width", 0.0, 0.45)? {
+                params.mortar_width = v;
+            }
+            if let Some(v) = parse_opt_f32_bounded("color_variation", 0.0, 1.0)? {
+                params.color_variation = v;
+            }
+            if let Some(v) = parse_opt_f32_bounded("grain_strength", 0.0, 1.0)? {
+                params.grain_strength = v;
+            }
+            if let Some(v) = parse_opt_f32_bounded("bump_strength", 0.0, 4.0)? {
+                params.bump_strength = v;
+            }
+            if let Some(v) = parse_opt_f32_bounded("angle_deg", -360.0, 360.0)? {
+                params.angle_deg = v;
+            }
+            if let Some(v) = parse_opt_f32_bounded("triplanar_sharpness", 1.0, 16.0)? {
+                params.triplanar_sharpness = v;
+            }
+            match args.get("resolution") {
+                None | Some(Value::Null) => {}
+                Some(v) => {
+                    let r = v.as_u64().ok_or_else(|| {
+                        AiError::InvalidArguments(
+                            "'resolution' must be an integer 16..=4096".into(),
+                        )
+                    })?;
+                    if !(16..=u64::from(tessel_core::MAX_MESH_TEX_SIZE)).contains(&r) {
+                        return Err(AiError::InvalidArguments(
+                            "'resolution' must be in 16..=4096".into(),
+                        ));
+                    }
+                    params.resolution = r as u32;
+                }
+            }
+            match args.get("seed") {
+                None | Some(Value::Null) => {}
+                Some(v) => {
+                    let s = v.as_u64().ok_or_else(|| {
+                        AiError::InvalidArguments("'seed' must be a non-negative integer".into())
+                    })?;
+                    params.seed = (s % u64::from(u32::MAX)) as u32;
+                }
+            }
+            match args.get("dilation_px") {
+                None | Some(Value::Null) => {}
+                Some(v) => {
+                    let d = v.as_u64().ok_or_else(|| {
+                        AiError::InvalidArguments("'dilation_px' must be an integer 0..=16".into())
+                    })?;
+                    if d > 16 {
+                        return Err(AiError::InvalidArguments(
+                            "'dilation_px' must be in 0..=16".into(),
+                        ));
+                    }
+                    params.dilation_px = d as u32;
+                }
+            }
+            params.triplanar = parse_opt_bool_strict("triplanar")?.unwrap_or(false);
+            let gpu_triplanar = parse_opt_bool_strict("gpu_triplanar")?.unwrap_or(false);
+            let triplanar_scale =
+                parse_opt_f32_bounded("triplanar_scale", 0.05, 64.0)?.unwrap_or(1.0);
+            let attach_normal = parse_opt_bool_strict("attach_normal")?.unwrap_or(true);
+
+            let out = tessel_core::generate_pattern_texture(Some(mesh), &params)?;
+            let (w, h) = (out.albedo.width, out.albedo.height);
+            let mut cmds = vec![Command::SetMeshTexture {
+                node_id,
+                texture: Some(out.albedo),
+            }];
+            let mut normal_attached = false;
+            if attach_normal {
+                if let Some(norm_tex) = out.normal_map {
+                    cmds.push(Command::SetMeshNormalMap {
+                        node_id,
+                        normal_map: Some(norm_tex),
+                    });
+                    normal_attached = true;
+                }
+            }
+            if gpu_triplanar {
+                let mut mat = mesh.material;
+                mat.triplanar_mapping = true;
+                mat.triplanar_scale = triplanar_scale;
+                mat.triplanar_sharpness = params.triplanar_sharpness;
+                cmds.push(Command::SetMeshMaterial {
+                    node_id,
+                    material: mat,
+                });
+            }
+            if cmds.len() == 1 {
+                if let Some(c) = cmds.into_iter().next() {
+                    history.execute(scene, c)?;
+                }
+            } else {
+                history.execute(scene, Command::Transaction(cmds))?;
+            }
+
+            Ok(json!({
+                "ok": true,
+                "node_id": node_id.0,
+                "pattern": pattern.as_str(),
+                "width": w,
+                "height": h,
+                "normal_attached": normal_attached,
+                "triplanar": params.triplanar,
+                "gpu_triplanar": gpu_triplanar
             }))
         }
         "mesh_load_texture" => {
@@ -3413,6 +3742,23 @@ pub(super) fn execute(
                 .get(&node_id)
                 .map(|m| m.material)
                 .ok_or_else(|| AiError::InvalidArguments("low-poly mesh not found".into()))?;
+            let applied_preset = match args.get("preset") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let p = tessel_core::PbrMaterialPreset::parse(s).ok_or_else(|| {
+                        AiError::InvalidArguments(format!(
+                            "unknown preset '{s}'; expected stone_weathered|terracotta|dark_iron|organic_matte|water"
+                        ))
+                    })?;
+                    p.apply_to_mesh_material(&mut mat);
+                    Some(p)
+                }
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'preset' must be a string".into(),
+                    ));
+                }
+            };
             match args.get("metallic") {
                 None | Some(Value::Null) => {}
                 Some(v) => {
@@ -3586,6 +3932,25 @@ pub(super) fn execute(
             {
                 mat.dissolve_threshold = v;
             }
+            match args.get("triplanar_mapping") {
+                None | Some(Value::Null) => {}
+                Some(Value::Bool(tm)) => mat.triplanar_mapping = *tm,
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'triplanar_mapping' must be a boolean".into(),
+                    ));
+                }
+            }
+            if let Some(v) =
+                super::scene::read_opt_bounded_f32(args, "triplanar_scale", 0.05, 64.0)?
+            {
+                mat.triplanar_scale = v;
+            }
+            if let Some(v) =
+                super::scene::read_opt_bounded_f32(args, "triplanar_sharpness", 1.0, 16.0)?
+            {
+                mat.triplanar_sharpness = v;
+            }
             history.execute(
                 scene,
                 Command::SetMeshMaterial {
@@ -3596,6 +3961,7 @@ pub(super) fn execute(
             Ok(json!({
                 "ok": true,
                 "node_id": node_id.0,
+                "preset": applied_preset.map(tessel_core::PbrMaterialPreset::as_str),
                 "metallic": mat.metallic,
                 "roughness": mat.roughness,
                 "emissive": mat.emissive,
@@ -3611,7 +3977,10 @@ pub(super) fn execute(
                 "sss_tint": mat.sss_tint,
                 "fresnel_fade_power": mat.fresnel_fade_power,
                 "dissolve_noise_scale": mat.dissolve_noise_scale,
-                "dissolve_threshold": mat.dissolve_threshold
+                "dissolve_threshold": mat.dissolve_threshold,
+                "triplanar_mapping": mat.triplanar_mapping,
+                "triplanar_scale": mat.triplanar_scale,
+                "triplanar_sharpness": mat.triplanar_sharpness
             }))
         }
         "mesh_set_vertex_colors" => {

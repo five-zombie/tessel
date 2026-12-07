@@ -132,7 +132,23 @@ pub(super) fn execute(
         }
         "palette_set_color" => {
             let index = parse_palette_index(args, 0)?;
-            let mut color = if let Some(arr) = args.get("rgb").and_then(Value::as_array) {
+            let preset = match args.get("preset") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let p = tessel_core::PbrMaterialPreset::parse(s).ok_or_else(|| {
+                        AiError::InvalidArguments(format!(
+                            "unknown preset '{s}'; expected stone_weathered|terracotta|dark_iron|organic_matte|water"
+                        ))
+                    })?;
+                    Some(p)
+                }
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'preset' must be a string".into(),
+                    ));
+                }
+            };
+            let parsed_color = if let Some(arr) = args.get("rgb").and_then(Value::as_array) {
                 if arr.len() != 3 {
                     return Err(AiError::InvalidArguments(
                         "'rgb' must have 3 integers [r, g, b]".into(),
@@ -147,7 +163,7 @@ pub(super) fn execute(
                     })
                 };
                 let (r, g, b) = (parse_ch(0)?, parse_ch(1)?, parse_ch(2)?);
-                Rgba8::rgb(r, g, b)
+                Some(Rgba8::rgb(r, g, b))
             } else if let Some(hex_raw) = args.get("hex").and_then(Value::as_str) {
                 let hex = hex_raw.trim().trim_start_matches('#');
                 if hex.len() != 6 && hex.len() != 8 {
@@ -167,22 +183,35 @@ pub(super) fn execute(
                 } else {
                     255
                 };
-                Rgba8::rgba(r, g, b, a)
+                Some(Rgba8::rgba(r, g, b, a))
             } else {
-                return Err(AiError::InvalidArguments(
-                    "provide either 'rgb': [r,g,b] or 'hex': '#RRGGBB'".into(),
-                ));
+                None
             };
-            if let Some(a_val) = args.get("alpha").and_then(Value::as_u64) {
-                color.a = u8::try_from(a_val)
-                    .map_err(|_| AiError::InvalidArguments("'alpha' must be 0..=255".into()))?;
-            }
-            let name = args
+            let custom_name = args
                 .get("name")
                 .and_then(Value::as_str)
-                .map(ToString::to_string)
-                .unwrap_or_else(|| format!("Color {}", index.get()));
-            let mut entry = PaletteEntry::matte(name.clone(), color);
+                .map(ToString::to_string);
+            let mut entry = if let Some(p) = preset {
+                let mut e = p.to_palette_entry(custom_name);
+                if let Some(c) = parsed_color {
+                    e.color = c;
+                }
+                e
+            } else {
+                let c = parsed_color.ok_or_else(|| {
+                    AiError::InvalidArguments(
+                        "provide 'preset', 'rgb': [r,g,b], or 'hex': '#RRGGBB'".into(),
+                    )
+                })?;
+                let fallback_name = custom_name.unwrap_or_else(|| format!("Color {}", index.get()));
+                PaletteEntry::matte(fallback_name, c)
+            };
+            if let Some(a_val) = args.get("alpha").and_then(Value::as_u64) {
+                entry.color.a = u8::try_from(a_val)
+                    .map_err(|_| AiError::InvalidArguments("'alpha' must be 0..=255".into()))?;
+            }
+            let color = entry.color;
+            let name = entry.name.clone();
             if let Some(r) = args.get("roughness").and_then(Value::as_f64) {
                 let rf = r as f32;
                 if rf.is_finite() {
@@ -271,6 +300,22 @@ pub(super) fn execute(
                     index.get()
                 ))
             })?;
+            match args.get("preset") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(s)) => {
+                    let p = tessel_core::PbrMaterialPreset::parse(s).ok_or_else(|| {
+                        AiError::InvalidArguments(format!(
+                            "unknown preset '{s}'; expected stone_weathered|terracotta|dark_iron|organic_matte|water"
+                        ))
+                    })?;
+                    p.apply_to_palette_entry(&mut entry);
+                }
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'preset' must be a string".into(),
+                    ));
+                }
+            }
             if let Some(v) = read_opt_bounded_f32(args, "roughness", 0.05, 1.0)? {
                 entry.roughness = v;
             }
@@ -359,6 +404,33 @@ pub(super) fn execute(
                 "ok": true,
                 "removed_count": before.saturating_sub(after),
                 "remaining_count": after
+            }))
+        }
+        "palette_list_presets" => {
+            let presets: Vec<Value> = tessel_core::PbrMaterialPreset::ALL
+                .iter()
+                .map(|&p| {
+                    let e = p.to_palette_entry(None);
+                    json!({
+                        "preset": p.as_str(),
+                        "label": p.label(),
+                        "hex": format!("#{:02X}{:02X}{:02X}", e.color.r, e.color.g, e.color.b),
+                        "rgba": [e.color.r, e.color.g, e.color.b, e.color.a],
+                        "roughness": e.roughness,
+                        "metallic": e.metallic,
+                        "transmission": e.transmission,
+                        "ior": e.ior,
+                        "wrap_sss_strength": e.wrap_sss_strength,
+                        "sss_tint": e.sss_tint,
+                        "recommended_noise_kind": p.recommended_noise_kind().as_str(),
+                        "recommended_bump_strength": p.recommended_bump_strength(),
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "ok": true,
+                "count": presets.len(),
+                "presets": presets
             }))
         }
         "scene_set_node_tint" => {

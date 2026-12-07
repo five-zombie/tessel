@@ -7018,3 +7018,223 @@ fn mf6_type_file_guard_enforces_medium_and_poly_tier_limits_across_mcp_tools() {
     .unwrap_err();
     assert_eq!(subdiv_mid_3.structured_code(), "GROUP_TYPE_MISMATCH");
 }
+
+#[test]
+fn c3a_smart_material_noise_patterns_triplanar_and_pbr_presets_roundtrip() {
+    let dir = std::env::temp_dir().join("tessel_c3a_mcp_test");
+    let _ = std::fs::create_dir_all(&dir);
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // 1. palette_list_presets exposes all 5 built-in PBR presets (and works under View Renderer lock).
+    let list_res = execute_tool_call(
+        "palette_list_presets",
+        &json!({}),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("palette_list_presets");
+    assert_eq!(list_res["count"], json!(5));
+    let preset_names: Vec<&str> = list_res["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["preset"].as_str())
+        .collect();
+    assert_eq!(
+        preset_names,
+        vec![
+            "stone_weathered",
+            "terracotta",
+            "dark_iron",
+            "organic_matte",
+            "water"
+        ]
+    );
+
+    // 2. palette_set_color & palette_set_material support built-in PBR presets + explicit overrides.
+    let iron_pal = execute_tool_call(
+        "palette_set_color",
+        &json!({ "palette_index": 30, "preset": "dark_iron" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("palette_set_color dark_iron");
+    assert!(iron_pal["metallic"].as_f64().unwrap() >= 0.85);
+    assert!(iron_pal["roughness"].as_f64().unwrap() <= 0.45);
+
+    let water_pal = execute_tool_call(
+        "palette_set_material",
+        &json!({ "palette_index": 30, "preset": "water", "roughness": 0.12 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("palette_set_material water with override");
+    assert!(water_pal["transmission"].as_f64().unwrap() >= 0.8);
+    assert!((water_pal["roughness"].as_f64().unwrap() - 0.12).abs() < 1e-4);
+
+    // Reject unknown preset strictly.
+    assert!(execute_tool_call(
+        "palette_set_color",
+        &json!({ "palette_index": 31, "preset": "unobtanium" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_err());
+
+    // 3. Create target cube & test mesh_fill_smart_material with noise + auto-normal + triplanar + preset.
+    let created = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "WallMaria", "kind": "cube", "size": 2.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("create cube");
+    let wall_id = created["node_id"].as_u64().unwrap();
+
+    let sm_res = execute_tool_call(
+        "mesh_fill_smart_material",
+        &json!({
+            "node_id": wall_id,
+            "preset": "stone_weathered",
+            "noise_kind": "stone_grain",
+            "noise_scale": 6.0,
+            "noise_strength": 0.5,
+            "bump_strength": 1.3,
+            "triplanar": true,
+            "enable_gpu_triplanar": true,
+            "triplanar_scale": 2.0,
+            "resolution": 64,
+            "samples": 8
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("mesh_fill_smart_material with noise & triplanar");
+    assert_eq!(sm_res["ok"], json!(true));
+    assert_eq!(sm_res["normal_attached"], json!(true));
+    assert_eq!(sm_res["ao_attached"], json!(true));
+    assert_eq!(sm_res["noise_kind"], json!("stone_grain"));
+    assert_eq!(sm_res["triplanar"], json!(true));
+    assert_eq!(sm_res["gpu_triplanar"], json!(true));
+    {
+        let m = &scene.lowpoly_meshes[&NodeId(wall_id)];
+        assert!(m.texture.is_some());
+        assert!(m.normal_map.is_some());
+        assert!(m.ao_map.is_some());
+        assert!(m.material.triplanar_mapping);
+        assert!((m.material.triplanar_scale - 2.0).abs() < 1e-4);
+        assert!((m.material.roughness - 0.90).abs() < 1e-4);
+    }
+
+    // Single undo reverts albedo, normal, AO, and material atomically.
+    history.undo(&mut scene).expect("undo smart material");
+    {
+        let m = &scene.lowpoly_meshes[&NodeId(wall_id)];
+        assert!(m.texture.is_none());
+        assert!(m.normal_map.is_none());
+        assert!(m.ao_map.is_none());
+        assert!(!m.material.triplanar_mapping);
+    }
+
+    // 4. Test mesh_fill_pattern across all 4 patterns + GPU triplanar + atomic undo.
+    for pat in ["brick", "shingles", "cobblestone", "stripes"] {
+        let pat_res = execute_tool_call(
+            "mesh_fill_pattern",
+            &json!({
+                "node_id": wall_id,
+                "pattern": pat,
+                "primary_hex": "#B25C3E",
+                "secondary_hex": "#8F4830",
+                "mortar_hex": "#332E2C",
+                "repeat_x": 4.0,
+                "repeat_y": 4.0,
+                "bump_strength": 1.4,
+                "resolution": 64,
+                "gpu_triplanar": true,
+                "triplanar_scale": 1.5
+            }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap_or_else(|e| panic!("mesh_fill_pattern '{pat}' failed: {e}"));
+        assert_eq!(pat_res["ok"], json!(true));
+        assert_eq!(pat_res["pattern"], json!(pat));
+        assert_eq!(pat_res["normal_attached"], json!(true));
+        assert_eq!(pat_res["gpu_triplanar"], json!(true));
+    }
+    assert!(scene.lowpoly_meshes[&NodeId(wall_id)].texture.is_some());
+    assert!(scene.lowpoly_meshes[&NodeId(wall_id)].normal_map.is_some());
+    assert!(
+        scene.lowpoly_meshes[&NodeId(wall_id)]
+            .material
+            .triplanar_mapping
+    );
+
+    // Reject invalid pattern / invalid noise_kind.
+    assert!(execute_tool_call(
+        "mesh_fill_pattern",
+        &json!({ "node_id": wall_id, "pattern": "polka_dots" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_err());
+    assert!(execute_tool_call(
+        "mesh_fill_smart_material",
+        &json!({ "node_id": wall_id, "noise_kind": "lava" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_err());
+
+    // 5. mesh_set_material preset + triplanar params.
+    let mat_res = execute_tool_call(
+        "mesh_set_material",
+        &json!({
+            "node_id": wall_id,
+            "preset": "organic_matte",
+            "triplanar_mapping": true,
+            "triplanar_scale": 3.5,
+            "triplanar_sharpness": 6.0
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("mesh_set_material organic_matte + triplanar");
+    assert_eq!(mat_res["preset"], json!("organic_matte"));
+    assert_eq!(mat_res["triplanar_mapping"], json!(true));
+    assert!((mat_res["wrap_sss_strength"].as_f64().unwrap() - 0.35).abs() < 1e-4);
+    assert!((mat_res["triplanar_scale"].as_f64().unwrap() - 3.5).abs() < 1e-4);
+
+    // 6. View Renderer read-only guard: palette_list_presets allowed, mesh_fill_pattern blocked.
+    scene.view_renderer.active = true;
+    assert!(execute_tool_call(
+        "palette_list_presets",
+        &json!({}),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_ok());
+    let vr_err = execute_tool_call(
+        "mesh_fill_pattern",
+        &json!({ "node_id": wall_id, "pattern": "brick" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(vr_err.structured_code(), "VIEW_RENDERER_READ_ONLY");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

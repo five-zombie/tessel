@@ -62,18 +62,47 @@ fn triplanar_paper_grain(world_pos: vec3<f32>, grain_scale: f32) -> f32 {
 
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
-    // Explicit screen-space UV derivatives computed in uniform control flow for mipmapping & anisotropy (`C2d`).
+    // Explicit screen-space UV & world-space triplanar derivatives computed in uniform control flow (`C2d`, `C3a`).
     let dpdx_pal = dpdx(in.palette_uv);
     let dpdy_pal = dpdy(in.palette_uv);
     let dpdx_surf = dpdx(in.surface_uv);
     let dpdy_surf = dpdy(in.surface_uv);
+    let tri_scale = material.triplanar_params.x;
+    let tri_pos = in.world_pos * max(tri_scale, 0.001);
+    let dpdx_tri_x = dpdx(tri_pos.zy);
+    let dpdy_tri_x = dpdy(tri_pos.zy);
+    let dpdx_tri_y = dpdx(tri_pos.xz);
+    let dpdy_tri_y = dpdy(tri_pos.xz);
+    let dpdx_tri_z = dpdx(tri_pos.xy);
+    let dpdy_tri_z = dpdy(tri_pos.xy);
 
     let is_planar_pass = shadow_map.planar_params.w > 0.5;
     if (is_planar_pass && in.world_pos.y < shadow_map.planar_params.x + 0.005) {
         discard;
     }
 
-    let sampled_rgba = textureSampleGrad(palette_tex, palette_sampler, in.palette_uv, dpdx_pal, dpdy_pal);
+    let raw_n_len = length(in.normal);
+    let raw_n = select(vec3<f32>(0.0, 1.0, 0.0), in.normal / max(raw_n_len, 1e-5), raw_n_len > 1e-5);
+    let flip_winding = (in.det_negative > 0.5) != is_planar_pass;
+    let eff_front = select(front_facing, !front_facing, flip_winding);
+    let geom_n = select(-raw_n, raw_n, eff_front);
+    let tri_w = eval_triplanar_weights(geom_n, material.triplanar_params.y);
+
+    var sampled_rgba: vec4<f32>;
+    if (tri_scale > 0.0 && material.triplanar_params.z > 0.5) {
+        sampled_rgba = sample_triplanar_albedo(
+            tri_pos,
+            tri_w,
+            dpdx_tri_x,
+            dpdy_tri_x,
+            dpdx_tri_y,
+            dpdy_tri_y,
+            dpdx_tri_z,
+            dpdy_tri_z,
+        );
+    } else {
+        sampled_rgba = textureSampleGrad(palette_tex, palette_sampler, in.palette_uv, dpdx_pal, dpdy_pal);
+    }
     let alpha_cutoff = material.pbr.w;
     if (alpha_cutoff > 0.0 && sampled_rgba.a < alpha_cutoff) {
         discard;
@@ -127,31 +156,40 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
     let view_dir = view_vec / max(cam_dist, 1e-4);
 
     let surface_ao = in.ao * textureSampleGrad(ao_tex, surface_sampler, in.surface_uv, dpdx_surf, dpdy_surf).r;
-    let raw_n_len = length(in.normal);
-    let raw_n = select(vec3<f32>(0.0, 1.0, 0.0), in.normal / max(raw_n_len, 1e-5), raw_n_len > 1e-5);
-    let flip_winding = (in.det_negative > 0.5) != is_planar_pass;
-    let eff_front = select(front_facing, !front_facing, flip_winding);
-    let geom_n = select(-raw_n, raw_n, eff_front);
     var shade_n = geom_n;
     var lit: vec3<f32>;
     if (material.emissive.w > 0.5) {
         // KHR_materials_unlit (still flows through fog & LuminanceValueCheck below)
         lit = base_color + emissive_rgb;
     } else {
-        let t_raw = in.tangent.xyz - geom_n * dot(geom_n, in.tangent.xyz);
-        let t_len = length(t_raw);
-        let sampled_n = textureSampleGrad(normal_tex, surface_sampler, in.surface_uv, dpdx_surf, dpdy_surf).xyz * 2.0 - vec3<f32>(1.0);
         var n = geom_n;
-        if (t_len > 1e-5) {
-            let t_dir = t_raw / t_len;
-            let b_raw = cross(geom_n, t_dir);
-            let b_len = length(b_raw);
-            if (b_len > 1e-5) {
-                let b_dir = (b_raw / b_len) * in.tangent.w;
-                let n_raw = t_dir * sampled_n.x + b_dir * sampled_n.y + geom_n * sampled_n.z;
-                let n_len = length(n_raw);
-                if (n_len > 1e-5) {
-                    n = n_raw / n_len;
+        if (tri_scale > 0.0 && material.triplanar_params.w > 0.5) {
+            n = sample_triplanar_normal_whiteout(
+                tri_pos,
+                geom_n,
+                tri_w,
+                dpdx_tri_x,
+                dpdy_tri_x,
+                dpdx_tri_y,
+                dpdy_tri_y,
+                dpdx_tri_z,
+                dpdy_tri_z,
+            );
+        } else {
+            let t_raw = in.tangent.xyz - geom_n * dot(geom_n, in.tangent.xyz);
+            let t_len = length(t_raw);
+            let sampled_n = textureSampleGrad(normal_tex, surface_sampler, in.surface_uv, dpdx_surf, dpdy_surf).xyz * 2.0 - vec3<f32>(1.0);
+            if (t_len > 1e-5) {
+                let t_dir = t_raw / t_len;
+                let b_raw = cross(geom_n, t_dir);
+                let b_len = length(b_raw);
+                if (b_len > 1e-5) {
+                    let b_dir = (b_raw / b_len) * in.tangent.w;
+                    let n_raw = t_dir * sampled_n.x + b_dir * sampled_n.y + geom_n * sampled_n.z;
+                    let n_len = length(n_raw);
+                    if (n_len > 1e-5) {
+                        n = n_raw / n_len;
+                    }
                 }
             }
         }

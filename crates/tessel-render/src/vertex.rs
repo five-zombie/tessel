@@ -463,7 +463,7 @@ pub struct CameraUniform {
     pub light_dir: [f32; 4],
 }
 
-/// Per-mesh PBR, NPR, wrap/SSS, & Fresnel dissolve material uniform (128 bytes) matching `mesh_3d.wgsl` and `glass_3d.wgsl`.
+/// Per-mesh PBR, NPR, wrap/SSS, Fresnel dissolve, & triplanar material uniform (144 bytes) matching `mesh_3d.wgsl` and `glass_3d.wgsl`.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct MaterialUniform {
@@ -483,7 +483,11 @@ pub struct MaterialUniform {
     pub sss_params: [f32; 4],
     /// Fresnel soft-edge & dissolve `[fresnel_fade_power, dissolve_noise_scale, dissolve_threshold, has_c2b_override (1.0/0.0)]` (`C2b`).
     pub dissolve_params: [f32; 4],
+    /// World-space triplanar mapping `[triplanar_scale (0=off, >0=on), triplanar_sharpness, has_custom_albedo (1/0), has_custom_normal (1/0)]` (`C3a`).
+    pub triplanar_params: [f32; 4],
 }
+
+const _: () = assert!(std::mem::size_of::<MaterialUniform>() == 144);
 
 impl Default for MaterialUniform {
     fn default() -> Self {
@@ -496,6 +500,7 @@ impl Default for MaterialUniform {
             node_override: [1.0, 1.0, 1.0, 0.0],
             sss_params: [1.0, 0.35, 0.2, 0.0],
             dissolve_params: [0.0, 6.0, 0.0, 0.0],
+            triplanar_params: [0.0, 4.0, 0.0, 0.0],
         }
     }
 }

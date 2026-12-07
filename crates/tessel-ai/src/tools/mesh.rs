@@ -239,11 +239,12 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_fill_smart_material",
-            "description": "Generate and apply a procedural Smart Material Lite RGBA texture (base color + curvature-driven convex edge wear + AO/concavity cavity dirt) onto a Low-Poly mesh in one atomic undoable command.",
+            "description": "Generate and apply a procedural Smart Material RGBA texture (base color + curvature-driven convex edge wear + AO/concavity cavity dirt + optional procedural noise 'stone_grain'/'plaster'/'wood'/'organic_muscle', auto-normal/bump map, 3D triplanar projection, and built-in PBR preset) onto a Low-Poly mesh in one atomic undoable command.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer" },
+                    "preset": { "type": "string", "enum": ["stone_weathered", "terracotta", "dark_iron", "organic_matte", "water"], "description": "Optional built-in PBR preset seeding base color, material properties, and default noise/bump" },
                     "base_palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
                     "edge_palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
                     "cavity_palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
@@ -252,11 +253,55 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                     "cavity_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
                     "cavity_threshold": { "type": "number", "minimum": 0.05, "maximum": 1.0 },
                     "ao_darken": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-                    "resolution": { "type": "integer", "minimum": 16, "maximum": 1024 },
+                    "noise_kind": { "type": "string", "enum": ["none", "stone_grain", "plaster", "wood", "organic_muscle"], "description": "Procedural micro-surface noise generator (default 'none' unless implied by preset)" },
+                    "noise_scale": { "type": "number", "minimum": 0.25, "maximum": 128.0, "description": "Spatial frequency of procedural noise (default 8.0)" },
+                    "noise_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Procedural noise albedo modulation strength (default 0.35)" },
+                    "bump_strength": { "type": "number", "minimum": 0.0, "maximum": 4.0, "description": "Auto-generated tangent-space normal/bump intensity (0 disables; defaults to 0.65 when noise_kind != none)" },
+                    "triplanar": { "type": "boolean", "description": "Project procedural noise in 3D mesh-local triplanar space to avoid UV stretching (defaults to true when noise_kind != none)" },
+                    "triplanar_sharpness": { "type": "number", "minimum": 1.0, "maximum": 16.0, "description": "Triplanar axis blend sharpness exponent (default 4.0)" },
+                    "enable_gpu_triplanar": { "type": "boolean", "description": "Also enable real-time GPU world-space triplanar mapping on the mesh material (default false)" },
+                    "triplanar_scale": { "type": "number", "minimum": 0.05, "maximum": 64.0, "description": "World-space GPU triplanar tiling scale when enable_gpu_triplanar=true (default 1.0)" },
+                    "roughness_variation": { "type": "number", "minimum": 0.0, "maximum": 0.5, "description": "Micro-surface roughness variation factor (default 0.0)" },
+                    "seed": { "type": "integer", "minimum": 0, "description": "Deterministic procedural variation seed (default 0)" },
+                    "resolution": { "type": "integer", "minimum": 16, "maximum": 4096 },
                     "samples": { "type": "integer", "minimum": 4, "maximum": 64 },
                     "dilation_px": { "type": "integer", "minimum": 0, "maximum": 16 },
-                    "attach_ao": { "type": "boolean" }
+                    "attach_ao": { "type": "boolean" },
+                    "attach_normal": { "type": "boolean", "description": "Attach auto-generated normal/bump map to the mesh (default true when bump_strength > 0)" }
                 }
+            }
+        }),
+        json!({
+            "name": "mesh_fill_pattern",
+            "description": "Generate and apply a procedural tiled pattern texture ('brick', 'shingles', 'cobblestone', or 'stripes') with auto-generated tangent-space normal/bump map and optional 3D triplanar bake or GPU world-space triplanar mapping onto a Low-Poly mesh in one atomic undoable command.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer" },
+                    "pattern": { "type": "string", "enum": ["brick", "shingles", "cobblestone", "stripes"], "description": "Procedural pattern kind" },
+                    "primary_palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "secondary_palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "mortar_palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "primary_hex": { "type": "string", "description": "Optional '#RRGGBB' primary tile color alternative to primary_palette_index" },
+                    "secondary_hex": { "type": "string", "description": "Optional '#RRGGBB' secondary tile color alternative to secondary_palette_index" },
+                    "mortar_hex": { "type": "string", "description": "Optional '#RRGGBB' mortar/seam color alternative to mortar_palette_index" },
+                    "repeat_x": { "type": "number", "minimum": 1.0, "maximum": 64.0, "description": "Horizontal tile repeats (default 6.0)" },
+                    "repeat_y": { "type": "number", "minimum": 1.0, "maximum": 64.0, "description": "Vertical tile repeats (default 6.0)" },
+                    "mortar_width": { "type": "number", "minimum": 0.0, "maximum": 0.45, "description": "Mortar/grout width fraction (default 0.08)" },
+                    "color_variation": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Per-tile deterministic color variation (default 0.25)" },
+                    "grain_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Surface micro-grain intensity inside tiles (default 0.15)" },
+                    "bump_strength": { "type": "number", "minimum": 0.0, "maximum": 4.0, "description": "Auto-generated normal/bump intensity (0 disables, default 1.2)" },
+                    "resolution": { "type": "integer", "minimum": 16, "maximum": 4096, "description": "Texture resolution in pixels (default 256)" },
+                    "seed": { "type": "integer", "minimum": 0, "description": "Deterministic variation seed (default 0)" },
+                    "angle_deg": { "type": "number", "minimum": -360.0, "maximum": 360.0, "description": "Pattern rotation angle in degrees (default 0.0)" },
+                    "triplanar": { "type": "boolean", "description": "Bake pattern in 3D mesh-local triplanar space across UV islands (default false)" },
+                    "gpu_triplanar": { "type": "boolean", "description": "Enable GPU world-space triplanar mapping on the mesh material so the seamless tile repeats without UV stretching (default false)" },
+                    "triplanar_scale": { "type": "number", "minimum": 0.05, "maximum": 64.0, "description": "GPU triplanar tiling scale when gpu_triplanar=true (default 1.0)" },
+                    "triplanar_sharpness": { "type": "number", "minimum": 1.0, "maximum": 16.0, "description": "Triplanar axis blend sharpness exponent (default 4.0)" },
+                    "dilation_px": { "type": "integer", "minimum": 0, "maximum": 16, "description": "UV island border dilation when triplanar=true (default 4)" },
+                    "attach_normal": { "type": "boolean", "description": "Attach auto-generated normal map to mesh (default true when bump_strength > 0)" }
+                },
+                "required": ["pattern"]
             }
         }),
         json!({
@@ -764,11 +809,12 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_set_material",
-            "description": "Set PBR & optical material properties (metallic 0..1, roughness 0.05..1, emissive [r,g,b] 0..1, emissive_intensity 0..20, transmission 0..1, ior 1..2.5, double_sided, cast_shadow, receive_shadow) on a Low-Poly mesh.",
+            "description": "Set PBR & optical material properties (optional built-in preset, metallic 0..1, roughness 0.05..1, emissive [r,g,b] 0..1, emissive_intensity 0..20, transmission 0..1, ior 1..2.5, double_sided, cast_shadow, receive_shadow, wrap/SSS, Fresnel/dissolve, and world-space triplanar mapping) on a Low-Poly mesh.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer" },
+                    "preset": { "type": "string", "enum": ["stone_weathered", "terracotta", "dark_iron", "organic_matte", "water"], "description": "Optional built-in PBR material preset applied before explicit field overrides" },
                     "metallic": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
                     "roughness": { "type": "number", "minimum": 0.05, "maximum": 1.0 },
                     "emissive": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
@@ -785,7 +831,10 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                     "sss_tint": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3, "description": "Warm subsurface tint RGB [r,g,b] in 0.0..=1.0" },
                     "fresnel_fade_power": { "type": "number", "minimum": 0.0, "maximum": 8.0, "description": "Fresnel soft-edge alpha falloff power (0.0 = disabled, 0.0..=8.0)" },
                     "dissolve_noise_scale": { "type": "number", "minimum": 0.5, "maximum": 64.0, "description": "3D procedural dissolve noise scale (0.5..=64.0, default 6.0)" },
-                    "dissolve_threshold": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Procedural noise dissolve clip threshold (0.0..=1.0)" }
+                    "dissolve_threshold": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Procedural noise dissolve clip threshold (0.0..=1.0)" },
+                    "triplanar_mapping": { "type": "boolean", "description": "Enable GPU world-space triplanar texture & normal projection on custom-textured meshes (default false)" },
+                    "triplanar_scale": { "type": "number", "minimum": 0.05, "maximum": 64.0, "description": "World-space triplanar tiling frequency in cycles/meter (0.05..=64.0, default 1.0)" },
+                    "triplanar_sharpness": { "type": "number", "minimum": 1.0, "maximum": 16.0, "description": "Triplanar axis blend sharpness exponent (1.0..=16.0, default 4.0)" }
                 }
             }
         }),

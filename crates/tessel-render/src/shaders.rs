@@ -409,7 +409,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<crate::vertex::GpuModelMatrix>(), 64);
         assert_eq!(std::mem::size_of::<crate::vertex::InstanceRaw>(), 84);
         assert_eq!(std::mem::size_of::<crate::vertex::ClayUniform>(), 80);
-        assert_eq!(std::mem::size_of::<crate::vertex::MaterialUniform>(), 128);
+        assert_eq!(std::mem::size_of::<crate::vertex::MaterialUniform>(), 144);
         assert_eq!(std::mem::size_of::<crate::vertex::StudioVertex3D>(), 44);
         assert_eq!(std::mem::size_of::<crate::vertex::StructuralVertex>(), 24);
         assert_eq!(

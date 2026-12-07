@@ -90,6 +90,9 @@ pub(crate) fn hash_mesh_material_state(m: &MeshMaterial) -> u64 {
     h = fnv1a_f32(h, m.fresnel_fade_power);
     h = fnv1a_f32(h, m.dissolve_noise_scale);
     h = fnv1a_f32(h, m.dissolve_threshold);
+    h = fnv1a_byte(h, u8::from(m.triplanar_mapping));
+    h = fnv1a_f32(h, m.triplanar_scale);
+    h = fnv1a_f32(h, m.triplanar_sharpness);
     h
 }
 
