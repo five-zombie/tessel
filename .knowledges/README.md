@@ -43,7 +43,7 @@
     - `post-v5-9-smart-materials-gradient-and-palette-utils-plan.md` (`C3a–C3b: DONE`, commit `123a419`)
     - `post-v5-9-procedural-modeling-array-scatter-sweep-plan.md` (`D1a–D1b: DONE`, commit `ca13c6c` for `D1b`)
     - `post-v5-9-mesh-topology-modifiers-and-spatial-edit-plan.md` (`D1c–D1d: DONE`, commit `ca13c6c`)
-    - `post-v5-9-csg-sculpt-remesh-and-billboards-plan.md` (`D2a: DONE`, commit `2baab01`; `D2b: PENDING`)
+    - `post-v5-9-csg-sculpt-remesh-and-billboards-plan.md` (`D2a–D2b: DONE`, commit `b49a4a6`)
     - `post-v5-9-auto-unwrap-gi-bake-and-polyguard-plan.md` (`D2c–D2d: PENDING`)
     - `post-v5-9-glb-handoff-lods-atlas-and-prefabs-plan.md` (`D3a: DONE; D3b: PENDING`)
 - **`futures/`** — Milestone pasca-v1.0 (`v1.1`–`v5.9` selesai).
