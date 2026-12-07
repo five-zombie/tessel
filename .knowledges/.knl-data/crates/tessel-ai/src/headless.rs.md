@@ -32,43 +32,45 @@
 - `render_screenshot_mcp_content_with_store` (function, line 712) calls 1 linked, 0 skipped
 - `render_screenshot_mcp_content_with_options` (function, line 734) calls 1 linked, 0 skipped
 - `render_screenshot_mcp_content_with_owner` (function, line 758) calls 5 linked, 11 skipped (local-receiver 10, external-callee 1)
-- `render_screenshot_mcp_content_cancellable_with_locked_store` (function, line 832) calls 6 linked, 14 skipped (local-receiver 12, external-callee 2)
-- `GridViewSpec` (struct, line 912)
-- `ScreenshotGridArgs` (struct, line 917)
-- `auto_frame_base_camera` (function, line 930) calls 1 linked, 22 skipped (local-receiver 21, external-callee 1)
-- `parse_screenshot_grid_args` (function, line 962) calls 13 linked, 32 skipped (local-receiver 28, external-callee 4)
-- `render_screenshot_grid_mcp_content` (function, line 1043) calls 1 linked, 0 skipped
-- `render_screenshot_grid_mcp_content_cancellable` (function, line 1070) calls 1 linked, 0 skipped
-- `render_screenshot_grid_mcp_content_cancellable_for_owner` (function, line 1100) calls 6 linked, 25 skipped (local-receiver 20, external-callee 5)
-- `render_screenshot_grid_mcp_content_cancellable_with_locked_store` (function, line 1206) calls 8 linked, 31 skipped (local-receiver 24, external-callee 7)
-- `sanitize_bookmark_stem` (function, line 1325) calls 0 linked, 12 skipped (local-receiver 12)
-- `RenderBookmarkItem` (struct, line 1343)
-- `RenderBookmarksArgs` (struct, line 1350)
-- `parse_render_bookmarks_args` (function, line 1368) calls 1 linked, 0 skipped
-- `parse_render_bookmarks_args_in_sandbox` (function, line 1378) calls 17 linked, 58 skipped (local-receiver 45, external-callee 13)
-- `render_bookmarks_mcp_content` (function, line 1522) calls 1 linked, 0 skipped
-- `render_bookmarks_mcp_content_cancellable` (function, line 1549) calls 1 linked, 0 skipped
-- `render_bookmarks_mcp_content_cancellable_in_sandbox` (function, line 1579) calls 5 linked, 36 skipped (local-receiver 28, external-callee 8)
-- `TurntableArgs` (struct, line 1697)
-- `parse_turntable_args` (function, line 1715) calls 1 linked, 0 skipped
-- `parse_turntable_args_in_sandbox` (function, line 1724) calls 9 linked, 29 skipped (local-receiver 22, external-callee 7)
-- `render_turntable_gif_with_renderer` (function, line 1786) calls 1 linked, 0 skipped
-- `render_turntable_gif_with_progress` (function, line 1797) calls 1 linked, 0 skipped
-- `render_turntable_gif_with_progress_cancellable` (function, line 1821) calls 2 linked, 60 skipped (local-receiver 47, external-callee 13)
-- `HeadlessRenderer.render_turntable_gif` (method, line 1976) calls 1 linked, 0 skipped
-- `HeadlessRenderer.render_screenshot_content` (method, line 1992) calls 1 linked, 0 skipped
-- `HeadlessRenderer.render_screenshot_content_for_owner` (method, line 2002) calls 1 linked, 0 skipped
-- `HeadlessRenderer.render_screenshot_grid_content` (method, line 2022) calls 1 linked, 0 skipped
-- `HeadlessRenderer.render_screenshot_grid_content_for_owner` (method, line 2032) calls 1 linked, 0 skipped
-- `HeadlessRenderer.render_bookmarks_content` (method, line 2053) calls 1 linked, 0 skipped
-- `HeadlessRenderer.render_bookmarks_content_in_sandbox` (method, line 2063) calls 1 linked, 0 skipped
-- `HeadlessRenderer` (struct, line 2087)
-- `HeadlessRenderer.new` (method, line 2094) calls 1 linked, 21 skipped (local-receiver 17, external-callee 4)
-- `HeadlessRenderer.render_png` (method, line 2134) calls 1 linked, 13 skipped (local-receiver 10, external-callee 3)
-- `apply_camera_overrides` (function, line 2171) calls 7 linked, 49 skipped (local-receiver 31, external-callee 18)
-- `screenshot_camera` (function, line 2252) calls 2 linked, 2 skipped (local-receiver 2)
-- `screenshot_camera_defaults_frame_small_subjects` (function, line 2264) calls 1 linked, 1 skipped (local-receiver 1)
-- `screenshot_camera_honors_and_clamps_args` (function, line 2271) calls 3 linked, 3 skipped (local-receiver 3)
-- `screenshot_camera_rejects_bad_input` (function, line 2303) calls 1 linked, 1 skipped (local-receiver 1)
-- `parse_turntable_args_clamps_and_blocks_traversal` (function, line 2320) calls 1 linked, 2 skipped (local-receiver 2)
-- `live_framebuffer_preserves_aspect_and_grid_honors_telephoto_and_bookmarks_prevalidate` (function, line 2345) calls 8 linked, 14 skipped (local-receiver 14)
+- `render_screenshot_mcp_content_cancellable_with_locked_store` (function, line 832) calls 1 linked, 0 skipped
+- `render_screenshot_mcp_content_with_progress_cancellable_with_locked_store` (function, line 860) calls 6 linked, 18 skipped (local-receiver 12, external-callee 6)
+- `GridViewSpec` (struct, line 956)
+- `ScreenshotGridArgs` (struct, line 961)
+- `auto_frame_base_camera` (function, line 974) calls 1 linked, 22 skipped (local-receiver 21, external-callee 1)
+- `parse_screenshot_grid_args` (function, line 1006) calls 13 linked, 32 skipped (local-receiver 28, external-callee 4)
+- `render_screenshot_grid_mcp_content` (function, line 1087) calls 1 linked, 0 skipped
+- `render_screenshot_grid_mcp_content_cancellable` (function, line 1114) calls 1 linked, 0 skipped
+- `render_screenshot_grid_mcp_content_cancellable_for_owner` (function, line 1144) calls 6 linked, 25 skipped (local-receiver 20, external-callee 5)
+- `render_screenshot_grid_mcp_content_cancellable_with_locked_store` (function, line 1250) calls 8 linked, 31 skipped (local-receiver 24, external-callee 7)
+- `sanitize_bookmark_stem` (function, line 1369) calls 0 linked, 12 skipped (local-receiver 12)
+- `RenderBookmarkItem` (struct, line 1387)
+- `RenderBookmarksArgs` (struct, line 1394)
+- `parse_render_bookmarks_args` (function, line 1412) calls 1 linked, 0 skipped
+- `parse_render_bookmarks_args_in_sandbox` (function, line 1422) calls 17 linked, 58 skipped (local-receiver 45, external-callee 13)
+- `render_bookmarks_mcp_content` (function, line 1566) calls 1 linked, 0 skipped
+- `render_bookmarks_mcp_content_cancellable` (function, line 1593) calls 1 linked, 0 skipped
+- `render_bookmarks_mcp_content_cancellable_in_sandbox` (function, line 1623) calls 5 linked, 36 skipped (local-receiver 28, external-callee 8)
+- `TurntableArgs` (struct, line 1741)
+- `parse_turntable_args` (function, line 1759) calls 1 linked, 0 skipped
+- `parse_turntable_args_in_sandbox` (function, line 1768) calls 9 linked, 29 skipped (local-receiver 22, external-callee 7)
+- `render_turntable_gif_with_renderer` (function, line 1830) calls 1 linked, 0 skipped
+- `render_turntable_gif_with_progress` (function, line 1841) calls 1 linked, 0 skipped
+- `render_turntable_gif_with_progress_cancellable` (function, line 1865) calls 2 linked, 60 skipped (local-receiver 47, external-callee 13)
+- `HeadlessRenderer.render_turntable_gif` (method, line 2020) calls 1 linked, 0 skipped
+- `HeadlessRenderer.render_screenshot_content` (method, line 2036) calls 1 linked, 0 skipped
+- `HeadlessRenderer.render_screenshot_content_for_owner` (method, line 2046) calls 1 linked, 0 skipped
+- `HeadlessRenderer.render_screenshot_grid_content` (method, line 2066) calls 1 linked, 0 skipped
+- `HeadlessRenderer.render_screenshot_grid_content_for_owner` (method, line 2076) calls 1 linked, 0 skipped
+- `HeadlessRenderer.render_bookmarks_content` (method, line 2097) calls 1 linked, 0 skipped
+- `HeadlessRenderer.render_bookmarks_content_in_sandbox` (method, line 2107) calls 1 linked, 0 skipped
+- `HeadlessRenderer` (struct, line 2131)
+- `HeadlessRenderer.new` (method, line 2138) calls 1 linked, 21 skipped (local-receiver 17, external-callee 4)
+- `HeadlessRenderer.render_png` (method, line 2178) calls 1 linked, 13 skipped (local-receiver 10, external-callee 3)
+- `apply_camera_overrides` (function, line 2215) calls 7 linked, 49 skipped (local-receiver 31, external-callee 18)
+- `screenshot_camera` (function, line 2296) calls 2 linked, 2 skipped (local-receiver 2)
+- `screenshot_camera_defaults_frame_small_subjects` (function, line 2308) calls 1 linked, 1 skipped (local-receiver 1)
+- `screenshot_camera_honors_and_clamps_args` (function, line 2315) calls 3 linked, 3 skipped (local-receiver 3)
+- `screenshot_camera_rejects_bad_input` (function, line 2347) calls 1 linked, 1 skipped (local-receiver 1)
+- `parse_turntable_args_clamps_and_blocks_traversal` (function, line 2364) calls 1 linked, 2 skipped (local-receiver 2)
+- `live_framebuffer_preserves_aspect_and_grid_honors_telephoto_and_bookmarks_prevalidate` (function, line 2389) calls 8 linked, 14 skipped (local-receiver 14)
+- `b3b_screenshot_format_quality_scale_draft_and_chunked_roundtrip` (function, line 2455) calls 5 linked, 22 skipped (local-receiver 21, external-callee 1)

@@ -35,20 +35,20 @@ Mencegah klien MCP cloud mengalami *loading forever* atau terputus di belakang b
 ## 3. Rincian Eksekusi
 
 ### Fase B3a — Timeout Terstruktur & SSE Keepalive (`DONE`)
-1. Turunkan hard timeout Live HTTP MCP di bawah batas ~100s Cloudflare (`< 75s` untuk render/export berat, `10–12s` untuk operasi standar).
-2. Kembalikan JSON-RPC error terstruktur dengan kode `TIMEOUT` dan field `hint` (mis. saran `draft_mode: true` atau `render_scale: 0.5`).
-3. Kirim SSE keepalive / `notifications/progress` selama render/export jangka panjang berlangsung.
+1. **Cloudflare-safe HTTP hard timeouts** (`crates/tessel-ai/src/mcp/http.rs`): `HEAVY_MCP_TIMEOUT = 70s` (`< 75s`, mencakup tool render/export/batch/studio/bundle berat: `viewport_screenshot`, `viewport_screenshot_grid`, `viewport_render_bookmarks`, `viewport_render_turntable_gif`, `project_export`, `project_open`, `project_save`, `project_import_module`, `project_convert_legacy`, `scene_batch`, `tessel_change`, `mesh_bake_maps`, `mesh_bake_vat`, `mesh_fill_smart_material`, serta `resources/read` `tessel://viewport/preview`) dan `STANDARD_MCP_TIMEOUT = 12s` untuk operasi standar.
+2. **Unified JSON-RPC `-32001` `TIMEOUT` error + actionable `hint`**: diseragamkan di jalur HTTP timeout (`build_timeout_jsonrpc_error`), render-worker queue/readback timeout (`crates/tessel-app/src/mcp_render_worker.rs`, `crates/tessel-app/src/app.rs`), dan stdio MCP (`crates/tessel-ai/src/mcp/mod.rs`), lengkap dengan `data.code = "TIMEOUT"` serta field `data.hint` yang spesifik per tool.
+3. **SSE keepalive (`3s`) & `notifications/progress`**: `DEFAULT_SSE_KEEPALIVE_INTERVAL = 3s` saat menunggu eksekusi panjang, disertai pengiriman MCP `notifications/progress` pada `viewport_screenshot`, `viewport_screenshot_grid`, `viewport_render_bookmarks`, dan `viewport_render_turntable_gif`.
 
 ### Fase B3b — Kompresi & Chunked Transfer Screenshot (`DONE`)
-1. Tambah parameter opsional pada `viewport_screenshot`: `format` (`"png" | "jpeg" | "webp"`), `quality` (`1..=100`), `render_scale`, dan `draft_mode`.
-2. Tambah mekanisme chunked transfer (`viewport_screenshot_read_chunk` berdasarkan `job_id`, `chunk_index`, `total_chunks`) untuk payload gambar besar.
+1. **Opsi kompresi & skala pada `viewport_screenshot`** (`crates/tessel-ai/src/tools/project.rs`, `crates/tessel-ai/src/headless.rs`, `crates/tessel-render`): parameter opsional `format` (`"png"` / `"jpeg"` / `"webp"`), `quality` (`1..=100`), `render_scale` (`0.25..=1.0`), dan `draft_mode`.
+2. **Workspace-isolated TTL chunked transfer**: `viewport_screenshot_read_chunk` via `ScreenshotChunkStore` (`crates/tessel-ai/src/chunk_store.rs`, `crates/tessel-app/src/tabs.rs`, `crates/tessel-app/src/mcp_render_worker.rs`) dengan isolasi per `workspace_id`, TTL `300s`, batas kapasitas job/memori (`MAX_CHUNK_JOBS = 16`, `MAX_CHUNK_JOBS_PER_OWNER = 4`, `MAX_CHUNK_PAYLOAD_BYTES = 8 MiB`, `MAX_TOTAL_CHUNK_STORE_BYTES = 32 MiB`), serta transfer bertahap berdasarkan `job_id`, `chunk_index`, dan `total_chunks`.
 
 ---
 
 ## 4. Verification Gates
 
-1. `cargo fmt --check`
-2. `cargo clippy --workspace --all-targets -- -D warnings`
-3. `cargo test --workspace`
-4. `cargo tree -p tessel-core`
-5. `knl-view sources sync`
+1. `cargo fmt --check`: **PASS**
+2. `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings)
+3. `cargo test --workspace`: **PASS** (**562/562 passed**)
+4. `cargo tree -p tessel-core --depth 1`: **PASS** (`glam`, `serde`, `thiserror` only)
+5. `knl-view sources sync`: **PASS** (`74951 files, 3401 symbols, 8689 edges`)
