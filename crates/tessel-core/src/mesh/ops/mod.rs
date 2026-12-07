@@ -1,4 +1,5 @@
 mod array;
+mod billboard;
 mod bridge;
 mod csg;
 mod displace;
@@ -8,11 +9,13 @@ mod primitives;
 mod spatial_select;
 mod symmetry;
 mod topology;
+mod voxel_remesh;
 
 #[cfg(test)]
 mod tests;
 
 pub use array::*;
+pub use billboard::*;
 pub use bridge::*;
 pub use csg::*;
 pub use displace::*;
@@ -22,6 +25,7 @@ pub use primitives::*;
 pub use spatial_select::*;
 pub use symmetry::*;
 pub use topology::*;
+pub use voxel_remesh::*;
 
 /// Computes area-weighted smooth per-vertex normals across all faces of `mesh`,
 /// fanning every polygon `1..(len - 1)` so quads and n-gons with non-planar or

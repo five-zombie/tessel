@@ -2,15 +2,17 @@ use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 use tessel_core::{
-    expand_faces_mirror_x, validate_mesh_topology, Command, CsgOperation, HistoryStack,
-    LowPolyMesh, MeshBridgeMode, MeshBridgeParams, NodeId, SceneState,
-    MAX_BRIDGE_REMESH_RESOLUTION, MAX_BRIDGE_SEGMENTS, MAX_BRIDGE_SMOOTH_ITERATIONS,
+    expand_faces_mirror_x, validate_mesh_topology, AlphaMode, BillboardParams, BillboardStyle,
+    BillboardTexturePreset, Command, CsgOperation, HistoryStack, LowPolyMesh, MeshBridgeMode,
+    MeshBridgeParams, NodeId, PaletteIndex, PrimitiveAnchor, SceneState, Transform,
+    DEFAULT_BILLBOARD_TEX_SIZE, MAX_BILLBOARD_TEX_SIZE, MAX_BRIDGE_REMESH_RESOLUTION,
+    MAX_BRIDGE_SEGMENTS, MAX_BRIDGE_SMOOTH_ITERATIONS, MIN_BILLBOARD_TEX_SIZE,
     MIN_BRIDGE_REMESH_RESOLUTION,
 };
 
 use super::helpers::{
     parse_opt_bool_default, parse_opt_bool_opt, parse_opt_f32_finite, parse_opt_palette_index,
-    parse_opt_str, parse_opt_u32, parse_opt_usize, resolve_optional_single_node_id,
+    parse_opt_str, parse_opt_u32, parse_opt_usize, parse_opt_vec3, resolve_optional_single_node_id,
     resolve_single_node_id,
 };
 use crate::error::AiError;
@@ -432,5 +434,186 @@ pub(super) fn execute_inset_face(
         "inset_count": ids_out.len(),
         "mirror_x": mirror_x,
         "total_faces": face_count
+    }))
+}
+
+pub(super) fn execute_create_billboard(
+    args: &Value,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+) -> Result<Value, AiError> {
+    let name = parse_opt_str(args, "name")?
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Billboard")
+        .to_string();
+
+    let width = parse_opt_f32_finite(args, "width", 1.0)?;
+    if !(0.01..=100.0).contains(&width) {
+        return Err(AiError::InvalidArguments(
+            "'width' must be a finite number in 0.01..=100.0".into(),
+        ));
+    }
+    let height = parse_opt_f32_finite(args, "height", 1.0)?;
+    if !(0.01..=100.0).contains(&height) {
+        return Err(AiError::InvalidArguments(
+            "'height' must be a finite number in 0.01..=100.0".into(),
+        ));
+    }
+    let style = match parse_opt_str(args, "style")? {
+        None => BillboardStyle::Crossed,
+        Some(raw) => BillboardStyle::parse(raw).ok_or_else(|| {
+            AiError::InvalidArguments(format!(
+                "unsupported 'style' '{raw}'; expected 'crossed', 'camera_cylindrical', or 'camera_spherical'"
+            ))
+        })?,
+    };
+    let planes = parse_opt_u32(args, "planes", 2)?;
+    if !(2..=4).contains(&planes) {
+        return Err(AiError::InvalidArguments(
+            "'planes' must be an integer in 2..=4".into(),
+        ));
+    }
+    let default_anchor = match style {
+        BillboardStyle::CameraSpherical => PrimitiveAnchor::Center,
+        BillboardStyle::Crossed | BillboardStyle::CameraCylindrical => PrimitiveAnchor::Bottom,
+    };
+    let anchor = match parse_opt_str(args, "anchor")? {
+        None => default_anchor,
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "bottom" => PrimitiveAnchor::Bottom,
+            "center" => PrimitiveAnchor::Center,
+            "top" => PrimitiveAnchor::Top,
+            other => {
+                return Err(AiError::InvalidArguments(format!(
+                    "unsupported 'anchor' '{other}'; expected 'bottom', 'center', or 'top'"
+                )))
+            }
+        },
+    };
+    let material = parse_opt_palette_index(args, Some(2))?.unwrap_or(PaletteIndex::DEFAULT_ACTIVE);
+    let secondary_color = match args.get("secondary_palette_index").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => {
+            let raw = v.as_u64().ok_or_else(|| {
+                AiError::InvalidArguments("'secondary_palette_index' must be an integer".into())
+            })?;
+            if !(1..=255).contains(&raw) {
+                return Err(AiError::InvalidArguments(
+                    "'secondary_palette_index' must be in 1..=255".into(),
+                ));
+            }
+            let idx = PaletteIndex::new(raw as u8)
+                .map_err(|_| AiError::InvalidArguments("invalid secondary_palette_index".into()))?;
+            let col = scene.palette.get(idx).map(|e| e.color).ok_or_else(|| {
+                AiError::InvalidArguments("secondary_palette_index not defined in palette".into())
+            })?;
+            Some(col)
+        }
+    };
+    let preset = match parse_opt_str(args, "preset")? {
+        None => BillboardTexturePreset::SoftPuff,
+        Some(raw) => BillboardTexturePreset::parse(raw).ok_or_else(|| {
+            AiError::InvalidArguments(format!(
+                "unsupported 'preset' '{raw}'; expected 'soft_puff', 'foliage', 'flame', 'radial_glow', or 'solid'"
+            ))
+        })?,
+    };
+    let texture_size = parse_opt_u32(args, "texture_size", DEFAULT_BILLBOARD_TEX_SIZE)?;
+    if !(MIN_BILLBOARD_TEX_SIZE..=MAX_BILLBOARD_TEX_SIZE).contains(&texture_size) {
+        return Err(AiError::InvalidArguments(format!(
+            "'texture_size' must be in {MIN_BILLBOARD_TEX_SIZE}..={MAX_BILLBOARD_TEX_SIZE}"
+        )));
+    }
+    let alpha_cutoff = parse_opt_f32_finite(args, "alpha_cutoff", 0.45)?;
+    if !(0.0..=1.0).contains(&alpha_cutoff) {
+        return Err(AiError::InvalidArguments(
+            "'alpha_cutoff' must be in 0.0..=1.0".into(),
+        ));
+    }
+    let alpha_mode = match parse_opt_str(args, "alpha_mode")? {
+        None => None,
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "opaque" => Some(AlphaMode::Opaque),
+            "mask" => Some(AlphaMode::Mask {
+                cutoff: alpha_cutoff,
+            }),
+            "blend" => Some(AlphaMode::Blend),
+            other => {
+                return Err(AiError::InvalidArguments(format!(
+                    "unsupported 'alpha_mode' '{other}'; expected 'opaque', 'mask', or 'blend'"
+                )))
+            }
+        },
+    };
+    let opacity = parse_opt_f32_finite(args, "opacity", 1.0)?;
+    if !(0.01..=1.0).contains(&opacity) {
+        return Err(AiError::InvalidArguments(
+            "'opacity' must be in 0.01..=1.0".into(),
+        ));
+    }
+    let unlit = parse_opt_bool_opt(args, "unlit")?;
+    let cast_shadow = parse_opt_bool_opt(args, "cast_shadow")?;
+    let seed = parse_opt_u32(args, "seed", 0)?;
+    let position = parse_opt_vec3(args, "position")?.unwrap_or(glam::Vec3::ZERO);
+
+    let params = BillboardParams {
+        width,
+        height,
+        style,
+        planes,
+        anchor,
+        material,
+        secondary_color,
+        preset,
+        texture_size,
+        alpha_mode,
+        opacity,
+        unlit,
+        cast_shadow,
+        seed,
+    };
+    let transform = Transform {
+        translation: position,
+        ..Transform::default()
+    };
+
+    history.execute(
+        scene,
+        Command::CreateBillboardMesh {
+            name: name.clone(),
+            params,
+            transform,
+        },
+    )?;
+
+    let node_id = scene
+        .selected_node
+        .ok_or_else(|| AiError::InvalidArguments("billboard node was not created".into()))?;
+    let (verts, faces, billboard_mode, has_texture) = scene
+        .lowpoly_meshes
+        .get(&node_id)
+        .map(|m| {
+            (
+                m.vertices.len(),
+                m.faces.len(),
+                m.material.billboard_mode.as_str(),
+                m.texture.is_some(),
+            )
+        })
+        .unwrap_or((0, 0, "none", false));
+
+    Ok(json!({
+        "ok": true,
+        "node_id": node_id.0,
+        "name": name,
+        "style": style.as_str(),
+        "billboard_mode": billboard_mode,
+        "preset": preset.as_str(),
+        "width": width,
+        "height": height,
+        "vertices": verts,
+        "faces": faces,
+        "has_texture": has_texture
     }))
 }

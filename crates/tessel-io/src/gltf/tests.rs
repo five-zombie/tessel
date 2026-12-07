@@ -22,6 +22,9 @@ fn glb_export_embeds_painted_mesh_rgba_texture() {
         uv: [0.5, 0.75],
         radius_px: 12.0,
         color: Rgba8::rgb(255, 255, 255),
+        falloff: tessel_core::SculptFalloff::Constant,
+        hardness: 1.0,
+        opacity: 1.0,
     }
     .apply(&mut scene)
     .unwrap();
@@ -1817,5 +1820,45 @@ fn c2b_glb_export_writes_safe_alpha_fallback_and_roundtrips_wrap_sss_and_dissolv
                 && (p.mesh.material.dissolve_noise_scale - 14.0).abs() < 1e-3
         }),
         "GLB roundtrip must preserve C2b extras into MeshMaterial"
+    );
+}
+
+#[test]
+fn d2b_billboard_glb_export_and_roundtrip_preserves_alpha_and_mode() {
+    let mut scene = SceneState::new();
+    let mut history = tessel_core::HistoryStack::new();
+    scene.active_mode = tessel_core::AppMode::LowPoly;
+    history
+        .execute(
+            &mut scene,
+            Command::CreateBillboardMesh {
+                name: "SteamBillboard".into(),
+                params: tessel_core::BillboardParams {
+                    width: 2.0,
+                    height: 2.0,
+                    style: tessel_core::BillboardStyle::CameraSpherical,
+                    anchor: tessel_core::PrimitiveAnchor::Center,
+                    material: PaletteIndex::new(2).unwrap(),
+                    preset: tessel_core::BillboardTexturePreset::SoftPuff,
+                    texture_size: 32,
+                    ..tessel_core::BillboardParams::default()
+                },
+                transform: tessel_core::Transform::default(),
+            },
+        )
+        .unwrap();
+
+    let (glb, _) =
+        export_glb_bytes(&scene, ExportPreset::Godot4).expect("D2b billboard GLB export");
+    let imported = crate::mesh_io::import_glb_module_bytes(&glb, PaletteIndex::new(1).unwrap())
+        .expect("import billboard GLB");
+    assert!(
+        imported.parts.iter().any(|p| {
+            p.mesh.material.billboard_mode == tessel_core::BillboardMode::Spherical
+                && p.mesh.material.double_sided
+                && p.mesh.material.alpha_mode == tessel_core::AlphaMode::Blend
+                && p.mesh.texture.is_some()
+        }),
+        "GLB roundtrip must preserve billboard_mode, double_sided, alpha_mode, and alpha texture"
     );
 }

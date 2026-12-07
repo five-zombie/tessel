@@ -100,12 +100,18 @@ pub(super) fn voxel_tools() -> Vec<Value> {
         }),
         json!({
             "name": "voxel_convert_to_lowpoly",
-            "description": "Convert a voxel volume into an optimized welded low-poly mesh.",
+            "description": "Convert a voxel volume into a Low-Poly/Mid-Poly mesh via blocky 'greedy' meshing (default) or organic smooth remeshing ('dual_contouring' Surface Nets or 'laplacian' manifold quad smoothing with optional volume-preserving Taubin smoothing) (Phase D2b).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer" },
-                    "name": { "type": "string" }
+                    "name": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["greedy", "dual_contouring", "laplacian"], "description": "Conversion strategy: 'greedy' (default blocky), 'dual_contouring' (organic Surface Nets isosurface), or 'laplacian' (manifold per-voxel smooth)" },
+                    "smooth_iterations": { "type": "integer", "minimum": 0, "maximum": 32, "description": "Taubin/Laplacian smoothing iterations (defaults: 0 greedy, 2 dual_contouring, 3 laplacian)" },
+                    "smooth_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Smoothing step strength lambda (0.0..=1.0, default 0.5)" },
+                    "preserve_volume": { "type": "boolean", "description": "Use volume-preserving Taubin smoothing instead of shrinking Laplacian (default true)" },
+                    "smooth_shading": { "type": "boolean", "description": "Enable smooth vertex normals on output mesh (defaults false for greedy, true for organic modes)" },
+                    "auto_smooth_angle_deg": { "type": "number", "minimum": 0.0, "maximum": 180.0, "description": "Optional auto-smooth dihedral angle threshold in degrees (e.g. 45.0)" }
                 }
             }
         }),

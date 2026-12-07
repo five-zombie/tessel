@@ -403,7 +403,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_paint_spot",
-            "description": "Paint a circular spot onto a Low-Poly mesh's RGBA texture at a 3D surface point+normal (or direct UV), with optional X mirror symmetry, seam-crossing 3D brush (`across_seams`/`radius_world`), and camera-ray visibility culling (`camera_pos`) so strokes never bleed onto back-facing or occluded geometry.",
+            "description": "Paint a circular spot onto a Low-Poly mesh's RGBA texture at a 3D surface point+normal (or direct UV), with optional soft radial falloff ('falloff', 'hardness', 'opacity'), X mirror symmetry, seam-crossing 3D brush ('across_seams'/'radius_world'), and camera-ray visibility culling ('camera_pos') so strokes never bleed onto back-facing or occluded geometry (Phase D2b).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -416,7 +416,10 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                     "across_seams": { "type": "boolean" },
                     "camera_pos": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
-                    "mirror_x": { "type": "boolean" }
+                    "mirror_x": { "type": "boolean" },
+                    "falloff": { "type": "string", "enum": ["constant", "smooth", "linear", "sharp"], "description": "Radial edge falloff curve: 'constant' (hard disc default), 'smooth' (airbrush), 'linear', or 'sharp'" },
+                    "hardness": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Inner full-strength core ratio (0.0..=1.0; defaults to 1.0 for 'constant', 0.0 for soft falloff; setting <1.0 auto-enables smooth falloff)" },
+                    "opacity": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Brush opacity multiplier (0.0..=1.0, default 1.0)" }
                 },
                 "required": ["palette_index"]
             }
@@ -865,7 +868,8 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                     "dissolve_threshold": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Procedural noise dissolve clip threshold (0.0..=1.0)" },
                     "triplanar_mapping": { "type": "boolean", "description": "Enable GPU world-space triplanar texture & normal projection on custom-textured meshes (default false)" },
                     "triplanar_scale": { "type": "number", "minimum": 0.05, "maximum": 64.0, "description": "World-space triplanar tiling frequency in cycles/meter (0.05..=64.0, default 1.0)" },
-                    "triplanar_sharpness": { "type": "number", "minimum": 1.0, "maximum": 16.0, "description": "Triplanar axis blend sharpness exponent (1.0..=16.0, default 4.0)" }
+                    "triplanar_sharpness": { "type": "number", "minimum": 1.0, "maximum": 16.0, "description": "Triplanar axis blend sharpness exponent (1.0..=16.0, default 4.0)" },
+                    "billboard_mode": { "type": "string", "enum": ["none", "cylindrical", "spherical"], "description": "GPU camera-facing billboard orientation mode: 'none' (default), 'cylindrical' (upright Y-axis), or 'spherical' (full 3D)" }
                 }
             }
         }),
@@ -1178,12 +1182,12 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_sculpt_stroke",
-            "description": "Apply a deterministic organic sculpting brush stroke (smooth, inflate, grab, crease) with falloff curve (smooth, linear, sharp, constant), radius, strength, and optional mirror_x symmetry (Phase M2/S4).",
+            "description": "Apply a deterministic organic sculpting brush stroke (smooth, inflate, grab, crease, flatten, pinch, draw_sharp) with falloff curve (smooth, linear, sharp, constant), radius, strength, and optional mirror_x symmetry (Phase M2/S4/D2b).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer", "minimum": 1 },
-                    "brush": { "type": "string", "enum": ["smooth", "inflate", "grab", "crease"] },
+                    "brush": { "type": "string", "enum": ["smooth", "inflate", "grab", "crease", "flatten", "pinch", "draw_sharp"] },
                     "falloff": { "type": "string", "enum": ["smooth", "linear", "sharp", "constant"] },
                     "center": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "normal": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
@@ -1340,6 +1344,32 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                     "palette_index": { "type": "integer", "minimum": 1, "maximum": 255, "description": "Optional palette index override for bridge faces" },
                     "delete_other": { "type": "boolean", "description": "Delete other_node_id after bridging (default true when mutating target in place, false when output_name is set)" },
                     "output_name": { "type": "string", "description": "Optional name for a newly created output node instead of replacing target_node_id in place" }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_create_billboard",
+            "description": "Create a lightweight crossed-plane or camera-facing alpha-textured billboard card ('crossed', 'camera_cylindrical', 'camera_spherical') with procedural alpha presets ('soft_puff', 'foliage', 'flame', 'radial_glow', 'solid') for steam, dust, fire, or lush foliage (Phase D2b).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Node name (default 'Billboard')" },
+                    "width": { "type": "number", "minimum": 0.01, "maximum": 100.0, "description": "Card width in meters (default 1.0)" },
+                    "height": { "type": "number", "minimum": 0.01, "maximum": 100.0, "description": "Card height in meters (default 1.0)" },
+                    "style": { "type": "string", "enum": ["crossed", "camera_cylindrical", "camera_spherical"], "description": "Geometry/facing mode: 'crossed' (default, 2-4 intersecting cards), 'camera_cylindrical' (upright Y-axis billboard), or 'camera_spherical' (full 3D camera-facing)" },
+                    "planes": { "type": "integer", "minimum": 2, "maximum": 4, "description": "Number of intersecting vertical planes for 'crossed' style (default 2)" },
+                    "anchor": { "type": "string", "enum": ["bottom", "center", "top"], "description": "Vertical pivot anchor (default 'bottom' for crossed/cylindrical, 'center' for spherical)" },
+                    "palette_index": { "type": "integer", "minimum": 1, "maximum": 255, "description": "Base palette color index (default 2)" },
+                    "secondary_palette_index": { "type": "integer", "minimum": 1, "maximum": 255, "description": "Optional secondary highlight/core palette color index" },
+                    "preset": { "type": "string", "enum": ["soft_puff", "foliage", "flame", "radial_glow", "solid"], "description": "Procedural alpha texture preset (default 'soft_puff')" },
+                    "texture_size": { "type": "integer", "minimum": 32, "maximum": 512, "description": "Generated alpha texture resolution in pixels (default 128)" },
+                    "alpha_mode": { "type": "string", "enum": ["opaque", "mask", "blend"], "description": "Optional alpha mode override" },
+                    "alpha_cutoff": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Alpha cutoff threshold when alpha_mode is 'mask' (default 0.45)" },
+                    "opacity": { "type": "number", "minimum": 0.01, "maximum": 1.0, "description": "Texture alpha opacity multiplier (0.01..=1.0, default 1.0)" },
+                    "unlit": { "type": "boolean", "description": "Optional unlit shading override (defaults true for flame/radial_glow)" },
+                    "cast_shadow": { "type": "boolean", "description": "Optional shadow casting override (defaults true for crossed foliage, false for alpha-blend/camera billboards)" },
+                    "seed": { "type": "integer", "minimum": 0, "description": "Deterministic procedural texture seed (default 0)" },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional world placement position [x, y, z]" }
                 }
             }
         }),

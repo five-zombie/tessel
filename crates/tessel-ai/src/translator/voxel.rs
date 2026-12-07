@@ -274,14 +274,118 @@ pub(super) fn execute(
                 .and_then(Value::as_str)
                 .unwrap_or("Converted LowPoly")
                 .to_string();
+            let mode = match args.get("mode").filter(|v| !v.is_null()) {
+                None => tessel_core::VoxelRemeshMode::Greedy,
+                Some(v) => {
+                    let s = v.as_str().ok_or_else(|| {
+                        AiError::InvalidArguments("'mode' must be a string".into())
+                    })?;
+                    tessel_core::VoxelRemeshMode::parse(s).ok_or_else(|| {
+                        AiError::InvalidArguments(format!(
+                            "unsupported remesh 'mode' '{s}'; expected greedy|dual_contouring|laplacian"
+                        ))
+                    })?
+                }
+            };
+            let smooth_iterations = match args.get("smooth_iterations").filter(|v| !v.is_null()) {
+                None => None,
+                Some(v) => {
+                    let it = v.as_u64().ok_or_else(|| {
+                        AiError::InvalidArguments(
+                            "'smooth_iterations' must be a non-negative integer".into(),
+                        )
+                    })?;
+                    if it > u64::from(tessel_core::MAX_VOXEL_REMESH_SMOOTH_ITERATIONS) {
+                        return Err(AiError::InvalidArguments(format!(
+                            "'smooth_iterations' must be in 0..={}",
+                            tessel_core::MAX_VOXEL_REMESH_SMOOTH_ITERATIONS
+                        )));
+                    }
+                    Some(it as u32)
+                }
+            };
+            let smooth_strength = match args.get("smooth_strength").filter(|v| !v.is_null()) {
+                None => 0.5_f32,
+                Some(v) => {
+                    let s = v.as_f64().ok_or_else(|| {
+                        AiError::InvalidArguments("'smooth_strength' must be a number".into())
+                    })? as f32;
+                    if !s.is_finite() || !(0.0..=1.0).contains(&s) {
+                        return Err(AiError::InvalidArguments(
+                            "'smooth_strength' must be a finite number in 0.0..=1.0".into(),
+                        ));
+                    }
+                    s
+                }
+            };
+            let preserve_volume = match args.get("preserve_volume").filter(|v| !v.is_null()) {
+                None => true,
+                Some(v) => v.as_bool().ok_or_else(|| {
+                    AiError::InvalidArguments("'preserve_volume' must be a boolean".into())
+                })?,
+            };
+            let smooth_shading = match args.get("smooth_shading").filter(|v| !v.is_null()) {
+                None => None,
+                Some(v) => Some(v.as_bool().ok_or_else(|| {
+                    AiError::InvalidArguments("'smooth_shading' must be a boolean".into())
+                })?),
+            };
+            let auto_smooth_angle_deg = match args
+                .get("auto_smooth_angle_deg")
+                .filter(|v| !v.is_null())
+            {
+                None => None,
+                Some(v) => {
+                    let deg = v.as_f64().ok_or_else(|| {
+                        AiError::InvalidArguments("'auto_smooth_angle_deg' must be a number".into())
+                    })? as f32;
+                    if !deg.is_finite() || !(0.0..=180.0).contains(&deg) {
+                        return Err(AiError::InvalidArguments(
+                            "'auto_smooth_angle_deg' must be a finite number in 0.0..=180.0".into(),
+                        ));
+                    }
+                    Some(deg)
+                }
+            };
+            let remesh = tessel_core::VoxelRemeshParams {
+                mode,
+                smooth_iterations,
+                smooth_strength,
+                preserve_volume,
+                smooth_shading,
+                auto_smooth_angle_deg,
+            };
+            let eff_iters = remesh.effective_smooth_iterations();
             history.execute(
                 scene,
                 Command::ConvertVoxelToLowPoly {
                     voxel_node_id,
                     name,
+                    remesh,
                 },
             )?;
-            Ok(json!({ "ok": true, "new_node_id": scene.selected_node.map(|n| n.0) }))
+            let new_id = scene.selected_node;
+            let (vertices, faces, triangles, out_smooth) = new_id
+                .and_then(|nid| scene.lowpoly_meshes.get(&nid))
+                .map(|m| {
+                    (
+                        m.vertices.len(),
+                        m.faces.len(),
+                        m.triangle_count(),
+                        m.smooth_shading,
+                    )
+                })
+                .unwrap_or((0, 0, 0, false));
+            Ok(json!({
+                "ok": true,
+                "new_node_id": new_id.map(|n| n.0),
+                "mode": mode.as_str(),
+                "smooth_iterations": eff_iters,
+                "smooth_shading": out_smooth,
+                "vertices": vertices,
+                "faces": faces,
+                "triangles": triangles
+            }))
         }
         other => Err(AiError::UnknownTool(other.to_string())),
     }

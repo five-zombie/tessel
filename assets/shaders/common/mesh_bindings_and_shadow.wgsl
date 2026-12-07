@@ -17,6 +17,8 @@ struct MaterialUniform {
     dissolve_params: vec4<f32>,
     /// World-space triplanar mapping [triplanar_scale (0=off), triplanar_sharpness, has_custom_albedo, has_custom_normal] (`C3a`)
     triplanar_params: vec4<f32>,
+    /// Camera-facing billboard mode [billboard_mode (0=none, 1=cylindrical, 2=spherical), 0, 0, 0] (`D2b`)
+    billboard_params: vec4<f32>,
 };
 
 @group(0) @binding(1)

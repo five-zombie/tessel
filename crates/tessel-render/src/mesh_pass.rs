@@ -442,7 +442,7 @@ impl MeshPass {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -1803,6 +1803,7 @@ impl MeshPass {
                     if custom_view.is_some() { 1.0 } else { 0.0 },
                     if custom_norm_view.is_some() { 1.0 } else { 0.0 },
                 ],
+                billboard_params: [mat.billboard_mode.shader_code(), 0.0, 0.0, 0.0],
             };
             let material_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("tessel-custom-material-uniform"),

@@ -2327,6 +2327,14 @@ impl ViewportRenderer {
             local_geo_fp = fnv1a_step(local_geo_fp, u8::from(leader.has_custom));
             local_geo_fp = fnv1a_step(local_geo_fp, u8::from(need_outline_normals));
             local_geo_fp = fnv1a_step(local_geo_fp, u8::from(leader.is_skinned));
+            local_geo_fp = fnv1a_step(
+                local_geo_fp,
+                match mesh.material.billboard_mode {
+                    tessel_core::BillboardMode::None => 0,
+                    tessel_core::BillboardMode::Cylindrical => 1,
+                    tessel_core::BillboardMode::Spherical => 2,
+                },
+            );
             if leader.is_skinned {
                 local_geo_fp = hash_mat4(local_geo_fp, &leader.node_mat);
                 local_geo_fp = fnv1a_u64(local_geo_fp, leader.node_skin_fp);
@@ -2339,6 +2347,14 @@ impl ViewportRenderer {
             }
             custom_cache_fp = hash_node_override_c2b(custom_cache_fp, leader.node_ov);
             custom_cache_fp = fnv1a_step(custom_cache_fp, u8::from(leader.cast_shadow));
+            custom_cache_fp = fnv1a_step(
+                custom_cache_fp,
+                match mesh.material.billboard_mode {
+                    tessel_core::BillboardMode::None => 0,
+                    tessel_core::BillboardMode::Cylindrical => 1,
+                    tessel_core::BillboardMode::Spherical => 2,
+                },
+            );
             custom_cache_fp = fnv1a_u64(
                 custom_cache_fp,
                 u64::from(u32::from_le_bytes(leader.clay_tint))
@@ -2548,7 +2564,30 @@ impl ViewportRenderer {
                 has_custom: leader.has_custom,
                 need_outline_normals,
             });
-            let local_bounds = compute_bounds_of(&verts);
+            let raw_bounds = compute_bounds_of(&verts);
+            let local_bounds = match mesh.material.billboard_mode {
+                tessel_core::BillboardMode::None => raw_bounds,
+                tessel_core::BillboardMode::Cylindrical => {
+                    let r_xz = raw_bounds.0[0]
+                        .abs()
+                        .max(raw_bounds.1[0].abs())
+                        .max(raw_bounds.0[2].abs())
+                        .max(raw_bounds.1[2].abs());
+                    (
+                        [-r_xz, raw_bounds.0[1], -r_xz],
+                        [r_xz, raw_bounds.1[1], r_xz],
+                    )
+                }
+                tessel_core::BillboardMode::Spherical => {
+                    let r = raw_bounds
+                        .0
+                        .iter()
+                        .chain(raw_bounds.1.iter())
+                        .map(|v| v.abs())
+                        .fold(0.0_f32, f32::max);
+                    ([-r, -r, -r], [r, r, r])
+                }
+            };
             let local_centroid = compute_centroid_of(&verts);
             BuiltLowPolyGroup {
                 prep_idx,
@@ -2587,9 +2626,11 @@ impl ViewportRenderer {
             let leader = &prep.members[0];
             let leader_id = prep.leader_id;
             let mesh = leader.mesh;
+            let is_billboard = mesh.material.billboard_mode != tessel_core::BillboardMode::None;
             let is_static_opaque_custom =
                 leader.has_custom && !leader.is_translucent && !leader.is_skinned;
             let can_custom_static_batch = is_static_opaque_custom
+                && !is_billboard
                 && !leader.has_anim_override
                 && prep.inst_count == 1
                 && prep.members.len() == 1;

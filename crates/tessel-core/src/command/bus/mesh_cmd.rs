@@ -747,6 +747,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 triplanar_mapping: material.triplanar_mapping,
                 triplanar_scale: material.triplanar_scale.clamp(0.05, 64.0),
                 triplanar_sharpness: material.triplanar_sharpness.clamp(1.0, 16.0),
+                billboard_mode: material.billboard_mode,
             };
             let mesh = LowPolyMesh::cow_mut(
                 scene
@@ -766,6 +767,9 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             uv,
             radius_px,
             color,
+            falloff,
+            hardness,
+            opacity,
         } => {
             let base_color = scene
                 .lowpoly_meshes
@@ -784,7 +788,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 let layer_id = mesh.paint_layers[layer_idx].id;
                 let previous_pixels = mesh.paint_layers[layer_idx]
                     .texture
-                    .paint_disc(*uv, *radius_px, *color);
+                    .paint_disc_soft(*uv, *radius_px, *color, *falloff, *hardness, *opacity);
                 mesh.recomposite_paint_layers();
                 UndoDelta::RestoreMeshPaintLayerPixels {
                     node_id: *node_id,
@@ -796,7 +800,8 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 let tex = mesh.texture.get_or_insert_with(|| {
                     MeshTexture::solid(DEFAULT_MESH_TEX_SIZE, DEFAULT_MESH_TEX_SIZE, base_color)
                 });
-                let previous_pixels = tex.paint_disc(*uv, *radius_px, *color);
+                let previous_pixels =
+                    tex.paint_disc_soft(*uv, *radius_px, *color, *falloff, *hardness, *opacity);
                 UndoDelta::RestoreMeshTexturePixels {
                     node_id: *node_id,
                     was_none,
@@ -811,6 +816,9 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             color,
             brush_normal,
             camera_pos,
+            falloff,
+            hardness,
+            opacity,
         } => {
             let base_color = scene
                 .lowpoly_meshes
@@ -831,6 +839,9 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 color: *color,
                 brush_normal: *brush_normal,
                 camera_pos: *camera_pos,
+                falloff: *falloff,
+                hardness: *hardness,
+                opacity: *opacity,
             };
             if let Some(layer_idx) = mesh.active_paint_layer_index() {
                 let layer_id = mesh.paint_layers[layer_idx].id;
@@ -2088,6 +2099,31 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                         previous_mesh: target_mesh,
                     }
                 }
+            }
+        }
+        Command::CreateBillboardMesh {
+            name,
+            params,
+            transform,
+        } => {
+            if !transform.translation.is_finite()
+                || !transform.scale.is_finite()
+                || !transform.rotation.is_finite()
+            {
+                return Err(CoreError::OutOfBounds);
+            }
+            let base_color = scene
+                .palette
+                .get(params.material)
+                .map(|e| e.color)
+                .unwrap_or(Rgba8::rgb(235, 240, 248));
+            let mesh = mesh_ops::create_billboard_mesh(params, base_color)?;
+            let (id, previous_selection) =
+                insert_validated_scene_node(scene, name, NodeKind::LowPolyMesh, None, *transform)?;
+            scene.lowpoly_meshes.insert(id, Arc::new(mesh));
+            UndoDelta::RemoveNode {
+                id,
+                previous_selection,
             }
         }
         _ => return Err(CoreError::OutOfBounds),

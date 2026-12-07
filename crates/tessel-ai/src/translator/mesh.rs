@@ -1896,9 +1896,12 @@ pub(super) fn execute(
                 "inflate" => tessel_core::SculptBrushKind::Inflate,
                 "grab" => tessel_core::SculptBrushKind::Grab,
                 "crease" => tessel_core::SculptBrushKind::Crease,
+                "flatten" => tessel_core::SculptBrushKind::Flatten,
+                "pinch" => tessel_core::SculptBrushKind::Pinch,
+                "draw_sharp" => tessel_core::SculptBrushKind::DrawSharp,
                 other => {
                     return Err(AiError::InvalidArguments(format!(
-                        "unknown sculpt brush '{other}', expected smooth|inflate|grab|crease"
+                        "unknown sculpt brush '{other}', expected smooth|inflate|grab|crease|flatten|pinch|draw_sharp"
                     )))
                 }
             };
@@ -2435,6 +2438,80 @@ pub(super) fn execute(
                 .get("across_seams")
                 .and_then(Value::as_bool)
                 .unwrap_or(radius_world_arg.is_some() || camera_pos.is_some());
+            let parsed_falloff = match args.get("falloff").filter(|v| !v.is_null()) {
+                None => None,
+                Some(v) => {
+                    let s = v.as_str().ok_or_else(|| {
+                        AiError::InvalidArguments("'falloff' must be a string".into())
+                    })?;
+                    let f = match s.trim().to_ascii_lowercase().as_str() {
+                        "constant" | "hard" => tessel_core::SculptFalloff::Constant,
+                        "smooth" | "soft" => tessel_core::SculptFalloff::Smooth,
+                        "linear" => tessel_core::SculptFalloff::Linear,
+                        "sharp" => tessel_core::SculptFalloff::Sharp,
+                        other => {
+                            return Err(AiError::InvalidArguments(format!(
+                                "unknown paint falloff '{other}', expected constant|smooth|linear|sharp"
+                            )))
+                        }
+                    };
+                    Some(f)
+                }
+            };
+            let parsed_hardness = match args.get("hardness").filter(|v| !v.is_null()) {
+                None => None,
+                Some(v) => {
+                    let h = v.as_f64().ok_or_else(|| {
+                        AiError::InvalidArguments("'hardness' must be a number".into())
+                    })? as f32;
+                    if !h.is_finite() || !(0.0..=1.0).contains(&h) {
+                        return Err(AiError::InvalidArguments(
+                            "'hardness' must be a finite number in 0.0..=1.0".into(),
+                        ));
+                    }
+                    Some(h)
+                }
+            };
+            let opacity = match args.get("opacity").filter(|v| !v.is_null()) {
+                None => 1.0_f32,
+                Some(v) => {
+                    let o = v.as_f64().ok_or_else(|| {
+                        AiError::InvalidArguments("'opacity' must be a number".into())
+                    })? as f32;
+                    if !o.is_finite() || !(0.0..=1.0).contains(&o) {
+                        return Err(AiError::InvalidArguments(
+                            "'opacity' must be a finite number in 0.0..=1.0".into(),
+                        ));
+                    }
+                    o
+                }
+            };
+            let (falloff, hardness) = match (parsed_falloff, parsed_hardness) {
+                (Some(f), Some(h)) => (f, h),
+                (Some(f), None) => (
+                    f,
+                    if f == tessel_core::SculptFalloff::Constant {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                ),
+                (None, Some(h)) => (
+                    if h < 0.9999 {
+                        tessel_core::SculptFalloff::Smooth
+                    } else {
+                        tessel_core::SculptFalloff::Constant
+                    },
+                    h,
+                ),
+                (None, None) => (tessel_core::SculptFalloff::Constant, 1.0),
+            };
+            let falloff_label = match falloff {
+                tessel_core::SculptFalloff::Constant => "constant",
+                tessel_core::SculptFalloff::Smooth => "smooth",
+                tessel_core::SculptFalloff::Linear => "linear",
+                tessel_core::SculptFalloff::Sharp => "sharp",
+            };
 
             if across_seams && args.get("uv").is_none() {
                 let point = parse_opt_vec3(args, "point")?.ok_or_else(|| {
@@ -2481,6 +2558,9 @@ pub(super) fn execute(
                                 color,
                                 brush_normal,
                                 camera_pos: local_cam,
+                                falloff,
+                                hardness,
+                                opacity,
                             },
                             Command::PaintMeshSpot3D {
                                 node_id,
@@ -2489,6 +2569,9 @@ pub(super) fn execute(
                                 color,
                                 brush_normal: mirrored_normal,
                                 camera_pos: mirrored_cam,
+                                falloff,
+                                hardness,
+                                opacity,
                             },
                         ]),
                     )?;
@@ -2502,6 +2585,9 @@ pub(super) fn execute(
                             color,
                             brush_normal,
                             camera_pos: local_cam,
+                            falloff,
+                            hardness,
+                            opacity,
                         },
                     )?;
                 }
@@ -2512,7 +2598,10 @@ pub(super) fn execute(
                     "center": [point.x, point.y, point.z],
                     "radius_world": radius,
                     "camera_culled": local_cam.is_some(),
-                    "mirror_x": mirror_x
+                    "mirror_x": mirror_x,
+                    "falloff": falloff_label,
+                    "hardness": hardness,
+                    "opacity": opacity
                 }));
             }
 
@@ -2573,12 +2662,18 @@ pub(super) fn execute(
                             uv,
                             radius_px,
                             color,
+                            falloff,
+                            hardness,
+                            opacity,
                         },
                         Command::PaintMeshTexture {
                             node_id,
                             uv: muv,
                             radius_px,
                             color,
+                            falloff,
+                            hardness,
+                            opacity,
                         },
                     ]),
                 )?;
@@ -2590,10 +2685,21 @@ pub(super) fn execute(
                         uv,
                         radius_px,
                         color,
+                        falloff,
+                        hardness,
+                        opacity,
                     },
                 )?;
             }
-            Ok(json!({ "ok": true, "node_id": node_id.0, "uv": uv, "mirror_x": mirror_x }))
+            Ok(json!({
+                "ok": true,
+                "node_id": node_id.0,
+                "uv": uv,
+                "mirror_x": mirror_x,
+                "falloff": falloff_label,
+                "hardness": hardness,
+                "opacity": opacity
+            }))
         }
         "mesh_paint_line" => {
             let node_id = args
@@ -3864,6 +3970,21 @@ pub(super) fn execute(
             {
                 mat.triplanar_sharpness = v;
             }
+            match args.get("billboard_mode") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(s)) => {
+                    mat.billboard_mode = tessel_core::BillboardMode::parse(s).ok_or_else(|| {
+                        AiError::InvalidArguments(format!(
+                            "invalid 'billboard_mode' '{s}'; expected none|cylindrical|spherical"
+                        ))
+                    })?;
+                }
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'billboard_mode' must be a string".into(),
+                    ));
+                }
+            }
             history.execute(
                 scene,
                 Command::SetMeshMaterial {
@@ -3893,7 +4014,8 @@ pub(super) fn execute(
                 "dissolve_threshold": mat.dissolve_threshold,
                 "triplanar_mapping": mat.triplanar_mapping,
                 "triplanar_scale": mat.triplanar_scale,
-                "triplanar_sharpness": mat.triplanar_sharpness
+                "triplanar_sharpness": mat.triplanar_sharpness,
+                "billboard_mode": mat.billboard_mode.as_str()
             }))
         }
         "mesh_set_vertex_colors" => {
@@ -4666,6 +4788,7 @@ pub(super) fn execute(
         "mesh_apply_modifiers" => super::mesh_d1::execute_apply_modifiers(args, scene, history),
         "mesh_boolean" => super::mesh_d2::execute_boolean(args, scene, history),
         "mesh_bridge" => super::mesh_d2::execute_bridge(args, scene, history),
+        "mesh_create_billboard" => super::mesh_d2::execute_create_billboard(args, scene, history),
         other => Err(AiError::UnknownTool(other.to_string())),
     }
 }

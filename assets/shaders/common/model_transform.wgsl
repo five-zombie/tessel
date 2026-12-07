@@ -57,3 +57,23 @@ fn world_matrix_det_negative(world_mat: mat4x4<f32>) -> f32 {
     let det = dot(c0, cross(c1, c2));
     return select(0.0, 1.0, det < 0.0);
 }
+
+/// Evaluates an orthonormal Right-Handed `[right, up, fwd]` camera-facing basis for billboard cards (`D2b`).
+/// `bb_mode`: `1.0` = Cylindrical (upright Y-axis), `2.0` = Spherical (full 3D camera-facing).
+fn eval_billboard_basis(bb_mode: f32, pivot: vec3<f32>, cam_pos: vec3<f32>) -> mat3x3<f32> {
+    let to_cam = cam_pos - pivot;
+    if (bb_mode > 1.5) {
+        let tc_len = length(to_cam);
+        let fwd = select(vec3<f32>(0.0, 0.0, 1.0), to_cam / max(tc_len, 1e-5), tc_len > 1e-5);
+        let ref_up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(fwd.y) > 0.99);
+        let right = normalize(cross(ref_up, fwd));
+        let up = cross(fwd, right);
+        return mat3x3<f32>(right, up, fwd);
+    }
+    let horiz = vec3<f32>(to_cam.x, 0.0, to_cam.z);
+    let h_len = length(horiz);
+    let fwd = select(vec3<f32>(0.0, 0.0, 1.0), horiz / max(h_len, 1e-5), h_len > 1e-5);
+    let up = vec3<f32>(0.0, 1.0, 0.0);
+    let right = normalize(cross(up, fwd));
+    return mat3x3<f32>(right, up, fwd);
+}

@@ -492,7 +492,7 @@ pub fn show_toolbar(
                             if ui
                                 .selectable_label(scene.sculpt_mode, "Sculpt")
                                 .on_hover_text(
-                                    "Toggle organic sculpting brush (Smooth/Inflate/Grab/Crease)",
+                                    "Toggle organic sculpting brush (Smooth/Inflate/Grab/Crease/Flatten/Pinch/Draw Sharp)",
                                 )
                                 .clicked()
                             {
@@ -776,6 +776,7 @@ fn fire_toolbar_action(
                         Command::ConvertVoxelToLowPoly {
                             voxel_node_id,
                             name: "LowPoly Mesh".into(),
+                            remesh: tessel_core::VoxelRemeshParams::default(),
                         },
                         Command::SetMode(AppMode::LowPoly),
                     ]),

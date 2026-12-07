@@ -391,11 +391,33 @@ impl MeshTexture {
 
     /// Paints a solid circular brush stamp centered at normalized `uv` with pixel radius `radius_px`.
     /// Returns `(byte_offset, previous_rgba)` entries for lightweight undo.
+    /// Paints a solid hard-edged circular disc at UV coordinate `uv`.
     pub fn paint_disc(
         &mut self,
         uv: [f32; 2],
         radius_px: f32,
         color: Rgba8,
+    ) -> Vec<(usize, [u8; 4])> {
+        self.paint_disc_soft(
+            uv,
+            radius_px,
+            color,
+            super::sculpt::SculptFalloff::Constant,
+            1.0,
+            1.0,
+        )
+    }
+
+    /// Paints a circular disc at UV coordinate `uv` with configurable radial soft falloff,
+    /// inner core `hardness` (`0.0..=1.0`), and `opacity` (`0.0..=1.0`) (`D2b`).
+    pub fn paint_disc_soft(
+        &mut self,
+        uv: [f32; 2],
+        radius_px: f32,
+        color: Rgba8,
+        falloff: super::sculpt::SculptFalloff,
+        hardness: f32,
+        opacity: f32,
     ) -> Vec<(usize, [u8; 4])> {
         let w = self.width as i32;
         let h = self.height as i32;
@@ -411,6 +433,19 @@ impl MeshTexture {
         {
             return Vec::new();
         }
+        let eff_opacity = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if eff_opacity <= 1e-6 {
+            return Vec::new();
+        }
+        let eff_hardness = if hardness.is_finite() {
+            hardness.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         let cx = (uv[0].clamp(0.0, 1.0) * (w - 1) as f32).round() as i32;
         let cy = (uv[1].clamp(0.0, 1.0) * (h - 1) as f32).round() as i32;
         let r = radius_px.clamp(1.0, 96.0);
@@ -429,7 +464,17 @@ impl MeshTexture {
             let dy = (py - cy) as f32;
             for px in min_x..=max_x {
                 let dx = (px - cx) as f32;
-                if dx * dx + dy * dy <= r2 {
+                let dist_sq = dx * dx + dy * dy;
+                if dist_sq <= r2 {
+                    let weight = super::paint::evaluate_paint_falloff(
+                        dist_sq.sqrt(),
+                        r,
+                        falloff,
+                        eff_hardness,
+                    ) * eff_opacity;
+                    if weight <= 1e-6 {
+                        continue;
+                    }
                     let offset = ((py as usize) * (w as usize) + (px as usize)) * 4;
                     let prev = [
                         self.rgba[offset],
@@ -437,9 +482,10 @@ impl MeshTexture {
                         self.rgba[offset + 2],
                         self.rgba[offset + 3],
                     ];
-                    if prev != new_px {
+                    let blended = super::paint::blend_rgba_over(prev, new_px, weight);
+                    if prev != blended {
                         undo_pixels.push((offset, prev));
-                        self.rgba[offset..offset + 4].copy_from_slice(&new_px);
+                        self.rgba[offset..offset + 4].copy_from_slice(&blended);
                     }
                 }
             }

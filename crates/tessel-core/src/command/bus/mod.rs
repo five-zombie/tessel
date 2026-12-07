@@ -55,6 +55,14 @@ pub enum PropertyPatch<T> {
     Set(T),
 }
 
+fn default_paint_falloff() -> crate::mesh::SculptFalloff {
+    crate::mesh::SculptFalloff::Constant
+}
+
+fn default_one_f32() -> f32 {
+    1.0
+}
+
 /// Single Command Bus: every mutation from UI, Direct AI, or MCP flows through this enum.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Command {
@@ -192,9 +200,18 @@ pub enum Command {
         name: String,
         mesh: Box<LowPolyMesh>,
     },
+    /// Creates a crossed-plane or camera-facing alpha billboard card (`D2b`).
+    CreateBillboardMesh {
+        name: String,
+        params: crate::mesh::BillboardParams,
+        #[serde(default)]
+        transform: Transform,
+    },
     ConvertVoxelToLowPoly {
         voxel_node_id: NodeId,
         name: String,
+        #[serde(default)]
+        remesh: crate::mesh::VoxelRemeshParams,
     },
     ExtrudeMeshFace {
         node_id: NodeId,
@@ -346,6 +363,12 @@ pub enum Command {
         uv: [f32; 2],
         radius_px: f32,
         color: Rgba8,
+        #[serde(default = "default_paint_falloff")]
+        falloff: crate::mesh::SculptFalloff,
+        #[serde(default = "default_one_f32")]
+        hardness: f32,
+        #[serde(default = "default_one_f32")]
+        opacity: f32,
     },
     PaintMeshSpot3D {
         node_id: NodeId,
@@ -354,6 +377,12 @@ pub enum Command {
         color: Rgba8,
         brush_normal: Option<glam::Vec3>,
         camera_pos: Option<glam::Vec3>,
+        #[serde(default = "default_paint_falloff")]
+        falloff: crate::mesh::SculptFalloff,
+        #[serde(default = "default_one_f32")]
+        hardness: f32,
+        #[serde(default = "default_one_f32")]
+        opacity: f32,
     },
     PaintMeshLine {
         node_id: NodeId,
@@ -1323,6 +1352,7 @@ impl Command {
             | Self::CreateCurveTubeMesh { .. }
             | Self::CreateSweepMesh { .. }
             | Self::ImportLowPolyMesh { .. }
+            | Self::CreateBillboardMesh { .. }
             | Self::ExtrudeMeshFace { .. }
             | Self::ExtrudeMeshFaces { .. }
             | Self::InsetMeshFace { .. }

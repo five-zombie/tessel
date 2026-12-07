@@ -421,6 +421,7 @@ fn is_heavy_tool_name(tool_name: &str) -> bool {
             | "mesh_fill_smart_material"
             | "mesh_boolean"
             | "mesh_bridge"
+            | "voxel_convert_to_lowpoly"
     )
 }
 
@@ -1411,6 +1412,7 @@ mod tests {
             "project_convert_legacy",
             "mesh_boolean",
             "mesh_bridge",
+            "voxel_convert_to_lowpoly",
         ] {
             let req = json!({
                 "jsonrpc": "2.0",

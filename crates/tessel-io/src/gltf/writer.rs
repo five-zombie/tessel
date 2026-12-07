@@ -2323,7 +2323,9 @@ fn export_glb_bytes_inner(
             || lp_mesh.material.face_sdf_light_override.is_some()
             || (lp_mesh.material.hatching_scale - 1.0).abs() > 1e-4;
         let has_c2b_extras = lp_mesh.material.has_c2b_shading();
-        let has_any_extras = has_npr_extras || has_c2b_extras;
+        let has_billboard_extras =
+            lp_mesh.material.billboard_mode != tessel_core::BillboardMode::None;
+        let has_any_extras = has_npr_extras || has_c2b_extras || has_billboard_extras;
         let cached_idx = if !has_any_extras {
             material_cache.get(&mat_key).copied()
         } else {
@@ -2426,6 +2428,12 @@ fn export_glb_bytes_inner(
                         lp_mesh.material.fresnel_fade_power,
                         lp_mesh.material.dissolve_noise_scale,
                         lp_mesh.material.dissolve_threshold,
+                    );
+                }
+                if has_billboard_extras {
+                    extras.insert(
+                        "tessel_billboard_mode".into(),
+                        json!(lp_mesh.material.billboard_mode.as_str()),
                     );
                 }
                 mat_json["extras"] = serde_json::Value::Object(extras);

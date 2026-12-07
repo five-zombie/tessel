@@ -167,6 +167,9 @@ pub struct MeshMaterial {
     /// Triplanar axis blend sharpness exponent (`1.0..=16.0`, default `4.0`, `C3a`).
     #[serde(default = "default_triplanar_sharpness")]
     pub triplanar_sharpness: f32,
+    /// GPU camera-facing billboard orientation mode (`None`, `Cylindrical`, `Spherical`, `D2b`).
+    #[serde(default)]
+    pub billboard_mode: super::ops::BillboardMode,
 }
 
 fn default_sss_tint() -> [f32; 3] {
@@ -215,6 +218,7 @@ impl Default for MeshMaterial {
             triplanar_mapping: false,
             triplanar_scale: 1.0,
             triplanar_sharpness: default_triplanar_sharpness(),
+            billboard_mode: super::ops::BillboardMode::None,
         }
     }
 }

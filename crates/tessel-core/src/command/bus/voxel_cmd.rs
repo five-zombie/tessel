@@ -123,12 +123,13 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
         Command::ConvertVoxelToLowPoly {
             voxel_node_id,
             name,
+            remesh,
         } => {
             let vol = scene
                 .voxel_volumes
                 .get(voxel_node_id)
                 .ok_or(CoreError::VoxelVolumeNotFound(*voxel_node_id))?;
-            let mesh = mesh_ops::voxel_to_lowpoly(vol, scene.unit_scale);
+            let mesh = mesh_ops::voxel_to_lowpoly_with_params(vol, scene.unit_scale, remesh)?;
             let (id, previous_selection) = insert_validated_scene_node(
                 scene,
                 name,

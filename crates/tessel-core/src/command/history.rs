@@ -979,6 +979,9 @@ mod tests {
                     uv: [0.5, 0.5],
                     radius_px: 8.0,
                     color: Rgba8::rgb(255, 255, 255),
+                    falloff: crate::mesh::SculptFalloff::Constant,
+                    hardness: 1.0,
+                    opacity: 1.0,
                 },
             )
             .unwrap();

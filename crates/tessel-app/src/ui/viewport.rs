@@ -637,6 +637,9 @@ pub fn show_viewport(
                                                                 radius_px: scene
                                                                     .lowpoly_brush_radius,
                                                                 color,
+                                                                falloff: tessel_core::SculptFalloff::Constant,
+                                                                hardness: 1.0,
+                                                                opacity: 1.0,
                                                             }];
                                                         if let Some(muv) = mirror_uv {
                                                             cmds.push(Command::PaintMeshTexture {
@@ -645,6 +648,9 @@ pub fn show_viewport(
                                                                 radius_px: scene
                                                                     .lowpoly_brush_radius,
                                                                 color,
+                                                                falloff: tessel_core::SculptFalloff::Constant,
+                                                                hardness: 1.0,
+                                                                opacity: 1.0,
                                                             });
                                                         }
                                                         super::exec_history(
@@ -664,6 +670,9 @@ pub fn show_viewport(
                                                                 radius_px: scene
                                                                     .lowpoly_brush_radius,
                                                                 color,
+                                                                falloff: tessel_core::SculptFalloff::Constant,
+                                                                hardness: 1.0,
+                                                                opacity: 1.0,
                                                             },
                                                         );
                                                     }

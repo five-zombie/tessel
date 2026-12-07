@@ -34,10 +34,33 @@ struct VertexOut {
 fn vs_main(in: VertexIn, inst: InstanceIn) -> VertexOut {
     let base_model = model_matrices[inst.model_index].model;
     let world_mat = compose_instance_world_matrix(base_model, inst);
-    let world_pos = (world_mat * vec4<f32>(in.position, 1.0)).xyz;
-    let world_n = transform_world_normal(world_mat, in.normal_ao.xyz);
-    let det_neg = world_matrix_det_negative(world_mat);
-    let world_t = transform_world_tangent(world_mat, in.tangent.xyz);
+    let bb_mode = material.billboard_params.x;
+
+    var world_pos: vec3<f32>;
+    var world_n: vec3<f32>;
+    var world_t: vec3<f32>;
+    var det_neg: f32;
+    if (bb_mode > 0.5) {
+        let pivot = world_mat[3].xyz;
+        let sx = max(length(world_mat[0].xyz), 1e-5);
+        let sy = max(length(world_mat[1].xyz), 1e-5);
+        let sz = max(length(world_mat[2].xyz), 1e-5);
+        let basis = eval_billboard_basis(bb_mode, pivot, camera.camera_pos.xyz);
+        let scaled_local = vec3<f32>(in.position.x * sx, in.position.y * sy, in.position.z * sz);
+        world_pos = pivot + basis * scaled_local;
+        let n_raw = basis * in.normal_ao.xyz;
+        let n_len = length(n_raw);
+        world_n = select(basis[2], n_raw / max(n_len, 1e-5), n_len > 1e-5);
+        let t_raw = basis * in.tangent.xyz;
+        let t_len = length(t_raw);
+        world_t = select(basis[0], t_raw / max(t_len, 1e-5), t_len > 1e-5);
+        det_neg = 0.0;
+    } else {
+        world_pos = (world_mat * vec4<f32>(in.position, 1.0)).xyz;
+        world_n = transform_world_normal(world_mat, in.normal_ao.xyz);
+        det_neg = world_matrix_det_negative(world_mat);
+        world_t = transform_world_tangent(world_mat, in.tangent.xyz);
+    }
     let handedness = in.tangent.w * select(1.0, -1.0, det_neg > 0.5);
 
     var out: VertexOut;

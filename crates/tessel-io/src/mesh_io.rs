@@ -689,6 +689,13 @@ fn extract_glb_mesh_material(
                     out.dissolve_threshold = (t as f32).clamp(0.0, 1.0);
                 }
             }
+            if let Some(bb) = extras
+                .get("tessel_billboard_mode")
+                .and_then(|v| v.as_str())
+                .and_then(tessel_core::BillboardMode::parse)
+            {
+                out.billboard_mode = bb;
+            }
         }
     }
     out

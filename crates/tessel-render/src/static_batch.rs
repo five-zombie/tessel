@@ -93,6 +93,14 @@ pub(crate) fn hash_mesh_material_state(m: &MeshMaterial) -> u64 {
     h = fnv1a_byte(h, u8::from(m.triplanar_mapping));
     h = fnv1a_f32(h, m.triplanar_scale);
     h = fnv1a_f32(h, m.triplanar_sharpness);
+    h = fnv1a_byte(
+        h,
+        match m.billboard_mode {
+            tessel_core::BillboardMode::None => 0,
+            tessel_core::BillboardMode::Cylindrical => 1,
+            tessel_core::BillboardMode::Spherical => 2,
+        },
+    );
     h
 }
 

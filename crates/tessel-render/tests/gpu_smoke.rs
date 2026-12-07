@@ -5340,3 +5340,165 @@ fn smoke_d1b_and_d1c_radial_array_scatter_instancing_and_auto_smooth_split_norma
         "unexpected wgpu validation error on D1b/D1c GPU smoke test: {validation_err:?}"
     );
 }
+
+#[test]
+fn smoke_d2b_billboard_crossed_and_camera_facing_alpha_cards() {
+    let Some((device, queue, info, _gpu_guard)) = request_test_device() else {
+        eprintln!(
+            "skipping D2b billboard GPU smoke test: no compatible GPU or software adapter available"
+        );
+        return;
+    };
+    eprintln!(
+        "D2b billboard GPU smoke adapter: {} ({:?}, {:?})",
+        info.name, info.backend, info.device_type
+    );
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let (w, h) = (160u32, 160u32);
+    let mut viewport = ViewportRenderer::new(&device, w, h);
+    let pixel_cam = PixelCamera2D::new();
+
+    let render_frame =
+        |vp: &mut ViewportRenderer, scene: &SceneState, cam: &OrbitCamera| -> Vec<u8> {
+            vp.sync_scene(&device, &queue, scene, None, None);
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("d2b-billboard-smoke"),
+            });
+            vp.render(&queue, &mut encoder, scene, cam, &pixel_cam, 1.0, true);
+            queue.submit(Some(encoder.finish()));
+            let (_, _, rgba) = vp
+                .capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+                .expect("D2b billboard GPU readback must succeed");
+            rgba
+        };
+
+    // 1. Camera-facing Spherical billboard card viewed edge-on from +X (yaw = PI/2):
+    // A static XY quad disappears edge-on, whereas a camera-facing billboard stays full width!
+    let mut scene = SceneState::new();
+    let mut history = tessel_core::HistoryStack::new();
+    scene.active_mode = AppMode::LowPoly;
+    scene.environment.show_grid = false;
+    scene.environment.show_ground_shadow = false;
+    scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Solid;
+    scene.environment.background_color = [0.02, 0.02, 0.04];
+
+    let steam_mat = PaletteIndex::new(2).unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::CreateBillboardMesh {
+                name: "SteamCard".into(),
+                params: tessel_core::BillboardParams {
+                    width: 2.2,
+                    height: 2.2,
+                    style: tessel_core::BillboardStyle::CameraSpherical,
+                    anchor: tessel_core::PrimitiveAnchor::Center,
+                    material: steam_mat,
+                    preset: tessel_core::BillboardTexturePreset::SoftPuff,
+                    texture_size: 64,
+                    opacity: 0.95,
+                    unlit: Some(true),
+                    ..tessel_core::BillboardParams::default()
+                },
+                transform: Transform::default(),
+            },
+        )
+        .unwrap();
+    let bb_id = scene.active_lowpoly_node().unwrap();
+
+    // Camera looking from +X along -X (90 degrees edge-on to local XY quad).
+    let mut cam = OrbitCamera::new();
+    cam.target = Vec3::ZERO;
+    cam.distance = 4.0;
+    cam.yaw = std::f32::consts::FRAC_PI_2;
+    cam.pitch = 0.0;
+
+    let rgba_billboard = render_frame(&mut viewport, &scene, &cam);
+    let bright_bb_pixels = rgba_billboard
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > 45 || px[1] > 45 || px[2] > 45)
+        .count();
+
+    // Now switch billboard_mode to None (static XY quad viewed edge-on from +X).
+    let mut static_mat = scene.lowpoly_meshes[&bb_id].material;
+    static_mat.billboard_mode = tessel_core::BillboardMode::None;
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetMeshMaterial {
+                node_id: bb_id,
+                material: static_mat,
+            },
+        )
+        .unwrap();
+    let rgba_edge_on = render_frame(&mut viewport, &scene, &cam);
+    let bright_edge_pixels = rgba_edge_on
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > 45 || px[1] > 45 || px[2] > 45)
+        .count();
+
+    assert!(
+        bright_bb_pixels > 800 && bright_bb_pixels > bright_edge_pixels * 8,
+        "camera-facing billboard must rotate to face +X camera (bb={bright_bb_pixels}px vs edge-on static={bright_edge_pixels}px)"
+    );
+
+    // 2. Crossed-plane alpha-masked foliage card renders lush interior with transparent corners.
+    let mut foliage_scene = SceneState::new();
+    let mut foliage_hist = tessel_core::HistoryStack::new();
+    foliage_scene.active_mode = AppMode::LowPoly;
+    foliage_scene.environment.show_grid = false;
+    foliage_scene.environment.show_ground_shadow = false;
+    foliage_scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Solid;
+    foliage_scene.environment.background_color = [0.02, 0.02, 0.05];
+    let green_mat = PaletteIndex::new(5).unwrap();
+    foliage_hist
+        .execute(
+            &mut foliage_scene,
+            tessel_core::Command::CreateBillboardMesh {
+                name: "FoliageCross".into(),
+                params: tessel_core::BillboardParams {
+                    width: 2.0,
+                    height: 2.0,
+                    style: tessel_core::BillboardStyle::Crossed,
+                    planes: 3,
+                    anchor: tessel_core::PrimitiveAnchor::Center,
+                    material: green_mat,
+                    preset: tessel_core::BillboardTexturePreset::Foliage,
+                    texture_size: 64,
+                    ..tessel_core::BillboardParams::default()
+                },
+                transform: Transform::default(),
+            },
+        )
+        .unwrap();
+    cam.yaw = 0.6;
+    cam.pitch = 0.25;
+    let rgba_foliage = render_frame(&mut viewport, &foliage_scene, &cam);
+    let foliage_px = rgba_foliage
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[1] > 35)
+        .count();
+    let bg_px = rgba_foliage
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] < 25 && px[1] < 25 && px[2] < 35)
+        .count();
+    assert!(
+        foliage_px > 400 && bg_px > 400,
+        "crossed foliage billboard must render alpha-masked leaves over background (foliage={foliage_px}, bg={bg_px})"
+    );
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on D2b billboard GPU smoke test: {validation_err:?}"
+    );
+}

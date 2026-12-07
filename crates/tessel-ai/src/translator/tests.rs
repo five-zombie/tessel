@@ -7877,3 +7877,277 @@ fn phase_d2a_csg_boolean_bridge_stitch_and_live_symmetry_mirror_x_mcp_roundtrip(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn d2b_sculpt_brushes_soft_paint_organic_voxel_remesh_and_billboard_roundtrip() {
+    let dir = std::env::temp_dir().join("tessel_d2b_roundtrip_test");
+    let _ = std::fs::create_dir_all(&dir);
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    scene.active_mode = tessel_core::AppMode::LowPoly;
+
+    // 1. New sculpt brushes: flatten, pinch, draw_sharp (+ undo)
+    let sph = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "TitanHead", "kind": "sphere", "size": 2.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let head_id = sph["node_id"].as_u64().unwrap();
+    let orig_verts = scene.lowpoly_meshes[&NodeId(head_id)].vertices.clone();
+
+    for brush in ["flatten", "pinch", "draw_sharp"] {
+        let res = execute_tool_call(
+            "mesh_sculpt_stroke",
+            &json!({
+                "node_id": head_id,
+                "brush": brush,
+                "center": [0.4, 1.5, 0.4],
+                "normal": [0.0, 1.0, 0.0],
+                "radius": 0.9,
+                "strength": 0.65,
+                "mirror_x": true,
+                "falloff": "smooth"
+            }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(res["ok"], json!(true), "brush {brush} failed");
+        assert_eq!(res["brush"], json!(brush));
+        assert_ne!(
+            scene.lowpoly_meshes[&NodeId(head_id)].vertices,
+            orig_verts,
+            "brush {brush} must deform vertices"
+        );
+        history.undo(&mut scene).unwrap();
+        assert_eq!(
+            scene.lowpoly_meshes[&NodeId(head_id)].vertices,
+            orig_verts,
+            "undo for brush {brush} must restore exact vertices"
+        );
+    }
+
+    // 2. Soft falloff on mesh_paint_spot (both 3D seam-aware and 2D UV + undo)
+    let _ = execute_tool_call(
+        "mesh_fill_texture",
+        &json!({ "node_id": head_id, "palette_index": 2 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let paint_3d = execute_tool_call(
+        "mesh_paint_spot",
+        &json!({
+            "node_id": head_id,
+            "point": [0.0, 2.0, 0.0],
+            "normal": [0.0, 1.0, 0.0],
+            "radius_world": 0.8,
+            "across_seams": true,
+            "palette_index": 4,
+            "falloff": "smooth",
+            "hardness": 0.2,
+            "opacity": 0.75
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(paint_3d["ok"], json!(true));
+    assert_eq!(paint_3d["falloff"], json!("smooth"));
+    assert!((paint_3d["hardness"].as_f64().unwrap() - 0.2).abs() < 1e-5);
+    assert!((paint_3d["opacity"].as_f64().unwrap() - 0.75).abs() < 1e-5);
+    let tex_after_3d = scene.lowpoly_meshes[&NodeId(head_id)]
+        .texture
+        .as_ref()
+        .unwrap()
+        .rgba
+        .clone();
+    history.undo(&mut scene).unwrap();
+    assert_ne!(
+        scene.lowpoly_meshes[&NodeId(head_id)]
+            .texture
+            .as_ref()
+            .unwrap()
+            .rgba,
+        tex_after_3d
+    );
+
+    let paint_2d = execute_tool_call(
+        "mesh_paint_spot",
+        &json!({
+            "node_id": head_id,
+            "uv": [0.5, 0.5],
+            "radius_px": 24.0,
+            "palette_index": 5,
+            "falloff": "linear",
+            "opacity": 0.6
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(paint_2d["ok"], json!(true));
+    assert_eq!(paint_2d["falloff"], json!("linear"));
+    assert_eq!(paint_2d["hardness"], json!(0.0));
+    history.undo(&mut scene).unwrap();
+
+    // 3. Organic voxel smooth remesh (dual_contouring & laplacian) on voxel_convert_to_lowpoly
+    let vox = execute_tool_call(
+        "voxel_create_volume",
+        &json!({ "name": "OrganicRock" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let vox_id = vox["node_id"].as_u64().unwrap();
+    execute_tool_call(
+        "voxel_fill_ellipsoid",
+        &json!({
+            "node_id": vox_id,
+            "center": [0, 0, 0],
+            "radii": [3, 3, 3],
+            "palette_index": 3
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    let dc = execute_tool_call(
+        "voxel_convert_to_lowpoly",
+        &json!({
+            "node_id": vox_id,
+            "name": "OrganicRockDC",
+            "mode": "dual_contouring",
+            "smooth_iterations": 2,
+            "auto_smooth_angle_deg": 45.0
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(dc["ok"], json!(true));
+    assert_eq!(dc["mode"], json!("dual_contouring"));
+    assert_eq!(dc["smooth_shading"], json!(true));
+    let dc_id = NodeId(dc["new_node_id"].as_u64().unwrap());
+    let dc_mesh = &scene.lowpoly_meshes[&dc_id];
+    assert!(dc_mesh.smooth_shading);
+    assert_eq!(dc_mesh.auto_smooth_angle_deg, Some(45.0));
+    assert_eq!(
+        tessel_core::validate_mesh_topology(dc_mesh).non_manifold_edges,
+        0
+    );
+    history.undo(&mut scene).unwrap();
+    assert!(!scene.lowpoly_meshes.contains_key(&dc_id));
+
+    let lap = execute_tool_call(
+        "voxel_convert_to_lowpoly",
+        &json!({
+            "node_id": vox_id,
+            "name": "OrganicRockLap",
+            "mode": "laplacian",
+            "smooth_iterations": 3,
+            "preserve_volume": true
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(lap["ok"], json!(true));
+    assert_eq!(lap["mode"], json!("laplacian"));
+    assert!(lap["faces"].as_u64().unwrap() > 0);
+    history.undo(&mut scene).unwrap();
+
+    // 4. mesh_create_billboard (crossed foliage & camera_spherical steam + mesh_set_material billboard_mode + View Renderer guard)
+    let bb_foliage = execute_tool_call(
+        "mesh_create_billboard",
+        &json!({
+            "name": "BushCard",
+            "width": 1.6,
+            "height": 1.8,
+            "style": "crossed",
+            "planes": 3,
+            "preset": "foliage",
+            "palette_index": 5,
+            "texture_size": 64,
+            "position": [2.0, 0.0, -1.0]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(bb_foliage["ok"], json!(true));
+    assert_eq!(bb_foliage["style"], json!("crossed"));
+    assert_eq!(bb_foliage["billboard_mode"], json!("none"));
+    assert_eq!(bb_foliage["faces"], json!(3));
+    assert_eq!(bb_foliage["has_texture"], json!(true));
+
+    let bb_steam = execute_tool_call(
+        "mesh_create_billboard",
+        &json!({
+            "name": "TitanSteam",
+            "width": 3.0,
+            "height": 3.0,
+            "style": "camera_spherical",
+            "preset": "soft_puff",
+            "palette_index": 2,
+            "opacity": 0.8,
+            "texture_size": 64
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(bb_steam["ok"], json!(true));
+    assert_eq!(bb_steam["billboard_mode"], json!("spherical"));
+    let steam_id = bb_steam["node_id"].as_u64().unwrap();
+    let mat_upd = execute_tool_call(
+        "mesh_set_material",
+        &json!({ "node_id": steam_id, "billboard_mode": "cylindrical" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(mat_upd["billboard_mode"], json!("cylindrical"));
+    assert_eq!(
+        scene.lowpoly_meshes[&NodeId(steam_id)]
+            .material
+            .billboard_mode,
+        tessel_core::BillboardMode::Cylindrical
+    );
+
+    // View Renderer read-only lock blocks mesh_create_billboard
+    scene.view_renderer.active = true;
+    let blocked = execute_tool_call(
+        "mesh_create_billboard",
+        &json!({ "name": "BlockedCard" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    );
+    assert!(matches!(
+        blocked,
+        Err(AiError::Core(tessel_core::CoreError::ViewRendererReadOnly))
+    ));
+    scene.view_renderer.active = false;
+
+    history.undo(&mut scene).unwrap(); // undo set_material
+    history.undo(&mut scene).unwrap(); // undo create billboard
+    assert!(!scene.nodes.contains_key(&NodeId(steam_id)));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
