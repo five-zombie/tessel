@@ -1,6 +1,6 @@
 # Post-v5.9 Dynamic Settings, Hardcode Removal & GUI↔MCP 1:1 Parity Plan
 
-**Status:** `DONE` (`S1–S5: DONE`)
+**Status:** `DONE` (`S1–S5: DONE`, S5 final parity commit `b4d3ff5`)
 
 ## Model Routing
 
@@ -58,7 +58,7 @@ Plan ini menyatukan dan menuntaskan seluruh temuan dari tiga dokumen audit terba
      - Jadikan sidebar kanan `resizable(true)` (`.default_width(256.0).width_range(220.0..=420.0)`) dengan jumlah kolom Palette adaptif terhadap `ui.available_width()`.
      - Satukan `OrbitCamera::default_showcase()` & `OrbitCamera::DEFAULT_FOV_Y_RADIANS` di `tessel-render`.
 
-### Fase S2 — Panel GUI untuk Fitur `SceneState`/MCP yang Sudah Ada
+### Fase S2 — Panel GUI untuk Fitur `SceneState`/MCP yang Sudah Ada (`DONE`)
 - **Model & Effort**: `required_model: hydrogen` | `effort: medium`
 - **Deliverables** (100% di `tessel-app`, memakai `Command` yang sudah tersedia):
   1. **Lighting & Atmosphere**: Tambahkan selector `LookDevPreset` (`Daylight`/`Night`/`Indoor`/`Sunset`) dan `NprLookParams` (`MSAA 1×/4×`, `Hatching Strength`).
@@ -66,7 +66,7 @@ Plan ini menyatukan dan menuntaskan seluruh temuan dari tiga dokumen audit terba
   3. **Transform & Material**: Tambahkan sub-section collapsible `Metadata & Collision` untuk `NodeExtras` dan `CollisionHull`, serta tombol `Duplicate` di Scene Outliner.
   4. **Pixel & Export Dialog**: Tambahkan kontrol `Pixel FPS` di Pixel Timeline, `Export Sprite Sheet` & `Viewport Screenshot (PNG)` di Export Dialog, serta `Import .vox` di menu File/Top Bar.
 
-### Fase S3 — Dynamic Environment, Lighting, Grid, Ground Shadow & Sumi-e Shader
+### Fase S3 — Dynamic Environment, Lighting, Grid, Ground Shadow & Sumi-e Shader (`DONE`)
 - **Model & Effort**: `required_model: neon` | `effort: high`
 - **Deliverables**:
   1. Tambah `EnvironmentSettings` & `LightingSettings` di `tessel-core` (`#[serde(default)]`, `Command::SetEnvironmentSettings`, `Command::SetLightingSettings`) untuk:
@@ -76,7 +76,7 @@ Plan ini menyatukan dan menuntaskan seluruh temuan dari tiga dokumen audit terba
   2. Perluas `SumieSettings` dengan `band_thresholds`, `paper_grain_scale`, `ink_rim_power`, `outline_distance_scale`, serta opsi `bloom_radius` & `allow_post_process_in_npr` di `PostProcessSettings`.
   3. Update `ShadowMapUniform` / `GridUniform` / WGSL shaders (`mesh_3d.wgsl`, `outline_hull.wgsl`, `grid.wgsl`, `ground_shadow.wgsl`, `glass_3d.wgsl`, `post_process_pass.rs`), panel GUI terkait, dan MCP tools (`scene_set_environment`, `scene_set_lighting`, `viewport_set_grid`).
 
-### Fase S4 — Low-Poly / Mesh / Bake / Paint / Pixel Onion-Skin & Export Options Parity
+### Fase S4 — Low-Poly / Mesh / Bake / Paint / Pixel Onion-Skin & Export Options Parity (`DONE`)
 - **Model & Effort**: `required_model: neon` | `effort: high`
 - **Deliverables**:
   1. **Low-Poly & Mesh GUI**: Panel Procedural Mesh (`Lathe`, `Loft`, `Extruded Polygon`, `Curve Tube`, `Ribbon`), Deformers (`Taper`, `Bend`, `Join`, `Set Origin`, `Cleanup`, `Preflight`), dan 3D Texture Paint Layers + full `Bake Maps` (AO/Curvature/Thickness/Normal, resolusi hingga `2048`/`4096`).

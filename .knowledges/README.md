@@ -17,7 +17,7 @@
   - `plan-model-routing-rule.md`: Executable rule penentuan model (`Neon` vs `Hydrogen`) dan schema attachment untuk dokumen plan.
 - **`roadmap/`** — Rencana implementasi bertahap:
   - `plan.md`: Rencana eksekusi milestone Phase 0–7 (v1.0 Foundation).
-  - `tini-plan.md`: Status baseline workspace terkini (`v5.9`, **216 MCP tools** / **211 Direct AI**, `v1.0`–`v5.9` + Post-v5.3 Phase A–C + Post-v5.4 Phase F–I + Post-v5.9 Phase J–R + Dynamic Settings Parity `S1–S5` + Completed Sub-Phases **B1–B4, B3a, C2a, C3b, D1a, D3a: DONE** + **Phase W (`W1–W4`): DONE** + **Audit v5 Remediation (`X1–X6d: DONE`)** + **IBL/Hemisphere & Multi-Light (`C1a–C1b`): DONE** + **Real-Time SSAO (`C1c`: DONE)** + **Soft Shadows, Wrap/SSS & Dissolve (`C2a–C2b`: DONE)** + **Post-Process Grading, DoF & Reflections (`C2c–C2d`: DONE)** + **Tessel & Tessel Studio Modular Format (`MF1a–MF6`: DONE)**, **557/557 tests passing**, **26/26 `gpu_smoke`**).
+  - `tini-plan.md`: Status baseline workspace terkini (`v5.9`, **216 MCP tools** / **211 Direct AI**, `v1.0`–`v5.9` + Post-v5.3 Phase A–C + Post-v5.4 Phase F–I + Post-v5.9 Phase J–R + Dynamic Settings Parity `S1–S5` + Completed Sub-Phases **B1–B4, B3a, C2a, C3b, D1a, D3a: DONE** + **Phase W (`W1–W4`): DONE** + **Audit v5 Remediation (`X1–X6d: DONE`)** + **IBL/Hemisphere & Multi-Light (`C1a–C1b`): DONE** + **Real-Time SSAO (`C1c`: DONE)** + **Soft Shadows, Wrap/SSS & Dissolve (`C2a–C2b`: DONE)** + **Post-Process Grading, DoF & Reflections (`C2c–C2d`: DONE)** + **Tessel & Tessel Studio Modular Format (`MF1a–MF6`: DONE)**, **559/559 tests passing**, **26/26 `gpu_smoke`**).
   - `post-v5-3-roadmap-plan.md`: Roadmap terpadu pasca-`v5.3` (`DONE`).
   - `post-v5-4-hardening-and-stabilization-plan.md`: Roadmap pasca-`v5.4` (`DONE`).
   - `post-v5-9-audit-and-polish-plan.md`: Roadmap pasca-`v5.9` (`DONE`).
@@ -25,7 +25,7 @@
   - `post-v5-9-rig-connector-groups-and-rig-io-plan.md`: Roadmap pasca-`v5.9` (`DONE`).
   - `post-v5-9-cinematic-hdr-rendering-plan.md`: Roadmap pasca-`v5.9` (`DONE`).
   - `post-v5-9-large-scene-nav-and-shortcuts-plan.md`: Roadmap pasca-`v5.9` (`DONE`).
-  - `post-v5-9-dynamic-settings-and-gui-mcp-parity-plan.md`: Roadmap pasca-`v5.9` (`DONE`).
+  - `post-v5-9-dynamic-settings-and-gui-mcp-parity-plan.md`: Roadmap pasca-`v5.9` (`DONE` — `S1–S5: DONE`, commit `b4d3ff5`).
   - `external-tester-audit-plan.md`: Roadmap & Plan **External Tester Audit** (`DONE` — T1–T4 selesai, 405/405 tests passing, 9/9 `verify_t3.py` passing, merujuk ke `roasted/phases-t4-a2-a3-b1-b2-audit_v1.md`).
   - `post-v5-9-external-feedback-plan.md`: Indeks **External Feedback (`1.txt`–`9.txt`)** (`DONE` — `A1–A4, B1, B2: DONE`; `B3–D3` dipecah ke 12 tini-plan).
   - `post-v5-9-mcp-workspaces-plan.md`: Roadmap & Plan **MCP Workspaces** (`DONE` — `W1–W4` selesai & diaudit di `roasted/phase-w-mcp-workspaces-audit_v1.md`, 428/428 tests passing).
