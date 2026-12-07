@@ -491,13 +491,14 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_extrude_face",
-            "description": "Extrude one or more Low-Poly faces outward (distance > 0) or inward (distance < 0) along face normal. Target via explicit 'face_id' OR spatial filter ('normal_dir', 'facing', 'y_range').",
+            "description": "Extrude one or more Low-Poly faces outward (distance > 0) or inward (distance < 0) along face normal, with optional live X-symmetry ('mirror_x': true). Target via explicit 'face_id' OR spatial filter ('normal_dir', 'facing', 'y_range').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer", "minimum": 1 },
                     "face_id": { "type": "integer", "minimum": 0 },
                     "distance": { "type": "number" },
+                    "mirror_x": { "type": "boolean", "description": "Live X-symmetry: simultaneously extrude each target face's X-mirrored counterpart across x=0 with shared center seams (default false)" },
                     "normal_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "facing": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z", "top", "bottom", "front", "back", "left", "right"] },
                     "y_range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
@@ -507,13 +508,14 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_inset_face",
-            "description": "Inset one or more Low-Poly faces toward centroid by factor (0.05..0.9). Target via explicit 'face_id' OR spatial filter ('normal_dir', 'facing', 'y_range').",
+            "description": "Inset one or more Low-Poly faces toward centroid by factor (0.05..0.9), with optional live X-symmetry ('mirror_x': true). Target via explicit 'face_id' OR spatial filter ('normal_dir', 'facing', 'y_range').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer", "minimum": 1 },
                     "face_id": { "type": "integer", "minimum": 0 },
                     "factor": { "type": "number", "minimum": 0.05, "maximum": 0.9 },
+                    "mirror_x": { "type": "boolean", "description": "Live X-symmetry: simultaneously inset each target face's X-mirrored counterpart across x=0 (default false)" },
                     "normal_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "facing": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z", "top", "bottom", "front", "back", "left", "right"] },
                     "y_range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
@@ -555,13 +557,14 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_move_vertices",
-            "description": "Move Low-Poly vertices by a 3D delta [dx, dy, dz] with optional spatial filter ('normal_dir', 'facing', 'y_range') and proportional editing ('falloff_radius', 'falloff_type': smooth/linear/sharp) (Phase D1d).",
+            "description": "Move Low-Poly vertices by a 3D delta [dx, dy, dz] with optional live X-symmetry ('mirror_x': true), spatial filter ('normal_dir', 'facing', 'y_range'), and proportional editing ('falloff_radius', 'falloff_type': smooth/linear/sharp) (Phase D1d/D2a).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer" },
                     "vertex_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 1 },
                     "delta": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "mirror_x": { "type": "boolean", "description": "Live X-symmetry: move each vertex's X-mirrored counterpart by [-dx, dy, dz] and keep x=0 seam vertices centered (default false)" },
                     "falloff_radius": { "type": "number", "minimum": 0.0001, "description": "Optional proportional editing influence radius in local meters" },
                     "falloff_type": { "type": "string", "enum": ["smooth", "linear", "sharp"], "description": "Proportional editing distance curve (default 'smooth')" },
                     "normal_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
@@ -1296,6 +1299,47 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer", "minimum": 1 }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_boolean",
+            "description": "Perform a manifold-safe CSG Boolean ('union', 'difference', or 'intersection') between target and operand Low-Poly meshes in target local space, preserving per-face materials (undoable). Ideal for arched gates, doorway cutouts, and sculpted eye/mouth sockets (Phase D2a).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "operation": { "type": "string", "enum": ["union", "difference", "intersection"], "description": "Boolean solid operation: 'union' (A U B), 'difference' (A \\ B), or 'intersection' (A ∩ B)" },
+                    "target_node_id": { "type": "integer", "minimum": 1, "description": "Primary mesh node ID (A)" },
+                    "target_node_name": { "type": "string", "description": "Exact name or unique glob pattern of primary mesh A" },
+                    "operand_node_id": { "type": "integer", "minimum": 1, "description": "Secondary/cutter mesh node ID (B)" },
+                    "operand_node_name": { "type": "string", "description": "Exact name or unique glob pattern of cutter mesh B" },
+                    "delete_operand": { "type": "boolean", "description": "Delete operand node after boolean (default true when mutating target in place, false when output_name is set)" },
+                    "output_name": { "type": "string", "description": "Optional name for a newly created output node instead of replacing target_node_id in place" }
+                },
+                "required": ["operation"]
+            }
+        }),
+        json!({
+            "name": "mesh_bridge",
+            "description": "Bridge/stitch two edge loops ('mode': 'edge_loop', explicit or auto-opened facing caps across two meshes or within one mesh) OR fuse two meshes with a local SDF smooth-min voxel-remesh union ('mode': 'voxel_remesh') for seamless organic head/neck/shoulder transitions (undoable) (Phase D2a).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["edge_loop", "voxel_remesh"], "description": "Stitching strategy: 'edge_loop' (default) or 'voxel_remesh' (organic smooth-min SDF Surface Nets union)" },
+                    "target_node_id": { "type": "integer", "minimum": 1, "description": "Primary Low-Poly mesh node ID" },
+                    "target_node_name": { "type": "string", "description": "Exact name or unique glob pattern of primary mesh" },
+                    "other_node_id": { "type": "integer", "minimum": 1, "description": "Second Low-Poly mesh node ID (required for 'voxel_remesh'; optional for single-mesh 'edge_loop')" },
+                    "other_node_name": { "type": "string", "description": "Exact name or unique glob pattern of second mesh" },
+                    "loop_a": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 3, "description": "Optional ordered vertex indices for edge loop A on target mesh ('edge_loop' mode)" },
+                    "loop_b": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 3, "description": "Optional ordered vertex indices for edge loop B on other mesh or target mesh ('edge_loop' mode)" },
+                    "segments": { "type": "integer", "minimum": 1, "maximum": 16, "description": "Longitudinal quad ring subdivisions in 'edge_loop' mode (default 2)" },
+                    "smoothness": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Hermite profile blend weight in 'edge_loop' mode (default 0.35)" },
+                    "resolution": { "type": "integer", "minimum": 8, "maximum": 64, "description": "Voxel grid resolution along longest axis in 'voxel_remesh' mode (default 28)" },
+                    "blend_radius": { "type": "number", "minimum": 0.0, "maximum": 5.0, "description": "Organic smooth-minimum fillet radius in meters in 'voxel_remesh' mode (default 0.08)" },
+                    "smooth_iterations": { "type": "integer", "minimum": 0, "maximum": 10, "description": "Volume-preserving Taubin smoothing passes (default 2)" },
+                    "palette_index": { "type": "integer", "minimum": 1, "maximum": 255, "description": "Optional palette index override for bridge faces" },
+                    "delete_other": { "type": "boolean", "description": "Delete other_node_id after bridging (default true when mutating target in place, false when output_name is set)" },
+                    "output_name": { "type": "string", "description": "Optional name for a newly created output node instead of replacing target_node_id in place" }
                 }
             }
         }),

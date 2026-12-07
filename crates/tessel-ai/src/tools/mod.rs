@@ -191,7 +191,7 @@ fn enrich_workspace_id_schemas(tools: &mut [Value]) {
 
 /// Single source of truth for tool schemas shared by both Direct AI and MCP `tools/list`.
 pub fn tool_definitions() -> Vec<Value> {
-    let mut tools = Vec::with_capacity(227);
+    let mut tools = Vec::with_capacity(229);
     tools.extend(scene::scene_tools());
     tools.extend(voxel::voxel_tools());
     tools.extend(pixel::pixel_tools());
@@ -231,9 +231,9 @@ mod tests {
     use crate::translator::execute_tool_call;
 
     #[test]
-    fn tool_definitions_has_227_unique_tools() {
+    fn tool_definitions_has_229_unique_tools() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 227);
+        assert_eq!(defs.len(), 229);
         let names: HashSet<&str> = defs
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))

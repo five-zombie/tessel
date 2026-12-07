@@ -201,10 +201,26 @@ pub enum Command {
         face_id: FaceId,
         distance: f32,
     },
+    /// Region-aware multi-face extrusion with optional live X-symmetry (`D2a`).
+    ExtrudeMeshFaces {
+        node_id: NodeId,
+        face_ids: Vec<FaceId>,
+        distance: f32,
+        #[serde(default)]
+        mirror_x: bool,
+    },
     InsetMeshFace {
         node_id: NodeId,
         face_id: FaceId,
         factor: f32,
+    },
+    /// Multi-face inset with optional live X-symmetry (`D2a`).
+    InsetMeshFaces {
+        node_id: NodeId,
+        face_ids: Vec<FaceId>,
+        factor: f32,
+        #[serde(default)]
+        mirror_x: bool,
     },
     TranslateMeshFace {
         node_id: NodeId,
@@ -219,6 +235,8 @@ pub enum Command {
         falloff_radius: Option<f32>,
         #[serde(default)]
         falloff_type: crate::mesh::ProportionalFalloff,
+        #[serde(default)]
+        mirror_x: bool,
     },
     SetMeshVertex {
         node_id: NodeId,
@@ -743,6 +761,24 @@ pub enum Command {
     DisplaceMeshNoise {
         node_id: NodeId,
         params: crate::mesh::DisplaceNoiseParams,
+    },
+    /// Manifold-safe CSG Boolean (`Union`, `Difference`, `Intersection`) between two LowPoly meshes (`D2a`).
+    BooleanLowPolyMesh {
+        target_node_id: NodeId,
+        operand_node_id: NodeId,
+        operation: crate::mesh::CsgOperation,
+        delete_operand: bool,
+        #[serde(default)]
+        output_name: Option<String>,
+    },
+    /// Bridges/stitches edge loops or performs local SDF voxel-remesh smooth union (`D2a`).
+    BridgeLowPolyMeshes {
+        target_node_id: NodeId,
+        other_node_id: Option<NodeId>,
+        params: crate::mesh::MeshBridgeParams,
+        delete_other: bool,
+        #[serde(default)]
+        output_name: Option<String>,
     },
     SetNodeExtras {
         node_id: NodeId,
@@ -1288,7 +1324,9 @@ impl Command {
             | Self::CreateSweepMesh { .. }
             | Self::ImportLowPolyMesh { .. }
             | Self::ExtrudeMeshFace { .. }
+            | Self::ExtrudeMeshFaces { .. }
             | Self::InsetMeshFace { .. }
+            | Self::InsetMeshFaces { .. }
             | Self::TranslateMeshFace { .. }
             | Self::MoveMeshVertices { .. }
             | Self::SetMeshVertex { .. }
@@ -1347,7 +1385,9 @@ impl Command {
             | Self::ArrayLinearMesh { .. }
             | Self::ArrayRadialMesh { .. }
             | Self::LoopCutMesh { .. }
-            | Self::DisplaceMeshNoise { .. } => mesh_cmd::apply(self, scene),
+            | Self::DisplaceMeshNoise { .. }
+            | Self::BooleanLowPolyMesh { .. }
+            | Self::BridgeLowPolyMeshes { .. } => mesh_cmd::apply(self, scene),
             Self::UpdateAnimationClipMeta { .. }
             | Self::ApplyBipedRig
             | Self::ApplyHumanoidRig

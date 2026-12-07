@@ -33,14 +33,19 @@ pub use npr::{
 };
 pub use ops::{
     apply_primitive_anchor, array_linear_mesh, array_radial_mesh, bake_mesh_array_copies,
-    compute_linear_array_transforms, compute_radial_array_transforms,
-    compute_relative_instance_transforms, displace_mesh_noise, loop_cut_mesh,
-    move_mesh_vertices_proportional, normalize_imported_mesh, parse_facing_direction,
-    perlin_noise_3d, select_faces_by_filter, select_vertices_by_filter, simplex_noise_3d,
-    DisplaceDirection, DisplaceNoiseKind, DisplaceNoiseParams, LinearArrayParams, LoopCutParams,
-    LoopCutResult, LoopCutTarget, MeshImportNormalizeOptions, MeshNormalizeReport,
+    boolean_meshes, boolean_meshes_local, bridge_meshes, compute_linear_array_transforms,
+    compute_radial_array_transforms, compute_relative_instance_transforms, displace_mesh_noise,
+    expand_faces_mirror_x, extrude_faces_with_mirror_x, find_mirror_x_face, find_mirror_x_vertex,
+    inset_faces_with_mirror_x, loop_cut_mesh, mirror_x_vec, move_mesh_vertices_proportional,
+    move_mesh_vertices_symmetric, normalize_imported_mesh, parse_facing_direction, perlin_noise_3d,
+    select_faces_by_filter, select_vertices_by_filter, simplex_noise_3d, symmetry_tolerance,
+    CsgBooleanResult, CsgOperation, DisplaceDirection, DisplaceNoiseKind, DisplaceNoiseParams,
+    LinearArrayParams, LoopCutParams, LoopCutResult, LoopCutTarget, MeshBridgeMode,
+    MeshBridgeParams, MeshBridgeResult, MeshImportNormalizeOptions, MeshNormalizeReport,
     MeshSpatialFilter, ProportionalFalloff, RadialArrayParams, TerrainParams,
-    DEFAULT_SPATIAL_NORMAL_MIN_DOT, MAX_ARRAY_COUNT, MAX_LOOP_CUTS,
+    DEFAULT_SPATIAL_NORMAL_MIN_DOT, MAX_ARRAY_COUNT, MAX_BRIDGE_REMESH_RESOLUTION,
+    MAX_BRIDGE_SEGMENTS, MAX_BRIDGE_SMOOTH_ITERATIONS, MAX_CSG_INPUT_TRIANGLES,
+    MAX_CSG_OUTPUT_TRIANGLES, MAX_LOOP_CUTS, MIN_BRIDGE_REMESH_RESOLUTION,
 };
 pub use paint::{
     paint_mesh_gradient, paint_mesh_spot_3d, GradientBlendMode, PaintGradientParams,

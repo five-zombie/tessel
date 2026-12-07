@@ -1,20 +1,26 @@
 mod array;
+mod bridge;
+mod csg;
 mod displace;
 mod edit;
 mod loop_cut;
 mod primitives;
 mod spatial_select;
+mod symmetry;
 mod topology;
 
 #[cfg(test)]
 mod tests;
 
 pub use array::*;
+pub use bridge::*;
+pub use csg::*;
 pub use displace::*;
 pub use edit::*;
 pub use loop_cut::*;
 pub use primitives::*;
 pub use spatial_select::*;
+pub use symmetry::*;
 pub use topology::*;
 
 /// Computes area-weighted smooth per-vertex normals across all faces of `mesh`,

@@ -3,6 +3,7 @@ mod guards;
 mod helpers;
 mod mesh;
 mod mesh_d1;
+mod mesh_d2;
 mod pixel;
 mod project;
 mod scene;
@@ -163,7 +164,10 @@ pub(crate) fn execute_tool_call_with_context_and_group(
         BTreeSet::new()
     };
     let touched_node_hint = if should_sync_refs {
-        args.get("node_id").and_then(Value::as_u64).map(NodeId)
+        args.get("node_id")
+            .or_else(|| args.get("target_node_id"))
+            .and_then(Value::as_u64)
+            .map(NodeId)
     } else {
         None
     };

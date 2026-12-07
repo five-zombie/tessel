@@ -1046,18 +1046,21 @@ pub(super) fn execute_move_vertices(
         }
     };
 
-    let affected_vertices = {
+    let mirror_x = parse_opt_bool_default(args, "mirror_x", false)?;
+
+    let (affected_vertices, effective_vertex_ids) = {
         let mesh = scene.lowpoly_meshes.get(&node_id).ok_or_else(|| {
             AiError::InvalidArguments(format!("low-poly mesh not found for node_id {}", node_id.0))
         })?;
-        let (_, cnt) = tessel_core::move_mesh_vertices_proportional(
+        let (_, cnt, eff) = tessel_core::move_mesh_vertices_symmetric(
             mesh,
             &vertex_ids,
             delta,
             falloff_radius,
             falloff_type,
+            mirror_x,
         )?;
-        cnt
+        (cnt, eff)
     };
 
     history.execute(
@@ -1068,13 +1071,15 @@ pub(super) fn execute_move_vertices(
             delta,
             falloff_radius,
             falloff_type,
+            mirror_x,
         },
     )?;
     let mut resp = json!({
         "ok": true,
         "node_id": node_id.0,
-        "vertex_ids": vertex_ids,
-        "affected_vertices": affected_vertices
+        "vertex_ids": effective_vertex_ids,
+        "affected_vertices": affected_vertices,
+        "mirror_x": mirror_x
     });
     if let Some(r) = falloff_radius {
         resp["falloff_radius"] = json!(r);

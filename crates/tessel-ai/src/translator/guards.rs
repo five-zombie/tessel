@@ -157,6 +157,20 @@ fn resolve_target_node_for_guard(args: &Value, scene: &SceneState) -> Option<Nod
     if let Ok(Some(id)) = resolve_optional_single_node_id(args, "node_id", "node_name", scene) {
         return Some(id);
     }
+    if let Some(id) = args
+        .get("target_node_id")
+        .and_then(Value::as_u64)
+        .map(NodeId)
+    {
+        if scene.nodes.contains_key(&id) {
+            return Some(id);
+        }
+    }
+    if let Ok(Some(id)) =
+        resolve_optional_single_node_id(args, "target_node_id", "target_node_name", scene)
+    {
+        return Some(id);
+    }
     None
 }
 

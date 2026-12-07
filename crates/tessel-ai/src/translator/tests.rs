@@ -7605,3 +7605,275 @@ fn phase_d1c_and_d1d_loop_cut_noise_autosmooth_modifiers_spatial_filter_and_prop
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn phase_d2a_csg_boolean_bridge_stitch_and_live_symmetry_mirror_x_mcp_roundtrip() {
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let dir = std::env::temp_dir().join("tessel_d2a_csg_bridge_mirror_mcp_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. CSG Boolean Difference (Wall minus Gate cutter) + Undo/Redo + output_name Union/Intersection
+    let wall = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "Wall", "kind": "cube", "size": [4.0, 4.0, 1.0], "palette_index": 2 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let wall_id = wall["node_id"].as_u64().unwrap();
+
+    let gate = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "GateCutter", "kind": "cube", "size": [1.5, 2.5, 2.0], "palette_index": 5 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let gate_id = gate["node_id"].as_u64().unwrap();
+
+    // Create a non-destructive Intersection copy first via output_name
+    let inter = execute_tool_call(
+        "mesh_boolean",
+        &json!({
+            "operation": "intersection",
+            "target_node_name": "Wall",
+            "operand_node_name": "GateCutter",
+            "output_name": "GateIntersection"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(inter["ok"], json!(true));
+    assert_eq!(inter["operation"], json!("intersection"));
+    assert_eq!(inter["deleted_operand"], json!(false));
+    assert_eq!(inter["non_manifold_edges"], json!(0));
+    assert_eq!(inter["is_watertight"], json!(true));
+    assert_eq!(scene.nodes.len(), 3);
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.nodes.len(), 2);
+
+    // Cut doorway in-place on Wall (deletes GateCutter by default) + Undo restores GateCutter & Wall
+    let diff = execute_tool_call(
+        "mesh_boolean",
+        &json!({
+            "operation": "difference",
+            "target_node_id": wall_id,
+            "operand_node_id": gate_id
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(diff["ok"], json!(true));
+    assert_eq!(diff["deleted_operand"], json!(true));
+    assert_eq!(diff["non_manifold_edges"], json!(0));
+    assert_eq!(diff["boundary_edges"], json!(0));
+    assert_eq!(diff["is_watertight"], json!(true));
+    assert!(!scene.nodes.contains_key(&NodeId(gate_id)));
+    history.undo(&mut scene).unwrap();
+    assert!(scene.nodes.contains_key(&NodeId(gate_id)));
+    assert_eq!(scene.lowpoly_meshes[&NodeId(wall_id)].faces.len(), 6);
+
+    // Union Wall + GateCutter
+    let uni = execute_tool_call(
+        "mesh_boolean",
+        &json!({
+            "operation": "union",
+            "target_node_id": wall_id,
+            "operand_node_id": gate_id,
+            "delete_operand": false
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(uni["ok"], json!(true));
+    assert_eq!(uni["non_manifold_edges"], json!(0));
+    assert_eq!(uni["is_watertight"], json!(true));
+    assert!(scene.nodes.contains_key(&NodeId(gate_id)));
+    history.undo(&mut scene).unwrap();
+
+    // View Renderer read-only guard blocks mesh_boolean and mesh_bridge
+    scene.view_renderer.active = true;
+    let vr_bool = execute_tool_call(
+        "mesh_boolean",
+        &json!({
+            "operation": "union",
+            "target_node_id": wall_id,
+            "operand_node_id": gate_id
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(vr_bool.structured_code(), "VIEW_RENDERER_READ_ONLY");
+    let vr_bridge = execute_tool_call(
+        "mesh_bridge",
+        &json!({
+            "mode": "edge_loop",
+            "target_node_id": wall_id,
+            "other_node_id": gate_id
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(vr_bridge.structured_code(), "VIEW_RENDERER_READ_ONLY");
+    scene.view_renderer.active = false;
+
+    // 2. mesh_bridge: Edge-Loop bridge & Voxel-Remesh organic smooth union (Neck + Head) + Undo
+    let neck = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "Neck", "kind": "cylinder", "size": 1.0, "palette_index": 3 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let neck_id = neck["node_id"].as_u64().unwrap();
+    let head = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "Head", "kind": "sphere", "size": 1.2, "position": [0.0, 1.3, 0.0], "palette_index": 4 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let head_id = head["node_id"].as_u64().unwrap();
+
+    let edge_bridge = execute_tool_call(
+        "mesh_bridge",
+        &json!({
+            "mode": "edge_loop",
+            "target_node_name": "Neck",
+            "other_node_name": "Head",
+            "segments": 3,
+            "smoothness": 0.4,
+            "smooth_iterations": 1,
+            "output_name": "BridgedHeadNeck"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(edge_bridge["ok"], json!(true));
+    assert_eq!(edge_bridge["mode"], json!("edge_loop"));
+    assert_eq!(edge_bridge["non_manifold_edges"], json!(0));
+    assert_eq!(edge_bridge["is_watertight"], json!(true));
+    history.undo(&mut scene).unwrap();
+
+    let voxel_bridge = execute_tool_call(
+        "mesh_bridge",
+        &json!({
+            "mode": "voxel_remesh",
+            "target_node_id": neck_id,
+            "other_node_id": head_id,
+            "resolution": 18,
+            "blend_radius": 0.12,
+            "smooth_iterations": 2,
+            "delete_other": true
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(voxel_bridge["ok"], json!(true));
+    assert_eq!(voxel_bridge["mode"], json!("voxel_remesh"));
+    assert_eq!(voxel_bridge["deleted_other"], json!(true));
+    assert_eq!(voxel_bridge["non_manifold_edges"], json!(0));
+    assert_eq!(voxel_bridge["boundary_edges"], json!(0));
+    assert_eq!(voxel_bridge["is_watertight"], json!(true));
+    assert!(!scene.nodes.contains_key(&NodeId(head_id)));
+    history.undo(&mut scene).unwrap();
+    assert!(scene.nodes.contains_key(&NodeId(head_id)));
+
+    // 3. Live Symmetry `mirror_x: true` on mesh_extrude_face, mesh_inset_face, and mesh_move_vertices
+    let sym = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "SymCube", "kind": "cube", "size": 2.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let sym_id = sym["node_id"].as_u64().unwrap();
+
+    // Extrude +X face with mirror_x: true -> expands both +X and -X symmetrically
+    let ext = execute_tool_call(
+        "mesh_extrude_face",
+        &json!({ "node_id": sym_id, "facing": "+x", "distance": 0.5, "mirror_x": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(ext["ok"], json!(true));
+    assert_eq!(ext["mirror_x"], json!(true));
+    assert_eq!(ext["extruded_count"], json!(2));
+    let (mn, mx) = scene.lowpoly_meshes[&NodeId(sym_id)].bounds();
+    assert!((mx.x - 1.5).abs() < 1e-4);
+    assert!((mn.x - (-1.5)).abs() < 1e-4);
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.lowpoly_meshes[&NodeId(sym_id)].faces.len(), 6);
+
+    // Inset +X face with mirror_x: true -> insets both +X and -X faces
+    let ins = execute_tool_call(
+        "mesh_inset_face",
+        &json!({ "node_id": sym_id, "facing": "+x", "factor": 0.3, "mirror_x": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(ins["ok"], json!(true));
+    assert_eq!(ins["mirror_x"], json!(true));
+    assert_eq!(ins["inset_count"], json!(2));
+    assert_eq!(scene.lowpoly_meshes[&NodeId(sym_id)].faces.len(), 14);
+    history.undo(&mut scene).unwrap();
+
+    // Move one +X vertex with mirror_x: true + proportional falloff -> symmetric left/right deformation
+    let pos_v = scene.lowpoly_meshes[&NodeId(sym_id)]
+        .vertices
+        .iter()
+        .position(|v| v.x > 0.9 && v.y > 1.9 && v.z > 0.9)
+        .unwrap();
+    let mv_sym = execute_tool_call(
+        "mesh_move_vertices",
+        &json!({
+            "node_id": sym_id,
+            "vertex_ids": [pos_v],
+            "delta": [0.3, 0.2, 0.0],
+            "mirror_x": true,
+            "falloff_radius": 1.2,
+            "falloff_type": "smooth"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(mv_sym["ok"], json!(true));
+    assert_eq!(mv_sym["mirror_x"], json!(true));
+    assert_eq!(mv_sym["vertex_ids"].as_array().unwrap().len(), 2);
+    let (mn2, mx2) = scene.lowpoly_meshes[&NodeId(sym_id)].bounds();
+    assert!((mx2.x - 1.3).abs() < 1e-4);
+    assert!((mn2.x - (-1.3)).abs() < 1e-4);
+    history.undo(&mut scene).unwrap();
+    let (mn3, mx3) = scene.lowpoly_meshes[&NodeId(sym_id)].bounds();
+    assert!((mx3.x - 1.0).abs() < 1e-4);
+    assert!((mn3.x - (-1.0)).abs() < 1e-4);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

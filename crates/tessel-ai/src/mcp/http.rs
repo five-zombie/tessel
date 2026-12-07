@@ -419,6 +419,8 @@ fn is_heavy_tool_name(tool_name: &str) -> bool {
             | "mesh_bake_maps"
             | "mesh_bake_vat"
             | "mesh_fill_smart_material"
+            | "mesh_boolean"
+            | "mesh_bridge"
     )
 }
 
@@ -1407,6 +1409,8 @@ mod tests {
             "project_save",
             "project_import_module",
             "project_convert_legacy",
+            "mesh_boolean",
+            "mesh_bridge",
         ] {
             let req = json!({
                 "jsonrpc": "2.0",

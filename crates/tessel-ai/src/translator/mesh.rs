@@ -2906,108 +2906,8 @@ pub(super) fn execute(
             }
             Ok(out)
         }
-        "mesh_extrude_face" => {
-            let node_id = args
-                .get("node_id")
-                .and_then(Value::as_u64)
-                .map(NodeId)
-                .or_else(|| scene.active_lowpoly_node())
-                .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-            let face_ids = super::mesh_d1::resolve_single_or_filtered_faces(args, scene, node_id)?;
-            let distance = args
-                .get("distance")
-                .and_then(Value::as_f64)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'distance'".into()))?
-                as f32;
-            if !distance.is_finite() {
-                return Err(AiError::InvalidArguments(
-                    "'distance' must be finite".into(),
-                ));
-            }
-            if face_ids.len() == 1 {
-                history.execute(
-                    scene,
-                    Command::ExtrudeMeshFace {
-                        node_id,
-                        face_id: face_ids[0],
-                        distance,
-                    },
-                )?;
-            } else {
-                let cmds: Vec<Command> = face_ids
-                    .iter()
-                    .map(|&face_id| Command::ExtrudeMeshFace {
-                        node_id,
-                        face_id,
-                        distance,
-                    })
-                    .collect();
-                history.execute(scene, Command::Transaction(cmds))?;
-            }
-            let face_count = scene
-                .lowpoly_meshes
-                .get(&node_id)
-                .map_or(0, |m| m.faces.len());
-            let ids_out: Vec<usize> = face_ids.iter().map(|f| f.0).collect();
-            Ok(json!({
-                "ok": true,
-                "node_id": node_id.0,
-                "face_id": ids_out[0],
-                "face_ids": ids_out,
-                "extruded_count": ids_out.len(),
-                "total_faces": face_count
-            }))
-        }
-        "mesh_inset_face" => {
-            let node_id = args
-                .get("node_id")
-                .and_then(Value::as_u64)
-                .map(NodeId)
-                .or_else(|| scene.active_lowpoly_node())
-                .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-            let face_ids = super::mesh_d1::resolve_single_or_filtered_faces(args, scene, node_id)?;
-            let factor = args
-                .get("factor")
-                .and_then(Value::as_f64)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'factor'".into()))?
-                as f32;
-            if !factor.is_finite() {
-                return Err(AiError::InvalidArguments("'factor' must be finite".into()));
-            }
-            if face_ids.len() == 1 {
-                history.execute(
-                    scene,
-                    Command::InsetMeshFace {
-                        node_id,
-                        face_id: face_ids[0],
-                        factor,
-                    },
-                )?;
-            } else {
-                let cmds: Vec<Command> = face_ids
-                    .iter()
-                    .map(|&face_id| Command::InsetMeshFace {
-                        node_id,
-                        face_id,
-                        factor,
-                    })
-                    .collect();
-                history.execute(scene, Command::Transaction(cmds))?;
-            }
-            let face_count = scene
-                .lowpoly_meshes
-                .get(&node_id)
-                .map_or(0, |m| m.faces.len());
-            let ids_out: Vec<usize> = face_ids.iter().map(|f| f.0).collect();
-            Ok(json!({
-                "ok": true,
-                "node_id": node_id.0,
-                "face_id": ids_out[0],
-                "face_ids": ids_out,
-                "inset_count": ids_out.len(),
-                "total_faces": face_count
-            }))
-        }
+        "mesh_extrude_face" => super::mesh_d2::execute_extrude_face(args, scene, history),
+        "mesh_inset_face" => super::mesh_d2::execute_inset_face(args, scene, history),
         "mesh_translate_face" => {
             let node_id = args
                 .get("node_id")
@@ -3050,6 +2950,7 @@ pub(super) fn execute(
                         delta,
                         falloff_radius: None,
                         falloff_type: tessel_core::ProportionalFalloff::Smooth,
+                        mirror_x: false,
                     },
                 )?;
             }
@@ -4763,6 +4664,8 @@ pub(super) fn execute(
         "mesh_list_modifiers" => super::mesh_d1::execute_list_modifiers(args, scene),
         "mesh_remove_modifier" => super::mesh_d1::execute_remove_modifier(args, scene, history),
         "mesh_apply_modifiers" => super::mesh_d1::execute_apply_modifiers(args, scene, history),
+        "mesh_boolean" => super::mesh_d2::execute_boolean(args, scene, history),
+        "mesh_bridge" => super::mesh_d2::execute_bridge(args, scene, history),
         other => Err(AiError::UnknownTool(other.to_string())),
     }
 }
