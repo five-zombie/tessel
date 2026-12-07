@@ -5,10 +5,10 @@ use std::path::Path;
 use serde_json::{json, Value};
 use tessel_core::voxel::ops as voxel_ops;
 use tessel_core::{
-    apply_primitive_anchor, bake_mesh_maps, generate_smart_material_texture, AppMode, BakeMapKind,
-    BakeParams, BoneId, Command, FrameIndex, HistoryStack, Keyframe, LayerId, NodeId, PaletteEntry,
-    PaletteIndex, PixelCoord, PixelEdit, PrimitiveAnchor, PrimitiveKind, Rgba8, SceneState,
-    SmartMaterialParams, VoxelCoord,
+    apply_primitive_anchor, bake_mesh_maps, bake_mesh_maps_in_scene,
+    generate_smart_material_texture, AppMode, BakeMapKind, BakeParams, BoneId, Command, FrameIndex,
+    GiBakeParams, HistoryStack, Keyframe, LayerId, NodeId, PaletteEntry, PaletteIndex, PixelCoord,
+    PixelEdit, PrimitiveAnchor, PrimitiveKind, Rgba8, SceneState, SmartMaterialParams, VoxelCoord,
 };
 use tessel_io::{
     export_mesh_texture_png_bytes, export_scene_to_dir, export_sprite_sheet_bytes,
@@ -2073,9 +2073,11 @@ pub(super) fn execute(
                             "curvature" => BakeMapKind::Curvature,
                             "thickness" => BakeMapKind::Thickness,
                             "normal" => BakeMapKind::Normal,
+                            "lightmap" => BakeMapKind::Lightmap,
+                            "vertex_gi" => BakeMapKind::VertexGi,
                             other => {
                                 return Err(AiError::InvalidArguments(format!(
-                                    "unknown bake map '{other}', expected ao|curvature|thickness|normal"
+                                    "unknown bake map '{other}', expected ao|curvature|thickness|normal|lightmap|vertex_gi"
                                 )))
                             }
                         };
@@ -2185,6 +2187,31 @@ pub(super) fn execute(
                     ))
                 }
             };
+            let attach_lightmap = parse_opt_bool_default(args, "attach_lightmap", true)?;
+            let attach_vertex_gi = parse_opt_bool_default(args, "attach_vertex_gi", true)?;
+            let gi_defaults = GiBakeParams::default();
+            let direct_intensity =
+                super::scene::read_opt_bounded_f32(args, "direct_intensity", 0.0, 4.0)?
+                    .unwrap_or(gi_defaults.direct_intensity);
+            let bounce_intensity =
+                super::scene::read_opt_bounded_f32(args, "bounce_intensity", 0.0, 4.0)?
+                    .unwrap_or(gi_defaults.bounce_intensity);
+            let sky_intensity =
+                super::scene::read_opt_bounded_f32(args, "sky_intensity", 0.0, 4.0)?
+                    .unwrap_or(gi_defaults.sky_intensity);
+            let include_scene_occluders = parse_opt_bool_default(
+                args,
+                "include_scene_occluders",
+                gi_defaults.include_scene_occluders,
+            )?;
+            let lightmap_intensity_override =
+                super::scene::read_opt_bounded_f32(args, "lightmap_intensity", 0.0, 4.0)?;
+            let gi_params = GiBakeParams {
+                direct_intensity,
+                bounce_intensity,
+                sky_intensity,
+                include_scene_occluders,
+            };
             let output_prefix = match args.get("output_prefix") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(s)) => {
@@ -2202,7 +2229,12 @@ pub(super) fn execute(
             let max_triangles =
                 super::mesh_d2::effective_node_max_triangles(scene, node_id, explicit_max);
             let ray_maps = u32::from(maps.contains(&BakeMapKind::Ao))
-                + u32::from(maps.contains(&BakeMapKind::Thickness));
+                + u32::from(maps.contains(&BakeMapKind::Thickness))
+                + if maps.contains(&BakeMapKind::Lightmap) {
+                    2
+                } else {
+                    0
+                };
             let params = BakeParams {
                 resolution,
                 samples,
@@ -2212,22 +2244,26 @@ pub(super) fn execute(
                 maps,
                 max_triangles,
             };
-            let mesh = scene.lowpoly_meshes.get(&node_id).ok_or_else(|| {
-                AiError::InvalidArguments(format!(
-                    "low-poly mesh not found for node_id {}",
-                    node_id.0
-                ))
-            })?;
+            let mesh_tri_count = scene
+                .lowpoly_meshes
+                .get(&node_id)
+                .ok_or_else(|| {
+                    AiError::InvalidArguments(format!(
+                        "low-poly mesh not found for node_id {}",
+                        node_id.0
+                    ))
+                })?
+                .triangle_count();
             let guard_report = tessel_core::evaluate_texture_bake_guard(
                 "mesh_bake_maps",
-                mesh.triangle_count(),
+                mesh_tri_count,
                 resolution,
                 samples,
                 ray_maps,
                 max_triangles,
             )
             .into_result()?;
-            let baked = bake_mesh_maps(mesh, &params)?;
+            let baked = bake_mesh_maps_in_scene(scene, node_id, &params, &gi_params)?;
 
             // Pre-validate all output paths and encode PNG bytes BEFORE mutating scene or writing disk
             // so any validation/command failure leaves zero orphaned files and zero partial mutations.
@@ -2238,6 +2274,7 @@ pub(super) fn execute(
                     ("curvature", baked.curvature.as_ref()),
                     ("thickness", baked.thickness.as_ref()),
                     ("normal", baked.normal.as_ref()),
+                    ("lightmap", baked.lightmap.as_ref()),
                 ];
                 for (suffix, maybe_tex) in candidates {
                     if let Some(tex) = maybe_tex {
@@ -2253,6 +2290,9 @@ pub(super) fn execute(
             let mut attach_cmds = Vec::new();
             let mut ao_attached = false;
             let mut normal_attached = false;
+            let mut lightmap_attached = false;
+            let mut vertex_gi_attached = false;
+            let vertex_gi_vertices = baked.vertex_gi.as_ref().map_or(0, |m| m.len());
             if attach_ao {
                 if let Some(ao_tex) = baked.ao {
                     attach_cmds.push(Command::SetMeshAoMap {
@@ -2269,6 +2309,35 @@ pub(super) fn execute(
                         normal_map: Some(norm_tex),
                     });
                     normal_attached = true;
+                }
+            }
+            if attach_lightmap {
+                if let Some(lm_tex) = baked.lightmap {
+                    attach_cmds.push(Command::SetMeshLightmap {
+                        node_id,
+                        lightmap: Some(lm_tex),
+                    });
+                    lightmap_attached = true;
+                    if let Some(lm_int) = lightmap_intensity_override {
+                        if let Some(mut mat) =
+                            scene.lowpoly_meshes.get(&node_id).map(|m| m.material)
+                        {
+                            mat.lightmap_intensity = lm_int;
+                            attach_cmds.push(Command::SetMeshMaterial {
+                                node_id,
+                                material: mat,
+                            });
+                        }
+                    }
+                }
+            }
+            if attach_vertex_gi {
+                if let Some(vgi_colors) = baked.vertex_gi {
+                    attach_cmds.push(Command::SetMeshVertexColors {
+                        node_id,
+                        updates: vgi_colors.into_iter().collect(),
+                    });
+                    vertex_gi_attached = true;
                 }
             }
             let executed_attach = !attach_cmds.is_empty();
@@ -2304,6 +2373,11 @@ pub(super) fn execute(
                 "covered_texels": baked.covered_texels,
                 "ao_attached": ao_attached,
                 "normal_attached": normal_attached,
+                "lightmap_attached": lightmap_attached,
+                "vertex_gi_attached": vertex_gi_attached,
+                "vertex_gi_vertices": vertex_gi_vertices,
+                "gi_scene_triangles": baked.gi_scene_triangles,
+                "gi_scene_lights": baked.gi_scene_lights,
                 "files": files,
                 "polyguard": super::mesh_d2::polyguard_summary_json(&guard_report)
             });
@@ -4069,13 +4143,27 @@ pub(super) fn execute(
                     ));
                 }
             }
-            history.execute(
-                scene,
-                Command::SetMeshMaterial {
+            if let Some(v) =
+                super::scene::read_opt_bounded_f32(args, "lightmap_intensity", 0.0, 4.0)?
+            {
+                mat.lightmap_intensity = v;
+            }
+            let clear_lightmap = parse_opt_bool_default(args, "clear_lightmap", false)?;
+            let mut cmds = vec![Command::SetMeshMaterial {
+                node_id,
+                material: mat,
+            }];
+            if clear_lightmap {
+                cmds.push(Command::SetMeshLightmap {
                     node_id,
-                    material: mat,
-                },
-            )?;
+                    lightmap: None,
+                });
+            }
+            execute_commands(history, scene, cmds)?;
+            let has_lightmap = scene
+                .lowpoly_meshes
+                .get(&node_id)
+                .is_some_and(|m| m.lightmap.is_some());
             Ok(json!({
                 "ok": true,
                 "node_id": node_id.0,
@@ -4099,7 +4187,9 @@ pub(super) fn execute(
                 "triplanar_mapping": mat.triplanar_mapping,
                 "triplanar_scale": mat.triplanar_scale,
                 "triplanar_sharpness": mat.triplanar_sharpness,
-                "billboard_mode": mat.billboard_mode.as_str()
+                "billboard_mode": mat.billboard_mode.as_str(),
+                "lightmap_intensity": mat.lightmap_intensity,
+                "has_lightmap": has_lightmap
             }))
         }
         "mesh_set_vertex_colors" => {

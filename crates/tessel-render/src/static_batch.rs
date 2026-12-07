@@ -101,6 +101,7 @@ pub(crate) fn hash_mesh_material_state(m: &MeshMaterial) -> u64 {
             tessel_core::BillboardMode::Spherical => 2,
         },
     );
+    h = fnv1a_f32(h, m.lightmap_intensity);
     h
 }
 
@@ -154,6 +155,7 @@ pub(crate) fn hash_mesh_texture_set(mesh: &LowPolyMesh) -> u64 {
     h = hash_optional_mesh_texture(h, 4, mesh.matcap_map.as_ref());
     h = hash_optional_mesh_texture(h, 5, mesh.face_sdf_map.as_ref());
     h = hash_optional_mesh_texture(h, 6, mesh.hatching_ramp_map.as_ref());
+    h = hash_optional_mesh_texture(h, 7, mesh.lightmap.as_ref());
     h
 }
 

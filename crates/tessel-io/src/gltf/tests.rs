@@ -1862,3 +1862,140 @@ fn d2b_billboard_glb_export_and_roundtrip_preserves_alpha_and_mode() {
         "GLB roundtrip must preserve billboard_mode, double_sided, alpha_mode, and alpha texture"
     );
 }
+
+#[test]
+fn d2d_gi_lightmap_and_vertex_gi_glb_export_roundtrip() {
+    let mut scene = SceneState::new();
+    let mut history = tessel_core::HistoryStack::new();
+    scene.active_mode = tessel_core::AppMode::LowPoly;
+    history
+        .execute(
+            &mut scene,
+            Command::CreatePrimitiveMesh {
+                name: "LitBox".into(),
+                kind: PrimitiveKind::Cube,
+                size: 1.0,
+                material: PaletteIndex::new(3).unwrap(),
+            },
+        )
+        .unwrap();
+    let node_id = scene.active_lowpoly_node().unwrap();
+
+    let baked = tessel_core::bake_mesh_maps_in_scene(
+        &scene,
+        node_id,
+        &tessel_core::BakeParams {
+            resolution: 32,
+            samples: 8,
+            max_distance: 2.0,
+            bias: 1e-3,
+            dilation_px: 2,
+            maps: vec![
+                tessel_core::BakeMapKind::Lightmap,
+                tessel_core::BakeMapKind::VertexGi,
+            ],
+            max_triangles: None,
+        },
+        &tessel_core::GiBakeParams::default(),
+    )
+    .unwrap();
+    let lm_tex = baked.lightmap.expect("baked lightmap");
+    let vgi = baked.vertex_gi.expect("baked vertex_gi");
+
+    history
+        .execute(
+            &mut scene,
+            Command::SetMeshLightmap {
+                node_id,
+                lightmap: Some(lm_tex.clone()),
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::SetMeshVertexColors {
+                node_id,
+                updates: vgi.into_iter().collect(),
+            },
+        )
+        .unwrap();
+    let mut mat = scene.lowpoly_meshes[&node_id].material;
+    mat.lightmap_intensity = 1.45;
+    history
+        .execute(
+            &mut scene,
+            Command::SetMeshMaterial {
+                node_id,
+                material: mat,
+            },
+        )
+        .unwrap();
+
+    // 1. Untextured palette mesh with lightmap -> emits TEXCOORD_1 + embedded lightmap PNG + COLOR_0.
+    let (glb_pal, _) =
+        export_glb_bytes(&scene, ExportPreset::Godot4).expect("D2d palette+lightmap GLB export");
+    let parsed_pal = gltf::Gltf::from_slice(&glb_pal).expect("valid GLB");
+    let prim_pal = parsed_pal
+        .meshes()
+        .next()
+        .unwrap()
+        .primitives()
+        .next()
+        .unwrap();
+    assert!(
+        prim_pal.get(&gltf::Semantic::TexCoords(1)).is_some(),
+        "palette-based mesh with lightmap must emit TEXCOORD_1"
+    );
+    assert!(
+        prim_pal.get(&gltf::Semantic::Colors(0)).is_some(),
+        "vertex_gi must export standard glTF COLOR_0"
+    );
+    let raw_glb = gltf::Glb::from_slice(&glb_pal).unwrap();
+    let raw_json: Value = serde_json::from_slice(&raw_glb.json).unwrap();
+    let mat0_extras = &raw_json["materials"][0]["extras"];
+    assert_eq!(mat0_extras["tessel_lightmap_texture"]["texCoord"], 1);
+    assert!(
+        (mat0_extras["tessel_lightmap_intensity"]
+            .as_f64()
+            .unwrap_or(0.0)
+            - 1.45)
+            .abs()
+            < 1e-3
+    );
+
+    // 2. Roundtrip GLB module import recovers lightmap texture, lightmap_intensity, and COLOR_0 vertex GI!
+    let imported = crate::mesh_io::import_glb_module_bytes(&glb_pal, PaletteIndex::new(1).unwrap())
+        .expect("import D2d GLB");
+    let part = &imported.parts[0];
+    assert_eq!(
+        part.mesh.lightmap.as_ref().map(|t| (t.width, t.height)),
+        Some((32, 32))
+    );
+    assert!((part.mesh.material.lightmap_intensity - 1.45).abs() < 1e-3);
+    assert!(
+        !part.mesh.vertex_colors.is_empty(),
+        "roundtrip import must preserve vertex_gi COLOR_0"
+    );
+
+    // 3. Textured mesh with lightmap shares TEXCOORD_0 cleanly (no redundant TEXCOORD_1).
+    history
+        .execute(
+            &mut scene,
+            Command::FillMeshTexture {
+                node_id,
+                color: Rgba8::rgb(220, 220, 220),
+            },
+        )
+        .unwrap();
+    let (glb_tex, _) =
+        export_glb_bytes(&scene, ExportPreset::Godot4).expect("D2d textured+lightmap GLB export");
+    let raw_tex_glb = gltf::Glb::from_slice(&glb_tex).unwrap();
+    let raw_tex_json: Value = serde_json::from_slice(&raw_tex_glb.json).unwrap();
+    assert!(
+        raw_tex_json["materials"][0]["extras"]["tessel_lightmap_texture"]
+            .get("texCoord")
+            .is_none(),
+        "textured mesh lightmap shares TEXCOORD_0"
+    );
+}

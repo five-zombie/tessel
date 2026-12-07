@@ -525,6 +525,7 @@ fn export_glb_bytes_inner(
             let has_custom_material = lp_mesh.texture.is_some()
                 || lp_mesh.normal_map.is_some()
                 || lp_mesh.ao_map.is_some()
+                || lp_mesh.lightmap.is_some()
                 || !lp_mesh.vertex_colors.is_empty()
                 || lp_mesh.material != tessel_core::MeshMaterial::default();
             if !(scene.nodes.get(node_id).map(|n| n.visible).unwrap_or(true)
@@ -2044,6 +2045,7 @@ fn export_glb_bytes_inner(
         let has_custom_material = lp_mesh.texture.is_some()
             || lp_mesh.normal_map.is_some()
             || lp_mesh.ao_map.is_some()
+            || lp_mesh.lightmap.is_some()
             || !lp_mesh.vertex_colors.is_empty()
             || lp_mesh.material != tessel_core::MeshMaterial::default();
         // Same gate as `morphed_order` above: hidden nodes still export when a
@@ -2067,8 +2069,10 @@ fn export_glb_bytes_inner(
         let mut t_pos = Vec::with_capacity(tri.vertices.len());
         let mut t_norm = Vec::with_capacity(tri.vertices.len());
         let mut t_uv = Vec::with_capacity(tri.vertices.len());
-        let need_uv1 =
-            (lp_mesh.ao_map.is_some() || lp_mesh.normal_map.is_some()) && lp_mesh.texture.is_none();
+        let need_uv1 = (lp_mesh.ao_map.is_some()
+            || lp_mesh.normal_map.is_some()
+            || lp_mesh.lightmap.is_some())
+            && lp_mesh.texture.is_none();
         let mut t_uv1 = if need_uv1 {
             Vec::with_capacity(tri.vertices.len())
         } else {
@@ -2293,6 +2297,24 @@ fn export_glb_bytes_inner(
         } else {
             None
         };
+        let lightmap_tex_info = if let Some(lm) = &lp_mesh.lightmap {
+            let lm_png = png_cache.get_or_encode_rgba(lm.width, lm.height, &lm.rgba)?;
+            let lm_tex_idx = if let Some(&existing) = png_bytes_to_tex_index.get(lm_png.as_ref()) {
+                existing
+            } else {
+                let lm_img_bv = push_view(&mut bin, &mut buffer_views, &lm_png, None);
+                let lm_img_idx = images.len();
+                images.push(json!({ "bufferView": lm_img_bv, "mimeType": "image/png" }));
+                let idx = textures.len();
+                textures.push(json!({ "sampler": 0, "source": lm_img_idx }));
+                png_bytes_to_tex_index.insert(lm_png.to_vec(), idx);
+                idx
+            };
+            let tex_coord = if need_uv1 { 1u32 } else { 0u32 };
+            Some((lm_tex_idx, tex_coord))
+        } else {
+            None
+        };
         let alpha_key = match lp_mesh.material.alpha_mode {
             tessel_core::AlphaMode::Opaque => (0u8, 0u32),
             tessel_core::AlphaMode::Mask { cutoff } => (1u8, cutoff.to_bits()),
@@ -2325,7 +2347,10 @@ fn export_glb_bytes_inner(
         let has_c2b_extras = lp_mesh.material.has_c2b_shading();
         let has_billboard_extras =
             lp_mesh.material.billboard_mode != tessel_core::BillboardMode::None;
-        let has_any_extras = has_npr_extras || has_c2b_extras || has_billboard_extras;
+        let has_lightmap_extras =
+            lightmap_tex_info.is_some() || (lp_mesh.material.lightmap_intensity - 1.0).abs() > 1e-4;
+        let has_any_extras =
+            has_npr_extras || has_c2b_extras || has_billboard_extras || has_lightmap_extras;
         let cached_idx = if !has_any_extras {
             material_cache.get(&mat_key).copied()
         } else {
@@ -2434,6 +2459,22 @@ fn export_glb_bytes_inner(
                     extras.insert(
                         "tessel_billboard_mode".into(),
                         json!(lp_mesh.material.billboard_mode.as_str()),
+                    );
+                }
+                if let Some((lm_tex_idx, tex_coord)) = lightmap_tex_info {
+                    extras.insert(
+                        "tessel_lightmap_texture".into(),
+                        if tex_coord > 0 {
+                            json!({ "index": lm_tex_idx, "texCoord": tex_coord })
+                        } else {
+                            json!({ "index": lm_tex_idx })
+                        },
+                    );
+                }
+                if has_lightmap_extras {
+                    extras.insert(
+                        "tessel_lightmap_intensity".into(),
+                        json!(lp_mesh.material.lightmap_intensity),
                     );
                 }
                 mat_json["extras"] = serde_json::Value::Object(extras);

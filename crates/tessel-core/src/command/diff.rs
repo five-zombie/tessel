@@ -192,6 +192,11 @@ fn compute_mesh_material_sig(mesh: &crate::mesh::LowPolyMesh) -> u64 {
     mix(&mut h, u64::from(mesh.texture.is_some()));
     mix(&mut h, u64::from(mesh.normal_map.is_some()));
     mix(&mut h, u64::from(mesh.ao_map.is_some()));
+    mix(&mut h, u64::from(mesh.lightmap.is_some()));
+    mix(
+        &mut h,
+        u64::from(mesh.material.lightmap_intensity.to_bits()),
+    );
     mix(&mut h, mesh.paint_layers.len() as u64);
     mix(&mut h, mesh.morphs.len() as u64);
     mix(&mut h, mesh.modifiers.len() as u64);

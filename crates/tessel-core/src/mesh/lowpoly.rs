@@ -170,6 +170,9 @@ pub struct MeshMaterial {
     /// GPU camera-facing billboard orientation mode (`None`, `Cylindrical`, `Spherical`, `D2b`).
     #[serde(default)]
     pub billboard_mode: super::ops::BillboardMode,
+    /// Intensity multiplier for baked single-bounce GI lightmap preview (`0.0..=4.0`, default `1.0`, `D2d`).
+    #[serde(default = "default_one")]
+    pub lightmap_intensity: f32,
 }
 
 fn default_sss_tint() -> [f32; 3] {
@@ -219,6 +222,7 @@ impl Default for MeshMaterial {
             triplanar_scale: 1.0,
             triplanar_sharpness: default_triplanar_sharpness(),
             billboard_mode: super::ops::BillboardMode::None,
+            lightmap_intensity: 1.0,
         }
     }
 }
@@ -251,6 +255,9 @@ pub struct LowPolyMesh {
     pub normal_map: Option<MeshTexture>,
     #[serde(default)]
     pub ao_map: Option<MeshTexture>,
+    /// Optional baked single-bounce GI lightmap RGBA texture (`D2d`).
+    #[serde(default)]
+    pub lightmap: Option<MeshTexture>,
     /// Optional custom MatCap spherical reflection texture (`L2`).
     #[serde(default)]
     pub matcap_map: Option<MeshTexture>,

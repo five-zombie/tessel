@@ -463,7 +463,7 @@ pub struct CameraUniform {
     pub light_dir: [f32; 4],
 }
 
-/// Per-mesh PBR, NPR, wrap/SSS, Fresnel dissolve, triplanar, & billboard material uniform (160 bytes) matching `mesh_3d.wgsl` and `glass_3d.wgsl`.
+/// Per-mesh PBR, NPR, wrap/SSS, Fresnel dissolve, triplanar, billboard, & GI lightmap material uniform (176 bytes) matching `mesh_3d.wgsl` and `glass_3d.wgsl`.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct MaterialUniform {
@@ -487,9 +487,11 @@ pub struct MaterialUniform {
     pub triplanar_params: [f32; 4],
     /// Camera-facing billboard mode `[billboard_mode (0=none, 1=cylindrical, 2=spherical), 0.0, 0.0, 0.0]` (`D2b`).
     pub billboard_params: [f32; 4],
+    /// Baked Single-Bounce GI lightmap `[has_lightmap (1.0/0.0), lightmap_intensity, 0.0, 0.0]` (`D2d`).
+    pub lightmap_params: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<MaterialUniform>() == 160);
+const _: () = assert!(std::mem::size_of::<MaterialUniform>() == 176);
 
 impl Default for MaterialUniform {
     fn default() -> Self {
@@ -504,6 +506,7 @@ impl Default for MaterialUniform {
             dissolve_params: [0.0, 6.0, 0.0, 0.0],
             triplanar_params: [0.0, 4.0, 0.0, 0.0],
             billboard_params: [0.0, 0.0, 0.0, 0.0],
+            lightmap_params: [0.0, 1.0, 0.0, 0.0],
         }
     }
 }

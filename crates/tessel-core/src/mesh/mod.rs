@@ -1,4 +1,5 @@
 pub mod bake;
+pub mod bake_gi;
 pub mod bvh;
 pub mod cage;
 mod face;
@@ -19,7 +20,8 @@ pub mod texture;
 pub mod uv_seam;
 pub mod vat;
 
-pub use bake::{bake_mesh_maps, BakeMapKind, BakeParams, BakedMaps};
+pub use bake::{bake_mesh_maps, bake_mesh_maps_in_scene, BakeMapKind, BakeParams, BakedMaps};
+pub use bake_gi::{GiBakeParams, MAX_GI_SCENE_BVH_TRIANGLES};
 pub use bvh::{MeshBvh, MeshBvhTriangle};
 pub use cage::ProxyCage;
 pub use face::Face;

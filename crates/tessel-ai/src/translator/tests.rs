@@ -8438,3 +8438,182 @@ fn phase_d2c_auto_unwrap_and_polyguard_mcp_roundtrip_warnings_and_blocks() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn phase_d2d_single_bounce_gi_lightmap_and_vertex_gi_mcp_roundtrip_and_undo() {
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let dir = std::env::temp_dir().join(format!("tessel_d2d_gi_mcp_test_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+
+    // Palette: white floor (20) & bright red wall (21)
+    execute_tool_call(
+        "palette_set_color",
+        &json!({ "palette_index": 20, "name": "WhiteFloor", "hex": "#F5F5F5" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "palette_set_color",
+        &json!({ "palette_index": 21, "name": "RedWall", "hex": "#F51414" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // Create white floor mesh
+    let floor_res = execute_tool_call(
+        "mesh_create_raw",
+        &json!({
+            "name": "GiFloor",
+            "vertices": [[-1.0, 0.0, -1.0], [1.0, 0.0, -1.0], [1.0, 0.0, 1.0], [-1.0, 0.0, 1.0]],
+            "faces": [{
+                "vertices": [0, 3, 2, 1],
+                "palette_index": 20,
+                "uvs": [[0.05, 0.05], [0.05, 0.95], [0.95, 0.95], [0.95, 0.05]]
+            }]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let floor_id = floor_res["node_id"].as_u64().unwrap();
+
+    // Create double-sided red bounce wall at +Z
+    let wall_res = execute_tool_call(
+        "mesh_create_raw",
+        &json!({
+            "name": "RedBounceWall",
+            "vertices": [[-1.5, 0.0, 0.9], [1.5, 0.0, 0.9], [1.5, 2.5, 0.9], [-1.5, 2.5, 0.9]],
+            "faces": [{ "vertices": [0, 1, 2, 3], "palette_index": 21 }]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let wall_id = wall_res["node_id"].as_u64().unwrap();
+    execute_tool_call(
+        "mesh_set_material",
+        &json!({ "node_id": wall_id, "double_sided": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // Add a point light illuminating the red wall & floor
+    execute_tool_call(
+        "scene_add_light",
+        &json!({
+            "name": "FillLamp",
+            "kind": "point",
+            "position": [0.0, 1.2, -0.4],
+            "color": [1.0, 1.0, 1.0],
+            "intensity": 3.0,
+            "range": 10.0
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // 1. Bake Single-Bounce GI lightmap + vertex_gi + PNG export + lightmap_intensity
+    let bake_res = execute_tool_call(
+        "mesh_bake_maps",
+        &json!({
+            "node_id": floor_id,
+            "maps": ["lightmap", "vertex_gi"],
+            "resolution": 32,
+            "samples": 16,
+            "direct_intensity": 0.8,
+            "bounce_intensity": 2.2,
+            "sky_intensity": 0.0,
+            "include_scene_occluders": true,
+            "lightmap_intensity": 1.35,
+            "output_prefix": "d2d_floor"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(bake_res["ok"], json!(true));
+    assert_eq!(bake_res["lightmap_attached"], json!(true));
+    assert_eq!(bake_res["vertex_gi_attached"], json!(true));
+    assert_eq!(bake_res["vertex_gi_vertices"], json!(4));
+    assert!(bake_res["gi_scene_triangles"].as_u64().unwrap() >= 4);
+    assert_eq!(bake_res["gi_scene_lights"], json!(1));
+    assert!(bake_res["files"]["lightmap"].is_string());
+    assert!(dir.join("d2d_floor_lightmap.png").exists());
+
+    let floor_mesh = &scene.lowpoly_meshes[&NodeId(floor_id)];
+    assert!(floor_mesh.lightmap.is_some());
+    assert_eq!(floor_mesh.vertex_colors.len(), 4);
+    assert!((floor_mesh.material.lightmap_intensity - 1.35).abs() < 1e-4);
+    // Warm red color bleed from red wall must lift vertex R above B
+    let avg_r: f32 = floor_mesh.vertex_colors.values().map(|c| c[0]).sum::<f32>() / 4.0;
+    let avg_b: f32 = floor_mesh.vertex_colors.values().map(|c| c[2]).sum::<f32>() / 4.0;
+    assert!(
+        avg_r > avg_b + 0.02,
+        "expected MCP GI bake red bounce on floor (R={avg_r:.3} > B={avg_b:.3})"
+    );
+
+    // 2. Atomic Undo / Redo reverts and restores lightmap + vertex_gi + lightmap_intensity cleanly
+    execute_tool_call("history_undo", &json!({}), &mut scene, &mut history, &dir).unwrap();
+    assert!(scene.lowpoly_meshes[&NodeId(floor_id)].lightmap.is_none());
+    assert!(scene.lowpoly_meshes[&NodeId(floor_id)]
+        .vertex_colors
+        .is_empty());
+    assert!(
+        (scene.lowpoly_meshes[&NodeId(floor_id)]
+            .material
+            .lightmap_intensity
+            - 1.0)
+            .abs()
+            < 1e-4
+    );
+
+    execute_tool_call("history_redo", &json!({}), &mut scene, &mut history, &dir).unwrap();
+    assert!(scene.lowpoly_meshes[&NodeId(floor_id)].lightmap.is_some());
+    assert_eq!(
+        scene.lowpoly_meshes[&NodeId(floor_id)].vertex_colors.len(),
+        4
+    );
+
+    // 3. mesh_set_material adjusts lightmap_intensity & clear_lightmap removes lightmap
+    let clear_res = execute_tool_call(
+        "mesh_set_material",
+        &json!({ "node_id": floor_id, "lightmap_intensity": 0.75, "clear_lightmap": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(clear_res["has_lightmap"], json!(false));
+    assert!((clear_res["lightmap_intensity"].as_f64().unwrap() - 0.75).abs() < 1e-4);
+    assert!(scene.lowpoly_meshes[&NodeId(floor_id)].lightmap.is_none());
+
+    // 4. Polycount Guard still blocks extreme GI lightmap ray budgets
+    let blocked = execute_tool_call(
+        "mesh_bake_maps",
+        &json!({
+            "node_id": floor_id,
+            "maps": ["lightmap"],
+            "resolution": 4096,
+            "samples": 64
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(blocked.structured_code(), "POLYCOUNT_LIMIT_EXCEEDED");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

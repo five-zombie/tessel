@@ -428,6 +428,10 @@ pub enum Command {
         node_id: NodeId,
         ao_map: Option<MeshTexture>,
     },
+    SetMeshLightmap {
+        node_id: NodeId,
+        lightmap: Option<MeshTexture>,
+    },
     SetMeshNprSlot {
         node_id: NodeId,
         slot: crate::mesh::NprTextureSlot,
@@ -1043,6 +1047,10 @@ pub enum UndoDelta {
         node_id: NodeId,
         previous: Option<Arc<MeshTexture>>,
     },
+    RestoreMeshLightmap {
+        node_id: NodeId,
+        previous: Option<Arc<MeshTexture>>,
+    },
     RestoreMeshNprSlot {
         node_id: NodeId,
         slot: crate::mesh::NprTextureSlot,
@@ -1399,6 +1407,7 @@ impl Command {
             | Self::SetMeshTexture { .. }
             | Self::SetMeshNormalMap { .. }
             | Self::SetMeshAoMap { .. }
+            | Self::SetMeshLightmap { .. }
             | Self::SetMeshNprSlot { .. }
             | Self::SetMeshUvSeams { .. }
             | Self::NormalizeMeshTexelDensity { .. }
@@ -1510,6 +1519,7 @@ pub(super) fn bump_mesh_versions_for_delta(delta: &UndoDelta, scene: &mut SceneS
         | UndoDelta::RestoreMeshTextureFull { node_id, .. }
         | UndoDelta::RestoreMeshNormalMap { node_id, .. }
         | UndoDelta::RestoreMeshAoMap { node_id, .. }
+        | UndoDelta::RestoreMeshLightmap { node_id, .. }
         | UndoDelta::RestoreMeshNprSlot { node_id, .. }
         | UndoDelta::RestoreMeshVertexPositions { node_id, .. }
         | UndoDelta::RestoreMeshPaintLayers { node_id, .. }
@@ -1606,6 +1616,7 @@ pub(super) fn bump_generation_counters_for_delta(delta: &UndoDelta, scene: &mut 
         | UndoDelta::RestoreMeshTextureFull { .. }
         | UndoDelta::RestoreMeshNormalMap { .. }
         | UndoDelta::RestoreMeshAoMap { .. }
+        | UndoDelta::RestoreMeshLightmap { .. }
         | UndoDelta::RestoreMeshNprSlot { .. }
         | UndoDelta::RestoreMeshVertexPositions { .. }
         | UndoDelta::RestoreMeshPaintLayers { .. }

@@ -5502,3 +5502,239 @@ fn smoke_d2b_billboard_crossed_and_camera_facing_alpha_cards() {
         "unexpected wgpu validation error on D2b billboard GPU smoke test: {validation_err:?}"
     );
 }
+
+#[test]
+fn smoke_d2d_single_bounce_gi_lightmap_and_vertex_bounce_preview() {
+    let Some((device, queue, info, _gpu_guard)) = request_test_device() else {
+        eprintln!(
+            "skipping D2d GI lightmap GPU smoke test: no compatible GPU or software adapter available"
+        );
+        return;
+    };
+    eprintln!(
+        "D2d GI lightmap GPU smoke adapter: {} ({:?}, {:?})",
+        info.name, info.backend, info.device_type
+    );
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut viewport = ViewportRenderer::new(&device, 128, 128);
+    let pixel_cam = PixelCamera2D::new();
+
+    let mut scene = SceneState::new();
+    let mut history = tessel_core::HistoryStack::new();
+    scene.active_mode = AppMode::LowPoly;
+    scene.environment.show_grid = false;
+    scene.environment.show_ground_shadow = false;
+    scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Solid;
+    scene.environment.background_color = [0.02, 0.02, 0.03];
+    scene.environment.hemisphere_intensity = 0.0;
+    scene.environment.ibl_enabled = false;
+    scene.lighting.key_intensity = 2.0;
+    scene.lighting.fill_intensity = 0.0;
+    scene.lighting.rim_intensity = 0.0;
+    scene.lighting.key_light_color = [1.0, 1.0, 1.0];
+    scene.light_azimuth = std::f32::consts::PI;
+    scene.light_elevation = 0.25;
+
+    let white_idx = PaletteIndex::new(20).unwrap();
+    let red_idx = PaletteIndex::new(21).unwrap();
+    scene.palette.set(
+        white_idx,
+        tessel_core::PaletteEntry::matte("WhitePlaster", tessel_core::Rgba8::rgb(245, 245, 245)),
+    );
+    scene.palette.set(
+        red_idx,
+        tessel_core::PaletteEntry::matte("RedBounceWall", tessel_core::Rgba8::rgb(245, 18, 18)),
+    );
+
+    let mut floor = tessel_core::LowPolyMesh::new();
+    floor.vertices = vec![
+        Vec3::new(-1.0, 0.0, -1.0),
+        Vec3::new(1.0, 0.0, -1.0),
+        Vec3::new(1.0, 0.0, 1.0),
+        Vec3::new(-1.0, 0.0, 1.0),
+    ];
+    floor.faces = vec![tessel_core::Face::with_uvs(
+        vec![0, 3, 2, 1],
+        white_idx,
+        vec![[0.05, 0.05], [0.05, 0.95], [0.95, 0.95], [0.95, 0.05]],
+    )];
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::ImportLowPolyMesh {
+                name: "WhiteFloor".into(),
+                mesh: Box::new(floor),
+            },
+        )
+        .unwrap();
+    let floor_id = scene.active_lowpoly_node().unwrap();
+
+    let mut red_wall = tessel_core::LowPolyMesh::new();
+    red_wall.vertices = vec![
+        Vec3::new(-1.5, 0.0, 1.05),
+        Vec3::new(1.5, 0.0, 1.05),
+        Vec3::new(1.5, 2.5, 1.05),
+        Vec3::new(-1.5, 2.5, 1.05),
+    ];
+    red_wall.faces = vec![tessel_core::Face::new(vec![0, 1, 2, 3], red_idx)];
+    red_wall.material.double_sided = true;
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::ImportLowPolyMesh {
+                name: "RedWall".into(),
+                mesh: Box::new(red_wall),
+            },
+        )
+        .unwrap();
+    let wall_id = scene.active_lowpoly_node().unwrap();
+
+    let baked = tessel_core::bake_mesh_maps_in_scene(
+        &scene,
+        floor_id,
+        &tessel_core::BakeParams {
+            resolution: 32,
+            samples: 32,
+            max_distance: 8.0,
+            bias: 1e-3,
+            dilation_px: 2,
+            maps: vec![
+                tessel_core::BakeMapKind::Lightmap,
+                tessel_core::BakeMapKind::VertexGi,
+            ],
+            max_triangles: None,
+        },
+        &tessel_core::GiBakeParams {
+            direct_intensity: 0.7,
+            bounce_intensity: 2.5,
+            sky_intensity: 0.0,
+            include_scene_occluders: true,
+        },
+    )
+    .unwrap();
+    let lightmap_tex = baked.lightmap.expect("baked GI lightmap");
+    let vertex_gi = baked.vertex_gi.expect("baked vertex GI");
+
+    // Hide the red wall while inspecting the floor top-down so center pixels read pure floor color.
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetNodeVisibility {
+                node_id: wall_id,
+                visible: false,
+            },
+        )
+        .unwrap();
+
+    let mut cam = OrbitCamera::new();
+    cam.target = Vec3::ZERO;
+    cam.distance = 3.2;
+    cam.yaw = 0.0;
+    cam.pitch = 1.45; // nearly top-down looking at the white floor
+
+    let center_rgb = |rgba: &[u8]| -> (f32, f32, f32) {
+        let mut r = 0.0f32;
+        let mut g = 0.0f32;
+        let mut b = 0.0f32;
+        let mut n = 0.0f32;
+        for y in 44..84 {
+            for x in 44..84 {
+                let off = (y * 128 + x) * 4;
+                r += f32::from(rgba[off]);
+                g += f32::from(rgba[off + 1]);
+                b += f32::from(rgba[off + 2]);
+                n += 1.0;
+            }
+        }
+        (r / n, g / n, b / n)
+    };
+
+    let render_128 = |vp: &mut ViewportRenderer, sc: &SceneState| -> Vec<u8> {
+        vp.sync_scene(&device, &queue, sc, None, None);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("d2d-gi-smoke-enc"),
+        });
+        vp.render(&queue, &mut encoder, sc, &cam, &pixel_cam, 1.0, true);
+        queue.submit(Some(encoder.finish()));
+        let (_, _, rgba) = vp
+            .capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+            .expect("D2d GI lightmap GPU readback must succeed");
+        rgba
+    };
+
+    // Baseline without lightmap: neutral white floor under white sun -> R ~= B.
+    let base_rgba = render_128(&mut viewport, &scene);
+    let (br, _bg, bb) = center_rgb(&base_rgba);
+    assert!(
+        (br - bb).abs() < 12.0,
+        "unbaked white floor should be neutral (R={br:.1}, B={bb:.1})"
+    );
+
+    // 1. Attach baked GI lightmap -> red bounce bleed visibly warms the white floor (R > B).
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetMeshLightmap {
+                node_id: floor_id,
+                lightmap: Some(lightmap_tex),
+            },
+        )
+        .unwrap();
+    let lm_rgba = render_128(&mut viewport, &scene);
+    let (lr, _lg, lb) = center_rgb(&lm_rgba);
+    assert!(
+        lr > lb + 18.0,
+        "baked GI lightmap preview must visibly show red bounce on white floor (R={lr:.1}, B={lb:.1})"
+    );
+
+    // 2. Boost lightmap_intensity -> visibly brighter floor in viewport.
+    let mut boosted_mat = scene.lowpoly_meshes[&floor_id].material;
+    boosted_mat.lightmap_intensity = 2.0;
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetMeshMaterial {
+                node_id: floor_id,
+                material: boosted_mat,
+            },
+        )
+        .unwrap();
+    let lm_boost_rgba = render_128(&mut viewport, &scene);
+    let (lbr, _, _) = center_rgb(&lm_boost_rgba);
+    assert!(
+        lbr > lr + 10.0,
+        "higher lightmap_intensity must brighten viewport preview (boost={lbr:.1} vs base={lr:.1})"
+    );
+
+    // 3. Clear lightmap and bind baked Vertex GI (`COLOR_0`) -> warm red bounce also renders live.
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetMeshLightmap {
+                node_id: floor_id,
+                lightmap: None,
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetMeshVertexColors {
+                node_id: floor_id,
+                updates: vertex_gi.into_iter().collect(),
+            },
+        )
+        .unwrap();
+    let vgi_rgba = render_128(&mut viewport, &scene);
+    let (vr, _vg, vb) = center_rgb(&vgi_rgba);
+    assert!(
+        vr > vb + 12.0,
+        "baked Vertex GI COLOR_0 preview must visibly warm white floor (R={vr:.1}, B={vb:.1})"
+    );
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on D2d GI lightmap GPU smoke test: {validation_err:?}"
+    );
+}

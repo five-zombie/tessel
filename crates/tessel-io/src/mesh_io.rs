@@ -696,6 +696,14 @@ fn extract_glb_mesh_material(
             {
                 out.billboard_mode = bb;
             }
+            if let Some(lm_int) = extras
+                .get("tessel_lightmap_intensity")
+                .and_then(|v| v.as_f64())
+            {
+                if lm_int.is_finite() {
+                    out.lightmap_intensity = (lm_int as f32).clamp(0.0, 4.0);
+                }
+            }
         }
     }
     out
@@ -1091,6 +1099,20 @@ pub fn import_glb_module_bytes(
             if let Some(ao_info) = mat.occlusion_texture() {
                 lp.ao_map =
                     decode_glb_embedded_texture(&ao_info.texture(), blob, &mut decoded_tex_cache)?;
+            }
+            if let Some(lm_tex_idx) = mat
+                .index()
+                .and_then(|mat_idx| raw_materials.and_then(|arr| arr.get(mat_idx)))
+                .and_then(|m| m.get("extras"))
+                .and_then(|e| e.get("tessel_lightmap_texture"))
+                .and_then(|t| t.get("index"))
+                .and_then(|v| v.as_u64())
+                .map(|i| i as usize)
+            {
+                if let Some(lm_tex) = gltf.textures().nth(lm_tex_idx) {
+                    lp.lightmap =
+                        decode_glb_embedded_texture(&lm_tex, blob, &mut decoded_tex_cache)?;
+                }
             }
 
             let raw_part_name = if prim_count > 1 {

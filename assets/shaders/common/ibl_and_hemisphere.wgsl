@@ -129,7 +129,9 @@ fn eval_pbr_ibl(
         let ibl_diffuse_rad = sample_reflection_probe(n, 1.0, key_dir);
         ibl_spec_rad = sample_reflection_probe(refl_dir, roughness, key_dir) * (0.85 * ibl_intensity);
         let kd_ibl = (vec3<f32>(1.0) - f_ibl) * (1.0 - metallic);
-        ibl_diffuse = base_color * kd_ibl * ibl_diffuse_rad * (0.45 * ibl_intensity);
+        // When a baked GI lightmap is bound (`D2d`), skip diffuse IBL to avoid double-lighting diffuse sky.
+        let diff_ibl_weight = select(1.0, 0.0, material.lightmap_params.x > 0.5);
+        ibl_diffuse = base_color * kd_ibl * ibl_diffuse_rad * (0.45 * ibl_intensity * diff_ibl_weight);
     }
 
     var spec_out = ibl_spec_rad * f_ibl;

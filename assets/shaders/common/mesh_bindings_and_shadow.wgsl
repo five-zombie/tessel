@@ -19,6 +19,8 @@ struct MaterialUniform {
     triplanar_params: vec4<f32>,
     /// Camera-facing billboard mode [billboard_mode (0=none, 1=cylindrical, 2=spherical), 0, 0, 0] (`D2b`)
     billboard_params: vec4<f32>,
+    /// Baked Single-Bounce GI lightmap [has_lightmap (1/0), lightmap_intensity, 0, 0] (`D2d`)
+    lightmap_params: vec4<f32>,
 };
 
 @group(0) @binding(1)
@@ -53,6 +55,9 @@ var surface_sampler: sampler;
 
 @group(0) @binding(11)
 var palette_lut_sampler: sampler;
+
+@group(0) @binding(12)
+var lightmap_tex: texture_2d<f32>;
 
 @group(1) @binding(0)
 var<uniform> shadow_map: ShadowMapUniform;

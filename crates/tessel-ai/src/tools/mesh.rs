@@ -332,14 +332,14 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_bake_maps",
-            "description": "Deterministically bake CPU surface maps (Ambient Occlusion, Curvature, Thickness, tangent-space Normal) up to 4096px in UV space for a Low-Poly mesh. Optionally saves PNGs to the export directory and attaches baked AO/Normal maps to the mesh.",
+            "description": "Deterministically bake CPU surface maps (Ambient Occlusion, Curvature, Thickness, tangent-space Normal, and Phase D2d Single-Bounce GI 'lightmap' texture or per-vertex 'vertex_gi' COLOR_0) up to 4096px in UV space for a Low-Poly mesh. Optionally saves PNGs to the export directory and attaches baked AO/Normal/Lightmap/VertexGI to the mesh.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer" },
                     "maps": {
                         "type": "array",
-                        "items": { "type": "string", "enum": ["ao", "curvature", "thickness", "normal"] }
+                        "items": { "type": "string", "enum": ["ao", "curvature", "thickness", "normal", "lightmap", "vertex_gi"] }
                     },
                     "resolution": { "type": "integer", "minimum": 16, "maximum": 4096 },
                     "samples": { "type": "integer", "minimum": 4, "maximum": 64 },
@@ -349,6 +349,13 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                     "output_prefix": { "type": "string" },
                     "attach_ao": { "type": "boolean" },
                     "attach_normal": { "type": "boolean" },
+                    "attach_lightmap": { "type": "boolean", "description": "Attach baked GI lightmap texture to mesh for live viewport preview & .glb export (default true)" },
+                    "attach_vertex_gi": { "type": "boolean", "description": "Write baked per-vertex GI into mesh COLOR_0 vertex colors (default true)" },
+                    "direct_intensity": { "type": "number", "minimum": 0.0, "maximum": 4.0, "description": "Direct sun + point/spot light multiplier for GI bake (default 1.0)" },
+                    "bounce_intensity": { "type": "number", "minimum": 0.0, "maximum": 4.0, "description": "Single-bounce indirect diffuse & emissive color bleed multiplier for GI bake (default 1.0)" },
+                    "sky_intensity": { "type": "number", "minimum": 0.0, "maximum": 4.0, "description": "Sky hemisphere visibility multiplier for GI bake (default 1.0)" },
+                    "include_scene_occluders": { "type": "boolean", "description": "Include all visible scene meshes and voxel volumes as GI shadow casters and bounce reflectors (default true)" },
+                    "lightmap_intensity": { "type": "number", "minimum": 0.0, "maximum": 4.0, "description": "Optional material lightmap preview intensity override applied when attaching lightmap" },
                     "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000, "description": "Optional Polycount Guard triangle safety ceiling (default 65536, max 250000)" }
                 }
             }
@@ -873,7 +880,9 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                     "triplanar_mapping": { "type": "boolean", "description": "Enable GPU world-space triplanar texture & normal projection on custom-textured meshes (default false)" },
                     "triplanar_scale": { "type": "number", "minimum": 0.05, "maximum": 64.0, "description": "World-space triplanar tiling frequency in cycles/meter (0.05..=64.0, default 1.0)" },
                     "triplanar_sharpness": { "type": "number", "minimum": 1.0, "maximum": 16.0, "description": "Triplanar axis blend sharpness exponent (1.0..=16.0, default 4.0)" },
-                    "billboard_mode": { "type": "string", "enum": ["none", "cylindrical", "spherical"], "description": "GPU camera-facing billboard orientation mode: 'none' (default), 'cylindrical' (upright Y-axis), or 'spherical' (full 3D)" }
+                    "billboard_mode": { "type": "string", "enum": ["none", "cylindrical", "spherical"], "description": "GPU camera-facing billboard orientation mode: 'none' (default), 'cylindrical' (upright Y-axis), or 'spherical' (full 3D)" },
+                    "lightmap_intensity": { "type": "number", "minimum": 0.0, "maximum": 4.0, "description": "Preview intensity multiplier for an attached GI lightmap texture (0.0..=4.0, default 1.0)" },
+                    "clear_lightmap": { "type": "boolean", "description": "Remove any attached GI lightmap texture from this mesh (default false)" }
                 }
             }
         }),

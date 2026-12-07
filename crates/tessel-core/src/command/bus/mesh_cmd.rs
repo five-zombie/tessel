@@ -706,6 +706,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 || !material.dissolve_threshold.is_finite()
                 || !material.triplanar_scale.is_finite()
                 || !material.triplanar_sharpness.is_finite()
+                || !material.lightmap_intensity.is_finite()
             {
                 return Err(CoreError::OutOfBounds);
             }
@@ -751,6 +752,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 triplanar_scale: material.triplanar_scale.clamp(0.05, 64.0),
                 triplanar_sharpness: material.triplanar_sharpness.clamp(1.0, 16.0),
                 billboard_mode: material.billboard_mode,
+                lightmap_intensity: material.lightmap_intensity.clamp(0.0, 4.0),
             };
             let mesh = LowPolyMesh::cow_mut(
                 scene
@@ -1259,6 +1261,33 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             let previous = mesh.ao_map.as_ref().map(MeshTexture::share);
             mesh.ao_map = ao_map.clone();
             UndoDelta::RestoreMeshAoMap {
+                node_id: *node_id,
+                previous,
+            }
+        }
+        Command::SetMeshLightmap { node_id, lightmap } => {
+            if let Some(tex) = lightmap {
+                let expected = (tex.width as usize)
+                    .checked_mul(tex.height as usize)
+                    .and_then(|px| px.checked_mul(4));
+                if tex.width == 0
+                    || tex.height == 0
+                    || tex.width > crate::mesh::MAX_MESH_TEX_SIZE
+                    || tex.height > crate::mesh::MAX_MESH_TEX_SIZE
+                    || expected != Some(tex.rgba.len())
+                {
+                    return Err(CoreError::OutOfBounds);
+                }
+            }
+            let mesh = LowPolyMesh::cow_mut(
+                scene
+                    .lowpoly_meshes
+                    .get_mut(node_id)
+                    .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?,
+            );
+            let previous = mesh.lightmap.as_ref().map(MeshTexture::share);
+            mesh.lightmap = lightmap.clone();
+            UndoDelta::RestoreMeshLightmap {
                 node_id: *node_id,
                 previous,
             }

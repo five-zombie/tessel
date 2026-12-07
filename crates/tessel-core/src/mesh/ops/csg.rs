@@ -1748,6 +1748,7 @@ fn run_csg_pass(
         texture: mesh_a.texture.clone(),
         normal_map: mesh_a.normal_map.clone(),
         ao_map: mesh_a.ao_map.clone(),
+        lightmap: None,
         matcap_map: mesh_a.matcap_map.clone(),
         face_sdf_map: mesh_a.face_sdf_map.clone(),
         hatching_ramp_map: mesh_a.hatching_ramp_map.clone(),

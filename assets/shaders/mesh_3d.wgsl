@@ -189,11 +189,14 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
     let view_dir = view_vec / max(cam_dist, 1e-4);
 
     let surface_ao = in.ao * textureSampleGrad(ao_tex, surface_sampler, in.surface_uv, dpdx_surf, dpdy_surf).r;
+    let has_lightmap = material.lightmap_params.x > 0.5;
+    let lm_rgb = textureSampleGrad(lightmap_tex, surface_sampler, in.surface_uv, dpdx_surf, dpdy_surf).rgb * max(material.lightmap_params.y, 0.0);
     var shade_n = geom_n;
     var lit: vec3<f32>;
     if (material.emissive.w > 0.5) {
         // KHR_materials_unlit (still flows through fog & LuminanceValueCheck below)
-        lit = base_color + emissive_rgb;
+        let unlit_base = select(base_color, base_color * lm_rgb, has_lightmap);
+        lit = unlit_base + emissive_rgb;
     } else {
         var n = geom_n;
         if (tri_scale > 0.0 && material.triplanar_params.w > 0.5) {
@@ -325,7 +328,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
                 roughness,
                 in.clip_pos.xy,
             ) * amb_scale;
-            let diffuse = base_color * (1.0 - metallic * 0.65) * ((hemi_rgb + vec3<f32>(fill)) * amb_scale + key_tint * (ndl * 0.68 * key_intensity * shadow_vis));
+            let live_diffuse = base_color * (1.0 - metallic * 0.65) * ((hemi_rgb + vec3<f32>(fill)) * amb_scale + key_tint * (ndl * 0.68 * key_intensity * shadow_vis));
+            let baked_diffuse = base_color * (1.0 - metallic * 0.65) * lm_rgb;
+            let diffuse = select(live_diffuse, baked_diffuse, has_lightmap);
             let wrap_sss = eval_wrap_sss(
                 raw_ndl,
                 n,
@@ -338,7 +343,11 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
                 wrap_sss_strength,
                 sss_tint,
             ) * (1.0 - metallic);
-            let multi_light = eval_multi_lights(in.world_pos, n, view_dir, base_color, metallic, roughness);
+            let multi_light = select(
+                eval_multi_lights(in.world_pos, n, view_dir, base_color, metallic, roughness),
+                vec3<f32>(0.0),
+                has_lightmap,
+            );
             lit = (diffuse + wrap_sss + specular + ibl + multi_light) * surface_ao + vec3<f32>(rim * amb_scale) + emissive_rgb;
         }
     }

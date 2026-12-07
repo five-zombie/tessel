@@ -127,6 +127,7 @@ pub struct CustomMeshUpload<'a> {
     pub texture: Option<&'a MeshTexture>,
     pub normal_map: Option<&'a MeshTexture>,
     pub ao_map: Option<&'a MeshTexture>,
+    pub lightmap: Option<&'a MeshTexture>,
     pub matcap_map: Option<&'a MeshTexture>,
     pub face_sdf_map: Option<&'a MeshTexture>,
     pub hatching_ramp_map: Option<&'a MeshTexture>,
@@ -161,6 +162,7 @@ struct TexturedMeshDraw {
     _texture: Option<wgpu::Texture>,
     _normal_texture: Option<wgpu::Texture>,
     _ao_texture: Option<wgpu::Texture>,
+    _lightmap_texture: Option<wgpu::Texture>,
     _matcap_texture: Option<wgpu::Texture>,
     _face_sdf_texture: Option<wgpu::Texture>,
     _hatching_texture: Option<wgpu::Texture>,
@@ -522,6 +524,16 @@ impl MeshPass {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 12,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -576,6 +588,10 @@ impl MeshPass {
                 wgpu::BindGroupEntry {
                     binding: 11,
                     resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: wgpu::BindingResource::TextureView(&default_white_view),
                 },
             ],
         });
@@ -1735,6 +1751,14 @@ impl MeshPass {
                 item.ao_map,
                 Some(MipmapFilter::LinearData),
             );
+            let (gpu_lightmap_tex, custom_lightmap_view) = upload_optional_rgba_texture(
+                device,
+                queue,
+                "tessel-lowpoly-lightmap-tex",
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                item.lightmap,
+                Some(MipmapFilter::SrgbColor),
+            );
 
             let tri_scale = if mat.triplanar_mapping {
                 finite_or(mat.triplanar_scale, 1.0).clamp(0.05, 64.0)
@@ -1804,6 +1828,16 @@ impl MeshPass {
                     if custom_norm_view.is_some() { 1.0 } else { 0.0 },
                 ],
                 billboard_params: [mat.billboard_mode.shader_code(), 0.0, 0.0, 0.0],
+                lightmap_params: [
+                    if custom_lightmap_view.is_some() {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                    finite_or(mat.lightmap_intensity, 1.0).clamp(0.0, 4.0),
+                    0.0,
+                    0.0,
+                ],
             };
             let material_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("tessel-custom-material-uniform"),
@@ -1826,6 +1860,9 @@ impl MeshPass {
                 .as_ref()
                 .unwrap_or(&self.default_normal_view);
             let ao_view_ref = custom_ao_view.as_ref().unwrap_or(&self.default_white_view);
+            let lightmap_view_ref = custom_lightmap_view
+                .as_ref()
+                .unwrap_or(&self.default_white_view);
             let matcap_view_ref = custom_matcap_view
                 .as_ref()
                 .unwrap_or(&self.default_white_view);
@@ -1885,6 +1922,10 @@ impl MeshPass {
                         binding: 11,
                         resource: wgpu::BindingResource::Sampler(&self.sampler),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 12,
+                        resource: wgpu::BindingResource::TextureView(lightmap_view_ref),
+                    },
                 ],
             });
             let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1918,6 +1959,7 @@ impl MeshPass {
                 _texture: gpu_tex,
                 _normal_texture: gpu_norm_tex,
                 _ao_texture: gpu_ao_tex,
+                _lightmap_texture: gpu_lightmap_tex,
                 _matcap_texture: gpu_matcap_tex,
                 _face_sdf_texture: gpu_sdf_tex,
                 _hatching_texture: gpu_hatch_tex,

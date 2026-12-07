@@ -1914,6 +1914,7 @@ impl ViewportRenderer {
                     texture: None,
                     normal_map: None,
                     ao_map: None,
+                    lightmap: None,
                     matcap_map: None,
                     face_sdf_map: None,
                     hatching_ramp_map: None,
@@ -1951,6 +1952,7 @@ impl ViewportRenderer {
                         texture: None,
                         normal_map: None,
                         ao_map: None,
+                        lightmap: None,
                         matcap_map: None,
                         face_sdf_map: None,
                         hatching_ramp_map: None,
@@ -2013,6 +2015,7 @@ impl ViewportRenderer {
                                 texture: None,
                                 normal_map: None,
                                 ao_map: None,
+                                lightmap: None,
                                 matcap_map: None,
                                 face_sdf_map: None,
                                 hatching_ramp_map: None,
@@ -2052,6 +2055,7 @@ impl ViewportRenderer {
                                 texture: None,
                                 normal_map: None,
                                 ao_map: None,
+                                lightmap: None,
                                 matcap_map: None,
                                 face_sdf_map: None,
                                 hatching_ramp_map: None,
@@ -2194,6 +2198,7 @@ impl ViewportRenderer {
             let has_custom = mesh.texture.is_some()
                 || mesh.normal_map.is_some()
                 || mesh.ao_map.is_some()
+                || mesh.lightmap.is_some()
                 || mesh.matcap_map.is_some()
                 || mesh.face_sdf_map.is_some()
                 || mesh.hatching_ramp_map.is_some()
@@ -2355,6 +2360,8 @@ impl ViewportRenderer {
                     tessel_core::BillboardMode::Spherical => 2,
                 },
             );
+            custom_cache_fp = fnv1a_f32(custom_cache_fp, mesh.material.lightmap_intensity);
+            custom_cache_fp = fnv1a_step(custom_cache_fp, u8::from(mesh.lightmap.is_some()));
             custom_cache_fp = fnv1a_u64(
                 custom_cache_fp,
                 u64::from(u32::from_le_bytes(leader.clay_tint))
@@ -2708,6 +2715,7 @@ impl ViewportRenderer {
                                 texture: mesh.texture.as_ref(),
                                 normal_map: mesh.normal_map.as_ref(),
                                 ao_map: mesh.ao_map.as_ref(),
+                                lightmap: mesh.lightmap.as_ref(),
                                 matcap_map: mesh.matcap_map.as_ref(),
                                 face_sdf_map: mesh.face_sdf_map.as_ref(),
                                 hatching_ramp_map: mesh.hatching_ramp_map.as_ref(),
@@ -2807,6 +2815,7 @@ impl ViewportRenderer {
                         texture: mesh.texture.as_ref(),
                         normal_map: mesh.normal_map.as_ref(),
                         ao_map: mesh.ao_map.as_ref(),
+                        lightmap: mesh.lightmap.as_ref(),
                         matcap_map: mesh.matcap_map.as_ref(),
                         face_sdf_map: mesh.face_sdf_map.as_ref(),
                         hatching_ramp_map: mesh.hatching_ramp_map.as_ref(),
@@ -2890,6 +2899,7 @@ impl ViewportRenderer {
                             texture: mesh.texture.as_ref(),
                             normal_map: mesh.normal_map.as_ref(),
                             ao_map: mesh.ao_map.as_ref(),
+                            lightmap: mesh.lightmap.as_ref(),
                             matcap_map: mesh.matcap_map.as_ref(),
                             face_sdf_map: mesh.face_sdf_map.as_ref(),
                             hatching_ramp_map: mesh.hatching_ramp_map.as_ref(),
@@ -2992,6 +3002,7 @@ impl ViewportRenderer {
                     texture: leader.mesh.texture.as_ref(),
                     normal_map: leader.mesh.normal_map.as_ref(),
                     ao_map: leader.mesh.ao_map.as_ref(),
+                    lightmap: leader.mesh.lightmap.as_ref(),
                     matcap_map: leader.mesh.matcap_map.as_ref(),
                     face_sdf_map: leader.mesh.face_sdf_map.as_ref(),
                     hatching_ramp_map: leader.mesh.hatching_ramp_map.as_ref(),
@@ -3097,6 +3108,7 @@ impl ViewportRenderer {
                 texture: first_leader.mesh.texture.as_ref(),
                 normal_map: first_leader.mesh.normal_map.as_ref(),
                 ao_map: first_leader.mesh.ao_map.as_ref(),
+                lightmap: first_leader.mesh.lightmap.as_ref(),
                 matcap_map: first_leader.mesh.matcap_map.as_ref(),
                 face_sdf_map: first_leader.mesh.face_sdf_map.as_ref(),
                 hatching_ramp_map: first_leader.mesh.hatching_ramp_map.as_ref(),
@@ -3289,6 +3301,7 @@ impl ViewportRenderer {
                 texture: Some(tex),
                 normal_map: None,
                 ao_map: None,
+                lightmap: None,
                 matcap_map: None,
                 face_sdf_map: None,
                 hatching_ramp_map: None,

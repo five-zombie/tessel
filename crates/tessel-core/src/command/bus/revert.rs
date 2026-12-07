@@ -364,6 +364,13 @@ impl UndoDelta {
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
                 LowPolyMesh::cow_mut(mesh_arc).ao_map = previous.as_deref().cloned();
             }
+            Self::RestoreMeshLightmap { node_id, previous } => {
+                let mesh_arc = scene
+                    .lowpoly_meshes
+                    .get_mut(node_id)
+                    .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+                LowPolyMesh::cow_mut(mesh_arc).lightmap = previous.as_deref().cloned();
+            }
             Self::RestoreMeshNprSlot {
                 node_id,
                 slot,

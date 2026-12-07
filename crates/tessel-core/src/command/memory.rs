@@ -34,6 +34,7 @@ pub fn estimate_mesh_bytes(mesh: &LowPolyMesh) -> usize {
         &mesh.texture,
         &mesh.normal_map,
         &mesh.ao_map,
+        &mesh.lightmap,
         &mesh.matcap_map,
         &mesh.face_sdf_map,
         &mesh.hatching_ramp_map,
@@ -215,6 +216,7 @@ pub fn estimate_undo_delta_bytes(delta: &UndoDelta) -> usize {
         UndoDelta::RestoreMeshTextureFull { previous, .. }
         | UndoDelta::RestoreMeshNormalMap { previous, .. }
         | UndoDelta::RestoreMeshAoMap { previous, .. }
+        | UndoDelta::RestoreMeshLightmap { previous, .. }
         | UndoDelta::RestoreMeshNprSlot { previous, .. } => {
             previous.as_deref().map_or(0, estimate_texture_bytes)
         }
@@ -312,6 +314,9 @@ pub fn estimate_command_bytes(cmd: &Command) -> usize {
         }
         | Command::SetMeshAoMap {
             ao_map: texture, ..
+        }
+        | Command::SetMeshLightmap {
+            lightmap: texture, ..
         }
         | Command::SetMeshNprSlot { texture, .. } => {
             texture.as_ref().map_or(0, estimate_texture_bytes)

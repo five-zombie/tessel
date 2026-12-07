@@ -35,9 +35,9 @@ pub use error::CoreError;
 pub use mesh::{
     apply_primitive_anchor, apply_sculpt_stroke, array_linear_mesh, array_radial_mesh,
     audit_mesh_uvs, auto_unwrap_mesh, bake_mesh_array_copies, bake_mesh_maps,
-    bake_vertex_animation_texture, blend_rgba_over, boolean_meshes, boolean_meshes_local,
-    box_atlas_uv, bridge_meshes, build_ribbon_visibility_track, canonical_edge,
-    check_generated_triangle_limit, cleanup_mesh, composite_paint_layers,
+    bake_mesh_maps_in_scene, bake_vertex_animation_texture, blend_rgba_over, boolean_meshes,
+    boolean_meshes_local, box_atlas_uv, bridge_meshes, build_ribbon_visibility_track,
+    canonical_edge, check_generated_triangle_limit, cleanup_mesh, composite_paint_layers,
     compute_linear_array_transforms, compute_radial_array_transforms,
     compute_relative_instance_transforms, compute_smooth_outline_normals, create_billboard_mesh,
     dilate_rgba_texture, displace_mesh_noise, estimate_smooth_subdivide_counts,
@@ -55,7 +55,7 @@ pub use mesh::{
     with_mesh_tex_decode_budget, AlphaMode, AutoUnwrapParams, AutoUnwrapReport, BakeMapKind,
     BakeParams, BakedMaps, BillboardMode, BillboardParams, BillboardStyle, BillboardTexturePreset,
     CollisionHull, CsgBooleanResult, CsgOperation, DisplaceDirection, DisplaceNoiseKind,
-    DisplaceNoiseParams, Face, FaceId, GradientBlendMode, ImageSilhouettePalette,
+    DisplaceNoiseParams, Face, FaceId, GiBakeParams, GradientBlendMode, ImageSilhouettePalette,
     LinearArrayParams, LoopCutParams, LoopCutResult, LoopCutTarget, LowPolyMesh, MeshBridgeMode,
     MeshBridgeParams, MeshBridgeResult, MeshBvh, MeshBvhTriangle, MeshImportNormalizeOptions,
     MeshMaterial, MeshModifier, MeshNormalizeReport, MeshPaintLayer, MeshSpatialFilter,
@@ -72,10 +72,11 @@ pub use mesh::{
     DEFAULT_SPATIAL_NORMAL_MIN_DOT, MAX_ARRAY_COUNT, MAX_AUTO_UNWRAP_ANGLE_DEG,
     MAX_AUTO_UNWRAP_MARGIN, MAX_BAKE_RAY_BVH_BUDGET, MAX_BILLBOARD_TEX_SIZE,
     MAX_BRIDGE_REMESH_RESOLUTION, MAX_BRIDGE_SEGMENTS, MAX_BRIDGE_SMOOTH_ITERATIONS,
-    MAX_CSG_INPUT_TRIANGLES, MAX_CSG_OUTPUT_TRIANGLES, MAX_LOOP_CUTS, MAX_MESH_TEX_SIZE,
-    MAX_ORGANIC_REMESH_GRID_CELLS, MAX_VOXEL_REMESH_SMOOTH_ITERATIONS, MIN_AUTO_UNWRAP_ANGLE_DEG,
-    MIN_BILLBOARD_TEX_SIZE, MIN_BRIDGE_REMESH_RESOLUTION, WARN_BAKE_RAY_BVH_BUDGET,
-    WARN_BAKE_TEXTURE_RESOLUTION, WARN_BRIDGE_REMESH_RESOLUTION, WARN_ORGANIC_REMESH_GRID_CELLS,
+    MAX_CSG_INPUT_TRIANGLES, MAX_CSG_OUTPUT_TRIANGLES, MAX_GI_SCENE_BVH_TRIANGLES, MAX_LOOP_CUTS,
+    MAX_MESH_TEX_SIZE, MAX_ORGANIC_REMESH_GRID_CELLS, MAX_VOXEL_REMESH_SMOOTH_ITERATIONS,
+    MIN_AUTO_UNWRAP_ANGLE_DEG, MIN_BILLBOARD_TEX_SIZE, MIN_BRIDGE_REMESH_RESOLUTION,
+    WARN_BAKE_RAY_BVH_BUDGET, WARN_BAKE_TEXTURE_RESOLUTION, WARN_BRIDGE_REMESH_RESOLUTION,
+    WARN_ORGANIC_REMESH_GRID_CELLS,
 };
 pub use palette::{Palette, PaletteEntry, PaletteIndex, Rgba8};
 pub use pixel::{

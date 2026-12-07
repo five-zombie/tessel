@@ -154,9 +154,13 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
 
     var shade_n = geom_n;
 
+    let has_lightmap = material.lightmap_params.x > 0.5;
+    let lm_rgb = textureSampleGrad(lightmap_tex, surface_sampler, in.surface_uv, dpdx_surf, dpdy_surf).rgb * max(material.lightmap_params.y, 0.0);
+
     var lit: vec3<f32>;
     if (material.emissive.w > 0.5) {
-        lit = base_color + emissive_rgb;
+        let unlit_base = select(base_color, base_color * lm_rgb, has_lightmap);
+        lit = unlit_base + emissive_rgb;
     } else {
         var n = geom_n;
         if (tri_scale > 0.0 && material.triplanar_params.w > 0.5) {
@@ -242,7 +246,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
             wrap_sss_strength,
             sss_tint,
         ) * (1.0 - metallic);
-        let opaque_diffuse = (base_color * (1.0 - metallic * 0.65) * (hemi_rgb * amb_scale + key_tint * (ndl * 0.68 * key_intensity * shadow_vis)) + wrap_sss) * surface_ao;
+        let live_opaque_diff = base_color * (1.0 - metallic * 0.65) * (hemi_rgb * amb_scale + key_tint * (ndl * 0.68 * key_intensity * shadow_vis));
+        let baked_opaque_diff = base_color * (1.0 - metallic * 0.65) * lm_rgb;
+        let opaque_diffuse = (select(live_opaque_diff, baked_opaque_diff, has_lightmap) + wrap_sss) * surface_ao;
         let glass_tint = mix(vec3<f32>(1.0), base_color, 0.35 + 0.40 * (1.0 - transmission));
         let transmitted = bg_hdr * glass_tint;
         let body = mix(opaque_diffuse, transmitted, transmission);

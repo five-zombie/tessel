@@ -325,6 +325,7 @@ pub(crate) fn validate_loaded_scene(scene: &mut SceneState) -> Result<(), IoErro
             mesh.texture.as_ref(),
             mesh.normal_map.as_ref(),
             mesh.ao_map.as_ref(),
+            mesh.lightmap.as_ref(),
             mesh.matcap_map.as_ref(),
             mesh.face_sdf_map.as_ref(),
             mesh.hatching_ramp_map.as_ref(),
