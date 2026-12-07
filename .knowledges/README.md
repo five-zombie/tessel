@@ -17,7 +17,7 @@
   - `plan-model-routing-rule.md`: Executable rule penentuan model (`Neon` vs `Hydrogen`) dan schema attachment untuk dokumen plan.
 - **`roadmap/`** — Rencana implementasi bertahap:
   - `plan.md`: Rencana eksekusi milestone Phase 0–7 (v1.0 Foundation).
-  - `tini-plan.md`: Status baseline workspace terkini (`v5.9`, **227 MCP tools** / **222 Direct AI**, `v1.0`–`v5.9` + Post-v5.3 Phase A–C + Post-v5.4 Phase F–I + Post-v5.9 Phase J–R + Dynamic Settings Parity `S1–S5` + Completed Sub-Phases **B1–B4, B3a, C2a, C3b, D1a, D3a: DONE** + **Phase W (`W1–W4`): DONE** + **Audit v5 Remediation (`X1–X6d: DONE`)** + **IBL/Hemisphere & Multi-Light (`C1a–C1b`): DONE** + **Real-Time SSAO (`C1c`: DONE)** + **Soft Shadows, Wrap/SSS & Dissolve (`C2a–C2b`: DONE)** + **Post-Process Grading, DoF & Reflections (`C2c–C2d`: DONE)** + **Projected Decals & Static Batching (`C2e–C2f`: DONE)** + **Smart Materials, Gradient & Palette Utils (`C3a–C3b`: DONE)** + **Curve Radii, Array & Scatter (`D1a–D1b`: DONE)** + **Mesh Topology, Modifiers & Spatial Edit (`D1c–D1d`: DONE)** + **Tessel & Tessel Studio Modular Format (`MF1a–MF6`: DONE)**, **593/593 tests passing**, **30/30 `gpu_smoke`**).
+  - `tini-plan.md`: Status baseline workspace terkini (`v5.9`, **229 MCP tools** / **224 Direct AI**, `v1.0`–`v5.9` + Post-v5.3 Phase A–C + Post-v5.4 Phase F–I + Post-v5.9 Phase J–R + Dynamic Settings Parity `S1–S5` + Completed Sub-Phases **B1–B4, B3a, C2a, C3b, D1a, D3a: DONE** + **Phase W (`W1–W4`): DONE** + **Audit v5 Remediation (`X1–X6d: DONE`)** + **IBL/Hemisphere & Multi-Light (`C1a–C1b`): DONE** + **Real-Time SSAO (`C1c`: DONE)** + **Soft Shadows, Wrap/SSS & Dissolve (`C2a–C2b`: DONE)** + **Post-Process Grading, DoF & Reflections (`C2c–C2d`: DONE)** + **Projected Decals & Static Batching (`C2e–C2f`: DONE)** + **Smart Materials, Gradient & Palette Utils (`C3a–C3b`: DONE)** + **Curve Radii, Array & Scatter (`D1a–D1b`: DONE)** + **Mesh Topology, Modifiers & Spatial Edit (`D1c–D1d`: DONE)** + **CSG Boolean, Bridge/Stitch & Live Symmetry (`D2a`: DONE)** + **Tessel & Tessel Studio Modular Format (`MF1a–MF6`: DONE)**, **605/605 tests passing**, **30/30 `gpu_smoke`**).
   - `post-v5-3-roadmap-plan.md`: Roadmap terpadu pasca-`v5.3` (`DONE`).
   - `post-v5-4-hardening-and-stabilization-plan.md`: Roadmap pasca-`v5.4` (`DONE`).
   - `post-v5-9-audit-and-polish-plan.md`: Roadmap pasca-`v5.9` (`DONE`).
@@ -43,7 +43,7 @@
     - `post-v5-9-smart-materials-gradient-and-palette-utils-plan.md` (`C3a–C3b: DONE`, commit `123a419`)
     - `post-v5-9-procedural-modeling-array-scatter-sweep-plan.md` (`D1a–D1b: DONE`, commit `ca13c6c` for `D1b`)
     - `post-v5-9-mesh-topology-modifiers-and-spatial-edit-plan.md` (`D1c–D1d: DONE`, commit `ca13c6c`)
-    - `post-v5-9-csg-sculpt-remesh-and-billboards-plan.md` (`D2a–D2b: PENDING`)
+    - `post-v5-9-csg-sculpt-remesh-and-billboards-plan.md` (`D2a: DONE`, commit `2baab01`; `D2b: PENDING`)
     - `post-v5-9-auto-unwrap-gi-bake-and-polyguard-plan.md` (`D2c–D2d: PENDING`)
     - `post-v5-9-glb-handoff-lods-atlas-and-prefabs-plan.md` (`D3a: DONE; D3b: PENDING`)
 - **`futures/`** — Milestone pasca-v1.0 (`v1.1`–`v5.9` selesai).
