@@ -29,6 +29,7 @@ pub(super) fn is_allowed_in_view_renderer(name: &str, args: &Value) -> bool {
         | "mesh_inspect"
         | "mesh_list_vertices"
         | "mesh_layer_list"
+        | "mesh_list_modifiers"
         | "mesh_validate_topology"
         | "mesh_preflight"
         | "character_list_bones"
@@ -118,7 +119,7 @@ fn classify_tool_type_requirement(name: &str) -> ToolTypeRequirement {
         "scene_add_light" => ToolTypeRequirement::CreateKind(NodeKind::Light),
         "scene_add_decal" => ToolTypeRequirement::CreateKind(NodeKind::Decal),
         "scene_set_parent" => ToolTypeRequirement::Reparent,
-        "scene_duplicate_node" => ToolTypeRequirement::Duplicate,
+        "scene_duplicate_node" | "scene_scatter" => ToolTypeRequirement::Duplicate,
         n if n.starts_with("mesh_create_") || n == "mesh_import" => {
             ToolTypeRequirement::CreateKind(NodeKind::LowPolyMesh)
         }
@@ -136,6 +137,7 @@ fn classify_tool_type_requirement(name: &str) -> ToolTypeRequirement {
                 "mesh_inspect"
                     | "mesh_list_vertices"
                     | "mesh_layer_list"
+                    | "mesh_list_modifiers"
                     | "mesh_validate_topology"
                     | "mesh_preflight"
             ) =>

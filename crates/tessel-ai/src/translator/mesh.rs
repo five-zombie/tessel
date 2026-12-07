@@ -2739,20 +2739,36 @@ pub(super) fn execute(
                 .map(NodeId)
                 .or_else(|| scene.active_lowpoly_node())
                 .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-            let face_id = tessel_core::FaceId(
-                args.get("face_id")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| AiError::InvalidArguments("missing 'face_id'".into()))?
-                    as usize,
-            );
-            history.execute(scene, Command::SubdivideMeshFace { node_id, face_id })?;
+            let mut face_ids =
+                super::mesh_d1::resolve_single_or_filtered_faces(args, scene, node_id)?;
+            // Sort descending so splicing faces never invalidates earlier indices.
+            face_ids.sort_by_key(|a| std::cmp::Reverse(a.0));
+            face_ids.dedup();
+            if face_ids.len() == 1 {
+                history.execute(
+                    scene,
+                    Command::SubdivideMeshFace {
+                        node_id,
+                        face_id: face_ids[0],
+                    },
+                )?;
+            } else {
+                let cmds: Vec<Command> = face_ids
+                    .iter()
+                    .map(|&face_id| Command::SubdivideMeshFace { node_id, face_id })
+                    .collect();
+                history.execute(scene, Command::Transaction(cmds))?;
+            }
             let (verts, faces) = scene
                 .lowpoly_meshes
                 .get(&node_id)
                 .map_or((0, 0), |m| (m.vertices.len(), m.faces.len()));
+            let ids_out: Vec<usize> = face_ids.iter().rev().map(|f| f.0).collect();
             Ok(json!({
                 "ok": true,
                 "node_id": node_id.0,
+                "face_ids": ids_out,
+                "subdivided_count": ids_out.len(),
                 "vertices": verts,
                 "faces": faces
             }))
@@ -2764,6 +2780,7 @@ pub(super) fn execute(
                 .map(NodeId)
                 .or_else(|| scene.active_lowpoly_node())
                 .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
+            let filter = super::mesh_d1::parse_mesh_spatial_filter(args)?;
             let mesh = scene.lowpoly_meshes.get(&node_id).ok_or_else(|| {
                 AiError::InvalidArguments(format!(
                     "low-poly mesh not found for node_id {}",
@@ -2771,12 +2788,21 @@ pub(super) fn execute(
                 ))
             })?;
             let (min_b, max_b) = mesh.bounds();
-            let faces: Vec<Value> = mesh
-                .faces
+            let candidate_indices: Vec<usize> = if let Some(flt) = filter {
+                tessel_core::select_faces_by_filter(mesh, &flt)?
+                    .into_iter()
+                    .map(|f| f.0)
+                    .collect()
+            } else {
+                (0..mesh.faces.len()).collect()
+            };
+            let matched_count = candidate_indices.len();
+            let faces: Vec<Value> = candidate_indices
                 .iter()
-                .enumerate()
+                .copied()
                 .take(64)
-                .map(|(fi, f)| {
+                .map(|fi| {
+                    let f = &mesh.faces[fi];
                     let mut center = glam::Vec3::ZERO;
                     for &vi in &f.vertices {
                         if let Some(&p) = mesh.vertices.get(vi) {
@@ -2815,16 +2841,24 @@ pub(super) fn execute(
                     })
                 })
                 .collect();
-            Ok(json!({
+            let mut out = json!({
                 "ok": true,
                 "node_id": node_id.0,
                 "vertex_count": mesh.vertices.len(),
                 "face_count": mesh.faces.len(),
+                "smooth_shading": mesh.smooth_shading,
+                "auto_smooth_angle_deg": mesh.auto_smooth_angle_deg,
+                "modifier_count": mesh.modifiers.len(),
                 "manual_weights": mesh.skin_weights.len(),
                 "morphs": mesh.morphs.iter().map(|m| &m.name).collect::<Vec<_>>(),
                 "bounds": { "min": min_b.to_array(), "max": max_b.to_array() },
                 "faces_preview": faces
-            }))
+            });
+            if filter.is_some() {
+                out["matched_face_count"] = json!(matched_count);
+                out["matched_face_ids"] = json!(candidate_indices);
+            }
+            Ok(out)
         }
         "mesh_list_vertices" => {
             let node_id = args
@@ -2833,6 +2867,7 @@ pub(super) fn execute(
                 .map(NodeId)
                 .or_else(|| scene.active_lowpoly_node())
                 .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
+            let filter = super::mesh_d1::parse_mesh_spatial_filter(args)?;
             let mesh = scene.lowpoly_meshes.get(&node_id).ok_or_else(|| {
                 AiError::InvalidArguments(format!(
                     "low-poly mesh not found for node_id {}",
@@ -2845,21 +2880,31 @@ pub(super) fn execute(
                 .and_then(Value::as_u64)
                 .unwrap_or(64)
                 .clamp(1, 512) as usize;
-            let vertices: Vec<Value> = mesh
-                .vertices
+            let candidate_ids: Vec<usize> = if let Some(flt) = filter {
+                tessel_core::select_vertices_by_filter(mesh, &flt)?
+            } else {
+                (0..mesh.vertices.len()).collect()
+            };
+            let matched_count = candidate_ids.len();
+            let vertices: Vec<Value> = candidate_ids
                 .iter()
-                .enumerate()
+                .copied()
                 .skip(offset)
                 .take(limit)
-                .map(|(vi, p)| json!({ "vertex_id": vi, "position": p.to_array() }))
+                .map(|vi| json!({ "vertex_id": vi, "position": mesh.vertices[vi].to_array() }))
                 .collect();
-            Ok(json!({
+            let mut out = json!({
                 "ok": true,
                 "node_id": node_id.0,
                 "vertex_count": mesh.vertices.len(),
                 "offset": offset,
                 "vertices": vertices
-            }))
+            });
+            if filter.is_some() {
+                out["matched_vertex_count"] = json!(matched_count);
+                out["matched_vertex_ids"] = json!(candidate_ids);
+            }
+            Ok(out)
         }
         "mesh_extrude_face" => {
             let node_id = args
@@ -2868,11 +2913,7 @@ pub(super) fn execute(
                 .map(NodeId)
                 .or_else(|| scene.active_lowpoly_node())
                 .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-            let face_idx = args
-                .get("face_id")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'face_id'".into()))?
-                as usize;
+            let face_ids = super::mesh_d1::resolve_single_or_filtered_faces(args, scene, node_id)?;
             let distance = args
                 .get("distance")
                 .and_then(Value::as_f64)
@@ -2883,22 +2924,37 @@ pub(super) fn execute(
                     "'distance' must be finite".into(),
                 ));
             }
-            history.execute(
-                scene,
-                Command::ExtrudeMeshFace {
-                    node_id,
-                    face_id: tessel_core::FaceId(face_idx),
-                    distance,
-                },
-            )?;
+            if face_ids.len() == 1 {
+                history.execute(
+                    scene,
+                    Command::ExtrudeMeshFace {
+                        node_id,
+                        face_id: face_ids[0],
+                        distance,
+                    },
+                )?;
+            } else {
+                let cmds: Vec<Command> = face_ids
+                    .iter()
+                    .map(|&face_id| Command::ExtrudeMeshFace {
+                        node_id,
+                        face_id,
+                        distance,
+                    })
+                    .collect();
+                history.execute(scene, Command::Transaction(cmds))?;
+            }
             let face_count = scene
                 .lowpoly_meshes
                 .get(&node_id)
                 .map_or(0, |m| m.faces.len());
+            let ids_out: Vec<usize> = face_ids.iter().map(|f| f.0).collect();
             Ok(json!({
                 "ok": true,
                 "node_id": node_id.0,
-                "face_id": face_idx,
+                "face_id": ids_out[0],
+                "face_ids": ids_out,
+                "extruded_count": ids_out.len(),
                 "total_faces": face_count
             }))
         }
@@ -2909,11 +2965,7 @@ pub(super) fn execute(
                 .map(NodeId)
                 .or_else(|| scene.active_lowpoly_node())
                 .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-            let face_idx = args
-                .get("face_id")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'face_id'".into()))?
-                as usize;
+            let face_ids = super::mesh_d1::resolve_single_or_filtered_faces(args, scene, node_id)?;
             let factor = args
                 .get("factor")
                 .and_then(Value::as_f64)
@@ -2922,22 +2974,37 @@ pub(super) fn execute(
             if !factor.is_finite() {
                 return Err(AiError::InvalidArguments("'factor' must be finite".into()));
             }
-            history.execute(
-                scene,
-                Command::InsetMeshFace {
-                    node_id,
-                    face_id: tessel_core::FaceId(face_idx),
-                    factor,
-                },
-            )?;
+            if face_ids.len() == 1 {
+                history.execute(
+                    scene,
+                    Command::InsetMeshFace {
+                        node_id,
+                        face_id: face_ids[0],
+                        factor,
+                    },
+                )?;
+            } else {
+                let cmds: Vec<Command> = face_ids
+                    .iter()
+                    .map(|&face_id| Command::InsetMeshFace {
+                        node_id,
+                        face_id,
+                        factor,
+                    })
+                    .collect();
+                history.execute(scene, Command::Transaction(cmds))?;
+            }
             let face_count = scene
                 .lowpoly_meshes
                 .get(&node_id)
                 .map_or(0, |m| m.faces.len());
+            let ids_out: Vec<usize> = face_ids.iter().map(|f| f.0).collect();
             Ok(json!({
                 "ok": true,
                 "node_id": node_id.0,
-                "face_id": face_idx,
+                "face_id": ids_out[0],
+                "face_ids": ids_out,
+                "inset_count": ids_out.len(),
                 "total_faces": face_count
             }))
         }
@@ -2948,74 +3015,54 @@ pub(super) fn execute(
                 .map(NodeId)
                 .or_else(|| scene.active_lowpoly_node())
                 .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-            let face_idx = args
-                .get("face_id")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'face_id'".into()))?
-                as usize;
-            let d_arr = args
-                .get("delta")
-                .and_then(Value::as_array)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'delta'".into()))?;
-            if d_arr.len() != 3 {
-                return Err(AiError::InvalidArguments(
-                    "'delta' must have 3 numbers".into(),
-                ));
-            }
-            let delta = glam::Vec3::new(
-                d_arr[0].as_f64().unwrap_or(0.0) as f32,
-                d_arr[1].as_f64().unwrap_or(0.0) as f32,
-                d_arr[2].as_f64().unwrap_or(0.0) as f32,
-            );
-            history.execute(
-                scene,
-                Command::TranslateMeshFace {
-                    node_id,
-                    face_id: tessel_core::FaceId(face_idx),
-                    delta,
-                },
-            )?;
-            Ok(json!({ "ok": true, "node_id": node_id.0, "face_id": face_idx }))
-        }
-        "mesh_move_vertices" => {
-            let node_id = args
-                .get("node_id")
-                .and_then(Value::as_u64)
-                .map(NodeId)
-                .or_else(|| scene.active_lowpoly_node())
-                .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-            let ids_arr = args
-                .get("vertex_ids")
-                .and_then(Value::as_array)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'vertex_ids'".into()))?;
-            if ids_arr.is_empty() {
-                return Err(AiError::InvalidArguments(
-                    "'vertex_ids' must not be empty".into(),
-                ));
-            }
-            if ids_arr.len() > MAX_VERTEX_EDIT_BATCH {
-                return Err(AiError::InvalidArguments(format!(
-                    "'vertex_ids' exceeds maximum of {MAX_VERTEX_EDIT_BATCH}"
-                )));
-            }
-            let mut vertex_ids = Vec::with_capacity(ids_arr.len());
-            for id in ids_arr {
-                vertex_ids.push(id.as_u64().ok_or_else(|| {
-                    AiError::InvalidArguments("'vertex_ids' must be integers".into())
-                })? as usize);
-            }
+            let face_ids = super::mesh_d1::resolve_single_or_filtered_faces(args, scene, node_id)?;
             let delta = parse_opt_vec3(args, "delta")?
                 .ok_or_else(|| AiError::InvalidArguments("missing 'delta'".into()))?;
-            history.execute(
-                scene,
-                Command::MoveMeshVertices {
-                    node_id,
-                    vertex_ids: vertex_ids.clone(),
-                    delta,
-                },
-            )?;
-            Ok(json!({ "ok": true, "node_id": node_id.0, "vertex_ids": vertex_ids }))
+            if face_ids.len() == 1 {
+                history.execute(
+                    scene,
+                    Command::TranslateMeshFace {
+                        node_id,
+                        face_id: face_ids[0],
+                        delta,
+                    },
+                )?;
+            } else {
+                // Collect unique vertices across all matched faces so shared corners translate once.
+                let mesh = scene.lowpoly_meshes.get(&node_id).ok_or_else(|| {
+                    AiError::InvalidArguments(format!(
+                        "low-poly mesh not found for node_id {}",
+                        node_id.0
+                    ))
+                })?;
+                let mut unique_verts = std::collections::BTreeSet::new();
+                for &fid in &face_ids {
+                    if let Some(f) = mesh.faces.get(fid.0) {
+                        unique_verts.extend(f.vertices.iter().copied());
+                    }
+                }
+                let vertex_ids: Vec<usize> = unique_verts.into_iter().collect();
+                history.execute(
+                    scene,
+                    Command::MoveMeshVertices {
+                        node_id,
+                        vertex_ids,
+                        delta,
+                        falloff_radius: None,
+                        falloff_type: tessel_core::ProportionalFalloff::Smooth,
+                    },
+                )?;
+            }
+            let ids_out: Vec<usize> = face_ids.iter().map(|f| f.0).collect();
+            Ok(json!({
+                "ok": true,
+                "node_id": node_id.0,
+                "face_id": ids_out[0],
+                "face_ids": ids_out,
+                "translated_count": ids_out.len()
+            }))
         }
+        "mesh_move_vertices" => super::mesh_d1::execute_move_vertices(args, scene, history),
         "mesh_set_vertex" => {
             let node_id = args
                 .get("node_id")
@@ -3087,19 +3134,12 @@ pub(super) fn execute(
                 .map(NodeId)
                 .or_else(|| scene.active_lowpoly_node())
                 .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-            let f_arr = args
-                .get("face_ids")
-                .and_then(Value::as_array)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'face_ids' array".into()))?;
-            let mut face_ids = Vec::with_capacity(f_arr.len());
-            for v in f_arr {
-                let idx = v.as_u64().ok_or_else(|| {
-                    AiError::InvalidArguments("'face_ids' must be integers".into())
-                })? as usize;
-                face_ids.push(tessel_core::FaceId(idx));
-            }
+            let face_ids =
+                super::mesh_d1::resolve_multi_or_filtered_faces(args, scene, node_id, false)?
+                    .unwrap_or_default();
             let material = parse_palette_index(args, 4)?;
             let count = face_ids.len();
+            let ids_out: Vec<usize> = face_ids.iter().map(|f| f.0).collect();
             history.execute(
                 scene,
                 Command::SetMeshFaceMaterials {
@@ -3111,6 +3151,7 @@ pub(super) fn execute(
             Ok(json!({
                 "ok": true,
                 "node_id": node_id.0,
+                "face_ids": ids_out,
                 "faces_updated": count,
                 "palette_index": material.get()
             }))
@@ -3372,24 +3413,8 @@ pub(super) fn execute(
                 .map(NodeId)
                 .or_else(|| scene.active_lowpoly_node())
                 .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-            let face_ids = match args.get("face_ids") {
-                None | Some(Value::Null) => None,
-                Some(Value::Array(arr)) => {
-                    let mut out = Vec::with_capacity(arr.len());
-                    for v in arr {
-                        let idx = v.as_u64().ok_or_else(|| {
-                            AiError::InvalidArguments("'face_ids' must be integers".into())
-                        })? as usize;
-                        out.push(tessel_core::FaceId(idx));
-                    }
-                    Some(out)
-                }
-                _ => {
-                    return Err(AiError::InvalidArguments(
-                        "'face_ids' must be an array of integers".into(),
-                    ));
-                }
-            };
+            let face_ids =
+                super::mesh_d1::resolve_multi_or_filtered_faces(args, scene, node_id, true)?;
             history.execute(scene, Command::FlipMeshNormals { node_id, face_ids })?;
             Ok(json!({ "ok": true, "node_id": node_id.0 }))
         }
@@ -3716,20 +3741,7 @@ pub(super) fn execute(
                 "faces": faces
             }))
         }
-        "mesh_set_shading" => {
-            let node_id = args
-                .get("node_id")
-                .and_then(Value::as_u64)
-                .map(NodeId)
-                .or_else(|| scene.active_lowpoly_node())
-                .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-            let smooth = args
-                .get("smooth")
-                .and_then(Value::as_bool)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'smooth'".into()))?;
-            history.execute(scene, Command::SetMeshSmoothShading { node_id, smooth })?;
-            Ok(json!({ "ok": true, "node_id": node_id.0, "smooth": smooth }))
-        }
+        "mesh_set_shading" => super::mesh_d1::execute_set_shading(args, scene, history),
         "mesh_set_material" => {
             let node_id = args
                 .get("node_id")
@@ -4744,6 +4756,13 @@ pub(super) fn execute(
             let report = tessel_core::preflight_check_scene(scene, max_tris);
             Ok(serde_json::to_value(report)?)
         }
+        "mesh_array_linear" => super::mesh_d1::execute_array_linear(args, scene, history),
+        "mesh_array_radial" => super::mesh_d1::execute_array_radial(args, scene, history),
+        "mesh_loop_cut" => super::mesh_d1::execute_loop_cut(args, scene, history),
+        "mesh_displace_noise" => super::mesh_d1::execute_displace_noise(args, scene, history),
+        "mesh_list_modifiers" => super::mesh_d1::execute_list_modifiers(args, scene),
+        "mesh_remove_modifier" => super::mesh_d1::execute_remove_modifier(args, scene, history),
+        "mesh_apply_modifiers" => super::mesh_d1::execute_apply_modifiers(args, scene, history),
         other => Err(AiError::UnknownTool(other.to_string())),
     }
 }

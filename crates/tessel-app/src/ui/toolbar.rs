@@ -914,17 +914,21 @@ fn fire_toolbar_action(
         }
         ToolbarAction::ToggleShade => {
             if let Some(node_id) = scene.active_lowpoly_node() {
-                let smooth = scene
+                let (smooth, existing_angle) = scene
                     .lowpoly_meshes
                     .get(&node_id)
-                    .is_some_and(|m| m.smooth_shading);
+                    .map_or((false, None), |m| {
+                        (m.smooth_shading, m.auto_smooth_angle_deg)
+                    });
+                let next_smooth = !smooth;
                 super::exec_history(
                     ctx,
                     history,
                     scene,
                     Command::SetMeshSmoothShading {
                         node_id,
-                        smooth: !smooth,
+                        smooth: next_smooth,
+                        auto_smooth_angle_deg: if next_smooth { existing_angle } else { None },
                     },
                 );
             }

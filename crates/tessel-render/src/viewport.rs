@@ -2318,6 +2318,11 @@ impl ViewportRenderer {
             // Local-space geometry fingerprint (`O2`): unskinned meshes exclude `node_mat`.
             let mut local_geo_fp = 0xcbf2_9ce4_8422_2325u64;
             local_geo_fp = fnv1a_u64(local_geo_fp, mesh.version());
+            local_geo_fp = fnv1a_step(local_geo_fp, u8::from(mesh.smooth_shading));
+            local_geo_fp = match mesh.auto_smooth_angle_deg {
+                Some(deg) => fnv1a_f32(fnv1a_step(local_geo_fp, 1), deg),
+                None => fnv1a_step(local_geo_fp, 0),
+            };
             local_geo_fp = fnv1a_u64(local_geo_fp, leader.morph_fp);
             local_geo_fp = fnv1a_step(local_geo_fp, u8::from(leader.has_custom));
             local_geo_fp = fnv1a_step(local_geo_fp, u8::from(need_outline_normals));

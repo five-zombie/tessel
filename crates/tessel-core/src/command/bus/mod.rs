@@ -215,6 +215,10 @@ pub enum Command {
         node_id: NodeId,
         vertex_ids: Vec<usize>,
         delta: glam::Vec3,
+        #[serde(default)]
+        falloff_radius: Option<f32>,
+        #[serde(default)]
+        falloff_type: crate::mesh::ProportionalFalloff,
     },
     SetMeshVertex {
         node_id: NodeId,
@@ -312,6 +316,8 @@ pub enum Command {
     SetMeshSmoothShading {
         node_id: NodeId,
         smooth: bool,
+        #[serde(default)]
+        auto_smooth_angle_deg: Option<f32>,
     },
     SetMeshMaterial {
         node_id: NodeId,
@@ -715,6 +721,29 @@ pub enum Command {
         node_id: NodeId,
         modifier: crate::mesh::MeshModifier,
     },
+    RemoveMeshModifier {
+        node_id: NodeId,
+        index: usize,
+    },
+    ApplyMeshModifiers {
+        node_id: NodeId,
+    },
+    ArrayLinearMesh {
+        node_id: NodeId,
+        params: crate::mesh::LinearArrayParams,
+    },
+    ArrayRadialMesh {
+        node_id: NodeId,
+        params: crate::mesh::RadialArrayParams,
+    },
+    LoopCutMesh {
+        node_id: NodeId,
+        params: crate::mesh::LoopCutParams,
+    },
+    DisplaceMeshNoise {
+        node_id: NodeId,
+        params: crate::mesh::DisplaceNoiseParams,
+    },
     SetNodeExtras {
         node_id: NodeId,
         extras: std::collections::BTreeMap<String, String>,
@@ -973,6 +1002,7 @@ pub enum UndoDelta {
     RestoreMeshSmoothShading {
         node_id: NodeId,
         previous: bool,
+        previous_auto_smooth_angle_deg: Option<f32>,
     },
     RestoreMeshMaterial {
         node_id: NodeId,
@@ -1311,7 +1341,13 @@ impl Command {
             | Self::ApplyProxyCageDeform { .. }
             | Self::BakeProceduralRibbon { .. }
             | Self::CleanupMesh { .. }
-            | Self::AddMeshModifier { .. } => mesh_cmd::apply(self, scene),
+            | Self::AddMeshModifier { .. }
+            | Self::RemoveMeshModifier { .. }
+            | Self::ApplyMeshModifiers { .. }
+            | Self::ArrayLinearMesh { .. }
+            | Self::ArrayRadialMesh { .. }
+            | Self::LoopCutMesh { .. }
+            | Self::DisplaceMeshNoise { .. } => mesh_cmd::apply(self, scene),
             Self::UpdateAnimationClipMeta { .. }
             | Self::ApplyBipedRig
             | Self::ApplyHumanoidRig

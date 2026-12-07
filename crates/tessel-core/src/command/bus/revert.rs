@@ -442,12 +442,18 @@ impl UndoDelta {
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
                 LowPolyMesh::cow_mut(mesh_arc).crease_edges = previous.clone();
             }
-            Self::RestoreMeshSmoothShading { node_id, previous } => {
+            Self::RestoreMeshSmoothShading {
+                node_id,
+                previous,
+                previous_auto_smooth_angle_deg,
+            } => {
                 let mesh_arc = scene
                     .lowpoly_meshes
                     .get_mut(node_id)
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
-                LowPolyMesh::cow_mut(mesh_arc).smooth_shading = *previous;
+                let mesh = LowPolyMesh::cow_mut(mesh_arc);
+                mesh.smooth_shading = *previous;
+                mesh.auto_smooth_angle_deg = *previous_auto_smooth_angle_deg;
             }
             Self::RestoreMeshMaterial { node_id, previous } => {
                 let mesh_arc = scene

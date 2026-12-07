@@ -7238,3 +7238,370 @@ fn c3a_smart_material_noise_patterns_triplanar_and_pbr_presets_roundtrip() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn phase_d1b_array_linear_radial_and_scene_scatter_mcp_roundtrip_and_undo() {
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let dir = std::env::temp_dir().join("tessel_d1b_array_scatter_mcp_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. mesh_array_linear in instances, nodes, and merge modes + Undo
+    let p1 = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "Pillar", "kind": "cube", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let pillar_id = p1["node_id"].as_u64().unwrap();
+
+    let lin_inst = execute_tool_call(
+        "mesh_array_linear",
+        &json!({ "node_id": pillar_id, "count": 5, "offset": [2.0, 0.0, 0.0], "mode": "instances" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(lin_inst["ok"], json!(true));
+    assert_eq!(lin_inst["extra_instances"], json!(4));
+    assert_eq!(scene.mesh_instances[&NodeId(pillar_id)].len(), 4);
+    history.undo(&mut scene).unwrap();
+    assert!(!scene.mesh_instances.contains_key(&NodeId(pillar_id)));
+
+    let lin_nodes = execute_tool_call(
+        "mesh_array_linear",
+        &json!({ "node_id": pillar_id, "count": 3, "offset": [0.0, 0.0, 3.0], "mode": "nodes" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(lin_nodes["created_node_ids"].as_array().unwrap().len(), 2);
+    assert_eq!(scene.nodes.len(), 3);
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.nodes.len(), 1);
+
+    let orig_faces = scene.lowpoly_meshes[&NodeId(pillar_id)].faces.len();
+    let lin_merge = execute_tool_call(
+        "mesh_array_linear",
+        &json!({ "node_id": pillar_id, "count": 3, "offset": [1.5, 0.0, 0.0], "mode": "merge" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(lin_merge["faces"], json!(orig_faces * 3));
+    history.undo(&mut scene).unwrap();
+    assert_eq!(
+        scene.lowpoly_meshes[&NodeId(pillar_id)].faces.len(),
+        orig_faces
+    );
+
+    // 2. mesh_array_radial (12 pillars on 10m arc, aligned to arc) + Undo
+    let rad = execute_tool_call(
+        "mesh_array_radial",
+        &json!({
+            "node_id": pillar_id,
+            "count": 12,
+            "radius": 10.0,
+            "center": [0.0, 0.0, 0.0],
+            "start_angle_deg": 0.0,
+            "angle_deg": 180.0,
+            "axis": "y",
+            "align_to_arc": true,
+            "mode": "instances"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(rad["ok"], json!(true));
+    assert_eq!(rad["extra_instances"], json!(11));
+    assert_eq!(scene.mesh_instances[&NodeId(pillar_id)].len(), 11);
+    assert!((scene.nodes[&NodeId(pillar_id)].transform.translation.x - 10.0).abs() < 1e-4);
+    history.undo(&mut scene).unwrap();
+    assert!(!scene.mesh_instances.contains_key(&NodeId(pillar_id)));
+
+    // 3. scene_scatter in disc & along curve with min_spacing, random_rotation, scale_jitter + Undo
+    let scat_disc = execute_tool_call(
+        "scene_scatter",
+        &json!({
+            "node_id": pillar_id,
+            "count": 10,
+            "center": [0.0, 0.0, 0.0],
+            "radius": 8.0,
+            "min_spacing": 1.2,
+            "random_rotation": true,
+            "scale_jitter": 0.2,
+            "seed": 99,
+            "mode": "instances"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(scat_disc["ok"], json!(true));
+    assert_eq!(scat_disc["placed_count"], json!(10));
+    assert_eq!(scene.mesh_instances[&NodeId(pillar_id)].len(), 9);
+    history.undo(&mut scene).unwrap();
+
+    let scat_curve = execute_tool_call(
+        "scene_scatter",
+        &json!({
+            "node_id": pillar_id,
+            "count": 4,
+            "curve_points": [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
+            "curve_width": 0.4,
+            "min_spacing": 0.8,
+            "seed": 7,
+            "mode": "nodes",
+            "name_prefix": "Debris"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(scat_curve["placed_count"], json!(4));
+    assert_eq!(scat_curve["created_node_ids"].as_array().unwrap().len(), 4);
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.nodes.len(), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase_d1c_and_d1d_loop_cut_noise_autosmooth_modifiers_spatial_filter_and_proportional_mcp() {
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let dir = std::env::temp_dir().join("tessel_d1c_d1d_mcp_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let created = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "Tower", "kind": "cube", "size": 2.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let node_id = created["node_id"].as_u64().unwrap();
+
+    // 1. D1c: mesh_loop_cut (2 horizontal cuts along Y) + Undo/Redo
+    let lc = execute_tool_call(
+        "mesh_loop_cut",
+        &json!({ "node_id": node_id, "axis": "y", "cuts": 2, "factor": 0.5 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(lc["ok"], json!(true));
+    assert_eq!(lc["split_faces"], json!(4));
+    assert_eq!(lc["faces"], json!(14));
+    assert_eq!(lc["closed_loop"], json!(true));
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.lowpoly_meshes[&NodeId(node_id)].faces.len(), 6);
+    history.redo(&mut scene).unwrap();
+    assert_eq!(scene.lowpoly_meshes[&NodeId(node_id)].faces.len(), 14);
+
+    // 2. D1c: mesh_displace_noise (simplex, normal, filtered by y_range) + Undo
+    let verts_before = scene.lowpoly_meshes[&NodeId(node_id)].vertices.clone();
+    let disp = execute_tool_call(
+        "mesh_displace_noise",
+        &json!({
+            "node_id": node_id,
+            "noise_type": "simplex",
+            "direction": "normal",
+            "strength": 0.2,
+            "scale": 1.8,
+            "octaves": 3,
+            "seed": 11,
+            "y_range": [0.5, 2.5]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(disp["ok"], json!(true));
+    assert_eq!(disp["noise_type"], json!("simplex"));
+    assert_ne!(
+        scene.lowpoly_meshes[&NodeId(node_id)].vertices,
+        verts_before
+    );
+    history.undo(&mut scene).unwrap();
+    assert_eq!(
+        scene.lowpoly_meshes[&NodeId(node_id)].vertices,
+        verts_before
+    );
+
+    // 3. D1c: mesh_set_shading with auto_smooth_angle_deg + null clear + Undo
+    let sh = execute_tool_call(
+        "mesh_set_shading",
+        &json!({ "node_id": node_id, "auto_smooth_angle_deg": 42.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(sh["smooth"], json!(true));
+    assert!((sh["auto_smooth_angle_deg"].as_f64().unwrap() - 42.0).abs() < 1e-4);
+    assert_eq!(
+        scene.lowpoly_meshes[&NodeId(node_id)].auto_smooth_angle_deg,
+        Some(42.0)
+    );
+    history.undo(&mut scene).unwrap();
+    assert!(!scene.lowpoly_meshes[&NodeId(node_id)].smooth_shading);
+    assert_eq!(
+        scene.lowpoly_meshes[&NodeId(node_id)].auto_smooth_angle_deg,
+        None
+    );
+
+    // 4. D1d: Modifier stack MCP (add, list, remove, apply + Undo + View Renderer guard)
+    execute_tool_call(
+        "mesh_add_modifier",
+        &json!({ "node_id": node_id, "kind": "bevel", "width": 0.1 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "mesh_add_modifier",
+        &json!({ "node_id": node_id, "kind": "solidify", "thickness": 0.05 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // View Renderer allows mesh_list_modifiers (read-only) but blocks mesh_remove_modifier
+    scene.view_renderer.active = true;
+    let listed = execute_tool_call(
+        "mesh_list_modifiers",
+        &json!({ "node_id": node_id }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(listed["modifier_count"], json!(2));
+    assert_eq!(listed["modifiers"][0]["kind"], json!("bevel"));
+    assert_eq!(listed["modifiers"][1]["kind"], json!("solidify"));
+    let vr_rem = execute_tool_call(
+        "mesh_remove_modifier",
+        &json!({ "node_id": node_id, "index": 0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(vr_rem.structured_code(), "VIEW_RENDERER_READ_ONLY");
+    scene.view_renderer.active = false;
+
+    let rem = execute_tool_call(
+        "mesh_remove_modifier",
+        &json!({ "node_id": node_id, "index": 0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(rem["modifier_count"], json!(1));
+
+    let faces_before_apply = scene.lowpoly_meshes[&NodeId(node_id)].faces.len();
+    let app = execute_tool_call(
+        "mesh_apply_modifiers",
+        &json!({ "node_id": node_id }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(app["applied_count"], json!(1));
+    assert_eq!(app["faces"], json!(faces_before_apply * 2));
+    assert!(scene.lowpoly_meshes[&NodeId(node_id)].modifiers.is_empty());
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.lowpoly_meshes[&NodeId(node_id)].modifiers.len(), 1);
+    // Remove remaining modifier cleanly before testing spatial filters
+    execute_tool_call(
+        "mesh_remove_modifier",
+        &json!({ "node_id": node_id, "index": 0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // 5. D1d: Spatial Face/Vertex Filter across inspect, set_face_material, extrude_face, list_vertices
+    let insp = execute_tool_call(
+        "mesh_inspect",
+        &json!({ "node_id": node_id, "facing": "+y" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(insp["matched_face_count"], json!(1));
+
+    let mat_top = execute_tool_call(
+        "mesh_set_face_material",
+        &json!({ "node_id": node_id, "normal_dir": [0.0, 1.0, 0.0], "palette_index": 5 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(mat_top["faces_updated"], json!(1));
+
+    let ext_top = execute_tool_call(
+        "mesh_extrude_face",
+        &json!({ "node_id": node_id, "facing": "+y", "distance": 0.5 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(ext_top["extruded_count"], json!(1));
+
+    let top_verts = execute_tool_call(
+        "mesh_list_vertices",
+        &json!({ "node_id": node_id, "y_range": [2.4, 2.6] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(top_verts["matched_vertex_count"], json!(4));
+
+    // 6. D1d: Proportional Editing on mesh_move_vertices (falloff_radius + falloff_type) + Undo
+    let mv = execute_tool_call(
+        "mesh_move_vertices",
+        &json!({
+            "node_id": node_id,
+            "y_range": [2.4, 2.6],
+            "delta": [0.0, 0.4, 0.0],
+            "falloff_radius": 1.2,
+            "falloff_type": "smooth"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(mv["ok"], json!(true));
+    assert_eq!(mv["falloff_type"], json!("smooth"));
+    // Top 4 vertices + neighboring ring within 1.2m must both be affected (> 4)
+    assert!(mv["affected_vertices"].as_u64().unwrap() > 4);
+    history.undo(&mut scene).unwrap();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

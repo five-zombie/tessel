@@ -2,6 +2,7 @@ mod character;
 mod guards;
 mod helpers;
 mod mesh;
+mod mesh_d1;
 mod pixel;
 mod project;
 mod scene;

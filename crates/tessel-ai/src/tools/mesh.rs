@@ -464,89 +464,111 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_subdivide_face",
-            "description": "Locally subdivide one Low-Poly face into N quads around its centroid and edge midpoints (adds local joint/face topology density without subdividing the whole mesh).",
+            "description": "Locally subdivide one or more Low-Poly faces into N quads around centroid and edge midpoints. Target via explicit 'face_id' OR spatial filter ('normal_dir', 'facing', 'y_range').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer", "minimum": 1 },
-                    "face_id": { "type": "integer", "minimum": 0 }
-                },
-                "required": ["face_id"]
+                    "face_id": { "type": "integer", "minimum": 0 },
+                    "normal_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Spatial filter: select faces whose outward normal aligns within 45° of [nx, ny, nz]" },
+                    "facing": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z", "top", "bottom", "front", "back", "left", "right"], "description": "Spatial filter: cardinal normal direction" },
+                    "y_range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Spatial filter: inclusive local Y centroid range [y_min, y_max]" }
+                }
             }
         }),
         json!({
             "name": "mesh_inspect",
-            "description": "Inspect a Low-Poly mesh's bounding box and list its faces (face_id, center [x,y,z], outward normal [nx,ny,nz]) for targeted extrude, inset, translate_face, or paint_spot.",
+            "description": "Inspect a Low-Poly mesh's bounding box, shading/auto-smooth state, modifier count, and faces (optionally filtered by normal_dir, facing, or y_range).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "node_id": { "type": "integer", "minimum": 1 }
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "normal_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "facing": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z", "top", "bottom", "front", "back", "left", "right"] },
+                    "y_range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
                 }
             }
         }),
         json!({
             "name": "mesh_extrude_face",
-            "description": "Extrude a Low-Poly face outward (distance > 0) or inward (distance < 0) along its face normal, creating side quads (ideal for pockets, flaps, straps, details).",
+            "description": "Extrude one or more Low-Poly faces outward (distance > 0) or inward (distance < 0) along face normal. Target via explicit 'face_id' OR spatial filter ('normal_dir', 'facing', 'y_range').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer", "minimum": 1 },
                     "face_id": { "type": "integer", "minimum": 0 },
-                    "distance": { "type": "number" }
+                    "distance": { "type": "number" },
+                    "normal_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "facing": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z", "top", "bottom", "front", "back", "left", "right"] },
+                    "y_range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
                 },
-                "required": ["face_id", "distance"]
+                "required": ["distance"]
             }
         }),
         json!({
             "name": "mesh_inset_face",
-            "description": "Inset a Low-Poly face toward its center by factor (0.05..0.9) and create border quads (ideal for bevels, seams, zippers, panels before extruding).",
+            "description": "Inset one or more Low-Poly faces toward centroid by factor (0.05..0.9). Target via explicit 'face_id' OR spatial filter ('normal_dir', 'facing', 'y_range').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer", "minimum": 1 },
                     "face_id": { "type": "integer", "minimum": 0 },
-                    "factor": { "type": "number", "minimum": 0.05, "maximum": 0.9 }
+                    "factor": { "type": "number", "minimum": 0.05, "maximum": 0.9 },
+                    "normal_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "facing": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z", "top", "bottom", "front", "back", "left", "right"] },
+                    "y_range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
                 },
-                "required": ["face_id", "factor"]
+                "required": ["factor"]
             }
         }),
         json!({
             "name": "mesh_list_vertices",
-            "description": "List Low-Poly vertex indices and positions (paginated; use to target mesh_move_vertices / mesh_set_vertex precisely).",
+            "description": "List Low-Poly vertex indices and positions (paginated; optionally filtered by normal_dir, facing, or y_range).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer" },
                     "offset": { "type": "integer", "minimum": 0 },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 512 }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 512 },
+                    "normal_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "facing": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z", "top", "bottom", "front", "back", "left", "right"] },
+                    "y_range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
                 },
                 "required": []
             }
         }),
         json!({
             "name": "mesh_translate_face",
-            "description": "Translate all vertices of a selected Low-Poly face by a 3D delta [dx, dy, dz].",
+            "description": "Translate all unique vertices of one or more Low-Poly faces by a 3D delta [dx, dy, dz]. Target via explicit 'face_id' OR spatial filter ('normal_dir', 'facing', 'y_range').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer" },
                     "face_id": { "type": "integer", "minimum": 0 },
-                    "delta": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                    "delta": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "normal_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "facing": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z", "top", "bottom", "front", "back", "left", "right"] },
+                    "y_range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
                 },
-                "required": ["face_id", "delta"]
+                "required": ["delta"]
             }
         }),
         json!({
             "name": "mesh_move_vertices",
-            "description": "Move an explicit list of Low-Poly vertices by a 3D delta [dx, dy, dz] (per-vertex editing for precise 1:1 shaping).",
+            "description": "Move Low-Poly vertices by a 3D delta [dx, dy, dz] with optional spatial filter ('normal_dir', 'facing', 'y_range') and proportional editing ('falloff_radius', 'falloff_type': smooth/linear/sharp) (Phase D1d).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer" },
                     "vertex_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 1 },
-                    "delta": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                    "delta": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "falloff_radius": { "type": "number", "minimum": 0.0001, "description": "Optional proportional editing influence radius in local meters" },
+                    "falloff_type": { "type": "string", "enum": ["smooth", "linear", "sharp"], "description": "Proportional editing distance curve (default 'smooth')" },
+                    "normal_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "facing": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z", "top", "bottom", "front", "back", "left", "right"] },
+                    "y_range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
                 },
-                "required": ["vertex_ids", "delta"]
+                "required": ["delta"]
             }
         }),
         json!({
@@ -587,15 +609,18 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_set_face_material",
-            "description": "Assign a palette_index color to one or more faces on a Low-Poly mesh (enables multi-color unified meshes without splitting nodes).",
+            "description": "Assign a palette_index color to faces on a Low-Poly mesh via explicit 'face_ids' OR spatial filter ('normal_dir', 'facing', 'y_range').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer" },
                     "face_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 1 },
-                    "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 }
+                    "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "normal_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "facing": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z", "top", "bottom", "front", "back", "left", "right"] },
+                    "y_range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
                 },
-                "required": ["face_ids", "palette_index"]
+                "required": ["palette_index"]
             }
         }),
         json!({
@@ -686,12 +711,15 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_flip_normals",
-            "description": "Reverse face winding (flip outward normals) on all faces of a Low-Poly mesh or on explicit face_ids to fix inside-out faces.",
+            "description": "Reverse face winding (flip outward normals) on all faces, explicit face_ids, or faces matched by spatial filter ('normal_dir', 'facing', 'y_range').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer" },
-                    "face_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 1 }
+                    "face_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 1 },
+                    "normal_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "facing": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z", "top", "bottom", "front", "back", "left", "right"] },
+                    "y_range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
                 }
             }
         }),
@@ -797,14 +825,14 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_set_shading",
-            "description": "Toggle smooth vertex-normal shading (true = Shade Smooth, false = Flat) on a Low-Poly mesh.",
+            "description": "Configure smooth/flat shading and optional angle-based Auto-Smooth normal splitting ('auto_smooth_angle_deg', e.g. 35..45 degrees) on a Low-Poly mesh (Phase D1c).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer" },
-                    "smooth": { "type": "boolean" }
-                },
-                "required": ["smooth"]
+                    "smooth": { "type": "boolean", "description": "Enable smooth vertex-normal shading (defaults to true when auto_smooth_angle_deg is supplied)" },
+                    "auto_smooth_angle_deg": { "type": ["number", "null"], "minimum": 0.0, "maximum": 180.0, "description": "Optional dihedral angle threshold in degrees (e.g. 35..45); edges sharper than this split normals to stay crisp. Pass null to clear." }
+                }
             }
         }),
         json!({
@@ -1162,6 +1190,113 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                     "mirror_x": { "type": "boolean" }
                 },
                 "required": ["brush", "center", "radius"]
+            }
+        }),
+        json!({
+            "name": "mesh_array_linear",
+            "description": "Repeat a Low-Poly mesh along a linear step (count, offset, optional rotation_step_deg and scale_step) using GPU 'instances' (default), separate shared-mesh 'nodes', or 'merge' baked geometry (Phase D1b).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "count": { "type": "integer", "minimum": 2, "maximum": 256, "description": "Total elements including the source element (2..=256)" },
+                    "offset": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Step translation [dx, dy, dz] between consecutive elements" },
+                    "rotation_step_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional incremental Euler rotation [rx, ry, rz] in degrees per step" },
+                    "scale_step": { "type": "array", "items": { "type": "number", "minimum": 0.01 }, "minItems": 3, "maxItems": 3, "description": "Optional multiplicative scale step [sx, sy, sz] per copy (default [1, 1, 1])" },
+                    "mode": { "type": "string", "enum": ["instances", "nodes", "merge"], "description": "Output mode: 'instances' (default, 1 GPU draw call), 'nodes' (duplicated scene nodes), or 'merge' (baked single mesh)" }
+                },
+                "required": ["count", "offset"]
+            }
+        }),
+        json!({
+            "name": "mesh_array_radial",
+            "description": "Repeat a Low-Poly mesh around a circle or arc (count, radius, center, start_angle_deg, angle_deg, axis, align_to_arc) using GPU 'instances' (default), separate 'nodes', or 'merge' baked geometry (Phase D1b).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "count": { "type": "integer", "minimum": 2, "maximum": 256, "description": "Total elements around the circle/arc (2..=256)" },
+                    "radius": { "type": "number", "minimum": 0.0, "description": "Radius from center in meters" },
+                    "center": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Center of the ring/arc [x, y, z] (default [0, 0, 0])" },
+                    "start_angle_deg": { "type": "number", "description": "Starting angle in degrees (default 0.0)" },
+                    "angle_deg": { "type": "number", "description": "Total angular sweep in degrees (default 360.0)" },
+                    "axis": { "type": "string", "enum": ["x", "y", "z"], "description": "Rotation axis (default 'y')" },
+                    "align_to_arc": { "type": "boolean", "description": "Rotate each copy to follow the arc orientation (default true)" },
+                    "include_end": { "type": "boolean", "description": "Include endpoint at start+angle_deg even on a 360° sweep (default false)" },
+                    "mode": { "type": "string", "enum": ["instances", "nodes", "merge"], "description": "Output mode: 'instances' (default, 1 GPU draw call), 'nodes' (duplicated scene nodes), or 'merge' (baked single mesh)" }
+                },
+                "required": ["count", "radius"]
+            }
+        }),
+        json!({
+            "name": "mesh_loop_cut",
+            "description": "Insert one or more parallel loop cuts across a quad edge ring on a Low-Poly mesh, preserving outward winding, materials, and UVs. Select the ring by 'edge' [v0, v1], 'face_id' + 'edge_index', or 'axis' ('x'|'y'|'z') with optional 'position' (Phase D1c).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "edge": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 2, "maxItems": 2, "description": "Explicit quad edge [v0, v1] seeding the loop cut ring" },
+                    "face_id": { "type": "integer", "minimum": 0, "description": "Quad face index (paired with edge_index)" },
+                    "edge_index": { "type": "integer", "minimum": 0, "maximum": 3, "description": "Edge slot 0..=3 within face_id (default 0)" },
+                    "axis": { "type": "string", "enum": ["x", "y", "z"], "description": "Automatically pick the quad ring whose cut edges align with this axis" },
+                    "position": { "type": "number", "description": "Optional coordinate along 'axis' to disambiguate among multiple parallel rings" },
+                    "cuts": { "type": "integer", "minimum": 1, "maximum": 16, "description": "Number of parallel loop cuts (default 1)" },
+                    "factor": { "type": "number", "minimum": 0.05, "maximum": 0.95, "description": "Slide factor along the cut edges (0.5 = centered)" }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_displace_noise",
+            "description": "Displace Low-Poly mesh vertices using deterministic 3D Perlin or Simplex fBm noise for rocks, steam/clouds, and organic contours, with optional vertex/spatial filtering (Phase D1c).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "strength": { "type": "number", "minimum": -10.0, "maximum": 10.0, "description": "Displacement amplitude in local meters (default 0.15)" },
+                    "scale": { "type": "number", "minimum": 0.01, "maximum": 100.0, "description": "Spatial noise frequency (default 2.0)" },
+                    "octaves": { "type": "integer", "minimum": 1, "maximum": 6, "description": "fBm octave count (default 3)" },
+                    "persistence": { "type": "number", "minimum": 0.1, "maximum": 1.0, "description": "Octave amplitude decay (default 0.5)" },
+                    "lacunarity": { "type": "number", "minimum": 1.1, "maximum": 4.0, "description": "Octave frequency multiplier (default 2.0)" },
+                    "seed": { "type": "integer", "minimum": 0, "description": "Deterministic noise seed (default 0)" },
+                    "noise_type": { "type": "string", "enum": ["perlin", "simplex"], "description": "3D noise algorithm (default 'perlin')" },
+                    "direction": { "type": "string", "enum": ["normal", "xyz", "x", "y", "z"], "description": "Displacement direction (default 'normal')" },
+                    "vertex_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 1 },
+                    "normal_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "facing": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z", "top", "bottom", "front", "back", "left", "right"] },
+                    "y_range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_list_modifiers",
+            "description": "List all non-destructive modifiers currently attached to a Low-Poly mesh's modifier stack with indices and parameters (Phase D1d).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_remove_modifier",
+            "description": "Remove one modifier at zero-based 'index' from a Low-Poly mesh's non-destructive modifier stack (Phase D1d).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "index": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["index"]
+            }
+        }),
+        json!({
+            "name": "mesh_apply_modifiers",
+            "description": "Evaluate and permanently bake all enabled modifiers in a Low-Poly mesh's stack into its base geometry, clearing the stack (undoable) (Phase D1d).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 }
+                }
             }
         }),
     ]

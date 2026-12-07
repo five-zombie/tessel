@@ -32,6 +32,45 @@ pub fn translate_face(
     Ok(next)
 }
 
+/// Proportional editing falloff curve for `mesh_move_vertices` (`D1d`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProportionalFalloff {
+    #[default]
+    Smooth,
+    Linear,
+    Sharp,
+}
+
+impl ProportionalFalloff {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "smooth" => Some(Self::Smooth),
+            "linear" => Some(Self::Linear),
+            "sharp" => Some(Self::Sharp),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Smooth => "smooth",
+            Self::Linear => "linear",
+            Self::Sharp => "sharp",
+        }
+    }
+
+    /// Evaluates falloff weight in `[0.0, 1.0]` for normalized distance `u = dist / radius`.
+    pub fn weight(self, u: f32) -> f32 {
+        let s = (1.0 - u.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        match self {
+            Self::Linear => s,
+            Self::Smooth => s * s * (3.0 - 2.0 * s),
+            Self::Sharp => s * s,
+        }
+    }
+}
+
 /// Moves an explicit list of vertices by `delta` (per-vertex editing: unlike
 /// `translate_face`, the caller picks individual corners, including vertices
 /// shared across faces, without touching their neighbours).
@@ -40,21 +79,73 @@ pub fn move_mesh_vertices(
     vertex_ids: &[usize],
     delta: Vec3,
 ) -> Result<LowPolyMesh, CoreError> {
+    let (next, _) = move_mesh_vertices_proportional(
+        mesh,
+        vertex_ids,
+        delta,
+        None,
+        ProportionalFalloff::Smooth,
+    )?;
+    Ok(next)
+}
+
+/// Moves `vertex_ids` by `delta`, optionally dragging neighboring vertices within `falloff_radius`
+/// using `falloff_type` (`Smooth`/`Linear`/`Sharp`) proportional editing (`D1d`).
+/// Returns `(updated_mesh, affected_vertex_count)`.
+pub fn move_mesh_vertices_proportional(
+    mesh: &LowPolyMesh,
+    vertex_ids: &[usize],
+    delta: Vec3,
+    falloff_radius: Option<f32>,
+    falloff_type: ProportionalFalloff,
+) -> Result<(LowPolyMesh, usize), CoreError> {
     if !delta.is_finite() {
         return Err(CoreError::OutOfBounds);
     }
     if vertex_ids.is_empty() {
         return Err(CoreError::OutOfBounds);
     }
+    if let Some(r) = falloff_radius {
+        if !r.is_finite() || r <= 0.0 {
+            return Err(CoreError::OutOfBounds);
+        }
+    }
     let unique_verts: BTreeSet<usize> = vertex_ids.iter().copied().collect();
     if unique_verts.iter().any(|vi| *vi >= mesh.vertices.len()) {
         return Err(CoreError::OutOfBounds);
     }
     let mut next = mesh.clone();
-    for vi in unique_verts {
+    for &vi in &unique_verts {
         next.vertices[vi] += delta;
     }
-    Ok(next)
+    let mut affected = unique_verts.len();
+
+    if let Some(radius) = falloff_radius {
+        let radius_sq = radius * radius;
+        let handles: Vec<Vec3> = unique_verts.iter().map(|&vi| mesh.vertices[vi]).collect();
+        for (vi, &orig_pos) in mesh.vertices.iter().enumerate() {
+            if unique_verts.contains(&vi) || !orig_pos.is_finite() {
+                continue;
+            }
+            let mut min_dist_sq = f32::INFINITY;
+            for &hp in &handles {
+                let d2 = orig_pos.distance_squared(hp);
+                if d2 < min_dist_sq {
+                    min_dist_sq = d2;
+                }
+            }
+            if min_dist_sq < radius_sq {
+                let u = (min_dist_sq.sqrt() / radius).clamp(0.0, 1.0);
+                let w = falloff_type.weight(u);
+                if w > 1e-6 {
+                    next.vertices[vi] += delta * w;
+                    affected += 1;
+                }
+            }
+        }
+    }
+
+    Ok((next, affected))
 }
 
 /// Sets one vertex to an absolute `position` (precise 1:1 placement).

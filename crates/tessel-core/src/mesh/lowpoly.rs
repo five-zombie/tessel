@@ -258,6 +258,11 @@ pub struct LowPolyMesh {
     pub hatching_ramp_map: Option<MeshTexture>,
     #[serde(default)]
     pub smooth_shading: bool,
+    /// Optional auto-smooth dihedral angle threshold in degrees (`0.0..=180.0`, e.g. `35.0..=45.0`, `D1c`).
+    /// When `smooth_shading` is `true` and `Some(deg)` is set, shared-vertex normals average only
+    /// across adjacent faces within `deg` and split cleanly across sharper hard edges.
+    #[serde(default)]
+    pub auto_smooth_angle_deg: Option<f32>,
     #[serde(default)]
     pub material: MeshMaterial,
     /// Sparse manual skin-weight overrides by vertex index (weight paint).
@@ -409,50 +414,105 @@ impl LowPolyMesh {
             .sum()
     }
 
-    /// Triangulates all faces into indexed triangles with flat or averaged smooth vertex normals and auto-UVs.
+    /// Triangulates all faces into indexed triangles with flat, full-smooth, or angle-based
+    /// auto-smooth split vertex normals (`D1c`) and auto-UVs.
     pub fn to_triangulated_flat(&self) -> TriangulatedMesh {
         let mut out = TriangulatedMesh::default();
         let (min_b, max_b) = self.bounds();
 
-        let smooth_normals: Option<Vec<Vec3>> = if self.smooth_shading {
-            let mut acc = vec![Vec3::ZERO; self.vertices.len()];
-            for face in &self.faces {
-                if face.vertices.len() < 3 {
-                    continue;
-                }
-                let Some(&i0) = face.vertices.first() else {
-                    continue;
-                };
-                let Some(&p0) = self.vertices.get(i0) else {
-                    continue;
-                };
-                for fan in 1..(face.vertices.len() - 1) {
-                    let (Some(&i1), Some(&i2)) =
-                        (face.vertices.get(fan), face.vertices.get(fan + 1))
-                    else {
-                        continue;
-                    };
-                    let (Some(&p1), Some(&p2)) = (self.vertices.get(i1), self.vertices.get(i2))
-                    else {
-                        continue;
-                    };
-                    let cross = (p1 - p0).cross(p2 - p0);
-                    if cross.length_squared() >= 1e-10 {
-                        acc[i0] += cross;
-                        acc[i1] += cross;
-                        acc[i2] += cross;
-                    }
-                }
-            }
-            for n in &mut acc {
-                *n = n.normalize_or_zero();
-            }
-            Some(acc)
+        let auto_smooth_cos: Option<f32> = if self.smooth_shading {
+            self.auto_smooth_angle_deg
+                .filter(|deg| deg.is_finite())
+                .map(|deg| deg.clamp(0.0, 180.0).to_radians().cos())
         } else {
             None
         };
 
-        for face in &self.faces {
+        // Precompute per-face weighted normals & vertex->incident-face adjacency when auto-smooth
+        // is active, or classic full-smooth vertex normals when `smooth_shading` has no angle limit.
+        let (smooth_normals, face_weighted_normals, face_unit_normals, vert_faces) =
+            if !self.smooth_shading {
+                (None, Vec::new(), Vec::new(), Vec::new())
+            } else if auto_smooth_cos.is_some() {
+                let mut f_weighted = vec![Vec3::ZERO; self.faces.len()];
+                let mut f_unit = vec![Vec3::ZERO; self.faces.len()];
+                let mut v_faces: Vec<Vec<usize>> = vec![Vec::new(); self.vertices.len()];
+                for (fi, face) in self.faces.iter().enumerate() {
+                    if face.vertices.len() < 3 {
+                        continue;
+                    }
+                    let Some(&i0) = face.vertices.first() else {
+                        continue;
+                    };
+                    let Some(&p0) = self.vertices.get(i0) else {
+                        continue;
+                    };
+                    let mut sum_cross = Vec3::ZERO;
+                    for fan in 1..(face.vertices.len() - 1) {
+                        let (Some(&i1), Some(&i2)) =
+                            (face.vertices.get(fan), face.vertices.get(fan + 1))
+                        else {
+                            continue;
+                        };
+                        let (Some(&p1), Some(&p2)) = (self.vertices.get(i1), self.vertices.get(i2))
+                        else {
+                            continue;
+                        };
+                        let cross = (p1 - p0).cross(p2 - p0);
+                        if cross.is_finite() && cross.length_squared() >= 1e-10 {
+                            sum_cross += cross;
+                        }
+                    }
+                    if sum_cross.length_squared() >= 1e-10 {
+                        f_weighted[fi] = sum_cross;
+                        f_unit[fi] = sum_cross.normalize();
+                        for &vi in &face.vertices {
+                            if let Some(list) = v_faces.get_mut(vi) {
+                                if !list.contains(&fi) {
+                                    list.push(fi);
+                                }
+                            }
+                        }
+                    }
+                }
+                (None, f_weighted, f_unit, v_faces)
+            } else {
+                let mut acc = vec![Vec3::ZERO; self.vertices.len()];
+                for face in &self.faces {
+                    if face.vertices.len() < 3 {
+                        continue;
+                    }
+                    let Some(&i0) = face.vertices.first() else {
+                        continue;
+                    };
+                    let Some(&p0) = self.vertices.get(i0) else {
+                        continue;
+                    };
+                    for fan in 1..(face.vertices.len() - 1) {
+                        let (Some(&i1), Some(&i2)) =
+                            (face.vertices.get(fan), face.vertices.get(fan + 1))
+                        else {
+                            continue;
+                        };
+                        let (Some(&p1), Some(&p2)) = (self.vertices.get(i1), self.vertices.get(i2))
+                        else {
+                            continue;
+                        };
+                        let cross = (p1 - p0).cross(p2 - p0);
+                        if cross.length_squared() >= 1e-10 {
+                            acc[i0] += cross;
+                            acc[i1] += cross;
+                            acc[i2] += cross;
+                        }
+                    }
+                }
+                for n in &mut acc {
+                    *n = n.normalize_or_zero();
+                }
+                (Some(acc), Vec::new(), Vec::new(), Vec::new())
+            };
+
+        for (fi, face) in self.faces.iter().enumerate() {
             if face.vertices.len() < 3 {
                 continue;
             }
@@ -480,6 +540,30 @@ impl LowPolyMesh {
                         if pn.is_finite() && pn.length_squared() > 1e-6 {
                             return pn.normalize().to_array();
                         }
+                    }
+                    if let Some(cos_thresh) = auto_smooth_cos {
+                        let ref_n = face_unit_normals
+                            .get(fi)
+                            .copied()
+                            .filter(|n| n.length_squared() > 1e-6)
+                            .unwrap_or(face_normal);
+                        let mut acc = Vec3::ZERO;
+                        if let Some(adj_faces) = vert_faces.get(vi) {
+                            for &adj_fi in adj_faces {
+                                let adj_unit = face_unit_normals[adj_fi];
+                                if adj_unit.length_squared() > 1e-6
+                                    && ref_n.dot(adj_unit) >= cos_thresh - 1e-5
+                                {
+                                    acc += face_weighted_normals[adj_fi];
+                                }
+                            }
+                        }
+                        let split_n = acc.normalize_or_zero();
+                        return if split_n.length_squared() > 1e-6 {
+                            split_n.to_array()
+                        } else {
+                            face_normal.to_array()
+                        };
                     }
                     smooth_normals
                         .as_ref()

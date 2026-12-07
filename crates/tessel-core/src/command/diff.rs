@@ -171,6 +171,12 @@ fn compute_mesh_material_sig(mesh: &crate::mesh::LowPolyMesh) -> u64 {
         *acc = acc.wrapping_mul(0x100000001b3);
     };
     mix(&mut h, u64::from(mesh.smooth_shading));
+    if let Some(deg) = mesh.auto_smooth_angle_deg {
+        mix(&mut h, 1);
+        mix(&mut h, u64::from(deg.to_bits()));
+    } else {
+        mix(&mut h, 0);
+    }
     mix(&mut h, u64::from(mesh.material.roughness.to_bits()));
     mix(&mut h, u64::from(mesh.material.metallic.to_bits()));
     for c in mesh.material.emissive {

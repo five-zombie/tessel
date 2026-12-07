@@ -32,8 +32,15 @@ pub use npr::{
     TopologyReport,
 };
 pub use ops::{
-    apply_primitive_anchor, normalize_imported_mesh, MeshImportNormalizeOptions,
-    MeshNormalizeReport, TerrainParams,
+    apply_primitive_anchor, array_linear_mesh, array_radial_mesh, bake_mesh_array_copies,
+    compute_linear_array_transforms, compute_radial_array_transforms,
+    compute_relative_instance_transforms, displace_mesh_noise, loop_cut_mesh,
+    move_mesh_vertices_proportional, normalize_imported_mesh, parse_facing_direction,
+    perlin_noise_3d, select_faces_by_filter, select_vertices_by_filter, simplex_noise_3d,
+    DisplaceDirection, DisplaceNoiseKind, DisplaceNoiseParams, LinearArrayParams, LoopCutParams,
+    LoopCutResult, LoopCutTarget, MeshImportNormalizeOptions, MeshNormalizeReport,
+    MeshSpatialFilter, ProportionalFalloff, RadialArrayParams, TerrainParams,
+    DEFAULT_SPATIAL_NORMAL_MIN_DOT, MAX_ARRAY_COUNT, MAX_LOOP_CUTS,
 };
 pub use paint::{
     paint_mesh_gradient, paint_mesh_spot_3d, GradientBlendMode, PaintGradientParams,

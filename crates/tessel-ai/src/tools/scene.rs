@@ -821,5 +821,39 @@ pub(super) fn scene_tools() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "scene_scatter",
+            "description": "Procedurally scatter copies of a node inside a circular disc (center + radius), rectangular area (area_min + area_max), or along a 3D curve (curve_points + curve_width) with deterministic random_rotation, rotation_jitter_deg, scale_jitter, min_spacing, and optional surface snapping (Phase D1b).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Source template node ID (or use node_name)" },
+                    "count": { "type": "integer", "minimum": 1, "maximum": 512, "description": "Target number of scattered copies (1..=512)" },
+                    "center": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Disc center [x, y, z] (default [0, 0, 0])" },
+                    "radius": { "type": "number", "minimum": 0.001, "description": "Disc scatter radius in meters (required unless area_min/area_max or curve_points is provided)" },
+                    "area_min": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Axis-aligned scatter area minimum [x, y, z]" },
+                    "area_max": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Axis-aligned scatter area maximum [x, y, z]" },
+                    "curve_points": {
+                        "type": "array",
+                        "minItems": 2,
+                        "maxItems": 256,
+                        "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                        "description": "3D polyline control points [[x, y, z], ...] along which to scatter"
+                    },
+                    "curve_width": { "type": "number", "minimum": 0.0, "description": "Perpendicular lateral spread around curve_points in meters (default 0.0)" },
+                    "min_spacing": { "type": "number", "minimum": 0.0, "description": "Minimum Euclidean spacing between placed centers in meters (default 0.0)" },
+                    "random_rotation": { "type": "boolean", "description": "Assign random 0..360° Y yaw per copy (default true)" },
+                    "rotation_jitter_deg": { "type": "array", "items": { "type": "number", "minimum": 0.0 }, "minItems": 3, "maxItems": 3, "description": "Optional symmetric XYZ tilt jitter [-deg, +deg] per axis" },
+                    "scale_jitter": { "type": "number", "minimum": 0.0, "maximum": 0.95, "description": "Uniform scale jitter fraction (e.g. 0.2 -> 0.8x..1.2x; default 0.0)" },
+                    "seed": { "type": "integer", "minimum": 0, "description": "Deterministic PRNG seed (default 42)" },
+                    "snap_to_surface": { "type": "boolean", "description": "Raycast downward onto visible scene geometry to ground each copy (default false)" },
+                    "surface_node_id": { "type": "integer", "minimum": 1, "description": "Optional target surface node ID when snap_to_surface is true" },
+                    "align_to_normal": { "type": "boolean", "description": "Tilt each copy's +Y axis to match the snapped surface normal (default false)" },
+                    "mode": { "type": "string", "enum": ["instances", "nodes"], "description": "Placement mode: 'instances' (default for LowPolyMesh, 1 GPU draw call via mesh_instances) or 'nodes' (individual duplicated nodes)" },
+                    "name_prefix": { "type": "string", "description": "Optional name prefix for created nodes in 'nodes' mode" }
+                },
+                "required": ["count"]
+            }
+        }),
     ]
 }

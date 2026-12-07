@@ -4,6 +4,7 @@ pub mod culling;
 mod decal;
 mod light;
 mod nano;
+pub mod scatter;
 pub mod spatial;
 mod state;
 pub mod studio;
@@ -34,6 +35,9 @@ pub use light::{
     SceneLightKind, MAX_ACTIVE_SCENE_LIGHTS, MAX_SCENE_LIGHT_NODES,
 };
 pub use nano::{AppMode, NodeId, NodeKind, Transform};
+pub use scatter::{
+    generate_scatter_transforms, ScatterParams, ScatterRegion, ScatterResult, MAX_SCATTER_COUNT,
+};
 pub use spatial::{
     check_scene_overlaps, compute_align_to_node_transform, compute_ground_node_transform,
     compute_ground_node_transform_cached, compute_snap_to_surface_transform, is_ancestor_or_self,

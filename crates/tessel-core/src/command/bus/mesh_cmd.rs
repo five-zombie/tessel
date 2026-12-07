@@ -184,13 +184,21 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             node_id,
             vertex_ids,
             delta,
+            falloff_radius,
+            falloff_type,
         } => {
             let current = scene
                 .lowpoly_meshes
                 .get(node_id)
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
-            let next = mesh_ops::move_mesh_vertices(&current, vertex_ids, *delta)?;
+            let (next, _) = mesh_ops::move_mesh_vertices_proportional(
+                &current,
+                vertex_ids,
+                *delta,
+                *falloff_radius,
+                *falloff_type,
+            )?;
             scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
@@ -606,7 +614,16 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 previous_mesh: current,
             }
         }
-        Command::SetMeshSmoothShading { node_id, smooth } => {
+        Command::SetMeshSmoothShading {
+            node_id,
+            smooth,
+            auto_smooth_angle_deg,
+        } => {
+            if let Some(deg) = *auto_smooth_angle_deg {
+                if !deg.is_finite() || !(0.0..=180.0).contains(&deg) {
+                    return Err(CoreError::OutOfBounds);
+                }
+            }
             let mesh = LowPolyMesh::cow_mut(
                 scene
                     .lowpoly_meshes
@@ -614,10 +631,17 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?,
             );
             let previous = mesh.smooth_shading;
+            let previous_auto_smooth_angle_deg = mesh.auto_smooth_angle_deg;
             mesh.smooth_shading = *smooth;
+            mesh.auto_smooth_angle_deg = if *smooth {
+                *auto_smooth_angle_deg
+            } else {
+                None
+            };
             UndoDelta::RestoreMeshSmoothShading {
                 node_id: *node_id,
                 previous,
+                previous_auto_smooth_angle_deg,
             }
         }
         Command::SetMeshMaterial { node_id, material } => {
@@ -1764,6 +1788,88 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: previous,
+            }
+        }
+        Command::RemoveMeshModifier { node_id, index } => {
+            let mesh_arc = scene
+                .lowpoly_meshes
+                .get_mut(node_id)
+                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+            if *index >= mesh_arc.modifiers.len() {
+                return Err(CoreError::OutOfBounds);
+            }
+            let previous = Arc::clone(mesh_arc);
+            LowPolyMesh::cow_mut(mesh_arc).modifiers.remove(*index);
+            UndoDelta::RestoreLowPolyMesh {
+                node_id: *node_id,
+                previous_mesh: previous,
+            }
+        }
+        Command::ApplyMeshModifiers { node_id } => {
+            let current = scene
+                .lowpoly_meshes
+                .get(node_id)
+                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
+                .clone();
+            let mut evaluated = crate::mesh::evaluate_modifier_stack(&current, &current.modifiers);
+            evaluated.modifiers.clear();
+            evaluated.mark_dirty();
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(evaluated));
+            UndoDelta::RestoreLowPolyMesh {
+                node_id: *node_id,
+                previous_mesh: current,
+            }
+        }
+        Command::ArrayLinearMesh { node_id, params } => {
+            let current = scene
+                .lowpoly_meshes
+                .get(node_id)
+                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
+                .clone();
+            let next = mesh_ops::array_linear_mesh(&current, params)?;
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
+            UndoDelta::RestoreLowPolyMesh {
+                node_id: *node_id,
+                previous_mesh: current,
+            }
+        }
+        Command::ArrayRadialMesh { node_id, params } => {
+            let current = scene
+                .lowpoly_meshes
+                .get(node_id)
+                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
+                .clone();
+            let next = mesh_ops::array_radial_mesh(&current, params)?;
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
+            UndoDelta::RestoreLowPolyMesh {
+                node_id: *node_id,
+                previous_mesh: current,
+            }
+        }
+        Command::LoopCutMesh { node_id, params } => {
+            let current = scene
+                .lowpoly_meshes
+                .get(node_id)
+                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
+                .clone();
+            let res = mesh_ops::loop_cut_mesh(&current, params)?;
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(res.mesh));
+            UndoDelta::RestoreLowPolyMesh {
+                node_id: *node_id,
+                previous_mesh: current,
+            }
+        }
+        Command::DisplaceMeshNoise { node_id, params } => {
+            let current = scene
+                .lowpoly_meshes
+                .get(node_id)
+                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
+                .clone();
+            let (next, _) = mesh_ops::displace_mesh_noise(&current, params)?;
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
+            UndoDelta::RestoreLowPolyMesh {
+                node_id: *node_id,
+                previous_mesh: current,
             }
         }
         _ => return Err(CoreError::OutOfBounds),

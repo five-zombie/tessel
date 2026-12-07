@@ -2098,6 +2098,7 @@ fn smoke_c1b_multi_light_point_spot_rim_3d() {
     tessel_core::Command::SetMeshSmoothShading {
         node_id: sphere_id,
         smooth: true,
+        auto_smooth_angle_deg: None,
     }
     .apply(&mut scene)
     .unwrap();
@@ -5179,5 +5180,163 @@ fn smoke_c3a_smart_material_noise_triplanar_patterns_and_pbr_presets() {
     assert!(
         validation_err.is_none(),
         "unexpected wgpu validation error on C3a GPU smoke test: {validation_err:?}"
+    );
+}
+
+#[test]
+fn smoke_d1b_and_d1c_radial_array_scatter_instancing_and_auto_smooth_split_normals() {
+    let Some((device, queue, info, _gpu_guard)) = request_test_device() else {
+        eprintln!(
+            "skipping D1b/D1c GPU smoke test: no compatible GPU or software adapter available"
+        );
+        return;
+    };
+    eprintln!(
+        "D1b/D1c GPU smoke adapter: {} ({:?}, {:?})",
+        info.name, info.backend, info.device_type
+    );
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 128, 128);
+    let mut scene = SceneState::new();
+    let mut history = tessel_core::HistoryStack::new();
+    scene.active_mode = AppMode::LowPoly;
+    scene.environment.show_grid = false;
+    scene.environment.show_ground_shadow = false;
+    scene.studio_render_config = tessel_core::StudioRenderConfig::studio_default();
+
+    let stone_idx = PaletteIndex::new(1).unwrap();
+    scene.palette.set(
+        stone_idx,
+        tessel_core::PaletteEntry::matte("Stone", tessel_core::Rgba8::rgb(195, 190, 180)),
+    );
+
+    // 1. D1c Auto-Smooth on a Cylinder: flat vs full-smooth vs auto_smooth_angle_deg=40°
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::CreatePrimitiveMesh {
+                name: "AutoSmoothCylinder".into(),
+                kind: tessel_core::PrimitiveKind::Cylinder,
+                size: 1.8,
+                material: stone_idx,
+            },
+        )
+        .unwrap();
+    let cyl_id = scene.selected_node.unwrap();
+
+    let mut cam = OrbitCamera::new();
+    cam.target = Vec3::new(0.0, 0.9, 0.0);
+    cam.distance = 3.2;
+    cam.yaw = 0.55;
+    cam.pitch = 0.55;
+    let cam_2d = PixelCamera2D::new();
+
+    let render_frame = |vp: &mut ViewportRenderer, sc: &SceneState, c: &OrbitCamera| -> Vec<u8> {
+        vp.sync_scene(&device, &queue, sc, None, None);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("tessel-smoke-d1-frame"),
+        });
+        vp.render(&queue, &mut enc, sc, c, &cam_2d, 1.0, true);
+        queue.submit(Some(enc.finish()));
+        let (_, _, rgba) = vp
+            .capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+            .expect("D1 GPU readback must succeed");
+        rgba
+    };
+
+    let rgba_flat = render_frame(&mut viewport, &scene, &cam);
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetMeshSmoothShading {
+                node_id: cyl_id,
+                smooth: true,
+                auto_smooth_angle_deg: None,
+            },
+        )
+        .unwrap();
+    let rgba_full_smooth = render_frame(&mut viewport, &scene, &cam);
+
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetMeshSmoothShading {
+                node_id: cyl_id,
+                smooth: true,
+                auto_smooth_angle_deg: Some(50.0),
+            },
+        )
+        .unwrap();
+    let rgba_auto_smooth = render_frame(&mut viewport, &scene, &cam);
+
+    let diff_bytes = |a: &[u8], b: &[u8]| -> usize {
+        a.iter()
+            .zip(b.iter())
+            .filter(|(x, y)| x.abs_diff(**y) > 4)
+            .count()
+    };
+    assert!(
+        diff_bytes(&rgba_flat, &rgba_auto_smooth) > 20,
+        "auto_smooth_angle_deg=50° must smooth 45° cylinder barrel compared to flat shading"
+    );
+    assert!(
+        diff_bytes(&rgba_full_smooth, &rgba_auto_smooth) > 20,
+        "auto_smooth_angle_deg=50° must preserve crisp 90° cylinder cap rim compared to full smooth"
+    );
+
+    // 2. D1b Radial Array + Scatter hardware GPU instancing: collapses into 1 draw call per master mesh!
+    let radial_trs = tessel_core::compute_radial_array_transforms(
+        &Transform::default(),
+        &tessel_core::RadialArrayParams {
+            count: 8,
+            radius: 3.5,
+            center: Vec3::ZERO,
+            start_angle_deg: 0.0,
+            angle_deg: 360.0,
+            axis: 1,
+            align_to_arc: true,
+            include_end: false,
+        },
+    )
+    .unwrap();
+    let base_mat = glam::Mat4::from_scale_rotation_translation(
+        radial_trs[0].scale,
+        radial_trs[0].rotation,
+        radial_trs[0].translation,
+    );
+    let rel_radial =
+        tessel_core::compute_relative_instance_transforms(base_mat, &radial_trs[1..]).unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::Transaction(vec![
+                tessel_core::Command::SetNodeTransform {
+                    node_id: cyl_id,
+                    transform: radial_trs[0],
+                },
+                tessel_core::Command::SetMeshInstances {
+                    node_id: cyl_id,
+                    transforms: rel_radial,
+                },
+            ]),
+        )
+        .unwrap();
+
+    cam.target = Vec3::new(0.0, 0.5, 0.0);
+    cam.distance = 10.5;
+    let rgba_radial = render_frame(&mut viewport, &scene, &cam);
+    assert!(rgba_radial.iter().any(|&b| b > 20));
+    assert_eq!(
+        viewport.last_draw_call_count(),
+        1,
+        "8 radial-array pillars must collapse into 1 single hardware instanced draw call"
+    );
+    assert_eq!(viewport.last_instanced_count(), 8);
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on D1b/D1c GPU smoke test: {validation_err:?}"
     );
 }
