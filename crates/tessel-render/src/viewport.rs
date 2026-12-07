@@ -17,6 +17,7 @@ use tessel_core::{
 use crate::arena::{transform_aabb, ArenaSubDraw, GroupArenaKey};
 use crate::background_pass::BackgroundPass;
 use crate::camera::{GizmoAxis, OrbitCamera, TransformGizmoMode};
+use crate::decal_pass::DecalPass;
 use crate::error::RenderError;
 use crate::grid_pass::GridPass;
 use crate::mesh_pass::{MeshPass, ReflectionFrameParams};
@@ -26,6 +27,11 @@ use crate::post_process_pass::PostProcessPass;
 use crate::reflection_pass::{compute_planar_reflection_matrix, ReflectionPass};
 use crate::shadow_pass::{ShadowPass, ShadowUniform};
 use crate::ssao_pass::SsaoPass;
+use crate::static_batch::{
+    bake_studio_vertex_world, extend_baked_indices, hash_mesh_material_state,
+    hash_mesh_texture_set, hash_node_override_full, make_static_custom_batch_draw_id,
+    CustomStaticBatchKey,
+};
 use crate::vertex::{
     srgb_rgb_to_linear, GpuModelMatrix, InstanceRaw, StructuralVertex, StudioVertex3D,
     CLAY_TINT_OCCLUDER, CLAY_TINT_PIXEL, CLAY_TINT_POLY, CLAY_TINT_TRANSPARENT, CLAY_TINT_VOXEL,
@@ -363,6 +369,7 @@ struct CachedVoxelChunk {
 
 struct CachedLowPolyNode {
     fingerprint: u64,
+    texture_set_fp: u64,
     is_custom: bool,
     has_geometry: bool,
     palette_vertices: Vec<StudioVertex3D>,
@@ -613,6 +620,24 @@ fn hash_render_settings(scene: &SceneState) -> u64 {
             h = fnv1a_f32(h, v);
         }
     }
+    let active_decals = tessel_core::select_active_scene_decals(scene);
+    h = fnv1a_u64(h, active_decals.len() as u64);
+    for entry in &active_decals {
+        h = fnv1a_u64(h, entry.node_id.0);
+        h = fnv1a_step(h, entry.decal.preset as u8);
+        h = fnv1a_step(h, entry.decal.blend_mode as u8);
+        h = fnv1a_u64(h, u64::from(entry.decal.seed));
+        h = hash_mat4(h, &entry.box_world_matrix);
+        for v in [
+            entry.decal.color[0],
+            entry.decal.color[1],
+            entry.decal.color[2],
+            entry.decal.opacity,
+            entry.decal.normal_fade,
+        ] {
+            h = fnv1a_f32(h, v);
+        }
+    }
     h
 }
 
@@ -656,6 +681,7 @@ pub struct ViewportRenderer {
     mesh_pass: MeshPass,
     reflection_pass: ReflectionPass,
     ssao_pass: SsaoPass,
+    decal_pass: DecalPass,
     post_process_pass: PostProcessPass,
     overlay_pass: OverlayPass,
     pixel_pass: PixelPass,
@@ -695,6 +721,8 @@ pub struct ViewportRenderer {
     cached_pixel_3d_textures: HashMap<NodeId, (u64, tessel_core::MeshTexture)>,
     voxel_chunk_rebuild_count: u64,
     lowpoly_node_rebuild_count: u64,
+    static_batch_count: usize,
+    static_batched_mesh_count: usize,
     geometry_sync_generation: u64,
     overlay_generation: u64,
     cached_render_settings_hash: Cell<Option<(RenderSettingsCacheKey, u64)>>,
@@ -743,6 +771,14 @@ impl ViewportRenderer {
             reflection_pass.dummy_planar_view(),
         );
         let ssao_pass = SsaoPass::new(device, safe_size, mesh_pass.model_bgl());
+        let decal_pass = DecalPass::new(
+            device,
+            HDR_VIEWPORT_FORMAT,
+            safe_size,
+            sample_count,
+            ssao_pass.depth_view(),
+            ssao_pass.normal_view(),
+        );
         let post_process_pass = PostProcessPass::new(
             device,
             VIEWPORT_FORMAT,
@@ -772,6 +808,7 @@ impl ViewportRenderer {
             mesh_pass,
             reflection_pass,
             ssao_pass,
+            decal_pass,
             post_process_pass,
             overlay_pass,
             pixel_pass,
@@ -811,6 +848,8 @@ impl ViewportRenderer {
             cached_pixel_3d_textures: HashMap::new(),
             voxel_chunk_rebuild_count: 0,
             lowpoly_node_rebuild_count: 0,
+            static_batch_count: 0,
+            static_batched_mesh_count: 0,
             geometry_sync_generation: 1,
             overlay_generation: 1,
             cached_render_settings_hash: Cell::new(None),
@@ -858,6 +897,16 @@ impl ViewportRenderer {
     /// Number of real-time SSAO executions (0 when disabled or bypassed in Draft / Clay modes, `C1c`).
     pub fn ssao_render_count(&self) -> u64 {
         self.ssao_pass.render_count()
+    }
+
+    /// Number of screen-space depth-projected decal passes executed (`C2e`).
+    pub fn decal_render_count(&self) -> u64 {
+        self.decal_pass.render_count()
+    }
+
+    /// Number of active projected decals drawn during the last 3D frame (`C2e`).
+    pub fn last_decal_count(&self) -> u32 {
+        self.decal_pass.last_decal_count()
     }
 
     /// Number of HDR Sky/Environment Cubemap Reflection Probe bakes executed (`C2d`).
@@ -912,6 +961,16 @@ impl ViewportRenderer {
     /// Number of individual low-poly nodes re-triangulated (`A3` telemetry/tests).
     pub const fn lowpoly_node_rebuild_count(&self) -> u64 {
         self.lowpoly_node_rebuild_count
+    }
+
+    /// Number of active merged static draw-call batches (`>= 2` static opaque meshes coalesced into 1 draw call, `C2f`).
+    pub const fn static_batch_count(&self) -> usize {
+        self.static_batch_count
+    }
+
+    /// Total number of static opaque meshes currently folded into merged static draw-call batches (`C2f`).
+    pub const fn static_batched_mesh_count(&self) -> usize {
+        self.static_batched_mesh_count
     }
 
     /// Number of custom/textured GPU mesh uploads performed (`A3` telemetry/tests).
@@ -1026,6 +1085,7 @@ impl ViewportRenderer {
         );
         self.ssao_pass
             .rebind_model_bgl(device, self.mesh_pass.model_bgl());
+        self.decal_pass.set_sample_count(device, normalized);
         self.last_uploaded_revision = u64::MAX;
         self.last_uploaded_geometry_gen = u64::MAX;
         self.last_uploaded_transform_gen = u64::MAX;
@@ -1075,6 +1135,12 @@ impl ViewportRenderer {
             self.reflection_pass.dummy_planar_view(),
         );
         self.ssao_pass.resize(device, next);
+        self.decal_pass.resize(
+            device,
+            next,
+            self.ssao_pass.depth_view(),
+            self.ssao_pass.normal_view(),
+        );
         self.post_process_pass.resize(
             device,
             next,
@@ -1517,10 +1583,21 @@ impl ViewportRenderer {
 
         self.scratch_model_matrices.clear();
         self.scratch_instances.clear();
+        // Reserve slot 0 as the shared identity transform for world-baked static draw-call batches (`C2f`).
+        let identity_model_index = 0u32;
+        self.scratch_model_matrices.push(GpuModelMatrix::default());
+        let identity_instance_start = 0u32;
+        self.scratch_instances
+            .push(InstanceRaw::identity_with_model(
+                identity_model_index,
+                [1.0, 1.0, 1.0, 1.0],
+            ));
 
         struct ArenaVoxelEntry {
             node_id: NodeId,
             chunks: Vec<ChunkCoord>,
+            node_mat: glam::Mat4,
+            is_static_batchable: bool,
             instance_start: u32,
             instance_count: u32,
             double_sided: bool,
@@ -1530,9 +1607,12 @@ impl ViewportRenderer {
         }
         struct ArenaLowPolyEntry {
             leader_node_id: NodeId,
+            node_mat: glam::Mat4,
+            is_static_batchable: bool,
             instance_start: u32,
             instance_count: u32,
             double_sided: bool,
+            material_double_sided: bool,
             cast_shadow: bool,
             clay_tint: [u8; 4],
             structural_flags: u32,
@@ -2004,6 +2084,12 @@ impl ViewportRenderer {
                 }
             }
             if !node_arena_chunks.is_empty() {
+                let has_anim_override = scene.character_rig.as_ref().is_some_and(|r| {
+                    r.node_transform_overrides.contains_key(&info.node_id)
+                        || r.node_parent_overrides.contains_key(&info.node_id)
+                });
+                let voxel_static_batchable =
+                    !info.is_skinned && !has_anim_override && info.node_ov.is_identity();
                 arena_plans
                     .entry(info.arena_key.clone())
                     .or_default()
@@ -2011,6 +2097,8 @@ impl ViewportRenderer {
                     .push(ArenaVoxelEntry {
                         node_id: info.node_id,
                         chunks: node_arena_chunks,
+                        node_mat: info.gpu_model_mat,
+                        is_static_batchable: voxel_static_batchable,
                         instance_start: info.voxel_inst_start,
                         instance_count: 1,
                         double_sided: info.flipped_winding,
@@ -2055,6 +2143,8 @@ impl ViewportRenderer {
             node_mat: glam::Mat4,
             rest_node_mat: glam::Mat4,
             is_skinned: bool,
+            is_translucent: bool,
+            has_anim_override: bool,
             node_skin_fp: u64,
             morph_fp: u64,
             has_custom: bool,
@@ -2163,12 +2253,19 @@ impl ViewportRenderer {
                 }
             };
 
+            let has_anim_override = has_parent_override
+                || scene.character_rig.as_ref().is_some_and(|r| {
+                    r.node_transform_overrides.contains_key(node_id)
+                        || r.node_parent_overrides.contains_key(node_id)
+                });
             let member = LowPolyMember {
                 node_id: *node_id,
                 mesh,
                 node_mat,
                 rest_node_mat,
                 is_skinned,
+                is_translucent,
+                has_anim_override,
                 node_skin_fp,
                 morph_fp,
                 has_custom,
@@ -2287,11 +2384,17 @@ impl ViewportRenderer {
             let inst_count = self.scratch_instances.len() as u32 - inst_start;
 
             let draw_id = make_lowpoly_draw_id(leader_id);
+            let is_static_opaque_custom =
+                leader.has_custom && !leader.is_translucent && !leader.is_skinned;
             let cache_hit = self.cached_lowpoly_nodes.get(&leader_id).is_some_and(|c| {
                 c.fingerprint == local_geo_fp
-                    && (!c.is_custom
-                        || !c.has_geometry
-                        || self.mesh_pass.has_custom_mesh(draw_id, custom_cache_fp))
+                    && if is_static_opaque_custom {
+                        !c.has_geometry || !c.palette_vertices.is_empty()
+                    } else {
+                        !c.is_custom
+                            || !c.has_geometry
+                            || self.mesh_pass.has_custom_mesh(draw_id, custom_cache_fp)
+                    }
             });
             let prep_idx = prepared_lp_groups.len();
             if !cache_hit {
@@ -2469,92 +2572,133 @@ impl ViewportRenderer {
             built_lp_map.insert(built.prep_idx, built);
         }
 
-        // Phase 3 (Low-Poly): commit caches, compute live per-group world AABBs, and collect draws.
+        // Phase 3 (Low-Poly): commit caches, compute live per-group world AABBs, and collect
+        // draws (grouping static opaque custom-material meshes into C2f static batches).
+        let mut custom_static_buckets: BTreeMap<CustomStaticBatchKey, Vec<usize>> = BTreeMap::new();
+        let mut static_batch_count = 0usize;
+        let mut static_batched_mesh_count = 0usize;
+
         for (prep_idx, prep) in prepared_lp_groups.iter().enumerate() {
             let leader = &prep.members[0];
             let leader_id = prep.leader_id;
             let mesh = leader.mesh;
+            let is_static_opaque_custom =
+                leader.has_custom && !leader.is_translucent && !leader.is_skinned;
+            let can_custom_static_batch = is_static_opaque_custom
+                && !leader.has_anim_override
+                && prep.inst_count == 1
+                && prep.members.len() == 1;
 
             let local_bounds = if let Some(built) = built_lp_map.remove(&prep_idx) {
                 let has_geo = !built.verts.is_empty() && !built.indices.is_empty();
-                let mut draw_world_bounds = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-                for member in &prep.members {
-                    let wb = if member.is_skinned {
-                        built.local_bounds
-                    } else {
-                        transform_aabb(member.node_mat, built.local_bounds)
-                    };
-                    merge_bounds(&mut draw_world_bounds, wb);
-                    if !member.is_skinned {
-                        if let Some(extra_instances) = scene.mesh_instances.get(&member.node_id) {
-                            for tr in extra_instances {
-                                let inst_mat = glam::Mat4::from_scale_rotation_translation(
-                                    tr.scale,
-                                    tessel_core::safe_quat_normalize(tr.rotation),
-                                    tr.translation,
-                                );
-                                merge_bounds(
-                                    &mut draw_world_bounds,
-                                    transform_aabb(member.node_mat * inst_mat, built.local_bounds),
-                                );
-                            }
-                        }
-                    }
-                }
-                let mut upload_mat = mesh.material;
-                upload_mat.cast_shadow = leader.cast_shadow;
+                let tex_set_fp = if leader.has_custom {
+                    hash_mesh_texture_set(mesh)
+                } else {
+                    0
+                };
                 if leader.has_custom {
-                    if has_geo {
-                        let world_centroid = if leader.is_skinned {
-                            built.local_centroid
-                        } else {
-                            leader
-                                .node_mat
-                                .transform_point3(glam::Vec3::from_array(built.local_centroid))
-                                .to_array()
-                        };
-                        custom_items.push(crate::mesh_pass::CustomMeshUpload {
-                            cache_id: prep.draw_id,
-                            cache_fingerprint: prep.custom_cache_fp,
-                            arena_key: leader.arena_key.clone(),
-                            world_aabb: draw_world_bounds,
-                            texture: mesh.texture.as_ref(),
-                            normal_map: mesh.normal_map.as_ref(),
-                            ao_map: mesh.ao_map.as_ref(),
-                            matcap_map: mesh.matcap_map.as_ref(),
-                            face_sdf_map: mesh.face_sdf_map.as_ref(),
-                            hatching_ramp_map: mesh.hatching_ramp_map.as_ref(),
-                            material: upload_mat,
-                            node_override: leader.node_ov,
-                            force_palette_lut: false,
-                            pixel_art_nearest: false,
-                            instance_start: prep.inst_start,
-                            instance_count: prep.inst_count,
-                            world_centroid,
-                            flipped_winding: prep.any_flipped_winding,
-                            structural_tint: leader.clay_tint,
-                            structural_flags: leader.structural_flags,
-                            vertices: built.verts,
-                            indices: built.indices,
-                        });
+                    if is_static_opaque_custom {
+                        self.cached_lowpoly_nodes.insert(
+                            leader_id,
+                            CachedLowPolyNode {
+                                fingerprint: prep.local_geo_fp,
+                                texture_set_fp: tex_set_fp,
+                                is_custom: true,
+                                has_geometry: has_geo,
+                                palette_vertices: built.verts,
+                                palette_indices: built.indices,
+                                local_bounds: built.local_bounds,
+                                local_centroid: built.local_centroid,
+                            },
+                        );
+                    } else {
+                        if has_geo {
+                            let mut draw_world_bounds =
+                                ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+                            for member in &prep.members {
+                                let wb = if member.is_skinned {
+                                    built.local_bounds
+                                } else {
+                                    transform_aabb(member.node_mat, built.local_bounds)
+                                };
+                                merge_bounds(&mut draw_world_bounds, wb);
+                                if !member.is_skinned {
+                                    if let Some(extra_instances) =
+                                        scene.mesh_instances.get(&member.node_id)
+                                    {
+                                        for tr in extra_instances {
+                                            let inst_mat =
+                                                glam::Mat4::from_scale_rotation_translation(
+                                                    tr.scale,
+                                                    tessel_core::safe_quat_normalize(tr.rotation),
+                                                    tr.translation,
+                                                );
+                                            merge_bounds(
+                                                &mut draw_world_bounds,
+                                                transform_aabb(
+                                                    member.node_mat * inst_mat,
+                                                    built.local_bounds,
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            let mut upload_mat = mesh.material;
+                            upload_mat.cast_shadow = leader.cast_shadow;
+                            let world_centroid = if leader.is_skinned {
+                                built.local_centroid
+                            } else {
+                                leader
+                                    .node_mat
+                                    .transform_point3(glam::Vec3::from_array(built.local_centroid))
+                                    .to_array()
+                            };
+                            custom_items.push(crate::mesh_pass::CustomMeshUpload {
+                                cache_id: prep.draw_id,
+                                cache_fingerprint: prep.custom_cache_fp,
+                                arena_key: leader.arena_key.clone(),
+                                world_aabb: draw_world_bounds,
+                                texture: mesh.texture.as_ref(),
+                                normal_map: mesh.normal_map.as_ref(),
+                                ao_map: mesh.ao_map.as_ref(),
+                                matcap_map: mesh.matcap_map.as_ref(),
+                                face_sdf_map: mesh.face_sdf_map.as_ref(),
+                                hatching_ramp_map: mesh.hatching_ramp_map.as_ref(),
+                                material: upload_mat,
+                                node_override: leader.node_ov,
+                                force_palette_lut: false,
+                                pixel_art_nearest: false,
+                                instance_start: prep.inst_start,
+                                instance_count: prep.inst_count,
+                                world_centroid,
+                                flipped_winding: prep.any_flipped_winding,
+                                structural_tint: leader.clay_tint,
+                                structural_flags: leader.structural_flags,
+                                vertices: built.verts,
+                                indices: built.indices,
+                            });
+                        }
+                        self.cached_lowpoly_nodes.insert(
+                            leader_id,
+                            CachedLowPolyNode {
+                                fingerprint: prep.local_geo_fp,
+                                texture_set_fp: tex_set_fp,
+                                is_custom: true,
+                                has_geometry: has_geo,
+                                palette_vertices: Vec::new(),
+                                palette_indices: Vec::new(),
+                                local_bounds: built.local_bounds,
+                                local_centroid: built.local_centroid,
+                            },
+                        );
                     }
-                    self.cached_lowpoly_nodes.insert(
-                        leader_id,
-                        CachedLowPolyNode {
-                            fingerprint: prep.local_geo_fp,
-                            is_custom: true,
-                            has_geometry: has_geo,
-                            palette_vertices: Vec::new(),
-                            palette_indices: Vec::new(),
-                            local_bounds: built.local_bounds,
-                            local_centroid: built.local_centroid,
-                        },
-                    );
                 } else {
                     self.cached_lowpoly_nodes.insert(
                         leader_id,
                         CachedLowPolyNode {
                             fingerprint: prep.local_geo_fp,
+                            texture_set_fp: 0,
                             is_custom: false,
                             has_geometry: has_geo,
                             palette_vertices: built.verts,
@@ -2566,31 +2710,39 @@ impl ViewportRenderer {
                 }
                 built.local_bounds
             } else if let Some(cached) = self.cached_lowpoly_nodes.get(&leader_id) {
-                let mut draw_world_bounds = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-                for member in &prep.members {
-                    let wb = if member.is_skinned {
-                        cached.local_bounds
-                    } else {
-                        transform_aabb(member.node_mat, cached.local_bounds)
-                    };
-                    merge_bounds(&mut draw_world_bounds, wb);
-                    if !member.is_skinned {
-                        if let Some(extra_instances) = scene.mesh_instances.get(&member.node_id) {
-                            for tr in extra_instances {
-                                let inst_mat = glam::Mat4::from_scale_rotation_translation(
-                                    tr.scale,
-                                    tessel_core::safe_quat_normalize(tr.rotation),
-                                    tr.translation,
-                                );
-                                merge_bounds(
-                                    &mut draw_world_bounds,
-                                    transform_aabb(member.node_mat * inst_mat, cached.local_bounds),
-                                );
+                if !is_static_opaque_custom
+                    && prep.cache_hit
+                    && cached.is_custom
+                    && cached.has_geometry
+                {
+                    let mut draw_world_bounds = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+                    for member in &prep.members {
+                        let wb = if member.is_skinned {
+                            cached.local_bounds
+                        } else {
+                            transform_aabb(member.node_mat, cached.local_bounds)
+                        };
+                        merge_bounds(&mut draw_world_bounds, wb);
+                        if !member.is_skinned {
+                            if let Some(extra_instances) = scene.mesh_instances.get(&member.node_id)
+                            {
+                                for tr in extra_instances {
+                                    let inst_mat = glam::Mat4::from_scale_rotation_translation(
+                                        tr.scale,
+                                        tessel_core::safe_quat_normalize(tr.rotation),
+                                        tr.translation,
+                                    );
+                                    merge_bounds(
+                                        &mut draw_world_bounds,
+                                        transform_aabb(
+                                            member.node_mat * inst_mat,
+                                            cached.local_bounds,
+                                        ),
+                                    );
+                                }
                             }
                         }
                     }
-                }
-                if prep.cache_hit && cached.is_custom && cached.has_geometry {
                     let world_centroid = if leader.is_skinned {
                         cached.local_centroid
                     } else {
@@ -2632,16 +2784,108 @@ impl ViewportRenderer {
             };
 
             if let Some(cached) = self.cached_lowpoly_nodes.get(&leader_id) {
-                if !cached.is_custom && cached.has_geometry {
+                if is_static_opaque_custom && cached.has_geometry {
+                    if can_custom_static_batch {
+                        let mut mat_for_key = mesh.material;
+                        mat_for_key.cast_shadow = leader.cast_shadow;
+                        let batch_key = CustomStaticBatchKey {
+                            arena_key: leader.arena_key.clone(),
+                            material_fp: hash_mesh_material_state(&mat_for_key),
+                            node_override_fp: hash_node_override_full(&leader.node_ov),
+                            texture_set_fp: cached.texture_set_fp,
+                            double_sided: mesh.material.double_sided,
+                            cast_shadow: leader.cast_shadow,
+                            clay_tint: leader.clay_tint,
+                            structural_flags: leader.structural_flags,
+                        };
+                        custom_static_buckets
+                            .entry(batch_key)
+                            .or_default()
+                            .push(prep_idx);
+                    } else {
+                        let mut draw_world_bounds = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+                        for member in &prep.members {
+                            merge_bounds(
+                                &mut draw_world_bounds,
+                                transform_aabb(member.node_mat, cached.local_bounds),
+                            );
+                            if let Some(extra_instances) = scene.mesh_instances.get(&member.node_id)
+                            {
+                                for tr in extra_instances {
+                                    let inst_mat = glam::Mat4::from_scale_rotation_translation(
+                                        tr.scale,
+                                        tessel_core::safe_quat_normalize(tr.rotation),
+                                        tr.translation,
+                                    );
+                                    merge_bounds(
+                                        &mut draw_world_bounds,
+                                        transform_aabb(
+                                            member.node_mat * inst_mat,
+                                            cached.local_bounds,
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        let world_centroid = leader
+                            .node_mat
+                            .transform_point3(glam::Vec3::from_array(cached.local_centroid))
+                            .to_array();
+                        let mut upload_mat = mesh.material;
+                        upload_mat.cast_shadow = leader.cast_shadow;
+                        let gpu_hit = self
+                            .mesh_pass
+                            .has_custom_mesh(prep.draw_id, prep.custom_cache_fp);
+                        custom_items.push(crate::mesh_pass::CustomMeshUpload {
+                            cache_id: prep.draw_id,
+                            cache_fingerprint: prep.custom_cache_fp,
+                            arena_key: leader.arena_key.clone(),
+                            world_aabb: draw_world_bounds,
+                            texture: mesh.texture.as_ref(),
+                            normal_map: mesh.normal_map.as_ref(),
+                            ao_map: mesh.ao_map.as_ref(),
+                            matcap_map: mesh.matcap_map.as_ref(),
+                            face_sdf_map: mesh.face_sdf_map.as_ref(),
+                            hatching_ramp_map: mesh.hatching_ramp_map.as_ref(),
+                            material: upload_mat,
+                            node_override: leader.node_ov,
+                            force_palette_lut: false,
+                            pixel_art_nearest: false,
+                            instance_start: prep.inst_start,
+                            instance_count: prep.inst_count,
+                            world_centroid,
+                            flipped_winding: prep.any_flipped_winding,
+                            structural_tint: leader.clay_tint,
+                            structural_flags: leader.structural_flags,
+                            vertices: if gpu_hit {
+                                Vec::new()
+                            } else {
+                                cached.palette_vertices.clone()
+                            },
+                            indices: if gpu_hit {
+                                Vec::new()
+                            } else {
+                                cached.palette_indices.clone()
+                            },
+                        });
+                    }
+                } else if !cached.is_custom && cached.has_geometry {
+                    let is_static_batchable = !leader.is_skinned
+                        && !leader.has_anim_override
+                        && prep.inst_count == 1
+                        && prep.members.len() == 1;
                     arena_plans
                         .entry(leader.arena_key.clone())
                         .or_default()
                         .palette_meshes
                         .push(ArenaLowPolyEntry {
                             leader_node_id: leader_id,
+                            node_mat: leader.node_mat,
+                            is_static_batchable,
                             instance_start: prep.inst_start,
                             instance_count: prep.inst_count,
                             double_sided: mesh.material.double_sided || prep.any_flipped_winding,
+                            material_double_sided: mesh.material.double_sided,
                             cast_shadow: leader.cast_shadow,
                             clay_tint: leader.clay_tint,
                             structural_flags: leader.structural_flags,
@@ -2675,6 +2919,154 @@ impl ViewportRenderer {
                     }
                 }
             }
+        }
+        // Emit standalone or merged Static Draw-Call Batches (`C2f`) for opaque custom-material meshes.
+        for (batch_key, prep_indices) in custom_static_buckets {
+            if prep_indices.len() == 1 {
+                let prep = &prepared_lp_groups[prep_indices[0]];
+                let leader = &prep.members[0];
+                let Some(cached) = self.cached_lowpoly_nodes.get(&prep.leader_id) else {
+                    continue;
+                };
+                let draw_world_bounds = transform_aabb(leader.node_mat, cached.local_bounds);
+                let world_centroid = leader
+                    .node_mat
+                    .transform_point3(glam::Vec3::from_array(cached.local_centroid))
+                    .to_array();
+                let mut upload_mat = leader.mesh.material;
+                upload_mat.cast_shadow = leader.cast_shadow;
+                let gpu_hit = self
+                    .mesh_pass
+                    .has_custom_mesh(prep.draw_id, prep.custom_cache_fp);
+                custom_items.push(crate::mesh_pass::CustomMeshUpload {
+                    cache_id: prep.draw_id,
+                    cache_fingerprint: prep.custom_cache_fp,
+                    arena_key: leader.arena_key.clone(),
+                    world_aabb: draw_world_bounds,
+                    texture: leader.mesh.texture.as_ref(),
+                    normal_map: leader.mesh.normal_map.as_ref(),
+                    ao_map: leader.mesh.ao_map.as_ref(),
+                    matcap_map: leader.mesh.matcap_map.as_ref(),
+                    face_sdf_map: leader.mesh.face_sdf_map.as_ref(),
+                    hatching_ramp_map: leader.mesh.hatching_ramp_map.as_ref(),
+                    material: upload_mat,
+                    node_override: leader.node_ov,
+                    force_palette_lut: false,
+                    pixel_art_nearest: false,
+                    instance_start: prep.inst_start,
+                    instance_count: 1,
+                    world_centroid,
+                    flipped_winding: prep.any_flipped_winding,
+                    structural_tint: leader.clay_tint,
+                    structural_flags: leader.structural_flags,
+                    vertices: if gpu_hit {
+                        Vec::new()
+                    } else {
+                        cached.palette_vertices.clone()
+                    },
+                    indices: if gpu_hit {
+                        Vec::new()
+                    } else {
+                        cached.palette_indices.clone()
+                    },
+                });
+                continue;
+            }
+
+            let first_prep = &prepared_lp_groups[prep_indices[0]];
+            let first_leader = &first_prep.members[0];
+            let batch_draw_id = make_static_custom_batch_draw_id(&batch_key);
+            let mut batch_fp = fnv1a_step(0xcbf2_9ce4_8422_2325, u8::from(need_outline_normals));
+            batch_fp = fnv1a_u64(batch_fp, batch_key.material_fp);
+            batch_fp = fnv1a_u64(batch_fp, batch_key.node_override_fp);
+            batch_fp = fnv1a_u64(batch_fp, batch_key.texture_set_fp);
+            batch_fp = fnv1a_step(batch_fp, u8::from(batch_key.double_sided));
+            batch_fp = fnv1a_step(batch_fp, u8::from(batch_key.cast_shadow));
+            batch_fp = fnv1a_u64(
+                batch_fp,
+                u64::from(u32::from_le_bytes(batch_key.clay_tint))
+                    ^ (u64::from(batch_key.structural_flags) << 32),
+            );
+            let mut batch_world_bounds = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+            let mut centroid_acc = glam::Vec3::ZERO;
+            let mut total_verts = 0usize;
+            let mut total_indices = 0usize;
+            for &p_idx in &prep_indices {
+                let prep = &prepared_lp_groups[p_idx];
+                let member = &prep.members[0];
+                if let Some(cached) = self.cached_lowpoly_nodes.get(&prep.leader_id) {
+                    batch_fp = fnv1a_u64(batch_fp, prep.leader_id.0);
+                    batch_fp = fnv1a_u64(batch_fp, cached.fingerprint);
+                    batch_fp = hash_mat4(batch_fp, &member.node_mat);
+                    merge_bounds(
+                        &mut batch_world_bounds,
+                        transform_aabb(member.node_mat, cached.local_bounds),
+                    );
+                    centroid_acc += member
+                        .node_mat
+                        .transform_point3(glam::Vec3::from_array(cached.local_centroid));
+                    total_verts = total_verts.saturating_add(cached.palette_vertices.len());
+                    total_indices = total_indices.saturating_add(cached.palette_indices.len());
+                }
+            }
+            if total_verts == 0 || total_indices == 0 {
+                continue;
+            }
+            static_batch_count = static_batch_count.saturating_add(1);
+            static_batched_mesh_count =
+                static_batched_mesh_count.saturating_add(prep_indices.len());
+            let world_centroid = (centroid_acc / (prep_indices.len() as f32)).to_array();
+            let batch_gpu_hit = self.mesh_pass.has_custom_mesh(batch_draw_id, batch_fp);
+            let (batched_verts, batched_indices) = if batch_gpu_hit {
+                (Vec::new(), Vec::new())
+            } else {
+                let mut verts = Vec::with_capacity(total_verts);
+                let mut indices = Vec::with_capacity(total_indices);
+                for &p_idx in &prep_indices {
+                    let prep = &prepared_lp_groups[p_idx];
+                    let member = &prep.members[0];
+                    if let Some(cached) = self.cached_lowpoly_nodes.get(&prep.leader_id) {
+                        let base = verts.len() as u32;
+                        let flipped = member.node_mat.determinant() < 0.0;
+                        verts.extend(
+                            cached
+                                .palette_vertices
+                                .iter()
+                                .copied()
+                                .map(|v| bake_studio_vertex_world(v, &member.node_mat)),
+                        );
+                        extend_baked_indices(&mut indices, &cached.palette_indices, base, flipped);
+                    }
+                }
+                (verts, indices)
+            };
+            let mut upload_mat = first_leader.mesh.material;
+            upload_mat.cast_shadow = batch_key.cast_shadow;
+            upload_mat.double_sided = batch_key.double_sided;
+            custom_items.push(crate::mesh_pass::CustomMeshUpload {
+                cache_id: batch_draw_id,
+                cache_fingerprint: batch_fp,
+                arena_key: batch_key.arena_key,
+                world_aabb: batch_world_bounds,
+                texture: first_leader.mesh.texture.as_ref(),
+                normal_map: first_leader.mesh.normal_map.as_ref(),
+                ao_map: first_leader.mesh.ao_map.as_ref(),
+                matcap_map: first_leader.mesh.matcap_map.as_ref(),
+                face_sdf_map: first_leader.mesh.face_sdf_map.as_ref(),
+                hatching_ramp_map: first_leader.mesh.hatching_ramp_map.as_ref(),
+                material: upload_mat,
+                node_override: first_leader.node_ov,
+                force_palette_lut: false,
+                pixel_art_nearest: false,
+                instance_start: identity_instance_start,
+                instance_count: 1,
+                world_centroid,
+                flipped_winding: false,
+                structural_tint: batch_key.clay_tint,
+                structural_flags: batch_key.structural_flags,
+                vertices: batched_verts,
+                indices: batched_indices,
+            });
         }
         self.cached_lowpoly_nodes
             .retain(|k, _| live_lowpoly_nodes.contains(k));
@@ -2903,7 +3295,55 @@ impl ViewportRenderer {
                 Vec::with_capacity(plan.voxel_nodes.len() + plan.palette_meshes.len());
             let mut running_index_start = 0u32;
 
-            for vnode in &plan.voxel_nodes {
+            // Partition static batchable voxel + palette meshes by identical shader state
+            // `(double_sided, cast_shadow)` so >= 2 static opaque meshes coalesce into 1 draw call (`C2f`),
+            // while single-member buckets keep local-space + GPU `ModelMatrix` zero-reupload (`O2`).
+            let mut unbatched_voxels: Vec<usize> = Vec::new();
+            let mut voxel_buckets: BTreeMap<bool, Vec<usize>> = BTreeMap::new();
+            for (idx, vnode) in plan.voxel_nodes.iter().enumerate() {
+                if vnode.is_static_batchable {
+                    voxel_buckets
+                        .entry(vnode.cast_shadow)
+                        .or_default()
+                        .push(idx);
+                } else {
+                    unbatched_voxels.push(idx);
+                }
+            }
+            let mut batched_voxel_groups: Vec<(bool, Vec<usize>)> = Vec::new();
+            for (cast_shadow, indices) in voxel_buckets {
+                if indices.len() >= 2 {
+                    batched_voxel_groups.push((cast_shadow, indices));
+                } else {
+                    unbatched_voxels.extend(indices);
+                }
+            }
+
+            let mut unbatched_lp: Vec<usize> = Vec::new();
+            let mut lp_buckets: BTreeMap<(bool, bool), Vec<usize>> = BTreeMap::new();
+            for (idx, lp) in plan.palette_meshes.iter().enumerate() {
+                if lp.is_static_batchable {
+                    lp_buckets
+                        .entry((lp.material_double_sided, lp.cast_shadow))
+                        .or_default()
+                        .push(idx);
+                } else {
+                    unbatched_lp.push(idx);
+                }
+            }
+            let mut batched_lp_groups: Vec<((bool, bool), Vec<usize>)> = Vec::new();
+            for (state_key, indices) in lp_buckets {
+                if indices.len() >= 2 {
+                    batched_lp_groups.push((state_key, indices));
+                } else {
+                    unbatched_lp.extend(indices);
+                }
+            }
+
+            // 1. Unbatched voxel nodes (local-space + GPU ModelMatrix).
+            for &v_idx in &unbatched_voxels {
+                let vnode = &plan.voxel_nodes[v_idx];
+                group_geo_fp = fnv1a_step(group_geo_fp, 1);
                 group_geo_fp = fnv1a_u64(group_geo_fp, vnode.node_id.0);
                 group_geo_fp = fnv1a_u64(
                     group_geo_fp,
@@ -2930,8 +3370,50 @@ impl ViewportRenderer {
                     running_index_start = running_index_start.saturating_add(node_index_count);
                 }
             }
-            for lp in &plan.palette_meshes {
+
+            // 2. Static-batched voxel groups (`>= 2` static opaque voxel nodes -> 1 draw call).
+            for (cast_shadow, indices) in &batched_voxel_groups {
+                group_geo_fp = fnv1a_step(group_geo_fp, 2);
+                group_geo_fp = fnv1a_step(group_geo_fp, u8::from(*cast_shadow));
+                let mut batch_index_count = 0u32;
+                for &v_idx in indices {
+                    let vnode = &plan.voxel_nodes[v_idx];
+                    group_geo_fp = fnv1a_u64(group_geo_fp, vnode.node_id.0);
+                    group_geo_fp = hash_mat4(group_geo_fp, &vnode.node_mat);
+                    group_geo_fp = fnv1a_u64(
+                        group_geo_fp,
+                        u64::from(u32::from_le_bytes(vnode.clay_tint))
+                            ^ (u64::from(vnode.structural_flags) << 32),
+                    );
+                    for &cc in &vnode.chunks {
+                        if let Some(cached) = self.cached_voxel_chunks.get(&(vnode.node_id, cc)) {
+                            group_geo_fp = fnv1a_u64(group_geo_fp, cached.fingerprint);
+                            batch_index_count = batch_index_count
+                                .saturating_add(cached.opaque_indices.len() as u32);
+                        }
+                    }
+                }
+                if batch_index_count > 0 {
+                    static_batch_count = static_batch_count.saturating_add(1);
+                    static_batched_mesh_count =
+                        static_batched_mesh_count.saturating_add(indices.len());
+                    sub_draws.push(ArenaSubDraw {
+                        index_start: running_index_start,
+                        index_count: batch_index_count,
+                        instance_start: identity_instance_start,
+                        instance_count: 1,
+                        double_sided: false,
+                        cast_shadow: *cast_shadow,
+                    });
+                    running_index_start = running_index_start.saturating_add(batch_index_count);
+                }
+            }
+
+            // 3. Unbatched palette low-poly meshes (local-space + GPU ModelMatrix / hardware instancing).
+            for &lp_idx in &unbatched_lp {
+                let lp = &plan.palette_meshes[lp_idx];
                 if let Some(cached) = self.cached_lowpoly_nodes.get(&lp.leader_node_id) {
+                    group_geo_fp = fnv1a_step(group_geo_fp, 3);
                     group_geo_fp = fnv1a_u64(group_geo_fp, lp.leader_node_id.0);
                     group_geo_fp = fnv1a_u64(group_geo_fp, cached.fingerprint);
                     group_geo_fp = fnv1a_u64(
@@ -2954,6 +3436,43 @@ impl ViewportRenderer {
                 }
             }
 
+            // 4. Static-batched palette low-poly meshes (`>= 2` static opaque meshes -> 1 draw call).
+            for &((double_sided, cast_shadow), ref indices) in &batched_lp_groups {
+                group_geo_fp = fnv1a_step(group_geo_fp, 4);
+                group_geo_fp = fnv1a_step(group_geo_fp, u8::from(double_sided));
+                group_geo_fp = fnv1a_step(group_geo_fp, u8::from(cast_shadow));
+                let mut batch_index_count = 0u32;
+                for &lp_idx in indices {
+                    let lp = &plan.palette_meshes[lp_idx];
+                    if let Some(cached) = self.cached_lowpoly_nodes.get(&lp.leader_node_id) {
+                        group_geo_fp = fnv1a_u64(group_geo_fp, lp.leader_node_id.0);
+                        group_geo_fp = fnv1a_u64(group_geo_fp, cached.fingerprint);
+                        group_geo_fp = hash_mat4(group_geo_fp, &lp.node_mat);
+                        group_geo_fp = fnv1a_u64(
+                            group_geo_fp,
+                            u64::from(u32::from_le_bytes(lp.clay_tint))
+                                ^ (u64::from(lp.structural_flags) << 32),
+                        );
+                        batch_index_count =
+                            batch_index_count.saturating_add(cached.palette_indices.len() as u32);
+                    }
+                }
+                if batch_index_count > 0 {
+                    static_batch_count = static_batch_count.saturating_add(1);
+                    static_batched_mesh_count =
+                        static_batched_mesh_count.saturating_add(indices.len());
+                    sub_draws.push(ArenaSubDraw {
+                        index_start: running_index_start,
+                        index_count: batch_index_count,
+                        instance_start: identity_instance_start,
+                        instance_count: 1,
+                        double_sided,
+                        cast_shadow,
+                    });
+                    running_index_start = running_index_start.saturating_add(batch_index_count);
+                }
+            }
+
             if sub_draws.is_empty() {
                 continue;
             }
@@ -2971,7 +3490,9 @@ impl ViewportRenderer {
                 self.scratch_structural_vertices.clear();
                 self.scratch_indices.clear();
 
-                for vnode in &plan.voxel_nodes {
+                // 1. Unbatched voxel nodes (local space).
+                for &v_idx in &unbatched_voxels {
+                    let vnode = &plan.voxel_nodes[v_idx];
                     let vert_start = self.scratch_vertices.len();
                     for &cc in &vnode.chunks {
                         if let Some(cached) = self.cached_voxel_chunks.get(&(vnode.node_id, cc)) {
@@ -3002,7 +3523,53 @@ impl ViewportRenderer {
                     );
                 }
 
-                for lp in &plan.palette_meshes {
+                // 2. Static-batched voxel groups (world-baked per member so outlines stay isolated).
+                for (_, indices) in &batched_voxel_groups {
+                    for &v_idx in indices {
+                        let vnode = &plan.voxel_nodes[v_idx];
+                        let vert_start = self.scratch_vertices.len();
+                        let flipped = vnode.node_mat.determinant() < 0.0;
+                        for &cc in &vnode.chunks {
+                            if let Some(cached) = self.cached_voxel_chunks.get(&(vnode.node_id, cc))
+                            {
+                                let base = self.scratch_vertices.len() as u32;
+                                self.scratch_vertices
+                                    .extend_from_slice(&cached.opaque_vertices);
+                                extend_baked_indices(
+                                    &mut self.scratch_indices,
+                                    &cached.opaque_indices,
+                                    base,
+                                    flipped,
+                                );
+                            }
+                        }
+                        let vert_end = self.scratch_vertices.len();
+                        if need_outline_normals && vert_end > vert_start {
+                            fill_smooth_outline_normals(
+                                &mut self.scratch_vertices[vert_start..vert_end],
+                            );
+                        }
+                        for v in &mut self.scratch_vertices[vert_start..vert_end] {
+                            *v = bake_studio_vertex_world(*v, &vnode.node_mat);
+                        }
+                        self.scratch_structural_vertices.extend(
+                            self.scratch_vertices[vert_start..vert_end]
+                                .iter()
+                                .copied()
+                                .map(|v| {
+                                    StructuralVertex::from_studio(
+                                        v,
+                                        vnode.clay_tint,
+                                        vnode.structural_flags,
+                                    )
+                                }),
+                        );
+                    }
+                }
+
+                // 3. Unbatched palette low-poly meshes (local space).
+                for &lp_idx in &unbatched_lp {
+                    let lp = &plan.palette_meshes[lp_idx];
                     if let Some(cached) = self.cached_lowpoly_nodes.get(&lp.leader_node_id) {
                         let base = self.scratch_vertices.len() as u32;
                         self.scratch_vertices
@@ -3014,6 +3581,34 @@ impl ViewportRenderer {
                         );
                         self.scratch_indices
                             .extend(cached.palette_indices.iter().map(|&idx| idx + base));
+                    }
+                }
+
+                // 4. Static-batched palette low-poly meshes (world-baked into contiguous spans).
+                for (_, indices) in &batched_lp_groups {
+                    for &lp_idx in indices {
+                        let lp = &plan.palette_meshes[lp_idx];
+                        if let Some(cached) = self.cached_lowpoly_nodes.get(&lp.leader_node_id) {
+                            let base = self.scratch_vertices.len() as u32;
+                            let flipped = lp.node_mat.determinant() < 0.0;
+                            for &v in &cached.palette_vertices {
+                                let baked = bake_studio_vertex_world(v, &lp.node_mat);
+                                self.scratch_vertices.push(baked);
+                                self.scratch_structural_vertices.push(
+                                    StructuralVertex::from_studio(
+                                        baked,
+                                        lp.clay_tint,
+                                        lp.structural_flags,
+                                    ),
+                                );
+                            }
+                            extend_baked_indices(
+                                &mut self.scratch_indices,
+                                &cached.palette_indices,
+                                base,
+                                flipped,
+                            );
+                        }
                     }
                 }
 
@@ -3035,6 +3630,8 @@ impl ViewportRenderer {
                 deferred_refs.insert(group_key);
             }
         }
+        self.static_batch_count = static_batch_count;
+        self.static_batched_mesh_count = static_batched_mesh_count;
         self.mesh_pass.retain_group_arenas(&live_arena_keys);
         self.mesh_pass.upload_transforms(
             device,
@@ -3374,8 +3971,9 @@ impl ViewportRenderer {
                 }
             }
 
-            // Pass 1.5: Real-Time SSAO (`C1c`) & shared 1x Depth Prepass for DoF (`C2c`).
-            // Automatically disabled in Draft mode, Structural Clay mode, and bypassed NPR/analysis modes.
+            // Pass 1.5: Real-Time SSAO (`C1c`) & shared 1x Depth+Normal Prepass for DoF (`C2c`) and Decals (`C2e`).
+            // Automatically disabled in Draft mode, Structural Clay mode, and bypassed NPR/analysis modes
+            // (depth+normal prepass still runs whenever active projected decals exist outside Structural Clay).
             let run_ssao = !draft_mode
                 && !structural_clay_only
                 && !post_process_bypassed
@@ -3388,6 +3986,16 @@ impl ViewportRenderer {
                 && scene.post_process.dof_enabled
                 && scene.post_process.dof_aperture.is_finite()
                 && scene.post_process.dof_aperture > 0.0;
+            let active_decals = if !structural_clay_only
+                && !scene.decals.is_empty()
+                && !matches!(
+                    composite_shading_mode,
+                    ViewportShadingMode::SilhouetteCheck | ViewportShadingMode::LuminanceValueCheck
+                ) {
+                tessel_core::select_active_scene_decals(scene)
+            } else {
+                Vec::new()
+            };
             if run_ssao {
                 self.ssao_pass.execute(
                     queue,
@@ -3397,7 +4005,7 @@ impl ViewportRenderer {
                     &self.mesh_pass,
                     culling.as_ref(),
                 );
-            } else if run_dof {
+            } else if run_dof || !active_decals.is_empty() {
                 self.ssao_pass.execute_depth_prepass_only(
                     queue,
                     encoder,
@@ -3459,6 +4067,38 @@ impl ViewportRenderer {
                         culling.as_ref(),
                     );
                 }
+            }
+
+            // Pass 2.2: Screen-Space Depth-Projected Decals (`C2e`, zero z-fighting).
+            if !active_decals.is_empty() {
+                let decal_light_dir = glam::Vec3::new(
+                    uniform.light_dir[0],
+                    uniform.light_dir[1],
+                    uniform.light_dir[2],
+                );
+                let mut decal_render_pass =
+                    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("tessel-3d-projected-decals-pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: hdr_target,
+                            resolve_target,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        occlusion_query_set: None,
+                        timestamp_writes: None,
+                    });
+                self.decal_pass.execute(
+                    queue,
+                    &mut decal_render_pass,
+                    camera_3d,
+                    decal_light_dir,
+                    scene,
+                    &active_decals,
+                );
             }
 
             // Pass 2.5: Glass Refraction & Back-to-Front Translucent Pass

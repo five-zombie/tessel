@@ -357,6 +357,53 @@ impl OverlayPass {
                         }
                     }
                 }
+                for (&decal_id, decal) in &scene.decals {
+                    if !tessel_core::is_decal_node_effectively_visible(scene, decal_id) {
+                        continue;
+                    }
+                    let world_mat = tessel_core::decal_node_world_matrix(scene, decal_id);
+                    let ext = Vec3::from_array(decal.box_extents).max(Vec3::splat(0.01));
+                    let is_selected = scene.selected_node == Some(decal_id);
+                    let col = if is_selected {
+                        [0.95, 0.72, 0.25, 0.95]
+                    } else if !decal.enabled {
+                        [0.45, 0.50, 0.58, 0.30]
+                    } else {
+                        [0.35, 0.85, 0.72, 0.55]
+                    };
+                    let corners = [
+                        world_mat.transform_point3(Vec3::new(-ext.x, -ext.y, -ext.z)),
+                        world_mat.transform_point3(Vec3::new(ext.x, -ext.y, -ext.z)),
+                        world_mat.transform_point3(Vec3::new(ext.x, ext.y, -ext.z)),
+                        world_mat.transform_point3(Vec3::new(-ext.x, ext.y, -ext.z)),
+                        world_mat.transform_point3(Vec3::new(-ext.x, -ext.y, ext.z)),
+                        world_mat.transform_point3(Vec3::new(ext.x, -ext.y, ext.z)),
+                        world_mat.transform_point3(Vec3::new(ext.x, ext.y, ext.z)),
+                        world_mat.transform_point3(Vec3::new(-ext.x, ext.y, ext.z)),
+                    ];
+                    if corners.iter().all(|c| c.is_finite()) {
+                        const EDGES: [(usize, usize); 12] = [
+                            (0, 1),
+                            (1, 2),
+                            (2, 3),
+                            (3, 0),
+                            (4, 5),
+                            (5, 6),
+                            (6, 7),
+                            (7, 4),
+                            (0, 4),
+                            (1, 5),
+                            (2, 6),
+                            (3, 7),
+                        ];
+                        for (a, b) in EDGES {
+                            push_line(&mut lines, corners[a], corners[b], col);
+                        }
+                        let front_center = world_mat.transform_point3(Vec3::new(0.0, 0.0, ext.z));
+                        let back_center = world_mat.transform_point3(Vec3::new(0.0, 0.0, -ext.z));
+                        push_line(&mut lines, front_center, back_center, col);
+                    }
+                }
                 if let Some(ghost) = placement_ghost {
                     let p = Vec3::from_array(ghost.position);
                     let he = Vec3::from_array(ghost.half_extents).max(Vec3::splat(0.05));

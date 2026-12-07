@@ -1,6 +1,7 @@
 pub mod bvh;
 pub mod character_physics;
 pub mod culling;
+mod decal;
 mod light;
 mod nano;
 pub mod spatial;
@@ -21,6 +22,11 @@ pub use culling::{
     compute_near_mid_shadow_bounds, evaluate_unified_culling, is_aabb_occluded_by_box,
     point_to_aabb_distance, CullReason, CullingCameraInput, CullingFrameResult, CullingStats,
     FrustumPlanes, GroupCullDecision, ViewRangeRing,
+};
+pub use decal::{
+    decal_node_world_matrix, is_decal_node_effectively_visible, quat_from_decal_normal,
+    select_active_scene_decals, ActiveSceneDecal, DecalBlendMode, DecalNode, DecalPreset,
+    MAX_ACTIVE_SCENE_DECALS, MAX_DECAL_TEXTURE_ID_LEN, MAX_SCENE_DECAL_NODES,
 };
 pub use light::{
     is_light_node_effectively_visible, light_direction_from_world_matrix, light_node_world_matrix,

@@ -37,6 +37,10 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             {
                 return Err(CoreError::OutOfBounds);
             }
+            if *kind == NodeKind::Decal && scene.decals.len() >= crate::scene::MAX_SCENE_DECAL_NODES
+            {
+                return Err(CoreError::OutOfBounds);
+            }
             let maybe_canvas = if *kind == NodeKind::PixelCanvas {
                 Some(PixelCanvas::new(32, 32)?)
             } else {
@@ -55,6 +59,8 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 scene
                     .scene_lights
                     .insert(id, crate::scene::SceneLight::default());
+            } else if *kind == NodeKind::Decal {
+                scene.decals.insert(id, crate::scene::DecalNode::default());
             }
             UndoDelta::RemoveNode {
                 id,
@@ -71,6 +77,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             let previous_mesh_instances = scene.mesh_instances.remove(id);
             let previous_material_override = scene.node_material_overrides.remove(id);
             let previous_light = scene.scene_lights.remove(id);
+            let previous_decal = scene.decals.remove(id);
             let mut previous_render_refs = Vec::new();
             for (group_path, entry) in scene.render_refs.iter_mut() {
                 let was_root = entry.root_node_id == Some(*id);
@@ -142,6 +149,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 previous_mesh_instances,
                 previous_material_override,
                 previous_light,
+                previous_decal,
                 previous_render_refs,
             }
         }
@@ -292,6 +300,11 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             {
                 return Err(CoreError::OutOfBounds);
             }
+            if source.kind == NodeKind::Decal
+                && scene.decals.len() >= crate::scene::MAX_SCENE_DECAL_NODES
+            {
+                return Err(CoreError::OutOfBounds);
+            }
             let next_name = match name {
                 Some(custom) => crate::scene::validate_node_name(custom)?,
                 None => {
@@ -324,6 +337,9 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             }
             if let Some(light) = scene.scene_lights.get(node_id).copied() {
                 scene.scene_lights.insert(id, light);
+            }
+            if let Some(decal) = scene.decals.get(node_id).cloned() {
+                scene.decals.insert(id, decal);
             }
             if let Some(rig) = scene.character_rig.as_mut() {
                 let inherited: Vec<BoneId> = rig
@@ -626,6 +642,53 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 previous,
             }
         }
+        Command::AddDecalNode {
+            name,
+            decal,
+            transform,
+            parent,
+        } => {
+            if scene.decals.len() >= crate::scene::MAX_SCENE_DECAL_NODES {
+                return Err(CoreError::OutOfBounds);
+            }
+            validate_transform_finite(transform)?;
+            let validated_decal = decal.clone().validated()?;
+            if let Some(pid) = *parent {
+                if !scene.nodes.contains_key(&pid) {
+                    return Err(CoreError::NodeNotFound(pid));
+                }
+                let _ = validate_parent_depth(scene, pid, None)?;
+            }
+            let mut sanitized_transform = *transform;
+            sanitized_transform.rotation =
+                crate::character::safe_quat_normalize(sanitized_transform.rotation);
+            let (id, previous_selection) = insert_validated_scene_node(
+                scene,
+                name,
+                NodeKind::Decal,
+                *parent,
+                sanitized_transform,
+            )?;
+            scene.decals.insert(id, validated_decal);
+            UndoDelta::RemoveNode {
+                id,
+                previous_selection,
+            }
+        }
+        Command::UpdateDecalNode { node_id, decal } => {
+            let validated_decal = decal.clone().validated()?;
+            let Some(existing) = scene.decals.get_mut(node_id) else {
+                if scene.nodes.contains_key(node_id) {
+                    return Err(CoreError::DecalNotFound(*node_id));
+                }
+                return Err(CoreError::NodeNotFound(*node_id));
+            };
+            let previous = std::mem::replace(existing, validated_decal);
+            UndoDelta::RestoreDecalNode {
+                node_id: *node_id,
+                previous,
+            }
+        }
         Command::SetNodeMaterialOverride {
             node_id,
             override_data,
@@ -776,6 +839,12 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     }
                     let _ = light.validated()?;
                 }
+                if let Some(decal) = &entry.decal {
+                    if entry.kind != NodeKind::Decal {
+                        return Err(CoreError::OutOfBounds);
+                    }
+                    let _ = decal.clone().validated()?;
+                }
                 if entry.kind == NodeKind::Light {
                     incoming_lights = incoming_lights.saturating_add(1);
                 }
@@ -877,6 +946,10 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 if entry.kind == NodeKind::Light {
                     let light = entry.scene_light.unwrap_or_default().validated()?;
                     scene.scene_lights.insert(new_id, light);
+                }
+                if entry.kind == NodeKind::Decal {
+                    let decal = entry.decal.clone().unwrap_or_default().validated()?;
+                    scene.decals.insert(new_id, decal);
                 }
             }
             scene.selected_node = root_id.or_else(|| inserted_ids.first().copied());
@@ -1054,6 +1127,12 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     }
                     let _ = light.validated()?;
                 }
+                if let Some(decal) = &entry.decal {
+                    if entry.kind != NodeKind::Decal {
+                        return Err(CoreError::OutOfBounds);
+                    }
+                    let _ = decal.clone().validated()?;
+                }
                 if entry.kind == NodeKind::Light {
                     incoming_lights = incoming_lights.saturating_add(1);
                 }
@@ -1160,6 +1239,10 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 if entry.kind == NodeKind::Light {
                     let light = entry.scene_light.unwrap_or_default().validated()?;
                     scene.scene_lights.insert(new_id, light);
+                }
+                if entry.kind == NodeKind::Decal {
+                    let decal = entry.decal.clone().unwrap_or_default().validated()?;
+                    scene.decals.insert(new_id, decal);
                 }
             }
 

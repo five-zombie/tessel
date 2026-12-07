@@ -1,6 +1,7 @@
 pub(crate) mod arena;
 pub mod background_pass;
 pub mod camera;
+pub mod decal_pass;
 pub mod error;
 pub mod grid_pass;
 pub mod image_encode;
@@ -13,6 +14,7 @@ pub mod reflection_pass;
 pub(crate) mod shaders;
 pub mod shadow_pass;
 pub mod ssao_pass;
+pub(crate) mod static_batch;
 pub mod vertex;
 pub mod viewport;
 

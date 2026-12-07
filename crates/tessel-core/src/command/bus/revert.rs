@@ -29,6 +29,7 @@ fn remove_node_data(scene: &mut SceneState, id: NodeId) {
     scene.mesh_instances.remove(&id);
     scene.node_material_overrides.remove(&id);
     scene.scene_lights.remove(&id);
+    scene.decals.remove(&id);
     for entry in scene.render_refs.values_mut() {
         let mut touched = false;
         if entry.root_node_id == Some(id) {
@@ -100,6 +101,7 @@ impl UndoDelta {
                 previous_mesh_instances,
                 previous_material_override,
                 previous_light,
+                previous_decal,
                 previous_render_refs,
             } => {
                 if let Some(canvas) = pixel_canvas {
@@ -127,6 +129,9 @@ impl UndoDelta {
                 }
                 if let Some(light) = previous_light {
                     scene.scene_lights.insert(restored_id, *light);
+                }
+                if let Some(decal) = previous_decal {
+                    scene.decals.insert(restored_id, decal.clone());
                 }
                 for (group_path, was_root, was_member) in previous_render_refs {
                     if let Some(entry) = scene.render_refs.get_mut(group_path) {
@@ -777,6 +782,12 @@ impl UndoDelta {
                     return Err(CoreError::LightNotFound(*node_id));
                 }
                 scene.scene_lights.insert(*node_id, *previous);
+            }
+            Self::RestoreDecalNode { node_id, previous } => {
+                if !scene.decals.contains_key(node_id) {
+                    return Err(CoreError::DecalNotFound(*node_id));
+                }
+                scene.decals.insert(*node_id, previous.clone());
             }
             Self::RestoreNodeMaterialOverride { node_id, previous } => match previous {
                 Some(ov) => {

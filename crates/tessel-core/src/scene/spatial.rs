@@ -219,6 +219,11 @@ fn subtree_world_bounds_under(
             }
             any.then_some((wmin, wmax))
         }
+        NodeKind::Decal => {
+            let decal = scene.decals.get(&id)?;
+            let (lmin, lmax) = decal.local_aabb();
+            transform_aabb_finite(world_mat, lmin, lmax)
+        }
         NodeKind::PixelCanvas | NodeKind::RigRoot | NodeKind::Light => None,
     }
 }
@@ -323,6 +328,18 @@ fn accumulate_support_point(
                     visited,
                     best,
                 );
+            }
+        }
+        NodeKind::Decal => {
+            if let Some(decal) = scene.decals.get(&id) {
+                let (lmin, lmax) = decal.local_aabb();
+                for dx in [lmin.x, lmax.x] {
+                    for dy in [lmin.y, lmax.y] {
+                        for dz in [lmin.z, lmax.z] {
+                            consider(world_mat.transform_point3(Vec3::new(dx, dy, dz)));
+                        }
+                    }
+                }
             }
         }
         NodeKind::PixelCanvas | NodeKind::RigRoot | NodeKind::Light => {}

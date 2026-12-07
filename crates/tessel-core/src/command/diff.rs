@@ -86,6 +86,9 @@ impl SceneDiffSnapshot {
             if let Some(light) = scene.scene_lights.get(&id) {
                 material_sig = compute_scene_light_sig(light);
             }
+            if let Some(decal) = scene.decals.get(&id) {
+                material_sig = compute_decal_sig(decal);
+            }
             let voxels = scene.voxel_volumes.get(&id).map_or(0, |v| v.voxel_count());
             let frames = scene.pixel_canvases.get(&id).map_or(0, |c| c.frames.len());
             nodes.insert(
@@ -115,6 +118,32 @@ impl SceneDiffSnapshot {
             nodes,
         }
     }
+}
+
+fn compute_decal_sig(decal: &crate::scene::DecalNode) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mix = |acc: &mut u64, v: u64| {
+        *acc ^= v;
+        *acc = acc.wrapping_mul(0x100000001b3);
+    };
+    mix(&mut h, decal.preset as u64);
+    mix(&mut h, decal.blend_mode as u64);
+    mix(&mut h, u64::from(decal.enabled));
+    mix(&mut h, u64::from(decal.seed));
+    for v in decal.box_extents {
+        mix(&mut h, u64::from(v.to_bits()));
+    }
+    for c in decal.color {
+        mix(&mut h, u64::from(c.to_bits()));
+    }
+    mix(&mut h, u64::from(decal.opacity.to_bits()));
+    mix(&mut h, u64::from(decal.normal_fade.to_bits()));
+    if let Some(tid) = &decal.texture_id {
+        for &b in tid.as_bytes() {
+            mix(&mut h, u64::from(b));
+        }
+    }
+    h
 }
 
 fn compute_scene_light_sig(light: &crate::scene::SceneLight) -> u64 {

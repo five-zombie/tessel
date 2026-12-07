@@ -88,6 +88,7 @@ pub fn extract_prefab_from_scene(
             collision_hull: scene.collision_hulls.get(nid).cloned(),
             mesh_instances: scene.mesh_instances.get(nid).cloned(),
             scene_light: scene.scene_lights.get(nid).copied(),
+            decal: scene.decals.get(nid).cloned(),
         });
     }
 
@@ -131,6 +132,7 @@ pub fn decode_prefab_json(bytes: &[u8]) -> Result<PrefabFile, IoError> {
     let mut ids = BTreeSet::new();
     let mut parents = BTreeMap::new();
     let mut light_count = 0usize;
+    let mut decal_count = 0usize;
     for node in &mut prefab.nodes {
         if !ids.insert(node.local_id) {
             return Err(IoError::InvalidFormat(format!(
@@ -149,8 +151,22 @@ pub fn decode_prefab_json(bytes: &[u8]) -> Result<PrefabFile, IoError> {
                 IoError::InvalidFormat(format!("invalid prefab scene_light {}: {e}", node.local_id))
             })?;
         }
+        if let Some(decal) = node.decal.as_mut() {
+            if node.kind != tessel_core::NodeKind::Decal {
+                return Err(IoError::InvalidFormat(format!(
+                    "prefab node {} carries decal payload on non-decal kind {:?}",
+                    node.local_id, node.kind
+                )));
+            }
+            *decal = decal.clone().validated().map_err(|e| {
+                IoError::InvalidFormat(format!("invalid prefab decal {}: {e}", node.local_id))
+            })?;
+        }
         if node.kind == tessel_core::NodeKind::Light {
             light_count = light_count.saturating_add(1);
+        }
+        if node.kind == tessel_core::NodeKind::Decal {
+            decal_count = decal_count.saturating_add(1);
         }
         parents.insert(node.local_id, node.parent_local_id);
     }
@@ -158,6 +174,12 @@ pub fn decode_prefab_json(bytes: &[u8]) -> Result<PrefabFile, IoError> {
         return Err(IoError::PayloadTooLarge(format!(
             "prefab light node count {light_count} exceeds limit {}",
             tessel_core::MAX_SCENE_LIGHT_NODES
+        )));
+    }
+    if decal_count > tessel_core::MAX_SCENE_DECAL_NODES {
+        return Err(IoError::PayloadTooLarge(format!(
+            "prefab decal node count {decal_count} exceeds limit {}",
+            tessel_core::MAX_SCENE_DECAL_NODES
         )));
     }
     for &lid in &ids {

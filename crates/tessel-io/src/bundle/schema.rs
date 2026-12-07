@@ -5,13 +5,13 @@ use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use tessel_core::{
     AnimationClip, AppMode, Bone, BoneConstraint, BoneGroup, BoneId, CameraBookmark, CharacterRig,
-    ClipLayer, CollisionHull, EnvironmentSettings, FaceId, GroupPath, GroupTypeFile, Keyframe,
-    LightingSettings, LookDevPreset, LowPolyMesh, NodeId, NodeMaterialOverride, NprLookParams,
-    Palette, PaletteIndex, ParentSwitchKey, PixelCanvas, PixelTool, PostProcessSettings,
-    ReferenceImagePlane, RenderRefEntry, RigSocket, SceneLight, SceneNode, SceneState,
-    SculptBrushKind, SculptFalloff, SkinBinding, StickGizmoSettings, StudioRenderConfig,
-    SumieSettings, Symmetry2D, Symmetry3D, Transform, ViewRendererState, ViewportShadingMode,
-    VoxelTool, VoxelVolume,
+    ClipLayer, CollisionHull, DecalNode, EnvironmentSettings, FaceId, GroupPath, GroupTypeFile,
+    Keyframe, LightingSettings, LookDevPreset, LowPolyMesh, NodeId, NodeMaterialOverride,
+    NprLookParams, Palette, PaletteIndex, ParentSwitchKey, PixelCanvas, PixelTool,
+    PostProcessSettings, ReferenceImagePlane, RenderRefEntry, RigSocket, SceneLight, SceneNode,
+    SceneState, SculptBrushKind, SculptFalloff, SkinBinding, StickGizmoSettings,
+    StudioRenderConfig, SumieSettings, Symmetry2D, Symmetry3D, Transform, ViewRendererState,
+    ViewportShadingMode, VoxelTool, VoxelVolume,
 };
 
 /// Scene-wide workspace settings persisted once in `meta` (`.tessel`) or `studio/config` (`.tesselstudio`).
@@ -225,6 +225,8 @@ pub struct BundleItemPayload {
     #[serde(default)]
     pub scene_light: Option<SceneLight>,
     #[serde(default)]
+    pub decal: Option<DecalNode>,
+    #[serde(default)]
     pub extras: Option<BTreeMap<String, String>>,
     #[serde(default)]
     pub collision_hull: Option<CollisionHull>,
@@ -243,6 +245,7 @@ impl BundleItemPayload {
             voxel_volume: scene.voxel_volumes.get(&node_id).cloned(),
             lowpoly_mesh: scene.lowpoly_meshes.get(&node_id).cloned(),
             scene_light: scene.scene_lights.get(&node_id).copied(),
+            decal: scene.decals.get(&node_id).cloned(),
             extras: scene.node_extras.get(&node_id).cloned(),
             collision_hull: scene.collision_hulls.get(&node_id).cloned(),
             mesh_instances: scene.mesh_instances.get(&node_id).cloned(),
@@ -264,6 +267,9 @@ impl BundleItemPayload {
         }
         if let Some(light) = self.scene_light {
             scene.scene_lights.insert(id, light);
+        }
+        if let Some(decal) = self.decal {
+            scene.decals.insert(id, decal);
         }
         if let Some(extras) = self.extras {
             scene.node_extras.insert(id, extras);

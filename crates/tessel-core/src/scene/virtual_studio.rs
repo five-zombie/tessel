@@ -206,6 +206,9 @@ pub fn extract_virtual_studio_group(
         if let Some(light) = main_scene.scene_lights.get(&nid) {
             isolated.scene_lights.insert(nid, *light);
         }
+        if let Some(decal) = main_scene.decals.get(&nid) {
+            isolated.decals.insert(nid, decal.clone());
+        }
         if let Some(extras) = main_scene.node_extras.get(&nid) {
             isolated.node_extras.insert(nid, extras.clone());
         }
@@ -441,6 +444,14 @@ pub fn merge_virtual_studio_into_main(
                 next.scene_lights.remove(&target_id);
             }
         }
+        match edited_scene.decals.get(&edited_id) {
+            Some(d) => {
+                next.decals.insert(target_id, d.clone());
+            }
+            None => {
+                next.decals.remove(&target_id);
+            }
+        }
         match edited_scene.node_extras.get(&edited_id) {
             Some(ex) => {
                 next.node_extras.insert(target_id, ex.clone());
@@ -522,6 +533,7 @@ fn remove_node_completely(scene: &mut SceneState, id: NodeId) {
     scene.voxel_volumes.remove(&id);
     scene.pixel_canvases.remove(&id);
     scene.scene_lights.remove(&id);
+    scene.decals.remove(&id);
     scene.node_extras.remove(&id);
     scene.collision_hulls.remove(&id);
     scene.mesh_instances.remove(&id);

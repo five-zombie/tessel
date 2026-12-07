@@ -1562,6 +1562,195 @@ pub(super) fn execute(
                 "lights": lights
             }))
         }
+        "scene_add_decal" => {
+            if scene.decals.len() >= tessel_core::MAX_SCENE_DECAL_NODES {
+                return Err(AiError::InvalidArguments(format!(
+                    "scene decal limit ({}) reached; delete an unused decal first",
+                    tessel_core::MAX_SCENE_DECAL_NODES
+                )));
+            }
+            let texture_id = match args.get("texture_id") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else if trimmed.chars().count() > tessel_core::MAX_DECAL_TEXTURE_ID_LEN
+                        || trimmed.chars().any(char::is_control)
+                    {
+                        return Err(AiError::InvalidArguments(
+                            "'texture_id' must be <= 256 printable characters".into(),
+                        ));
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                }
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'texture_id' must be a string".into(),
+                    ));
+                }
+            };
+            let preset = match args.get("preset") {
+                None | Some(Value::Null) => match texture_id.as_deref() {
+                    Some(tid) => tessel_core::DecalPreset::parse(tid)
+                        .unwrap_or(tessel_core::DecalPreset::Custom),
+                    None => tessel_core::DecalPreset::Crack,
+                },
+                Some(Value::String(s)) => tessel_core::DecalPreset::parse(s).map_err(|_| {
+                    AiError::InvalidArguments(
+                        "'preset' must be one of 'crack', 'moss', 'stain', or 'custom'".into(),
+                    )
+                })?,
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'preset' must be a string".into(),
+                    ));
+                }
+            };
+            let mut decal = tessel_core::DecalNode::default_for_preset(preset);
+            decal.texture_id = texture_id;
+            if let Some(ext) = parse_opt_vec3(args, "box_extents")? {
+                if ext.x <= 0.0 || ext.y <= 0.0 || ext.z <= 0.0 {
+                    return Err(AiError::InvalidArguments(
+                        "'box_extents' components must be positive finite meters".into(),
+                    ));
+                }
+                decal.box_extents = [
+                    ext.x.clamp(0.01, 100.0),
+                    ext.y.clamp(0.01, 100.0),
+                    ext.z.clamp(0.01, 100.0),
+                ];
+            }
+            let has_color = args.get("color").is_some_and(|v| !v.is_null());
+            let has_hex = args.get("hex").is_some_and(|v| !v.is_null());
+            if has_color && has_hex {
+                return Err(AiError::InvalidArguments(
+                    "specify either 'color' or 'hex', not both".into(),
+                ));
+            }
+            if let Some(rgb) = read_opt_rgb(args, "color", 0.0, 1.0)? {
+                decal.color = rgb;
+            } else if has_hex {
+                let hex_str = args.get("hex").and_then(Value::as_str).ok_or_else(|| {
+                    AiError::InvalidArguments("'hex' must be a string '#RRGGBB'".into())
+                })?;
+                decal.color = parse_hex_srgb_rgb(hex_str)?;
+            }
+            if let Some(op) = read_opt_bounded_f32(args, "opacity", 0.0, 1.0)? {
+                decal.opacity = op;
+            }
+            if let Some(bm_val) = args.get("blend_mode").filter(|v| !v.is_null()) {
+                let bm_str = bm_val.as_str().ok_or_else(|| {
+                    AiError::InvalidArguments("'blend_mode' must be a string".into())
+                })?;
+                decal.blend_mode = tessel_core::DecalBlendMode::parse(bm_str).map_err(|_| {
+                    AiError::InvalidArguments(
+                        "'blend_mode' must be one of 'alpha', 'multiply', or 'additive'".into(),
+                    )
+                })?;
+            }
+            if let Some(nf) = read_opt_bounded_f32(args, "normal_fade", 0.0, 0.99)? {
+                decal.normal_fade = nf;
+            }
+            if let Some(seed_val) = args.get("seed").filter(|v| !v.is_null()) {
+                let raw = seed_val.as_u64().ok_or_else(|| {
+                    AiError::InvalidArguments("'seed' must be a non-negative integer".into())
+                })?;
+                decal.seed = (raw.min(u64::from(u32::MAX))) as u32;
+            }
+            if let Some(enabled) = parse_opt_bool_opt(args, "enabled")? {
+                decal.enabled = enabled;
+            }
+
+            let name = match args.get("name") {
+                None | Some(Value::Null) => match preset {
+                    tessel_core::DecalPreset::Crack => "Crack Decal".to_string(),
+                    tessel_core::DecalPreset::Moss => "Moss Decal".to_string(),
+                    tessel_core::DecalPreset::Stain => "Stain Decal".to_string(),
+                    tessel_core::DecalPreset::Custom => "Decal".to_string(),
+                },
+                Some(Value::String(s)) => s.clone(),
+                Some(_) => {
+                    return Err(AiError::InvalidArguments("'name' must be a string".into()));
+                }
+            };
+            let parent =
+                resolve_optional_single_node_id(args, "parent_node_id", "parent_node_name", scene)?;
+            let parent_mat = parent
+                .map(|pid| scene.node_world_matrix(pid))
+                .unwrap_or(glam::Mat4::IDENTITY);
+            let translation = parse_opt_vec3(args, "position")?.unwrap_or(glam::Vec3::ZERO);
+            let has_rot = args.get("rotation_deg").is_some_and(|v| !v.is_null());
+            let has_normal = args.get("normal").is_some_and(|v| !v.is_null());
+            if has_rot && has_normal {
+                return Err(AiError::InvalidArguments(
+                    "specify at most one of 'rotation_deg' or 'normal'".into(),
+                ));
+            }
+            let rotation = if has_rot {
+                parse_rotation_deg(args)?
+            } else if has_normal {
+                let world_n = parse_opt_vec3(args, "normal")?.ok_or_else(|| {
+                    AiError::InvalidArguments("'normal' must be [nx, ny, nz]".into())
+                })?;
+                if world_n.length_squared() <= 1e-8 {
+                    return Err(AiError::InvalidArguments(
+                        "'normal' must be a non-zero finite vector".into(),
+                    ));
+                }
+                let parent_rot = tessel_core::safe_matrix_rotation(parent_mat);
+                let local_n = parent_rot.inverse() * world_n;
+                tessel_core::quat_from_decal_normal(local_n).map_err(|_| {
+                    AiError::InvalidArguments("'normal' must be a non-zero finite vector".into())
+                })?
+            } else {
+                glam::Quat::IDENTITY
+            };
+            let transform = tessel_core::Transform {
+                translation,
+                rotation,
+                scale: glam::Vec3::ONE,
+            };
+
+            history.execute(
+                scene,
+                Command::AddDecalNode {
+                    name,
+                    decal,
+                    transform,
+                    parent,
+                },
+            )?;
+            let id = scene.selected_node.ok_or_else(|| {
+                AiError::InvalidArguments("decal creation produced no node".into())
+            })?;
+            let stored = scene.decals.get(&id).cloned().unwrap_or_default();
+            let active_count = tessel_core::select_active_scene_decals(scene).len();
+            let node = scene.nodes.get(&id);
+            let (rx, ry, rz) = node
+                .map(|n| n.transform.rotation.to_euler(glam::EulerRot::XYZ))
+                .unwrap_or((0.0, 0.0, 0.0));
+            Ok(json!({
+                "ok": true,
+                "node_id": id.0,
+                "name": node.map_or("", |n| n.name.as_str()),
+                "preset": stored.preset.as_str(),
+                "texture_id": stored.texture_id,
+                "box_extents": stored.box_extents,
+                "color": stored.color,
+                "opacity": stored.opacity,
+                "blend_mode": stored.blend_mode.as_str(),
+                "normal_fade": stored.normal_fade,
+                "seed": stored.seed,
+                "enabled": stored.enabled,
+                "position": node.map_or([0.0, 0.0, 0.0], |n| n.transform.translation.to_array()),
+                "rotation_deg": [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()],
+                "parent": node.and_then(|n| n.parent.map(|p| p.0)),
+                "active_decal_count": active_count,
+                "max_active_decals": tessel_core::MAX_ACTIVE_SCENE_DECALS
+            }))
+        }
         "scene_set_environment" => {
             let reset = parse_opt_bool_opt(args, "reset")?.unwrap_or(false);
             let mut env = if reset {

@@ -26,6 +26,9 @@ pub enum CoreError {
     #[error("scene light not found for node {0:?}")]
     LightNotFound(NodeId),
 
+    #[error("projected decal not found for node {0:?}")]
+    DecalNotFound(NodeId),
+
     #[error("character rig is not initialized")]
     CharacterRigNotFound,
 

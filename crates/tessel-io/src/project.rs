@@ -222,6 +222,51 @@ pub(crate) fn validate_loaded_scene(scene: &mut SceneState) -> Result<(), IoErro
             .insert(nid, tessel_core::SceneLight::default());
     }
 
+    if scene.decals.len() > tessel_core::MAX_SCENE_DECAL_NODES {
+        return Err(IoError::PayloadTooLarge(format!(
+            "scene decal count {} exceeds limit {}",
+            scene.decals.len(),
+            tessel_core::MAX_SCENE_DECAL_NODES
+        )));
+    }
+    for (&nid, decal) in &mut scene.decals {
+        let Some(node) = scene.nodes.get(&nid) else {
+            return Err(IoError::InvalidFormat(format!(
+                "orphan decal entry references missing node {}",
+                nid.0
+            )));
+        };
+        if node.kind != tessel_core::NodeKind::Decal {
+            return Err(IoError::InvalidFormat(format!(
+                "decal entry {} attached to non-decal node kind {:?}",
+                nid.0, node.kind
+            )));
+        }
+        *decal = decal
+            .clone()
+            .validated()
+            .map_err(|e| IoError::InvalidFormat(format!("invalid decal {}: {e}", nid.0)))?;
+    }
+    let missing_decal_nodes: Vec<tessel_core::NodeId> = scene
+        .nodes
+        .iter()
+        .filter_map(|(&nid, n)| {
+            (n.kind == tessel_core::NodeKind::Decal && !scene.decals.contains_key(&nid))
+                .then_some(nid)
+        })
+        .collect();
+    if scene.decals.len().saturating_add(missing_decal_nodes.len())
+        > tessel_core::MAX_SCENE_DECAL_NODES
+    {
+        return Err(IoError::PayloadTooLarge(format!(
+            "scene decal count exceeds limit {}",
+            tessel_core::MAX_SCENE_DECAL_NODES
+        )));
+    }
+    for nid in missing_decal_nodes {
+        scene.decals.insert(nid, tessel_core::DecalNode::default());
+    }
+
     if let Some(rig) = scene.character_rig.as_mut() {
         rig.validate_and_sanitize()
             .map_err(|e| IoError::InvalidFormat(format!("invalid character rig: {e}")))?;

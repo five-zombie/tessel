@@ -402,6 +402,14 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
                             obj["enabled"] = json!(light.enabled);
                         }
                     }
+                    tessel_core::NodeKind::Decal => {
+                        if let Some(decal) = scene.decals.get(&n.id) {
+                            obj["preset"] = json!(decal.preset.as_str());
+                            obj["opacity"] = json!(decal.opacity);
+                            obj["blend_mode"] = json!(decal.blend_mode.as_str());
+                            obj["enabled"] = json!(decal.enabled);
+                        }
+                    }
                     _ => {}
                 }
                 return obj;
@@ -450,6 +458,23 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
                             "inner_cone_deg": light.inner_cone_deg,
                             "outer_cone_deg": light.outer_cone_deg,
                             "enabled": light.enabled
+                        })
+                    } else {
+                        json!({})
+                    }
+                }
+                tessel_core::NodeKind::Decal => {
+                    if let Some(decal) = scene.decals.get(&n.id) {
+                        json!({
+                            "preset": decal.preset.as_str(),
+                            "texture_id": decal.texture_id,
+                            "box_extents": decal.box_extents,
+                            "color": decal.color,
+                            "opacity": decal.opacity,
+                            "blend_mode": decal.blend_mode.as_str(),
+                            "normal_fade": decal.normal_fade,
+                            "seed": decal.seed,
+                            "enabled": decal.enabled
                         })
                     } else {
                         json!({})

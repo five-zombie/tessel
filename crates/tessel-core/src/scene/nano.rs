@@ -37,6 +37,7 @@ pub enum NodeKind {
     LowPolyMesh,
     RigRoot,
     Light,
+    Decal,
 }
 
 /// Nano-Unit: Right-Handed Y-Up local transform.

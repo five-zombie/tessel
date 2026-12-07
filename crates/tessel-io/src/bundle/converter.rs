@@ -273,7 +273,7 @@ fn partition_mixed_scene_into_studio_groups(
             NodeKind::PixelCanvas => Some(MediumBucket::Pixel),
             NodeKind::VoxelVolume => Some(MediumBucket::Voxel),
             NodeKind::LowPolyMesh => Some(MediumBucket::Poly),
-            NodeKind::RigRoot | NodeKind::Light => Some(rig_or_light_bucket),
+            NodeKind::RigRoot | NodeKind::Light | NodeKind::Decal => Some(rig_or_light_bucket),
             NodeKind::Group => None,
         };
         if let Some(b) = bucket {

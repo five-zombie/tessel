@@ -191,7 +191,7 @@ fn enrich_workspace_id_schemas(tools: &mut [Value]) {
 
 /// Single source of truth for tool schemas shared by both Direct AI and MCP `tools/list`.
 pub fn tool_definitions() -> Vec<Value> {
-    let mut tools = Vec::with_capacity(216);
+    let mut tools = Vec::with_capacity(217);
     tools.extend(scene::scene_tools());
     tools.extend(voxel::voxel_tools());
     tools.extend(pixel::pixel_tools());
@@ -231,9 +231,9 @@ mod tests {
     use crate::translator::execute_tool_call;
 
     #[test]
-    fn tool_definitions_has_216_unique_tools() {
+    fn tool_definitions_has_217_unique_tools() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 216);
+        assert_eq!(defs.len(), 217);
         let names: HashSet<&str> = defs
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
@@ -3219,5 +3219,93 @@ mod tests {
         let legacy_ov: tessel_core::NodeMaterialOverride =
             serde_json::from_str(r#"{"color_tint":[1.0,1.0,1.0]}"#).unwrap();
         assert!(legacy_ov.is_identity());
+    }
+
+    #[test]
+    fn c2e_scene_add_decal_presets_normal_alignment_validation_and_undo() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        let export_dir = std::env::temp_dir().join("tessel_c2e_decal_test");
+
+        let crack_res = execute_tool_call(
+            "scene_add_decal",
+            &json!({
+                "name": "WallCrack_01",
+                "preset": "crack",
+                "position": [0.0, 1.5, 0.5],
+                "normal": [0.0, 0.0, 1.0],
+                "box_extents": [0.8, 0.6, 0.25],
+                "opacity": 0.9,
+                "blend_mode": "alpha",
+                "seed": 7
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("scene_add_decal crack");
+        assert_eq!(crack_res["ok"], json!(true));
+        assert_eq!(crack_res["preset"], json!("crack"));
+        assert_eq!(crack_res["blend_mode"], json!("alpha"));
+        assert_eq!(crack_res["active_decal_count"], json!(1));
+        let crack_id = tessel_core::NodeId(crack_res["node_id"].as_u64().unwrap());
+        assert_eq!(scene.nodes[&crack_id].kind, tessel_core::NodeKind::Decal);
+        assert_eq!(scene.decals[&crack_id].seed, 7);
+
+        let stain_res = execute_tool_call(
+            "scene_add_decal",
+            &json!({
+                "texture_id": "stain",
+                "position": [1.0, 0.2, 0.0],
+                "normal": [0.0, 1.0, 0.0],
+                "hex": "#3B3126"
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("scene_add_decal stain via texture_id");
+        assert_eq!(stain_res["preset"], json!("stain"));
+        assert_eq!(stain_res["blend_mode"], json!("multiply"));
+        assert_eq!(stain_res["active_decal_count"], json!(2));
+
+        // Inspect must surface decal details cleanly.
+        let inspected = execute_tool_call(
+            "scene_inspect",
+            &json!({ "name_glob": "WallCrack_01", "include_palette": false }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("scene_inspect decal");
+        assert_eq!(inspected["scene"]["nodes"][0]["kind"], json!("Decal"));
+        assert_eq!(
+            inspected["scene"]["nodes"][0]["stats"]["preset"],
+            json!("crack")
+        );
+
+        // Invalid args must fail cleanly.
+        assert!(execute_tool_call(
+            "scene_add_decal",
+            &json!({ "preset": "invalid_preset" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+        assert!(execute_tool_call(
+            "scene_add_decal",
+            &json!({ "rotation_deg": [0, 0, 0], "normal": [0, 1, 0] }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+
+        // Undo/Redo roundtrip.
+        history.undo(&mut scene).unwrap();
+        assert_eq!(scene.decals.len(), 1);
+        history.redo(&mut scene).unwrap();
+        assert_eq!(scene.decals.len(), 2);
     }
 }

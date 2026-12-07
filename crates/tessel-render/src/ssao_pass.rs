@@ -612,9 +612,14 @@ impl SsaoPass {
         &self.targets.blur_v_view
     }
 
-    /// Returns the single-sample `Depth32Float` prepass depth texture view shared by SSAO and DoF (`C1c`, `C2c`).
+    /// Returns the single-sample `Depth32Float` prepass depth texture view shared by SSAO, DoF, and Decals (`C1c`, `C2c`, `C2e`).
     pub fn depth_view(&self) -> &wgpu::TextureView {
         &self.targets.depth_view
+    }
+
+    /// Returns the single-sample `Rgba16Float` view-space normal prepass texture view shared by SSAO and Decals (`C1c`, `C2e`).
+    pub fn normal_view(&self) -> &wgpu::TextureView {
+        &self.targets.normal_view
     }
 
     /// Number of times the SSAO pipeline actually executed (0 when disabled or bypassed in Draft mode).

@@ -137,7 +137,8 @@ pub fn estimate_scene_state_bytes(scene: &SceneState) -> usize {
     let mut bytes = size_of::<SceneState>()
         .saturating_add(scene.nodes.len().saturating_mul(96))
         .saturating_add(scene.render_refs.len().saturating_mul(192))
-        .saturating_add(scene.scene_lights.len().saturating_mul(64));
+        .saturating_add(scene.scene_lights.len().saturating_mul(64))
+        .saturating_add(scene.decals.len().saturating_mul(96));
     for mesh in scene.lowpoly_meshes.values() {
         bytes = bytes.saturating_add(estimate_mesh_bytes(mesh));
     }

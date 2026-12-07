@@ -332,6 +332,9 @@ fn extract_group_export_scene(
         if let Some(light) = scene.scene_lights.get(&nid) {
             sub.scene_lights.insert(nid, *light);
         }
+        if let Some(decal) = scene.decals.get(&nid) {
+            sub.decals.insert(nid, decal.clone());
+        }
         if let Some(ext) = scene.node_extras.get(&nid) {
             sub.node_extras.insert(nid, ext.clone());
         }

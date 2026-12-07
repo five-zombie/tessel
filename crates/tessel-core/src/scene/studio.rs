@@ -100,11 +100,19 @@ impl GroupTypeFile {
             Self::Pixel => matches!(kind, NodeKind::Group | NodeKind::PixelCanvas),
             Self::Voxel => matches!(
                 kind,
-                NodeKind::Group | NodeKind::VoxelVolume | NodeKind::RigRoot | NodeKind::Light
+                NodeKind::Group
+                    | NodeKind::VoxelVolume
+                    | NodeKind::RigRoot
+                    | NodeKind::Light
+                    | NodeKind::Decal
             ),
             Self::LowPoly | Self::LowMidPoly | Self::MidPoly | Self::MidHighPoly => matches!(
                 kind,
-                NodeKind::Group | NodeKind::LowPolyMesh | NodeKind::RigRoot | NodeKind::Light
+                NodeKind::Group
+                    | NodeKind::LowPolyMesh
+                    | NodeKind::RigRoot
+                    | NodeKind::Light
+                    | NodeKind::Decal
             ),
         }
     }

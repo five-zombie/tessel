@@ -320,6 +320,7 @@ fn extract_scene_nodes_topological(src: &SceneState) -> Vec<PrefabSubtreeNode> {
             collision_hull: src.collision_hulls.get(&nid).cloned(),
             mesh_instances: src.mesh_instances.get(&nid).cloned(),
             scene_light: src.scene_lights.get(&nid).copied(),
+            decal: src.decals.get(&nid).cloned(),
         });
     }
     out
@@ -363,6 +364,7 @@ fn ensure_single_group_anchor_for_studio(nodes: &mut Vec<PrefabSubtreeNode>, gro
             collision_hull: None,
             mesh_instances: None,
             scene_light: None,
+            decal: None,
         },
     );
 }
@@ -617,6 +619,7 @@ pub fn prepare_module_import(
                     collision_hull: None,
                     mesh_instances: None,
                     scene_light: None,
+                    decal: None,
                 });
             }
             (ImportedSourceKind::Glb, part_nodes, module.rig)
@@ -662,6 +665,7 @@ pub fn prepare_module_import(
                     collision_hull: None,
                     mesh_instances: None,
                     scene_light: None,
+                    decal: None,
                 });
             }
             (ImportedSourceKind::Obj, part_nodes, None)

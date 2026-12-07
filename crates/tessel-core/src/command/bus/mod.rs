@@ -758,6 +758,18 @@ pub enum Command {
         node_id: NodeId,
         light: crate::scene::SceneLight,
     },
+    /// Adds a projected decal volume (`Crack`, `Moss`, `Stain`, or `Custom`) to the scene graph (`C2e`).
+    AddDecalNode {
+        name: String,
+        decal: crate::scene::DecalNode,
+        transform: Transform,
+        parent: Option<NodeId>,
+    },
+    /// Updates decal parameters of an existing `NodeKind::Decal` node (`C2e`).
+    UpdateDecalNode {
+        node_id: NodeId,
+        decal: crate::scene::DecalNode,
+    },
     /// Paints a directional/vertical vertex-color gradient across a `LowPolyMesh` (`C3b`).
     PaintMeshGradient {
         node_id: NodeId,
@@ -842,6 +854,7 @@ pub enum UndoDelta {
         previous_mesh_instances: Option<Vec<Transform>>,
         previous_material_override: Option<crate::scene::NodeMaterialOverride>,
         previous_light: Option<crate::scene::SceneLight>,
+        previous_decal: Option<crate::scene::DecalNode>,
         previous_render_refs: Vec<(crate::scene::GroupPath, bool, bool)>,
     },
     RestoreSelection(Option<NodeId>),
@@ -1093,6 +1106,10 @@ pub enum UndoDelta {
         node_id: NodeId,
         previous: crate::scene::SceneLight,
     },
+    RestoreDecalNode {
+        node_id: NodeId,
+        previous: crate::scene::DecalNode,
+    },
     RestoreNodeMaterialOverride {
         node_id: NodeId,
         previous: Option<crate::scene::NodeMaterialOverride>,
@@ -1203,6 +1220,8 @@ impl Command {
             | Self::SetLightingSettings(..)
             | Self::AddLightNode { .. }
             | Self::UpdateLightNode { .. }
+            | Self::AddDecalNode { .. }
+            | Self::UpdateDecalNode { .. }
             | Self::SetNodeMaterialOverride { .. }
             | Self::RemapPaletteIndex { .. }
             | Self::PruneUnusedPalette
@@ -1430,6 +1449,7 @@ pub(super) fn bump_generation_counters_for_delta(delta: &UndoDelta, scene: &mut 
             scene.bump_geometry_gen();
         }
         UndoDelta::RestoreLightNode { .. }
+        | UndoDelta::RestoreDecalNode { .. }
         | UndoDelta::RestoreNodeVisibility { .. }
         | UndoDelta::RestoreAnimationPlayback { .. } => {
             scene.bump_lighting_gen();

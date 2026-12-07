@@ -478,6 +478,31 @@ pub(super) fn scene_tools() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "scene_add_decal",
+            "description": "Add a screen-space depth-projected Decal node ('crack', 'moss', 'stain', or 'custom') to project surface weathering details onto underlying meshes/voxels with zero z-fighting (undoable; up to 256 decal nodes, 64 active per frame).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Display name for the decal node (defaults to 'Crack Decal', 'Moss Decal', 'Stain Decal', or 'Decal')" },
+                    "preset": { "type": "string", "enum": ["crack", "moss", "stain", "custom"], "description": "Built-in procedural weathering preset (default 'crack')" },
+                    "texture_id": { "type": "string", "description": "Optional texture ID or preset name ('crack', 'moss', 'stain', or custom asset identifier)" },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Local position [x, y, z] in meters (default [0, 0, 0])" },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Local Euler XYZ rotation in degrees (projects along local -Z)" },
+                    "normal": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "World-space outward surface normal [nx, ny, nz] (e.g. from scene_raycast) to align the decal flush onto a surface (alternative to rotation_deg)" },
+                    "box_extents": { "type": "array", "items": { "type": "number", "minimum": 0.01, "maximum": 100.0 }, "minItems": 3, "maxItems": 3, "description": "Projection box half-extents [hx, hy, hz] in meters (default preset-tuned, e.g. [0.5, 0.5, 0.25])" },
+                    "color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3, "description": "Optional sRGB tint color [r, g, b] in 0.0..=1.0" },
+                    "hex": { "type": "string", "description": "Optional '#RRGGBB' sRGB hex color alternative to 'color'" },
+                    "opacity": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Decal opacity multiplier (0.0..=1.0, default 0.85)" },
+                    "blend_mode": { "type": "string", "enum": ["alpha", "multiply", "additive"], "description": "Screen-space compositing blend mode (default 'alpha', or 'multiply' for 'stain')" },
+                    "normal_fade": { "type": "number", "minimum": 0.0, "maximum": 0.99, "description": "Grazing-angle normal fade cutoff preventing edge stretching (0.0..=0.99, default 0.25)" },
+                    "seed": { "type": "integer", "minimum": 0, "description": "Deterministic procedural variation seed (default 0)" },
+                    "enabled": { "type": "boolean", "description": "Whether this decal renders (default true)" },
+                    "parent_node_id": { "type": ["integer", "null"], "minimum": 1 },
+                    "parent_node_name": { "type": "string", "description": "Optional parent node name or unique glob pattern alternative to parent_node_id" }
+                }
+            }
+        }),
+        json!({
             "name": "scene_set_environment",
             "description": "Configure viewport background mode/colors (or preset dark_studio/slate/neutral_gray/washi_paper), procedural sky preset/horizon/zenith/sun glow, Sky/HDRI IBL & Cubemap Reflection Probe, Real-Time Planar Reflections, Hemisphere sky-ground bounce light, and studio ground/directional shadow settings (undoable).",
             "inputSchema": {

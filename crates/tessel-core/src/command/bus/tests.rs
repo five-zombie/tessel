@@ -1058,7 +1058,7 @@ fn pixel_canvas_4k_bounds_and_resize_undo_redo() {
     use crate::HistoryStack;
 
     let mut scene = SceneState::new();
-    let mut history = HistoryStack::new();
+    let mut history = crate::HistoryStack::new();
 
     // Exceeding 4096 or 0 must fail cleanly.
     assert_eq!(
@@ -1310,7 +1310,7 @@ fn audit_command_bus_regressions_clips_bones_rollback_and_pixel_layer() {
     use crate::HistoryStack;
 
     let mut scene = SceneState::new();
-    let mut history = HistoryStack::new();
+    let mut history = crate::HistoryStack::new();
 
     // 1. RemoveAnimationClip on last clip stops playing & clears overrides
     history.execute(&mut scene, Command::ApplyBipedRig).unwrap();
@@ -1496,7 +1496,7 @@ fn audit_regressions_dirty_tracker_uid_tiles_depth_join_cap_and_mesh_version() {
     use crate::HistoryStack;
 
     let mut scene = SceneState::new();
-    let mut history = HistoryStack::new();
+    let mut history = crate::HistoryStack::new();
 
     // F1: Cloning a PixelCanvas produces a fresh dirty_tracker_uid so ReplaceSceneState invalidates GPU caches.
     history
@@ -2011,7 +2011,7 @@ fn b4_environment_background_modes_and_sky_presets_undo_redo() {
     use crate::{EnvironmentSettings, HistoryStack, SkyPreset, ViewportBackgroundMode};
 
     let mut scene = SceneState::new();
-    let mut history = HistoryStack::new();
+    let mut history = crate::HistoryStack::new();
     let initial = EnvironmentSettings::dark_studio();
     assert_eq!(scene.environment, initial);
 
@@ -2124,7 +2124,7 @@ fn c1a_ibl_and_hemisphere_environment_undo_redo() {
     use crate::{EnvironmentSettings, HistoryStack};
 
     let mut scene = SceneState::new();
-    let mut history = HistoryStack::new();
+    let mut history = crate::HistoryStack::new();
     let initial = EnvironmentSettings::dark_studio();
 
     for bad in [
@@ -2476,4 +2476,111 @@ fn c2d_environment_reflection_probe_and_planar_validation_and_undo() {
     assert_eq!(scene.environment, crate::EnvironmentSettings::default());
     history.redo(&mut scene).unwrap();
     assert!(scene.environment.planar_reflection_enabled);
+}
+
+#[test]
+fn c2e_add_update_duplicate_delete_decal_node_undo_redo_and_cap() {
+    let mut scene = SceneState::new();
+    let mut history = crate::HistoryStack::new();
+    assert!(scene.decals.is_empty());
+
+    let crack = crate::DecalNode {
+        box_extents: [0.8, 0.6, 0.25],
+        preset: crate::DecalPreset::Crack,
+        texture_id: Some("wall_crack_01".into()),
+        color: [0.1, 0.09, 0.08],
+        opacity: 0.9,
+        blend_mode: crate::DecalBlendMode::Alpha,
+        normal_fade: 0.2,
+        seed: 13,
+        enabled: true,
+    };
+    let g_before = scene.render_settings_gen();
+    history
+        .execute(
+            &mut scene,
+            Command::AddDecalNode {
+                name: "WallCrack".into(),
+                decal: crack.clone(),
+                transform: Transform {
+                    translation: glam::Vec3::new(0.0, 1.5, 0.5),
+                    rotation: crate::quat_from_decal_normal(glam::Vec3::Z).unwrap(),
+                    scale: glam::Vec3::ONE,
+                },
+                parent: None,
+            },
+        )
+        .unwrap();
+    assert!(scene.render_settings_gen() > g_before);
+    let decal_id = scene.selected_node.unwrap();
+    assert_eq!(scene.nodes[&decal_id].kind, NodeKind::Decal);
+    assert_eq!(scene.decals[&decal_id], crack);
+    assert!(scene.has_authored_content());
+    let (bmin, bmax) = scene
+        .node_world_bounds(decal_id)
+        .expect("decal must report world bounds");
+    assert!((bmin.x - (-0.8)).abs() < 1e-4 && (bmax.x - 0.8).abs() < 1e-4);
+
+    // UpdateDecalNode + Undo/Redo roundtrip.
+    let moss = crate::DecalNode::default_for_preset(crate::DecalPreset::Moss);
+    history
+        .execute(
+            &mut scene,
+            Command::UpdateDecalNode {
+                node_id: decal_id,
+                decal: moss.clone(),
+            },
+        )
+        .unwrap();
+    assert_eq!(scene.decals[&decal_id], moss);
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.decals[&decal_id], crack);
+    history.redo(&mut scene).unwrap();
+    assert_eq!(scene.decals[&decal_id], moss);
+
+    // DuplicateNode preserves decal payload.
+    history
+        .execute(
+            &mut scene,
+            Command::DuplicateNode {
+                node_id: decal_id,
+                name: Some("MossCopy".into()),
+            },
+        )
+        .unwrap();
+    let copy_id = scene.selected_node.unwrap();
+    assert_eq!(scene.nodes[&copy_id].kind, NodeKind::Decal);
+    assert_eq!(scene.decals[&copy_id], moss);
+
+    // DeleteNode + Undo restores decal payload cleanly.
+    history
+        .execute(&mut scene, Command::DeleteNode(decal_id))
+        .unwrap();
+    assert!(!scene.decals.contains_key(&decal_id));
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.decals[&decal_id], moss);
+
+    // Enforce MAX_SCENE_DECAL_NODES cap cleanly.
+    while scene.decals.len() < crate::MAX_SCENE_DECAL_NODES {
+        let idx = scene.decals.len() + 1;
+        Command::AddDecalNode {
+            name: format!("Decal_{idx}"),
+            decal: crate::DecalNode::default(),
+            transform: Transform::default(),
+            parent: None,
+        }
+        .apply(&mut scene)
+        .unwrap();
+    }
+    assert_eq!(scene.decals.len(), crate::MAX_SCENE_DECAL_NODES);
+    assert_eq!(
+        Command::AddDecalNode {
+            name: "OverflowDecal".into(),
+            decal: crate::DecalNode::default(),
+            transform: Transform::default(),
+            parent: None,
+        }
+        .apply(&mut scene),
+        Err(CoreError::OutOfBounds)
+    );
 }

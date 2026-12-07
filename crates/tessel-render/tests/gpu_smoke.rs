@@ -4519,3 +4519,442 @@ fn smoke_c2d_mipmaps_anisotropy_cubemap_and_planar_reflections() {
         "unexpected wgpu validation error on C2d mipmap/anisotropy/cubemap/planar reflection smoke test: {validation_err:?}"
     );
 }
+
+#[test]
+fn smoke_c2e_projected_decals_crack_moss_stain_zero_zfighting_and_msaa_parity() {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 96, 64);
+    let mut scene = SceneState::new();
+    let mut history = tessel_core::HistoryStack::new();
+    history
+        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::LowPoly))
+        .unwrap();
+    scene.environment.show_grid = false;
+    scene.environment.show_ground_shadow = false;
+    scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Solid;
+    scene.environment.background_color = [0.05, 0.08, 0.14];
+
+    // Bright pale stone wall centered at origin facing +Z so projected weathering is clearly measurable.
+    let wall_mat = PaletteIndex::new(5).unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetPaletteEntry {
+                index: wall_mat,
+                entry: tessel_core::PaletteEntry::matte(
+                    "PaleStone",
+                    tessel_core::Rgba8::rgb(220, 216, 206),
+                ),
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::CreatePrimitiveMesh {
+                name: "StoneWall".into(),
+                kind: tessel_core::PrimitiveKind::Cube,
+                size: 1.0,
+                material: wall_mat,
+            },
+        )
+        .unwrap();
+    let wall_id = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetNodeTransform {
+                node_id: wall_id,
+                transform: Transform {
+                    translation: Vec3::new(0.0, 0.0, -0.5),
+                    rotation: glam::Quat::IDENTITY,
+                    scale: Vec3::new(6.0, 1.4, 1.0),
+                },
+            },
+        )
+        .unwrap();
+
+    let mut cam = OrbitCamera::new();
+    cam.target = Vec3::new(0.0, 1.1, 0.0);
+    cam.yaw = 0.0;
+    cam.pitch = 0.0;
+    cam.distance = 5.5;
+    let cam_2d = PixelCamera2D::new();
+
+    let render_capture = |vp: &mut ViewportRenderer, sc: &SceneState| -> Vec<u8> {
+        vp.sync_scene(&device, &queue, sc, None, None);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("tessel-smoke-c2e-decals"),
+        });
+        vp.render(&queue, &mut enc, sc, &cam, &cam_2d, 1.0, true);
+        queue.submit(Some(enc.finish()));
+        vp.capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+            .expect("C2e decal readback must succeed")
+            .2
+    };
+
+    let base_rgba = render_capture(&mut viewport, &scene);
+    assert_eq!(viewport.decal_render_count(), 0);
+    assert_eq!(viewport.last_decal_count(), 0);
+
+    // Place Crack (left), Moss (center), Stain/Multiply (right), Additive accent on the wall
+    // (y = 0.0..1.4), plus a floating sky decal well above the wall (y = 2.35) to verify
+    // screen-space depth clipping never draws decals in empty air.
+    let face_z = tessel_core::quat_from_decal_normal(Vec3::Z).unwrap();
+    for (name, pos, decal) in [
+        (
+            "WallCrack",
+            Vec3::new(-1.8, 0.7, 0.0),
+            tessel_core::DecalNode {
+                box_extents: [0.85, 0.65, 0.35],
+                preset: tessel_core::DecalPreset::Crack,
+                color: [0.05, 0.04, 0.04],
+                opacity: 1.0,
+                blend_mode: tessel_core::DecalBlendMode::Alpha,
+                seed: 11,
+                ..tessel_core::DecalNode::default()
+            },
+        ),
+        (
+            "WallMoss",
+            Vec3::new(0.0, 0.7, 0.0),
+            tessel_core::DecalNode {
+                box_extents: [0.9, 0.65, 0.35],
+                preset: tessel_core::DecalPreset::Moss,
+                color: [0.10, 0.55, 0.12],
+                opacity: 1.0,
+                blend_mode: tessel_core::DecalBlendMode::Alpha,
+                seed: 22,
+                ..tessel_core::DecalNode::default()
+            },
+        ),
+        (
+            "WallStain",
+            Vec3::new(1.8, 0.7, 0.0),
+            tessel_core::DecalNode {
+                box_extents: [0.85, 0.65, 0.35],
+                preset: tessel_core::DecalPreset::Stain,
+                color: [0.22, 0.16, 0.12],
+                opacity: 1.0,
+                blend_mode: tessel_core::DecalBlendMode::Multiply,
+                seed: 33,
+                ..tessel_core::DecalNode::default()
+            },
+        ),
+        (
+            "WallRuneGlow",
+            Vec3::new(0.0, 0.3, 0.0),
+            tessel_core::DecalNode {
+                box_extents: [0.4, 0.25, 0.3],
+                preset: tessel_core::DecalPreset::Custom,
+                color: [0.9, 0.4, 0.1],
+                opacity: 0.6,
+                blend_mode: tessel_core::DecalBlendMode::Additive,
+                seed: 44,
+                ..tessel_core::DecalNode::default()
+            },
+        ),
+        (
+            "FloatingAirDecal",
+            Vec3::new(0.0, 2.35, 0.0),
+            tessel_core::DecalNode {
+                box_extents: [0.7, 0.35, 0.35],
+                preset: tessel_core::DecalPreset::Custom,
+                color: [1.0, 0.0, 1.0],
+                opacity: 1.0,
+                blend_mode: tessel_core::DecalBlendMode::Alpha,
+                seed: 55,
+                ..tessel_core::DecalNode::default()
+            },
+        ),
+    ] {
+        history
+            .execute(
+                &mut scene,
+                tessel_core::Command::AddDecalNode {
+                    name: name.into(),
+                    decal,
+                    transform: Transform {
+                        translation: pos,
+                        rotation: face_z,
+                        scale: Vec3::ONE,
+                    },
+                    parent: None,
+                },
+            )
+            .unwrap();
+    }
+
+    let decal_rgba = render_capture(&mut viewport, &scene);
+    assert_eq!(viewport.decal_render_count(), 1);
+    assert_eq!(viewport.last_decal_count(), 5);
+
+    // Wall region (lower-middle band y=26..56) must show strong projected decal changes across presets.
+    let mut wall_changed_pixels = 0usize;
+    for y in 26..56 {
+        for x in 10..86 {
+            let off = (y * 96 + x) * 4;
+            let dr = (i32::from(decal_rgba[off]) - i32::from(base_rgba[off])).abs();
+            let dg = (i32::from(decal_rgba[off + 1]) - i32::from(base_rgba[off + 1])).abs();
+            let db = (i32::from(decal_rgba[off + 2]) - i32::from(base_rgba[off + 2])).abs();
+            if dr + dg + db > 18 {
+                wall_changed_pixels += 1;
+            }
+        }
+    }
+    assert!(
+        wall_changed_pixels >= 80,
+        "projected decals must visibly alter wall surface pixels (changed={wall_changed_pixels})"
+    );
+
+    // Top sky band (y=0..10, directly overlapping FloatingAirDecal above the wall) must be sky
+    // in the baseline and remain 100% untouched because depth reconstruction discards sky depth.
+    for y in 0..10 {
+        for x in 32..64 {
+            let off = (y * 96 + x) * 4;
+            assert!(
+                base_rgba[off] < 80 && base_rgba[off + 1] < 95,
+                "expected empty sky in baseline at ({x},{y}), got {:?}",
+                &base_rgba[off..off + 3]
+            );
+            assert_eq!(
+                &decal_rgba[off..off + 3],
+                &base_rgba[off..off + 3],
+                "floating decal in empty sky must not render at pixel ({x},{y})"
+            );
+        }
+    }
+
+    // 4x MSAA + resize parity with projected decals active must pass with zero wgpu validation errors.
+    scene.npr_look.msaa_samples = 4;
+    viewport.resize(&device, 128, 80);
+    let _msaa_rgba = render_capture(&mut viewport, &scene);
+    assert!(viewport.decal_render_count() >= 2);
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on C2e projected decals smoke test: {validation_err:?}"
+    );
+}
+
+#[test]
+fn smoke_c2f_static_draw_call_batching_reduces_draws_preserves_hierarchy_outlines_and_dirty_rebuild(
+) {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 96, 64);
+    let mut scene = SceneState::new();
+    let mut history = tessel_core::HistoryStack::new();
+    history
+        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::LowPoly))
+        .unwrap();
+    scene.environment.show_grid = false;
+    scene.environment.show_ground_shadow = false;
+    scene.environment.background_color = [0.02, 0.03, 0.05];
+
+    let pal_stone = PaletteIndex::new(2).unwrap();
+    let pal_roof = PaletteIndex::new(3).unwrap();
+    let custom_stone_mat = tessel_core::MeshMaterial {
+        roughness: 0.65,
+        metallic: 0.15,
+        ..tessel_core::MeshMaterial::default()
+    };
+
+    // Build 32 distinct static opaque meshes (16 palette-shaded + 16 custom-material),
+    // each with its own unique LowPolyMesh Arc and distinct transform (including 1 negative scale).
+    let mut palette_ids = Vec::with_capacity(16);
+    let mut custom_ids = Vec::with_capacity(16);
+    for i in 0..16usize {
+        let col = (i % 4) as f32;
+        let row = (i / 4) as f32;
+        history
+            .execute(
+                &mut scene,
+                tessel_core::Command::CreatePrimitiveMesh {
+                    name: format!("PalHouse_{i}"),
+                    kind: tessel_core::PrimitiveKind::Cube,
+                    size: 0.6 + (i as f32) * 0.01,
+                    material: pal_stone,
+                },
+            )
+            .unwrap();
+        let pid = scene.selected_node.unwrap();
+        history
+            .execute(
+                &mut scene,
+                tessel_core::Command::SetNodeTransform {
+                    node_id: pid,
+                    transform: Transform {
+                        translation: Vec3::new(col * 1.1 - 1.65, 0.3, row * 1.1 - 1.65),
+                        rotation: glam::Quat::from_rotation_y((i as f32) * 0.15),
+                        scale: if i == 3 {
+                            Vec3::new(-1.0, 1.0, 1.0)
+                        } else {
+                            Vec3::ONE
+                        },
+                    },
+                },
+            )
+            .unwrap();
+        palette_ids.push(pid);
+
+        history
+            .execute(
+                &mut scene,
+                tessel_core::Command::CreatePrimitiveMesh {
+                    name: format!("CustomRoof_{i}"),
+                    kind: tessel_core::PrimitiveKind::Cone,
+                    size: 0.65 + (i as f32) * 0.01,
+                    material: pal_roof,
+                },
+            )
+            .unwrap();
+        let cid = scene.selected_node.unwrap();
+        history
+            .execute(
+                &mut scene,
+                tessel_core::Command::SetMeshMaterial {
+                    node_id: cid,
+                    material: custom_stone_mat,
+                },
+            )
+            .unwrap();
+        history
+            .execute(
+                &mut scene,
+                tessel_core::Command::SetNodeTransform {
+                    node_id: cid,
+                    transform: Transform {
+                        translation: Vec3::new(col * 1.1 - 1.65, 0.95, row * 1.1 - 1.65),
+                        rotation: glam::Quat::IDENTITY,
+                        scale: Vec3::ONE,
+                    },
+                },
+            )
+            .unwrap();
+        custom_ids.push(cid);
+    }
+
+    // 1. User node hierarchy remains 100% untouched (32 distinct SceneNodes & LowPolyMeshes).
+    assert_eq!(scene.nodes.len(), 32);
+    assert_eq!(scene.lowpoly_meshes.len(), 32);
+
+    let mut cam = OrbitCamera::new();
+    cam.target = Vec3::new(0.0, 0.5, 0.0);
+    cam.distance = 6.5;
+    cam.yaw = 0.45;
+    cam.pitch = 0.45;
+    let cam_2d = PixelCamera2D::new();
+
+    viewport.sync_scene(&device, &queue, &scene, None, None);
+    assert_eq!(
+        viewport.static_batch_count(),
+        2,
+        "16 palette meshes + 16 identical-material custom meshes must coalesce into 2 static batches"
+    );
+    assert_eq!(viewport.static_batched_mesh_count(), 32);
+    assert_eq!(
+        viewport.custom_mesh_upload_count(),
+        1,
+        "16 custom meshes sharing identical material must upload only 1 batched GPU mesh"
+    );
+
+    let render_capture =
+        |vp: &mut ViewportRenderer, sc: &SceneState, render_preview: bool| -> Vec<u8> {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("tessel-smoke-c2f-static-batching"),
+            });
+            vp.render(&queue, &mut enc, sc, &cam, &cam_2d, 1.0, render_preview);
+            queue.submit(Some(enc.finish()));
+            vp.capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+                .expect("C2f static batching readback must succeed")
+                .2
+        };
+
+    let pbr_rgba = render_capture(&mut viewport, &scene, true);
+    assert!(pbr_rgba.iter().any(|&b| b > 20));
+    assert_eq!(
+        viewport.last_draw_call_count(),
+        2,
+        "32 static opaque meshes across 2 materials must execute in exactly 2 draw_indexed calls"
+    );
+
+    // 2. Selection highlight & NPR Sumi-e outline remain accurate while static batching is active.
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SelectNode(Some(palette_ids[0])),
+        )
+        .unwrap();
+    viewport.sync_scene(&device, &queue, &scene, None, None);
+    let selected_overlay_rgba = render_capture(&mut viewport, &scene, false);
+    assert_ne!(
+        pbr_rgba, selected_overlay_rgba,
+        "selection wireframe/gizmo overlay must remain visibly rendered for batched nodes"
+    );
+
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetShadingMode(tessel_core::ViewportShadingMode::NprSumie),
+        )
+        .unwrap();
+    viewport.sync_scene(&device, &queue, &scene, None, None);
+    let sumie_rgba = render_capture(&mut viewport, &scene, true);
+    assert!(sumie_rgba.iter().any(|&b| b > 20));
+    assert_eq!(viewport.last_draw_call_count(), 2);
+
+    // 3. Per-node dirty rebuild accuracy: editing 1 custom mesh must re-triangulate ONLY that 1 node
+    //    and leave the untouched palette group arena at 0 extra GPU uploads.
+    let lp_rebuilds_before = viewport.lowpoly_node_rebuild_count();
+    let arena_uploads_before = viewport.arena_upload_count();
+    let custom_uploads_before = viewport.custom_mesh_upload_count();
+    let edited_id = custom_ids[5];
+    let face_ids: Vec<_> = (0..scene.lowpoly_meshes[&edited_id].faces.len())
+        .map(tessel_core::FaceId)
+        .collect();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetMeshFaceMaterials {
+                node_id: edited_id,
+                face_ids,
+                material: pal_stone,
+            },
+        )
+        .unwrap();
+    viewport.sync_scene(&device, &queue, &scene, None, None);
+    assert_eq!(
+        viewport.lowpoly_node_rebuild_count(),
+        lp_rebuilds_before + 1,
+        "editing 1 batched mesh must re-triangulate ONLY that 1 dirty node, not all 32"
+    );
+    assert_eq!(
+        viewport.arena_upload_count(),
+        arena_uploads_before,
+        "editing a custom-material batched mesh must trigger 0 uploads on the untouched palette arena"
+    );
+    assert_eq!(
+        viewport.custom_mesh_upload_count(),
+        custom_uploads_before + 1,
+        "only the affected custom static batch must re-upload to GPU"
+    );
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on C2f static batching smoke test: {validation_err:?}"
+    );
+}

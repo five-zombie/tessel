@@ -115,6 +115,7 @@ fn classify_tool_type_requirement(name: &str) -> ToolTypeRequirement {
         }
         "scene_create_group" => ToolTypeRequirement::CreateKind(NodeKind::Group),
         "scene_add_light" => ToolTypeRequirement::CreateKind(NodeKind::Light),
+        "scene_add_decal" => ToolTypeRequirement::CreateKind(NodeKind::Decal),
         "scene_set_parent" => ToolTypeRequirement::Reparent,
         "scene_duplicate_node" => ToolTypeRequirement::Duplicate,
         n if n.starts_with("mesh_create_") || n == "mesh_import" => {

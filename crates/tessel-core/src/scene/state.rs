@@ -1037,6 +1037,8 @@ pub struct PrefabSubtreeNode {
     pub mesh_instances: Option<Vec<Transform>>,
     #[serde(default)]
     pub scene_light: Option<super::light::SceneLight>,
+    #[serde(default)]
+    pub decal: Option<super::decal::DecalNode>,
 }
 
 /// Remaps every `PaletteIndex` referenced by a [`PrefabSubtreeNode`] (mesh faces, voxels, and
@@ -1202,6 +1204,8 @@ pub struct SceneState {
     pub lowpoly_meshes: BTreeMap<NodeId, Arc<LowPolyMesh>>,
     #[serde(default)]
     pub scene_lights: BTreeMap<NodeId, super::light::SceneLight>,
+    #[serde(default)]
+    pub decals: BTreeMap<NodeId, super::decal::DecalNode>,
     pub character_rig: Option<CharacterRig>,
     pub selected_node: Option<NodeId>,
     pub selected_face: Option<FaceId>,
@@ -1375,6 +1379,7 @@ impl SceneState {
             voxel_volumes: BTreeMap::new(),
             lowpoly_meshes: BTreeMap::new(),
             scene_lights: BTreeMap::new(),
+            decals: BTreeMap::new(),
             character_rig: None,
             selected_node: None,
             selected_face: None,
@@ -1628,6 +1633,7 @@ impl SceneState {
             .chain(self.voxel_volumes.keys())
             .chain(self.lowpoly_meshes.keys())
             .chain(self.scene_lights.keys())
+            .chain(self.decals.keys())
             .map(|id| id.0)
             .max()
             .unwrap_or(0);
@@ -1818,7 +1824,7 @@ impl SceneState {
         {
             return true;
         }
-        if !self.scene_lights.is_empty() {
+        if !self.scene_lights.is_empty() || !self.decals.is_empty() {
             return true;
         }
         false
@@ -1976,6 +1982,11 @@ impl SceneState {
                     }
                 }
                 any.then_some((wmin, wmax))
+            }
+            NodeKind::Decal => {
+                let decal = self.decals.get(&id)?;
+                let (lmin, lmax) = decal.local_aabb();
+                transform_aabb_finite(mat, lmin, lmax)
             }
             NodeKind::PixelCanvas | NodeKind::RigRoot | NodeKind::Light => None,
         }

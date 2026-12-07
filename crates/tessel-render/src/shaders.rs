@@ -25,6 +25,7 @@ const SHADOW_DEPTH_BODY_WGSL: &str = include_str!("../../../assets/shaders/shado
 const STRUCTURAL_CLAY_BODY_WGSL: &str =
     include_str!("../../../assets/shaders/structural_clay.wgsl");
 const SSAO_GBUFFER_BODY_WGSL: &str = include_str!("../../../assets/shaders/ssao_gbuffer.wgsl");
+const DECAL_3D_WGSL: &str = include_str!("../../../assets/shaders/decal_3d.wgsl");
 const GROUND_SHADOW_BODY_WGSL: &str = include_str!("../../../assets/shaders/ground_shadow.wgsl");
 const GRID_BODY_WGSL: &str = include_str!("../../../assets/shaders/grid.wgsl");
 const OVERLAY_BODY_WGSL: &str = include_str!("../../../assets/shaders/overlay.wgsl");
@@ -102,6 +103,10 @@ pub(crate) fn ssao_gbuffer_wgsl() -> String {
     compose_wgsl(&[MODEL_TRANSFORM_WGSL, SSAO_GBUFFER_BODY_WGSL])
 }
 
+pub(crate) fn decal_3d_wgsl() -> String {
+    DECAL_3D_WGSL.to_string()
+}
+
 pub(crate) fn ground_shadow_wgsl() -> String {
     compose_wgsl(&[CAMERA_UNIFORM_WGSL, GROUND_SHADOW_BODY_WGSL])
 }
@@ -137,6 +142,7 @@ mod tests {
             ("shadow_depth.wgsl", shadow_depth_wgsl()),
             ("structural_clay.wgsl", structural_clay_wgsl()),
             ("ssao_gbuffer.wgsl", ssao_gbuffer_wgsl()),
+            ("decal_3d.wgsl", decal_3d_wgsl()),
             ("ground_shadow.wgsl", ground_shadow_wgsl()),
             ("grid.wgsl", grid_wgsl()),
             ("overlay.wgsl", overlay_wgsl()),
@@ -406,5 +412,10 @@ mod tests {
         assert_eq!(std::mem::size_of::<crate::vertex::MaterialUniform>(), 128);
         assert_eq!(std::mem::size_of::<crate::vertex::StudioVertex3D>(), 44);
         assert_eq!(std::mem::size_of::<crate::vertex::StructuralVertex>(), 24);
+        assert_eq!(
+            std::mem::size_of::<crate::decal_pass::DecalCameraUniform>(),
+            240
+        );
+        assert_eq!(std::mem::size_of::<crate::decal_pass::GpuDecalEntry>(), 176);
     }
 }
