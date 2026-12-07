@@ -1,6 +1,6 @@
 # External Tester Audit Roadmap & Plan (Post-v5.9)
 
-**Status:** `DONE` (`T1–T4: DONE`, verified & closed via `.knowledges/roasted/phases-t4-a2-a3-b1-b2-audit_v1.md`)
+**Status:** `DONE` (`T1–T4: DONE`, verified & closed via `.knowledges/roasted/phases-t4-a2-a3-b1-b2-audit_v1.md` & commit `5108ba6`)
 
 ## Model Routing
 
@@ -21,7 +21,7 @@ required_model: neon
 
 ## 1. Tujuan & Referensi Fondasi
 
-Menyiapkan, mengeksekusi, dan menutup audit oleh **penguji eksternal (External Tester Audit)** terhadap **Tessel** pada baseline **v5.9** (193 MCP tools, 4 resources, 6 prompt skills) sebelum distribusi beta/publik, dengan acuan:
+Menyiapkan, mengeksekusi, dan menutup audit oleh **penguji eksternal (External Tester Audit)** terhadap **Tessel** pada baseline **v5.9** (216 MCP tools, 4 resources, 6 prompt skills) sebelum distribusi beta/publik, dengan acuan:
 - [`docs/release-engineering.md`](../docs/release-engineering.md) — Matriks OS/GPU (`wgpu`), fallback adapter, dan *Pre-Release QA Checklist*.
 - [`docs/testing-strategy.md`](../docs/testing-strategy.md) — Standar invariant, validasi glTF 2.0, keamanan MCP, dan target performa.
 - [`docs/known-limitations.md`](../docs/known-limitations.md) — Batas lingkup *out of scope* (fisika runtime, partikel VFX runtime, batas 16-hop hierarki grup) agar tester tidak melaporkan *by-design limitations* sebagai bug.
@@ -64,7 +64,7 @@ Menyiapkan, mengeksekusi, dan menutup audit oleh **penguji eksternal (External T
 ### Fase T3 — External MCP Client, Headless CLI & Cross-Engine `.glb` Interop Audit (`DONE`)
 - **Model & Effort**: `required_model: hydrogen` | `effort: medium`
 - **Deliverables**:
-  1. **External MCP Client Verification**: Uji koneksi dari klien eksternal (Claude Desktop / MCP Inspector / klien HTTP MCP) ke `stdio` dan live HTTP `/mcp` (`Origin` validation, bearer auth, `tools/list` 193 tools, 4 resources, 6 prompt skills, plus `tessel batch` headless CLI).
+  1. **External MCP Client Verification**: Uji koneksi dari klien eksternal (Claude Desktop / MCP Inspector / klien HTTP MCP) ke `stdio` dan live HTTP `/mcp` (`Origin` validation, bearer auth, `tools/list` 216 tools, 4 resources, 6 prompt skills, plus `tessel batch` headless CLI).
   2. **Cross-Engine glTF 2.0 / `.glb` Interop**: Ekspor aset PBR, HDR (`KHR_materials_emissive_strength`, `KHR_materials_transmission`, `KHR_materials_ior`), NPR *Sumi-e* (`COLOR_0`, `KHR_materials_unlit`), `CUBICSPLINE`, `STEP` visibility, dan `.tesselrig.json`; validasi ulang di **Godot 4**, **Blender**, dan **Three.js** / glTF Validator.
   3. **Security & Boundary Probe**: Uji penolakan path traversal (`EXPORT_PATH_DENIED`), koordinat voxel di luar `±256` (`OUT_OF_BOUNDS`), batch `> 50_000` (`BATCH_LIMIT_EXCEEDED`), dan batas decode Pixel 4K (`256M` piksel).
 
@@ -73,16 +73,16 @@ Menyiapkan, mengeksekusi, dan menutup audit oleh **penguji eksternal (External T
 - **Prasyarat Routing**: Dijalankan menggunakan **`neon`** untuk perbaikan lintas crate (`tessel-core`, `tessel-render`, `tessel-io`, `tessel-ai`, `tessel-app`) dan penyesuaian kontrak.
 - **Deliverables**:
   1. **Triage & Prioritas**: Seluruh temuan P0–P3 di-triage dan didokumentasikan di `.knowledges/roasted/phases-t4-a2-a3-b1-b2-audit_v1.md`.
-  2. **Fix & Regression Tests**: 405/405 tests lulus, 9/9 `verify_t3.py` lulus, `cargo fmt` & `cargo clippy` 0 warnings.
-  3. **Document Sync**: Selesai dan disinkronkan.
+  2. **Fix & Regression Tests**: Commit `5108ba6` — dukungan open/save bundel direktori modular `.tessel`/`.tesselstudio` & shared `HistoryStack` pada `tessel batch` (`crates/tessel-ai/src/batch.rs`), pembaruan help CLI (`crates/tessel-app/src/main.rs`), perluasan `tester-kit/scripts/verify_t3.py` (`11/11` checks), dan pembaruan `tester-kit/PLAYBOOK.md`; `560/560` tests lulus, `11/11` `verify_t3.py` lulus, `cargo fmt` & `cargo clippy` 0 warnings.
+  3. **Document Sync**: Selesai dan disinkronkan (`knl-view sources sync`: `74951 files, 3398 symbols, 8680 edges`).
 
 ---
 
-## 4. Verification Gates (Lulus & Diverifikasi)
+## 4. Verification Gates (Lulus & Diverifikasi — Commit `5108ba6`)
 
 1. `cargo fmt --check` — PASS
 2. `cargo clippy --workspace --all-targets -- -D warnings` — PASS (0 warnings)
-3. `cargo test --workspace` — **405 passed / 0 failed / 0 ignored** (`tessel-core`: 129, `tessel-io`: 49, `tessel-ai`: 101, `tessel-render`: 25 including 11 `gpu_smoke`, `tessel-app`: 101)
-4. `cargo tree -p tessel-core` — strictly headless (`glam`, `serde`, `thiserror`)
-5. `verify_t3.py` — **9/9 PASS**
-6. `knl-view sources sync` — Verified clean graph state.
+3. `cargo test --workspace` — **560 passed / 0 failed / 0 ignored** (`tessel-core`: 168, `tessel-app`: 134, `tessel-ai`: 120, `tessel-io`: 72, `tessel-render`: 66 including 26/26 `gpu_smoke`)
+4. `cargo tree -p tessel-core --depth 1` — strictly headless (`glam`, `serde`, `thiserror`)
+5. `verify_t3.py` — **11/11 PASS** (216 tools, `VIEW_RENDERER_READ_ONLY`, `tessel_change` dry_run, `.tesselstudio` modular roundtrip)
+6. `knl-view sources sync` — Verified clean graph state (`74951 files, 3398 symbols, 8680 edges`)
