@@ -352,6 +352,7 @@ fn bone_name_or(rig: &CharacterRig, id: Option<BoneId>, fallback: &str) -> Strin
 struct TimelineFrameActions {
     pending_cmds: Vec<Command>,
     pending_dur_edit: Option<(usize, f32, bool, bool, bool)>,
+    pending_layer_edit: Option<(usize, f32, f32, bool, bool, bool)>,
     pending_scrub: Option<(f32, bool, bool, bool)>,
     request_bake_layers: bool,
     request_clamp_clip: bool,
@@ -935,17 +936,18 @@ fn show_timeline_drawer(
                                     .prefix("off=")
                                     .suffix("s"),
                             );
-                            if (rw.changed() && !rw.dragged())
-                                || rw.drag_stopped()
-                                || (ro.changed() && !ro.dragged())
-                                || ro.drag_stopped()
-                            {
-                                let mut next = rig.clip_layers.clone();
-                                next[idx].weight = safe_f32(w, 1.0).clamp(0.0, 1.0);
-                                next[idx].time_offset = safe_f32(off, 0.0);
-                                actions
-                                    .pending_cmds
-                                    .push(Command::SetClipLayers { layers: next });
+                            let layer_changed = rw.changed() || ro.changed();
+                            let layer_dragged = rw.dragged() || ro.dragged();
+                            let layer_stopped = rw.drag_stopped() || ro.drag_stopped();
+                            if layer_changed || layer_stopped {
+                                actions.pending_layer_edit = Some((
+                                    idx,
+                                    safe_f32(w, 1.0).clamp(0.0, 1.0),
+                                    safe_f32(off, 0.0),
+                                    layer_changed,
+                                    layer_dragged,
+                                    layer_stopped,
+                                ));
                             }
                             if ui.small_button("Toggle Mode").clicked() {
                                 let mut next = rig.clip_layers.clone();
@@ -1803,6 +1805,34 @@ fn dispatch_timeline_actions(
         );
     }
 
+    if let Some((layer_idx, weight, time_offset, changed, dragged, stopped)) =
+        actions.pending_layer_edit
+    {
+        if let Some(mut next_layers) = scene.character_rig.as_ref().map(|r| r.clip_layers.clone()) {
+            if let Some(target) = next_layers.get_mut(layer_idx) {
+                target.weight = weight;
+                target.time_offset = time_offset;
+                super::commit_debounced_command(
+                    ctx,
+                    egui::Id::new(("s5_tl_layer_edit_debounce", layer_idx)),
+                    history,
+                    scene,
+                    changed,
+                    dragged,
+                    stopped,
+                    |s| {
+                        s.character_rig.as_ref().map(|r| Command::SetClipLayers {
+                            layers: r.clip_layers.clone(),
+                        })
+                    },
+                    Command::SetClipLayers {
+                        layers: next_layers,
+                    },
+                );
+            }
+        }
+    }
+
     if actions.request_bake_layers {
         if let Some(rig) = scene.character_rig.as_ref() {
             let bounds = SkinnedBoundsCache::from_scene(scene, rig);
@@ -1971,7 +2001,12 @@ fn show_character_timeline(
         .unwrap_or_default();
 
     let mut actions = TimelineFrameActions::default();
-    let panel_height = if s5.open_tab.is_some() { 264.0 } else { 126.0 };
+    let bezier_extra = if s5.bone_interp == InterpChoice::CubicBezier {
+        22.0
+    } else {
+        0.0
+    };
+    let panel_height = if s5.open_tab.is_some() { 264.0 } else { 126.0 } + bezier_extra;
 
     egui::TopBottomPanel::bottom("tessel_character_timeline")
         .exact_height(panel_height)
@@ -1990,6 +2025,39 @@ fn show_character_timeline(
                     &mut s5,
                     &mut actions,
                 );
+                if s5.bone_interp == InterpChoice::CubicBezier {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Bone Bezier:")
+                                .size(10.0)
+                                .color(tokens::ON_SURFACE_VARIANT),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut s5.bone_bezier[0])
+                                .speed(0.02)
+                                .range(0.0..=1.0)
+                                .prefix("x1 "),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut s5.bone_bezier[1])
+                                .speed(0.02)
+                                .range(-1.0..=2.0)
+                                .prefix("y1 "),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut s5.bone_bezier[2])
+                                .speed(0.02)
+                                .range(0.0..=1.0)
+                                .prefix("x2 "),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut s5.bone_bezier[3])
+                                .speed(0.02)
+                                .range(-1.0..=2.0)
+                                .prefix("y2 "),
+                        );
+                    });
+                }
                 show_timeline_row1b(ui, rig, &mut prefs, &mut s5, &mut actions);
                 show_timeline_drawer(ui, scene, rig, &mut s5, &mut actions);
                 ui.add_space(4.0);
@@ -2491,5 +2559,93 @@ mod tests {
         assert!((scene.character_rig.as_ref().unwrap().playback_time - 0.3).abs() < 1e-6);
         history.undo(&mut scene).unwrap();
         assert!((scene.character_rig.as_ref().unwrap().playback_time - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn s5_clip_layer_drag_debounce_and_bone_cubic_bezier_controls() {
+        let ctx = egui::Context::default();
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::default();
+        history
+            .execute(&mut scene, Command::SetMode(AppMode::Character))
+            .unwrap();
+        history
+            .execute(&mut scene, Command::ApplyHumanoidRig)
+            .unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::SetClipLayers {
+                    layers: vec![ClipLayer {
+                        clip_index: 1,
+                        bone_prefix: String::new(),
+                        time_offset: 0.0,
+                        blend_mode: ClipLayerBlendMode::Additive,
+                        weight: 1.0,
+                    }],
+                },
+            )
+            .unwrap();
+
+        let s5_default = TimelineS5State::default();
+        let base_undo = history.undo_len();
+
+        // 1. Live drag of clip layer weight + offset applies immediately and collapses to 1 Undo entry.
+        for (w, off) in [(0.8_f32, 0.1_f32), (0.5, 0.25), (0.35, 0.4)] {
+            let actions = TimelineFrameActions {
+                pending_layer_edit: Some((0, w, off, true, true, false)),
+                ..Default::default()
+            };
+            dispatch_timeline_actions(&ctx, &mut scene, &mut history, &s5_default, actions);
+        }
+        assert_eq!(history.undo_len(), base_undo);
+        let live_layer = &scene.character_rig.as_ref().unwrap().clip_layers[0];
+        assert!((live_layer.weight - 0.35).abs() < 1e-6);
+        assert!((live_layer.time_offset - 0.4).abs() < 1e-6);
+
+        let stop_actions = TimelineFrameActions {
+            pending_layer_edit: Some((0, 0.35, 0.4, false, false, true)),
+            ..Default::default()
+        };
+        dispatch_timeline_actions(&ctx, &mut scene, &mut history, &s5_default, stop_actions);
+        assert_eq!(history.undo_len(), base_undo + 1);
+        history.undo(&mut scene).unwrap();
+        let undone_layer = &scene.character_rig.as_ref().unwrap().clip_layers[0];
+        assert!((undone_layer.weight - 1.0).abs() < 1e-6);
+        assert!((undone_layer.time_offset - 0.0).abs() < 1e-6);
+        history.redo(&mut scene).unwrap();
+        let redone_layer = &scene.character_rig.as_ref().unwrap().clip_layers[0];
+        assert!((redone_layer.weight - 0.35).abs() < 1e-6);
+        assert!((redone_layer.time_offset - 0.4).abs() < 1e-6);
+
+        // 2. Selecting CubicBezier renders the Bone Bezier control bar.
+        let s5_id = egui::Id::new(("tessel_timeline_s5_state", scene.scene_uid()));
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                s5_id,
+                TimelineS5State {
+                    bone_interp: InterpChoice::CubicBezier,
+                    bone_bezier: [0.2, 0.8, 0.4, 1.0],
+                    ..Default::default()
+                },
+            );
+        });
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run(raw_input, |c| show_timeline(c, &mut scene, &mut history));
+        assert!(
+            out.shapes.iter().any(|cs| find_text_center_after_x(
+                &cs.shape,
+                "Bone Bezier:",
+                f32::NEG_INFINITY
+            )
+            .is_some()),
+            "CubicBezier mode must render the Bone Bezier control row"
+        );
     }
 }

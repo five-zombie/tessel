@@ -1062,13 +1062,13 @@ fn show_bone_properties_sub(
                     ui.add(
                         egui::DragValue::new(&mut st.collider_radius)
                             .speed(0.01)
-                            .range(0.01..=1000.0)
+                            .range(0.001..=1000.0)
                             .prefix("R "),
                     );
                     ui.add(
                         egui::DragValue::new(&mut st.collider_height)
                             .speed(0.01)
-                            .range(0.01..=1000.0)
+                            .range(0.001..=1000.0)
                             .prefix("H "),
                     );
                 });
@@ -1079,7 +1079,7 @@ fn show_bone_properties_sub(
                     "HalfExt",
                     &mut st.collider_half_extents,
                     0.01,
-                    Some(0.01..=1000.0),
+                    Some(0.001..=1000.0),
                 );
             }
         }
@@ -1087,14 +1087,14 @@ fn show_bone_properties_sub(
             let patch = match st.collider_kind {
                 ColliderKindChoice::None => PropertyPatch::Clear,
                 ColliderKindChoice::Capsule => PropertyPatch::Set(BoneColliderMeta::Capsule {
-                    radius: safe_f32(st.collider_radius, 0.12).clamp(0.01, 1000.0),
-                    height: safe_f32(st.collider_height, 0.30).clamp(0.01, 1000.0),
+                    radius: safe_f32(st.collider_radius, 0.12).clamp(0.001, 1000.0),
+                    height: safe_f32(st.collider_height, 0.30).clamp(0.001, 1000.0),
                 }),
                 ColliderKindChoice::Box => PropertyPatch::Set(BoneColliderMeta::Box {
                     half_extents: [
-                        safe_f32(st.collider_half_extents[0], 0.12).clamp(0.01, 1000.0),
-                        safe_f32(st.collider_half_extents[1], 0.18).clamp(0.01, 1000.0),
-                        safe_f32(st.collider_half_extents[2], 0.12).clamp(0.01, 1000.0),
+                        safe_f32(st.collider_half_extents[0], 0.12).clamp(0.001, 1000.0),
+                        safe_f32(st.collider_half_extents[1], 0.18).clamp(0.001, 1000.0),
+                        safe_f32(st.collider_half_extents[2], 0.12).clamp(0.001, 1000.0),
                     ],
                 }),
             };

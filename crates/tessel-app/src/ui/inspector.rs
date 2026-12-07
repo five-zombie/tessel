@@ -3100,6 +3100,21 @@ fn show_transform_section(
                 for (m_name, cur_w) in morph_entries {
                     ui.push_id(&m_name, |ui| {
                         let mut w = cur_w;
+                        let has_key_at_playhead = scene.character_rig.as_ref().is_some_and(|rig| {
+                            let play_t = rig.active_clip_time();
+                            rig.animations
+                                .get(rig.active_animation)
+                                .is_some_and(|clip| {
+                                    clip.morph_tracks.iter().any(|tr| {
+                                        tr.node == node_id
+                                            && tr.target == m_name
+                                            && tr
+                                                .keys
+                                                .iter()
+                                                .any(|k| (k.time_secs - play_t).abs() <= 1e-3)
+                                    })
+                                })
+                        });
                         ui.horizontal(|ui| {
                             let resp = ui.add(egui::Slider::new(&mut w, 0.0..=1.0).text(&m_name));
                             if resp.changed() || resp.drag_stopped() {
@@ -3144,6 +3159,27 @@ fn show_transform_section(
                                             target: m_name.clone(),
                                             time_secs,
                                             weight: w,
+                                        },
+                                    );
+                                }
+                            }
+                            if ui
+                                .add_enabled(has_key_at_playhead, egui::Button::new("-Key").small())
+                                .on_hover_text("Remove morph weight keyframe at playhead")
+                                .clicked()
+                            {
+                                if let Some(rig) = &scene.character_rig {
+                                    let clip_index = rig.active_animation;
+                                    let time_secs = rig.active_clip_time();
+                                    super::exec_history(
+                                        ui.ctx(),
+                                        history,
+                                        scene,
+                                        Command::RemoveMorphWeightKeyframe {
+                                            clip_index,
+                                            node_id,
+                                            target: m_name.clone(),
+                                            time_secs,
                                         },
                                     );
                                 }
@@ -7276,5 +7312,100 @@ mod tests {
         });
         assert!(find_label_center(&out_rig.shapes, "VirtNode_000").is_some());
         assert!(find_label_center(&out_rig.shapes, "VirtNode_250").is_none());
+    }
+
+    #[test]
+    fn s5_morph_weight_key_and_remove_key_are_undoable() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        history
+            .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+            .unwrap();
+        history
+            .execute(&mut scene, Command::ApplyHumanoidRig)
+            .unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::CreatePrimitiveMesh {
+                    name: "Head".into(),
+                    kind: tessel_core::PrimitiveKind::Cube,
+                    size: 1.0,
+                    material: PaletteIndex::new(1).unwrap(),
+                },
+            )
+            .unwrap();
+        let node_id = scene.selected_node.unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::AddMorphDelta {
+                    node_id,
+                    name: "Blink".into(),
+                    vertex_ids: vec![0],
+                    delta: glam::Vec3::new(0.0, 0.1, 0.0),
+                },
+            )
+            .unwrap();
+
+        let ctx = egui::Context::default();
+        let mut show_gizmo = false;
+        let mut gizmo_mode = tessel_render::TransformGizmoMode::Move;
+        let mut free_view = false;
+        let mut render_preview = false;
+        let mut interaction_tool = crate::ui::viewport::ViewportInteractionTool::Select;
+        let base_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 1800.0),
+            )),
+            ..Default::default()
+        };
+
+        let mut render_tx = |c: &egui::Context, s: &mut SceneState, h: &mut HistoryStack| {
+            egui::CentralPanel::default().show(c, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    show_transform_section(
+                        ui,
+                        s,
+                        h,
+                        &mut show_gizmo,
+                        &mut gizmo_mode,
+                        &mut free_view,
+                        &mut render_preview,
+                        &mut interaction_tool,
+                    );
+                });
+            });
+        };
+
+        let out0 = ctx.run(base_input.clone(), |c| {
+            render_tx(c, &mut scene, &mut history)
+        });
+        let key_pos =
+            find_label_center(&out0.shapes, "Key").expect("Morph target Key button should render");
+        click_at(&ctx, key_pos, |c| render_tx(c, &mut scene, &mut history));
+        assert_eq!(
+            scene.character_rig.as_ref().unwrap().animations[0]
+                .morph_tracks
+                .len(),
+            1
+        );
+
+        let out1 = ctx.run(base_input, |c| render_tx(c, &mut scene, &mut history));
+        let rm_key_pos = find_label_center(&out1.shapes, "-Key")
+            .expect("Morph target -Key button should render");
+        click_at(&ctx, rm_key_pos, |c| render_tx(c, &mut scene, &mut history));
+        assert!(scene.character_rig.as_ref().unwrap().animations[0]
+            .morph_tracks
+            .is_empty());
+
+        history.undo(&mut scene).unwrap();
+        assert_eq!(
+            scene.character_rig.as_ref().unwrap().animations[0]
+                .morph_tracks
+                .len(),
+            1
+        );
     }
 }
