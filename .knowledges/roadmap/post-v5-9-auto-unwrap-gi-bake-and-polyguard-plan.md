@@ -1,6 +1,6 @@
 # Post-v5.9 Polycount Guard, Auto-Unwrap UV & Single-Bounce GI Bake Plan
 
-**Status:** `IN_PROGRESS` (`D2c: DONE`, commit `3f3edb8`; `D2d: PENDING`)
+**Status:** `DONE` (`D2c: DONE`, commit `3f3edb8`; `D2d: DONE`, commit `2a1720d`)
 
 ## Model Routing
 
@@ -28,7 +28,7 @@ Mencegah ledakan poligon yang membuat aplikasi *freeze*, mengotomatiskan pemetaa
 | Fase | Ruang Lingkup Utama | Crates | Contract Change | `required_model` | `effort` | Status |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | **D2c** | Polycount Guard pada operasi berat (`mesh_smooth_subdivide`, bake, remesh) & `mesh_unwrap_auto` (angle-based + island packing) | 3 (`core`, `ai`, `app`) | `true` | **`neon`** | **`high`** | `DONE` (`3f3edb8`) |
-| **D2d** | CPU Single-Bounce GI Lightmap / Vertex Bounce Bake (`mesh_bake_maps` extension) & preview binding | 3 (`core`, `render`, `ai`) | `true` | **`neon`** | **`high`** | `PENDING` |
+| **D2d** | CPU Single-Bounce GI Lightmap / Vertex Bounce Bake (`mesh_bake_maps` extension) & preview binding | 4 (`core`, `render`, `io`, `ai`) | `true` | **`neon`** | **`high`** | `DONE` (`2a1720d`) |
 
 ---
 
@@ -43,9 +43,15 @@ Mencegah ledakan poligon yang membuat aplikasi *freeze*, mengotomatiskan pemetaa
    - `tessel-app`: `toolbar.rs` `Command::SmoothSubdivideMesh { node_id, max_triangles: None }`.
    - Verification gates: `cargo fmt --check` PASS, `cargo clippy --workspace --all-targets -- -D warnings` PASS, `cargo test --workspace` **624/624 passed** (`tessel-core`: 213, `tessel-app`: 135, `tessel-ai`: 128 [124 lib + 3 `direct_ai_e2e` + 1 `mcp_http_fuzz_smoke`], `tessel-io`: 73 [72 lib + 1 `parser_fuzz_smoke`], `tessel-render`: 75 [44 lib + **31/31 `gpu_smoke`**]), `cargo tree -p tessel-core --depth 1` headless invariant PASS; `knl-view sources sync` gagal koneksi ke AnchorDB lokal (`127.0.0.1:7448`, `ECONNREFUSED`).
 
-### Fase D2d — Single-Bounce GI Lightmap Bake (`PENDING`)
+### Fase D2d — Single-Bounce GI Lightmap Bake (`DONE` — commit `2a1720d`)
 1. Perluas CPU baker (`mesh_bake_maps`) untuk menghitung cahaya langsung + 1 pantulan (*single-bounce GI*) ke tekstur *lightmap* atau *vertex color*.
 2. Pastikan hasil bake kompatibel dengan viewport renderer dan ekspor `.glb`.
+3. **Implementation & Verification Summary**:
+   - `tessel-core`: `LowPolyMesh::lightmap: Option<MeshTexture>`, `MeshMaterial::lightmap_intensity: f32` (default `1.0`, validated/clamped `0.0..=4.0`), `Command::SetMeshLightmap` & `UndoDelta::RestoreMeshLightmap` (atomic undo/redo + `memory.rs` + `diff.rs` + `bump_mesh_versions_for_delta` / `bump_generation_counters_for_delta`), `BakeMapKind::{Lightmap, VertexGi}`, `BakedMaps::{lightmap, vertex_gi, gi_scene_triangles, gi_scene_lights}`, `GiBakeParams` (`direct_intensity`, `bounce_intensity`, `sky_intensity`, `include_scene_occluders`), `MAX_GI_SCENE_BVH_TRIANGLES` (`500_000`), `bake_mesh_maps_in_scene` & `crates/tessel-core/src/mesh/bake_gi.rs` (world-space scene BVH over visible `LowPolyMesh` + `VoxelVolume` with palette/texture diffuse albedo & emissive, exact directional sun + active Point/Spot `SceneLight` direct shadows, cosine-weighted Fibonacci hemisphere with deterministic Cranley-Patterson rotation for single-bounce indirect GI + sky hemisphere visibility, multi-source BFS RGB frontier dilation, per-vertex `COLOR_0` linear GI, Polycount Guard ray-budget accounting, & 3 unit tests).
+   - `tessel-render` & WGSL: `MaterialUniform` 176B (`lightmap_params`), `@group(0) @binding(12)` `lightmap_tex` (`Rgba8UnormSrgb` with `MipmapFilter::SrgbColor`) in `assets/shaders/common/mesh_bindings_and_shadow.wgsl`, `ibl_and_hemisphere.wgsl` (skips diffuse IBL when lightmap active to prevent double-lighting while keeping live specular reflections), `mesh_3d.wgsl` & `glass_3d.wgsl` (uniformity-safe `textureSampleGrad`, replaces live diffuse + multi-light diffuse with baked GI lightmap while preserving real-time specular, emissive, AO, fog, unlit lightmap multiply), `mesh_pass.rs`, `viewport.rs` cache fingerprints, `static_batch.rs` material/texture hashing, `shaders.rs` Naga WGSL validation + 176B layout test, and GPU smoke test `smoke_d2d_single_bounce_gi_lightmap_and_vertex_bounce_preview` (`tests/gpu_smoke.rs`).
+   - `tessel-io`: `project.rs` lightmap texture memory validation, `gltf/helpers.rs` & `gltf/writer.rs` (`is_custom_export_mesh`, `need_uv1` `TEXCOORD_1` for palette meshes with lightmap, deduplicated embedded lightmap PNG in `images[]`/`textures[]` + `extras.tessel_lightmap_texture` & `extras.tessel_lightmap_intensity`, plus native `COLOR_0` for `vertex_gi`), `mesh_io.rs` lossless `.glb` roundtrip import for `lightmap` & `lightmap_intensity`, and `d2d_gi_lightmap_and_vertex_gi_glb_export_roundtrip` test (`gltf/tests.rs`).
+   - `tessel-ai`: extended `mesh_bake_maps` schema & translator (`maps`: `lightmap`/`vertex_gi`, `direct_intensity`, `bounce_intensity`, `sky_intensity`, `include_scene_occluders`, `attach_lightmap`, `attach_vertex_gi`, `lightmap_intensity`, `<prefix>_lightmap.png` export, atomic undoable attach + `gi_scene_triangles`/`gi_scene_lights`/`vertex_gi_vertices` response metadata, Polycount Guard protection), extended `mesh_set_material` (`lightmap_intensity`, `clear_lightmap`), updated MCP instructions (`mcp/mod.rs`), and unit test `phase_d2d_single_bounce_gi_lightmap_and_vertex_gi_mcp_roundtrip_and_undo` (`translator/tests.rs`).
+   - Verification gates: `cargo fmt --check` PASS, `cargo clippy --workspace --all-targets -- -D warnings` PASS, `cargo test --workspace` **630/630 passed** (`tessel-core`: 216, `tessel-app`: 135, `tessel-ai`: 129 [125 lib + 3 `direct_ai_e2e` + 1 `mcp_http_fuzz_smoke`], `tessel-io`: 74 [73 lib + 1 `parser_fuzz_smoke`], `tessel-render`: 76 [44 lib + **32/32 `gpu_smoke`**]), `cargo tree -p tessel-core --depth 1` headless invariant PASS (`glam`, `serde`, `thiserror`); `knl-view sources sync` failed connecting to local AnchorDB (`127.0.0.1:7448`, `ECONNREFUSED`).
 
 ---
 
