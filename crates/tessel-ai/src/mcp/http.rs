@@ -410,7 +410,12 @@ fn is_heavy_tool_name(tool_name: &str) -> bool {
             | "viewport_screenshot_grid"
             | "viewport_render_bookmarks"
             | "project_export"
+            | "project_open"
+            | "project_save"
+            | "project_import_module"
+            | "project_convert_legacy"
             | "scene_batch"
+            | "tessel_change"
             | "mesh_bake_maps"
             | "mesh_bake_vat"
             | "mesh_fill_smart_material"
@@ -423,17 +428,23 @@ fn request_timeout_for_payload(payload: &Value) -> Duration {
 }
 
 fn request_timeout_for_payload_with_config(payload: &Value, config: LiveMcpHttpConfig) -> Duration {
-    let is_tool_call = payload
-        .get("method")
-        .and_then(Value::as_str)
-        .is_some_and(|m| m == "tools/call");
-    if is_tool_call {
+    let method = payload.get("method").and_then(Value::as_str).unwrap_or("");
+    if method == "tools/call" {
         let tool_name = payload
             .get("params")
             .and_then(|p| p.get("name"))
             .and_then(Value::as_str)
             .unwrap_or("");
         if is_heavy_tool_name(tool_name) {
+            return config.heavy_timeout;
+        }
+    } else if method == "resources/read" {
+        let uri = payload
+            .get("params")
+            .and_then(|p| p.get("uri"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if uri == "tessel://viewport/preview" {
             return config.heavy_timeout;
         }
     }
@@ -473,6 +484,9 @@ fn timeout_hint_for_tool(tool_name: &str) -> &'static str {
         "viewport_screenshot" | "viewport_screenshot_grid" => {
             "Retry with draft_mode=true, render_scale=0.5, format='jpeg', quality=75, or chunked=true to stay well under proxy timeouts."
         }
+        "tessel://viewport/preview" => {
+            "Enable draft_mode or call viewport_screenshot with draft_mode=true, render_scale=0.5, format='jpeg', or chunked=true."
+        }
         "viewport_render_bookmarks" => {
             "Pass prefix to save files instead of inline images, reduce bookmark count, or use draft_mode=true, render_scale=0.5, and format='jpeg'."
         }
@@ -481,6 +495,12 @@ fn timeout_hint_for_tool(tool_name: &str) -> &'static str {
         }
         "scene_batch" => {
             "Split large batches into smaller chunks (e.g. 32-64 calls) and pass compact=true."
+        }
+        "tessel_change" => {
+            "Reduce max_targets (e.g. 50-100) or execution_deadline_ms and paginate with cursor/next_cursor."
+        }
+        "project_import_module" | "project_convert_legacy" | "project_open" | "project_save" => {
+            "Large modular bundles or legacy archives may take longer; retry or split heavy groups into smaller .tessel modules."
         }
         "project_export" | "mesh_bake_maps" | "mesh_bake_vat" | "mesh_fill_smart_material" => {
             "Reduce texture resolution or mesh complexity, or split the operation into smaller steps."
@@ -886,6 +906,16 @@ fn handle_http_connection(
         .get("params")
         .and_then(|p| p.get("name"))
         .and_then(Value::as_str)
+        .or_else(|| {
+            if payload.get("method").and_then(Value::as_str) == Some("resources/read") {
+                payload
+                    .get("params")
+                    .and_then(|p| p.get("uri"))
+                    .and_then(Value::as_str)
+            } else {
+                None
+            }
+        })
         .or_else(|| payload.get("method").and_then(Value::as_str))
         .unwrap_or("unknown");
     let tool_label = sanitize_tool_label(raw_tool_label);
@@ -1371,7 +1401,12 @@ mod tests {
             "viewport_screenshot_grid",
             "viewport_render_bookmarks",
             "scene_batch",
+            "tessel_change",
             "project_export",
+            "project_open",
+            "project_save",
+            "project_import_module",
+            "project_convert_legacy",
         ] {
             let req = json!({
                 "jsonrpc": "2.0",
@@ -1386,6 +1421,17 @@ mod tests {
                 "must stay below 75s Cloudflare budget"
             );
         }
+
+        let preview_res_req = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "resources/read",
+            "params": { "uri": "tessel://viewport/preview" }
+        });
+        assert_eq!(
+            request_timeout_for_payload(&preview_res_req),
+            HEAVY_MCP_TIMEOUT
+        );
 
         let inspect_req = json!({
             "jsonrpc": "2.0",

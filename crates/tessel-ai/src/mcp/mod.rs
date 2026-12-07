@@ -848,6 +848,25 @@ impl McpServer {
                 "id": id,
                 "result": { "content": content, "isError": false },
             }),
+            Err(crate::error::AiError::Timeout {
+                tool,
+                timeout_secs,
+                hint,
+            }) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32001,
+                    "message": format!("MCP tool '{tool}' timed out after {timeout_secs}s"),
+                    "data": {
+                        "ok": false,
+                        "code": "TIMEOUT",
+                        "tool": tool,
+                        "timeout_secs": timeout_secs,
+                        "hint": hint,
+                    },
+                },
+            }),
             Err(err) => json!({
                 "jsonrpc": "2.0",
                 "id": id,

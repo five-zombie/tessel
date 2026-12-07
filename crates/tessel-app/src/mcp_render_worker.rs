@@ -159,6 +159,28 @@ fn format_tool_error_reply(
     req_id: serde_json::Value,
     err: &tessel_ai::AiError,
 ) -> serde_json::Value {
+    if let tessel_ai::AiError::Timeout {
+        tool,
+        timeout_secs,
+        hint,
+    } = err
+    {
+        return serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32001,
+                "message": err.to_string(),
+                "data": {
+                    "ok": false,
+                    "code": "TIMEOUT",
+                    "tool": tool,
+                    "timeout_secs": timeout_secs,
+                    "hint": hint
+                }
+            }
+        });
+    }
     serde_json::json!({
         "jsonrpc": "2.0",
         "id": req_id,
@@ -304,7 +326,7 @@ impl McpRenderWorker {
                             let owner_ws = active_ws.as_ref().map(|w| w.id.as_str());
                             let render_res = match tool_name.as_str() {
                                 "viewport_screenshot" => {
-                                    tessel_ai::headless::render_screenshot_mcp_content_cancellable_with_locked_store(
+                                    tessel_ai::headless::render_screenshot_mcp_content_with_progress_cancellable_with_locked_store(
                                         vp,
                                         &device,
                                         &queue,
@@ -313,6 +335,7 @@ impl McpRenderWorker {
                                         Some(chunk_store.as_ref()),
                                         base_cam,
                                         owner_ws,
+                                        emit_progress,
                                         is_cancelled,
                                     )
                                 }
@@ -765,5 +788,38 @@ mod tests {
         worker.submit_or_reply_busy(job);
         assert!(rx.recv_timeout(Duration::from_secs(2)).is_err());
         assert!(!executed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn format_render_tool_reply_maps_timeout_to_jsonrpc_32001_with_hint() {
+        let timeout_reply = format_render_tool_reply(
+            serde_json::json!(77),
+            "viewport_screenshot",
+            Err(tessel_ai::AiError::Timeout {
+                tool: "viewport_screenshot".into(),
+                timeout_secs: 15,
+                hint: "Retry with draft_mode=true or render_scale=0.5.".into(),
+            }),
+        );
+        assert_eq!(timeout_reply["id"], 77);
+        assert_eq!(timeout_reply["error"]["code"], -32001);
+        assert_eq!(timeout_reply["error"]["data"]["code"], "TIMEOUT");
+        assert_eq!(
+            timeout_reply["error"]["data"]["tool"],
+            "viewport_screenshot"
+        );
+        assert_eq!(timeout_reply["error"]["data"]["timeout_secs"], 15);
+        assert!(timeout_reply["error"]["data"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("draft_mode"));
+
+        let arg_reply = format_render_tool_reply(
+            serde_json::json!(78),
+            "viewport_screenshot",
+            Err(tessel_ai::AiError::InvalidArguments("bad format".into())),
+        );
+        assert_eq!(arg_reply["id"], 78);
+        assert_eq!(arg_reply["result"]["isError"], true);
     }
 }
