@@ -64,3 +64,4 @@
 - `mf6_project_convert_legacy_with_backup_and_open_after` (function, line 6667) calls 8 linked, 10 skipped (local-receiver 10)
 - `mf6_viewport_set_view_renderer_locks_all_mutating_mcp_tools` (function, line 6737) calls 7 linked, 8 skipped (local-receiver 8)
 - `mf6_type_file_guard_enforces_medium_and_poly_tier_limits_across_mcp_tools` (function, line 6879) calls 20 linked, 29 skipped (local-receiver 29)
+- `c3a_smart_material_noise_patterns_triplanar_and_pbr_presets_roundtrip` (function, line 7023) calls 12 linked, 22 skipped (local-receiver 22)

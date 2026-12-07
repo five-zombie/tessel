@@ -11,7 +11,7 @@
 - `enrich_workspace_id_schemas` (function, line 171) calls 0 linked, 8 skipped (local-receiver 8)
 - `tool_definitions` (function, line 193) calls 8 linked, 7 skipped (local-receiver 7)
 - `tool_definitions_for_modes` (function, line 207) calls 2 linked, 11 skipped (local-receiver 11)
-- `tool_definitions_has_217_unique_tools` (function, line 234) calls 1 linked, 6 skipped (local-receiver 6)
+- `tool_definitions_has_219_unique_tools` (function, line 234) calls 1 linked, 6 skipped (local-receiver 6)
 - `mcp_schema_to_handler_parity_for_all_tools` (function, line 247) calls 7 linked, 16 skipped (local-receiver 16)
 - `phase_l_and_m_mcp_tools_roundtrip_and_undo` (function, line 316) calls 8 linked, 14 skipped (local-receiver 14)
 - `g1_character_set_node_skinned_roundtrip_and_inspect_weights` (function, line 416) calls 7 linked, 12 skipped (local-receiver 12)

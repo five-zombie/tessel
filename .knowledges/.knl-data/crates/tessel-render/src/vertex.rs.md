@@ -31,13 +31,13 @@
 - `ClayUniform.from_studio_config` (method, line 437) calls 4 linked, 4 skipped (local-receiver 4)
 - `CameraUniform` (struct, line 459)
 - `MaterialUniform` (struct, line 469)
-- `MaterialUniform.default` (method, line 489)
-- `ShadowMapUniform` (struct, line 507)
-- `ShadowMapUniform.default` (method, line 546) calls 2 linked, 2 skipped (local-receiver 2)
-- `GpuSceneLight` (struct, line 579)
-- `SceneLightsUniform` (struct, line 593)
-- `SceneLightsUniform.default` (method, line 600) calls 0 linked, 1 skipped (local-receiver 1)
-- `SceneLightsUniform.from_scene` (method, line 607) calls 3 linked, 15 skipped (local-receiver 15)
-- `mf4b_packed_vertex_and_gpu_transform_sizes_match_specs` (function, line 652)
-- `mf4b_snorm8_and_unorm8_packing_is_exact_on_cardinal_normals_and_nan_safe` (function, line 662) calls 2 linked, 0 skipped
-- `mf4b_clay_uniform_syncs_studio_render_config_fog` (function, line 700) calls 2 linked, 0 skipped
+- `MaterialUniform.default` (method, line 493)
+- `ShadowMapUniform` (struct, line 512)
+- `ShadowMapUniform.default` (method, line 551) calls 2 linked, 2 skipped (local-receiver 2)
+- `GpuSceneLight` (struct, line 584)
+- `SceneLightsUniform` (struct, line 598)
+- `SceneLightsUniform.default` (method, line 605) calls 0 linked, 1 skipped (local-receiver 1)
+- `SceneLightsUniform.from_scene` (method, line 612) calls 3 linked, 15 skipped (local-receiver 15)
+- `mf4b_packed_vertex_and_gpu_transform_sizes_match_specs` (function, line 657)
+- `mf4b_snorm8_and_unorm8_packing_is_exact_on_cardinal_normals_and_nan_safe` (function, line 667) calls 2 linked, 0 skipped
+- `mf4b_clay_uniform_syncs_studio_render_config_fog` (function, line 705) calls 2 linked, 0 skipped

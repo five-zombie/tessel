@@ -1,0 +1,17 @@
+# crates/tessel-core/src/mesh/pattern.rs
+
+- imports: 4 exact, 0 lazy (18 specifiers unresolved)
+- `ProceduralPatternKind` (enum, line 19)
+- `ProceduralPatternKind.parse` (method, line 29) calls 0 linked, 7 skipped (local-receiver 3, external-callee 4)
+- `ProceduralPatternKind.as_str` (method, line 40)
+- `PatternFillParams` (struct, line 52)
+- `PatternFillParams.from_primary` (method, line 85) calls 2 linked, 12 skipped (local-receiver 12)
+- `PatternFillOutput` (struct, line 121)
+- `generate_pattern_texture` (function, line 128) calls 19 linked, 38 skipped (local-receiver 33, ambiguous-callee 3, external-callee 2)
+- `rotate_uv` (function, line 292)
+- `smoothstep` (function, line 297) calls 0 linked, 2 skipped (local-receiver 2)
+- `wrap_cell_id` (function, line 303) calls 0 linked, 1 skipped (local-receiver 1)
+- `eval_pattern_sample` (function, line 312) calls 33 linked, 59 skipped (local-receiver 59)
+- `channel_stddev` (function, line 515) calls 0 linked, 7 skipped (local-receiver 7)
+- `all_four_procedural_patterns_generate_distinct_albedo_and_auto_normals` (function, line 540) calls 6 linked, 13 skipped (local-receiver 13)
+- `pattern_fill_triplanar_bake_succeeds_and_rejects_non_finite` (function, line 593) calls 5 linked, 3 skipped (local-receiver 2, external-callee 1)

@@ -30,3 +30,4 @@
 - `smoke_c2d_mipmaps_anisotropy_cubemap_and_planar_reflections` (function, line 4226) calls 18 linked, 75 skipped (local-receiver 58, external-callee 17)
 - `smoke_c2e_projected_decals_crack_moss_stain_zero_zfighting_and_msaa_parity` (function, line 4524) calls 14 linked, 51 skipped (local-receiver 37, external-callee 14)
 - `smoke_c2f_static_draw_call_batching_reduces_draws_preserves_hierarchy_outlines_and_dirty_rebuild` (function, line 4748) calls 9 linked, 60 skipped (local-receiver 49, external-callee 11)
+- `smoke_c3a_smart_material_noise_triplanar_patterns_and_pbr_presets` (function, line 4963) calls 11 linked, 66 skipped (local-receiver 57, external-callee 9)

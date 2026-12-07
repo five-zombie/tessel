@@ -40,7 +40,7 @@
     - `post-v5-9-soft-shadows-sss-and-dissolve-plan.md` (`C2a–C2b: DONE`, commit `0e9cb7e`)
     - `post-v5-9-post-process-grading-dof-and-reflections-plan.md` (`C2c–C2d: DONE`, commit `354388d`)
     - `post-v5-9-decals-and-static-batching-plan.md` (`C2e–C2f: DONE`, commit `47cc0f7`)
-    - `post-v5-9-smart-materials-gradient-and-palette-utils-plan.md` (`C3a: PENDING; C3b: DONE`)
+    - `post-v5-9-smart-materials-gradient-and-palette-utils-plan.md` (`C3a–C3b: DONE`, commit `123a419`)
     - `post-v5-9-procedural-modeling-array-scatter-sweep-plan.md` (`D1a: DONE; D1b: PENDING`)
     - `post-v5-9-mesh-topology-modifiers-and-spatial-edit-plan.md` (`D1c–D1d: PENDING`)
     - `post-v5-9-csg-sculpt-remesh-and-billboards-plan.md` (`D2a–D2b: PENDING`)
