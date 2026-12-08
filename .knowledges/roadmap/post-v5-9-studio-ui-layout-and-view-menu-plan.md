@@ -1,6 +1,6 @@
 # Post-v5.9 Studio UI Layout, View Menu Checkboxes & Panel Ergonomics Plan
 
-**Status:** `PENDING` (`UL1–UL4: PENDING`)
+**Status:** `DONE` (`UL1–UL4: DONE`)
 
 ## Model Routing
 
@@ -37,16 +37,16 @@ Hasil pemindaian UI (`crates/tessel-app/src/ui/`) menunjukkan beberapa titik yan
 
 | Fase | Ruang Lingkup Utama | Crates | `contract_change` | `complexity` | `risk` | `required_model` | `effort` | Status |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **UL1** | Menu Bar `File \| Edit \| View \| Help` dengan sub-menu & sub-sub-menu checkbox `[x]` (`Panels`, `Viewport Overlays`, `Workspace Presets`) + `UiVisibilitySettings` | 1 (`app`) | `false` | `low` | `low` | **`hydrogen`** | **`medium`** | `PENDING` |
-| **UL2** | Sidebar Kiri fleksibel (`toolbar.rs`, `studio_panel.rs`): slim *icon rail* (~48–56px), collapse/expand, & toggle hide/show | 1 (`app`) | `false` | `low` | `low` | **`hydrogen`** | **`low`** | `PENDING` |
-| **UL3** | Sidebar Kanan berbasis Tab (`Scene`, `Properties`, `World`, `AI`) di `inspector.rs` + integrasi filter checkbox dari menu `View` | 1 (`app`) | `false` | `medium` | `low` | **`hydrogen`** | **`medium`** | `PENDING` |
-| **UL4** | Ringkaskan `show_viewport_hud` (grouping kontrol sekunder) + toggle visibilitas `Viewport HUD` & `Camera Helper Dock` via menu `View` | 1 (`app`) | `false` | `low` | `low` | **`hydrogen`** | **`low`** | `PENDING` |
+| **UL1** | Menu Bar `File \| Edit \| View \| Help` dengan sub-menu & sub-sub-menu checkbox `[x]` (`Panels`, `Viewport Overlays`, `Workspace Presets`) + `UiVisibilitySettings` | 1 (`app`) | `false` | `low` | `low` | **`hydrogen`** | **`medium`** | `DONE` |
+| **UL2** | Sidebar Kiri fleksibel (`toolbar.rs`, `studio_panel.rs`): slim *icon rail* (~48–56px), collapse/expand, & toggle hide/show | 1 (`app`) | `false` | `low` | `low` | **`hydrogen`** | **`low`** | `DONE` |
+| **UL3** | Sidebar Kanan berbasis Tab (`Scene`, `Properties`, `World`, `AI`) di `inspector.rs` + integrasi filter checkbox dari menu `View` | 1 (`app`) | `false` | `medium` | `low` | **`hydrogen`** | **`medium`** | `DONE` |
+| **UL4** | Ringkaskan `show_viewport_hud` (grouping kontrol sekunder) + toggle visibilitas `Viewport HUD` & `Camera Helper Dock` via menu `View` | 1 (`app`) | `false` | `low` | `low` | **`hydrogen`** | **`low`** | `DONE` |
 
 ---
 
 ## 3. Rincian Eksekusi per Fase
 
-### Fase UL1 — Menu Bar `File | Edit | View | Help` & `UiVisibilitySettings` (`PENDING`)
+### Fase UL1 — Menu Bar `File | Edit | View | Help` & `UiVisibilitySettings` (`DONE`)
 1. **`crates/tessel-app/src/settings.rs` & `app.rs`**:
    - Tambah struct `UiVisibilitySettings` (panel & overlay booleans + active sidebar tab + compact toolbar toggle) yang tersimpan persisten di `settings.json`.
 2. **`crates/tessel-app/src/ui/top_bar.rs`**:
@@ -56,12 +56,12 @@ Hasil pemindaian UI (`crates/tessel-app/src/ui/`) menunjukkan beberapa titik yan
      - **`Viewport Overlays`**: `Top-Right HUD`, `Camera Helper Dock`, `Transform Gizmo`, `Grid & Axis`, `Sun & Camera Gadgets`, `Light Gizmos`.
      - **`Workspace Presets`**: `Default`, `Modeling`, `Studio Assembly`, `Clean Viewport` (1-klik mengatur visibilitas panel).
 
-### Fase UL2 — Collapsible & Slim Left Toolbar Rail (`PENDING`)
+### Fase UL2 — Collapsible & Slim Left Toolbar Rail (`DONE`)
 1. **`crates/tessel-app/src/ui/toolbar.rs` & `studio_panel.rs`**:
    - Lepas penguncian kaku `.exact_width(112.0).resizable(false)`.
    - Sediakan mode *slim icon rail* ramping (~48–56px, atau expanded saat dibutuhkan) + toggle show/hide lewat menu `View → Panels → Left Toolbar` & shortcut.
 
-### Fase UL3 — Tabbed & Modular Right Sidebar (`PENDING`)
+### Fase UL3 — Tabbed & Modular Right Sidebar (`DONE`)
 1. **`crates/tessel-app/src/ui/inspector.rs`**:
    - Pisahkan tumpukan 10–13 section menjadi Tab ringkas: **`Scene`** (`Outliner` + `Studio Assembly` / `Poly Tier`), **`Properties`** (`Transform & Material` + `Palette` + `Mesh/Rig/Pixel`), **`World`** (`Camera` + `Lighting` + `Environment & Grid` + `Sumi-e`), dan **`AI`** (`Direct AI`).
    - Sembunyikan otomatis tab/section yang di-uncheck di menu `View → Panels`.
@@ -70,7 +70,7 @@ Hasil pemindaian UI (`crates/tessel-app/src/ui/`) menunjukkan beberapa titik yan
    - **Tab `Scene` & Export Dialog**: Dialog `Array` & `Scatter` (`au-022`), serta kontrol Export Dialog (`generate_lods`, `merge_texture_atlas`, `atlas_max_size`, `preserve_instances`, `split_palette_materials`) dan panel visual `Scene Budget` (`au-028`).
    - **Character Timeline & `FloorClamp` Drawer**: Kontrol `contact_chains` kustom multi-kaki (quadruped), pilihan multi-surface node di `FloorClamp`, dan indikator visual keyframe morph di kanvas Timeline (`au-017`).
 
-### Fase UL4 — Minimalist & Toggleable Viewport HUD (`PENDING`)
+### Fase UL4 — Minimalist & Toggleable Viewport HUD (`DONE`)
 1. **`crates/tessel-app/src/ui/viewport.rs`**:
    - Ringkaskan `show_viewport_hud` agar ikon yang jarang dipakai (*Zoom +/-*, *View Presets*, *BG*) terkelompok rapi dalam dropdown/sub-menu kecil tanpa menutupi sudut viewport.
    - Hubungkan visibilitas `Viewport HUD` & `Camera Helper Dock` ke `UiVisibilitySettings` di menu `View → Viewport Overlays`.

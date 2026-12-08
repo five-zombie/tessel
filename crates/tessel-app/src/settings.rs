@@ -162,6 +162,196 @@ impl DefaultViewportBackground {
     }
 }
 
+/// Active tab in the right-hand Inspector sidebar (`UL3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InspectorTab {
+    #[default]
+    Scene,
+    Properties,
+    World,
+    Ai,
+}
+
+impl InspectorTab {
+    pub const ALL: [Self; 4] = [Self::Scene, Self::Properties, Self::World, Self::Ai];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Scene => "Scene",
+            Self::Properties => "Properties",
+            Self::World => "World",
+            Self::Ai => "AI",
+        }
+    }
+}
+
+/// One-click workspace layout presets in `View → Workspace Presets` (`UL1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiWorkspacePreset {
+    Default,
+    Modeling,
+    StudioAssembly,
+    CleanViewport,
+}
+
+impl UiWorkspacePreset {
+    pub const ALL: [Self; 4] = [
+        Self::Default,
+        Self::Modeling,
+        Self::StudioAssembly,
+        Self::CleanViewport,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Modeling => "Modeling",
+            Self::StudioAssembly => "Studio Assembly",
+            Self::CleanViewport => "Clean Viewport",
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Persistent panel, sidebar, and viewport overlay visibility settings (`UL1`–`UL4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiVisibilitySettings {
+    #[serde(default = "default_true")]
+    pub left_toolbar: bool,
+    #[serde(default = "default_true")]
+    pub left_toolbar_compact: bool,
+    #[serde(default = "default_true")]
+    pub right_sidebar: bool,
+    #[serde(default)]
+    pub active_inspector_tab: InspectorTab,
+    #[serde(default = "default_true")]
+    pub panel_outliner: bool,
+    #[serde(default = "default_true")]
+    pub panel_transform_material: bool,
+    #[serde(default = "default_true")]
+    pub panel_palette: bool,
+    #[serde(default = "default_true")]
+    pub panel_camera: bool,
+    #[serde(default = "default_true")]
+    pub panel_lighting: bool,
+    #[serde(default = "default_true")]
+    pub panel_environment_grid: bool,
+    #[serde(default = "default_true")]
+    pub panel_direct_ai: bool,
+    #[serde(default = "default_true")]
+    pub animation_timeline: bool,
+    #[serde(default = "default_true")]
+    pub status_bar: bool,
+    #[serde(default = "default_true")]
+    pub viewport_hud: bool,
+    #[serde(default = "default_true")]
+    pub camera_helper_dock: bool,
+    #[serde(default = "default_true")]
+    pub transform_gizmo: bool,
+    #[serde(default = "default_true")]
+    pub grid_and_axis: bool,
+    #[serde(default = "default_true")]
+    pub sun_camera_gadgets: bool,
+    #[serde(default = "default_true")]
+    pub light_gizmos: bool,
+}
+
+impl Default for UiVisibilitySettings {
+    fn default() -> Self {
+        Self {
+            left_toolbar: true,
+            left_toolbar_compact: true,
+            right_sidebar: true,
+            active_inspector_tab: InspectorTab::Scene,
+            panel_outliner: true,
+            panel_transform_material: true,
+            panel_palette: true,
+            panel_camera: true,
+            panel_lighting: true,
+            panel_environment_grid: true,
+            panel_direct_ai: true,
+            animation_timeline: true,
+            status_bar: true,
+            viewport_hud: true,
+            camera_helper_dock: true,
+            transform_gizmo: true,
+            grid_and_axis: true,
+            sun_camera_gadgets: true,
+            light_gizmos: true,
+        }
+    }
+}
+
+impl UiVisibilitySettings {
+    /// Applies a one-click workspace layout preset (`UL1`).
+    pub fn apply_preset(&mut self, preset: UiWorkspacePreset) {
+        match preset {
+            UiWorkspacePreset::Default => {
+                *self = Self::default();
+            }
+            UiWorkspacePreset::Modeling => {
+                self.left_toolbar = true;
+                self.left_toolbar_compact = true;
+                self.right_sidebar = true;
+                self.active_inspector_tab = InspectorTab::Properties;
+                self.panel_outliner = true;
+                self.panel_transform_material = true;
+                self.panel_palette = true;
+                self.panel_camera = false;
+                self.panel_lighting = false;
+                self.panel_environment_grid = false;
+                self.panel_direct_ai = false;
+                self.animation_timeline = false;
+                self.status_bar = true;
+                self.viewport_hud = true;
+                self.camera_helper_dock = false;
+                self.transform_gizmo = true;
+                self.grid_and_axis = true;
+                self.sun_camera_gadgets = false;
+                self.light_gizmos = false;
+            }
+            UiWorkspacePreset::StudioAssembly => {
+                self.left_toolbar = true;
+                self.left_toolbar_compact = false;
+                self.right_sidebar = true;
+                self.active_inspector_tab = InspectorTab::Scene;
+                self.panel_outliner = true;
+                self.panel_transform_material = true;
+                self.panel_palette = false;
+                self.panel_camera = true;
+                self.panel_lighting = true;
+                self.panel_environment_grid = true;
+                self.panel_direct_ai = true;
+                self.animation_timeline = false;
+                self.status_bar = true;
+                self.viewport_hud = true;
+                self.camera_helper_dock = true;
+                self.transform_gizmo = true;
+                self.grid_and_axis = true;
+                self.sun_camera_gadgets = true;
+                self.light_gizmos = true;
+            }
+            UiWorkspacePreset::CleanViewport => {
+                self.left_toolbar = false;
+                self.right_sidebar = false;
+                self.animation_timeline = false;
+                self.status_bar = false;
+                self.viewport_hud = false;
+                self.camera_helper_dock = false;
+                self.transform_gizmo = true;
+                self.grid_and_axis = true;
+                self.sun_camera_gadgets = false;
+                self.light_gizmos = false;
+            }
+        }
+    }
+}
+
 /// Non-secret user settings persisted to `<config_dir>/settings.json`.
 /// API keys are stored separately in the OS Keyring.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,6 +367,8 @@ pub struct AppSettings {
     pub workspaces: Vec<WorkspaceEntry>,
     #[serde(default)]
     pub default_viewport_background: DefaultViewportBackground,
+    #[serde(default)]
+    pub ui_visibility: UiVisibilitySettings,
 }
 
 impl Default for AppSettings {
@@ -195,6 +387,7 @@ impl Default for AppSettings {
             recent_projects: Vec::new(),
             workspaces: Vec::new(),
             default_viewport_background: DefaultViewportBackground::default(),
+            ui_visibility: UiVisibilitySettings::default(),
         }
     }
 }
@@ -838,5 +1031,37 @@ mod tests {
         for preset in DefaultStudioBgPreset::ALL {
             assert!(preset.to_environment_settings().validated().is_ok());
         }
+    }
+
+    #[test]
+    fn ul1_ui_visibility_settings_roundtrip_legacy_and_presets() {
+        let legacy_json = serde_json::json!({
+            "ai_provider": "Ollama",
+            "ai_model": "qwen2.5-coder:7b",
+            "ai_base_url": "http://127.0.0.1:11434",
+            "allowed_export_dir": "/tmp/exports",
+            "recent_projects": []
+        });
+        let legacy: AppSettings = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy.ui_visibility, UiVisibilitySettings::default());
+        assert!(legacy.ui_visibility.left_toolbar);
+        assert!(legacy.ui_visibility.right_sidebar);
+        assert!(legacy.ui_visibility.viewport_hud);
+
+        let mut vis = UiVisibilitySettings::default();
+        vis.apply_preset(UiWorkspacePreset::CleanViewport);
+        assert!(!vis.left_toolbar);
+        assert!(!vis.right_sidebar);
+        assert!(!vis.viewport_hud);
+        assert!(!vis.status_bar);
+
+        vis.apply_preset(UiWorkspacePreset::Modeling);
+        assert!(vis.left_toolbar);
+        assert!(vis.right_sidebar);
+        assert_eq!(vis.active_inspector_tab, InspectorTab::Properties);
+        assert!(!vis.panel_direct_ai);
+
+        vis.apply_preset(UiWorkspacePreset::Default);
+        assert_eq!(vis, UiVisibilitySettings::default());
     }
 }

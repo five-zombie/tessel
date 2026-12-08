@@ -1951,11 +1951,14 @@ impl Default for StudioState {
             gizmo_drag: None,
             gizmo_mode: tessel_render::TransformGizmoMode::Move,
             rotate_axis_mode: ui::viewport::RotateAxisMode::Free,
-            show_transform_gizmo: true,
+            show_transform_gizmo: settings.ui_visibility.transform_gizmo,
             outliner_rename: ui::inspector::OutlinerRenameState::default(),
             scene_gadget_drag: None,
             selected_showcase_camera: None,
-            gadget_visibility: ui::viewport::ViewportGadgetVisibility::default(),
+            gadget_visibility: ui::viewport::ViewportGadgetVisibility {
+                camera: settings.ui_visibility.sun_camera_gadgets,
+                sun: settings.ui_visibility.sun_camera_gadgets,
+            },
             interaction_tool: ui::viewport::ViewportInteractionTool::default(),
             free_view: false,
             pan_view: false,
@@ -2534,8 +2537,32 @@ impl GpuState {
                     &mut studio.export_dialog.open,
                     mcp_port,
                     is_studio_workspace,
+                    &mut studio.settings.ui_visibility,
                 )
             };
+            if bar.ui_visibility_changed {
+                studio.show_transform_gizmo = studio.settings.ui_visibility.transform_gizmo;
+                let sg = studio.settings.ui_visibility.sun_camera_gadgets;
+                studio.gadget_visibility.camera = sg;
+                studio.gadget_visibility.sun = sg;
+                if let Some(show_grid) = bar.grid_toggled {
+                    let tab = studio.tabs.active_mut();
+                    tab.camera_2d.show_grid = show_grid;
+                    if !tab.scene.is_view_renderer_locked()
+                        && tab.scene.environment.show_grid != show_grid
+                    {
+                        let mut next_env = tab.scene.environment;
+                        next_env.show_grid = show_grid;
+                        ui::exec_history(
+                            ctx,
+                            &mut tab.history,
+                            &mut tab.scene,
+                            tessel_core::Command::SetEnvironmentSettings(next_env),
+                        );
+                    }
+                }
+                let _ = studio.settings.save(&studio.paths);
+            }
             top_actions.open_mcp |= bar.open_mcp;
             top_actions.save_project |= bar.save_project;
             top_actions.save_as_project |= bar.save_as_project;
@@ -2588,9 +2615,9 @@ impl GpuState {
                 }
             }
 
-            {
+            if studio.settings.ui_visibility.status_bar {
                 let tab = studio.tabs.active();
-                ui::status_bar::show_status_bar(
+                match ui::status_bar::show_status_bar(
                     ctx,
                     &tab.scene,
                     &tab.history,
@@ -2601,36 +2628,57 @@ impl GpuState {
                     studio.pan_axis_lock,
                     studio.walk_view,
                     tab.is_dirty(),
-                );
+                    is_studio_workspace,
+                ) {
+                    ui::status_bar::StatusBarAction::None => {}
+                    ui::status_bar::StatusBarAction::NewTessel => {
+                        top_actions.new_project = true;
+                    }
+                    ui::status_bar::StatusBarAction::NewTesselStudio => {
+                        top_actions.new_studio_project = true;
+                    }
+                }
             }
             {
                 let tab = studio.tabs.active_mut();
-                ui::timeline::show_timeline(ctx, &mut tab.scene, &mut tab.history);
-                if tab.is_studio_workspace() {
-                    let studio_tb = ui::studio_panel::show_studio_left_toolbar(
-                        ctx,
-                        &mut tab.scene,
-                        &mut tab.history,
-                        &mut studio.interaction_tool,
-                        &mut studio.show_transform_gizmo,
-                        &mut studio.gizmo_mode,
-                        &mut studio.free_view,
-                    );
-                    top_actions.import_studio_tessel_folder |= studio_tb.import_tessel_folder;
-                    top_actions.import_studio_mesh_module |= studio_tb.import_mesh_module;
-                    top_actions.toggle_view_renderer |= studio_tb.toggle_view_renderer;
-                } else {
-                    rig_io.merge(ui::toolbar::show_toolbar(
-                        ctx,
-                        &mut tab.scene,
-                        &mut tab.history,
-                        &mut studio.interaction_tool,
-                        &mut studio.free_view,
-                    ));
+                if studio.settings.ui_visibility.animation_timeline {
+                    ui::timeline::show_timeline(ctx, &mut tab.scene, &mut tab.history);
+                }
+                if studio.settings.ui_visibility.left_toolbar {
+                    let prev_compact = studio.settings.ui_visibility.left_toolbar_compact;
+                    if tab.is_studio_workspace() {
+                        let studio_tb = ui::studio_panel::show_studio_left_toolbar(
+                            ctx,
+                            &mut tab.scene,
+                            &mut tab.history,
+                            &mut studio.interaction_tool,
+                            &mut studio.show_transform_gizmo,
+                            &mut studio.gizmo_mode,
+                            &mut studio.free_view,
+                            &mut studio.settings.ui_visibility.left_toolbar_compact,
+                        );
+                        top_actions.import_studio_tessel_folder |= studio_tb.import_tessel_folder;
+                        top_actions.import_studio_mesh_module |= studio_tb.import_mesh_module;
+                        top_actions.toggle_view_renderer |= studio_tb.toggle_view_renderer;
+                    } else {
+                        rig_io.merge(ui::toolbar::show_toolbar(
+                            ctx,
+                            &mut tab.scene,
+                            &mut tab.history,
+                            &mut studio.interaction_tool,
+                            &mut studio.free_view,
+                            &mut studio.settings.ui_visibility.left_toolbar_compact,
+                        ));
+                    }
+                    if studio.settings.ui_visibility.left_toolbar_compact != prev_compact {
+                        let _ = studio.settings.save(&studio.paths);
+                    }
                 }
             }
             let prev_uid_before_inspector = studio.tabs.active().scene.scene_uid();
-            {
+            if studio.settings.ui_visibility.right_sidebar {
+                let mut ui_vis = studio.settings.ui_visibility;
+                let prev_tab = ui_vis.active_inspector_tab;
                 let active_tab_id = studio.tabs.active_id();
                 let tab = studio.tabs.active_mut();
                 rig_io.merge(ui::inspector::show_inspector(
@@ -2653,7 +2701,12 @@ impl GpuState {
                     &mut tab.render_preview,
                     &mut studio.interaction_tool,
                     &mut studio.outliner_rename,
+                    &mut ui_vis,
                 ));
+                studio.settings.ui_visibility = ui_vis;
+                if ui_vis.active_inspector_tab != prev_tab {
+                    let _ = studio.settings.save(&studio.paths);
+                }
             }
             if studio.tabs.active().scene.scene_uid() != prev_uid_before_inspector {
                 studio.sync_after_external_scene_replace();
@@ -2698,6 +2751,7 @@ impl GpuState {
                     &mut studio.pan_axis_lock,
                     &mut studio.walk_view,
                     &mut tab.render_preview,
+                    &studio.settings.ui_visibility,
                 );
                 if tab.scene.view_renderer.active
                     && tab.scene.view_renderer.active_helper
@@ -3797,6 +3851,7 @@ impl GpuState {
                 filename,
                 format,
                 options,
+                glb_options,
             } => {
                 if studio.jobs.standard_export.is_busy() {
                     studio.export_dialog.status_message =
@@ -3808,14 +3863,25 @@ impl GpuState {
                     studio.jobs.standard_export.spawn(move || {
                         std::fs::create_dir_all(&output_dir)
                             .map_err(|err| format!("Failed to create output dir: {err}"))?;
-                        tessel_io::export_scene_to_dir_with_options(
-                            &scene,
-                            &output_dir,
-                            &filename,
-                            format,
-                            options,
-                        )
-                        .map(|report| {
+                        let res = if format == tessel_io::ExportFormat::Glb {
+                            tessel_io::export_scene_to_dir_in_sandbox_with_glb_options(
+                                &scene,
+                                &output_dir,
+                                &filename,
+                                format,
+                                glb_options,
+                                false,
+                            )
+                        } else {
+                            tessel_io::export_scene_to_dir_with_options(
+                                &scene,
+                                &output_dir,
+                                &filename,
+                                format,
+                                options,
+                            )
+                        };
+                        res.map(|report| {
                             format!(
                                 "Saved {} ({} bytes, {} tris)",
                                 report.output_path, report.file_size_bytes, report.triangles

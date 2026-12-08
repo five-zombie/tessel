@@ -55,6 +55,14 @@ pub fn status_bar_hints(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StatusBarAction {
+    #[default]
+    None,
+    NewTessel,
+    NewTesselStudio,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn show_status_bar(
     ctx: &egui::Context,
@@ -67,7 +75,9 @@ pub fn show_status_bar(
     pan_axis_lock: PanAxisLock,
     walk_view: bool,
     unsaved: bool,
-) {
+    is_studio_workspace: bool,
+) -> StatusBarAction {
+    let mut action = StatusBarAction::None;
     let frame = Frame::NONE
         .fill(tokens::SURFACE)
         .inner_margin(Margin::symmetric(12, 4))
@@ -79,6 +89,42 @@ pub fn show_status_bar(
         .show(ctx, |ui| {
             let view_locked = scene.is_view_renderer_locked();
             ui.horizontal_centered(|ui| {
+                let ws_label = if is_studio_workspace {
+                    "TESSEL STUDIO ▾"
+                } else {
+                    "TESSEL ▾"
+                };
+                let ws_color = if is_studio_workspace {
+                    tokens::PRIMARY
+                } else {
+                    tokens::ON_SURFACE_VARIANT
+                };
+                ui.menu_button(
+                    RichText::new(ws_label).strong().monospace().size(10.5).color(ws_color),
+                    |ui| {
+                        ui.set_min_width(210.0);
+                        if ui
+                            .selectable_label(!is_studio_workspace, "Tessel (.tessel Asset)")
+                            .clicked()
+                        {
+                            action = StatusBarAction::NewTessel;
+                            ui.close_menu();
+                        }
+                        if ui
+                            .selectable_label(
+                                is_studio_workspace,
+                                "Tessel Studio (.tesselstudio Assembly)",
+                            )
+                            .clicked()
+                        {
+                            action = StatusBarAction::NewTesselStudio;
+                            ui.close_menu();
+                        }
+                    },
+                )
+                .response
+                .on_hover_text("Workspace Switcher (Tessel ↔ Tessel Studio)");
+                ui.separator();
                 if view_locked {
                     let badge = match scene.view_renderer.active_helper {
                         ViewRendererHelper::CameraWalkNoclip => "VIEW RENDERER · NOCLIP",
@@ -212,6 +258,7 @@ pub fn show_status_bar(
                 });
             });
         });
+    action
 }
 
 #[cfg(test)]
@@ -285,6 +332,7 @@ mod tests {
                 PanAxisLock::Free,
                 false,
                 true,
+                false,
             );
         });
         assert!(!out.shapes.is_empty());

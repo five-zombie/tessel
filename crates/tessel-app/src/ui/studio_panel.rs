@@ -35,6 +35,7 @@ pub fn show_studio_left_toolbar(
     show_transform_gizmo: &mut bool,
     gizmo_mode: &mut TransformGizmoMode,
     free_view: &mut bool,
+    compact: &mut bool,
 ) -> StudioToolbarActions {
     let mut actions = StudioToolbarActions::default();
     let view_locked = scene.is_view_renderer_locked();
@@ -44,36 +45,62 @@ pub fn show_studio_left_toolbar(
         .inner_margin(Margin::symmetric(6, 10))
         .stroke(Stroke::new(1.0_f32, tokens::OUTLINE_VARIANT));
 
-    egui::SidePanel::left("tessel_toolbar")
-        .exact_width(118.0)
-        .resizable(false)
+    let panel_id = if *compact {
+        "tessel_toolbar_slim"
+    } else {
+        "tessel_toolbar"
+    };
+    egui::SidePanel::left(panel_id)
+        .default_width(if *compact { 56.0 } else { 118.0 })
+        .width_range(48.0..=220.0)
+        .resizable(true)
         .frame(frame)
         .show(ctx, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.label(
-                    RichText::new(if view_locked {
-                        "READ-ONLY"
+            ui.horizontal(|ui| {
+                if !*compact {
+                    ui.label(
+                        RichText::new(if view_locked {
+                            "READ-ONLY"
+                        } else {
+                            "STUDIO"
+                        })
+                        .strong()
+                        .monospace()
+                        .size(9.5)
+                        .color(tokens::PRIMARY),
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let toggle_label = if *compact { "»" } else { "«" };
+                    let toggle_tip = if *compact {
+                        "Expand Studio Left Toolbar"
                     } else {
-                        "STUDIO"
-                    })
-                    .strong()
-                    .monospace()
-                    .size(9.5)
-                    .color(tokens::PRIMARY),
-                );
+                        "Collapse to Slim Icon Rail"
+                    };
+                    if ui
+                        .small_button(toggle_label)
+                        .on_hover_text(toggle_tip)
+                        .clicked()
+                    {
+                        *compact = !*compact;
+                    }
+                });
             });
             ui.separator();
 
-            ui.add_enabled_ui(!view_locked, |ui| {
-                ui.label(
-                    RichText::new("IMPORT")
-                        .strong()
-                        .size(9.5)
-                        .color(tokens::ON_SURFACE_VARIANT),
-                );
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.add_enabled_ui(!view_locked, |ui| {
+                if !*compact {
+                    ui.label(
+                        RichText::new("IMPORT")
+                            .strong()
+                            .size(9.5)
+                            .color(tokens::ON_SURFACE_VARIANT),
+                    );
+                }
                 if studio_action_button(
                     ui,
-                    "+ .tessel",
+                    if *compact { "+Tes" } else { "+ .tessel" },
                     false,
                     "Import standalone .tessel asset folder into main group-scene or selected child-group",
                 ) {
@@ -81,7 +108,7 @@ pub fn show_studio_left_toolbar(
                 }
                 if studio_action_button(
                     ui,
-                    "+ .glb / .obj",
+                    if *compact { "+3D" } else { "+ .glb / .obj" },
                     false,
                     "Import .glb or .obj module into main group-scene or selected child-group",
                 ) {
@@ -92,15 +119,17 @@ pub fn show_studio_left_toolbar(
                 ui.separator();
                 ui.add_space(4.0);
 
-                ui.label(
-                    RichText::new("ASSEMBLY")
-                        .strong()
-                        .size(9.5)
-                        .color(tokens::ON_SURFACE_VARIANT),
-                );
+                if !*compact {
+                    ui.label(
+                        RichText::new("ASSEMBLY")
+                            .strong()
+                            .size(9.5)
+                            .color(tokens::ON_SURFACE_VARIANT),
+                    );
+                }
                 if studio_action_button(
                     ui,
-                    "Select",
+                    if *compact { "Sel" } else { "Select" },
                     *interaction_tool == ViewportInteractionTool::Select && !*show_transform_gizmo,
                     "Select group or object without gizmo",
                 ) {
@@ -110,7 +139,7 @@ pub fn show_studio_left_toolbar(
                 }
                 if studio_action_button(
                     ui,
-                    "Move",
+                    if *compact { "Mov" } else { "Move" },
                     *show_transform_gizmo && *gizmo_mode == TransformGizmoMode::Move,
                     "Translate selected module (W)",
                 ) {
@@ -121,7 +150,7 @@ pub fn show_studio_left_toolbar(
                 }
                 if studio_action_button(
                     ui,
-                    "Rotate",
+                    if *compact { "Rot" } else { "Rotate" },
                     *show_transform_gizmo && *gizmo_mode == TransformGizmoMode::Rotate,
                     "Rotate selected module (E)",
                 ) {
@@ -132,7 +161,7 @@ pub fn show_studio_left_toolbar(
                 }
                 if studio_action_button(
                     ui,
-                    "Scale",
+                    if *compact { "Scl" } else { "Scale" },
                     *show_transform_gizmo && *gizmo_mode == TransformGizmoMode::Scale,
                     "Scale selected module (R)",
                 ) {
@@ -146,7 +175,7 @@ pub fn show_studio_left_toolbar(
                 ui.add_enabled_ui(has_selection, |ui| {
                     if studio_action_button(
                         ui,
-                        "Snap Grid",
+                        if *compact { "Snap" } else { "Snap Grid" },
                         false,
                         "Snap selected node translation to studio grid spacing",
                     ) {
@@ -154,7 +183,7 @@ pub fn show_studio_left_toolbar(
                     }
                     if studio_action_button(
                         ui,
-                        "Ground Y=0",
+                        if *compact { "Y=0" } else { "Ground Y=0" },
                         false,
                         "Drop selected node onto the Y=0 ground plane",
                     ) {
@@ -166,15 +195,17 @@ pub fn show_studio_left_toolbar(
                 ui.separator();
                 ui.add_space(4.0);
 
-                ui.label(
-                    RichText::new("GROUPS")
-                        .strong()
-                        .size(9.5)
-                        .color(tokens::ON_SURFACE_VARIANT),
-                );
+                if !*compact {
+                    ui.label(
+                        RichText::new("GROUPS")
+                            .strong()
+                            .size(9.5)
+                            .color(tokens::ON_SURFACE_VARIANT),
+                    );
+                }
                 if studio_action_button(
                     ui,
-                    "+ Main Group",
+                    if *compact { "+Grp" } else { "+ Main Group" },
                     false,
                     "Create a new top-level group-scenes/<name> entry",
                 ) {
@@ -184,7 +215,7 @@ pub fn show_studio_left_toolbar(
                 ui.add_enabled_ui(active_group.is_some(), |ui| {
                     if studio_action_button(
                         ui,
-                        "+ Child Group",
+                        if *compact { "+Sub" } else { "+ Child Group" },
                         false,
                         "Create a nested child-group under the selected group-scene",
                     ) {
@@ -199,15 +230,19 @@ pub fn show_studio_left_toolbar(
             ui.separator();
             ui.add_space(4.0);
 
-            ui.label(
-                RichText::new("WALKTHROUGH")
-                    .strong()
-                    .size(9.5)
-                    .color(tokens::ON_SURFACE_VARIANT),
-            );
+            if !*compact {
+                ui.label(
+                    RichText::new("WALKTHROUGH")
+                        .strong()
+                        .size(9.5)
+                        .color(tokens::ON_SURFACE_VARIANT),
+                );
+            }
             if studio_action_button(
                 ui,
-                if view_locked {
+                if *compact {
+                    if view_locked { "Exit" } else { "Walk" }
+                } else if view_locked {
                     "Exit Renderer"
                 } else {
                     "View Renderer"
@@ -217,6 +252,7 @@ pub fn show_studio_left_toolbar(
             ) {
                 actions.toggle_view_renderer = true;
             }
+            });
         });
 
     actions
@@ -912,6 +948,7 @@ mod tests {
         let mut show_gizmo = true;
         let mut gizmo_mode = TransformGizmoMode::Move;
         let mut free_view = false;
+        let mut compact = false;
 
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             let actions = show_studio_left_toolbar(
@@ -922,6 +959,7 @@ mod tests {
                 &mut show_gizmo,
                 &mut gizmo_mode,
                 &mut free_view,
+                &mut compact,
             );
             assert!(!actions.import_tessel_folder);
             assert!(!actions.import_mesh_module);

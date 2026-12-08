@@ -289,6 +289,7 @@ pub fn show_inspector(
     render_preview: &mut bool,
     interaction_tool: &mut super::viewport::ViewportInteractionTool,
     outliner_rename: &mut OutlinerRenameState,
+    ui_vis: &mut crate::settings::UiVisibilitySettings,
 ) -> super::RigIoRequests {
     let view_locked = scene.is_view_renderer_locked();
     if !view_locked {
@@ -329,26 +330,46 @@ pub fn show_inspector(
                     });
                 ui.add_space(6.0);
             }
+            ui.horizontal(|ui| {
+                for tab in crate::settings::InspectorTab::ALL {
+                    let active = ui_vis.active_inspector_tab == tab;
+                    if ui
+                        .selectable_label(
+                            active,
+                            RichText::new(tab.label()).strong().size(11.5).color(if active {
+                                tokens::PRIMARY
+                            } else {
+                                tokens::ON_SURFACE_VARIANT
+                            }),
+                        )
+                        .clicked()
+                    {
+                        ui_vis.active_inspector_tab = tab;
+                    }
+                }
+            });
+            ui.separator();
+            ui.add_space(4.0);
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let is_studio_workspace = super::active_tab_is_studio_workspace(ctx);
-                ui.add_enabled_ui(!view_locked, |ui| {
-                    if is_studio_workspace {
-                        show_inspector_group(
-                            ui,
-                            "inspector_group_studio_assembly",
-                            "Studio Assembly & Groups",
-                            true,
-                            |ui| {
-                                super::studio_panel::show_studio_assembly_inspector_section(
-                                    ui, scene, history,
-                                );
-                            },
-                        );
-                        ui.add_space(4.0);
-                        ui.separator();
-                        ui.add_space(4.0);
-                    } else {
-                        if scene.active_mode == AppMode::LowPoly {
+                ui.add_enabled_ui(!view_locked, |ui| match ui_vis.active_inspector_tab {
+                    crate::settings::InspectorTab::Scene => {
+                        if is_studio_workspace {
+                            show_inspector_group(
+                                ui,
+                                "inspector_group_studio_assembly",
+                                "Studio Assembly & Groups",
+                                true,
+                                |ui| {
+                                    super::studio_panel::show_studio_assembly_inspector_section(
+                                        ui, scene, history,
+                                    );
+                                },
+                            );
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                        } else if scene.active_mode == AppMode::LowPoly {
                             show_inspector_group(
                                 ui,
                                 "inspector_group_asset_poly_tier",
@@ -364,244 +385,268 @@ pub fn show_inspector(
                             ui.separator();
                             ui.add_space(4.0);
                         }
-                        show_inspector_group(
-                            ui,
-                            "inspector_group_palette",
-                            "Palette",
-                            true,
-                            |ui| {
-                                show_palette_section(ui, scene, history);
-                            },
-                        );
-                        ui.add_space(4.0);
-                        ui.separator();
-                        ui.add_space(4.0);
-                    }
-
-                    if !is_studio_workspace && scene.active_mode == AppMode::Pixel {
-                        show_inspector_group(
-                            ui,
-                            "inspector_group_pixel_layers",
-                            "Pixel Layers",
-                            true,
-                            |ui| {
-                                show_pixel_layers_section(ui, scene, history);
-                            },
-                        );
-                        ui.add_space(4.0);
-                        ui.separator();
-                        ui.add_space(4.0);
-                    } else if !is_studio_workspace && scene.active_mode == AppMode::Character {
-                        if let Some(io) = show_inspector_group(
-                            ui,
-                            "inspector_group_character_rig",
-                            "Character Rig",
-                            true,
-                            |ui| show_character_rig_section(ui, scene, history),
-                        ) {
-                            rig_io = io;
+                        if ui_vis.panel_outliner {
+                            show_inspector_group(
+                                ui,
+                                "inspector_group_outliner",
+                                "Scene Outliner",
+                                true,
+                                |ui| {
+                                    show_outliner_section(ui, scene, history, outliner_rename);
+                                },
+                            );
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.add_space(4.0);
                         }
-                        if scene.character_rig.is_some() {
+                        if !is_studio_workspace && scene.active_mode == AppMode::LowPoly {
+                            show_inspector_group(
+                                ui,
+                                "inspector_group_array_scatter",
+                                "Array & Scatter",
+                                false,
+                                |ui| {
+                                    show_array_and_scatter_section(ui, scene, history);
+                                },
+                            );
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                        }
+                        show_inspector_group(
+                            ui,
+                            "inspector_group_scene_budget",
+                            "Scene Budget",
+                            false,
+                            |ui| {
+                                show_scene_budget_section(ui, scene);
+                            },
+                        );
+                    }
+                    crate::settings::InspectorTab::Properties => {
+                        if ui_vis.panel_transform_material {
+                            show_inspector_group(
+                                ui,
+                                "inspector_group_transform",
+                                "Transform & Material",
+                                true,
+                                |ui| {
+                                    show_transform_section(
+                                        ui,
+                                        scene,
+                                        history,
+                                        show_viewport_gizmo,
+                                        gizmo_mode,
+                                        free_view,
+                                        render_preview,
+                                        interaction_tool,
+                                    );
+                                },
+                            );
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                        }
+                        if !is_studio_workspace && ui_vis.panel_palette {
+                            show_inspector_group(
+                                ui,
+                                "inspector_group_palette",
+                                "Palette",
+                                true,
+                                |ui| {
+                                    show_palette_section(ui, scene, history);
+                                },
+                            );
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                        }
+                        if !is_studio_workspace && scene.active_mode == AppMode::Pixel {
+                            show_inspector_group(
+                                ui,
+                                "inspector_group_pixel_layers",
+                                "Pixel Layers",
+                                true,
+                                |ui| {
+                                    show_pixel_layers_section(ui, scene, history);
+                                },
+                            );
                             ui.add_space(4.0);
                             ui.separator();
                             ui.add_space(4.0);
                             show_inspector_group(
                                 ui,
-                                "inspector_group_s5_rigging_solvers",
-                                "Rigging & Solvers",
+                                "inspector_group_pixel_onion_skin",
+                                "Onion Skin",
                                 false,
                                 |ui| {
-                                    super::inspector_s5::show_rigging_and_solvers_section(
+                                    super::inspector_s4::show_pixel_onion_skin_section(
                                         ui, scene, history,
                                     );
                                 },
                             );
-                        }
-                        ui.add_space(4.0);
-                        ui.separator();
-                        ui.add_space(4.0);
-                        show_inspector_group(
-                            ui,
-                            "inspector_group_s5_cloth_secondary",
-                            "Cloth & Secondary Motion",
-                            false,
-                            |ui| {
-                                super::inspector_s5::show_cloth_and_secondary_section(
-                                    ui, scene, history,
-                                );
-                            },
-                        );
-                        ui.add_space(4.0);
-                        ui.separator();
-                        ui.add_space(4.0);
-                    }
-
-                    show_inspector_group(
-                        ui,
-                        "inspector_group_outliner",
-                        "Scene Outliner",
-                        true,
-                        |ui| {
-                            show_outliner_section(ui, scene, history, outliner_rename);
-                        },
-                    );
-                    ui.add_space(4.0);
-                    ui.separator();
-                    ui.add_space(4.0);
-
-                    show_inspector_group(
-                        ui,
-                        "inspector_group_transform",
-                        "Transform & Material",
-                        true,
-                        |ui| {
-                            show_transform_section(
+                        } else if !is_studio_workspace && scene.active_mode == AppMode::Character {
+                            if let Some(io) = show_inspector_group(
                                 ui,
-                                scene,
-                                history,
-                                show_viewport_gizmo,
-                                gizmo_mode,
-                                free_view,
-                                render_preview,
-                                interaction_tool,
-                            );
-                        },
-                    );
-
-                    if !is_studio_workspace && scene.active_mode == AppMode::Pixel {
-                        ui.add_space(4.0);
-                        ui.separator();
-                        ui.add_space(4.0);
-                        show_inspector_group(
-                            ui,
-                            "inspector_group_pixel_onion_skin",
-                            "Onion Skin",
-                            false,
-                            |ui| {
-                                super::inspector_s4::show_pixel_onion_skin_section(
-                                    ui, scene, history,
+                                "inspector_group_character_rig",
+                                "Character Rig",
+                                true,
+                                |ui| show_character_rig_section(ui, scene, history),
+                            ) {
+                                rig_io = io;
+                            }
+                            if scene.character_rig.is_some() {
+                                ui.add_space(4.0);
+                                ui.separator();
+                                ui.add_space(4.0);
+                                show_inspector_group(
+                                    ui,
+                                    "inspector_group_s5_rigging_solvers",
+                                    "Rigging & Solvers",
+                                    false,
+                                    |ui| {
+                                        super::inspector_s5::show_rigging_and_solvers_section(
+                                            ui, scene, history,
+                                        );
+                                    },
                                 );
-                            },
-                        );
-                    }
-
-                    if !is_studio_workspace && scene.active_mode == AppMode::LowPoly {
-                        ui.add_space(4.0);
-                        ui.separator();
-                        ui.add_space(4.0);
-                        show_inspector_group(
-                            ui,
-                            "inspector_group_procedural_mesh",
-                            "Procedural Mesh",
-                            false,
-                            |ui| {
-                                super::inspector_s4::show_procedural_mesh_section(
-                                    ui, scene, history,
-                                );
-                            },
-                        );
-                        if let Some(lp_id) = scene.active_lowpoly_node() {
+                            }
                             ui.add_space(4.0);
                             ui.separator();
                             ui.add_space(4.0);
                             show_inspector_group(
                                 ui,
-                                "inspector_group_mesh_deformers",
-                                "Deformers & Pipeline",
+                                "inspector_group_s5_cloth_secondary",
+                                "Cloth & Secondary Motion",
                                 false,
                                 |ui| {
-                                    super::inspector_s4::show_mesh_deformers_and_pipeline_section(
-                                        ui, scene, history, lp_id,
+                                    super::inspector_s5::show_cloth_and_secondary_section(
+                                        ui, scene, history,
                                     );
                                 },
                             );
-                            ui.add_space(4.0);
-                            ui.separator();
-                            ui.add_space(4.0);
+                        } else if !is_studio_workspace && scene.active_mode == AppMode::LowPoly {
                             show_inspector_group(
                                 ui,
-                                "inspector_group_paint_bake",
-                                "Paint Layers & Bake Maps",
+                                "inspector_group_procedural_mesh",
+                                "Procedural Mesh",
                                 false,
                                 |ui| {
-                                    super::inspector_s4::show_paint_layers_and_bake_section(
-                                        ui, scene, history, lp_id,
+                                    super::inspector_s4::show_procedural_mesh_section(
+                                        ui, scene, history,
                                     );
                                 },
                             );
+                            if let Some(lp_id) = scene.active_lowpoly_node() {
+                                ui.add_space(4.0);
+                                ui.separator();
+                                ui.add_space(4.0);
+                                show_inspector_group(
+                                    ui,
+                                    "inspector_group_mesh_deformers",
+                                    "Deformers & Pipeline",
+                                    false,
+                                    |ui| {
+                                        super::inspector_s4::show_mesh_deformers_and_pipeline_section(
+                                            ui, scene, history, lp_id,
+                                        );
+                                    },
+                                );
+                                ui.add_space(4.0);
+                                ui.separator();
+                                ui.add_space(4.0);
+                                show_inspector_group(
+                                    ui,
+                                    "inspector_group_paint_bake",
+                                    "Paint Layers & Bake Maps",
+                                    false,
+                                    |ui| {
+                                        super::inspector_s4::show_paint_layers_and_bake_section(
+                                            ui, scene, history, lp_id,
+                                        );
+                                    },
+                                );
+                            }
                         }
                     }
-
-                    if scene.active_mode != AppMode::Pixel {
-                        if scene.shading_mode == ViewportShadingMode::NprSumie {
-                            ui.add_space(4.0);
-                            ui.separator();
-                            ui.add_space(4.0);
+                    crate::settings::InspectorTab::World => {
+                        if scene.active_mode != AppMode::Pixel {
+                            if scene.shading_mode == ViewportShadingMode::NprSumie {
+                                show_inspector_group(
+                                    ui,
+                                    "inspector_group_sumie_style",
+                                    "Sumi-e Style",
+                                    true,
+                                    |ui| {
+                                        show_sumie_style_section(ui, scene, history);
+                                    },
+                                );
+                                ui.add_space(4.0);
+                                ui.separator();
+                                ui.add_space(4.0);
+                            }
+                            if ui_vis.panel_camera {
+                                show_inspector_group(
+                                    ui,
+                                    "inspector_group_camera",
+                                    "Camera",
+                                    false,
+                                    |ui| {
+                                        show_camera_section(ui, scene, history, cameras);
+                                    },
+                                );
+                                ui.add_space(4.0);
+                                ui.separator();
+                                ui.add_space(4.0);
+                            }
+                            if ui_vis.panel_lighting {
+                                show_inspector_group(
+                                    ui,
+                                    "inspector_group_lighting_atmosphere",
+                                    "Lighting & Atmosphere",
+                                    false,
+                                    |ui| {
+                                        show_lighting_and_atmosphere_section(ui, scene, history);
+                                    },
+                                );
+                                ui.add_space(4.0);
+                                ui.separator();
+                                ui.add_space(4.0);
+                            }
+                        }
+                        if ui_vis.panel_environment_grid {
                             show_inspector_group(
                                 ui,
-                                "inspector_group_sumie_style",
-                                "Sumi-e Style",
+                                "inspector_group_environment_grid",
+                                "Environment & Grid",
                                 true,
                                 |ui| {
-                                    show_sumie_style_section(ui, scene, history);
+                                    show_environment_and_grid_section(ui, scene, history);
                                 },
                             );
                         }
-
-                        ui.add_space(4.0);
-                        ui.separator();
-                        ui.add_space(4.0);
-                        show_inspector_group(ui, "inspector_group_camera", "Camera", false, |ui| {
-                            show_camera_section(ui, scene, history, cameras);
-                        });
-
-                        ui.add_space(4.0);
-                        ui.separator();
-                        ui.add_space(4.0);
-                        show_inspector_group(
-                            ui,
-                            "inspector_group_lighting_atmosphere",
-                            "Lighting & Atmosphere",
-                            false,
-                            |ui| {
-                                show_lighting_and_atmosphere_section(ui, scene, history);
-                            },
-                        );
                     }
-
-                    ui.add_space(4.0);
-                    ui.separator();
-                    ui.add_space(4.0);
-                    show_inspector_group(
-                        ui,
-                        "inspector_group_environment_grid",
-                        "Environment & Grid",
-                        false,
-                        |ui| {
-                            show_environment_and_grid_section(ui, scene, history);
-                        },
-                    );
-
-                    ui.add_space(4.0);
-                    ui.separator();
-                    ui.add_space(4.0);
-                    show_inspector_group(
-                        ui,
-                        "inspector_group_direct_ai",
-                        "Direct AI",
-                        false,
-                        |ui| {
-                            show_direct_ai_section(
+                    crate::settings::InspectorTab::Ai => {
+                        if ui_vis.panel_direct_ai {
+                            show_inspector_group(
                                 ui,
-                                active_tab_id,
-                                scene,
-                                history,
-                                ai_state,
-                                allowed_export_dir,
-                                settings,
+                                "inspector_group_direct_ai",
+                                "Direct AI",
+                                true,
+                                |ui| {
+                                    show_direct_ai_section(
+                                        ui,
+                                        active_tab_id,
+                                        scene,
+                                        history,
+                                        ai_state,
+                                        allowed_export_dir,
+                                        settings,
+                                    );
+                                },
                             );
-                        },
-                    );
+                        }
+                    }
                 });
             });
         });
@@ -746,6 +791,22 @@ fn show_palette_section(ui: &mut egui::Ui, scene: &mut SceneState, history: &mut
                             .text("Transmission"),
                     ),
                     ui.add(egui::Slider::new(&mut updated.ior, 1.0..=2.5).text("IOR")),
+                    ui.add(
+                        egui::Slider::new(&mut updated.wrap_sss_strength, 0.0..=1.0)
+                            .text("Wrap / SSS"),
+                    ),
+                    ui.add(
+                        egui::Slider::new(&mut updated.fresnel_fade_power, 0.0..=8.0)
+                            .text("Fresnel Fade"),
+                    ),
+                    ui.add(
+                        egui::Slider::new(&mut updated.dissolve_threshold, 0.0..=1.0)
+                            .text("Dissolve"),
+                    ),
+                    ui.add(
+                        egui::Slider::new(&mut updated.dissolve_noise_scale, 0.5..=64.0)
+                            .text("Dissolve Scale"),
+                    ),
                 ] {
                     changed |= r.changed();
                     dragging |= r.dragged();
@@ -3172,6 +3233,19 @@ fn show_transform_section(
                     );
                     changed |= ui.color_edit_button_rgb(&mut mat.emissive).changed();
                 });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("PBR Preset:")
+                            .size(10.5)
+                            .color(tokens::ON_SURFACE_VARIANT),
+                    );
+                    for preset in tessel_core::PbrMaterialPreset::ALL {
+                        if ui.small_button(preset.as_str()).clicked() {
+                            preset.apply_to_mesh_material(&mut mat);
+                            changed = true;
+                        }
+                    }
+                });
                 for r in [
                     ui.add(
                         egui::Slider::new(&mut mat.emissive_intensity, 0.0..=20.0)
@@ -3181,10 +3255,43 @@ fn show_transform_section(
                         egui::Slider::new(&mut mat.transmission, 0.0..=1.0).text("Transmission"),
                     ),
                     ui.add(egui::Slider::new(&mut mat.ior, 1.0..=2.5).text("IOR")),
+                    ui.add(
+                        egui::Slider::new(&mut mat.wrap_sss_strength, 0.0..=1.0).text("Wrap / SSS"),
+                    ),
+                    ui.add(
+                        egui::Slider::new(&mut mat.fresnel_fade_power, 0.0..=8.0)
+                            .text("Fresnel Fade"),
+                    ),
+                    ui.add(
+                        egui::Slider::new(&mut mat.dissolve_threshold, 0.0..=1.0).text("Dissolve"),
+                    ),
+                    ui.add(
+                        egui::Slider::new(&mut mat.dissolve_noise_scale, 0.5..=64.0)
+                            .text("Dissolve Scale"),
+                    ),
+                    ui.add(
+                        egui::Slider::new(&mut mat.lightmap_intensity, 0.0..=4.0)
+                            .text("Lightmap Intensity"),
+                    ),
                 ] {
                     changed |= r.changed();
                     dragging |= r.dragged();
                     drag_stopped |= r.drag_stopped();
+                }
+                changed |= ui
+                    .checkbox(&mut mat.triplanar_mapping, "GPU Triplanar Mapping")
+                    .changed();
+                if mat.triplanar_mapping {
+                    let r1 = ui.add(
+                        egui::Slider::new(&mut mat.triplanar_scale, 0.05..=64.0).text("Tri Scale"),
+                    );
+                    let r2 = ui.add(
+                        egui::Slider::new(&mut mat.triplanar_sharpness, 1.0..=16.0)
+                            .text("Tri Sharp"),
+                    );
+                    changed |= r1.changed() || r2.changed();
+                    dragging |= r1.dragged() || r2.dragged();
+                    drag_stopped |= r1.drag_stopped() || r2.drag_stopped();
                 }
                 changed |= ui.checkbox(&mut mat.double_sided, "Double Sided").changed();
                 ui.horizontal(|ui| {
@@ -3614,6 +3721,7 @@ fn show_transform_section(
                 }
                 ui.add_space(6.0);
             }
+            show_decal_properties_section(ui, scene, history, node_id);
             show_metadata_and_collision_section(ui, scene, history, node_id);
         }
     } else {
@@ -3622,6 +3730,386 @@ fn show_transform_section(
                 .size(11.0)
                 .color(tokens::ON_SURFACE_VARIANT),
         );
+    }
+}
+
+fn show_decal_properties_section(
+    ui: &mut egui::Ui,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+    node_id: NodeId,
+) {
+    let Some(mut decal) = scene.decals.get(&node_id).cloned() else {
+        return;
+    };
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new("Decal Properties")
+            .strong()
+            .size(12.0)
+            .color(tokens::PRIMARY),
+    );
+    let mut changed = false;
+    let mut dragging = false;
+    let mut drag_stopped = false;
+    changed |= ui.checkbox(&mut decal.enabled, "Enabled").changed();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new("Preset:")
+                .size(10.5)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        for preset in [
+            tessel_core::DecalPreset::Crack,
+            tessel_core::DecalPreset::Moss,
+            tessel_core::DecalPreset::Stain,
+            tessel_core::DecalPreset::Custom,
+        ] {
+            if ui
+                .selectable_label(decal.preset == preset, format!("{preset:?}"))
+                .clicked()
+                && decal.preset != preset
+            {
+                let mut next = tessel_core::DecalNode::default_for_preset(preset);
+                next.box_extents = decal.box_extents;
+                next.enabled = decal.enabled;
+                decal = next;
+                changed = true;
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new("Blend:")
+                .size(10.5)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        for mode in [
+            tessel_core::DecalBlendMode::Alpha,
+            tessel_core::DecalBlendMode::Multiply,
+            tessel_core::DecalBlendMode::Additive,
+        ] {
+            if ui
+                .selectable_label(decal.blend_mode == mode, format!("{mode:?}"))
+                .clicked()
+                && decal.blend_mode != mode
+            {
+                decal.blend_mode = mode;
+                changed = true;
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Tint")
+                .size(11.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        changed |= ui.color_edit_button_rgb(&mut decal.color).changed();
+    });
+    for r in [
+        ui.add(egui::Slider::new(&mut decal.opacity, 0.0..=1.0).text("Opacity")),
+        ui.add(egui::Slider::new(&mut decal.normal_fade, 0.0..=1.0).text("Normal Fade")),
+    ] {
+        changed |= r.changed();
+        dragging |= r.dragged();
+        drag_stopped |= r.drag_stopped();
+    }
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Extents")
+                .size(10.5)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        for (idx, pfx) in [(0, "W "), (1, "H "), (2, "D ")] {
+            let r = ui.add(
+                egui::DragValue::new(&mut decal.box_extents[idx])
+                    .speed(0.02)
+                    .range(0.01..=100.0)
+                    .prefix(pfx),
+            );
+            changed |= r.changed();
+            dragging |= r.dragged();
+            drag_stopped |= r.drag_stopped();
+        }
+    });
+    let r_seed = ui.add(
+        egui::DragValue::new(&mut decal.seed)
+            .speed(1.0)
+            .prefix("Seed "),
+    );
+    changed |= r_seed.changed();
+    dragging |= r_seed.dragged();
+    drag_stopped |= r_seed.drag_stopped();
+
+    if changed || drag_stopped {
+        super::commit_debounced_command(
+            ui.ctx(),
+            egui::Id::new(("decal_props_debounce", node_id)),
+            history,
+            scene,
+            changed,
+            dragging,
+            drag_stopped,
+            |s| {
+                s.decals
+                    .get(&node_id)
+                    .cloned()
+                    .map(|d| Command::UpdateDecalNode { node_id, decal: d })
+            },
+            Command::UpdateDecalNode { node_id, decal },
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ArrayScatterUiState {
+    linear_count: usize,
+    linear_offset: [f32; 3],
+    radial_count: usize,
+    radial_radius: f32,
+    radial_angle_deg: f32,
+    scatter_count: usize,
+    scatter_radius: f32,
+    scatter_min_spacing: f32,
+    scatter_seed: u64,
+    scatter_snap: bool,
+}
+
+impl Default for ArrayScatterUiState {
+    fn default() -> Self {
+        Self {
+            linear_count: 4,
+            linear_offset: [1.2, 0.0, 0.0],
+            radial_count: 6,
+            radial_radius: 2.0,
+            radial_angle_deg: 360.0,
+            scatter_count: 12,
+            scatter_radius: 4.0,
+            scatter_min_spacing: 0.4,
+            scatter_seed: 42,
+            scatter_snap: true,
+        }
+    }
+}
+
+fn show_array_and_scatter_section(
+    ui: &mut egui::Ui,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+) {
+    let Some(node_id) = scene.active_lowpoly_node() else {
+        ui.label(
+            RichText::new("Select a Low-Poly mesh node to run Array or Scatter.")
+                .size(10.5)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        return;
+    };
+    let state_id = egui::Id::new(("array_scatter_ui", scene.scene_uid()));
+    let mut st = ui
+        .ctx()
+        .data(|d| d.get_temp::<ArrayScatterUiState>(state_id))
+        .unwrap_or_default();
+
+    ui.label(
+        RichText::new("Linear Array")
+            .strong()
+            .size(11.0)
+            .color(tokens::ON_SURFACE),
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.add(
+            egui::DragValue::new(&mut st.linear_count)
+                .range(2..=256)
+                .prefix("N "),
+        );
+        for (i, pfx) in [(0, "X "), (1, "Y "), (2, "Z ")] {
+            ui.add(
+                egui::DragValue::new(&mut st.linear_offset[i])
+                    .speed(0.05)
+                    .prefix(pfx),
+            );
+        }
+        if ui.small_button("Apply Linear").clicked() {
+            let params = tessel_core::LinearArrayParams {
+                count: st.linear_count.clamp(2, 256),
+                offset: glam::Vec3::from_array(st.linear_offset),
+                rotation_step_deg: glam::Vec3::ZERO,
+                scale_step: glam::Vec3::ONE,
+            };
+            super::exec_history(
+                ui.ctx(),
+                history,
+                scene,
+                Command::ArrayLinearMesh { node_id, params },
+            );
+        }
+    });
+
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new("Radial Array")
+            .strong()
+            .size(11.0)
+            .color(tokens::ON_SURFACE),
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.add(
+            egui::DragValue::new(&mut st.radial_count)
+                .range(2..=256)
+                .prefix("N "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut st.radial_radius)
+                .speed(0.05)
+                .range(0.0..=100.0)
+                .prefix("R "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut st.radial_angle_deg)
+                .speed(1.0)
+                .range(-3600.0..=3600.0)
+                .suffix("°"),
+        );
+        if ui.small_button("Apply Radial").clicked() {
+            let params = tessel_core::RadialArrayParams {
+                count: st.radial_count.clamp(2, 256),
+                radius: st.radial_radius.max(0.0),
+                center: glam::Vec3::ZERO,
+                start_angle_deg: 0.0,
+                angle_deg: if st.radial_angle_deg.abs() < 1e-3 {
+                    360.0
+                } else {
+                    st.radial_angle_deg
+                },
+                axis: 1,
+                align_to_arc: true,
+                include_end: false,
+            };
+            super::exec_history(
+                ui.ctx(),
+                history,
+                scene,
+                Command::ArrayRadialMesh { node_id, params },
+            );
+        }
+    });
+
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new("Scatter (Instances)")
+            .strong()
+            .size(11.0)
+            .color(tokens::ON_SURFACE),
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.add(
+            egui::DragValue::new(&mut st.scatter_count)
+                .range(1..=512)
+                .prefix("N "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut st.scatter_radius)
+                .speed(0.1)
+                .range(0.1..=200.0)
+                .prefix("R "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut st.scatter_min_spacing)
+                .speed(0.05)
+                .range(0.0..=50.0)
+                .prefix("Gap "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut st.scatter_seed)
+                .speed(1.0)
+                .prefix("Seed "),
+        );
+        ui.checkbox(&mut st.scatter_snap, "Snap");
+        if ui.small_button("Scatter").clicked() {
+            let center = scene
+                .nodes
+                .get(&node_id)
+                .map(|n| n.transform.translation)
+                .unwrap_or(glam::Vec3::ZERO);
+            let params = tessel_core::ScatterParams {
+                region: tessel_core::ScatterRegion::Disc {
+                    center,
+                    radius: st.scatter_radius.max(0.1),
+                },
+                count: st.scatter_count.clamp(1, 512),
+                min_spacing: st.scatter_min_spacing.max(0.0),
+                random_rotation: true,
+                rotation_jitter_deg: glam::Vec3::ZERO,
+                scale_jitter: 0.15,
+                seed: st.scatter_seed,
+                snap_to_surface: st.scatter_snap,
+                surface_node_id: None,
+                align_to_normal: false,
+            };
+            match tessel_core::generate_scatter_transforms(scene, node_id, &params) {
+                Ok(res) if !res.transforms.is_empty() => {
+                    super::exec_history(
+                        ui.ctx(),
+                        history,
+                        scene,
+                        Command::SetMeshInstances {
+                            node_id,
+                            transforms: res.transforms,
+                        },
+                    );
+                }
+                Ok(_) => {
+                    super::push_ui_error(
+                        ui.ctx(),
+                        "Scatter placed 0 copies (try smaller Gap or larger Radius).",
+                    );
+                }
+                Err(err) => {
+                    super::push_ui_error(ui.ctx(), format!("Scatter failed: {err}"));
+                }
+            }
+        }
+    });
+
+    ui.ctx().data_mut(|d| d.insert_temp(state_id, st));
+}
+
+fn show_scene_budget_section(ui: &mut egui::Ui, scene: &SceneState) {
+    let report = tessel_core::preflight_check_scene(scene, 50_000);
+    let b = &report.budget;
+    ui.label(
+        RichText::new(format!(
+            "Triangles: {} · Verts: {}",
+            b.total_triangles, b.total_vertices
+        ))
+        .monospace()
+        .size(10.5)
+        .color(tokens::ON_SURFACE),
+    );
+    let tex_mb = (b.texture_memory_bytes as f64) / (1024.0 * 1024.0);
+    ui.label(
+        RichText::new(format!(
+            "Textures: {} ({tex_mb:.2} MB) · Draw Calls: {}",
+            b.unique_textures, b.unique_draw_calls
+        ))
+        .monospace()
+        .size(10.5)
+        .color(tokens::ON_SURFACE_VARIANT),
+    );
+    if !report.issues.is_empty() {
+        ui.add_space(2.0);
+        for issue in report.issues.iter().take(4) {
+            let color = match issue.severity {
+                tessel_core::PreflightSeverity::Fail => tokens::ERROR,
+                tessel_core::PreflightSeverity::Warn => egui::Color32::from_rgb(245, 183, 59),
+                tessel_core::PreflightSeverity::Pass => tokens::ON_SURFACE_VARIANT,
+            };
+            ui.label(RichText::new(&issue.message).size(10.0).color(color));
+        }
     }
 }
 
@@ -6773,7 +7261,7 @@ mod tests {
         let base_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(1280.0, 1600.0),
+                egui::vec2(1280.0, 2400.0),
             )),
             ..Default::default()
         };
@@ -6996,17 +7484,105 @@ mod tests {
         let mut render_preview = false;
         let mut tool = crate::ui::viewport::ViewportInteractionTool::Select;
         let mut outliner_rename = OutlinerRenameState::default();
+        let mut ui_vis = crate::settings::UiVisibilitySettings::default();
 
         let ctx = egui::Context::default();
         ctx.style_mut(|s| s.animation_time = 0.0);
         let base_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(1280.0, 1600.0),
+                egui::vec2(1280.0, 2400.0),
             )),
             ..Default::default()
         };
 
+        // 1. Scene tab shows Scene Outliner & Scene Budget
+        ui_vis.active_inspector_tab = crate::settings::InspectorTab::Scene;
+        let out_scene = ctx.run(base_input.clone(), |c| {
+            show_inspector(
+                c,
+                crate::tabs::TabId(1),
+                &mut scene,
+                &mut history,
+                &mut ai_state,
+                &export_dir,
+                &settings,
+                InspectorCameraRefs {
+                    camera_3d: &mut camera_3d,
+                    camera_3d_target: &mut camera_3d_target,
+                    showcase_camera: &mut showcase_camera,
+                    showcase_camera_target: &mut showcase_camera_target,
+                },
+                &mut show_gizmo,
+                &mut gizmo_mode,
+                &mut free_view,
+                &mut render_preview,
+                &mut tool,
+                &mut outliner_rename,
+                &mut ui_vis,
+            );
+        });
+        assert!(find_label_center(&out_scene.shapes, "Scene Outliner").is_some());
+
+        // 2. Properties tab shows Palette & Transform & Material
+        ui_vis.active_inspector_tab = crate::settings::InspectorTab::Properties;
+        let out_props = ctx.run(base_input.clone(), |c| {
+            show_inspector(
+                c,
+                crate::tabs::TabId(1),
+                &mut scene,
+                &mut history,
+                &mut ai_state,
+                &export_dir,
+                &settings,
+                InspectorCameraRefs {
+                    camera_3d: &mut camera_3d,
+                    camera_3d_target: &mut camera_3d_target,
+                    showcase_camera: &mut showcase_camera,
+                    showcase_camera_target: &mut showcase_camera_target,
+                },
+                &mut show_gizmo,
+                &mut gizmo_mode,
+                &mut free_view,
+                &mut render_preview,
+                &mut tool,
+                &mut outliner_rename,
+                &mut ui_vis,
+            );
+        });
+        assert!(find_label_center(&out_props.shapes, "Palette").is_some());
+        assert!(find_label_center(&out_props.shapes, "Transform & Material").is_some());
+
+        // 3. AI tab shows Direct AI
+        ui_vis.active_inspector_tab = crate::settings::InspectorTab::Ai;
+        let out_ai = ctx.run(base_input.clone(), |c| {
+            show_inspector(
+                c,
+                crate::tabs::TabId(1),
+                &mut scene,
+                &mut history,
+                &mut ai_state,
+                &export_dir,
+                &settings,
+                InspectorCameraRefs {
+                    camera_3d: &mut camera_3d,
+                    camera_3d_target: &mut camera_3d_target,
+                    showcase_camera: &mut showcase_camera,
+                    showcase_camera_target: &mut showcase_camera_target,
+                },
+                &mut show_gizmo,
+                &mut gizmo_mode,
+                &mut free_view,
+                &mut render_preview,
+                &mut tool,
+                &mut outliner_rename,
+                &mut ui_vis,
+            );
+        });
+        assert!(find_label_center(&out_ai.shapes, "Direct AI").is_some());
+
+        // 4. World tab shows Camera & Lighting & Atmosphere, and expanding Camera reveals controls
+        ui_vis.active_inspector_tab = crate::settings::InspectorTab::World;
         let out = ctx.run(base_input.clone(), |c| {
             show_inspector(
                 c,
@@ -7028,25 +7604,17 @@ mod tests {
                 &mut render_preview,
                 &mut tool,
                 &mut outliner_rename,
+                &mut ui_vis,
             );
         });
 
-        // All top-level collapsible group headers are visible in 3D mode.
-        for header in [
-            "Palette",
-            "Scene Outliner",
-            "Transform & Material",
-            "Camera",
-            "Lighting & Atmosphere",
-            "Direct AI",
-        ] {
+        for header in ["Camera", "Lighting & Atmosphere"] {
             assert!(
                 find_label_center(&out.shapes, header).is_some(),
-                "expected collapsible group `{header}` in right sidebar"
+                "expected collapsible group `{header}` in World tab"
             );
         }
 
-        // Expanding Camera group reveals Viewport Camera & Scene Camera controls, and Ortho toggles.
         let cam_header = find_label_center(&out.shapes, "Camera").unwrap();
         let click_input = |pos: egui::Pos2, pressed: bool| egui::RawInput {
             screen_rect: base_input.screen_rect,
@@ -7083,6 +7651,7 @@ mod tests {
                     &mut render_preview,
                     &mut tool,
                     &mut outliner_rename,
+                    &mut ui_vis,
                 );
             });
         }
@@ -7107,6 +7676,7 @@ mod tests {
                 &mut render_preview,
                 &mut tool,
                 &mut outliner_rename,
+                &mut ui_vis,
             );
         });
         for label in [
@@ -7144,13 +7714,17 @@ mod tests {
         let mut render_preview = false;
         let mut tool = crate::ui::viewport::ViewportInteractionTool::Select;
         let mut outliner_rename = OutlinerRenameState::default();
+        let mut ui_vis = crate::settings::UiVisibilitySettings {
+            active_inspector_tab: crate::settings::InspectorTab::World,
+            ..Default::default()
+        };
 
         let ctx = egui::Context::default();
         ctx.style_mut(|s| s.animation_time = 0.0);
         let base_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(1280.0, 1600.0),
+                egui::vec2(1280.0, 2400.0),
             )),
             ..Default::default()
         };
@@ -7177,6 +7751,7 @@ mod tests {
                 &mut render_preview,
                 &mut tool,
                 &mut outliner_rename,
+                &mut ui_vis,
             );
         });
         assert!(find_label_center(&out_pbr.shapes, "Sumi-e Style").is_none());
@@ -7209,6 +7784,7 @@ mod tests {
                 &mut render_preview,
                 &mut tool,
                 &mut outliner_rename,
+                &mut ui_vis,
             );
         });
         for label in [
@@ -7278,10 +7854,11 @@ mod tests {
         let mut render_preview = false;
         let mut tool = crate::ui::viewport::ViewportInteractionTool::Select;
         let mut outliner_rename = OutlinerRenameState::default();
+        let mut ui_vis = crate::settings::UiVisibilitySettings::default();
         let export_dir = std::env::temp_dir();
         let settings = crate::settings::AppSettings::default();
 
-        let out = ctx.run(base_input, |c| {
+        let out = ctx.run(base_input.clone(), |c| {
             show_inspector(
                 c,
                 crate::tabs::TabId(1),
@@ -7302,10 +7879,36 @@ mod tests {
                 &mut render_preview,
                 &mut tool,
                 &mut outliner_rename,
+                &mut ui_vis,
             );
         });
         assert!(find_label_center(&out.shapes, "Dup").is_some());
-        assert!(find_label_center(&out.shapes, "Metadata & Collision").is_some());
+        ui_vis.active_inspector_tab = crate::settings::InspectorTab::Properties;
+        let out_props = ctx.run(base_input, |c| {
+            show_inspector(
+                c,
+                crate::tabs::TabId(1),
+                &mut scene,
+                &mut history,
+                &mut ai_state,
+                &export_dir,
+                &settings,
+                InspectorCameraRefs {
+                    camera_3d: &mut camera_3d,
+                    camera_3d_target: &mut camera_3d_target,
+                    showcase_camera: &mut showcase_camera,
+                    showcase_camera_target: &mut showcase_camera_target,
+                },
+                &mut show_gizmo,
+                &mut gizmo_mode,
+                &mut free_view,
+                &mut render_preview,
+                &mut tool,
+                &mut outliner_rename,
+                &mut ui_vis,
+            );
+        });
+        assert!(find_label_center(&out_props.shapes, "Metadata & Collision").is_some());
     }
 
     #[test]
@@ -7332,7 +7935,7 @@ mod tests {
         let base_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(1280.0, 1600.0),
+                egui::vec2(1280.0, 2400.0),
             )),
             ..Default::default()
         };
@@ -8055,6 +8658,7 @@ mod tests {
         };
         let mut tool = super::super::viewport::ViewportInteractionTool::Select;
         let mut free_view = false;
+        let mut compact = false;
         let out_tb = ctx.run(base_input.clone(), |c| {
             super::super::toolbar::show_toolbar(
                 c,
@@ -8062,6 +8666,7 @@ mod tests {
                 &mut history,
                 &mut tool,
                 &mut free_view,
+                &mut compact,
             );
             egui::SidePanel::right("ux4_test_deformers")
                 .default_width(320.0)

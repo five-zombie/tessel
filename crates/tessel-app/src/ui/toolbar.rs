@@ -80,6 +80,7 @@ pub fn show_toolbar(
     history: &mut HistoryStack,
     interaction_tool: &mut ViewportInteractionTool,
     free_view: &mut bool,
+    compact: &mut bool,
 ) -> super::RigIoRequests {
     let view_locked = scene.is_view_renderer_locked();
     if !view_locked {
@@ -92,25 +93,59 @@ pub fn show_toolbar(
         .inner_margin(Margin::symmetric(6, 10))
         .stroke(Stroke::new(1.0_f32, tokens::OUTLINE_VARIANT));
 
-    egui::SidePanel::left("tessel_toolbar")
-        .exact_width(112.0)
-        .resizable(false)
+    let panel_id = if *compact {
+        "tessel_toolbar_slim"
+    } else {
+        "tessel_toolbar"
+    };
+    let default_w = if *compact { 54.0 } else { 116.0 };
+    egui::SidePanel::left(panel_id)
+        .default_width(default_w)
+        .width_range(48.0..=220.0)
+        .resizable(true)
         .frame(frame)
         .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if !*compact {
+                    ui.label(
+                        RichText::new("TOOLS")
+                            .strong()
+                            .size(9.5)
+                            .color(tokens::ON_SURFACE_VARIANT),
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let toggle_label = if *compact { "»" } else { "«" };
+                    let toggle_tip = if *compact {
+                        "Expand Left Toolbar"
+                    } else {
+                        "Collapse to Slim Icon Rail"
+                    };
+                    if ui
+                        .small_button(toggle_label)
+                        .on_hover_text(toggle_tip)
+                        .clicked()
+                    {
+                        *compact = !*compact;
+                    }
+                });
+            });
+            ui.separator();
             if view_locked {
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        RichText::new("READ-ONLY")
+                        RichText::new(if *compact { "LOCK" } else { "READ-ONLY" })
                             .strong()
                             .monospace()
-                            .size(9.5)
+                            .size(9.0)
                             .color(tokens::PRIMARY),
                     );
                 });
                 ui.separator();
             }
-            ui.add_enabled_ui(!view_locked, |ui| {
-                ui.vertical_centered(|ui| match scene.active_mode {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.add_enabled_ui(!view_locked, |ui| {
+                    ui.vertical_centered(|ui| match scene.active_mode {
                     AppMode::Pixel => {
                         let items: Vec<IconItem> = tessel_core::PixelTool::ALL
                             .iter()
@@ -998,6 +1033,7 @@ pub fn show_toolbar(
                         }
                     }
                 });
+            });
             });
         });
     rig_io

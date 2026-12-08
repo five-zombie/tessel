@@ -388,29 +388,50 @@ pub fn icon_button(ui: &mut Ui, icon: ToolIcon, tooltip: &str, active: bool) -> 
     ui.add(btn).on_hover_text(tooltip).clicked()
 }
 
-/// A titled 2-column group of icon buttons. Returns the clicked action, if
-/// any. To add a button, push one more [`IconItem`] into the group's list.
+/// A titled 2-column (or 1-column when in slim rail) group of icon buttons.
+/// Returns the clicked action, if any.
 pub fn icon_group(ui: &mut Ui, id: &str, title: &str, items: &[IconItem]) -> Option<ToolbarAction> {
+    let slim = ui.available_width() < 76.0;
     ui.label(
         egui::RichText::new(title)
-            .size(10.0)
+            .size(if slim { 8.5 } else { 10.0 })
             .color(tokens::ON_SURFACE_VARIANT),
     );
     ui.add_space(2.0);
     let mut clicked = None;
+    let cols = if slim { 1 } else { 2 };
+    let btn_size = if slim {
+        Vec2::new(36.0, 26.0)
+    } else {
+        Vec2::new(46.0, 30.0)
+    };
     egui::Grid::new(id)
-        .num_columns(2)
+        .num_columns(cols)
         .spacing(Vec2::new(4.0, 4.0))
         .show(ui, |ui| {
             for (i, item) in items.iter().enumerate() {
-                if icon_button(ui, item.icon, item.tip, item.active) {
-                    clicked = Some(item.action);
+                if !slim {
+                    if icon_button(ui, item.icon, item.tip, item.active) {
+                        clicked = Some(item.action);
+                    }
+                } else {
+                    let btn = egui::Button::new(
+                        egui::RichText::new(item.icon.glyph())
+                            .size(16.0)
+                            .color(button_ink(item.active)),
+                    )
+                    .min_size(btn_size)
+                    .fill(button_fill(item.active))
+                    .corner_radius(egui::CornerRadius::same(4));
+                    if ui.add(btn).on_hover_text(item.tip).clicked() {
+                        clicked = Some(item.action);
+                    }
                 }
-                if i % 2 == 1 {
+                if cols == 1 || i % 2 == 1 {
                     ui.end_row();
                 }
             }
-            if items.len() % 2 == 1 {
+            if cols == 2 && items.len() % 2 == 1 {
                 ui.end_row();
             }
         });

@@ -5,7 +5,7 @@ use tessel_ai::headless::TurntableArgs;
 use tessel_core::{AppMode, SceneState};
 use tessel_io::{
     resolve_safe_export_path, ExportFormat, ExportOptions, ExportPivot, ExportPreset, ExportUpAxis,
-    GifExportOptions, IoError, SpriteSheetOptions,
+    GifExportOptions, GlbExportOptions, IoError, SpriteSheetOptions,
 };
 use tessel_render::OrbitCamera;
 
@@ -19,6 +19,7 @@ pub enum ExportAction {
         filename: String,
         format: ExportFormat,
         options: ExportOptions,
+        glb_options: GlbExportOptions,
     },
     TurntableGif(TurntableArgs),
     ViewportScreenshot {
@@ -49,6 +50,12 @@ pub struct ExportDialogState {
     pub up_axis: ExportUpAxis,
     pub pivot: ExportPivot,
     pub selected_only: bool,
+    pub generate_lods: bool,
+    pub lod_ratios_text: String,
+    pub merge_texture_atlas: bool,
+    pub atlas_max_size: u32,
+    pub preserve_instances: bool,
+    pub split_palette_materials: bool,
     pub sprite_padding_px: u32,
     pub sprite_columns: u32,
     pub gif_quality: u8,
@@ -74,6 +81,12 @@ impl Default for ExportDialogState {
             up_axis: ExportUpAxis::YUp,
             pivot: ExportPivot::Keep,
             selected_only: false,
+            generate_lods: false,
+            lod_ratios_text: "1.0, 0.5, 0.25".into(),
+            merge_texture_atlas: false,
+            atlas_max_size: 2048,
+            preserve_instances: true,
+            split_palette_materials: true,
             sprite_padding_px: 0,
             sprite_columns: 0,
             gif_quality: GifExportOptions::default().quality,
@@ -113,6 +126,32 @@ impl ExportDialogState {
                 loop_count: (self.gif_loop_count > 0).then_some(self.gif_loop_count),
             },
         }
+    }
+
+    pub fn build_glb_export_options(&self) -> GlbExportOptions {
+        let generate_lods = if self.generate_lods {
+            let parsed: Vec<f32> = self
+                .lod_ratios_text
+                .split(',')
+                .filter_map(|s| s.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.05 && *v <= 1.0)
+                .take(6)
+                .collect();
+            if parsed.is_empty() {
+                vec![1.0, 0.5, 0.25]
+            } else {
+                parsed
+            }
+        } else {
+            Vec::new()
+        };
+        let mut opts = GlbExportOptions::from_export_options(self.build_export_options());
+        opts.generate_lods = generate_lods;
+        opts.merge_texture_atlas = self.merge_texture_atlas;
+        opts.atlas_options.max_size = self.atlas_max_size.clamp(256, 4096);
+        opts.preserve_instances = self.preserve_instances;
+        opts.split_palette_materials = self.split_palette_materials;
+        opts
     }
 }
 
@@ -318,8 +357,76 @@ pub fn show_export_dialog(
                     }
                 });
                 ui.checkbox(&mut state.selected_only, "Selected Node Only");
+                if state.format == ExportFormat::Glb {
+                    ui.add_space(4.0);
+                    egui::CollapsingHeader::new(
+                        RichText::new("GLB Handoff (LODs, Atlas, Instances)")
+                            .size(11.5)
+                            .color(tokens::ON_SURFACE),
+                    )
+                    .id_salt("export_glb_handoff_opts")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.checkbox(&mut state.preserve_instances, "Preserve Shared Instances");
+                        ui.checkbox(&mut state.split_palette_materials, "Split Palette Materials");
+                        ui.checkbox(&mut state.generate_lods, "Generate Auto-LODs (MSFT_lod)");
+                        if state.generate_lods {
+                            ui.horizontal(|ui| {
+                                ui.label("LOD Ratios:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.lod_ratios_text)
+                                        .desired_width(130.0)
+                                        .hint_text("1.0, 0.5, 0.25"),
+                                );
+                            });
+                        }
+                        ui.checkbox(&mut state.merge_texture_atlas, "Merge Texture Atlas");
+                        if state.merge_texture_atlas {
+                            ui.horizontal(|ui| {
+                                ui.label("Atlas Max Size:");
+                                for sz in [512u32, 1024, 2048, 4096] {
+                                    ui.selectable_value(&mut state.atlas_max_size, sz, format!("{sz}"));
+                                }
+                            });
+                        }
+                    });
+                }
             } else if matches!(state.format, ExportFormat::Vox | ExportFormat::Png) {
                 ui.checkbox(&mut state.selected_only, "Selected Node Only");
+                if state.format == ExportFormat::Glb {
+                    ui.add_space(4.0);
+                    egui::CollapsingHeader::new(
+                        RichText::new("GLB Handoff (LODs, Atlas, Instances)")
+                            .size(11.5)
+                            .color(tokens::ON_SURFACE),
+                    )
+                    .id_salt("export_glb_handoff_opts")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.checkbox(&mut state.preserve_instances, "Preserve Shared Instances");
+                        ui.checkbox(&mut state.split_palette_materials, "Split Palette Materials");
+                        ui.checkbox(&mut state.generate_lods, "Generate Auto-LODs (MSFT_lod)");
+                        if state.generate_lods {
+                            ui.horizontal(|ui| {
+                                ui.label("LOD Ratios:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.lod_ratios_text)
+                                        .desired_width(130.0)
+                                        .hint_text("1.0, 0.5, 0.25"),
+                                );
+                            });
+                        }
+                        ui.checkbox(&mut state.merge_texture_atlas, "Merge Texture Atlas");
+                        if state.merge_texture_atlas {
+                            ui.horizontal(|ui| {
+                                ui.label("Atlas Max Size:");
+                                for sz in [512u32, 1024, 2048, 4096] {
+                                    ui.selectable_value(&mut state.atlas_max_size, sz, format!("{sz}"));
+                                }
+                            });
+                        }
+                    });
+                }
             } else if state.format == ExportFormat::Gif {
                 ui.add(egui::Slider::new(&mut state.gif_quality, 1..=100).text("GIF Quality"));
                 ui.horizontal(|ui| {
@@ -331,6 +438,40 @@ pub fn show_export_dialog(
                     );
                 });
                 ui.checkbox(&mut state.selected_only, "Selected Node Only");
+                if state.format == ExportFormat::Glb {
+                    ui.add_space(4.0);
+                    egui::CollapsingHeader::new(
+                        RichText::new("GLB Handoff (LODs, Atlas, Instances)")
+                            .size(11.5)
+                            .color(tokens::ON_SURFACE),
+                    )
+                    .id_salt("export_glb_handoff_opts")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.checkbox(&mut state.preserve_instances, "Preserve Shared Instances");
+                        ui.checkbox(&mut state.split_palette_materials, "Split Palette Materials");
+                        ui.checkbox(&mut state.generate_lods, "Generate Auto-LODs (MSFT_lod)");
+                        if state.generate_lods {
+                            ui.horizontal(|ui| {
+                                ui.label("LOD Ratios:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.lod_ratios_text)
+                                        .desired_width(130.0)
+                                        .hint_text("1.0, 0.5, 0.25"),
+                                );
+                            });
+                        }
+                        ui.checkbox(&mut state.merge_texture_atlas, "Merge Texture Atlas");
+                        if state.merge_texture_atlas {
+                            ui.horizontal(|ui| {
+                                ui.label("Atlas Max Size:");
+                                for sz in [512u32, 1024, 2048, 4096] {
+                                    ui.selectable_value(&mut state.atlas_max_size, sz, format!("{sz}"));
+                                }
+                            });
+                        }
+                    });
+                }
             }
 
             ui.add_space(8.0);
@@ -398,6 +539,7 @@ pub fn show_export_dialog(
                             filename: state.filename.clone(),
                             format: state.format,
                             options: state.build_export_options(),
+                            glb_options: state.build_glb_export_options(),
                         };
                     }
                 }

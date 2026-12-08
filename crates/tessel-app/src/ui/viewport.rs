@@ -784,6 +784,7 @@ pub fn show_viewport(
     pan_axis_lock: &mut PanAxisLock,
     walk_view: &mut bool,
     render_preview: &mut bool,
+    ui_vis: &crate::settings::UiVisibilitySettings,
 ) -> (
     (u32, u32),
     Option<VoxelCoord>,
@@ -1735,26 +1736,28 @@ pub fn show_viewport(
             );
         }
 
-        show_viewport_hud(
-            ui,
-            rect,
-            scene,
-            history,
-            camera_3d,
-            camera_3d_target,
-            showcase_camera,
-            camera_2d,
-            interaction_tool,
-            gizmo_mode,
-            show_viewport_gizmo,
-            free_view,
-            pan_view,
-            pan_axis_lock,
-            walk_view,
-            render_preview,
-            gadget_visibility,
-        );
-        if !is_pixel_2d && !view_locked {
+        if ui_vis.viewport_hud {
+            show_viewport_hud(
+                ui,
+                rect,
+                scene,
+                history,
+                camera_3d,
+                camera_3d_target,
+                showcase_camera,
+                camera_2d,
+                interaction_tool,
+                gizmo_mode,
+                show_viewport_gizmo,
+                free_view,
+                pan_view,
+                pan_axis_lock,
+                walk_view,
+                render_preview,
+                gadget_visibility,
+            );
+        }
+        if !is_pixel_2d && !view_locked && ui_vis.camera_helper_dock {
             show_camera_helper_dock(
                 ui,
                 rect,
@@ -4767,56 +4770,54 @@ fn show_viewport_hud(
                             } else {
                                 ui.separator();
                             }
-                            let presets = [
-                                (ToolIcon::ViewIso, "Iso view", CameraPreset::Iso),
-                                (ToolIcon::ViewFront, "Front view", CameraPreset::Front),
-                                (ToolIcon::ViewRight, "Right view", CameraPreset::Right),
-                                (ToolIcon::ViewTop, "Top view", CameraPreset::Top),
-                            ];
-                            for (icon, tip, preset) in presets {
-                                if icons::hud_icon_button(ui, icon, tip, false) {
-                                    let mut goal = camera_3d_target.unwrap_or(*camera_3d);
-                                    goal.set_preset(preset);
-                                    *camera_3d_target = Some(goal);
-                                }
-                            }
-                            if icons::hud_icon_button(
-                                ui,
-                                ToolIcon::SceneCamera,
-                                "Snap view to Scene Camera / Projector",
-                                false,
-                            ) {
-                                *camera_3d_target = Some(*showcase_camera);
-                            }
-                            if !view_locked {
-                                ui.separator();
-                                let cam_tip = if gadget_visibility.camera {
-                                    "Hide Camera Gizmo"
-                                } else {
-                                    "Show Camera Gizmo"
-                                };
-                                if icons::hud_icon_button(
-                                    ui,
-                                    ToolIcon::CameraGizmo,
-                                    cam_tip,
-                                    gadget_visibility.camera,
-                                ) {
-                                    gadget_visibility.camera = !gadget_visibility.camera;
-                                }
-                                let sun_tip = if gadget_visibility.sun {
-                                    "Hide Sun Gizmo"
-                                } else {
-                                    "Show Sun Gizmo"
-                                };
-                                if icons::hud_icon_button(
-                                    ui,
-                                    ToolIcon::Sun,
-                                    sun_tip,
-                                    gadget_visibility.sun,
-                                ) {
-                                    gadget_visibility.sun = !gadget_visibility.sun;
-                                }
-                            }
+                            ui.menu_button(
+                                egui::RichText::new("Views ▾")
+                                    .size(11.0)
+                                    .color(tokens::ON_SURFACE),
+                                |ui| {
+                                    ui.set_min_width(175.0);
+                                    for (icon, label, preset) in [
+                                        (ToolIcon::ViewIso, "Iso View", CameraPreset::Iso),
+                                        (ToolIcon::ViewFront, "Front View", CameraPreset::Front),
+                                        (ToolIcon::ViewRight, "Right View", CameraPreset::Right),
+                                        (ToolIcon::ViewTop, "Top View", CameraPreset::Top),
+                                    ] {
+                                        if ui
+                                            .button(format!("{} {label}", icon.glyph()))
+                                            .clicked()
+                                        {
+                                            let mut goal = camera_3d_target.unwrap_or(*camera_3d);
+                                            goal.set_preset(preset);
+                                            *camera_3d_target = Some(goal);
+                                            ui.close_menu();
+                                        }
+                                    }
+                                    if ui
+                                        .button(format!(
+                                            "{} Snap to Scene Camera",
+                                            ToolIcon::SceneCamera.glyph()
+                                        ))
+                                        .clicked()
+                                    {
+                                        *camera_3d_target = Some(*showcase_camera);
+                                        ui.close_menu();
+                                    }
+                                    if !view_locked {
+                                        ui.separator();
+                                        ui.checkbox(
+                                            &mut gadget_visibility.camera,
+                                            format!(
+                                                "{} Camera Gizmo",
+                                                ToolIcon::CameraGizmo.glyph()
+                                            ),
+                                        );
+                                        ui.checkbox(
+                                            &mut gadget_visibility.sun,
+                                            format!("{} Sun Gizmo", ToolIcon::Sun.glyph()),
+                                        );
+                                    }
+                                },
+                            );
                         }
                     });
                 });

@@ -7,9 +7,10 @@ use egui::RichText;
 use glam::Vec3;
 use tessel_core::mesh::ops as mesh_ops;
 use tessel_core::{
-    bake_mesh_maps, generate_smart_material_texture, preflight_check_scene, BakeMapKind,
-    BakeParams, BakedMaps, BoneId, Command, HistoryStack, NodeId, OnionSkinSettings,
-    PreflightSeverity, RibbonParams, SceneState, SmartMaterialOutput, SmartMaterialParams,
+    bake_mesh_maps, generate_pattern_texture, generate_smart_material_texture,
+    preflight_check_scene, BakeMapKind, BakeParams, BakedMaps, BoneId, Command, HistoryStack,
+    NodeId, OnionSkinSettings, PatternFillParams, PreflightSeverity, ProceduralPatternKind,
+    RibbonParams, SceneState, SmartMaterialNoiseKind, SmartMaterialOutput, SmartMaterialParams,
 };
 use tessel_io::{export_mesh_texture_png_bytes, resolve_safe_export_path};
 
@@ -271,6 +272,20 @@ pub fn poll_async_bake_job(
                     normal_map: Some(norm_tex),
                 });
                 parts.push("Normal (attached)".to_string());
+            }
+            if let Some(lm_tex) = baked.lightmap {
+                cmds.push(Command::SetMeshLightmap {
+                    node_id: outcome.node_id,
+                    lightmap: Some(lm_tex),
+                });
+                parts.push("GI Lightmap (attached)".to_string());
+            }
+            if let Some(vgi_colors) = baked.vertex_gi {
+                cmds.push(Command::SetMeshVertexColors {
+                    node_id: outcome.node_id,
+                    updates: vgi_colors.into_iter().collect(),
+                });
+                parts.push("Vertex GI (attached)".to_string());
             }
             let executed_attach = !cmds.is_empty();
             let exec_res = if cmds.len() == 1 {
@@ -590,6 +605,12 @@ struct BakeMapsUiState {
     curvature: bool,
     thickness: bool,
     normal: bool,
+    lightmap: bool,
+    vertex_gi: bool,
+    smart_noise_kind: SmartMaterialNoiseKind,
+    smart_triplanar: bool,
+    pattern_kind: ProceduralPatternKind,
+    pattern_triplanar: bool,
     resolution: u32,
     samples: u32,
     new_layer_name: String,
@@ -603,6 +624,12 @@ impl Default for BakeMapsUiState {
             curvature: false,
             thickness: false,
             normal: true,
+            lightmap: false,
+            vertex_gi: false,
+            smart_noise_kind: SmartMaterialNoiseKind::StoneGrain,
+            smart_triplanar: false,
+            pattern_kind: ProceduralPatternKind::Brick,
+            pattern_triplanar: false,
             resolution: 512,
             samples: 16,
             new_layer_name: "Layer".into(),
@@ -2138,8 +2165,107 @@ pub fn show_paint_layers_and_bake_section(
         st.last_status = updated.last_status;
     }
 
+    // 1b. Smart Material & Procedural Pattern Fill (au-021)
     ui.label(
-        RichText::new("Bake Surface Maps")
+        RichText::new("Smart Material & Pattern Fill")
+            .strong()
+            .size(11.0)
+            .color(tokens::ON_SURFACE),
+    );
+    ui.horizontal_wrapped(|ui| {
+        egui::ComboBox::from_id_salt(("s4_smart_noise_kind", node_id))
+            .width(105.0)
+            .selected_text(format!("{:?}", st.smart_noise_kind))
+            .show_ui(ui, |ui| {
+                for kind in [
+                    SmartMaterialNoiseKind::None,
+                    SmartMaterialNoiseKind::StoneGrain,
+                    SmartMaterialNoiseKind::Plaster,
+                    SmartMaterialNoiseKind::Wood,
+                    SmartMaterialNoiseKind::OrganicMuscle,
+                ] {
+                    ui.selectable_value(&mut st.smart_noise_kind, kind, format!("{kind:?}"));
+                }
+            });
+        ui.checkbox(&mut st.smart_triplanar, "Triplanar");
+        if ui
+            .add_enabled(!bake_busy, egui::Button::new("Smart Mat").small())
+            .on_hover_text("Generate procedural wear/AO Smart Material texture")
+            .clicked()
+        {
+            let base_col = scene
+                .palette
+                .get(scene.active_color)
+                .map(|e| e.color)
+                .unwrap_or(tessel_core::Rgba8::rgb(176, 176, 184));
+            let mut params = SmartMaterialParams::from_base(base_col);
+            params.resolution = st.resolution.min(1024);
+            params.noise_kind = st.smart_noise_kind;
+            params.triplanar = st.smart_triplanar;
+            ui.ctx().data_mut(|d| d.insert_temp(state_id, st.clone()));
+            spawn_async_smart_mat_job(ui.ctx(), scene, node_id, params);
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        egui::ComboBox::from_id_salt(("s4_pattern_kind", node_id))
+            .width(105.0)
+            .selected_text(st.pattern_kind.as_str())
+            .show_ui(ui, |ui| {
+                for kind in [
+                    ProceduralPatternKind::Brick,
+                    ProceduralPatternKind::Shingles,
+                    ProceduralPatternKind::Cobblestone,
+                    ProceduralPatternKind::Stripes,
+                ] {
+                    ui.selectable_value(&mut st.pattern_kind, kind, kind.as_str());
+                }
+            });
+        ui.checkbox(&mut st.pattern_triplanar, "Triplanar");
+        if ui
+            .small_button("Pattern Fill")
+            .on_hover_text("Generate procedural brick/shingles/cobblestone/stripes texture")
+            .clicked()
+        {
+            let base_col = scene
+                .palette
+                .get(scene.active_color)
+                .map(|e| e.color)
+                .unwrap_or(tessel_core::Rgba8::rgb(160, 96, 76));
+            let mut params = PatternFillParams::from_primary(st.pattern_kind, base_col);
+            params.resolution = st.resolution.min(1024);
+            params.triplanar = st.pattern_triplanar;
+            let mesh_opt = scene.lowpoly_meshes.get(&node_id).map(|v| &**v);
+            match generate_pattern_texture(mesh_opt, &params) {
+                Ok(out) => {
+                    super::exec_history(
+                        ui.ctx(),
+                        history,
+                        scene,
+                        Command::SetMeshTexture {
+                            node_id,
+                            texture: Some(out.albedo),
+                        },
+                    );
+                    st.last_status = Some(format!(
+                        "Pattern '{}' ({}px) applied",
+                        st.pattern_kind.as_str(),
+                        params.resolution
+                    ));
+                }
+                Err(err) => {
+                    super::push_ui_error(ui.ctx(), format!("Pattern Fill failed: {err}"));
+                }
+            }
+        }
+    });
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+
+    // 2. Full Bake Maps (AO, Curvature, Thickness, Normal, GI Lightmap, Vertex GI)
+    ui.label(
+        RichText::new("Bake Surface & GI Maps")
             .strong()
             .size(11.0)
             .color(tokens::ON_SURFACE),
@@ -2151,6 +2277,8 @@ pub fn show_paint_layers_and_bake_section(
         ui.checkbox(&mut st.thickness, "Thick")
             .on_hover_text("Exports thickness PNG to default export folder");
         ui.checkbox(&mut st.normal, "Normal");
+        ui.checkbox(&mut st.lightmap, "GI Lightmap");
+        ui.checkbox(&mut st.vertex_gi, "Vertex GI");
     });
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Res:").size(10.5));
@@ -2186,6 +2314,12 @@ pub fn show_paint_layers_and_bake_section(
         }
         if st.normal {
             maps.push(BakeMapKind::Normal);
+        }
+        if st.lightmap {
+            maps.push(BakeMapKind::Lightmap);
+        }
+        if st.vertex_gi {
+            maps.push(BakeMapKind::VertexGi);
         }
         if maps.is_empty() {
             st.last_status = Some("Select at least one map to bake.".into());

@@ -118,7 +118,8 @@
         "pixel-canvas-4k-resize-plan.md": { "title": "Pixel Canvas 4K Support & GUI/MCP Resize (Done)", "order": 52 },
         "pixel-4k-zoom-rle-perf-plan.md": { "title": "Pixel 4K Zoom-Out, RLE Serialization & Compositing Optimization (Done)", "order": 53 },
         "multi-agent-premium-plan.md": { "title": "Multi-Agent MCP Collaboration (Premium / Pending)", "order": 54 },
-        "remote-web-adapter-premium-plan.md": { "title": "Remote Web Adapter (SSE & WebSocket/CBOR) (Premium / Pending)", "order": 55 }
+        "remote-web-adapter-premium-plan.md": { "title": "Remote Web Adapter (SSE & WebSocket/CBOR) (Premium / Pending)", "order": 55 },
+        "internal-math-spatial-terrain-causal-graph-and-raycasting-plan.md": { "title": "Internal Math, 2D/3D Spatial, Terrain Math, Causal Graph & Ray Casting (Pending / Unknown)", "order": 56 }
       }
     },
     "roasted": {

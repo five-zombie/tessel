@@ -62,6 +62,9 @@ struct TimelineS5State {
     floor_y: f32,
     floor_fps: f32,
     floor_surface_node: Option<NodeId>,
+    floor_extra_surfaces: Vec<NodeId>,
+    floor_contact_chains: Vec<tessel_core::ContactChain>,
+    floor_new_chain: [Option<BoneId>; 3],
     floor_foot_ik: bool,
     floor_align_normal: bool,
     floor_pelvis_tilt: bool,
@@ -112,6 +115,9 @@ impl Default for TimelineS5State {
             floor_y: 0.0,
             floor_fps: 24.0,
             floor_surface_node: None,
+            floor_extra_surfaces: Vec::new(),
+            floor_contact_chains: Vec::new(),
+            floor_new_chain: [None, None, None],
             floor_foot_ik: false,
             floor_align_normal: false,
             floor_pelvis_tilt: false,
@@ -1041,6 +1047,14 @@ fn show_timeline_drawer(
                 s5.floor_surface_node = s5
                     .floor_surface_node
                     .filter(|id| surface_nodes.iter().any(|(i, _)| i == id));
+                s5.floor_extra_surfaces.retain(|id| {
+                    surface_nodes.iter().any(|(i, _)| i == id) && Some(*id) != s5.floor_surface_node
+                });
+                s5.floor_contact_chains.retain(|c| {
+                    rig.bone(c.root).is_some()
+                        && rig.bone(c.mid).is_some()
+                        && rig.bone(c.end).is_some()
+                });
 
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
@@ -1093,9 +1107,85 @@ fn show_timeline_drawer(
                                 });
                             }
                         });
+                    if !surface_nodes.is_empty() {
+                        ui.menu_button(
+                            format!("+Surfaces ({})", s5.floor_extra_surfaces.len()),
+                            |ui| {
+                                for (nid, nname) in &surface_nodes {
+                                    if Some(*nid) == s5.floor_surface_node {
+                                        continue;
+                                    }
+                                    let mut checked = s5.floor_extra_surfaces.contains(nid);
+                                    if ui.checkbox(&mut checked, nname).changed() {
+                                        if checked {
+                                            s5.floor_extra_surfaces.push(*nid);
+                                        } else {
+                                            s5.floor_extra_surfaces.retain(|x| x != nid);
+                                        }
+                                    }
+                                }
+                            },
+                        );
+                    }
                 });
                 ui.horizontal_wrapped(|ui| {
-                    let has_surface = s5.floor_surface_node.is_some();
+                    ui.label(
+                        RichText::new(format!("Chains ({})", s5.floor_contact_chains.len()))
+                            .size(10.5)
+                            .color(tokens::ON_SURFACE_VARIANT),
+                    );
+                    let bone_name = |bid: Option<BoneId>| -> String {
+                        bid.and_then(|id| rig.bone(id).map(|b| b.name.clone()))
+                            .unwrap_or_else(|| "Bone".into())
+                    };
+                    for (slot_idx, slot_lbl) in [(0, "R"), (1, "M"), (2, "E")] {
+                        egui::ComboBox::from_id_salt(("s5_floor_chain_slot", slot_idx))
+                            .width(68.0)
+                            .selected_text(format!(
+                                "{slot_lbl}:{}",
+                                bone_name(s5.floor_new_chain[slot_idx])
+                            ))
+                            .show_ui(ui, |ui| {
+                                for b in &rig.bones {
+                                    ui.selectable_value(
+                                        &mut s5.floor_new_chain[slot_idx],
+                                        Some(b.id),
+                                        &b.name,
+                                    );
+                                }
+                            });
+                    }
+                    if let [Some(r), Some(m), Some(e)] = s5.floor_new_chain {
+                        if ui.small_button("+ Chain").clicked() {
+                            s5.floor_contact_chains.push(tessel_core::ContactChain {
+                                root: r,
+                                mid: m,
+                                end: e,
+                            });
+                        }
+                    }
+                    let mut remove_idx: Option<usize> = None;
+                    for (idx, ch) in s5.floor_contact_chains.iter().enumerate() {
+                        let lbl = format!(
+                            "{}→{}×",
+                            rig.bone(ch.root).map(|b| b.name.as_str()).unwrap_or("?"),
+                            rig.bone(ch.end).map(|b| b.name.as_str()).unwrap_or("?")
+                        );
+                        if ui
+                            .small_button(lbl)
+                            .on_hover_text("Remove contact chain")
+                            .clicked()
+                        {
+                            remove_idx = Some(idx);
+                        }
+                    }
+                    if let Some(idx) = remove_idx {
+                        s5.floor_contact_chains.remove(idx);
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    let has_surface =
+                        s5.floor_surface_node.is_some() || !s5.floor_extra_surfaces.is_empty();
                     ui.add_enabled_ui(has_surface, |ui| {
                         ui.checkbox(&mut s5.floor_foot_ik, "Solve Foot IK")
                             .on_disabled_hover_text(
@@ -1683,6 +1773,26 @@ fn show_timeline_canvas(
             }
         }
 
+        // Morph weight keyframe markers (mint diamonds)
+        for tr in &clip.morph_tracks {
+            for k in &tr.keys {
+                let x = track_left + (k.time_secs / duration).clamp(0.0, 1.0) * track_w;
+                let y = track_mid_y + 15.0;
+                let r = 3.5;
+                let diamond = vec![
+                    egui::pos2(x, y - r),
+                    egui::pos2(x + r, y),
+                    egui::pos2(x, y + r),
+                    egui::pos2(x - r, y),
+                ];
+                painter.add(egui::Shape::convex_polygon(
+                    diamond,
+                    Color32::from_rgb(82, 232, 168),
+                    Stroke::NONE,
+                ));
+            }
+        }
+
         // Parent-switch keyframe markers (violet triangles)
         for tr in &clip.parent_switch_tracks {
             for k in &tr.keys {
@@ -1870,7 +1980,12 @@ fn dispatch_timeline_actions(
     }
 
     if actions.request_clamp_clip {
-        let surface_ids: Vec<NodeId> = s5.floor_surface_node.into_iter().collect();
+        let mut surface_ids: Vec<NodeId> = s5.floor_surface_node.into_iter().collect();
+        for id in &s5.floor_extra_surfaces {
+            if !surface_ids.contains(id) {
+                surface_ids.push(*id);
+            }
+        }
         let surface = if !surface_ids.is_empty() {
             match SurfaceTarget::from_scene_nodes(scene, &surface_ids) {
                 Some(s) => Some(s),
@@ -1892,7 +2007,7 @@ fn dispatch_timeline_actions(
             pelvis_tilt: has_surface && s5.floor_pelvis_tilt,
             step_up_clearance: safe_f32(s5.floor_clearance, 1.0).clamp(0.05, 20.0),
             footprint_half_length: safe_f32(s5.floor_footprint, 0.08).clamp(0.0, 1.0),
-            contact_chains: Vec::new(),
+            contact_chains: s5.floor_contact_chains.clone(),
         };
         let target_clip_idx = scene.character_rig.as_ref().map(|r| r.active_animation);
         let baked_opt = scene.character_rig.as_ref().and_then(|rig| {
@@ -2483,6 +2598,8 @@ mod tests {
         );
         let s5 = TimelineS5State {
             floor_surface_node: Some(empty_mesh_id),
+            floor_extra_surfaces: Vec::new(),
+            floor_contact_chains: Vec::new(),
             ..Default::default()
         };
         let actions = TimelineFrameActions {
