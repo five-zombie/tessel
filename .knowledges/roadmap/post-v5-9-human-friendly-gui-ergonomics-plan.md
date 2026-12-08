@@ -1,6 +1,6 @@
 # Post-v5.9 Human-Friendly GUI Editing, Viewport Gizmos & Poly Edit Mode Plan
 
-**Status:** `PENDING` (`UX1–UX4: PENDING`)
+**Status:** `PARTIAL` (`UX1: DONE` [commit `5620672`], `UX2–UX4: PENDING`)
 
 ## Model Routing
 
@@ -43,7 +43,7 @@ Walaupun pipeline **MCP-first** sudah sangat matang, pengeditan manual via GUI (
 
 | Fase | Ruang Lingkup Utama | Crates | `contract_change` | `complexity` | `risk` | `required_model` | `effort` | Status |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **UX1** | Always-On Camera + Gizmo Coexistence, Planar Move Handles, Shortcut `W/E/R`, & Draggable Camera Pivot/Gizmo | 2 (`render`, `app`) | `false` | `medium` | `high` | **`neon`** | **`high`** | `PENDING` |
+| **UX1** | Always-On Camera + Gizmo Coexistence, Planar Move Handles, Shortcut `W/E/R`, & Draggable Camera Pivot/Gizmo | 2 (`render`, `app`) | `false` | `medium` | `high` | **`neon`** | **`high`** | `DONE` (`5620672`) |
 | **UX2** | Viewport 3D Gizmo & Direct Picking/Drag untuk `SceneLight` (`Point`/`Spot`/`Rim`) + Sun Gadget aktif di *Render Preview* | 2 (`render`, `app`) | `false` | `medium` | `low` | **`neon`** | **`medium`** | `PENDING` |
 | **UX3** | `Object Mode` vs `Edit Mode` (`Vertex`/`Edge`/`Face`), Multi-Select Sub-Elemen, Highlight Overlay & Gizmo Sub-Elemen | 3 (`core`, `render`, `app`) | `true` | `high` | `high` | **`neon`** | **`xhigh`** | `PENDING` |
 | **UX4** | Interactive Drag-to-Extrude / Inset / Bevel di Viewport + Visual `Loop Cut`, `Mirror X`, & `Proportional Falloff` Controls | 1 (`app`) | `false` | `medium` | `low` | **`hydrogen`** | **`high`** | `PENDING` |
@@ -52,7 +52,7 @@ Walaupun pipeline **MCP-first** sudah sangat matang, pengeditan manual via GUI (
 
 ## 3. Rincian Eksekusi per Fase
 
-### Fase UX1 — Transparent Camera Navigation, Planar Gizmos & Camera Axis Unlock (`PENDING`)
+### Fase UX1 — Transparent Camera Navigation, Planar Gizmos & Camera Axis Unlock (`DONE`, commit `5620672`)
 1. **Koeksistensi Kamera & Seleksi**:
    - Pastikan navigasi standar (`RMB` orbit, `MMB`/`Shift+RMB` pan, `Scroll` zoom) selalu bekerja mulus di mode `Select` tanpa mematikan gizmo, dan sederhanakan indikator mode kamera agar user tidak terjebak di `free_view`.
 2. **Planar Handles & Shortcut Transform**:
@@ -62,6 +62,11 @@ Walaupun pipeline **MCP-first** sudah sangat matang, pengeditan manual via GUI (
 4. **Ergonomi Pan & `View Renderer` *(Dari `audit-remaining.md` `au-009`, `au-012`)***:
    - Shortcut keyboard cepat (`H`/`V`) untuk toggle kunci sumbu pan saat mode pan aktif dan indikator visual di sudut *Camera Helper Dock* saat target mencapai batas `PanBounds`.
    - Opsi sudut pandang *first-person eye-cam* pada `Spawn Character Helper` dan preset kustom tinggi/step-up karakter di HUD `View Renderer`.
+
+> **Verification Summary (`UX1`, commit `5620672`)**:
+> - `tessel-render`: `GizmoAxis::{XY, XZ, YZ}` + `plane_basis()` + `intersect_ray_plane` + planar picking di `pick_move_gizmo`, `PanBounds::is_at_boundary`, 3D planar squares + `gizmo_origin_override` di `OverlayPass` / `ViewportRenderer`.
+> - `tessel-app`: default `Select` mode (`free_view = false`), camera-gizmo coexistence (`is_transform_gizmo_enabled` & `is_scene_gadget_interaction_enabled` stay active alongside `free_view`, toggle-off dock/HUD buttons & `Select` exit button), `W`/`E`/`R` transform shortcuts & `Esc` exit (`handle_viewport_navigation_shortcuts`), screen-space planar Move quads (`draw_move_planar_handles_overlay`), selectable `showcase_camera` `Position` (Rig) & `Target` pivot Move Gizmo (`ShowcaseCameraHandle`, `SceneGadgetDrag::CameraGizmo`, clickable Target diamond & `[CAM Rig | Target | ×]` switcher), `H`/`V` pan axis lock shortcuts & amber `PanBounds` corner/`BOUND` indicator on Camera Helper Dock (`au-009`), and `View Renderer` `FirstPersonEye` (`C` toggle) + `WalkthroughCharacterPreset` / custom `H` & `Step` controls (`au-012`).
+> - All 5 verification gates passed: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`645/645` passed: `tessel-core`: 222, `tessel-app`: 139, `tessel-ai`: 130, `tessel-io`: 76, `tessel-render`: 78 [46 lib + 32 `gpu_smoke`]), `cargo tree -p tessel-core --depth 1` (headless invariant clean), `knl-view sources sync`.
 
 ### Fase UX2 — Viewport Lighting Gizmos (`SceneLight` & Sun Preview) (`PENDING`)
 1. **3D Gizmo untuk `SceneLight`**:

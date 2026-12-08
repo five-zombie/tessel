@@ -1,0 +1,22 @@
+# crates/tessel-core/src/mesh/ops/voxel_remesh.rs
+
+- imports: 6 exact, 0 lazy (5 specifiers unresolved)
+- `VoxelRemeshMode` (enum, line 22)
+- `VoxelRemeshMode.parse` (method, line 34) calls 0 linked, 6 skipped (local-receiver 3, external-callee 3)
+- `VoxelRemeshMode.as_str` (method, line 45)
+- `default_smooth_strength` (function, line 54)
+- `default_true` (function, line 58)
+- `VoxelRemeshParams` (struct, line 64)
+- `VoxelRemeshParams.default` (method, line 89) calls 1 linked, 0 skipped
+- `VoxelRemeshParams.effective_smooth_iterations` (method, line 103) calls 0 linked, 2 skipped (local-receiver 2)
+- `VoxelRemeshParams.effective_smooth_shading` (method, line 113) calls 0 linked, 1 skipped (local-receiver 1)
+- `voxel_to_lowpoly_with_params` (function, line 121) calls 4 linked, 12 skipped (local-receiver 11, external-callee 1)
+- `dual_contouring_voxel_remesh` (function, line 161) calls 7 linked, 76 skipped (local-receiver 33, external-callee 43)
+- `laplacian_voxel_remesh` (function, line 457) calls 8 linked, 32 skipped (local-receiver 23, external-callee 9)
+- `smooth_mesh_vertices` (function, line 549) calls 0 linked, 14 skipped (local-receiver 14)
+- `signed_mesh_volume` (function, line 615) calls 0 linked, 4 skipped (local-receiver 4)
+- `count_boundary_edges` (function, line 631) calls 0 linked, 7 skipped (external-callee 1, local-receiver 6)
+- `build_voxel_sphere` (function, line 648) calls 2 linked, 2 skipped (local-receiver 1, external-callee 1)
+- `d2b_dual_contouring_voxel_remesh_is_watertight_manifold_outward_and_preserves_materials` (function, line 669) calls 5 linked, 10 skipped (local-receiver 7, external-callee 2, ambiguous-callee 1)
+- `d2b_dual_contouring_preserves_single_isolated_voxel` (function, line 717) calls 4 linked, 5 skipped (local-receiver 3, external-callee 2)
+- `d2b_laplacian_voxel_remesh_is_watertight_and_rounds_corners` (function, line 743) calls 7 linked, 15 skipped (local-receiver 12, external-callee 3)

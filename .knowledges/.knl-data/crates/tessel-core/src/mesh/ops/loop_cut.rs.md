@@ -1,0 +1,16 @@
+# crates/tessel-core/src/mesh/ops/loop_cut.rs
+
+- imports: 9 exact, 0 lazy (5 specifiers unresolved)
+- `LoopCutTarget` (enum, line 17)
+- `LoopCutParams` (struct, line 29)
+- `LoopCutResult` (struct, line 39)
+- `compute_cut_fractions` (function, line 47) calls 0 linked, 6 skipped (local-receiver 6)
+- `find_edge_in_quad` (function, line 61) calls 0 linked, 3 skipped (local-receiver 1, external-callee 2)
+- `opposite_directed_edge` (function, line 78)
+- `EdgeRing` (struct, line 86)
+- `build_edge_to_faces` (function, line 94) calls 1 linked, 8 skipped (external-callee 1, local-receiver 7)
+- `walk_quad_edge_ring` (function, line 114) calls 4 linked, 15 skipped (external-callee 2, local-receiver 13)
+- `select_seed_edge_by_axis` (function, line 187) calls 1 linked, 28 skipped (local-receiver 26, external-callee 2)
+- `loop_cut_mesh` (function, line 281) calls 15 linked, 99 skipped (local-receiver 93, external-callee 6)
+- `loop_cut_cube_along_y_splits_four_sides_watertight` (function, line 513) calls 4 linked, 2 skipped (local-receiver 2)
+- `loop_cut_multi_cuts_and_slide_factor_work_on_cylinder` (function, line 546) calls 4 linked, 6 skipped (local-receiver 6)

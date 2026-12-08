@@ -1,0 +1,16 @@
+# crates/tessel-core/src/mesh/ops/symmetry.rs
+
+- imports: 8 exact, 0 lazy (5 specifiers unresolved)
+- `mirror_x_vec` (function, line 13) calls 0 linked, 1 skipped (external-callee 1)
+- `symmetry_tolerance` (function, line 18) calls 0 linked, 4 skipped (local-receiver 4)
+- `find_mirror_x_vertex` (function, line 30) calls 2 linked, 11 skipped (local-receiver 9, external-callee 2)
+- `face_centroid_and_normal` (function, line 54) calls 0 linked, 10 skipped (local-receiver 9, external-callee 1)
+- `find_mirror_x_face` (function, line 82) calls 4 linked, 16 skipped (local-receiver 12, ambiguous-callee 2, external-callee 2)
+- `expand_faces_mirror_x` (function, line 115) calls 3 linked, 11 skipped (local-receiver 9, external-callee 2)
+- `extrude_faces_with_mirror_x` (function, line 152) calls 6 linked, 37 skipped (local-receiver 31, external-callee 5, ambiguous-callee 1)
+- `inset_faces_with_mirror_x` (function, line 231) calls 5 linked, 18 skipped (local-receiver 17, external-callee 1)
+- `move_mesh_vertices_symmetric` (function, line 285) calls 8 linked, 62 skipped (local-receiver 58, external-callee 4)
+- `extrude_face_mirror_x_extrudes_both_left_and_right_sides_symmetrically` (function, line 414) calls 4 linked, 9 skipped (local-receiver 8, ambiguous-callee 1)
+- `extrude_face_mirror_x_on_center_seam_suppresses_internal_wall` (function, line 432) calls 5 linked, 10 skipped (local-receiver 8, external-callee 1, ambiguous-callee 1)
+- `inset_face_mirror_x_insets_both_sides_symmetrically` (function, line 469) calls 3 linked, 8 skipped (local-receiver 7, ambiguous-callee 1)
+- `move_vertices_mirror_x_mirrors_delta_and_keeps_center_seam_pinned` (function, line 484) calls 5 linked, 13 skipped (local-receiver 10, external-callee 3)
