@@ -6577,7 +6577,7 @@ fn mf6_project_import_module_and_reject_nested_tesselstudio() {
     let mut scene = SceneState::new();
     let mut history = HistoryStack::new();
 
-    // 1. Import `.tessel` as main group.
+    // 1. Import `.tessel` as main group (SO1 Opsi 1: creates MainGroup + ChildGroup).
     let imp_main = execute_tool_call(
         "project_import_module",
         &json!({
@@ -6593,14 +6593,26 @@ fn mf6_project_import_module_and_reject_nested_tesselstudio() {
     .unwrap();
     assert_eq!(imp_main["ok"], true);
     assert_eq!(imp_main["source_kind"], "tessel_asset");
-    assert_eq!(imp_main["group_path"], "group-scenes/sports_coupe");
+    assert_eq!(imp_main["main_group_path"], "group-scenes/sports_coupe");
+    assert_eq!(imp_main["created_main_group"], true);
+    assert_eq!(
+        imp_main["group_path"],
+        "group-scenes/sports_coupe/sports_coupe"
+    );
     assert_eq!(imp_main["type_file"], "mid-poly");
-    assert_eq!(imp_main["is_child_group"], false);
-    assert!(scene
-        .render_refs
-        .contains_key(&GroupPath::studio_group("sports_coupe").unwrap()));
+    assert_eq!(imp_main["is_child_group"], true);
+    let main_gp = GroupPath::studio_group("sports_coupe").unwrap();
+    let child_gp = main_gp.join("sports_coupe").unwrap();
+    assert!(scene.render_refs.contains_key(&main_gp));
+    assert!(scene.render_refs.contains_key(&child_gp));
+    let main_nid = tessel_core::NodeId(imp_main["main_group_node_id"].as_u64().unwrap());
+    let child_nid = tessel_core::NodeId(imp_main["root_node_id"].as_u64().unwrap());
+    assert_eq!(scene.nodes[&main_nid].kind, tessel_core::NodeKind::Group);
+    assert_eq!(scene.nodes[&main_nid].parent, None);
+    assert_eq!(scene.nodes[&child_nid].kind, tessel_core::NodeKind::Group);
+    assert_eq!(scene.nodes[&child_nid].parent, Some(main_nid));
 
-    // 2. Import `.tessel` as child-group beneath `group-scenes/sports_coupe`.
+    // 2. Import `.tessel` as child-group beneath `group-scenes/sports_coupe` (SO1 Opsi 2).
     let imp_child = execute_tool_call(
         "project_import_module",
         &json!({
@@ -6616,8 +6628,50 @@ fn mf6_project_import_module_and_reject_nested_tesselstudio() {
     )
     .unwrap();
     assert_eq!(imp_child["ok"], true);
+    assert_eq!(imp_child["main_group_path"], "group-scenes/sports_coupe");
+    assert_eq!(imp_child["created_main_group"], false);
     assert_eq!(imp_child["is_child_group"], true);
     assert_eq!(imp_child["group_path"], "group-scenes/sports_coupe/spoiler");
+
+    // 2b. Explicitly targeting a ChildGroup as `parent_group_path` must fail (strict 3-level hierarchy).
+    let bad_parent = execute_tool_call(
+        "project_import_module",
+        &json!({
+            "filename": "sports_coupe.tessel",
+            "target": "studio",
+            "placement": "child_of",
+            "parent_group_path": "group-scenes/sports_coupe/spoiler"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(bad_parent.structured_code(), "INVALID_BUNDLE_LAYOUT");
+
+    // 2c. Explicit `group_name` + `child_group_name` on `main_group` creates custom Main & Child names.
+    let imp_custom = execute_tool_call(
+        "project_import_module",
+        &json!({
+            "filename": "sports_coupe.tessel",
+            "target": "studio",
+            "placement": "main_group",
+            "group_name": "fleet",
+            "child_group_name": "coupe_alpha"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(imp_custom["main_group_path"], "group-scenes/fleet");
+    assert_eq!(imp_custom["created_main_group"], true);
+    assert_eq!(imp_custom["group_path"], "group-scenes/fleet/coupe_alpha");
+    assert_eq!(imp_custom["is_child_group"], true);
+    history.undo(&mut scene).unwrap();
+    assert!(!scene
+        .render_refs
+        .contains_key(&GroupPath::studio_group("fleet").unwrap()));
 
     // Undo cleanly removes the child-group import.
     history.undo(&mut scene).unwrap();

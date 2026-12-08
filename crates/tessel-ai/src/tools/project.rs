@@ -91,7 +91,7 @@ pub(super) fn project_tools() -> Vec<Value> {
         }),
         json!({
             "name": "project_import_module",
-            "description": "Contextually import a modular .tessel (v3), .glb, or .obj asset from exports/ or active authorized workspace into a main group-scene or selected child-group (strictly rejects nested .tesselstudio bundles, remaps NodeIds/palette/rig atomically with Undo/Redo, and enforces type_file).",
+            "description": "Contextually import a modular .tessel (v3), .glb, or .obj asset from exports/ or active authorized workspace. In 'studio' mode (.tesselstudio), strictly enforces MainGroup -> ChildGroup -> Object: 'main_group' creates a new Main Group (group-scenes/<main>) plus a Child Group (group-scenes/<main>/<child>) wrapping all imported objects/internal groups; 'child_of' creates a new Child Group beneath an existing top-level Main Group (group-scenes/<main>); 'auto' targets the selected node's enclosing Main Group or creates a new Main Group + Child Group. In 'standalone_asset' mode (.tessel), imports freely into group-scene (ungrouped or group -> item). Strictly rejects nested .tesselstudio bundles, remaps NodeIds/palette/rig atomically with Undo/Redo, and enforces type_file.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -102,20 +102,24 @@ pub(super) fn project_tools() -> Vec<Value> {
                     "target": {
                         "type": "string",
                         "enum": ["studio", "standalone_asset"],
-                        "description": "Target workspace container ('studio' for .tesselstudio group-scenes/child-group, 'standalone_asset' for single group-scene .tessel; auto-detected when omitted)"
+                        "description": "Target workspace container ('studio' for .tesselstudio strict MainGroup -> ChildGroup -> Object, 'standalone_asset' for free single group-scene .tessel; auto-detected when omitted)"
                     },
                     "placement": {
                         "type": "string",
                         "enum": ["auto", "main_group", "child_of"],
-                        "description": "Contextual placement in studio mode: 'auto' (child-group of selected group or new main group), 'main_group', or 'child_of' (requires parent_group_path)"
+                        "description": "Studio placement: 'auto' (new Child Group under selected node's enclosing Main Group, or new Main Group + Child Group), 'main_group' (new Main Group + Child Group), or 'child_of' (new Child Group under existing top-level Main Group parent_group_path)"
                     },
                     "parent_group_path": {
                         "type": "string",
-                        "description": "Parent studio GroupPath (e.g. 'group-scenes/zona_f_showroom') when importing as a child-group"
+                        "description": "Existing top-level studio Main Group path (e.g. 'group-scenes/zona_f_showroom') when placement is 'child_of'"
                     },
                     "group_name": {
                         "type": "string",
-                        "description": "Optional directory/group segment name override for the imported group"
+                        "description": "Optional name override for the new Main Group (when creating a Main Group) or fallback Child Group name (when placement is 'child_of')"
+                    },
+                    "child_group_name": {
+                        "type": "string",
+                        "description": "Optional explicit segment/node name override for the created studio Child Group (group-scenes/<main>/<child>)"
                     },
                     "type_file": {
                         "type": "string",

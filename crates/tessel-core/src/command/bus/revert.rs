@@ -922,6 +922,8 @@ impl UndoDelta {
                 inserted_ids,
                 group_path,
                 previous_render_ref,
+                main_group_path,
+                previous_main_render_ref,
                 previous_selection,
                 previous_palette,
                 previous_rig,
@@ -938,6 +940,16 @@ impl UndoDelta {
                     }
                     None => {
                         scene.render_refs.remove(group_path);
+                    }
+                }
+                if let Some(mgp) = main_group_path {
+                    match previous_main_render_ref {
+                        Some(prev_main) => {
+                            scene.render_refs.insert(mgp.clone(), (**prev_main).clone());
+                        }
+                        None => {
+                            scene.render_refs.remove(mgp);
+                        }
                     }
                 }
                 for (idx, prev) in previous_palette.iter().rev() {

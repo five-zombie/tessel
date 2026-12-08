@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use glam::Vec3;
 use tessel_core::{
     BatchingMode, BoneId, CollisionProfile, Command, FrameIndex, GroupPath, GroupTypeFile,
-    MeshTexture, OccluderRole, PaletteIndex, PixelCoord, PixelEdit, PrimitiveKind, RenderRefEntry,
-    Rgba8, SceneState, SkinBinding, StudioRenderConfig, VoxelCoord,
+    MeshTexture, NodeKind, OccluderRole, PaletteIndex, PixelCoord, PixelEdit, PrimitiveKind,
+    RenderRefEntry, Rgba8, SceneState, SkinBinding, StudioRenderConfig, VoxelCoord,
 };
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipWriter};
@@ -903,7 +903,9 @@ fn mf3_contextual_tessel_import_remaps_ids_and_palette_supports_child_group_and_
         .execute(&mut studio, Command::UpsertRenderRef(showroom_ref))
         .unwrap();
 
-    // 3. Auto placement WITH NO selected node -> creates top-level main `group-scenes/sports_coupe`.
+    // 3. Auto placement WITH NO selected node -> Opsi 1: creates new Main Group
+    //    `group-scenes/sports_coupe` AND Child Group `group-scenes/sports_coupe/sports_coupe`
+    //    wrapping all imported objects (strict `MainGroup -> ChildGroup -> Object`, `SO1`).
     studio.selected_node = None;
     let main_report = import_module_into_scene(
         &mut studio,
@@ -917,11 +919,28 @@ fn mf3_contextual_tessel_import_remaps_ids_and_palette_supports_child_group_and_
     )
     .unwrap();
     assert_eq!(main_report.source_kind, ImportedSourceKind::TesselAsset);
-    assert_eq!(main_report.group_path.as_str(), "group-scenes/sports_coupe");
-    assert!(!main_report.is_child_group);
+    assert_eq!(
+        main_report.main_group_path.as_ref().map(GroupPath::as_str),
+        Some("group-scenes/sports_coupe")
+    );
+    assert!(main_report.created_main_group);
+    assert_eq!(
+        main_report.group_path.as_str(),
+        "group-scenes/sports_coupe/sports_coupe"
+    );
+    assert!(main_report.is_child_group);
     assert_eq!(main_report.type_file, GroupTypeFile::MidPoly);
     assert!(main_report.imported_rig);
     assert!(main_report.animation_count >= 2);
+    let created_main_id = main_report.main_group_node_id.unwrap();
+    let created_child_id = main_report.root_node_id.unwrap();
+    assert_eq!(studio.nodes[&created_main_id].kind, NodeKind::Group);
+    assert_eq!(studio.nodes[&created_main_id].parent, None);
+    assert_eq!(studio.nodes[&created_child_id].kind, NodeKind::Group);
+    assert_eq!(
+        studio.nodes[&created_child_id].parent,
+        Some(created_main_id)
+    );
     // Original studio slot 4 (Amber) must NEVER be clobbered; RacingCrimson remapped to a new free slot!
     assert_eq!(
         studio.palette.get(custom_red_idx).unwrap(),
@@ -937,13 +956,20 @@ fn mf3_contextual_tessel_import_remaps_ids_and_palette_supports_child_group_and_
         .find(|id| studio.lowpoly_meshes.contains_key(id))
         .unwrap();
     assert_eq!(
+        studio.nodes[&imported_mesh_id].parent,
+        Some(created_child_id)
+    );
+    assert_eq!(
         studio.lowpoly_meshes[&imported_mesh_id].faces[0].material,
         remapped_slot
     );
 
-    // Undo cleanly removes imported main group, nodes, rig, and newly allocated palette slot!
+    // Undo cleanly removes imported Main Group, Child Group, nodes, rig, and newly allocated palette slot!
     history.undo(&mut studio).unwrap();
     assert!(!studio.render_refs.contains_key(&main_report.group_path));
+    assert!(!studio
+        .render_refs
+        .contains_key(main_report.main_group_path.as_ref().unwrap()));
     assert!(studio.character_rig.is_none());
     assert!(studio.palette.get(remapped_slot).is_none());
 
@@ -1099,10 +1125,25 @@ fn mf3_glb_and_obj_contextual_import_preserves_materials_rig_and_standalone_rule
     )
     .unwrap();
     assert_eq!(glb_rep.source_kind, ImportedSourceKind::Glb);
-    assert_eq!(glb_rep.group_path.as_str(), "group-scenes/lantern_hero");
+    assert_eq!(
+        glb_rep.main_group_path.as_ref().map(GroupPath::as_str),
+        Some("group-scenes/lantern_hero")
+    );
+    assert!(glb_rep.created_main_group);
+    assert_eq!(
+        glb_rep.group_path.as_str(),
+        "group-scenes/lantern_hero/lantern_hero"
+    );
+    assert!(glb_rep.is_child_group);
     assert_eq!(glb_rep.type_file, GroupTypeFile::MidHighPoly);
     assert!(glb_rep.imported_rig);
     assert!(glb_rep.animation_count >= 2);
+    let glb_main_id = glb_rep.main_group_node_id.unwrap();
+    let glb_child_id = glb_rep.root_node_id.unwrap();
+    assert_eq!(studio.nodes[&glb_main_id].parent, None);
+    assert_eq!(studio.nodes[&glb_child_id].parent, Some(glb_main_id));
+    let glb_mesh_id = *studio.lowpoly_meshes.keys().next().unwrap();
+    assert_eq!(studio.nodes[&glb_mesh_id].parent, Some(glb_child_id));
     let imported_mesh = studio.lowpoly_meshes.values().next().unwrap();
     assert!(imported_mesh.texture.is_some());
     assert!((imported_mesh.material.metallic - 0.35).abs() < 1e-3);
@@ -1530,6 +1571,207 @@ fn mf3_b7_deduplication_png_cache_khr_quantization_and_modular_godot4_export() {
     let obj_text =
         fs::read_to_string(obj_out_dir.join(&obj_report.manifest.groups[0].asset_file)).unwrap();
     assert!(obj_text.contains("v ") && obj_text.contains("f "));
+
+    let _ = fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn so1_strict_studio_import_wraps_grouped_tessel_glb_obj_into_main_child_object_and_roundtrips() {
+    use crate::bundle::{
+        import_module_into_scene, ContextualGroupPlacement, ModuleImportOptions, ModuleImportTarget,
+    };
+    use tessel_core::{HistoryStack, Transform};
+
+    let work_dir = unique_test_dir("so1_strict_studio_import");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    // 1. Create a `.tessel` asset that ALREADY has a single internal root group (`InnerRigGroup -> InnerMesh`).
+    //    SO1 requires wrapping it into `MainGroup -> ChildGroup -> InnerRigGroup -> InnerMesh`
+    //    (never leaving `InnerRigGroup` directly as Main Group!).
+    let mut grouped_src = SceneState::new();
+    Command::CreateGroupNode {
+        name: "InnerRigGroup".into(),
+        transform: Transform {
+            translation: Vec3::new(0.0, 2.0, 0.0),
+            ..Transform::default()
+        },
+        parent: None,
+    }
+    .apply(&mut grouped_src)
+    .unwrap();
+    let inner_grp = grouped_src.selected_node.unwrap();
+    Command::CreatePrimitiveMesh {
+        name: "InnerMesh".into(),
+        kind: PrimitiveKind::Cube,
+        size: 1.0,
+        material: PaletteIndex::new(3).unwrap(),
+    }
+    .apply(&mut grouped_src)
+    .unwrap();
+    let inner_mesh = grouped_src.selected_node.unwrap();
+    Command::SetNodeParent {
+        node_id: inner_mesh,
+        parent: Some(inner_grp),
+    }
+    .apply(&mut grouped_src)
+    .unwrap();
+    let grouped_tessel_path = work_dir.join("mecha_unit.tessel");
+    save_asset_bundle(
+        &grouped_tessel_path,
+        &grouped_src,
+        &SaveBundleOptions::default().with_asset_type_file(GroupTypeFile::MidPoly),
+    )
+    .unwrap();
+
+    // 2. Also prepare a multi-part `.obj` file.
+    let obj_text = "\
+o CrateBody
+v 0 0 0
+v 1 0 0
+v 1 1 0
+v 0 1 0
+f 1 2 3 4
+o CrateLid
+v 0 1 0
+v 1 1 0
+v 1 2 0
+v 0 2 0
+f 5 6 7 8
+";
+    let obj_path = work_dir.join("supply_crate.obj");
+    fs::write(&obj_path, obj_text).unwrap();
+
+    // 3. Opsi 1 (New Main Group) with pre-grouped `.tessel` asset.
+    let mut studio = SceneState::new();
+    let mut history = HistoryStack::new();
+    let rep1 = import_module_into_scene(
+        &mut studio,
+        Some(&mut history),
+        &grouped_tessel_path,
+        &ModuleImportOptions {
+            target: ModuleImportTarget::Studio,
+            placement: ContextualGroupPlacement::MainGroup,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        rep1.main_group_path.as_ref().map(GroupPath::as_str),
+        Some("group-scenes/mecha_unit")
+    );
+    assert!(rep1.created_main_group);
+    assert_eq!(
+        rep1.group_path.as_str(),
+        "group-scenes/mecha_unit/mecha_unit"
+    );
+    assert!(rep1.is_child_group);
+    let main_id = rep1.main_group_node_id.unwrap();
+    let child_id = rep1.root_node_id.unwrap();
+    assert_eq!(studio.nodes[&main_id].name, "mecha_unit");
+    assert_eq!(studio.nodes[&main_id].kind, NodeKind::Group);
+    assert_eq!(studio.nodes[&main_id].parent, None);
+    assert_eq!(studio.nodes[&child_id].name, "mecha_unit");
+    assert_eq!(studio.nodes[&child_id].kind, NodeKind::Group);
+    assert_eq!(studio.nodes[&child_id].parent, Some(main_id));
+    // Internal group & its transform are preserved INSIDE ChildGroup!
+    let inner_grp_imported = studio
+        .nodes
+        .values()
+        .find(|n| n.name == "InnerRigGroup")
+        .unwrap();
+    assert_eq!(inner_grp_imported.parent, Some(child_id));
+    assert_eq!(
+        inner_grp_imported.transform.translation,
+        Vec3::new(0.0, 2.0, 0.0)
+    );
+    let inner_mesh_imported = studio
+        .nodes
+        .values()
+        .find(|n| n.name == "InnerMesh")
+        .unwrap();
+    assert_eq!(inner_mesh_imported.parent, Some(inner_grp_imported.id));
+    // Verify NO non-Group object sits directly under MainGroup or at root!
+    for node in studio.nodes.values() {
+        if node.kind != NodeKind::Group {
+            assert_ne!(node.parent, None);
+            assert_ne!(node.parent, Some(main_id));
+        }
+    }
+
+    // 4. Auto placement while an object INSIDE `ChildGroup` is selected must resolve upward
+    //    to the enclosing Main Group (`group-scenes/mecha_unit`) and create a sibling Child Group
+    //    (`group-scenes/mecha_unit/supply_crate`), never 4-level nesting!
+    studio.selected_node = Some(inner_mesh_imported.id);
+    let rep2 = import_module_into_scene(
+        &mut studio,
+        Some(&mut history),
+        &obj_path,
+        &ModuleImportOptions {
+            target: ModuleImportTarget::Studio,
+            placement: ContextualGroupPlacement::Auto,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        rep2.main_group_path.as_ref().map(GroupPath::as_str),
+        Some("group-scenes/mecha_unit")
+    );
+    assert!(!rep2.created_main_group);
+    assert_eq!(
+        rep2.group_path.as_str(),
+        "group-scenes/mecha_unit/supply_crate"
+    );
+    assert!(rep2.is_child_group);
+    let obj_child_id = rep2.root_node_id.unwrap();
+    assert_eq!(studio.nodes[&obj_child_id].parent, Some(main_id));
+    for name in ["CrateBody", "CrateLid"] {
+        let n = studio.nodes.values().find(|n| n.name == name).unwrap();
+        assert_eq!(n.parent, Some(obj_child_id));
+    }
+
+    // 5. Explicitly passing a ChildGroup to `ChildOf` must be rejected (strict 3-level invariant).
+    let child_of_child_err = import_module_into_scene(
+        &mut studio,
+        Some(&mut history),
+        &obj_path,
+        &ModuleImportOptions {
+            target: ModuleImportTarget::Studio,
+            placement: ContextualGroupPlacement::ChildOf(rep1.group_path.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(
+        child_of_child_err,
+        IoError::InvalidBundleLayout(_)
+    ));
+
+    // 6. Save & reload `.tesselstudio` bundle to verify disk storage & roundtrip compliance.
+    let studio_dir = work_dir.join("strict_studio.tesselstudio");
+    save_studio_bundle(&studio_dir, &studio, &SaveBundleOptions::default()).unwrap();
+    let reloaded = load_studio_bundle(&studio_dir).unwrap();
+    assert_eq!(reloaded.scene.render_refs.len(), 3);
+    assert_eq!(reloaded.scene.nodes, studio.nodes);
+
+    // 7. Standalone `.tessel` target stays free (preserves `InnerRigGroup -> InnerMesh` without Main/Child wrappers).
+    let mut standalone = SceneState::new();
+    let rep_standalone = import_module_into_scene(
+        &mut standalone,
+        None,
+        &grouped_tessel_path,
+        &ModuleImportOptions {
+            target: ModuleImportTarget::StandaloneAsset,
+            placement: ContextualGroupPlacement::Auto,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rep_standalone.main_group_path, None);
+    assert!(!rep_standalone.created_main_group);
+    assert_eq!(rep_standalone.group_path.as_str(), "group-scene");
+    assert!(!rep_standalone.is_child_group);
+    assert_eq!(standalone.nodes.len(), 2);
 
     let _ = fs::remove_dir_all(&work_dir);
 }

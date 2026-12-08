@@ -155,6 +155,8 @@ pub(super) fn execute(
                 }
             };
             let group_name_override = parse_opt_str(args, "group_name")?.map(str::to_string);
+            let child_group_name_override =
+                parse_opt_str(args, "child_group_name")?.map(str::to_string);
             let type_file_override = match parse_opt_str(args, "type_file")? {
                 None => None,
                 Some(raw) => Some(GroupTypeFile::parse(raw)?),
@@ -188,6 +190,7 @@ pub(super) fn execute(
                 target,
                 placement,
                 group_name_override,
+                child_group_name_override,
                 type_file_override,
                 root_transform,
                 replace_existing_rig,
@@ -197,9 +200,12 @@ pub(super) fn execute(
             Ok(json!({
                 "ok": true,
                 "source_kind": report.source_kind,
+                "main_group_path": report.main_group_path.as_ref().map(|g| g.as_str()),
+                "created_main_group": report.created_main_group,
                 "group_path": report.group_path.as_str(),
                 "is_child_group": report.is_child_group,
                 "type_file": report.type_file.as_str(),
+                "main_group_node_id": report.main_group_node_id.map(|id| id.0),
                 "root_node_id": report.root_node_id.map(|id| id.0),
                 "node_ids": node_ids,
                 "node_count": report.allocated_node_ids.len(),

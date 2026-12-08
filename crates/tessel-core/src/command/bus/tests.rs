@@ -2584,3 +2584,238 @@ fn c2e_add_update_duplicate_delete_decal_node_undo_redo_and_cap() {
         Err(CoreError::OutOfBounds)
     );
 }
+
+#[test]
+fn so1_import_module_group_enforces_strict_main_child_object_hierarchy_and_undo_redo() {
+    use crate::mesh::{ops as mesh_ops, PrimitiveKind};
+    use crate::scene::{GroupPath, GroupTypeFile, PrefabSubtreeNode};
+
+    let make_mesh_node =
+        |local_id: u64, name: &str, parent_local_id: Option<u64>| PrefabSubtreeNode {
+            local_id,
+            name: name.to_string(),
+            kind: NodeKind::LowPolyMesh,
+            visible: true,
+            parent_local_id,
+            transform: Transform::default(),
+            lowpoly_mesh: Some(mesh_ops::create_primitive(
+                PrimitiveKind::Cube,
+                1.0,
+                PaletteIndex::DEFAULT_ACTIVE,
+            )),
+            voxel_volume: None,
+            pixel_canvas: None,
+            material_override: None,
+            extras: None,
+            collision_hull: None,
+            mesh_instances: None,
+            scene_light: None,
+            decal: None,
+        };
+    let make_group_node = |local_id: u64, name: &str| PrefabSubtreeNode {
+        local_id,
+        name: name.to_string(),
+        kind: NodeKind::Group,
+        visible: true,
+        parent_local_id: None,
+        transform: Transform::default(),
+        lowpoly_mesh: None,
+        voxel_volume: None,
+        pixel_canvas: None,
+        material_override: None,
+        extras: None,
+        collision_hull: None,
+        mesh_instances: None,
+        scene_light: None,
+        decal: None,
+    };
+
+    let mut scene = SceneState::new();
+    let mut history = crate::HistoryStack::new();
+
+    // 1. Reject depth-2 studio Main Group target directly (objects cannot live directly under MainGroup).
+    let depth2_err = history
+        .execute(
+            &mut scene,
+            Command::ImportModuleGroup {
+                group_path: GroupPath::studio_group("showroom").unwrap(),
+                type_file: GroupTypeFile::LowPoly,
+                nodes: vec![
+                    make_group_node(1, "Showroom"),
+                    make_mesh_node(2, "Floor", Some(1)),
+                ],
+                palette_entries: Vec::new(),
+                root_parent: None,
+                root_transform: None,
+                rig: None,
+                replace_existing_rig: false,
+                render_ref_template: None,
+                create_main_group: None,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(depth2_err, CoreError::InvalidGroupPath(_)));
+
+    // 2. Reject depth-4 studio nested child-of-child target.
+    let depth4_err = history
+        .execute(
+            &mut scene,
+            Command::ImportModuleGroup {
+                group_path: GroupPath::new("group-scenes/showroom/car/wheel").unwrap(),
+                type_file: GroupTypeFile::LowPoly,
+                nodes: vec![
+                    make_group_node(1, "Wheel"),
+                    make_mesh_node(2, "Rim", Some(1)),
+                ],
+                palette_entries: Vec::new(),
+                root_parent: None,
+                root_transform: None,
+                rig: None,
+                replace_existing_rig: false,
+                render_ref_template: None,
+                create_main_group: None,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(depth4_err, CoreError::InvalidGroupPath(_)));
+
+    // 3. Reject unwrapped non-Group object root in studio mode.
+    let unwrapped_err = history
+        .execute(
+            &mut scene,
+            Command::ImportModuleGroup {
+                group_path: GroupPath::new("group-scenes/showroom/car").unwrap(),
+                type_file: GroupTypeFile::LowPoly,
+                nodes: vec![make_mesh_node(1, "Body", None)],
+                palette_entries: Vec::new(),
+                root_parent: None,
+                root_transform: None,
+                rig: None,
+                replace_existing_rig: false,
+                render_ref_template: None,
+                create_main_group: Some("Showroom".into()),
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(unwrapped_err, CoreError::InvalidGroupPath(_)));
+
+    // 4. Opsi 1: Atomically create MainGroup -> ChildGroup -> Object with Undo/Redo!
+    let main_gp = GroupPath::studio_group("showroom").unwrap();
+    let child_gp = main_gp.join("car").unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::ImportModuleGroup {
+                group_path: child_gp.clone(),
+                type_file: GroupTypeFile::MidPoly,
+                nodes: vec![
+                    make_group_node(1, "Car"),
+                    make_mesh_node(2, "Chassis", Some(1)),
+                ],
+                palette_entries: Vec::new(),
+                root_parent: None,
+                root_transform: Some(Transform {
+                    translation: glam::Vec3::new(3.0, 0.0, 0.0),
+                    ..Transform::default()
+                }),
+                rig: None,
+                replace_existing_rig: false,
+                render_ref_template: None,
+                create_main_group: Some("Showroom".into()),
+            },
+        )
+        .unwrap();
+
+    assert!(scene.render_refs.contains_key(&main_gp));
+    assert!(scene.render_refs.contains_key(&child_gp));
+    let main_id = scene.render_refs[&main_gp].root_node_id.unwrap();
+    let child_id = scene.render_refs[&child_gp].root_node_id.unwrap();
+    assert_eq!(scene.nodes[&main_id].kind, NodeKind::Group);
+    assert_eq!(scene.nodes[&main_id].parent, None);
+    assert_eq!(
+        scene.nodes[&main_id].transform.translation,
+        glam::Vec3::new(3.0, 0.0, 0.0)
+    );
+    assert_eq!(scene.render_refs[&main_gp].member_node_ids.len(), 1);
+    assert_eq!(scene.nodes[&child_id].kind, NodeKind::Group);
+    assert_eq!(scene.nodes[&child_id].parent, Some(main_id));
+    assert_eq!(
+        scene.nodes[&child_id].transform.translation,
+        glam::Vec3::ZERO
+    );
+    let mesh_id = scene
+        .nodes
+        .iter()
+        .find_map(|(&id, n)| (n.kind == NodeKind::LowPolyMesh).then_some(id))
+        .unwrap();
+    assert_eq!(scene.nodes[&mesh_id].parent, Some(child_id));
+
+    // Undo removes both MainGroup & ChildGroup and all nodes cleanly.
+    history.undo(&mut scene).unwrap();
+    assert!(scene.nodes.is_empty());
+    assert!(scene.render_refs.is_empty());
+    history.redo(&mut scene).unwrap();
+    assert!(scene.render_refs.contains_key(&main_gp));
+    assert!(scene.render_refs.contains_key(&child_gp));
+
+    // 5. Opsi 2: Add a second ChildGroup beneath existing MainGroup.
+    let main_id = scene.render_refs[&main_gp].root_node_id.unwrap();
+    let child2_gp = main_gp.join("prop").unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::ImportModuleGroup {
+                group_path: child2_gp.clone(),
+                type_file: GroupTypeFile::LowPoly,
+                nodes: vec![
+                    make_group_node(1, "Prop"),
+                    make_mesh_node(2, "Cone", Some(1)),
+                ],
+                palette_entries: Vec::new(),
+                root_parent: Some(main_id),
+                root_transform: Some(Transform {
+                    translation: glam::Vec3::new(1.0, 0.0, 0.0),
+                    ..Transform::default()
+                }),
+                rig: None,
+                replace_existing_rig: false,
+                render_ref_template: None,
+                create_main_group: None,
+            },
+        )
+        .unwrap();
+    let child2_id = scene.render_refs[&child2_gp].root_node_id.unwrap();
+    assert_eq!(scene.nodes[&child2_id].parent, Some(main_id));
+    assert_eq!(
+        scene.nodes[&child2_id].transform.translation,
+        glam::Vec3::new(1.0, 0.0, 0.0)
+    );
+
+    // Undo removes only child2 while keeping MainGroup intact.
+    history.undo(&mut scene).unwrap();
+    assert!(scene.render_refs.contains_key(&main_gp));
+    assert!(!scene.render_refs.contains_key(&child2_gp));
+
+    // 6. Standalone `group-scene` remains free (ungrouped mesh at root allowed).
+    let mut standalone = SceneState::new();
+    Command::ImportModuleGroup {
+        group_path: GroupPath::single_asset_root(),
+        type_file: GroupTypeFile::LowPoly,
+        nodes: vec![make_mesh_node(1, "LooseCube", None)],
+        palette_entries: Vec::new(),
+        root_parent: None,
+        root_transform: None,
+        rig: None,
+        replace_existing_rig: false,
+        render_ref_template: None,
+        create_main_group: None,
+    }
+    .apply(&mut standalone)
+    .unwrap();
+    assert_eq!(standalone.nodes.len(), 1);
+    assert_eq!(
+        standalone.nodes.values().next().unwrap().kind,
+        NodeKind::LowPolyMesh
+    );
+    assert_eq!(standalone.nodes.values().next().unwrap().parent, None);
+}

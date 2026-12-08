@@ -266,11 +266,38 @@ impl GroupPath {
         self.0 == SINGLE_ASSET_GROUP_PATH
     }
 
-    /// Returns `true` when this path represents a nested `child-group` under `group-scenes/<root>/<child>...`.
-    pub fn is_child_group(&self) -> bool {
+    /// Returns `true` when this path resides under `group-scenes/<main>...` (depth >= 2).
+    pub fn is_studio_group(&self) -> bool {
         self.0.starts_with(STUDIO_GROUPS_PREFIX)
             && self.0.as_bytes().get(STUDIO_GROUPS_PREFIX.len()) == Some(&b'/')
-            && self.depth() >= 3
+            && self.depth() >= 2
+    }
+
+    /// Returns `true` when this path is a top-level studio Main Group (`group-scenes/<main>`).
+    pub fn is_studio_main_group(&self) -> bool {
+        self.is_studio_group() && self.depth() == 2
+    }
+
+    /// Returns `true` when this path is a direct studio Child Group (`group-scenes/<main>/<child>`).
+    pub fn is_studio_direct_child_group(&self) -> bool {
+        self.is_studio_group() && self.depth() == 3
+    }
+
+    /// Returns the enclosing top-level studio Main Group (`group-scenes/<main>`) for any
+    /// studio group path (`MainGroup` or nested `ChildGroup`), or `None` for non-studio paths.
+    pub fn studio_main_group(&self) -> Option<Self> {
+        if !self.is_studio_group() {
+            return None;
+        }
+        let mut parts = self.0.split('/');
+        let prefix = parts.next()?;
+        let main = parts.next()?;
+        Some(Self(format!("{prefix}/{main}")))
+    }
+
+    /// Returns `true` when this path represents a nested `child-group` under `group-scenes/<root>/<child>...`.
+    pub fn is_child_group(&self) -> bool {
+        self.is_studio_group() && self.depth() >= 3
     }
 }
 
@@ -754,22 +781,39 @@ mod tests {
     fn mf1c_group_path_validation_and_hierarchy_helpers() {
         let single = GroupPath::single_asset_root();
         assert!(single.is_single_asset_root());
+        assert!(!single.is_studio_group());
+        assert!(!single.is_studio_main_group());
+        assert!(!single.is_studio_direct_child_group());
         assert!(!single.is_child_group());
+        assert_eq!(single.studio_main_group(), None);
         assert_eq!(single.depth(), 1);
         assert_eq!(single.leaf(), "group-scene");
         assert_eq!(single.parent(), None);
 
         let showroom = GroupPath::studio_group("zona_f_showroom").unwrap();
         assert_eq!(showroom.as_str(), "group-scenes/zona_f_showroom");
+        assert!(showroom.is_studio_group());
+        assert!(showroom.is_studio_main_group());
+        assert!(!showroom.is_studio_direct_child_group());
         assert!(!showroom.is_child_group());
+        assert_eq!(showroom.studio_main_group(), Some(showroom.clone()));
         assert_eq!(showroom.depth(), 2);
 
         let car = showroom.join("sports_coupe").unwrap();
         assert_eq!(car.as_str(), "group-scenes/zona_f_showroom/sports_coupe");
+        assert!(car.is_studio_group());
+        assert!(!car.is_studio_main_group());
+        assert!(car.is_studio_direct_child_group());
         assert!(car.is_child_group());
+        assert_eq!(car.studio_main_group(), Some(showroom.clone()));
         assert_eq!(car.depth(), 3);
         assert_eq!(car.leaf(), "sports_coupe");
-        assert_eq!(car.parent(), Some(showroom));
+        assert_eq!(car.parent(), Some(showroom.clone()));
+
+        let nested = car.join("wheel").unwrap();
+        assert!(nested.is_child_group());
+        assert!(!nested.is_studio_direct_child_group());
+        assert_eq!(nested.studio_main_group(), Some(showroom));
 
         for invalid in [
             "",

@@ -918,8 +918,9 @@ pub enum Command {
         group_path: crate::scene::GroupPath,
         type_file: crate::scene::GroupTypeFile,
     },
-    /// Imports a modular `.tessel`, `.glb`, or `.obj` asset into a target `group-scene` or
-    /// `child-group` atomically with `NodeId`, palette, and optional `CharacterRig` remapping (`MF3`).
+    /// Imports a modular `.tessel`, `.glb`, or `.obj` asset into a target `group-scene`
+    /// (standalone) or strict `.tesselstudio` `MainGroup -> ChildGroup -> Object` hierarchy
+    /// atomically with `NodeId`, palette, and optional `CharacterRig` remapping (`MF3`, `SO1`).
     ImportModuleGroup {
         group_path: crate::scene::GroupPath,
         type_file: crate::scene::GroupTypeFile,
@@ -933,6 +934,11 @@ pub enum Command {
         replace_existing_rig: bool,
         #[serde(default)]
         render_ref_template: Option<Box<crate::scene::RenderRefEntry>>,
+        /// Optional studio Main Group label (`SO1`): when `Some(name)`, atomically creates
+        /// the parent Main Group (`group-scenes/<main>`) anchor node + `RenderRefEntry` before
+        /// inserting the Child Group (`group-scenes/<main>/<child>`) beneath it.
+        #[serde(default)]
+        create_main_group: Option<String>,
     },
     Transaction(Vec<Command>),
 }
@@ -1253,6 +1259,8 @@ pub enum UndoDelta {
         inserted_ids: Vec<NodeId>,
         group_path: crate::scene::GroupPath,
         previous_render_ref: Option<Box<crate::scene::RenderRefEntry>>,
+        main_group_path: Option<crate::scene::GroupPath>,
+        previous_main_render_ref: Option<Box<crate::scene::RenderRefEntry>>,
         previous_selection: Option<NodeId>,
         previous_palette: Vec<(PaletteIndex, Option<PaletteEntry>)>,
         previous_rig: Option<Box<CharacterRig>>,

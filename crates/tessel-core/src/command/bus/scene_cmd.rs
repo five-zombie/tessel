@@ -1049,23 +1049,97 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             rig,
             replace_existing_rig,
             render_ref_template,
+            create_main_group,
         } => {
             if nodes.is_empty() || nodes.len() > 2048 {
                 return Err(CoreError::OutOfBounds);
             }
-            let valid_group_prefix = group_path.is_single_asset_root()
-                || (group_path
-                    .as_str()
-                    .starts_with(crate::scene::STUDIO_GROUPS_PREFIX)
-                    && group_path
-                        .as_str()
-                        .as_bytes()
-                        .get(crate::scene::STUDIO_GROUPS_PREFIX.len())
-                        == Some(&b'/')
-                    && group_path.depth() >= 2);
-            if !valid_group_prefix {
+            let main_group_plan: Option<(crate::scene::GroupPath, Option<String>)> = if group_path
+                .is_single_asset_root()
+            {
+                if create_main_group.is_some() {
+                    return Err(CoreError::InvalidGroupPath(
+                        "standalone group-scene import cannot create a studio Main Group".into(),
+                    ));
+                }
+                None
+            } else if group_path.is_studio_group() {
+                if !group_path.is_studio_direct_child_group() {
+                    return Err(CoreError::InvalidGroupPath(format!(
+                            "studio module import must target a Child Group 'group-scenes/<main>/<child>', got '{}'",
+                            group_path.as_str()
+                        )));
+                }
+                let main_gp = group_path
+                    .parent()
+                    .filter(|p| p.is_studio_main_group())
+                    .ok_or_else(|| CoreError::InvalidGroupPath(group_path.to_string()))?;
+
+                // Studio imports must wrap all imported objects under a single Child Group anchor.
+                let mut root_iter = nodes.iter().filter(|n| n.parent_local_id.is_none());
+                let single_group_root = matches!(
+                    (root_iter.next(), root_iter.next()),
+                    (Some(first), None) if first.kind == NodeKind::Group
+                );
+                if !single_group_root {
+                    return Err(CoreError::InvalidGroupPath(
+                            "studio module import must wrap all imported objects under a single Child Group anchor node"
+                                .into(),
+                        ));
+                }
+
+                if let Some(raw_main_name) = create_main_group {
+                    let validated_main_name = crate::scene::validate_node_name(raw_main_name)?;
+                    if root_parent.is_some() {
+                        return Err(CoreError::InvalidGroupPath(
+                            "studio import creating a Main Group cannot specify root_parent".into(),
+                        ));
+                    }
+                    if scene
+                        .render_refs
+                        .get(&main_gp)
+                        .is_some_and(|e| e.root_node_id.is_some())
+                    {
+                        return Err(CoreError::InvalidGroupPath(format!(
+                            "studio Main Group '{}' already exists",
+                            main_gp.as_str()
+                        )));
+                    }
+                    Some((main_gp, Some(validated_main_name)))
+                } else {
+                    let existing_main = scene
+                        .render_refs
+                        .get(&main_gp)
+                        .ok_or_else(|| CoreError::RenderRefNotFound(main_gp.to_string()))?;
+                    if let Some(existing_rid) = existing_main.root_node_id {
+                        if *root_parent != Some(existing_rid) {
+                            return Err(CoreError::InvalidGroupPath(format!(
+                                "studio Child Group '{}' must attach to Main Group '{}' root node",
+                                group_path.as_str(),
+                                main_gp.as_str()
+                            )));
+                        }
+                        let valid_anchor = scene
+                            .nodes
+                            .get(&existing_rid)
+                            .is_some_and(|n| n.kind == NodeKind::Group && n.parent.is_none());
+                        if !valid_anchor {
+                            return Err(CoreError::InvalidGroupPath(format!(
+                                "studio Main Group '{}' root node must be a top-level Group node",
+                                main_gp.as_str()
+                            )));
+                        }
+                    } else if root_parent.is_some() {
+                        return Err(CoreError::InvalidGroupPath(format!(
+                            "studio Main Group '{}' has no root node to attach to",
+                            main_gp.as_str()
+                        )));
+                    }
+                    Some((main_gp, None))
+                }
+            } else {
                 return Err(CoreError::InvalidGroupPath(group_path.to_string()));
-            }
+            };
             if let Some(existing) = scene.render_refs.get(group_path) {
                 if existing.type_file != *type_file {
                     return Err(CoreError::GroupTypeMismatch {
@@ -1078,7 +1152,9 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             if let Some(rt) = root_transform {
                 validate_transform_finite(rt)?;
             }
-            let parent_depth = if let Some(rp) = *root_parent {
+            let parent_depth = if create_main_group.is_some() {
+                1
+            } else if let Some(rp) = *root_parent {
                 if !scene.nodes.contains_key(&rp) {
                     return Err(CoreError::NodeNotFound(rp));
                 }
@@ -1168,13 +1244,56 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
 
             let previous_selection = scene.selected_node;
             let previous_render_ref = scene.render_refs.get(group_path).cloned().map(Box::new);
+            let main_group_path = main_group_plan.as_ref().map(|(mgp, _)| mgp.clone());
+            let previous_main_render_ref = main_group_path
+                .as_ref()
+                .and_then(|mgp| scene.render_refs.get(mgp).cloned())
+                .map(Box::new);
+
+            let mut inserted_ids =
+                Vec::with_capacity(nodes.len() + usize::from(create_main_group.is_some()));
+            let (effective_root_parent, effective_child_root_transform) =
+                if let Some((ref main_gp, Some(ref main_name))) = main_group_plan {
+                    let main_id = scene.allocate_node_id();
+                    inserted_ids.push(main_id);
+                    let mut main_transform = root_transform.unwrap_or_default();
+                    main_transform.rotation =
+                        crate::character::safe_quat_normalize(main_transform.rotation);
+                    scene.nodes.insert(
+                        main_id,
+                        SceneNode {
+                            id: main_id,
+                            name: main_name.clone(),
+                            kind: NodeKind::Group,
+                            visible: true,
+                            parent: None,
+                            transform: main_transform,
+                        },
+                    );
+                    if let Some(existing_main) = scene.render_refs.get_mut(main_gp) {
+                        existing_main.root_node_id = Some(main_id);
+                        existing_main.member_node_ids.insert(main_id);
+                        existing_main.dirty = true;
+                    } else {
+                        let mut main_ref =
+                            crate::scene::RenderRefEntry::new(main_gp.clone(), *type_file);
+                        main_ref.root_node_id = Some(main_id);
+                        main_ref.member_node_ids.insert(main_id);
+                        main_ref.dirty = true;
+                        scene.render_refs.insert(main_gp.clone(), main_ref);
+                    }
+                    (Some(main_id), None)
+                } else {
+                    (*root_parent, *root_transform)
+                };
 
             let mut id_map = std::collections::BTreeMap::new();
-            let mut inserted_ids = Vec::with_capacity(nodes.len());
+            let mut child_inserted_ids = Vec::with_capacity(nodes.len());
             for entry in nodes {
                 let new_id = scene.allocate_node_id();
                 id_map.insert(entry.local_id, new_id);
                 inserted_ids.push(new_id);
+                child_inserted_ids.push(new_id);
             }
 
             let mut root_id = None;
@@ -1191,11 +1310,11 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                         if root_id.is_none() {
                             root_id = Some(new_id);
                         }
-                        (*root_parent, true)
+                        (effective_root_parent, true)
                     }
                 };
                 let mut transform = if is_module_root {
-                    root_transform.unwrap_or(entry.transform)
+                    effective_child_root_transform.unwrap_or(entry.transform)
                 } else {
                     entry.transform
                 };
@@ -1263,7 +1382,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 if existing.root_node_id.is_none() {
                     existing.root_node_id = root_id;
                 }
-                for &nid in &inserted_ids {
+                for &nid in &child_inserted_ids {
                     existing.member_node_ids.insert(nid);
                 }
                 existing.dirty = true;
@@ -1274,17 +1393,22 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 ref_entry.group_path = group_path.clone();
                 ref_entry.type_file = *type_file;
                 ref_entry.root_node_id = root_id;
-                ref_entry.member_node_ids = inserted_ids.iter().copied().collect();
+                ref_entry.member_node_ids = child_inserted_ids.iter().copied().collect();
                 ref_entry.dirty = true;
                 scene.render_refs.insert(group_path.clone(), ref_entry);
             }
             let _ = scene.recompute_render_ref_bounds(group_path);
+            if let Some(ref mgp) = main_group_path {
+                let _ = scene.recompute_render_ref_bounds(mgp);
+            }
             scene.selected_node = root_id.or_else(|| inserted_ids.first().copied());
 
             UndoDelta::RemoveImportedModuleGroup {
                 inserted_ids,
                 group_path: group_path.clone(),
                 previous_render_ref,
+                main_group_path,
+                previous_main_render_ref,
                 previous_selection,
                 previous_palette,
                 previous_rig,

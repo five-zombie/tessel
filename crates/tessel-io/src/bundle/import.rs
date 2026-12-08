@@ -7,7 +7,6 @@ use tessel_core::scene::{validate_node_name, MAX_NODE_NAME_LEN};
 use tessel_core::{
     remap_prefab_node_palette, Command, GroupPath, GroupTypeFile, HistoryStack, NodeId, NodeKind,
     PaletteIndex, PrefabSubtreeNode, SceneState, Transform, SINGLE_ASSET_GROUP_PATH,
-    STUDIO_GROUPS_PREFIX,
 };
 
 use crate::error::IoError;
@@ -34,18 +33,22 @@ pub enum ModuleImportTarget {
     StandaloneAsset,
 }
 
-/// Group placement policy inside a `.tesselstudio` workspace (`MF3`, `§6.2`).
+/// Group placement policy inside a `.tesselstudio` workspace (`MF3`, `SO1`, `§6.2`).
+///
+/// `.tesselstudio` enforces a strict 3-level hierarchy: `MainGroup -> ChildGroup -> Object`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextualGroupPlacement {
-    /// Automatic contextual placement: imports as a `child-group` under the currently selected
-    /// node's `group-scenes/...` group when one is active; otherwise creates a new top-level
-    /// main `group-scene` under `group-scenes/<name>`.
+    /// Automatic contextual placement: resolves to the currently selected node's enclosing
+    /// studio Main Group (`group-scenes/<main>`) to create a new Child Group beneath it;
+    /// otherwise creates a new Main Group (`group-scenes/<name>`) with a Child Group inside it.
     #[default]
     Auto,
-    /// Forces creation of a new top-level main `group-scene` at `group-scenes/<name>`.
+    /// Opsi 1: Forces creation of a new top-level studio Main Group (`group-scenes/<main>`)
+    /// with a Child Group (`group-scenes/<main>/<child>`) wrapping all imported objects.
     MainGroup,
-    /// Forces creation of a nested `child-group` beneath the specified parent [`GroupPath`].
+    /// Opsi 2: Forces creation of a nested Child Group (`group-scenes/<main>/<child>`) beneath
+    /// an existing top-level studio Main Group (`group-scenes/<main>`).
     ChildOf(GroupPath),
 }
 
@@ -58,21 +61,30 @@ pub enum ImportedSourceKind {
     Obj,
 }
 
-/// Configuration options for contextual module import (`MF3`, `§6.2`).
+/// Configuration options for contextual module import (`MF3`, `SO1`, `§6.2`).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ModuleImportOptions {
     #[serde(default)]
     pub target: ModuleImportTarget,
     #[serde(default)]
     pub placement: ContextualGroupPlacement,
-    /// Optional explicit directory segment name for the created `group-scene` / `child-group`.
+    /// Optional explicit directory/label name override:
+    /// - In `Studio` Opsi 1 (new Main Group): names the new Main Group (`group-scenes/<main>`).
+    /// - In `Studio` Opsi 2 (existing Main Group): fallback name for the new Child Group when
+    ///   `child_group_name_override` is not set.
     #[serde(default)]
     pub group_name_override: Option<String>,
+    /// Optional explicit directory/label name override for the created studio Child Group
+    /// (`group-scenes/<main>/<child>`). Defaults to the imported file/project stem in Opsi 1,
+    /// or `group_name_override` / file stem in Opsi 2.
+    #[serde(default)]
+    pub child_group_name_override: Option<String>,
     /// Optional explicit `GroupTypeFile` override (must be a poly tier for `.glb`/`.obj`, and must
     /// permit every node kind in the imported module).
     #[serde(default)]
     pub type_file_override: Option<GroupTypeFile>,
-    /// Optional transform applied to the imported module's root node(s).
+    /// Optional transform applied to the imported module's root node (the new Main Group in
+    /// Opsi 1, the new Child Group in Opsi 2, or root node(s) in standalone `.tessel`).
     #[serde(default)]
     pub root_transform: Option<Transform>,
     /// When `true`, an imported `.glb`/`.tessel` rig may replace an existing `SceneState::character_rig`.
@@ -85,6 +97,13 @@ pub struct ModuleImportOptions {
 pub struct PreparedModuleImport {
     pub command: Command,
     pub source_kind: ImportedSourceKind,
+    /// Top-level studio Main Group path (`group-scenes/<main>`) for `Studio` imports, or `None`
+    /// for standalone `.tessel` (`group-scene`).
+    pub main_group_path: Option<GroupPath>,
+    /// `true` when this import creates a brand-new studio Main Group (Opsi 1).
+    pub created_main_group: bool,
+    /// Target group path owning the imported objects (`group-scenes/<main>/<child>` in `Studio`,
+    /// or `"group-scene"` in `StandaloneAsset`).
     pub target_group_path: GroupPath,
     pub is_child_group: bool,
     pub type_file: GroupTypeFile,
@@ -99,21 +118,18 @@ pub struct PreparedModuleImport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModuleImportReport {
     pub source_kind: ImportedSourceKind,
+    pub main_group_path: Option<GroupPath>,
+    pub created_main_group: bool,
     pub group_path: GroupPath,
     pub is_child_group: bool,
     pub type_file: GroupTypeFile,
+    pub main_group_node_id: Option<NodeId>,
     pub root_node_id: Option<NodeId>,
     pub allocated_node_ids: Vec<NodeId>,
     pub palette_remap: BTreeMap<PaletteIndex, PaletteIndex>,
     pub added_palette_slots: usize,
     pub imported_rig: bool,
     pub animation_count: usize,
-}
-
-fn is_studio_group_path(gp: &GroupPath) -> bool {
-    gp.as_str().starts_with(STUDIO_GROUPS_PREFIX)
-        && gp.as_str().as_bytes().get(STUDIO_GROUPS_PREFIX.len()) == Some(&b'/')
-        && gp.depth() >= 2
 }
 
 fn sanitize_group_segment(raw: &str) -> String {
@@ -190,11 +206,105 @@ fn allocate_unique_studio_group_path(
     )))
 }
 
+struct ResolvedImportPlacement {
+    main_group_path: Option<GroupPath>,
+    target_group_path: GroupPath,
+    root_parent: Option<NodeId>,
+    create_main_group: Option<String>,
+    created_main_group: bool,
+    child_group_label: String,
+}
+
+fn non_empty_override(opt: &Option<String>) -> Option<&str> {
+    opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn plan_new_studio_main_and_child(
+    scene: &SceneState,
+    raw_stem: &str,
+    options: &ModuleImportOptions,
+) -> Result<ResolvedImportPlacement, IoError> {
+    let main_raw = non_empty_override(&options.group_name_override).unwrap_or(raw_stem);
+    let main_slug = sanitize_group_segment(main_raw);
+    let main_label = sanitize_node_label(main_raw, "ImportedGroup");
+    let main_gp = allocate_unique_studio_group_path(scene, None, &main_slug)?;
+
+    let child_raw = non_empty_override(&options.child_group_name_override).unwrap_or(raw_stem);
+    let child_slug = sanitize_group_segment(child_raw);
+    let child_label = sanitize_node_label(child_raw, "ImportedModule");
+    let child_gp = allocate_unique_studio_group_path(scene, Some(&main_gp), &child_slug)?;
+
+    Ok(ResolvedImportPlacement {
+        main_group_path: Some(main_gp),
+        target_group_path: child_gp,
+        root_parent: None,
+        create_main_group: Some(main_label),
+        created_main_group: true,
+        child_group_label: child_label,
+    })
+}
+
+fn plan_child_under_existing_studio_main(
+    scene: &SceneState,
+    parent_main: &GroupPath,
+    raw_stem: &str,
+    options: &ModuleImportOptions,
+) -> Result<ResolvedImportPlacement, IoError> {
+    if !parent_main.is_studio_main_group() {
+        return Err(IoError::InvalidBundleLayout(format!(
+            "parent group '{}' must be a top-level studio Main Group ('group-scenes/<name>'); TesselStudio enforces strict MainGroup -> ChildGroup -> Object hierarchy",
+            parent_main.as_str()
+        )));
+    }
+    let main_entry = scene.render_refs.get(parent_main).ok_or_else(|| {
+        IoError::InvalidBundleLayout(format!(
+            "parent Main Group '{}' does not exist in target .tesselstudio workspace",
+            parent_main.as_str()
+        ))
+    })?;
+
+    let child_raw = non_empty_override(&options.child_group_name_override)
+        .or_else(|| non_empty_override(&options.group_name_override))
+        .unwrap_or(raw_stem);
+    let child_slug = sanitize_group_segment(child_raw);
+    let child_label = sanitize_node_label(child_raw, "ImportedModule");
+    let child_gp = allocate_unique_studio_group_path(scene, Some(parent_main), &child_slug)?;
+
+    let (root_parent, create_main_group) = match main_entry.root_node_id {
+        Some(rid) => {
+            let valid_anchor = scene
+                .nodes
+                .get(&rid)
+                .is_some_and(|n| n.kind == NodeKind::Group && n.parent.is_none());
+            if !valid_anchor {
+                return Err(IoError::InvalidBundleLayout(format!(
+                    "parent Main Group '{}' root node must be a top-level Group node",
+                    parent_main.as_str()
+                )));
+            }
+            (Some(rid), None)
+        }
+        None => (
+            None,
+            Some(sanitize_node_label(parent_main.leaf(), "MainGroup")),
+        ),
+    };
+
+    Ok(ResolvedImportPlacement {
+        main_group_path: Some(parent_main.clone()),
+        target_group_path: child_gp,
+        root_parent,
+        create_main_group,
+        created_main_group: false,
+        child_group_label: child_label,
+    })
+}
+
 fn resolve_target_group_placement(
     scene: &SceneState,
-    asset_slug: &str,
+    raw_stem: &str,
     options: &ModuleImportOptions,
-) -> Result<(GroupPath, Option<NodeId>), IoError> {
+) -> Result<ResolvedImportPlacement, IoError> {
     match options.target {
         ModuleImportTarget::StandaloneAsset => {
             if matches!(options.placement, ContextualGroupPlacement::ChildOf(_)) {
@@ -202,40 +312,40 @@ fn resolve_target_group_placement(
                     "standalone .tessel asset cannot contain child-groups; import into group-scene instead".into(),
                 ));
             }
-            Ok((GroupPath::single_asset_root(), None))
+            let fallback_raw = non_empty_override(&options.group_name_override).unwrap_or(raw_stem);
+            Ok(ResolvedImportPlacement {
+                main_group_path: None,
+                target_group_path: GroupPath::single_asset_root(),
+                root_parent: None,
+                create_main_group: None,
+                created_main_group: false,
+                child_group_label: sanitize_node_label(fallback_raw, "ImportedModule"),
+            })
         }
-        ModuleImportTarget::Studio => {
-            let parent_group: Option<GroupPath> = match &options.placement {
-                ContextualGroupPlacement::MainGroup => None,
-                ContextualGroupPlacement::ChildOf(parent) => {
-                    if !is_studio_group_path(parent) || !scene.render_refs.contains_key(parent) {
-                        return Err(IoError::InvalidBundleLayout(format!(
-                            "parent group '{}' does not exist in target .tesselstudio workspace",
-                            parent.as_str()
-                        )));
-                    }
-                    Some(parent.clone())
-                }
-                ContextualGroupPlacement::Auto => scene
+        ModuleImportTarget::Studio => match &options.placement {
+            ContextualGroupPlacement::MainGroup => {
+                plan_new_studio_main_and_child(scene, raw_stem, options)
+            }
+            ContextualGroupPlacement::ChildOf(parent) => {
+                plan_child_under_existing_studio_main(scene, parent, raw_stem, options)
+            }
+            ContextualGroupPlacement::Auto => {
+                let selected_main = scene
                     .selected_node
                     .and_then(|sel| scene.group_path_for_node(sel))
-                    .filter(|gp| is_studio_group_path(gp))
-                    .cloned(),
-            };
-            let target_path =
-                allocate_unique_studio_group_path(scene, parent_group.as_ref(), asset_slug)?;
-            let root_parent = parent_group
-                .as_ref()
-                .and_then(|pg| scene.render_refs.get(pg))
-                .and_then(|entry| entry.root_node_id)
-                .filter(|rid| {
-                    scene
-                        .nodes
-                        .get(rid)
-                        .is_some_and(|n| n.kind == NodeKind::Group)
-                });
-            Ok((target_path, root_parent))
-        }
+                    .and_then(GroupPath::studio_main_group)
+                    .filter(|mgp| scene.render_refs.contains_key(mgp));
+                match selected_main {
+                    Some(parent_main) => plan_child_under_existing_studio_main(
+                        scene,
+                        &parent_main,
+                        raw_stem,
+                        options,
+                    ),
+                    None => plan_new_studio_main_and_child(scene, raw_stem, options),
+                }
+            }
+        },
     }
 }
 
@@ -326,16 +436,13 @@ fn extract_scene_nodes_topological(src: &SceneState) -> Vec<PrefabSubtreeNode> {
     out
 }
 
-fn ensure_single_group_anchor_for_studio(nodes: &mut Vec<PrefabSubtreeNode>, group_label: &str) {
-    let root_count = nodes.iter().filter(|n| n.parent_local_id.is_none()).count();
-    let single_group_root = root_count == 1
-        && nodes
-            .iter()
-            .find(|n| n.parent_local_id.is_none())
-            .is_some_and(|n| n.kind == NodeKind::Group);
-    if single_group_root {
-        return;
-    }
+/// Unconditionally wraps every imported top-level node (objects and/or internal groups) under a
+/// fresh `Child Group` anchor (`NodeKind::Group`) so `.tesselstudio` strictly obeys
+/// `MainGroup -> ChildGroup -> Object` regardless of the imported file's internal structure (`SO1`).
+fn wrap_nodes_in_child_group_for_studio(
+    nodes: &mut Vec<PrefabSubtreeNode>,
+    child_group_label: &str,
+) {
     let anchor_local_id = nodes
         .iter()
         .map(|n| n.local_id)
@@ -351,7 +458,7 @@ fn ensure_single_group_anchor_for_studio(nodes: &mut Vec<PrefabSubtreeNode>, gro
         0,
         PrefabSubtreeNode {
             local_id: anchor_local_id,
-            name: sanitize_node_label(group_label, "ImportedGroup"),
+            name: sanitize_node_label(child_group_label, "ImportedChildGroup"),
             kind: NodeKind::Group,
             visible: true,
             parent_local_id: None,
@@ -392,13 +499,6 @@ pub fn prepare_module_import(
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("imported_module");
-    let group_name_src = options
-        .group_name_override
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(raw_stem);
-    let asset_slug = sanitize_group_segment(group_name_src);
-    let group_label = sanitize_node_label(group_name_src, "ImportedModule");
 
     let ext = source_path
         .extension()
@@ -429,8 +529,7 @@ pub fn prepare_module_import(
                     .unwrap_or(GroupTypeFile::LowPoly);
                 let resolved_type = options.type_file_override.unwrap_or(source_type);
 
-                let (target_group_path, root_parent) =
-                    resolve_target_group_placement(scene, &asset_slug, options)?;
+                let placement = resolve_target_group_placement(scene, raw_stem, options)?;
 
                 let final_type = if options.target == ModuleImportTarget::StandaloneAsset {
                     if let Some(existing_tf) = infer_standalone_existing_type_file(scene) {
@@ -460,7 +559,7 @@ pub fn prepare_module_import(
                 for n in &nodes {
                     if !final_type.allows_node_kind(n.kind) {
                         return Err(IoError::GroupTypeViolation {
-                            group_path: target_group_path.to_string(),
+                            group_path: placement.target_group_path.to_string(),
                             type_file: final_type.to_string(),
                             detail: format!(
                                 "node '{}' ({:?}) is incompatible with '{}'",
@@ -487,7 +586,7 @@ pub fn prepare_module_import(
                 }
 
                 if options.target == ModuleImportTarget::Studio {
-                    ensure_single_group_anchor_for_studio(&mut nodes, &group_label);
+                    wrap_nodes_in_child_group_for_studio(&mut nodes, &placement.child_group_label);
                 }
 
                 let animation_count = loaded
@@ -496,26 +595,30 @@ pub fn prepare_module_import(
                     .as_ref()
                     .map_or(0, |r| r.animations.len());
                 let has_rig = loaded.scene.character_rig.is_some();
-                let imported_node_count = nodes.len();
+                let imported_node_count =
+                    nodes.len() + usize::from(placement.create_main_group.is_some());
                 let added_palette_slots = new_palette_entries.len();
-                let is_child_group = target_group_path.is_child_group();
+                let is_child_group = placement.target_group_path.is_child_group();
 
                 let command = Command::ImportModuleGroup {
-                    group_path: target_group_path.clone(),
+                    group_path: placement.target_group_path.clone(),
                     type_file: final_type,
                     nodes,
                     palette_entries: new_palette_entries,
-                    root_parent,
+                    root_parent: placement.root_parent,
                     root_transform: options.root_transform,
                     rig: loaded.scene.character_rig.map(Box::new),
                     replace_existing_rig: options.replace_existing_rig,
                     render_ref_template: source_ref.map(Box::new),
+                    create_main_group: placement.create_main_group,
                 };
 
                 return Ok(PreparedModuleImport {
                     command,
                     source_kind: ImportedSourceKind::TesselAsset,
-                    target_group_path,
+                    main_group_path: placement.main_group_path,
+                    created_main_group: placement.created_main_group,
+                    target_group_path: placement.target_group_path,
                     is_child_group,
                     type_file: final_type,
                     palette_remap,
@@ -539,14 +642,13 @@ pub fn prepare_module_import(
         return Err(IoError::LegacyFormatRequiresConverter { schema_version });
     }
 
-    let (target_group_path, root_parent) =
-        resolve_target_group_placement(scene, &asset_slug, options)?;
+    let placement = resolve_target_group_placement(scene, raw_stem, options)?;
 
     let desired_poly_type = match options.type_file_override {
         Some(tf) if tf.is_poly() => tf,
         Some(other) => {
             return Err(IoError::GroupTypeViolation {
-                group_path: target_group_path.to_string(),
+                group_path: placement.target_group_path.to_string(),
                 type_file: other.to_string(),
                 detail: format!(
                     ".{ext} mesh import requires a polygon tier (low-poly..mid-high-poly), not '{}'",
@@ -646,7 +748,7 @@ pub fn prepare_module_import(
             let mut part_nodes = Vec::with_capacity(parts.len());
             for (idx, (part_name, mesh)) in parts.into_iter().enumerate() {
                 let label = if part_name == "Mesh" && idx == 0 {
-                    group_label.clone()
+                    placement.child_group_label.clone()
                 } else {
                     part_name
                 };
@@ -678,30 +780,33 @@ pub fn prepare_module_import(
     };
 
     if options.target == ModuleImportTarget::Studio {
-        ensure_single_group_anchor_for_studio(&mut nodes, &group_label);
+        wrap_nodes_in_child_group_for_studio(&mut nodes, &placement.child_group_label);
     }
 
     let animation_count = rig.as_ref().map_or(0, |r| r.animations.len());
     let has_rig = rig.is_some();
-    let imported_node_count = nodes.len();
-    let is_child_group = target_group_path.is_child_group();
+    let imported_node_count = nodes.len() + usize::from(placement.create_main_group.is_some());
+    let is_child_group = placement.target_group_path.is_child_group();
 
     let command = Command::ImportModuleGroup {
-        group_path: target_group_path.clone(),
+        group_path: placement.target_group_path.clone(),
         type_file: desired_poly_type,
         nodes,
         palette_entries: Vec::new(),
-        root_parent,
+        root_parent: placement.root_parent,
         root_transform: options.root_transform,
         rig: rig.map(Box::new),
         replace_existing_rig: options.replace_existing_rig,
         render_ref_template: None,
+        create_main_group: placement.create_main_group,
     };
 
     Ok(PreparedModuleImport {
         command,
         source_kind,
-        target_group_path,
+        main_group_path: placement.main_group_path,
+        created_main_group: placement.created_main_group,
+        target_group_path: placement.target_group_path,
         is_child_group,
         type_file: desired_poly_type,
         palette_remap: BTreeMap::new(),
@@ -739,6 +844,11 @@ pub fn import_module_into_scene(
         .copied()
         .filter(|id| !existing_ids.contains(id))
         .collect();
+    let main_group_node_id = prepared
+        .main_group_path
+        .as_ref()
+        .and_then(|mgp| scene.render_refs.get(mgp))
+        .and_then(|r| r.root_node_id);
     let root_node_id = scene
         .render_refs
         .get(&prepared.target_group_path)
@@ -748,9 +858,12 @@ pub fn import_module_into_scene(
 
     Ok(ModuleImportReport {
         source_kind: prepared.source_kind,
+        main_group_path: prepared.main_group_path,
+        created_main_group: prepared.created_main_group,
         group_path: prepared.target_group_path,
         is_child_group: prepared.is_child_group,
         type_file: prepared.type_file,
+        main_group_node_id,
         root_node_id,
         allocated_node_ids,
         palette_remap: prepared.palette_remap,
