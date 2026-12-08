@@ -1,6 +1,6 @@
 # Post-v5.9 Game-Engine .glb Handoff, Auto-LOD, Texture Atlas & Prefab Library Plan
 
-**Status:** `PARTIAL` (`D3a: DONE; D3b: PENDING`)
+**Status:** `DONE` (`D3a: DONE; D3b: DONE`, commit `f2ea645`)
 
 ## Model Routing
 
@@ -28,7 +28,7 @@ Membuat aset blockout maupun produksi dari Tessel siap langsung masuk ke Blender
 | Fase | Ruang Lingkup Utama | Crates | Contract Change | `required_model` | `effort` | Status |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | **D3a** | Normalisasi `mesh_import` (`target_height`, `center_pivot`, `auto_up_axis`) & Sistem Prefab / Library Lokal | 3 (`core`, `io`, `ai`) | `true` | **`neon`** | **`medium`** | `DONE` |
-| **D3b** | `generate_lods` (Auto-LOD), Texture Atlas Merging, Preservasi Instancing + Nama Material Palet di `.glb`, & Budget Report di `mesh_preflight` | 3 (`core`, `io`, `ai`) | `true` | **`neon`** | **`high`** | `PENDING` |
+| **D3b** | `generate_lods` (Auto-LOD), Texture Atlas Merging, Preservasi Instancing + Nama Material Palet di `.glb`, & Budget Report di `mesh_preflight` | 3 (`core`, `io`, `ai`) | `true` | **`neon`** | **`high`** | `DONE` |
 
 ---
 
@@ -38,10 +38,10 @@ Membuat aset blockout maupun produksi dari Tessel siap langsung masuk ke Blender
 1. Tambah opsi `target_height`, `center_pivot`, dan `auto_up_axis` pada `mesh_import` (`.obj`/`.glb`).
 2. Tambah sistem Prefab / Library Lokal untuk menyimpan & memuat ulang grup aset (*reusable* lintas proyek).
 
-### Fase D3b — .glb Export Optimization & Budget Report (`PENDING`)
-1. Tambah `generate_lods` (mis. `[1.0, 0.5, 0.25]`) dan *Texture Atlas Merging* saat `project_export` `.glb`.
-2. Pastikan setiap slot palet ter-export dengan nama material konsisten dan mempertahankan *shared mesh* / instancing (`scene_instance_node`).
-3. Tambah *Scene Budget & Performance Report* (total segitiga, unique draw calls, estimasi memori tekstur, top heavy nodes) pada `mesh_preflight`.
+### Fase D3b — .glb Export Optimization & Budget Report (`DONE`, commit `f2ea645`)
+1. Tambah `generate_lods` (QEM iterative edge-collapse di `crates/tessel-core/src/mesh/ops/lod.rs`, mis. `[1.0, 0.5, 0.25]`) dan *Texture Atlas Merging* (`crates/tessel-core/src/mesh/ops/atlas.rs` & `crates/tessel-io/src/gltf/optimize.rs`) saat `project_export` `.glb` (`writer.rs` `MSFT_lod` + `extras.tessel_lods` + ekspor sibling `_lodN.glb` via `export_scene_to_dir_in_sandbox_with_glb_options`).
+2. Pastikan setiap slot palet ter-export dengan nama material konsisten (`Palette_NNN_Name`) dan mempertahankan *shared mesh* / instancing (`scene_instance_node` di `tessel-ai`, shared glTF mesh-index instancing di `writer.rs` & `optimize.rs`), serta perluasan opsi D3b pada `project_export`.
+3. Tambah *Scene Budget & Performance Report* (`SceneBudgetReport` & `preflight_check_scene_with_top_n` di `crates/tessel-core/src/mesh/pipeline.rs`: total segitiga dengan `1 + extra_instances`, unique draw calls, unique materials/textures, estimasi memori tekstur deduplikasi RGBA8 bytes, dan `top_heavy_nodes`) pada `mesh_preflight`.
 
 ---
 
