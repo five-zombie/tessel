@@ -138,7 +138,7 @@ pub fn show_status_bar(
                         }
                     }
                 } else if scene.is_mesh_edit_active() && !walk_view && !free_view {
-                    "LMB / Shift+LMB: Select Sub-Elem  |  1/2/3: Vtx/Edge/Face  |  W/E/R: Transform  |  O: Prop  |  A: All  |  Tab: Object"
+                    "LMB / Shift+LMB: Select Sub-Elem  |  1/2/3: Vtx/Edge/Face  |  W/E/R: Transform  |  O: Prop  |  M: Sym X  |  A: All  |  Tab: Object"
                 } else {
                     status_bar_hints(scene.active_mode, free_view, pan_view, walk_view)
                 };

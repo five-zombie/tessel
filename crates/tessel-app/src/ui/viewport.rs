@@ -23,6 +23,26 @@ use super::rotate_gizmo::{
 };
 use super::theme::tokens;
 
+/// Interactive Low-Poly viewport modeling tool (`UX4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolyInteractiveTool {
+    Extrude,
+    Inset,
+    Bevel,
+    LoopCut,
+}
+
+impl PolyInteractiveTool {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Extrude => "Extrude",
+            Self::Inset => "Inset",
+            Self::Bevel => "Bevel",
+            Self::LoopCut => "Loop Cut",
+        }
+    }
+}
+
 /// Explicit 3D viewport interaction mode separating object selection/transform
 /// from mode-specific authoring and interactive primitive placement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -34,6 +54,8 @@ pub enum ViewportInteractionTool {
     Edit,
     /// Interactive primitive placement with wireframe ghost preview raycast to surface/grid.
     PlacePrimitive(tessel_core::PrimitiveKind),
+    /// Interactive Low-Poly viewport drag/preview tool (`Extrude`, `Inset`, `Bevel`, `LoopCut`) (`UX4`).
+    PolyTool(PolyInteractiveTool),
 }
 
 /// Active sub-element Move drag state inside Low-Poly Edit Mode (`UX3`).
@@ -527,7 +549,7 @@ pub fn handle_viewport_navigation_shortcuts(
         return false;
     }
 
-    let (esc, key_tab, key_w, key_e, key_r, key_h, key_v, key_o, key_a) = ctx.input(|i| {
+    let (esc, key_tab, key_w, key_e, key_r, key_h, key_v, key_o, key_a, key_m) = ctx.input(|i| {
         let plain =
             !i.modifiers.command && !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift;
         (
@@ -540,10 +562,18 @@ pub fn handle_viewport_navigation_shortcuts(
             plain && i.key_pressed(egui::Key::V),
             plain && i.key_pressed(egui::Key::O),
             plain && i.key_pressed(egui::Key::A),
+            plain && i.key_pressed(egui::Key::M),
         )
     });
 
     if esc {
+        if cancel_poly_tool_drag(ctx, scene) {
+            return true;
+        }
+        if matches!(*interaction_tool, ViewportInteractionTool::PolyTool(_)) {
+            *interaction_tool = ViewportInteractionTool::Select;
+            return true;
+        }
         if selected_showcase_camera.is_some() {
             *selected_showcase_camera = None;
             return true;
@@ -597,6 +627,11 @@ pub fn handle_viewport_navigation_shortcuts(
         }
         if key_a {
             scene.toggle_select_all_sub_elements_ui();
+            return true;
+        }
+        if key_m {
+            scene.lowpoly_mirror_x = !scene.lowpoly_mirror_x;
+            scene.dirty_viewport = true;
             return true;
         }
     }
@@ -788,9 +823,14 @@ pub fn show_viewport(
             && matches!(
                 *interaction_tool,
                 ViewportInteractionTool::PlacePrimitive(_)
+                    | ViewportInteractionTool::PolyTool(_)
             )
         {
+            cancel_poly_tool_drag(ui.ctx(), scene);
             *interaction_tool = ViewportInteractionTool::Select;
+        }
+        if !matches!(*interaction_tool, ViewportInteractionTool::PolyTool(_)) || *free_view {
+            cancel_poly_tool_drag(ui.ctx(), scene);
         }
 
         let mut at_pan_bounds = false;
@@ -912,7 +952,22 @@ pub fn show_viewport(
                     eff_gadget_vis,
                 )
             };
+            let prop_ring_consumed = if !gadget_consumed
+                && !*free_view
+                && !*render_preview
+                && selected_showcase_camera.is_none()
+                && scene.is_mesh_edit_active()
+                && scene.proportional_edit_enabled
+                && !matches!(*interaction_tool, ViewportInteractionTool::PolyTool(_))
+            {
+                handle_proportional_ring_gizmo_input(ui.ctx(), rect, &response, scene, camera_3d)
+            } else {
+                ui.ctx()
+                    .data_mut(|d| d.remove_temp::<bool>(egui::Id::new(PROP_RING_DRAG_ID)));
+                false
+            };
             let gizmo_enabled = selected_showcase_camera.is_none()
+                && !prop_ring_consumed
                 && is_transform_gizmo_enabled(
                     scene,
                     *interaction_tool,
@@ -939,7 +994,7 @@ pub fn show_viewport(
                     &mut active_gizmo_axis,
                 )
             };
-            let any_gadget_consumed = gadget_consumed || gizmo_consumed;
+            let any_gadget_consumed = gadget_consumed || prop_ring_consumed || gizmo_consumed;
             let allow_primary_orbit = *free_view && !any_gadget_consumed;
             let pan_bounds = PanBounds::from_scene_bounds(scene_bounds);
             let active_pan_lock = if *free_view && *pan_view {
@@ -1057,6 +1112,17 @@ pub fn show_viewport(
                             }
                         }
                     }
+                } else if let ViewportInteractionTool::PolyTool(poly_tool) = *interaction_tool {
+                    handle_poly_tool_input(
+                        ui,
+                        rect,
+                        &response,
+                        scene,
+                        history,
+                        camera_3d,
+                        interaction_tool,
+                        poly_tool,
+                    );
                 } else {
                     match scene.active_mode {
                         AppMode::Voxel => {
@@ -1267,6 +1333,7 @@ pub fn show_viewport(
                                                         .unwrap_or(tessel_core::Rgba8::rgb(
                                                             225, 226, 235,
                                                         ));
+                                                    let brush = super::get_paint_brush_settings(ui.ctx());
                                                     if scene.lowpoly_mirror_x {
                                                         let mirror_uv = scene
                                                             .lowpoly_meshes
@@ -1293,9 +1360,9 @@ pub fn show_viewport(
                                                                 radius_px: scene
                                                                     .lowpoly_brush_radius,
                                                                 color,
-                                                                falloff: tessel_core::SculptFalloff::Constant,
-                                                                hardness: 1.0,
-                                                                opacity: 1.0,
+                                                                falloff: brush.falloff,
+                                                                hardness: brush.hardness,
+                                                                opacity: brush.opacity,
                                                             }];
                                                         if let Some(muv) = mirror_uv {
                                                             cmds.push(Command::PaintMeshTexture {
@@ -1304,9 +1371,9 @@ pub fn show_viewport(
                                                                 radius_px: scene
                                                                     .lowpoly_brush_radius,
                                                                 color,
-                                                                falloff: tessel_core::SculptFalloff::Constant,
-                                                                hardness: 1.0,
-                                                                opacity: 1.0,
+                                                                falloff: brush.falloff,
+                                                                hardness: brush.hardness,
+                                                                opacity: brush.opacity,
                                                             });
                                                         }
                                                         super::exec_history(
@@ -1326,9 +1393,9 @@ pub fn show_viewport(
                                                                 radius_px: scene
                                                                     .lowpoly_brush_radius,
                                                                 color,
-                                                                falloff: tessel_core::SculptFalloff::Constant,
-                                                                hardness: 1.0,
-                                                                opacity: 1.0,
+                                                                falloff: brush.falloff,
+                                                                hardness: brush.hardness,
+                                                                opacity: brush.opacity,
                                                             },
                                                         );
                                                     }
@@ -1540,6 +1607,12 @@ pub fn show_viewport(
         if !is_pixel_2d && !*render_preview && !view_locked {
             if scene.is_mesh_edit_active() {
                 draw_edit_mode_sub_element_overlay(ui, rect, scene, camera_3d);
+                if scene.proportional_edit_enabled {
+                    draw_proportional_ring_gizmo_overlay(ui, rect, scene, camera_3d);
+                }
+            }
+            if let ViewportInteractionTool::PolyTool(poly_tool) = *interaction_tool {
+                draw_poly_tool_overlay(ui, rect, scene, camera_3d, poly_tool);
             }
             let selected_bounds = scene.selected_node.and_then(|id| {
                 if gizmo_drag.is_some() {
@@ -3595,6 +3668,830 @@ fn show_lowpoly_edit_mode_bar(
                                 } else {
                                     tokens::ON_SURFACE_VARIANT
                                 }),
+                            );
+                            ui.separator();
+                            for (lbl, tool, tip) in [
+                                (
+                                    "Ext",
+                                    PolyInteractiveTool::Extrude,
+                                    "Interactive Extrude (drag in viewport)",
+                                ),
+                                (
+                                    "Ins",
+                                    PolyInteractiveTool::Inset,
+                                    "Interactive Inset (drag in viewport)",
+                                ),
+                                (
+                                    "Bev",
+                                    PolyInteractiveTool::Bevel,
+                                    "Interactive Bevel (drag in viewport)",
+                                ),
+                                (
+                                    "Cut",
+                                    PolyInteractiveTool::LoopCut,
+                                    "Interactive Loop Cut (hover edge & click/drag)",
+                                ),
+                            ] {
+                                let active =
+                                    *interaction_tool == ViewportInteractionTool::PolyTool(tool);
+                                if ui
+                                    .selectable_label(active, lbl)
+                                    .on_hover_text(tip)
+                                    .clicked()
+                                {
+                                    cancel_poly_tool_drag(ui.ctx(), scene);
+                                    *interaction_tool = if active {
+                                        ViewportInteractionTool::Select
+                                    } else {
+                                        *free_view = false;
+                                        ViewportInteractionTool::PolyTool(tool)
+                                    };
+                                }
+                            }
+                        }
+                    });
+                });
+        });
+}
+
+const POLY_TOOL_DRAG_ID: &str = "tessel_ux4_poly_tool_drag";
+const LOOP_CUT_UI_ID: &str = "tessel_ux4_loop_cut_ui";
+const PROP_RING_DRAG_ID: &str = "tessel_ux4_prop_ring_drag";
+
+#[derive(Clone)]
+struct PolyToolDragState {
+    scene_uid: u64,
+    node_id: NodeId,
+    tool: PolyInteractiveTool,
+    original_mesh: std::sync::Arc<tessel_core::LowPolyMesh>,
+    original_revision: u64,
+    face_ids: Vec<FaceId>,
+    mirror_x: bool,
+    start_pointer_pos: egui::Pos2,
+    extrude_screen_dir: egui::Vec2,
+    current_value: f32,
+    /// Only used for `LoopCut` interactive slide drag (`(v0, v1)` + `cuts`).
+    loop_edge: Option<(usize, usize)>,
+    loop_cuts: usize,
+}
+
+type LoopCutCacheKey = (u64, NodeId, u64, (usize, usize), usize);
+
+#[derive(Clone)]
+struct LoopCutUiState {
+    cuts: usize,
+    hover_edge: Option<(usize, usize)>,
+    cached_key: Option<LoopCutCacheKey>,
+    cached_segments: Vec<(glam::Vec3, glam::Vec3)>,
+}
+
+impl Default for LoopCutUiState {
+    fn default() -> Self {
+        Self {
+            cuts: 1,
+            hover_edge: None,
+            cached_key: None,
+            cached_segments: Vec::new(),
+        }
+    }
+}
+
+/// Cancels any active interactive Poly Tool drag preview and restores the pre-drag mesh (`UX4`).
+/// Returns `true` if an in-progress drag was cancelled.
+pub fn cancel_poly_tool_drag(ctx: &egui::Context, scene: &mut SceneState) -> bool {
+    let Some(drag) = ctx
+        .data_mut(|d| d.remove_temp::<Option<PolyToolDragState>>(egui::Id::new(POLY_TOOL_DRAG_ID)))
+        .flatten()
+    else {
+        return false;
+    };
+    if drag.scene_uid == scene.scene_uid() && scene.lowpoly_meshes.contains_key(&drag.node_id) {
+        scene
+            .lowpoly_meshes
+            .insert(drag.node_id, drag.original_mesh);
+        scene.mark_modified();
+        scene.revision = drag.original_revision;
+    }
+    true
+}
+
+fn compute_extrude_drag_distance(
+    start: egui::Pos2,
+    current: egui::Pos2,
+    screen_dir: egui::Vec2,
+    cam_distance: f32,
+    snap: bool,
+) -> f32 {
+    let delta = egui::vec2(current.x - start.x, current.y - start.y);
+    let dir = if screen_dir.length_sq() > 1e-4 {
+        screen_dir.normalized()
+    } else {
+        egui::vec2(0.0, -1.0)
+    };
+    let px = delta.dot(dir);
+    let scale = (cam_distance.max(1.2) * 0.0045).clamp(0.002, 0.06);
+    let mut dist = (px * scale).clamp(-4.0, 4.0);
+    if snap {
+        dist = (dist / 0.05).round() * 0.05;
+    }
+    dist
+}
+
+fn compute_inset_drag_factor(start: egui::Pos2, current: egui::Pos2, snap: bool) -> f32 {
+    let px = (current.x - start.x) - (current.y - start.y);
+    let mut factor = (px.abs() * 0.0035).clamp(0.0, 0.92);
+    if snap {
+        factor = (factor / 0.05).round() * 0.05;
+    }
+    factor.clamp(0.0, 0.92)
+}
+
+fn compute_bevel_drag_amount(start: egui::Pos2, current: egui::Pos2, snap: bool) -> f32 {
+    let px = (current.x - start.x) - (current.y - start.y);
+    let mut amount = (px.abs() * 0.0025).clamp(0.0, 0.45);
+    if snap {
+        amount = (amount / 0.05).round() * 0.05;
+    }
+    amount.clamp(0.0, 0.45)
+}
+
+fn compute_loop_cut_slide_factor(start: egui::Pos2, current: egui::Pos2, snap: bool) -> f32 {
+    let px = current.x - start.x;
+    let mut factor = (0.5 + px * 0.003).clamp(0.05, 0.95);
+    if snap {
+        factor = (factor / 0.05).round() * 0.05;
+    }
+    factor.clamp(0.05, 0.95)
+}
+
+fn proportional_ring_geometry(
+    scene: &SceneState,
+    camera: &OrbitCamera,
+    rect: egui::Rect,
+) -> Option<(egui::Pos2, f32, egui::Pos2, f32)> {
+    let origin = scene.active_edit_gizmo_origin()?;
+    let center_2d = project_world_point(origin, camera, rect)?;
+    let (cam_right, _) = screen_basis_at_point(camera, origin);
+    let unit_world = origin + cam_right;
+    let unit_2d = project_world_point(unit_world, camera, rect)?;
+    let px_per_unit = center_2d.distance(unit_2d).max(4.0);
+    let max_px = (rect.width().min(rect.height()) * 0.45).max(24.0);
+    let ring_px = (scene.proportional_edit_radius * px_per_unit).clamp(16.0, max_px);
+    let handle_pos = center_2d + egui::vec2(ring_px, 0.0);
+    Some((center_2d, ring_px, handle_pos, px_per_unit))
+}
+
+/// Handles dragging the viewport Proportional Editing radius ring rim handle (`UX4`, `au-023`).
+fn handle_proportional_ring_gizmo_input(
+    ctx: &egui::Context,
+    rect: egui::Rect,
+    response: &egui::Response,
+    scene: &mut SceneState,
+    camera: &OrbitCamera,
+) -> bool {
+    let drag_id = egui::Id::new(PROP_RING_DRAG_ID);
+    let Some((center_2d, _ring_px, handle_pos, px_per_unit)) =
+        proportional_ring_geometry(scene, camera, rect)
+    else {
+        ctx.data_mut(|d| d.remove_temp::<bool>(drag_id));
+        return false;
+    };
+    let dragging = ctx.data(|d| d.get_temp::<bool>(drag_id)).unwrap_or(false);
+    let alt_down = ctx.input(|i| i.modifiers.alt);
+
+    if dragging {
+        if ctx.input(|i| i.pointer.primary_down()) {
+            if let Some(ptr) = ctx.input(|i| i.pointer.interact_pos()) {
+                let new_r = (ptr.distance(center_2d) / px_per_unit).clamp(0.05, 50.0);
+                scene.proportional_edit_radius = new_r;
+                scene.dirty_viewport = true;
+            }
+            return true;
+        }
+        ctx.data_mut(|d| d.remove_temp::<bool>(drag_id));
+        return true;
+    }
+
+    if !alt_down && response.drag_started_by(egui::PointerButton::Primary) {
+        let start_pos = ctx
+            .input(|i| i.pointer.press_origin())
+            .or_else(|| response.interact_pointer_pos());
+        if let Some(pos) = start_pos {
+            if pos.distance(handle_pos) <= 14.0 {
+                ctx.data_mut(|d| d.insert_temp(drag_id, true));
+                return true;
+            }
+        }
+    }
+    if !alt_down && response.clicked_by(egui::PointerButton::Primary) {
+        if let Some(pos) = response.interact_pointer_pos() {
+            if pos.distance(handle_pos) <= 14.0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Draws the interactive screen-space Proportional Editing radius ring & draggable rim handle (`UX4`, `au-023`).
+fn draw_proportional_ring_gizmo_overlay(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    scene: &SceneState,
+    camera: &OrbitCamera,
+) {
+    let Some((center_2d, ring_px, handle_pos, _)) = proportional_ring_geometry(scene, camera, rect)
+    else {
+        return;
+    };
+    let painter = ui.painter().with_clip_rect(rect);
+    let dragging = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(egui::Id::new(PROP_RING_DRAG_ID)))
+        .unwrap_or(false);
+    let ring_col = if dragging {
+        egui::Color32::from_rgb(0xFF, 0xB7, 0x80)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(0xE5, 0x8A, 0x3C, 190)
+    };
+    painter.circle_stroke(center_2d, ring_px, Stroke::new(1.4_f32, ring_col));
+
+    // Draggable diamond handle on the right rim of the proportional falloff circle.
+    let r = 5.5_f32;
+    let diamond = vec![
+        handle_pos + egui::vec2(0.0, -r),
+        handle_pos + egui::vec2(r, 0.0),
+        handle_pos + egui::vec2(0.0, r),
+        handle_pos + egui::vec2(-r, 0.0),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        diamond,
+        ring_col,
+        Stroke::new(1.2_f32, egui::Color32::from_rgb(0x11, 0x13, 0x17)),
+    ));
+    painter.text(
+        handle_pos + egui::vec2(9.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        format!("R {:.2}", scene.proportional_edit_radius),
+        egui::FontId::monospace(10.0),
+        ring_col,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_poly_tool_input(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    response: &egui::Response,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+    camera: &OrbitCamera,
+    interaction_tool: &mut ViewportInteractionTool,
+    poly_tool: PolyInteractiveTool,
+) {
+    let ctx = ui.ctx();
+    let Some(node_id) = scene.active_lowpoly_node() else {
+        cancel_poly_tool_drag(ctx, scene);
+        return;
+    };
+    let drag_id = egui::Id::new(POLY_TOOL_DRAG_ID);
+    let loop_id = egui::Id::new(LOOP_CUT_UI_ID);
+
+    if response.clicked_by(egui::PointerButton::Secondary) {
+        if !cancel_poly_tool_drag(ctx, scene) {
+            *interaction_tool = ViewportInteractionTool::Select;
+        }
+        return;
+    }
+
+    let mut active_drag = ctx
+        .data_mut(|d| d.remove_temp::<Option<PolyToolDragState>>(drag_id))
+        .flatten();
+    if let Some(ref d) = active_drag {
+        if d.scene_uid != scene.scene_uid() || d.node_id != node_id || d.tool != poly_tool {
+            if d.scene_uid == scene.scene_uid() && scene.lowpoly_meshes.contains_key(&d.node_id) {
+                scene
+                    .lowpoly_meshes
+                    .insert(d.node_id, std::sync::Arc::clone(&d.original_mesh));
+                scene.mark_modified();
+                scene.revision = d.original_revision;
+            }
+            active_drag = None;
+        }
+    }
+
+    let snap = ctx.input(|i| i.modifiers.shift);
+    let primary_down = ctx.input(|i| i.pointer.primary_down());
+
+    if let Some(mut drag) = active_drag {
+        if primary_down {
+            let cur_pos = ctx
+                .input(|i| i.pointer.interact_pos())
+                .unwrap_or(drag.start_pointer_pos);
+            match drag.tool {
+                PolyInteractiveTool::Extrude => {
+                    let dist = compute_extrude_drag_distance(
+                        drag.start_pointer_pos,
+                        cur_pos,
+                        drag.extrude_screen_dir,
+                        camera.distance,
+                        snap,
+                    );
+                    drag.current_value = dist;
+                    if dist.abs() >= 1e-4 {
+                        if let Ok((preview, _)) = tessel_core::extrude_faces_with_mirror_x(
+                            &drag.original_mesh,
+                            &drag.face_ids,
+                            dist,
+                            drag.mirror_x,
+                        ) {
+                            scene
+                                .lowpoly_meshes
+                                .insert(drag.node_id, std::sync::Arc::new(preview));
+                            scene.mark_modified();
+                            scene.revision = drag.original_revision;
+                        }
+                    } else {
+                        scene
+                            .lowpoly_meshes
+                            .insert(drag.node_id, std::sync::Arc::clone(&drag.original_mesh));
+                        scene.mark_modified();
+                        scene.revision = drag.original_revision;
+                    }
+                }
+                PolyInteractiveTool::Inset => {
+                    let factor = compute_inset_drag_factor(drag.start_pointer_pos, cur_pos, snap);
+                    drag.current_value = factor;
+                    if factor >= 0.01 {
+                        if let Ok((preview, _)) = tessel_core::inset_faces_with_mirror_x(
+                            &drag.original_mesh,
+                            &drag.face_ids,
+                            factor,
+                            drag.mirror_x,
+                        ) {
+                            scene
+                                .lowpoly_meshes
+                                .insert(drag.node_id, std::sync::Arc::new(preview));
+                            scene.mark_modified();
+                            scene.revision = drag.original_revision;
+                        }
+                    } else {
+                        scene
+                            .lowpoly_meshes
+                            .insert(drag.node_id, std::sync::Arc::clone(&drag.original_mesh));
+                        scene.mark_modified();
+                        scene.revision = drag.original_revision;
+                    }
+                }
+                PolyInteractiveTool::Bevel => {
+                    let amount = compute_bevel_drag_amount(drag.start_pointer_pos, cur_pos, snap);
+                    drag.current_value = amount;
+                    if amount >= 0.005 {
+                        if let Ok(preview) =
+                            tessel_core::mesh::ops::bevel_mesh(&drag.original_mesh, amount)
+                        {
+                            scene
+                                .lowpoly_meshes
+                                .insert(drag.node_id, std::sync::Arc::new(preview));
+                            scene.mark_modified();
+                            scene.revision = drag.original_revision;
+                        }
+                    } else {
+                        scene
+                            .lowpoly_meshes
+                            .insert(drag.node_id, std::sync::Arc::clone(&drag.original_mesh));
+                        scene.mark_modified();
+                        scene.revision = drag.original_revision;
+                    }
+                }
+                PolyInteractiveTool::LoopCut => {
+                    let factor =
+                        compute_loop_cut_slide_factor(drag.start_pointer_pos, cur_pos, snap);
+                    drag.current_value = factor;
+                    if let Some((e0, e1)) = drag.loop_edge {
+                        let params = tessel_core::LoopCutParams {
+                            target: tessel_core::LoopCutTarget::Edge(e0, e1),
+                            cuts: drag.loop_cuts,
+                            factor,
+                        };
+                        if let Ok(res) = tessel_core::loop_cut_mesh(&drag.original_mesh, &params) {
+                            scene
+                                .lowpoly_meshes
+                                .insert(drag.node_id, std::sync::Arc::new(res.mesh));
+                            scene.mark_modified();
+                            scene.revision = drag.original_revision;
+                        }
+                    }
+                }
+            }
+            ctx.data_mut(|d| d.insert_temp(drag_id, Some(drag)));
+        } else {
+            // Restore original mesh & revision before committing 1 atomic undoable command.
+            let orig_tris = drag.original_mesh.triangle_count();
+            scene
+                .lowpoly_meshes
+                .insert(drag.node_id, drag.original_mesh);
+            scene.mark_modified();
+            scene.revision = drag.original_revision;
+
+            match drag.tool {
+                PolyInteractiveTool::Extrude if drag.current_value.abs() >= 0.005 => {
+                    let cmd = if drag.face_ids.len() > 1 || drag.mirror_x {
+                        Command::ExtrudeMeshFaces {
+                            node_id: drag.node_id,
+                            face_ids: drag.face_ids,
+                            distance: drag.current_value,
+                            mirror_x: drag.mirror_x,
+                        }
+                    } else {
+                        Command::ExtrudeMeshFace {
+                            node_id: drag.node_id,
+                            face_id: drag.face_ids.first().copied().unwrap_or(FaceId(0)),
+                            distance: drag.current_value,
+                        }
+                    };
+                    super::exec_history(ctx, history, scene, cmd);
+                }
+                PolyInteractiveTool::Inset if drag.current_value >= 0.02 => {
+                    let cmd = if drag.face_ids.len() > 1 || drag.mirror_x {
+                        Command::InsetMeshFaces {
+                            node_id: drag.node_id,
+                            face_ids: drag.face_ids,
+                            factor: drag.current_value,
+                            mirror_x: drag.mirror_x,
+                        }
+                    } else {
+                        Command::InsetMeshFace {
+                            node_id: drag.node_id,
+                            face_id: drag.face_ids.first().copied().unwrap_or(FaceId(0)),
+                            factor: drag.current_value,
+                        }
+                    };
+                    super::exec_history(ctx, history, scene, cmd);
+                }
+                PolyInteractiveTool::Bevel if drag.current_value >= 0.01 => {
+                    super::exec_history(
+                        ctx,
+                        history,
+                        scene,
+                        Command::BevelMesh {
+                            node_id: drag.node_id,
+                            amount: drag.current_value,
+                        },
+                    );
+                    if let Some(m) = scene.lowpoly_meshes.get(&drag.node_id) {
+                        let new_tris = m.triangle_count();
+                        if new_tris >= tessel_core::DEFAULT_POLYGUARD_WARN_TRIANGLES
+                            && new_tris > orig_tris
+                        {
+                            super::push_ui_warning(
+                                ctx,
+                                format!("Bevel increased mesh density to {new_tris} triangles."),
+                                Some("Consider Decimate or lower bevel frequency if targeting mobile/web.".into()),
+                            );
+                        }
+                    }
+                }
+                PolyInteractiveTool::LoopCut => {
+                    if let Some((e0, e1)) = drag.loop_edge {
+                        super::exec_history(
+                            ctx,
+                            history,
+                            scene,
+                            Command::LoopCutMesh {
+                                node_id: drag.node_id,
+                                params: tessel_core::LoopCutParams {
+                                    target: tessel_core::LoopCutTarget::Edge(e0, e1),
+                                    cuts: drag.loop_cuts,
+                                    factor: drag.current_value,
+                                },
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        return;
+    }
+
+    if poly_tool == PolyInteractiveTool::LoopCut {
+        let mut lc_st = ctx
+            .data(|d| d.get_temp::<LoopCutUiState>(loop_id))
+            .unwrap_or_default();
+        if let Some(pointer) = response
+            .hover_pos()
+            .or_else(|| response.interact_pointer_pos())
+        {
+            let picked = pick_mesh_edge(scene, node_id, camera, rect, pointer, 16.0);
+            lc_st.hover_edge = picked.map(|e| (e.0, e.1));
+            if let Some((e0, e1)) = lc_st.hover_edge {
+                let key = (
+                    scene.scene_uid(),
+                    node_id,
+                    scene.revision,
+                    (e0, e1),
+                    lc_st.cuts,
+                );
+                if lc_st.cached_key != Some(key) {
+                    lc_st.cached_key = Some(key);
+                    lc_st.cached_segments.clear();
+                    if let Some(mesh) = scene.lowpoly_meshes.get(&node_id) {
+                        let params = tessel_core::LoopCutParams {
+                            target: tessel_core::LoopCutTarget::Edge(e0, e1),
+                            cuts: lc_st.cuts,
+                            factor: 0.5,
+                        };
+                        if let Ok(res) = tessel_core::loop_cut_mesh(mesh, &params) {
+                            let orig_v = mesh.vertices.len();
+                            let mat = scene.node_world_matrix(node_id);
+                            for edge in tessel_core::mesh_unique_edges(&res.mesh) {
+                                if edge.0 >= orig_v && edge.1 >= orig_v {
+                                    let wa = mat.transform_point3(res.mesh.vertices[edge.0]);
+                                    let wb = mat.transform_point3(res.mesh.vertices[edge.1]);
+                                    lc_st.cached_segments.push((wa, wb));
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                lc_st.cached_key = None;
+                lc_st.cached_segments.clear();
+            }
+        }
+        if response.clicked_by(egui::PointerButton::Primary) {
+            if let Some((e0, e1)) = lc_st.hover_edge {
+                super::exec_history(
+                    ctx,
+                    history,
+                    scene,
+                    Command::LoopCutMesh {
+                        node_id,
+                        params: tessel_core::LoopCutParams {
+                            target: tessel_core::LoopCutTarget::Edge(e0, e1),
+                            cuts: lc_st.cuts,
+                            factor: 0.5,
+                        },
+                    },
+                );
+                lc_st.cached_key = None;
+            }
+        } else if response.drag_started_by(egui::PointerButton::Primary) {
+            if let Some(start_pos) = ctx
+                .input(|i| i.pointer.press_origin())
+                .or_else(|| response.interact_pointer_pos())
+            {
+                let edge = pick_mesh_edge(scene, node_id, camera, rect, start_pos, 16.0)
+                    .map(|e| (e.0, e.1))
+                    .or(lc_st.hover_edge);
+                if let (Some((e0, e1)), Some(mesh_arc)) = (edge, scene.lowpoly_meshes.get(&node_id))
+                {
+                    ctx.data_mut(|d| {
+                        d.insert_temp(
+                            drag_id,
+                            Some(PolyToolDragState {
+                                scene_uid: scene.scene_uid(),
+                                node_id,
+                                tool: PolyInteractiveTool::LoopCut,
+                                original_mesh: std::sync::Arc::clone(mesh_arc),
+                                original_revision: scene.revision,
+                                face_ids: Vec::new(),
+                                mirror_x: false,
+                                start_pointer_pos: start_pos,
+                                extrude_screen_dir: egui::vec2(1.0, 0.0),
+                                current_value: 0.5,
+                                loop_edge: Some((e0, e1)),
+                                loop_cuts: lc_st.cuts,
+                            }),
+                        );
+                    });
+                }
+            }
+        }
+        ctx.data_mut(|d| d.insert_temp(loop_id, lc_st));
+        return;
+    }
+
+    // Start interactive drag for Extrude / Inset / Bevel.
+    if response.drag_started_by(egui::PointerButton::Primary) {
+        let Some(start_pos) = ctx
+            .input(|i| i.pointer.press_origin())
+            .or_else(|| response.interact_pointer_pos())
+        else {
+            return;
+        };
+        let Some(mesh_arc) = scene.lowpoly_meshes.get(&node_id).cloned() else {
+            return;
+        };
+        let mut face_ids = scene.mesh_selection.resolved_faces(&mesh_arc);
+        if face_ids.is_empty()
+            && matches!(
+                poly_tool,
+                PolyInteractiveTool::Extrude | PolyInteractiveTool::Inset
+            )
+        {
+            let uv = [
+                (start_pos.x - rect.min.x) / rect.width().max(1.0),
+                (start_pos.y - rect.min.y) / rect.height().max(1.0),
+            ];
+            let aspect = rect.width() / rect.height().max(1.0);
+            let (orig, dir) = camera.screen_ray(uv, aspect);
+            if let Some(hit_fid) = pick_mesh_face(scene, node_id, orig, dir) {
+                if scene.is_mesh_edit_active() {
+                    scene.select_face_multi_ui(hit_fid, false);
+                } else {
+                    scene.select_face_ui(Some(hit_fid));
+                }
+                face_ids.push(hit_fid);
+            } else if !mesh_arc.faces.is_empty() {
+                face_ids.push(FaceId(0));
+            }
+        }
+
+        // Compute screen-space face normal projection so Extrude drags intuitively along face normal.
+        let mut extrude_screen_dir = egui::vec2(0.0, -1.0);
+        if poly_tool == PolyInteractiveTool::Extrude && !face_ids.is_empty() {
+            let mat = scene.node_world_matrix(node_id);
+            let mut sum_pos = glam::Vec3::ZERO;
+            let mut sum_n = glam::Vec3::ZERO;
+            let mut cnt = 0usize;
+            for &fid in &face_ids {
+                if let Some(f) = mesh_arc.faces.get(fid.0) {
+                    if f.vertices.len() >= 3 {
+                        let p0 = mesh_arc.vertices[f.vertices[0]];
+                        let p1 = mesh_arc.vertices[f.vertices[1]];
+                        let p2 = mesh_arc.vertices[f.vertices[2]];
+                        let n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
+                        let c: glam::Vec3 = f
+                            .vertices
+                            .iter()
+                            .filter_map(|&vi| mesh_arc.vertices.get(vi).copied())
+                            .sum::<glam::Vec3>()
+                            / (f.vertices.len() as f32);
+                        sum_pos += c;
+                        sum_n += n;
+                        cnt += 1;
+                    }
+                }
+            }
+            if cnt > 0 && sum_n.length_squared() > 1e-6 {
+                let c_world = mat.transform_point3(sum_pos / cnt as f32);
+                let n_world = mat.transform_vector3(sum_n).normalize_or_zero();
+                if let (Some(sc0), Some(sc1)) = (
+                    project_world_point(c_world, camera, rect),
+                    project_world_point(c_world + n_world * 0.5, camera, rect),
+                ) {
+                    let v = sc1 - sc0;
+                    if v.length_sq() > 4.0 {
+                        extrude_screen_dir = v.normalized();
+                    }
+                }
+            }
+        }
+
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                drag_id,
+                Some(PolyToolDragState {
+                    scene_uid: scene.scene_uid(),
+                    node_id,
+                    tool: poly_tool,
+                    original_mesh: mesh_arc,
+                    original_revision: scene.revision,
+                    face_ids,
+                    mirror_x: scene.lowpoly_mirror_x,
+                    start_pointer_pos: start_pos,
+                    extrude_screen_dir,
+                    current_value: 0.0,
+                    loop_edge: None,
+                    loop_cuts: 1,
+                }),
+            );
+        });
+    }
+}
+
+/// Renders live Loop Cut edge-ring preview & floating Poly Tool HUD pill (`UX4`).
+fn draw_poly_tool_overlay(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    scene: &SceneState,
+    camera: &OrbitCamera,
+    poly_tool: PolyInteractiveTool,
+) {
+    let ctx = ui.ctx();
+    let drag = ctx
+        .data(|d| d.get_temp::<Option<PolyToolDragState>>(egui::Id::new(POLY_TOOL_DRAG_ID)))
+        .flatten();
+
+    if poly_tool == PolyInteractiveTool::LoopCut && drag.is_none() {
+        if let Some(lc_st) =
+            ctx.data(|d| d.get_temp::<LoopCutUiState>(egui::Id::new(LOOP_CUT_UI_ID)))
+        {
+            let painter = ui.painter().with_clip_rect(rect);
+            let cyan = egui::Color32::from_rgb(86, 210, 245);
+            for &(wa, wb) in &lc_st.cached_segments {
+                if let (Some(sa), Some(sb)) = (
+                    project_world_point(wa, camera, rect),
+                    project_world_point(wb, camera, rect),
+                ) {
+                    painter.line_segment([sa, sb], Stroke::new(2.2_f32, cyan));
+                }
+            }
+        }
+    }
+
+    if rect.width() < 260.0 || rect.height() < 120.0 {
+        return;
+    }
+    let pill_pos = rect.center_top() + egui::vec2(-130.0, 42.0);
+    egui::Area::new(egui::Id::new("tessel_ux4_poly_tool_pill"))
+        .fixed_pos(pill_pos)
+        .show(ctx, |ui| {
+            Frame::NONE
+                .fill(tokens::SURFACE_LOW)
+                .stroke(Stroke::new(1.0_f32, tokens::PRIMARY))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let sym = if scene.lowpoly_mirror_x {
+                            " · Sym X"
+                        } else {
+                            ""
+                        };
+                        if let Some(ref d) = drag {
+                            let val_txt = match d.tool {
+                                PolyInteractiveTool::Extrude => {
+                                    format!("Extrude: {:+.2}m{sym}", d.current_value)
+                                }
+                                PolyInteractiveTool::Inset => {
+                                    format!("Inset: {:.2}{sym}", d.current_value)
+                                }
+                                PolyInteractiveTool::Bevel => {
+                                    format!("Bevel: {:.2}", d.current_value)
+                                }
+                                PolyInteractiveTool::LoopCut => {
+                                    format!("Loop Cut ({}x): {:.2}", d.loop_cuts, d.current_value)
+                                }
+                            };
+                            ui.label(
+                                egui::RichText::new(val_txt)
+                                    .strong()
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(tokens::PRIMARY),
+                            );
+                            ui.label(
+                                egui::RichText::new(
+                                    "Release: Commit · Shift: Snap · Esc/RMB: Cancel",
+                                )
+                                .size(10.0)
+                                .color(tokens::ON_SURFACE_VARIANT),
+                            );
+                        } else if poly_tool == PolyInteractiveTool::LoopCut {
+                            let loop_id = egui::Id::new(LOOP_CUT_UI_ID);
+                            let mut lc_st = ctx
+                                .data(|d| d.get_temp::<LoopCutUiState>(loop_id))
+                                .unwrap_or_default();
+                            ui.label(
+                                egui::RichText::new("Loop Cut")
+                                    .strong()
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(tokens::PRIMARY),
+                            );
+                            if ui.small_button("-").clicked() && lc_st.cuts > 1 {
+                                lc_st.cuts -= 1;
+                                lc_st.cached_key = None;
+                            }
+                            ui.label(
+                                egui::RichText::new(format!("{}x", lc_st.cuts))
+                                    .monospace()
+                                    .size(11.0),
+                            );
+                            if ui.small_button("+").clicked()
+                                && lc_st.cuts < tessel_core::MAX_LOOP_CUTS
+                            {
+                                lc_st.cuts += 1;
+                                lc_st.cached_key = None;
+                            }
+                            ctx.data_mut(|d| d.insert_temp(loop_id, lc_st));
+                            ui.label(
+                                egui::RichText::new("Click/Drag edge · Esc: Exit")
+                                    .size(10.0)
+                                    .color(tokens::ON_SURFACE_VARIANT),
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}{sym}: Drag in viewport · Esc/RMB: Exit",
+                                    poly_tool.label()
+                                ))
+                                .monospace()
+                                .size(10.5)
+                                .color(tokens::PRIMARY),
                             );
                         }
                     });
@@ -7769,5 +8666,186 @@ mod tests {
         assert!(drag.is_none());
         assert_eq!(scene.lowpoly_meshes[&nid].vertices, initial_verts);
         assert_eq!(scene.revision, rev_before);
+    }
+
+    #[test]
+    fn ux4_interactive_poly_tool_drag_preview_commit_cancel_and_prop_ring() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        history
+            .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+            .unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::CreatePrimitiveMesh {
+                    name: "Ux4Box".into(),
+                    kind: tessel_core::PrimitiveKind::Cube,
+                    size: 1.0,
+                    material: tessel_core::PaletteIndex::DEFAULT_ACTIVE,
+                },
+            )
+            .unwrap();
+        let nid = scene.selected_node.unwrap();
+        let orig_faces = scene.lowpoly_meshes[&nid].faces.len();
+
+        // 1. M shortcut toggles Live Mirror-X in Edit Mode, and Esc exits PolyTool.
+        assert!(scene.set_mesh_edit_mode(MeshEditMode::Edit));
+        scene.set_sub_element_mode(SubElementMode::Face);
+        scene.select_face_multi_ui(FaceId(0), false);
+        assert!(!scene.lowpoly_mirror_x);
+
+        let ctx = egui::Context::default();
+        let mut gizmo_mode = TransformGizmoMode::Move;
+        let mut show_gizmo = true;
+        let mut tool = ViewportInteractionTool::PolyTool(PolyInteractiveTool::Extrude);
+        let mut free_view = false;
+        let mut pan_view = false;
+        let mut pan_lock = PanAxisLock::Free;
+        let mut walk_view = false;
+        let mut render_preview = false;
+        let mut sel_cam = None;
+
+        let key_input = |key: egui::Key| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(key_input(egui::Key::M), |c| {
+            assert!(handle_viewport_navigation_shortcuts(
+                c,
+                &mut scene,
+                &mut gizmo_mode,
+                &mut show_gizmo,
+                &mut tool,
+                &mut free_view,
+                &mut pan_view,
+                &mut pan_lock,
+                &mut walk_view,
+                &mut render_preview,
+                &mut sel_cam,
+            ));
+        });
+        assert!(scene.lowpoly_mirror_x);
+
+        // 2. Active PolyToolDragState live-previews on mesh and cancels cleanly on Esc without touching history.
+        let rev_before = scene.revision;
+        let undo_before = history.undo_len();
+        let orig_mesh = scene.lowpoly_meshes[&nid].clone();
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new(POLY_TOOL_DRAG_ID),
+                Some(PolyToolDragState {
+                    scene_uid: scene.scene_uid(),
+                    node_id: nid,
+                    tool: PolyInteractiveTool::Extrude,
+                    original_mesh: orig_mesh.clone(),
+                    original_revision: rev_before,
+                    face_ids: vec![FaceId(0)],
+                    mirror_x: false,
+                    start_pointer_pos: egui::pos2(400.0, 300.0),
+                    extrude_screen_dir: egui::vec2(0.0, -1.0),
+                    current_value: 0.4,
+                    loop_edge: None,
+                    loop_cuts: 1,
+                }),
+            );
+        });
+        let (previewed, _) =
+            tessel_core::extrude_faces_with_mirror_x(&orig_mesh, &[FaceId(0)], 0.4, false).unwrap();
+        scene
+            .lowpoly_meshes
+            .insert(nid, std::sync::Arc::new(previewed));
+        assert!(scene.lowpoly_meshes[&nid].faces.len() > orig_faces);
+
+        let _ = ctx.run(key_input(egui::Key::Escape), |c| {
+            assert!(handle_viewport_navigation_shortcuts(
+                c,
+                &mut scene,
+                &mut gizmo_mode,
+                &mut show_gizmo,
+                &mut tool,
+                &mut free_view,
+                &mut pan_view,
+                &mut pan_lock,
+                &mut walk_view,
+                &mut render_preview,
+                &mut sel_cam,
+            ));
+        });
+        assert_eq!(scene.lowpoly_meshes[&nid].faces.len(), orig_faces);
+        assert_eq!(scene.revision, rev_before);
+        assert_eq!(history.undo_len(), undo_before);
+
+        // 3. Snap & parameter helpers behave deterministically across Extrude, Inset, Bevel, LoopCut.
+        let dist = compute_extrude_drag_distance(
+            egui::pos2(100.0, 200.0),
+            egui::pos2(100.0, 120.0),
+            egui::vec2(0.0, -1.0),
+            5.0,
+            true,
+        );
+        assert!(dist > 0.0 && ((dist / 0.05).round() * 0.05 - dist).abs() < 1e-5);
+        assert!(
+            compute_inset_drag_factor(egui::pos2(0.0, 0.0), egui::pos2(100.0, 0.0), true) >= 0.25
+        );
+        assert!(
+            compute_bevel_drag_amount(egui::pos2(0.0, 0.0), egui::pos2(80.0, 0.0), true) >= 0.15
+        );
+        assert!(
+            compute_loop_cut_slide_factor(egui::pos2(100.0, 0.0), egui::pos2(150.0, 0.0), false)
+                > 0.5
+        );
+
+        // 4. Proportional ring geometry & rim drag resize `proportional_edit_radius` cleanly.
+        scene.proportional_edit_enabled = true;
+        scene.proportional_edit_radius = 0.75;
+        let cam = OrbitCamera::new();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let (center_2d, ring_px, handle_pos, px_per_unit) =
+            proportional_ring_geometry(&scene, &cam, rect).expect("prop ring");
+        assert!(ring_px >= 16.0);
+        assert!(handle_pos.x > center_2d.x);
+        assert!(px_per_unit > 0.0);
+
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                events: vec![
+                    egui::Event::PointerButton {
+                        pos: handle_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerMoved(handle_pos + egui::vec2(45.0, 0.0)),
+                ],
+                ..Default::default()
+            },
+            |c| {
+                c.data_mut(|d| d.insert_temp(egui::Id::new(PROP_RING_DRAG_ID), true));
+                egui::CentralPanel::default().show(c, |ui| {
+                    let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                    assert!(handle_proportional_ring_gizmo_input(
+                        ui.ctx(),
+                        rect,
+                        &resp,
+                        &mut scene,
+                        &cam
+                    ));
+                    draw_proportional_ring_gizmo_overlay(ui, rect, &scene, &cam);
+                });
+            },
+        );
+        assert!(scene.proportional_edit_radius > 0.75);
     }
 }

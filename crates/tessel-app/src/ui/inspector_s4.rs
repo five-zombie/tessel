@@ -528,6 +528,25 @@ struct DeformerUiState {
     custom_origin: [f32; 3],
     cleanup_weld_eps: f32,
     preflight_max_tris: usize,
+    // UX4 parity fields (`au-023`..`au-026`)
+    mod_mirror_axis: u8,
+    mod_bevel_width: f32,
+    mod_solidify_thickness: f32,
+    mod_decimate_ratio: f32,
+    csg_operand: Option<NodeId>,
+    csg_op: tessel_core::CsgOperation,
+    csg_delete_operand: bool,
+    bridge_other: Option<NodeId>,
+    bridge_mode: tessel_core::MeshBridgeMode,
+    bridge_segments: usize,
+    bridge_smoothness: f32,
+    bridge_resolution: u32,
+    bridge_blend_radius: f32,
+    bridge_delete_other: bool,
+    unwrap_angle_deg: f32,
+    unwrap_margin: f32,
+    unwrap_conformal: bool,
+    unwrap_report: Option<String>,
 }
 
 impl Default for DeformerUiState {
@@ -543,6 +562,24 @@ impl Default for DeformerUiState {
             custom_origin: [0.0, 0.0, 0.0],
             cleanup_weld_eps: 0.001,
             preflight_max_tris: 10_000,
+            mod_mirror_axis: 0,
+            mod_bevel_width: 0.10,
+            mod_solidify_thickness: 0.05,
+            mod_decimate_ratio: 0.5,
+            csg_operand: None,
+            csg_op: tessel_core::CsgOperation::Union,
+            csg_delete_operand: false,
+            bridge_other: None,
+            bridge_mode: tessel_core::MeshBridgeMode::EdgeLoop,
+            bridge_segments: 2,
+            bridge_smoothness: 0.35,
+            bridge_resolution: 28,
+            bridge_blend_radius: 0.08,
+            bridge_delete_other: false,
+            unwrap_angle_deg: tessel_core::DEFAULT_AUTO_UNWRAP_ANGLE_DEG,
+            unwrap_margin: tessel_core::DEFAULT_AUTO_UNWRAP_MARGIN,
+            unwrap_conformal: true,
+            unwrap_report: None,
         }
     }
 }
@@ -1080,6 +1117,38 @@ pub fn show_procedural_mesh_section(
         }
     });
 
+    ui.add_space(4.0);
+    // 6. Alpha Billboard Card (`au-025`)
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Billboard Card")
+                .strong()
+                .size(11.0)
+                .color(tokens::ON_SURFACE),
+        );
+        if ui.small_button("Options…").clicked() {
+            super::open_billboard_dialog(ui.ctx());
+        }
+        if ui.small_button("Quick Foliage").clicked() {
+            let params = tessel_core::BillboardParams {
+                material: mat,
+                preset: tessel_core::BillboardTexturePreset::Foliage,
+                style: tessel_core::BillboardStyle::Crossed,
+                ..tessel_core::BillboardParams::default()
+            };
+            super::exec_history(
+                ui.ctx(),
+                history,
+                scene,
+                Command::CreateBillboardMesh {
+                    name: "Foliage Billboard".into(),
+                    params,
+                    transform: tessel_core::Transform::default(),
+                },
+            );
+        }
+    });
+
     ui.ctx().data_mut(|d| d.insert_temp(state_id, st));
 }
 
@@ -1428,6 +1497,451 @@ pub fn show_mesh_deformers_and_pipeline_section(
         );
     }
 
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+
+    // 6. Live Mirror-X & Non-Destructive Modifier Stack (`au-023`, `au-024`)
+    ui.checkbox(&mut scene.lowpoly_mirror_x, "Live Mirror-X (Symmetry)")
+        .on_hover_text(
+            "Enable live X-mirror symmetry for Edit Mode, Extrude, Inset, Paint & Sculpt",
+        );
+
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new("Modifier Stack")
+            .strong()
+            .size(11.0)
+            .color(tokens::ON_SURFACE),
+    );
+    ui.horizontal_wrapped(|ui| {
+        if ui.small_button("+ Mirror").clicked() {
+            super::exec_history(
+                ui.ctx(),
+                history,
+                scene,
+                Command::AddMeshModifier {
+                    node_id,
+                    modifier: tessel_core::MeshModifier::Mirror {
+                        axis: st.mod_mirror_axis,
+                        enabled: true,
+                    },
+                },
+            );
+        }
+        if ui.small_button("+ Bevel").clicked() {
+            super::exec_history(
+                ui.ctx(),
+                history,
+                scene,
+                Command::AddMeshModifier {
+                    node_id,
+                    modifier: tessel_core::MeshModifier::Bevel {
+                        width: st.mod_bevel_width,
+                        enabled: true,
+                    },
+                },
+            );
+        }
+        if ui.small_button("+ Solidify").clicked() {
+            super::exec_history(
+                ui.ctx(),
+                history,
+                scene,
+                Command::AddMeshModifier {
+                    node_id,
+                    modifier: tessel_core::MeshModifier::Solidify {
+                        thickness: st.mod_solidify_thickness,
+                        enabled: true,
+                    },
+                },
+            );
+        }
+        if ui.small_button("+ Decimate").clicked() {
+            super::exec_history(
+                ui.ctx(),
+                history,
+                scene,
+                Command::AddMeshModifier {
+                    node_id,
+                    modifier: tessel_core::MeshModifier::Decimate {
+                        ratio: st.mod_decimate_ratio,
+                        enabled: true,
+                    },
+                },
+            );
+        }
+    });
+    let modifiers_snapshot = scene
+        .lowpoly_meshes
+        .get(&node_id)
+        .map(|m| m.modifiers.clone())
+        .unwrap_or_default();
+    if modifiers_snapshot.is_empty() {
+        ui.label(
+            RichText::new("No modifiers in stack.")
+                .size(10.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+    } else {
+        let mod_count = modifiers_snapshot.len();
+        for (idx, m) in modifiers_snapshot.iter().enumerate() {
+            let desc = match *m {
+                tessel_core::MeshModifier::Mirror { axis, enabled } => {
+                    format!(
+                        "Mirror ({}) {}",
+                        axis_label(axis),
+                        if enabled { "" } else { "[off]" }
+                    )
+                }
+                tessel_core::MeshModifier::Bevel { width, enabled } => {
+                    format!("Bevel ({width:.2}) {}", if enabled { "" } else { "[off]" })
+                }
+                tessel_core::MeshModifier::Solidify { thickness, enabled } => {
+                    format!(
+                        "Solidify ({thickness:.2}) {}",
+                        if enabled { "" } else { "[off]" }
+                    )
+                }
+                tessel_core::MeshModifier::Decimate { ratio, enabled } => {
+                    format!(
+                        "Decimate ({ratio:.2}) {}",
+                        if enabled { "" } else { "[off]" }
+                    )
+                }
+            };
+            ui.push_id(("mod_row", idx), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{}. {desc}", idx + 1)).size(10.5));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("×")
+                            .on_hover_text("Remove modifier")
+                            .clicked()
+                        {
+                            super::exec_history(
+                                ui.ctx(),
+                                history,
+                                scene,
+                                Command::RemoveMeshModifier {
+                                    node_id,
+                                    index: idx,
+                                },
+                            );
+                        }
+                        if ui
+                            .add_enabled(idx + 1 < mod_count, egui::Button::new("↓").small())
+                            .on_hover_text("Move modifier down")
+                            .clicked()
+                        {
+                            let mut reordered = modifiers_snapshot.clone();
+                            reordered.swap(idx, idx + 1);
+                            let mut cmds = Vec::with_capacity(mod_count * 2);
+                            for rm_idx in (0..mod_count).rev() {
+                                cmds.push(Command::RemoveMeshModifier {
+                                    node_id,
+                                    index: rm_idx,
+                                });
+                            }
+                            for item in reordered {
+                                cmds.push(Command::AddMeshModifier {
+                                    node_id,
+                                    modifier: item,
+                                });
+                            }
+                            super::exec_history(
+                                ui.ctx(),
+                                history,
+                                scene,
+                                Command::Transaction(cmds),
+                            );
+                        }
+                        if ui
+                            .add_enabled(idx > 0, egui::Button::new("↑").small())
+                            .on_hover_text("Move modifier up")
+                            .clicked()
+                        {
+                            let mut reordered = modifiers_snapshot.clone();
+                            reordered.swap(idx - 1, idx);
+                            let mut cmds = Vec::with_capacity(mod_count * 2);
+                            for rm_idx in (0..mod_count).rev() {
+                                cmds.push(Command::RemoveMeshModifier {
+                                    node_id,
+                                    index: rm_idx,
+                                });
+                            }
+                            for item in reordered {
+                                cmds.push(Command::AddMeshModifier {
+                                    node_id,
+                                    modifier: item,
+                                });
+                            }
+                            super::exec_history(
+                                ui.ctx(),
+                                history,
+                                scene,
+                                Command::Transaction(cmds),
+                            );
+                        }
+                    });
+                });
+            });
+        }
+        if ui
+            .small_button("Apply All Modifiers")
+            .on_hover_text("Evaluate and bake all enabled modifiers into base geometry")
+            .clicked()
+        {
+            super::exec_history(
+                ui.ctx(),
+                history,
+                scene,
+                Command::ApplyMeshModifiers { node_id },
+            );
+        }
+    }
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+
+    // 7. CSG Boolean & Bridge/Stitch (`au-024`)
+    ui.label(
+        RichText::new("CSG Boolean")
+            .strong()
+            .size(11.0)
+            .color(tokens::ON_SURFACE),
+    );
+    if other_meshes.is_empty() {
+        ui.label(
+            RichText::new("Add a second Low-Poly mesh for Boolean / Bridge.")
+                .size(10.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+    } else {
+        if st
+            .csg_operand
+            .is_none_or(|oid| !other_meshes.iter().any(|(id, _)| *id == oid))
+        {
+            st.csg_operand = other_meshes.first().map(|(id, _)| *id);
+        }
+        let op_lbl = st
+            .csg_operand
+            .and_then(|oid| other_meshes.iter().find(|(id, _)| *id == oid))
+            .map(|(_, name)| name.as_str())
+            .unwrap_or("Operand");
+        ui.horizontal_wrapped(|ui| {
+            egui::ComboBox::from_id_salt(("ux4_csg_operand", node_id))
+                .width(105.0)
+                .selected_text(op_lbl)
+                .show_ui(ui, |ui| {
+                    for (id, name) in &other_meshes {
+                        ui.selectable_value(&mut st.csg_operand, Some(*id), name);
+                    }
+                });
+            for (lbl, op) in [
+                ("Union", tessel_core::CsgOperation::Union),
+                ("Diff", tessel_core::CsgOperation::Difference),
+                ("Isect", tessel_core::CsgOperation::Intersection),
+            ] {
+                if ui.selectable_label(st.csg_op == op, lbl).clicked() {
+                    st.csg_op = op;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut st.csg_delete_operand, "Delete Operand");
+            if ui.small_button("Run Boolean").clicked() {
+                if let Some(operand_node_id) = st.csg_operand {
+                    super::exec_history(
+                        ui.ctx(),
+                        history,
+                        scene,
+                        Command::BooleanLowPolyMesh {
+                            target_node_id: node_id,
+                            operand_node_id,
+                            operation: st.csg_op,
+                            delete_operand: st.csg_delete_operand,
+                            output_name: None,
+                        },
+                    );
+                }
+            }
+        });
+    }
+
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new("Bridge / Stitch")
+            .strong()
+            .size(11.0)
+            .color(tokens::ON_SURFACE),
+    );
+    if st
+        .bridge_other
+        .is_some_and(|oid| !other_meshes.iter().any(|(id, _)| *id == oid))
+    {
+        st.bridge_other = None;
+    }
+    let bridge_lbl = st
+        .bridge_other
+        .and_then(|oid| other_meshes.iter().find(|(id, _)| *id == oid))
+        .map(|(_, name)| name.as_str())
+        .unwrap_or("Self (same mesh)");
+    ui.horizontal_wrapped(|ui| {
+        egui::ComboBox::from_id_salt(("ux4_bridge_other", node_id))
+            .width(115.0)
+            .selected_text(bridge_lbl)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut st.bridge_other, None, "Self (same mesh)");
+                for (id, name) in &other_meshes {
+                    ui.selectable_value(&mut st.bridge_other, Some(*id), name);
+                }
+            });
+        for (lbl, mode) in [
+            ("EdgeLoop", tessel_core::MeshBridgeMode::EdgeLoop),
+            ("Remesh", tessel_core::MeshBridgeMode::VoxelRemesh),
+        ] {
+            if ui.selectable_label(st.bridge_mode == mode, lbl).clicked() {
+                st.bridge_mode = mode;
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        if st.bridge_mode == tessel_core::MeshBridgeMode::EdgeLoop {
+            ui.add(
+                egui::DragValue::new(&mut st.bridge_segments)
+                    .range(1..=tessel_core::MAX_BRIDGE_SEGMENTS)
+                    .prefix("Seg "),
+            );
+            ui.add(
+                egui::DragValue::new(&mut st.bridge_smoothness)
+                    .speed(0.02)
+                    .range(0.0..=1.0)
+                    .prefix("Smooth "),
+            );
+        } else {
+            ui.add(
+                egui::DragValue::new(&mut st.bridge_resolution)
+                    .range(
+                        tessel_core::MIN_BRIDGE_REMESH_RESOLUTION
+                            ..=tessel_core::MAX_BRIDGE_REMESH_RESOLUTION,
+                    )
+                    .prefix("Res "),
+            );
+            ui.add(
+                egui::DragValue::new(&mut st.bridge_blend_radius)
+                    .speed(0.01)
+                    .range(0.0..=2.0)
+                    .prefix("Blend "),
+            );
+        }
+        if st.bridge_other.is_some() {
+            ui.checkbox(&mut st.bridge_delete_other, "Del Other");
+        }
+        if ui.small_button("Run Bridge").clicked() {
+            let params = tessel_core::MeshBridgeParams {
+                mode: st.bridge_mode,
+                segments: st.bridge_segments,
+                smoothness: st.bridge_smoothness,
+                resolution: st.bridge_resolution,
+                blend_radius: st.bridge_blend_radius,
+                ..tessel_core::MeshBridgeParams::default()
+            };
+            let blocked = scene
+                .lowpoly_meshes
+                .get(&node_id)
+                .is_some_and(|target_mesh| {
+                    let other_mesh = st
+                        .bridge_other
+                        .and_then(|oid| scene.lowpoly_meshes.get(&oid))
+                        .map(|m| m.as_ref());
+                    let report = tessel_core::evaluate_bridge_remesh_guard(
+                        target_mesh,
+                        other_mesh,
+                        &params,
+                        None,
+                    );
+                    super::report_polyguard_warnings(ui.ctx(), &report)
+                });
+            if !blocked {
+                super::exec_history(
+                    ui.ctx(),
+                    history,
+                    scene,
+                    Command::BridgeLowPolyMeshes {
+                        target_node_id: node_id,
+                        other_node_id: st.bridge_other,
+                        params,
+                        delete_other: st.bridge_other.is_some() && st.bridge_delete_other,
+                        output_name: None,
+                    },
+                );
+            }
+        }
+    });
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+
+    // 8. Auto-Unwrap UV (`au-026`)
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Auto-Unwrap UV")
+                .strong()
+                .size(11.0)
+                .color(tokens::ON_SURFACE),
+        );
+        if ui.small_button("Dialog…").clicked() {
+            super::open_auto_unwrap_dialog(ui.ctx());
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.add(
+            egui::DragValue::new(&mut st.unwrap_angle_deg)
+                .speed(1.0)
+                .range(
+                    tessel_core::MIN_AUTO_UNWRAP_ANGLE_DEG..=tessel_core::MAX_AUTO_UNWRAP_ANGLE_DEG,
+                )
+                .suffix("°")
+                .prefix("Ang "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut st.unwrap_margin)
+                .speed(0.002)
+                .range(0.0..=tessel_core::MAX_AUTO_UNWRAP_MARGIN)
+                .prefix("Mrg "),
+        );
+        ui.checkbox(&mut st.unwrap_conformal, "LSCM");
+        if ui.small_button("Unwrap").clicked() {
+            let params = tessel_core::AutoUnwrapParams {
+                angle_limit_deg: st.unwrap_angle_deg,
+                island_margin: st.unwrap_margin,
+                conformal: st.unwrap_conformal,
+                ..tessel_core::AutoUnwrapParams::default()
+            };
+            super::exec_history(
+                ui.ctx(),
+                history,
+                scene,
+                Command::AutoUnwrapMesh { node_id, params },
+            );
+            if let Some(m) = scene.lowpoly_meshes.get(&node_id) {
+                let audit = tessel_core::audit_mesh_uvs(m);
+                st.unwrap_report = Some(format!(
+                    "UV: {} faces, {} overlaps, {:.1}% cov",
+                    audit.face_count,
+                    audit.overlapping_triangles,
+                    audit.uv_coverage * 100.0
+                ));
+            }
+        }
+    });
+    if let Some(ref rep) = st.unwrap_report {
+        ui.label(RichText::new(rep).size(10.0).color(tokens::PRIMARY));
+    }
+
     ui.ctx().data_mut(|d| d.insert_temp(state_id, st));
 }
 
@@ -1444,7 +1958,29 @@ pub fn show_paint_layers_and_bake_section(
         .data(|d| d.get_temp::<BakeMapsUiState>(state_id))
         .unwrap_or_default();
 
-    // 1. 3D Texture Paint Layers
+    // 1. 3D Texture Paint Layers & Soft-Paint Brush (`au-025`)
+    let mut brush = super::get_paint_brush_settings(ui.ctx());
+    ui.label(
+        RichText::new("Soft-Paint Brush")
+            .strong()
+            .size(11.0)
+            .color(tokens::ON_SURFACE),
+    );
+    ui.horizontal_wrapped(|ui| {
+        for curve in tessel_core::SculptFalloff::ALL {
+            if ui
+                .selectable_label(brush.falloff == curve, curve.label())
+                .clicked()
+            {
+                brush.falloff = curve;
+            }
+        }
+    });
+    ui.add(egui::Slider::new(&mut brush.hardness, 0.05..=1.0).text("Hardness"));
+    ui.add(egui::Slider::new(&mut brush.opacity, 0.05..=1.0).text("Opacity"));
+    super::set_paint_brush_settings(ui.ctx(), brush);
+
+    ui.add_space(4.0);
     ui.label(
         RichText::new("3D Paint Layers")
             .strong()
@@ -1654,16 +2190,33 @@ pub fn show_paint_layers_and_bake_section(
         if maps.is_empty() {
             st.last_status = Some("Select at least one map to bake.".into());
         } else {
-            let params = BakeParams {
-                resolution: st.resolution,
-                samples: st.samples,
-                maps,
-                ..BakeParams::default()
-            };
-            ui.ctx().data_mut(|d| d.insert_temp(state_id, st.clone()));
-            spawn_async_bake_job(ui.ctx(), scene, node_id, params);
-            if let Some(updated) = ui.ctx().data(|d| d.get_temp::<BakeMapsUiState>(state_id)) {
-                st.last_status = updated.last_status;
+            let tri_count = scene
+                .lowpoly_meshes
+                .get(&node_id)
+                .map_or(0, |m| m.triangle_count());
+            let ray_maps = u32::from(st.ao) + u32::from(st.curvature) + u32::from(st.thickness);
+            let pg = tessel_core::evaluate_texture_bake_guard(
+                "mesh_bake_maps",
+                tri_count,
+                st.resolution,
+                st.samples,
+                ray_maps,
+                None,
+            );
+            if super::report_polyguard_warnings(ui.ctx(), &pg) {
+                st.last_status = pg.warnings.first().map(|w| w.message.clone());
+            } else {
+                let params = BakeParams {
+                    resolution: st.resolution,
+                    samples: st.samples,
+                    maps,
+                    ..BakeParams::default()
+                };
+                ui.ctx().data_mut(|d| d.insert_temp(state_id, st.clone()));
+                spawn_async_bake_job(ui.ctx(), scene, node_id, params);
+                if let Some(updated) = ui.ctx().data(|d| d.get_temp::<BakeMapsUiState>(state_id)) {
+                    st.last_status = updated.last_status;
+                }
             }
         }
     }

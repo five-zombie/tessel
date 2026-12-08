@@ -75,6 +75,11 @@ impl<T: Send + 'static> AsyncJobSlot<T> {
 }
 
 const UI_LAST_ERROR_ID: &str = "tessel_ui_last_error";
+const UI_WARNING_TOAST_ID: &str = "tessel_ui_warning_toast";
+const UI_PAINT_BRUSH_SETTINGS_ID: &str = "tessel_lowpoly_paint_brush_settings";
+const UI_VOXEL_CONVERT_SETTINGS_ID: &str = "tessel_voxel_convert_settings";
+const UI_BILLBOARD_DIALOG_ID: &str = "tessel_ux4_billboard_dialog";
+const UI_AUTO_UNWRAP_DIALOG_ID: &str = "tessel_ux4_auto_unwrap_dialog";
 const UI_RIG_STATUS_ID: &str = "tessel_ui_rig_status";
 const UI_ACTIVE_DEBOUNCES_ID: &str = "tessel_active_debounces";
 const UI_VIRTUAL_STUDIO_REQ_ID: &str = "tessel_virtual_studio_open_req";
@@ -399,6 +404,466 @@ pub fn take_ui_error(ctx: &egui::Context) -> Option<String> {
     ctx.data_mut(|d| d.remove_temp::<String>(egui::Id::new(UI_LAST_ERROR_ID)))
 }
 
+/// Non-blocking Polycount Guard / UX4 warning toast payload (`UX4`, `au-026`).
+#[derive(Debug, Clone, Default)]
+pub struct UiWarningToast {
+    pub message: String,
+    pub suggestion: Option<String>,
+    pub expires_at: f64,
+}
+
+/// Records a non-blocking amber warning toast in egui temporary storage (`UX4`).
+pub fn push_ui_warning(
+    ctx: &egui::Context,
+    message: impl Into<String>,
+    suggestion: Option<String>,
+) {
+    let now = ctx.input(|i| i.time);
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            egui::Id::new(UI_WARNING_TOAST_ID),
+            UiWarningToast {
+                message: message.into(),
+                suggestion,
+                expires_at: now + 6.5,
+            },
+        );
+    });
+}
+
+/// Inspects a [`tessel_core::PolyGuardReport`] and surfaces any warning/blocker as a
+/// visual toast (`au-026`). Returns `true` when `report.blocked` is set.
+pub fn report_polyguard_warnings(
+    ctx: &egui::Context,
+    report: &tessel_core::PolyGuardReport,
+) -> bool {
+    if let Some(w) = report.warnings.first() {
+        push_ui_warning(
+            ctx,
+            format!("Polycount Guard ({}): {}", w.operation, w.message),
+            Some(w.suggestion.clone()),
+        );
+    }
+    report.blocked
+}
+
+/// Renders any active non-blocking Polycount Guard warning toast (`au-026`).
+pub fn show_ui_warning_toast(ctx: &egui::Context) {
+    let id = egui::Id::new(UI_WARNING_TOAST_ID);
+    let Some(toast) = ctx.data(|d| d.get_temp::<UiWarningToast>(id)) else {
+        return;
+    };
+    let now = ctx.input(|i| i.time);
+    if now > toast.expires_at {
+        ctx.data_mut(|d| d.remove_temp::<UiWarningToast>(id));
+        return;
+    }
+    let mut dismiss = false;
+    let amber = egui::Color32::from_rgb(0xE5, 0x8A, 0x3C);
+    egui::Area::new(egui::Id::new("tessel_polyguard_warning_toast_area"))
+        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 48.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(theme::tokens::SURFACE_HIGH)
+                .stroke(egui::Stroke::new(1.2_f32, amber))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_max_width(480.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("POLYCOUNT GUARD")
+                                .strong()
+                                .monospace()
+                                .size(10.5)
+                                .color(amber),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("×").on_hover_text("Dismiss").clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    });
+                    ui.label(
+                        egui::RichText::new(&toast.message)
+                            .size(11.5)
+                            .color(theme::tokens::ON_SURFACE),
+                    );
+                    if let Some(ref hint) = toast.suggestion {
+                        ui.label(
+                            egui::RichText::new(hint)
+                                .size(10.5)
+                                .color(theme::tokens::ON_SURFACE_VARIANT),
+                        );
+                    }
+                });
+        });
+    if dismiss {
+        ctx.data_mut(|d| d.remove_temp::<UiWarningToast>(id));
+    }
+}
+
+/// Shared soft-paint brush parameters for Low-Poly 3D painting (`au-025`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LowPolyPaintBrushSettings {
+    pub falloff: tessel_core::SculptFalloff,
+    pub hardness: f32,
+    pub opacity: f32,
+}
+
+impl Default for LowPolyPaintBrushSettings {
+    fn default() -> Self {
+        Self {
+            falloff: tessel_core::SculptFalloff::Smooth,
+            hardness: 0.85,
+            opacity: 1.0,
+        }
+    }
+}
+
+pub fn get_paint_brush_settings(ctx: &egui::Context) -> LowPolyPaintBrushSettings {
+    ctx.data(|d| d.get_temp::<LowPolyPaintBrushSettings>(egui::Id::new(UI_PAINT_BRUSH_SETTINGS_ID)))
+        .unwrap_or_default()
+}
+
+pub fn set_paint_brush_settings(ctx: &egui::Context, settings: LowPolyPaintBrushSettings) {
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            egui::Id::new(UI_PAINT_BRUSH_SETTINGS_ID),
+            LowPolyPaintBrushSettings {
+                falloff: settings.falloff,
+                hardness: settings.hardness.clamp(0.05, 1.0),
+                opacity: settings.opacity.clamp(0.05, 1.0),
+            },
+        );
+    });
+}
+
+/// Shared Voxel-to-Mesh organic remesh options (`au-025`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct VoxelConvertSettings {
+    pub remesh: tessel_core::VoxelRemeshParams,
+}
+
+pub fn get_voxel_convert_settings(ctx: &egui::Context) -> VoxelConvertSettings {
+    ctx.data(|d| d.get_temp::<VoxelConvertSettings>(egui::Id::new(UI_VOXEL_CONVERT_SETTINGS_ID)))
+        .unwrap_or_default()
+}
+
+pub fn set_voxel_convert_settings(ctx: &egui::Context, settings: VoxelConvertSettings) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(UI_VOXEL_CONVERT_SETTINGS_ID), settings));
+}
+
+#[derive(Debug, Clone)]
+pub struct BillboardDialogState {
+    pub open: bool,
+    pub name: String,
+    pub style: tessel_core::BillboardStyle,
+    pub preset: tessel_core::BillboardTexturePreset,
+    pub width: f32,
+    pub height: f32,
+    pub planes: u32,
+    pub texture_size: u32,
+    pub opacity: f32,
+    pub unlit_override: Option<bool>,
+}
+
+impl Default for BillboardDialogState {
+    fn default() -> Self {
+        let p = tessel_core::BillboardParams::default();
+        Self {
+            open: false,
+            name: "Billboard".into(),
+            style: p.style,
+            preset: p.preset,
+            width: p.width,
+            height: p.height,
+            planes: p.planes,
+            texture_size: p.texture_size,
+            opacity: p.opacity,
+            unlit_override: p.unlit,
+        }
+    }
+}
+
+pub fn open_billboard_dialog(ctx: &egui::Context) {
+    let id = egui::Id::new(UI_BILLBOARD_DIALOG_ID);
+    let mut st = ctx
+        .data(|d| d.get_temp::<BillboardDialogState>(id))
+        .unwrap_or_default();
+    st.open = true;
+    ctx.data_mut(|d| d.insert_temp(id, st));
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AutoUnwrapDialogState {
+    pub open: bool,
+    pub params: tessel_core::AutoUnwrapParams,
+    pub last_report: Option<String>,
+}
+
+pub fn open_auto_unwrap_dialog(ctx: &egui::Context) {
+    let id = egui::Id::new(UI_AUTO_UNWRAP_DIALOG_ID);
+    let mut st = ctx
+        .data(|d| d.get_temp::<AutoUnwrapDialogState>(id))
+        .unwrap_or_default();
+    st.open = true;
+    ctx.data_mut(|d| d.insert_temp(id, st));
+}
+
+/// Renders UX4 floating modal dialogs (`Create Billboard` & `Auto-Unwrap UV`) (`au-025`, `au-026`).
+pub fn show_ux4_dialogs(ctx: &egui::Context, scene: &mut SceneState, history: &mut HistoryStack) {
+    if scene.is_view_renderer_locked() {
+        return;
+    }
+
+    let bb_id = egui::Id::new(UI_BILLBOARD_DIALOG_ID);
+    let mut bb = ctx
+        .data(|d| d.get_temp::<BillboardDialogState>(bb_id))
+        .unwrap_or_default();
+    if bb.open {
+        let mut open = bb.open;
+        let mut close_now = false;
+        egui::Window::new("Create Billboard")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .fixed_size(egui::vec2(340.0, 260.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Name");
+                    ui.text_edit_singleline(&mut bb.name);
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new("Preset")
+                        .size(11.0)
+                        .color(theme::tokens::ON_SURFACE_VARIANT),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for (lbl, preset) in [
+                        ("Soft Puff", tessel_core::BillboardTexturePreset::SoftPuff),
+                        ("Foliage", tessel_core::BillboardTexturePreset::Foliage),
+                        ("Flame", tessel_core::BillboardTexturePreset::Flame),
+                        ("Glow", tessel_core::BillboardTexturePreset::RadialGlow),
+                        ("Solid", tessel_core::BillboardTexturePreset::Solid),
+                    ] {
+                        if ui.selectable_label(bb.preset == preset, lbl).clicked() {
+                            bb.preset = preset;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new("Orientation Style")
+                        .size(11.0)
+                        .color(theme::tokens::ON_SURFACE_VARIANT),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for (lbl, style) in [
+                        ("Crossed", tessel_core::BillboardStyle::Crossed),
+                        (
+                            "Cylindrical",
+                            tessel_core::BillboardStyle::CameraCylindrical,
+                        ),
+                        ("Spherical", tessel_core::BillboardStyle::CameraSpherical),
+                    ] {
+                        if ui.selectable_label(bb.style == style, lbl).clicked() {
+                            bb.style = style;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut bb.width)
+                            .speed(0.05)
+                            .range(0.05..=25.0)
+                            .prefix("W "),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut bb.height)
+                            .speed(0.05)
+                            .range(0.05..=25.0)
+                            .prefix("H "),
+                    );
+                    if bb.style == tessel_core::BillboardStyle::Crossed {
+                        ui.add(
+                            egui::DragValue::new(&mut bb.planes)
+                                .range(2..=4)
+                                .prefix("Planes "),
+                        );
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Tex");
+                    for sz in [64u32, 128, 256, 512] {
+                        if ui
+                            .selectable_label(bb.texture_size == sz, format!("{sz}"))
+                            .clicked()
+                        {
+                            bb.texture_size = sz;
+                        }
+                    }
+                });
+                ui.add(egui::Slider::new(&mut bb.opacity, 0.05..=1.0).text("Opacity"));
+                let mut force_unlit = bb.unlit_override.unwrap_or(false);
+                if ui.checkbox(&mut force_unlit, "Force Unlit").changed() {
+                    bb.unlit_override = if force_unlit { Some(true) } else { None };
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Create Billboard").clicked() {
+                        let name = if bb.name.trim().is_empty() {
+                            "Billboard".to_string()
+                        } else {
+                            bb.name.trim().to_string()
+                        };
+                        let params = tessel_core::BillboardParams {
+                            width: bb.width,
+                            height: bb.height,
+                            style: bb.style,
+                            planes: bb.planes,
+                            material: scene.active_color,
+                            preset: bb.preset,
+                            texture_size: bb.texture_size,
+                            opacity: bb.opacity,
+                            unlit: bb.unlit_override,
+                            ..tessel_core::BillboardParams::default()
+                        };
+                        exec_history(
+                            ctx,
+                            history,
+                            scene,
+                            Command::CreateBillboardMesh {
+                                name,
+                                params,
+                                transform: tessel_core::Transform::default(),
+                            },
+                        );
+                        close_now = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close_now = true;
+                    }
+                });
+            });
+        bb.open = open && !close_now;
+        ctx.data_mut(|d| d.insert_temp(bb_id, bb));
+    }
+
+    let uv_id = egui::Id::new(UI_AUTO_UNWRAP_DIALOG_ID);
+    let mut uv = ctx
+        .data(|d| d.get_temp::<AutoUnwrapDialogState>(uv_id))
+        .unwrap_or_default();
+    if uv.open {
+        let mut open = uv.open;
+        let mut close_now = false;
+        egui::Window::new("Auto-Unwrap UV")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .fixed_size(egui::vec2(340.0, 235.0))
+            .show(ctx, |ui| {
+                let target = scene.active_lowpoly_node();
+                if let Some(node_id) = target {
+                    let tris = scene
+                        .lowpoly_meshes
+                        .get(&node_id)
+                        .map_or(0, |m| m.triangle_count());
+                    ui.label(
+                        egui::RichText::new(format!("Target: Node #{} ({tris} tris)", node_id.0))
+                            .size(11.0)
+                            .color(theme::tokens::ON_SURFACE_VARIANT),
+                    );
+                    if tris >= tessel_core::DEFAULT_POLYGUARD_WARN_TRIANGLES {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Warning: dense mesh ({tris} tris) — LSCM flatten may take longer."
+                            ))
+                            .size(10.5)
+                            .color(egui::Color32::from_rgb(0xE5, 0x8A, 0x3C)),
+                        );
+                    }
+                } else {
+                    ui.label(
+                        egui::RichText::new("Select a Low-Poly mesh first.")
+                            .size(11.0)
+                            .color(theme::tokens::ERROR),
+                    );
+                }
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Slider::new(
+                        &mut uv.params.angle_limit_deg,
+                        tessel_core::MIN_AUTO_UNWRAP_ANGLE_DEG
+                            ..=tessel_core::MAX_AUTO_UNWRAP_ANGLE_DEG,
+                    )
+                    .text("Angle Limit (°)"),
+                );
+                ui.add(
+                    egui::Slider::new(
+                        &mut uv.params.island_margin,
+                        0.0..=tessel_core::MAX_AUTO_UNWRAP_MARGIN,
+                    )
+                    .fixed_decimals(3)
+                    .text("Island Margin"),
+                );
+                ui.checkbox(&mut uv.params.conformal, "LSCM Conformal Flattening");
+                ui.checkbox(
+                    &mut uv.params.normalize_texel_density,
+                    "Normalize Texel Density",
+                );
+                ui.checkbox(&mut uv.params.respect_manual_seams, "Respect Manual Seams");
+                ui.checkbox(&mut uv.params.write_seams, "Write Seams to Mesh");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(target.is_some(), egui::Button::new("Run Auto-Unwrap"))
+                        .clicked()
+                    {
+                        if let Some(node_id) = target {
+                            exec_history(
+                                ctx,
+                                history,
+                                scene,
+                                Command::AutoUnwrapMesh {
+                                    node_id,
+                                    params: uv.params,
+                                },
+                            );
+                            if let Some(mesh) = scene.lowpoly_meshes.get(&node_id) {
+                                let audit = tessel_core::audit_mesh_uvs(mesh);
+                                uv.last_report = Some(format!(
+                                    "Unwrapped {} faces | overlaps: {} | coverage: {:.1}%",
+                                    audit.face_count,
+                                    audit.overlapping_triangles,
+                                    audit.uv_coverage * 100.0
+                                ));
+                            }
+                        }
+                    }
+                    if ui.button("Close").clicked() {
+                        close_now = true;
+                    }
+                });
+                if let Some(ref rep) = uv.last_report {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(rep)
+                            .size(10.5)
+                            .color(theme::tokens::PRIMARY),
+                    );
+                }
+            });
+        uv.open = open && !close_now;
+        ctx.data_mut(|d| d.insert_temp(uv_id, uv));
+    }
+}
+
 /// Executes a `Command` through `HistoryStack`, surfacing any error to the UI banner.
 pub fn exec_history(
     ctx: &egui::Context,
@@ -407,6 +872,16 @@ pub fn exec_history(
     command: Command,
 ) {
     if let Err(err) = history.execute(scene, command) {
+        if let tessel_core::CoreError::PolycountGuardExceeded {
+            operation, reason, ..
+        } = &err
+        {
+            push_ui_warning(
+                ctx,
+                format!("Polycount Guard blocked '{operation}'"),
+                Some(reason.clone()),
+            );
+        }
         push_ui_error(ctx, err);
     }
 }

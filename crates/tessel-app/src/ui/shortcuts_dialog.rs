@@ -155,15 +155,24 @@ const SECTIONS: &[ShortcutSection] = &[
             },
             ShortcutEntry {
                 keys: "O (Edit Mode)",
-                action: "Toggle Proportional Editing falloff radius",
+                action:
+                    "Toggle Proportional Editing falloff radius (drag viewport ring rim handle)",
+            },
+            ShortcutEntry {
+                keys: "M (Edit Mode)",
+                action: "Toggle Live Mirror-X symmetry",
             },
             ShortcutEntry {
                 keys: "A (Edit Mode)",
                 action: "Toggle Select All / Clear sub-element selection",
             },
             ShortcutEntry {
+                keys: "Extrude / Inset / Bevel / Loop Cut",
+                action: "Drag in viewport for live preview, release to commit (Esc / RMB cancels)",
+            },
+            ShortcutEntry {
                 keys: "Esc (Edit Mode)",
-                action: "Clear sub-element selection, or exit Edit Mode back to Object Mode",
+                action: "Cancel active poly tool, clear selection, or exit Edit Mode",
             },
         ],
     },

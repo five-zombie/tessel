@@ -5,7 +5,7 @@ use tessel_core::{AppMode, Command, FaceId, HistoryStack, NodeId, SceneState};
 
 use super::icons::{self, IconItem, ToolbarAction};
 use super::theme::tokens;
-use super::viewport::ViewportInteractionTool;
+use super::viewport::{PolyInteractiveTool, ViewportInteractionTool};
 use super::AsyncJobSlot;
 
 type TextureLoadResult = Option<(
@@ -269,9 +269,49 @@ pub fn show_toolbar(
                         }
                         ui.separator();
                         if scene.active_voxel_node().is_some() {
+                            let mut vox_cfg = super::get_voxel_convert_settings(ui.ctx());
+                            ui.label(
+                                RichText::new("REMESH")
+                                    .size(9.5)
+                                    .color(tokens::ON_SURFACE_VARIANT),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                for (lbl, mode) in [
+                                    ("Grd", tessel_core::VoxelRemeshMode::Greedy),
+                                    ("DC", tessel_core::VoxelRemeshMode::DualContouring),
+                                    ("Lap", tessel_core::VoxelRemeshMode::Laplacian),
+                                ] {
+                                    if ui
+                                        .selectable_label(vox_cfg.remesh.mode == mode, lbl)
+                                        .on_hover_text(format!("Remesh mode: {}", mode.as_str()))
+                                        .clicked()
+                                    {
+                                        vox_cfg.remesh.mode = mode;
+                                    }
+                                }
+                            });
+                            if vox_cfg.remesh.mode != tessel_core::VoxelRemeshMode::Greedy {
+                                let mut iters = vox_cfg.remesh.effective_smooth_iterations();
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut iters)
+                                            .range(0..=tessel_core::MAX_VOXEL_REMESH_SMOOTH_ITERATIONS)
+                                            .prefix("Sm "),
+                                    )
+                                    .on_hover_text("Taubin/Laplacian smooth iterations")
+                                    .changed()
+                                {
+                                    vox_cfg.remesh.smooth_iterations = Some(iters);
+                                }
+                                ui.checkbox(&mut vox_cfg.remesh.preserve_volume, "Vol")
+                                    .on_hover_text("Preserve volume (Taubin smoothing)");
+                            }
+                            super::set_voxel_convert_settings(ui.ctx(), vox_cfg);
+
                             let convert = [IconItem {
                                 icon: icons::ToolIcon::ToMesh,
-                                tip: "To Mesh",
+                                tip: "To Mesh (using selected Remesh mode)",
                                 active: false,
                                 action: ToolbarAction::ConvertToMesh,
                             }];
@@ -520,6 +560,21 @@ pub fn show_toolbar(
                                 free_view,
                             );
                         }
+                        if icons::text_icon_button(
+                            ui,
+                            "Billboard",
+                            "Create crossed/camera-facing alpha Billboard card",
+                            false,
+                        ) {
+                            fire_toolbar_action(
+                                ui.ctx(),
+                                ToolbarAction::BillboardDialog,
+                                scene,
+                                history,
+                                interaction_tool,
+                                free_view,
+                            );
+                        }
                         ui.separator();
                         if scene.active_lowpoly_node().is_some() {
                             let mut paint: Vec<IconItem> = vec![
@@ -576,25 +631,43 @@ pub fn show_toolbar(
                             let edit = [
                                 IconItem {
                                     icon: icons::ToolIcon::Extrude,
-                                    tip: "Extrude",
-                                    active: false,
+                                    tip: "Interactive Extrude (drag in viewport)",
+                                    active: *interaction_tool
+                                        == ViewportInteractionTool::PolyTool(
+                                            PolyInteractiveTool::Extrude,
+                                        ),
                                     action: ToolbarAction::Extrude,
                                 },
                                 IconItem {
                                     icon: icons::ToolIcon::Inset,
-                                    tip: "Inset",
-                                    active: false,
+                                    tip: "Interactive Inset (drag in viewport)",
+                                    active: *interaction_tool
+                                        == ViewportInteractionTool::PolyTool(
+                                            PolyInteractiveTool::Inset,
+                                        ),
                                     action: ToolbarAction::Inset,
                                 },
                                 IconItem {
                                     icon: icons::ToolIcon::Bevel,
-                                    tip: "Bevel",
-                                    active: false,
+                                    tip: "Interactive Bevel (drag in viewport)",
+                                    active: *interaction_tool
+                                        == ViewportInteractionTool::PolyTool(
+                                            PolyInteractiveTool::Bevel,
+                                        ),
                                     action: ToolbarAction::Bevel,
                                 },
                                 IconItem {
+                                    icon: icons::ToolIcon::LoopCut,
+                                    tip: "Interactive Loop Cut (hover edge & click/drag)",
+                                    active: *interaction_tool
+                                        == ViewportInteractionTool::PolyTool(
+                                            PolyInteractiveTool::LoopCut,
+                                        ),
+                                    action: ToolbarAction::LoopCut,
+                                },
+                                IconItem {
                                     icon: icons::ToolIcon::Smooth,
-                                    tip: "Smooth",
+                                    tip: "Smooth Subdivide (with Polycount Guard)",
                                     active: false,
                                     action: ToolbarAction::Smooth,
                                 },
@@ -646,7 +719,36 @@ pub fn show_toolbar(
                                     free_view,
                                 );
                             }
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                if ui
+                                    .selectable_label(scene.lowpoly_mirror_x, "Live Sym X")
+                                    .on_hover_text(
+                                        "Live Mirror-X for Edit, Extrude, Inset, Paint & Sculpt (M)",
+                                    )
+                                    .clicked()
+                                {
+                                    scene.lowpoly_mirror_x = !scene.lowpoly_mirror_x;
+                                    scene.dirty_viewport = true;
+                                }
+                            });
+                            if icons::text_icon_button(
+                                ui,
+                                "Auto-UV",
+                                "Open Auto-Unwrap UV dialog (angle limit, margin, LSCM)",
+                                false,
+                            ) {
+                                fire_toolbar_action(
+                                    ui.ctx(),
+                                    ToolbarAction::AutoUnwrapDialog,
+                                    scene,
+                                    history,
+                                    interaction_tool,
+                                    free_view,
+                                );
+                            }
                             if scene.lowpoly_paint_mode {
+                                let mut brush = super::get_paint_brush_settings(ui.ctx());
                                 ui.label(
                                     RichText::new(format!("R: {:.0}", scene.lowpoly_brush_radius))
                                         .monospace()
@@ -657,6 +759,48 @@ pub fn show_toolbar(
                                     egui::Slider::new(&mut scene.lowpoly_brush_radius, 2.0..=40.0)
                                         .show_value(false),
                                 );
+                                ui.label(
+                                    RichText::new("FALLOFF")
+                                        .size(9.0)
+                                        .color(tokens::ON_SURFACE_VARIANT),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    for (lbl, curve) in [
+                                        ("Sm", tessel_core::SculptFalloff::Smooth),
+                                        ("Lin", tessel_core::SculptFalloff::Linear),
+                                        ("Shp", tessel_core::SculptFalloff::Sharp),
+                                        ("Cst", tessel_core::SculptFalloff::Constant),
+                                    ] {
+                                        if ui
+                                            .selectable_label(brush.falloff == curve, lbl)
+                                            .on_hover_text(format!(
+                                                "Soft-paint falloff: {}",
+                                                curve.label()
+                                            ))
+                                            .clicked()
+                                        {
+                                            brush.falloff = curve;
+                                        }
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(format!("H:{:.2} O:{:.2}", brush.hardness, brush.opacity))
+                                        .monospace()
+                                        .size(9.5)
+                                        .color(tokens::ON_SURFACE_VARIANT),
+                                );
+                                ui.add(
+                                    egui::Slider::new(&mut brush.hardness, 0.05..=1.0)
+                                        .show_value(false),
+                                )
+                                .on_hover_text("Brush hardness");
+                                ui.add(
+                                    egui::Slider::new(&mut brush.opacity, 0.05..=1.0)
+                                        .show_value(false),
+                                )
+                                .on_hover_text("Brush opacity");
+                                super::set_paint_brush_settings(ui.ctx(), brush);
                             }
                             ui.separator();
                             if ui
@@ -941,6 +1085,14 @@ fn fire_toolbar_action(
         }
         ToolbarAction::ConvertToMesh => {
             if let Some(voxel_node_id) = scene.active_voxel_node() {
+                let vox_cfg = super::get_voxel_convert_settings(ctx);
+                if let Some(vol) = scene.voxel_volumes.get(&voxel_node_id) {
+                    let report =
+                        tessel_core::evaluate_voxel_remesh_guard(vol, &vox_cfg.remesh, None);
+                    if super::report_polyguard_warnings(ctx, &report) {
+                        return rig_io;
+                    }
+                }
                 super::exec_history(
                     ctx,
                     history,
@@ -949,7 +1101,7 @@ fn fire_toolbar_action(
                         Command::ConvertVoxelToLowPoly {
                             voxel_node_id,
                             name: "LowPoly Mesh".into(),
-                            remesh: tessel_core::VoxelRemeshParams::default(),
+                            remesh: vox_cfg.remesh,
                         },
                         Command::SetMode(AppMode::LowPoly),
                     ]),
@@ -1022,88 +1174,55 @@ fn fire_toolbar_action(
             }
         }
         ToolbarAction::Extrude => {
-            if let Some(node_id) = scene.active_lowpoly_node() {
-                let selected_faces = scene
-                    .lowpoly_meshes
-                    .get(&node_id)
-                    .map(|m| scene.mesh_selection.resolved_faces(m))
-                    .unwrap_or_default();
-                let cmd = if selected_faces.len() > 1 || scene.lowpoly_mirror_x {
-                    let face_ids = if selected_faces.is_empty() {
-                        vec![scene.selected_face.unwrap_or(FaceId(0))]
-                    } else {
-                        selected_faces
-                    };
-                    Command::ExtrudeMeshFaces {
-                        node_id,
-                        face_ids,
-                        distance: 0.25,
-                        mirror_x: scene.lowpoly_mirror_x,
-                    }
-                } else {
-                    let face_id = selected_faces
-                        .first()
-                        .copied()
-                        .or(scene.selected_face)
-                        .unwrap_or(FaceId(0));
-                    Command::ExtrudeMeshFace {
-                        node_id,
-                        face_id,
-                        distance: 0.25,
-                    }
-                };
-                super::exec_history(ctx, history, scene, cmd);
-            }
+            toggle_poly_interactive_tool(
+                ctx,
+                scene,
+                interaction_tool,
+                free_view,
+                PolyInteractiveTool::Extrude,
+            );
         }
         ToolbarAction::Inset => {
-            if let Some(node_id) = scene.active_lowpoly_node() {
-                let selected_faces = scene
-                    .lowpoly_meshes
-                    .get(&node_id)
-                    .map(|m| scene.mesh_selection.resolved_faces(m))
-                    .unwrap_or_default();
-                let cmd = if selected_faces.len() > 1 || scene.lowpoly_mirror_x {
-                    let face_ids = if selected_faces.is_empty() {
-                        vec![scene.selected_face.unwrap_or(FaceId(0))]
-                    } else {
-                        selected_faces
-                    };
-                    Command::InsetMeshFaces {
-                        node_id,
-                        face_ids,
-                        factor: 0.3,
-                        mirror_x: scene.lowpoly_mirror_x,
-                    }
-                } else {
-                    let face_id = selected_faces
-                        .first()
-                        .copied()
-                        .or(scene.selected_face)
-                        .unwrap_or(FaceId(0));
-                    Command::InsetMeshFace {
-                        node_id,
-                        face_id,
-                        factor: 0.3,
-                    }
-                };
-                super::exec_history(ctx, history, scene, cmd);
-            }
+            toggle_poly_interactive_tool(
+                ctx,
+                scene,
+                interaction_tool,
+                free_view,
+                PolyInteractiveTool::Inset,
+            );
         }
         ToolbarAction::Bevel => {
-            if let Some(node_id) = scene.active_lowpoly_node() {
-                super::exec_history(
-                    ctx,
-                    history,
-                    scene,
-                    Command::BevelMesh {
-                        node_id,
-                        amount: 0.18,
-                    },
-                );
-            }
+            toggle_poly_interactive_tool(
+                ctx,
+                scene,
+                interaction_tool,
+                free_view,
+                PolyInteractiveTool::Bevel,
+            );
+        }
+        ToolbarAction::LoopCut => {
+            toggle_poly_interactive_tool(
+                ctx,
+                scene,
+                interaction_tool,
+                free_view,
+                PolyInteractiveTool::LoopCut,
+            );
+        }
+        ToolbarAction::BillboardDialog => {
+            super::open_billboard_dialog(ctx);
+        }
+        ToolbarAction::AutoUnwrapDialog => {
+            super::open_auto_unwrap_dialog(ctx);
         }
         ToolbarAction::Smooth => {
             if let Some(node_id) = scene.active_lowpoly_node() {
+                if let Some(mesh) = scene.lowpoly_meshes.get(&node_id) {
+                    let report = tessel_core::evaluate_smooth_subdivide_guard(mesh, 1, None);
+                    if super::report_polyguard_warnings(ctx, &report) {
+                        return rig_io;
+                    }
+                }
                 super::exec_history(
                     ctx,
                     history,
@@ -1256,4 +1375,22 @@ fn fire_toolbar_action(
         }
     }
     rig_io
+}
+
+fn toggle_poly_interactive_tool(
+    ctx: &egui::Context,
+    scene: &mut SceneState,
+    interaction_tool: &mut ViewportInteractionTool,
+    free_view: &mut bool,
+    tool: PolyInteractiveTool,
+) {
+    super::viewport::cancel_poly_tool_drag(ctx, scene);
+    if *interaction_tool == ViewportInteractionTool::PolyTool(tool) {
+        *interaction_tool = ViewportInteractionTool::Select;
+    } else {
+        *interaction_tool = ViewportInteractionTool::PolyTool(tool);
+        scene.lowpoly_paint_mode = false;
+        scene.sculpt_mode = false;
+        *free_view = false;
+    }
 }

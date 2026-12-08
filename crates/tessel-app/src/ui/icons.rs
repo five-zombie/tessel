@@ -83,6 +83,7 @@ pub enum ToolIcon {
     SceneCamera,
     CameraGizmo,
     Keyboard,
+    LoopCut,
 }
 
 impl ToolIcon {
@@ -166,13 +167,14 @@ impl ToolIcon {
             Self::SceneCamera => r::VIDEO_CAMERA,
             Self::CameraGizmo => r::APERTURE,
             Self::Keyboard => r::KEYBOARD,
+            Self::LoopCut => "┼",
         }
     }
 }
 
 /// Every icon, for the headless paint smoke test below.
 #[cfg(test)]
-pub const ALL: [ToolIcon; 75] = [
+pub const ALL: [ToolIcon; 76] = [
     ToolIcon::Pencil,
     ToolIcon::Eraser,
     ToolIcon::Fill,
@@ -248,6 +250,7 @@ pub const ALL: [ToolIcon; 75] = [
     ToolIcon::SceneCamera,
     ToolIcon::CameraGizmo,
     ToolIcon::Keyboard,
+    ToolIcon::LoopCut,
 ];
 
 /// One clickable toolbar cell. To add a button, push one of these into a
@@ -276,6 +279,9 @@ pub enum ToolbarAction {
     Extrude,
     Inset,
     Bevel,
+    LoopCut,
+    BillboardDialog,
+    AutoUnwrapDialog,
     Smooth,
     Decimate,
     ToggleShade,

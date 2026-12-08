@@ -3245,6 +3245,65 @@ fn show_transform_section(
                         },
                     );
                 }
+                if let Some((mut smooth, mut auto_angle)) = scene
+                    .lowpoly_meshes
+                    .get(&node_id)
+                    .map(|m| (m.smooth_shading, m.auto_smooth_angle_deg))
+                {
+                    let mut sh_changed = false;
+                    let mut sh_dragging = false;
+                    let mut sh_stopped = false;
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        sh_changed |= ui.checkbox(&mut smooth, "Smooth Shading").changed();
+                        let mut auto_on = auto_angle.is_some();
+                        if ui
+                            .add_enabled(smooth, egui::Checkbox::new(&mut auto_on, "Auto-Smooth"))
+                            .on_hover_text("Split normals across edges sharper than dihedral angle")
+                            .changed()
+                        {
+                            auto_angle = if auto_on { Some(45.0) } else { None };
+                            sh_changed = true;
+                        }
+                    });
+                    if smooth {
+                        if let Some(ref mut deg) = auto_angle {
+                            let r = ui.add(
+                                egui::Slider::new(deg, 0.0..=180.0)
+                                    .suffix("°")
+                                    .text("Split Angle"),
+                            );
+                            sh_changed |= r.changed();
+                            sh_dragging |= r.dragged();
+                            sh_stopped |= r.drag_stopped();
+                        }
+                    }
+                    if sh_changed || sh_stopped {
+                        super::commit_debounced_command(
+                            ui.ctx(),
+                            egui::Id::new(("mesh_shading_debounce", node_id)),
+                            history,
+                            scene,
+                            sh_changed,
+                            sh_dragging,
+                            sh_stopped,
+                            |s| {
+                                s.lowpoly_meshes.get(&node_id).map(|m| {
+                                    Command::SetMeshSmoothShading {
+                                        node_id,
+                                        smooth: m.smooth_shading,
+                                        auto_smooth_angle_deg: m.auto_smooth_angle_deg,
+                                    }
+                                })
+                            },
+                            Command::SetMeshSmoothShading {
+                                node_id,
+                                smooth,
+                                auto_smooth_angle_deg: if smooth { auto_angle } else { None },
+                            },
+                        );
+                    }
+                }
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     let bake_busy = super::inspector_s4::is_async_bake_busy(ui.ctx());
@@ -7923,5 +7982,153 @@ mod tests {
         history.undo(&mut scene).unwrap();
         assert!(scene.nodes.contains_key(&main_id));
         assert!(scene.nodes.contains_key(&child_id));
+    }
+
+    #[test]
+    fn ux4_parity_controls_toolbar_modifiers_boolean_bridge_unwrap_and_polyguard() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        history
+            .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+            .unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::CreatePrimitiveMesh {
+                    name: "MeshA".into(),
+                    kind: tessel_core::PrimitiveKind::Cube,
+                    size: 1.0,
+                    material: tessel_core::PaletteIndex::DEFAULT_ACTIVE,
+                },
+            )
+            .unwrap();
+        let node_a = scene.selected_node.unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::CreatePrimitiveMesh {
+                    name: "MeshB".into(),
+                    kind: tessel_core::PrimitiveKind::Cube,
+                    size: 1.0,
+                    material: tessel_core::PaletteIndex::DEFAULT_ACTIVE,
+                },
+            )
+            .unwrap();
+        let node_b = scene.selected_node.unwrap();
+        history
+            .execute(&mut scene, Command::SelectNode(Some(node_a)))
+            .unwrap();
+
+        // Add two modifiers and verify atomic Transaction reorder + undo.
+        history
+            .execute(
+                &mut scene,
+                Command::AddMeshModifier {
+                    node_id: node_a,
+                    modifier: tessel_core::MeshModifier::Bevel {
+                        width: 0.1,
+                        enabled: true,
+                    },
+                },
+            )
+            .unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::AddMeshModifier {
+                    node_id: node_a,
+                    modifier: tessel_core::MeshModifier::Solidify {
+                        thickness: 0.05,
+                        enabled: true,
+                    },
+                },
+            )
+            .unwrap();
+
+        let ctx = egui::Context::default();
+        let base_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut tool = super::super::viewport::ViewportInteractionTool::Select;
+        let mut free_view = false;
+        let out_tb = ctx.run(base_input.clone(), |c| {
+            super::super::toolbar::show_toolbar(
+                c,
+                &mut scene,
+                &mut history,
+                &mut tool,
+                &mut free_view,
+            );
+            egui::SidePanel::right("ux4_test_deformers")
+                .default_width(320.0)
+                .show(c, |ui| {
+                    super::super::inspector_s4::show_mesh_deformers_and_pipeline_section(
+                        ui,
+                        &mut scene,
+                        &mut history,
+                        node_a,
+                    );
+                    super::super::inspector_s4::show_paint_layers_and_bake_section(
+                        ui,
+                        &mut scene,
+                        &mut history,
+                        node_a,
+                    );
+                });
+        });
+        assert!(!out_tb.shapes.is_empty());
+        assert!(find_label_center(&out_tb.shapes, "Live Sym X").is_some());
+        assert!(find_label_center(&out_tb.shapes, "Auto-UV").is_some());
+        assert!(find_label_center(&out_tb.shapes, "CSG Boolean").is_some());
+        assert!(find_label_center(&out_tb.shapes, "Bridge / Stitch").is_some());
+        assert!(find_label_center(&out_tb.shapes, "Modifier Stack").is_some());
+
+        // Click the first modifier's move-down button ("↓") and verify atomic reorder.
+        if let Some(down_pos) = find_label_center(&out_tb.shapes, "↓") {
+            click_at(&ctx, down_pos, |c| {
+                egui::SidePanel::right("ux4_test_deformers")
+                    .default_width(320.0)
+                    .show(c, |ui| {
+                        super::super::inspector_s4::show_mesh_deformers_and_pipeline_section(
+                            ui,
+                            &mut scene,
+                            &mut history,
+                            node_a,
+                        );
+                    });
+            });
+            assert!(matches!(
+                scene.lowpoly_meshes[&node_a].modifiers.first(),
+                Some(tessel_core::MeshModifier::Solidify { .. })
+            ));
+            history.undo(&mut scene).unwrap();
+            assert!(matches!(
+                scene.lowpoly_meshes[&node_a].modifiers.first(),
+                Some(tessel_core::MeshModifier::Bevel { .. })
+            ));
+        }
+
+        // Verify Polycount Guard warning toast + Billboard & Auto-Unwrap dialogs render cleanly.
+        let pg =
+            tessel_core::evaluate_texture_bake_guard("mesh_bake_maps", 20_000, 1024, 16, 1, None);
+        assert!(!super::super::report_polyguard_warnings(&ctx, &pg));
+        super::super::open_billboard_dialog(&ctx);
+        super::super::open_auto_unwrap_dialog(&ctx);
+        let _ = ctx.run(base_input.clone(), |c| {
+            super::super::show_ux4_dialogs(c, &mut scene, &mut history);
+            super::super::show_ui_warning_toast(c);
+        });
+        let out_dlg = ctx.run(base_input, |c| {
+            super::super::show_ux4_dialogs(c, &mut scene, &mut history);
+            super::super::show_ui_warning_toast(c);
+        });
+        assert!(find_label_center(&out_dlg.shapes, "Create Billboard").is_some());
+        assert!(find_label_center(&out_dlg.shapes, "Auto-Unwrap UV").is_some());
+        assert!(find_label_center(&out_dlg.shapes, "POLYCOUNT GUARD").is_some());
+        assert!(scene.nodes.contains_key(&node_b));
     }
 }

@@ -1566,6 +1566,7 @@ impl StudioState {
         );
         self.pixel_drag_start = None;
         if let Some(egui_ctx) = ctx {
+            ui::viewport::cancel_poly_tool_drag(egui_ctx, &mut tab.scene);
             ui::flush_debounced_commands(egui_ctx, &mut tab.history, &mut tab.scene);
         }
     }
@@ -2726,6 +2727,11 @@ impl GpuState {
             );
             converter_action =
                 ui::converter_dialog::show_converter_dialog(ctx, &mut studio.converter_dialog);
+            {
+                let tab = studio.tabs.active_mut();
+                ui::show_ux4_dialogs(ctx, &mut tab.scene, &mut tab.history);
+            }
+            ui::show_ui_warning_toast(ctx);
             if handle_dropped_files(ctx, studio) {
                 dropped_dirty = true;
             }
