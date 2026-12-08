@@ -1,0 +1,23 @@
+# crates/tessel-core/src/mesh/selection.rs
+
+- imports: 3 exact, 0 lazy (9 specifiers unresolved)
+- `mesh_unique_edges` (function, line 10) calls 1 linked, 6 skipped (local-receiver 5, external-callee 1)
+- `MeshSelection` (struct, line 31)
+- `MeshSelection.is_empty` (method, line 43) calls 0 linked, 3 skipped (local-receiver 3)
+- `MeshSelection.is_empty_for_mode` (method, line 47) calls 1 linked, 0 skipped
+- `MeshSelection.count_for_mode` (method, line 51) calls 0 linked, 3 skipped (local-receiver 3)
+- `MeshSelection.clear` (method, line 59) calls 0 linked, 3 skipped (local-receiver 3)
+- `MeshSelection.select_vertex` (method, line 67) calls 0 linked, 6 skipped (local-receiver 6)
+- `MeshSelection.select_edge` (method, line 82) calls 1 linked, 6 skipped (local-receiver 6)
+- `MeshSelection.select_face` (method, line 98) calls 0 linked, 12 skipped (local-receiver 9, external-callee 3)
+- `MeshSelection.set_single_face` (method, line 118) calls 0 linked, 2 skipped (local-receiver 2)
+- `MeshSelection.select_all_for_mode` (method, line 127) calls 5 linked, 8 skipped (local-receiver 8)
+- `MeshSelection.is_all_selected_for_mode` (method, line 150) calls 1 linked, 10 skipped (local-receiver 10)
+- `MeshSelection.convert_mode` (method, line 164) calls 11 linked, 30 skipped (local-receiver 27, external-callee 3)
+- `MeshSelection.prune_for_mesh` (method, line 256) calls 2 linked, 17 skipped (local-receiver 17)
+- `MeshSelection.resolved_vertex_indices` (method, line 277) calls 0 linked, 9 skipped (local-receiver 8, external-callee 1)
+- `MeshSelection.resolved_faces` (method, line 312) calls 0 linked, 5 skipped (local-receiver 5)
+- `MeshSelection.resolved_edges` (method, line 318) calls 0 linked, 5 skipped (local-receiver 5)
+- `MeshSelection.local_centroid` (method, line 328) calls 1 linked, 4 skipped (local-receiver 4)
+- `MeshSelection.local_bounds` (method, line 350) calls 1 linked, 9 skipped (local-receiver 7, external-callee 2)
+- `ux3_mesh_selection_multi_select_toggle_and_mode_conversion` (function, line 376) calls 11 linked, 21 skipped (external-callee 1, local-receiver 20)

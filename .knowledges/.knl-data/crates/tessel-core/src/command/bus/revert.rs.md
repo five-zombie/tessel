@@ -3,4 +3,4 @@
 - imports: 9 exact, 0 lazy (5 specifiers unresolved)
 - `remove_node_data` (function, line 22) calls 0 linked, 14 skipped (local-receiver 13, external-callee 1)
 - `can_revert_under_view_renderer` (function, line 49) calls 0 linked, 3 skipped (local-receiver 2, self-call 1)
-- `UndoDelta.revert` (method, line 68) calls 27 linked, 380 skipped (local-receiver 330, external-callee 50)
+- `UndoDelta.revert` (method, line 68) calls 27 linked, 386 skipped (local-receiver 336, external-callee 50)

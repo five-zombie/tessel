@@ -1,6 +1,6 @@
 # Post-v5.9 Human-Friendly GUI Editing, Viewport Gizmos & Poly Edit Mode Plan
 
-**Status:** `PARTIAL` (`UX1–UX2: DONE` [commits `5620672`, `491abb6`], `UX3–UX4: PENDING`)
+**Status:** `PARTIAL` (`UX1–UX3: DONE` [commits `5620672`, `491abb6`, `df7c000`], `UX4: PENDING`)
 
 ## Model Routing
 
@@ -45,7 +45,7 @@ Walaupun pipeline **MCP-first** sudah sangat matang, pengeditan manual via GUI (
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **UX1** | Always-On Camera + Gizmo Coexistence, Planar Move Handles, Shortcut `W/E/R`, & Draggable Camera Pivot/Gizmo | 2 (`render`, `app`) | `false` | `medium` | `high` | **`neon`** | **`high`** | `DONE` (`5620672`) |
 | **UX2** | Viewport 3D Gizmo & Direct Picking/Drag untuk `SceneLight` (`Point`/`Spot`/`Rim`) + Sun Gadget aktif di *Render Preview* | 2 (`render`, `app`) | `false` | `medium` | `low` | **`neon`** | **`medium`** | `DONE` (`491abb6`) |
-| **UX3** | `Object Mode` vs `Edit Mode` (`Vertex`/`Edge`/`Face`), Multi-Select Sub-Elemen, Highlight Overlay & Gizmo Sub-Elemen | 3 (`core`, `render`, `app`) | `true` | `high` | `high` | **`neon`** | **`xhigh`** | `PENDING` |
+| **UX3** | `Object Mode` vs `Edit Mode` (`Vertex`/`Edge`/`Face`), Multi-Select Sub-Elemen, Highlight Overlay & Gizmo Sub-Elemen | 3 (`core`, `render`, `app`) | `true` | `high` | `high` | **`neon`** | **`xhigh`** | `DONE` (`df7c000`) |
 | **UX4** | Interactive Drag-to-Extrude / Inset / Bevel di Viewport + Visual `Loop Cut`, `Mirror X`, & `Proportional Falloff` Controls | 1 (`app`) | `false` | `medium` | `low` | **`hydrogen`** | **`high`** | `PENDING` |
 
 ---
@@ -81,11 +81,17 @@ Walaupun pipeline **MCP-first** sudah sangat matang, pengeditan manual via GUI (
 > - `tessel-app`: `effective_gadget_visibility` decoupling Sun gadget visibility from `render_preview` so Sun stays draggable live during Render Preview while Camera proxy hides, 3D raycast picking (`intersect_ray_sphere` / `intersect_ray_aabb`) in `pick_scene_node` + screen-space clickable badges (`pick_viewport_light_or_decal_badge`, `draw_scene_light_and_decal_badges`) & exact `selected_node_world_bounds` for `SceneLight` and `DecalNode`, direct Decal quick-edit viewport handles (`DecalGizmoHandle::{NormalTip, ExtentX, ExtentY, ExtentZ}`, `SceneGadgetDrag::DecalHandle`, `handle_decal_gizmo_input`, `draw_selected_decal_handles`) + floating `DECAL` quick-edit pill (normal presets `+Y/-Y/+X/-X/+Z/-Z/View` + `W/H/D` DragValues) in `show_camera_helper_dock` (`au-020`), unit tests `scene_gadget_interaction_coexists_with_free_view_and_keeps_sun_in_preview` & `ux2_scene_light_and_decal_raycast_picking_bounds_and_quick_edit_gizmo`.
 > - All 5 verification gates passed: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`648/648` passed: `tessel-core`: 222, `tessel-app`: 140, `tessel-ai`: 130, `tessel-render`: 80 [48 lib + 32 `gpu_smoke`], `tessel-io`: 76), `cargo tree -p tessel-core --depth 1` (headless invariant clean), `knl-view sources sync`.
 
-### Fase UX3 — Low-Poly `Object Mode` vs `Edit Mode` (`Vertex` / `Edge` / `Face`) (`PENDING`)
+### Fase UX3 — Low-Poly `Object Mode` vs `Edit Mode` (`Vertex` / `Edge` / `Face`) (`DONE`, commit `df7c000`)
 1. **Sub-Element Selection & Highlight**:
    - Tambah state seleksi `Vertex` / `Edge` / `Face` (single & `Shift+Click` multi-select) di `tessel-core` serta overlay highlight titik/garis/muka yang jelas di `tessel-render`.
 2. **Transform Gizmo Sub-Elemen**:
    - Gunakan Move / Rotate / Scale gizmo langsung pada `selected_faces` / `selected_vertices` (memanggil `TranslateMeshFace` / `MoveMeshVertices` dengan `ProportionalFalloff` & `Mirror X` saat aktif).
+
+> **Verification Summary (`UX3`, commit `df7c000`)**:
+> - `tessel-core`: `EdgeId`, `MeshEditMode::{Object, Edit}`, `SubElementMode::{Vertex, Edge, Face}` (`mesh/nano.rs`), `MeshSelection` multi-select + additive toggle + `Vertex`/`Edge`/`Face` mode conversion + bounds/centroid (`mesh/selection.rs`), zero-texture-clone proportional & `Mirror X` Move/Rotate/Scale vertex solvers (`mirror_x_quat`, `compute_moved_vertices_symmetric`, `compute_transformed_vertices_symmetric`, `transform_mesh_vertices_symmetric`, `compute_mesh_vertex_updates` in `mesh/ops/symmetry.rs`), `SceneState` Edit Mode selection/pivot/preview (`active_edit_gizmo_origin`, `preview_mesh_vertices` blocked when `view_renderer.active`) & Command Bus pruning (`scene/state.rs`, `command/bus/{mod,scene_cmd,revert}.rs`), unit tests `ux3_mesh_selection_multi_select_toggle_and_mode_conversion`, `ux3_transform_vertices_rotate_and_scale_respect_mirror_x_and_proportional_falloff`, `ux3_edit_mode_selection_pivot_preview_and_view_renderer_lock`.
+> - `tessel-render`: Edit Mode sub-element Move/Scale gizmo pivot anchoring at `active_edit_gizmo_origin()`, `append_edit_mode_sub_element_overlays` (Signal Amber selected vertices/edges/faces, cyan Mirror-X twin highlights, muted strided unselected vertex crosshairs, 3 orthogonal `ProportionalFalloff` radius rings in `overlay_pass.rs`), `hash_edit_overlay_state` automatic overlay invalidation (`viewport.rs`), unit test `ux3_edit_mode_emits_vertex_edge_and_face_highlights_mirror_x_and_proportional_rings`.
+> - `tessel-app`: `Object`/`Edit` Mode toggle (`Tab`), `1`/`2`/`3` `Vertex`/`Edge`/`Face` switching & `Delete` guard (`input.rs`), screen-space & depth-aware Vertex/Edge/Face picking with `Shift+Click` multi-select, `A` select-all toggle, `O` proportional toggle, `Esc` two-stage clear/exit, 2D Tactile Precision Studio sub-element highlight overlays & floating Edit Mode bar, shared Move/Rotate/Scale sub-element gizmo drag with zero-texture-clone live preview & single atomic Command Bus commit (`TranslateMeshFace` / `MoveMeshVertices` / `SetMeshVerticesBatch`) in `ui/viewport.rs` & `ui/rotate_gizmo.rs`, Toolbar `Obj|Edit`, `Vtx|Edge|Face`, `Sym X`, `Prop` falloff/radius & multi-face/mirror `Extrude`/`Inset` (`ui/toolbar.rs`), Inspector Edit Mode centroid & 6-axis nudge (`ui/inspector.rs`), Status Bar badge & Shortcuts Dialog section (`ui/status_bar.rs`, `ui/shortcuts_dialog.rs`), unit tests `ux3_edit_mode_routes_num123_to_sub_elements_and_guards_delete_node` & `ux3_edit_mode_sub_element_picking_shortcuts_and_gizmo_transforms`.
+> - All 5 verification gates passed: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`654/654` passed: `tessel-core`: 225, `tessel-app`: 142, `tessel-ai`: 130 [126 lib + 3 `direct_ai_e2e` + 1 `mcp_http_fuzz_smoke`], `tessel-io`: 76 [75 lib + 1 `parser_fuzz_smoke`], `tessel-render`: 81 [49 lib + 32 `gpu_smoke`]), `cargo tree -p tessel-core --depth 1` (headless invariant clean), `knl-view sources sync`.
 
 ### Fase UX4 — Interactive Drag Poly Tools (`Extrude`, `Inset`, `Bevel`, `Loop Cut`) (`PENDING`)
 1. **Interactive Viewport Drag (`viewport.rs` & `toolbar.rs`)**:
