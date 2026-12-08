@@ -2120,6 +2120,7 @@ impl GpuState {
         let mut tab_bar_actions = ui::tab_bar::TabBarActions::default();
         let mut removed_workspace_id: Option<String> = None;
 
+        let mut dropped_dirty = false;
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
             ui::set_active_tab_is_virtual_studio(ctx, studio.tabs.active().is_virtual_studio());
             let scene_uid_key = egui::Id::new("tessel_last_scene_uid");
@@ -2403,7 +2404,11 @@ impl GpuState {
                 }
                 if !view_renderer_active {
                     if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::I)) {
-                        top_actions.import_mesh = true;
+                        if studio.tabs.active().is_studio_workspace() {
+                            top_actions.import_studio_mesh_module = true;
+                        } else {
+                            top_actions.import_mesh = true;
+                        }
                     }
                     if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::N)) {
                         top_actions.new_project = true;
@@ -2597,6 +2602,9 @@ impl GpuState {
             );
             converter_action =
                 ui::converter_dialog::show_converter_dialog(ctx, &mut studio.converter_dialog);
+            if handle_dropped_files(ctx, studio) {
+                dropped_dirty = true;
+            }
             removed_workspace_id = ui::settings_dialog::show_settings_dialog(
                 ctx,
                 ui::settings_dialog::SettingsDialogContext {
@@ -3060,7 +3068,7 @@ impl GpuState {
             }
         });
 
-        let mut ui_dirty_post_ui = false;
+        let mut ui_dirty_post_ui = dropped_dirty;
         if let Some(removed_ws) = removed_workspace_id {
             studio.tabs.detach_workspace(&removed_ws);
             ui_dirty_post_ui = true;
@@ -4016,7 +4024,9 @@ impl GpuState {
                 });
             }
         }
-        if top_actions.import_studio_tessel_folder || top_actions.import_studio_mesh_module {
+        let studio_import_mesh_requested = top_actions.import_studio_mesh_module
+            || (top_actions.import_mesh && studio.tabs.active().is_studio_workspace());
+        if top_actions.import_studio_tessel_folder || studio_import_mesh_requested {
             if studio.jobs.import_studio_module.is_busy() {
                 studio.last_error = Some("A studio module import dialog is already open.".into());
                 ui_dirty_post_ui = true;
@@ -4025,9 +4035,13 @@ impl GpuState {
                 let origin_tab_id = studio.tabs.active_id();
                 let origin_gen = studio.tabs.active().scene_generation;
                 let scene_snapshot = studio.tabs.active().scene.clone();
+                let placement = resolve_studio_import_placement(
+                    &scene_snapshot,
+                    &studio.outliner_rename.checked_groups,
+                );
                 let opts = tessel_io::ModuleImportOptions {
                     target: tessel_io::ModuleImportTarget::Studio,
-                    placement: tessel_io::ContextualGroupPlacement::Auto,
+                    placement,
                     ..tessel_io::ModuleImportOptions::default()
                 };
                 studio.jobs.import_studio_module.spawn(move || {
@@ -4047,7 +4061,7 @@ impl GpuState {
                 });
             }
         }
-        if top_actions.import_mesh {
+        if top_actions.import_mesh && !studio.tabs.active().is_studio_workspace() {
             if studio.jobs.import_mesh.is_busy() {
                 studio.last_error = Some("A mesh import dialog is already open.".into());
                 ui_dirty_post_ui = true;
@@ -4754,6 +4768,100 @@ impl ApplicationHandler for TesselApp {
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
+}
+
+fn resolve_studio_import_placement(
+    scene: &SceneState,
+    checked_groups: &std::collections::BTreeSet<tessel_core::NodeId>,
+) -> tessel_io::ContextualGroupPlacement {
+    if scene.selected_node.is_none() && checked_groups.len() == 1 {
+        if let Some(&gid) = checked_groups.iter().next() {
+            if let Some(gp) = scene.group_path_for_node(gid) {
+                if let Some(main_gp) = gp.studio_main_group() {
+                    return tessel_io::ContextualGroupPlacement::ChildOf(main_gp);
+                }
+            }
+        }
+    }
+    tessel_io::ContextualGroupPlacement::Auto
+}
+
+fn handle_dropped_files(ctx: &egui::Context, studio: &mut StudioState) -> bool {
+    let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
+        i.raw
+            .dropped_files
+            .iter()
+            .filter_map(|f| f.path.clone())
+            .collect()
+    });
+    if dropped.is_empty() {
+        return false;
+    }
+
+    if studio.converter_dialog.open {
+        let legacy_paths: Vec<std::path::PathBuf> = dropped
+            .into_iter()
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("tessel"))
+            })
+            .collect();
+        if !legacy_paths.is_empty() {
+            studio.converter_dialog.add_source_paths(legacy_paths);
+            return true;
+        }
+        return false;
+    }
+
+    if !studio.tabs.active().is_studio_workspace()
+        || studio.tabs.active().scene.is_view_renderer_locked()
+    {
+        return false;
+    }
+
+    let mut changed = false;
+    let checked_groups = studio.outliner_rename.checked_groups.clone();
+    for path in dropped {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if (path.is_dir() && ext == "tessel")
+            || (path.is_file() && matches!(ext.as_str(), "glb" | "obj"))
+        {
+            let tab = studio.tabs.active_mut();
+            let placement = resolve_studio_import_placement(&tab.scene, &checked_groups);
+            let opts = tessel_io::ModuleImportOptions {
+                target: tessel_io::ModuleImportTarget::Studio,
+                placement,
+                ..tessel_io::ModuleImportOptions::default()
+            };
+            match tessel_io::prepare_module_import(&tab.scene, &path, &opts) {
+                Ok(prepared) => {
+                    if let Err(err) = tab.history.execute(&mut tab.scene, prepared.command) {
+                        let msg = format!("Drop import failed ({}): {err}", path.display());
+                        tracing::error!("{msg}");
+                        studio.last_error = Some(msg);
+                    }
+                    changed = true;
+                }
+                Err(err) => {
+                    let msg = format!("Drop import failed ({}): {err}", path.display());
+                    tracing::error!("{msg}");
+                    studio.last_error = Some(msg);
+                    changed = true;
+                }
+            }
+        } else if path.is_file() && ext == "tessel" {
+            studio.converter_dialog.add_source_paths(vec![path]);
+            studio.converter_dialog.open_batch_dialog();
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn apply_live_screenshot_preview_default(args: &mut serde_json::Value, render_preview: bool) {
@@ -5958,5 +6066,82 @@ mod tests {
         studio.set_view_renderer_mode(false, None, None);
         assert!(!studio.tabs.active().scene.is_view_renderer_locked());
         assert!(studio.walkthrough_character.is_none());
+    }
+
+    #[test]
+    fn so3_resolve_studio_import_placement_and_drag_drop_work() {
+        let mut studio = StudioState::default();
+        studio.tabs.active_mut().bundle_kind = tessel_io::BundleKind::Studio;
+
+        // 1. Drag-and-drop legacy .tessel files into open Converter dialog.
+        let tmp_dir = std::env::temp_dir().join(format!("tessel_so3_drop_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let legacy_a = tmp_dir.join("legacy_a.tessel");
+        let legacy_b = tmp_dir.join("legacy_b.tessel");
+        std::fs::write(&legacy_a, b"dummy").unwrap();
+        std::fs::write(&legacy_b, b"dummy").unwrap();
+
+        studio.converter_dialog.open_batch_dialog();
+        let ctx = egui::Context::default();
+        let mut raw_conv = egui::RawInput::default();
+        raw_conv.dropped_files.push(egui::DroppedFile {
+            path: Some(legacy_a.clone()),
+            ..Default::default()
+        });
+        raw_conv.dropped_files.push(egui::DroppedFile {
+            path: Some(legacy_b.clone()),
+            ..Default::default()
+        });
+        let _ = ctx.run(raw_conv, |c| {
+            assert!(handle_dropped_files(c, &mut studio));
+        });
+        assert_eq!(studio.converter_dialog.source_paths.len(), 2);
+        studio.converter_dialog.open = false;
+
+        // 2. Drag-and-drop .obj directly into TesselStudio viewport enforces MainGroup -> ChildGroup -> Object.
+        let obj_path = tmp_dir.join("crate_prop.obj");
+        std::fs::write(&obj_path, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+
+        let mut raw_studio = egui::RawInput::default();
+        raw_studio.dropped_files.push(egui::DroppedFile {
+            path: Some(obj_path),
+            ..Default::default()
+        });
+        let _ = ctx.run(raw_studio, |c| {
+            assert!(handle_dropped_files(c, &mut studio));
+        });
+        assert!(studio.last_error.is_none());
+        let main_gp = tessel_core::GroupPath::new("group-scenes/crate_prop").unwrap();
+        let child_gp = tessel_core::GroupPath::new("group-scenes/crate_prop/crate_prop").unwrap();
+        assert!(studio
+            .tabs
+            .active()
+            .scene
+            .render_refs
+            .contains_key(&main_gp));
+        assert!(studio
+            .tabs
+            .active()
+            .scene
+            .render_refs
+            .contains_key(&child_gp));
+
+        // 3. Checked Main Group resolves ChildOf(main_gp) when selected_node is None.
+        let main_id = studio.tabs.active().scene.render_refs[&main_gp]
+            .root_node_id
+            .unwrap();
+        studio.tabs.active_mut().scene.selected_node = None;
+        studio.outliner_rename.checked_groups.insert(main_id);
+        let placement = resolve_studio_import_placement(
+            &studio.tabs.active().scene,
+            &studio.outliner_rename.checked_groups,
+        );
+        assert_eq!(
+            placement,
+            tessel_io::ContextualGroupPlacement::ChildOf(main_gp)
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

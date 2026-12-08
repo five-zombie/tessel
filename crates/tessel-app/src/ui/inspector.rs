@@ -188,6 +188,8 @@ pub struct OutlinerRenameState {
     pub active: Option<(NodeId, String)>,
     pub request_focus: bool,
     pub collapsed_nodes: BTreeSet<NodeId>,
+    pub checked_groups: BTreeSet<NodeId>,
+    pub group_move_delta: [f32; 3],
     row_cache: OutlinerRowCache,
 }
 
@@ -195,6 +197,8 @@ impl OutlinerRenameState {
     pub fn clear(&mut self) {
         self.clear_rename();
         self.collapsed_nodes.clear();
+        self.checked_groups.clear();
+        self.group_move_delta = [0.0, 0.0, 0.0];
         self.row_cache.clear();
     }
 
@@ -299,8 +303,8 @@ pub fn show_inspector(
         .stroke(Stroke::new(1.0_f32, tokens::OUTLINE_VARIANT));
 
     egui::SidePanel::right("tessel_inspector")
-        .default_width(256.0)
-        .width_range(220.0..=420.0)
+        .default_width(304.0)
+        .width_range(268.0..=480.0)
         .resizable(true)
         .frame(frame)
         .show(ctx, |ui| {
@@ -2247,15 +2251,263 @@ fn create_outliner_node_command(scene: &SceneState) -> Command {
     }
 }
 
+fn collect_group_subtree_ids(scene: &SceneState, roots: &[NodeId]) -> Vec<NodeId> {
+    let mut children_by_parent: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+    for (&id, node) in &scene.nodes {
+        if let Some(pid) = node.parent {
+            if pid != id && scene.nodes.contains_key(&pid) {
+                children_by_parent.entry(pid).or_default().push(id);
+            }
+        }
+    }
+    let mut ordered = Vec::new();
+    let mut visited = BTreeSet::new();
+    let mut stack: Vec<(NodeId, usize)> = roots.iter().rev().map(|&id| (id, 0)).collect();
+    while let Some((id, depth)) = stack.pop() {
+        if !visited.insert(id) || !scene.nodes.contains_key(&id) {
+            continue;
+        }
+        ordered.push(id);
+        if depth < MAX_OUTLINER_DEPTH {
+            if let Some(children) = children_by_parent.get(&id) {
+                for &cid in children.iter().rev() {
+                    if !visited.contains(&cid) {
+                        stack.push((cid, depth + 1));
+                    }
+                }
+            }
+        }
+    }
+    ordered
+}
+
+fn top_most_checked_groups(scene: &SceneState, checked: &BTreeSet<NodeId>) -> Vec<NodeId> {
+    checked
+        .iter()
+        .copied()
+        .filter(|&id| {
+            let mut curr = scene.nodes.get(&id).and_then(|n| n.parent);
+            let mut visited = BTreeSet::new();
+            for _ in 0..MAX_OUTLINER_DEPTH {
+                let Some(pid) = curr else {
+                    return true;
+                };
+                if !visited.insert(pid) {
+                    return true;
+                }
+                if checked.contains(&pid) {
+                    return false;
+                }
+                curr = scene.nodes.get(&pid).and_then(|n| n.parent);
+            }
+            true
+        })
+        .collect()
+}
+
+fn outliner_row_label_and_tooltip(
+    scene: &SceneState,
+    row: &OutlinerRow,
+    is_studio: bool,
+) -> (String, String) {
+    let group_path = scene.group_path_for_node(row.id);
+    if is_studio {
+        if row.kind == tessel_core::NodeKind::Group {
+            if let Some(gp) = group_path {
+                if gp.is_studio_main_group() {
+                    return (
+                        format!("{} [Main Group]", row.name),
+                        format!("{} — Main Group ({})", row.name, gp.as_str()),
+                    );
+                }
+                if gp.is_studio_direct_child_group() {
+                    return (
+                        format!("{} [Child Group]", row.name),
+                        format!("{} — Child Group ({})", row.name, gp.as_str()),
+                    );
+                }
+                return (
+                    format!("{} [Group]", row.name),
+                    format!("{} — Group ({})", row.name, gp.as_str()),
+                );
+            }
+            return (
+                format!("{} [Group]", row.name),
+                format!("{} — Group", row.name),
+            );
+        }
+        let label = if row.kind == tessel_core::NodeKind::Light {
+            let kind_label = scene
+                .scene_lights
+                .get(&row.id)
+                .map(|l| l.kind.label())
+                .unwrap_or("Point");
+            format!("{} ({kind_label} Light)", row.name)
+        } else {
+            format!("{} ({:?})", row.name, row.kind)
+        };
+        let tooltip = match group_path {
+            Some(gp) => format!("{label} — {}", gp.as_str()),
+            None => label.clone(),
+        };
+        return (label, tooltip);
+    }
+
+    let label = if row.kind == tessel_core::NodeKind::Light {
+        let kind_label = scene
+            .scene_lights
+            .get(&row.id)
+            .map(|l| l.kind.label())
+            .unwrap_or("Point");
+        format!("{} ({kind_label} Light)", row.name)
+    } else {
+        format!("{} ({:?})", row.name, row.kind)
+    };
+    (label.clone(), label)
+}
+
+fn show_checked_groups_bulk_bar(
+    ui: &mut egui::Ui,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+    outliner_rename: &mut OutlinerRenameState,
+) {
+    let checked_ids: Vec<NodeId> = outliner_rename.checked_groups.iter().copied().collect();
+    if checked_ids.is_empty() {
+        return;
+    }
+    let top_groups = top_most_checked_groups(scene, &outliner_rename.checked_groups);
+    let subtree_ids = collect_group_subtree_ids(scene, &top_groups);
+    let any_visible = subtree_ids
+        .iter()
+        .any(|id| scene.nodes.get(id).is_some_and(|n| n.visible));
+
+    Frame::NONE
+        .fill(tokens::SURFACE_HIGH)
+        .stroke(Stroke::new(1.0_f32, tokens::OUTLINE_VARIANT))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(6, 5))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!("Checked Groups ({})", checked_ids.len()))
+                        .strong()
+                        .size(10.5)
+                        .color(tokens::PRIMARY),
+                );
+                if outliner_text_button(ui, "Select", "Select first checked group") {
+                    if let Some(&first_id) = top_groups.first().or_else(|| checked_ids.first()) {
+                        super::exec_history(
+                            ui.ctx(),
+                            history,
+                            scene,
+                            Command::SelectNode(Some(first_id)),
+                        );
+                    }
+                }
+                let (vis_label, vis_tip) = if any_visible {
+                    ("Hide", "Hide all checked groups and their objects")
+                } else {
+                    ("Show", "Show all checked groups and their objects")
+                };
+                if outliner_text_button(ui, vis_label, vis_tip) {
+                    let cmds: Vec<Command> = subtree_ids
+                        .iter()
+                        .map(|&node_id| Command::SetNodeVisibility {
+                            node_id,
+                            visible: !any_visible,
+                        })
+                        .collect();
+                    if !cmds.is_empty() {
+                        super::exec_history(ui.ctx(), history, scene, Command::Transaction(cmds));
+                    }
+                }
+                if outliner_text_button(
+                    ui,
+                    "Delete",
+                    "Delete checked groups and all their children",
+                ) {
+                    let cmds: Vec<Command> = subtree_ids
+                        .iter()
+                        .rev()
+                        .copied()
+                        .map(Command::DeleteNode)
+                        .collect();
+                    if !cmds.is_empty() {
+                        super::exec_history(ui.ctx(), history, scene, Command::Transaction(cmds));
+                        outliner_rename.checked_groups.clear();
+                    }
+                }
+                if outliner_text_button(ui, "Clear", "Clear group checkboxes") {
+                    outliner_rename.checked_groups.clear();
+                }
+            });
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Move Δ")
+                        .size(10.0)
+                        .color(tokens::ON_SURFACE_VARIANT),
+                );
+                for (idx, prefix) in [(0, "X "), (1, "Y "), (2, "Z ")] {
+                    ui.add(
+                        egui::DragValue::new(&mut outliner_rename.group_move_delta[idx])
+                            .speed(0.1)
+                            .fixed_decimals(2)
+                            .prefix(prefix),
+                    );
+                }
+                if outliner_text_button(
+                    ui,
+                    "Move",
+                    "Translate checked groups atomically via Command::Transaction",
+                ) {
+                    let delta = glam::Vec3::from_array(outliner_rename.group_move_delta);
+                    if delta.length_squared() > 0.0 {
+                        let cmds: Vec<Command> = top_groups
+                            .iter()
+                            .filter_map(|&node_id| {
+                                scene.nodes.get(&node_id).map(|n| {
+                                    let mut tx = n.transform;
+                                    tx.translation += delta;
+                                    Command::SetNodeTransform {
+                                        node_id,
+                                        transform: tx,
+                                    }
+                                })
+                            })
+                            .collect();
+                        if !cmds.is_empty() {
+                            super::exec_history(
+                                ui.ctx(),
+                                history,
+                                scene,
+                                Command::Transaction(cmds),
+                            );
+                        }
+                    }
+                }
+            });
+        });
+    ui.add_space(4.0);
+}
+
 fn show_outliner_section(
     ui: &mut egui::Ui,
     scene: &mut SceneState,
     history: &mut HistoryStack,
     outliner_rename: &mut OutlinerRenameState,
 ) {
+    let is_studio_workspace = super::active_tab_is_studio_workspace(ui.ctx());
     outliner_rename
         .collapsed_nodes
         .retain(|id| scene.nodes.contains_key(id));
+    outliner_rename.checked_groups.retain(|id| {
+        scene
+            .nodes
+            .get(id)
+            .is_some_and(|n| n.kind == tessel_core::NodeKind::Group)
+    });
 
     // Drop stale rename state immediately if the target node was deleted externally.
     if outliner_rename
@@ -2313,6 +2565,19 @@ fn show_outliner_section(
         },
     );
     ui.add_space(4.0);
+
+    ui.label(
+        RichText::new(if is_studio_workspace {
+            "TesselStudio · Main Group → Child Group → Object"
+        } else {
+            "Tessel · Group → Item / Ungrouped"
+        })
+        .size(10.0)
+        .color(tokens::ON_SURFACE_VARIANT),
+    );
+    ui.add_space(3.0);
+
+    show_checked_groups_bulk_bar(ui, scene, history, outliner_rename);
 
     if !super::active_tab_is_virtual_studio(ui.ctx()) {
         let sel_node = scene
@@ -2501,6 +2766,23 @@ fn show_outliner_section(
                                             }
                                         }
                                     }
+                                    if row.kind == tessel_core::NodeKind::Group {
+                                        let mut is_checked =
+                                            outliner_rename.checked_groups.contains(&id);
+                                        if ui
+                                            .add(egui::Checkbox::without_text(&mut is_checked))
+                                            .on_hover_text(
+                                                "Check group for bulk Select / Move / Hide / Delete",
+                                            )
+                                            .changed()
+                                        {
+                                            if is_checked {
+                                                outliner_rename.checked_groups.insert(id);
+                                            } else {
+                                                outliner_rename.checked_groups.remove(&id);
+                                            }
+                                        }
+                                    }
                                     if is_renaming {
                                         if let Some((_, ref mut draft)) = outliner_rename.active {
                                             let edit_width = ui.available_width().max(24.0);
@@ -2530,17 +2812,12 @@ fn show_outliner_section(
                                     } else {
                                         ui.style_mut().wrap_mode =
                                             Some(egui::TextWrapMode::Truncate);
-                                        let label_text = if row.kind == tessel_core::NodeKind::Light
-                                        {
-                                            let kind_label = scene
-                                                .scene_lights
-                                                .get(&id)
-                                                .map(|l| l.kind.label())
-                                                .unwrap_or("Point");
-                                            format!("{} ({kind_label} Light)", row.name)
-                                        } else {
-                                            format!("{} ({:?})", row.name, row.kind)
-                                        };
+                                        let (label_text, tooltip_text) =
+                                            outliner_row_label_and_tooltip(
+                                                scene,
+                                                row,
+                                                is_studio_workspace,
+                                            );
                                         let text = if row.visible {
                                             RichText::new(&label_text)
                                         } else {
@@ -2549,7 +2826,7 @@ fn show_outliner_section(
                                         };
                                         let resp = ui
                                             .selectable_label(selected, text)
-                                            .on_hover_text(&label_text);
+                                            .on_hover_text(&tooltip_text);
                                         if resp.clicked() && !selected {
                                             super::exec_history(
                                                 ui.ctx(),
@@ -7407,5 +7684,155 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn so2_so3_outliner_distinguishes_studio_hierarchy_and_supports_checked_group_bulk_actions() {
+        let mut scene = SceneState::default();
+        let mut history = HistoryStack::default();
+
+        history
+            .execute(
+                &mut scene,
+                Command::CreateGroupNode {
+                    name: "city_block".into(),
+                    transform: tessel_core::Transform::default(),
+                    parent: None,
+                },
+            )
+            .unwrap();
+        let main_id = scene.selected_node.unwrap();
+        let main_gp = tessel_core::GroupPath::new("group-scenes/city_block").unwrap();
+        let mut main_ref =
+            tessel_core::RenderRefEntry::new(main_gp.clone(), tessel_core::GroupTypeFile::LowPoly);
+        main_ref.root_node_id = Some(main_id);
+        history
+            .execute(&mut scene, Command::UpsertRenderRef(main_ref))
+            .unwrap();
+
+        history
+            .execute(
+                &mut scene,
+                Command::CreateGroupNode {
+                    name: "tower_unit".into(),
+                    transform: tessel_core::Transform::default(),
+                    parent: Some(main_id),
+                },
+            )
+            .unwrap();
+        let child_id = scene.selected_node.unwrap();
+        let child_gp = tessel_core::GroupPath::new("group-scenes/city_block/tower_unit").unwrap();
+        let mut child_ref =
+            tessel_core::RenderRefEntry::new(child_gp, tessel_core::GroupTypeFile::LowPoly);
+        child_ref.root_node_id = Some(child_id);
+
+        history
+            .execute(
+                &mut scene,
+                Command::CreatePrimitiveMesh {
+                    name: "VeryLongTowerMeshNameThatShouldTruncateWithEllipsisInSidebar".into(),
+                    kind: tessel_core::PrimitiveKind::Cube,
+                    size: 1.0,
+                    material: tessel_core::PaletteIndex::DEFAULT_ACTIVE,
+                },
+            )
+            .unwrap();
+        let mesh_id = scene.selected_node.unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::SetNodeParent {
+                    node_id: mesh_id,
+                    parent: Some(child_id),
+                },
+            )
+            .unwrap();
+        child_ref.member_node_ids.insert(mesh_id);
+        history
+            .execute(&mut scene, Command::UpsertRenderRef(child_ref))
+            .unwrap();
+
+        let ctx = egui::Context::default();
+        crate::ui::set_active_tab_is_studio_workspace(&ctx, true);
+        let mut rename_state = OutlinerRenameState::default();
+        let base_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(480.0, 640.0),
+            )),
+            ..Default::default()
+        };
+
+        let render_outliner = |c: &egui::Context,
+                               s: &mut SceneState,
+                               h: &mut HistoryStack,
+                               r: &mut OutlinerRenameState| {
+            egui::SidePanel::right("test_so2_so3_outliner")
+                .default_width(304.0)
+                .show(c, |ui| {
+                    show_outliner_section(ui, s, h, r);
+                });
+        };
+
+        let out0 = ctx.run(base_input.clone(), |c| {
+            render_outliner(c, &mut scene, &mut history, &mut rename_state)
+        });
+        assert!(find_label_center(
+            &out0.shapes,
+            "TesselStudio · Main Group → Child Group → Object"
+        )
+        .is_some());
+        assert!(find_label_center(&out0.shapes, "city_block [Main Group]").is_some());
+        assert!(find_label_center(&out0.shapes, "tower_unit [Child Group]").is_some());
+
+        // Check Main Group -> bulk bar renders and supports Move, Hide, and Delete with Undo.
+        rename_state.checked_groups.insert(main_id);
+        rename_state.checked_groups.insert(child_id);
+        rename_state.group_move_delta = [2.0, 0.0, -1.0];
+
+        let out1 = ctx.run(base_input.clone(), |c| {
+            render_outliner(c, &mut scene, &mut history, &mut rename_state)
+        });
+        assert!(find_label_center(&out1.shapes, "Checked Groups (2)").is_some());
+
+        // Trigger bulk Move (only top-most main_id should translate, avoiding double translation).
+        let move_pos = find_label_center(&out1.shapes, "Move").expect("Move button");
+        click_at(&ctx, move_pos, |c| {
+            render_outliner(c, &mut scene, &mut history, &mut rename_state)
+        });
+        assert_eq!(
+            scene.nodes[&main_id].transform.translation,
+            glam::Vec3::new(2.0, 0.0, -1.0)
+        );
+        assert_eq!(
+            scene.nodes[&child_id].transform.translation,
+            glam::Vec3::ZERO
+        );
+
+        // Trigger bulk Hide.
+        let out2 = ctx.run(base_input.clone(), |c| {
+            render_outliner(c, &mut scene, &mut history, &mut rename_state)
+        });
+        let hide_pos = find_label_center(&out2.shapes, "Hide").expect("Hide button");
+        click_at(&ctx, hide_pos, |c| {
+            render_outliner(c, &mut scene, &mut history, &mut rename_state)
+        });
+        assert!(!scene.nodes[&main_id].visible);
+        assert!(!scene.nodes[&child_id].visible);
+
+        // Trigger bulk Delete (removes whole subtree atomically, undoable).
+        let out3 = ctx.run(base_input, |c| {
+            render_outliner(c, &mut scene, &mut history, &mut rename_state)
+        });
+        let del_pos = find_label_center(&out3.shapes, "Delete").expect("Delete button");
+        click_at(&ctx, del_pos, |c| {
+            render_outliner(c, &mut scene, &mut history, &mut rename_state)
+        });
+        assert!(scene.nodes.is_empty());
+        assert!(rename_state.checked_groups.is_empty());
+
+        history.undo(&mut scene).unwrap();
+        assert!(scene.nodes.contains_key(&main_id));
+        assert!(scene.nodes.contains_key(&child_id));
     }
 }

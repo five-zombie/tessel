@@ -1,6 +1,6 @@
 # Post-v5.9 TesselStudio Strict Group Import & Right-Sidebar Scene Organizer Plan
 
-**Status:** `PARTIAL` (`SO1: DONE` [commit `95478d8`]; `SO2–SO3: PENDING`)
+**Status:** `DONE` (`SO1: DONE` [commit `95478d8`]; `SO2–SO3: DONE`)
 
 ## Model Routing
 
@@ -40,8 +40,8 @@ required_model: neon
 | Fase | Ruang Lingkup Utama | Crates | `contract_change` | `complexity` | `risk` | `required_model` | `effort` | Status |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **SO1** | Invarian `MainGroup -> ChildGroup -> Object` di `TesselStudio` & refactor import `.tessel`/`.obj`/`.glb` (`prepare_module_import`, `project_import_module`) | 3 (`core`, `io`, `ai`) | `true` | `high` | `high` | **`neon`** | **`high`** | `DONE` |
-| **SO2** | Lebarkan & rapikan sidebar kanan, pembedaan tree `TesselStudio` vs `Tessel`, nama panjang `...` + hover tooltip, serta kontrol *hide* & *delete* | 1 (`app`) | `false` | `low` | `low` | **`hydrogen`** | **`medium`** | `PENDING` |
-| **SO3** | Checkbox `[ ]` per `Main Group` / `Child Group` (bulk *select*, *move*, *hide*, *delete*) & wiring jalur import GUI `TesselStudio` di `app.rs` | 1 (`app`) | `false` | `medium` | `low` | **`hydrogen`** | **`medium`** | `PENDING` |
+| **SO2** | Lebarkan & rapikan sidebar kanan, pembedaan tree `TesselStudio` vs `Tessel`, nama panjang `...` + hover tooltip, serta kontrol *hide* & *delete* | 1 (`app`) | `false` | `low` | `low` | **`hydrogen`** | **`medium`** | `DONE` |
+| **SO3** | Checkbox `[ ]` per `Main Group` / `Child Group` (bulk *select*, *move*, *hide*, *delete*) & wiring jalur import GUI `TesselStudio` di `app.rs` | 1 (`app`) | `false` | `medium` | `low` | **`hydrogen`** | **`medium`** | `DONE` |
 
 ---
 
@@ -61,20 +61,27 @@ required_model: neon
   - `tessel-io`: `ModuleImportOptions::child_group_name_override`, `PreparedModuleImport` & `ModuleImportReport` (`main_group_path`, `created_main_group`, `main_group_node_id`), `wrap_nodes_in_child_group_for_studio` (pembungkusan `ChildGroup` tanpa syarat untuk `.tessel` ungrouped/grouped, `.glb`, `.obj`), Opsi 1 (MainGroup + ChildGroup baru) & Opsi 2 (ChildGroup baru di bawah top-level MainGroup yang ada, menolak Child-of-Child), `Auto` melakukan resolusi ke atas via `studio_main_group()`, standalone `.tessel` tetap bebas, serta uji `so1_strict_studio_import_wraps_grouped_tessel_glb_obj_into_main_child_object_and_roundtrips`.
   - `tessel-ai`: Skema & translator tool `project_import_module` (parameter `child_group_name`, field respons `main_group_path`/`created_main_group`/`main_group_node_id`, serta uji kontrak strict studio).
 
-### Fase SO2 — Right Sidebar Width, Tree Polish, Ellipsis `...` + Hover Tooltip, Hide & Delete (`PENDING`)
+### Fase SO2 — Right Sidebar Width, Tree Polish, Ellipsis `...` + Hover Tooltip, Hide & Delete (`DONE`)
 1. **`crates/tessel-app/src/ui/inspector.rs`**:
    - Perlebar default/min width sidebar kanan sedikit agar hierarki, checkbox, nama panjang, dan tombol aksi tampil lega.
    - Tampilkan nama scene/grup/node dengan pemotongan **`...`** (*ellipsis*) bila melebihi lebar baris, lengkap dengan **tooltip nama penuh saat di-hover**.
    - Rapikan tombol **Hide/Show** (visibility) dan **Delete** di sisi kanan baris agar sejajar dan tidak bergeser saat nama panjang.
    - Tampilkan struktur organizer secara jelas: `Main Group -> Child Group -> Object` di `TesselStudio` vs `Group -> Item` / *ungrouped* di `Tessel`.
+- **Implementasi Terverifikasi**:
+  - `crates/tessel-app/src/ui/inspector.rs`: sidebar kanan diperlebar (`default_width(304.0)`, `width_range(268.0..=480.0)`), header outliner membedakan `TesselStudio` vs `Tessel` dengan badge `[Main Group]` / `[Child Group]`, label node memakai `TextWrapMode::Truncate` elipsis `...` + tooltip hover nama penuh/path grup, serta kontrol rata kanan untuk *visibility* (hide/show), *delete*, *rename*, dan *dup*.
+  - Uji: `so2_so3_outliner_distinguishes_studio_hierarchy_and_supports_checked_group_bulk_actions` (`tessel-app`), `cargo test --workspace` 641/641 passed.
 
-### Fase SO3 — Group Checkbox `[ ]` (Select, Move, Bulk Actions) & GUI Import Wiring (`PENDING`)
+### Fase SO3 — Group Checkbox `[ ]` (Select, Move, Bulk Actions) & GUI Import Wiring (`DONE`)
 1. **`crates/tessel-app/src/ui/inspector.rs`**:
    - Tambah **checkbox `[ ]`** di samping kontrol expand/collapse (`+`/`-`) untuk setiap `Main Group` dan `Child Group`.
    - Sediakan aksi berbasis grup tercentang (*Select group/children*, *Move / Translate* seluruh isi grup secara atomik via `Command::Transaction`, *Hide/Show*, *Delete*).
 2. **`crates/tessel-app/src/app.rs`**:
    - Arahkan tombol import `.tessel`, `.glb`, dan `.obj` saat mode `TesselStudio` aktif agar selalu melalui pipeline `ImportModuleGroup` (membuat `Main Group` baru atau `Child Group` di bawah `Main Group` terpilih, selalu membungkus object ke dalam `Child Group`).
    - *(Dari `audit-remaining.md` `au-011`, `au-012`)*: Dukung *drag-and-drop* berkas `.tessel`/`.glb`/`.obj` langsung ke viewport `TesselStudio` (lewat pipeline `ImportModuleGroup`) serta *drag-and-drop* batch berkas legacy `.tessel` ke dialog Converter.
+- **Implementasi Terverifikasi**:
+  - `crates/tessel-app/src/ui/inspector.rs`: checkbox `[ ]` per grup (`OutlinerRenameState::checked_groups`) dengan bar aksi massal `Checked Groups (N)` (`Select`, `Move Δ` via `Command::Transaction`, `Hide`/`Show`, dan `Delete` subtree secara atomik).
+  - `crates/tessel-app/src/app.rs` & `crates/tessel-app/src/ui/converter_dialog.rs`: wiring import GUI (`Cmd/Ctrl+I` dan `top_actions.import_mesh`) dirutekan lewat `import_studio_module` / `prepare_module_import` di `TesselStudio`, `resolve_studio_import_placement` memakai satu `Main Group` tercentang saat `selected_node` bernilai `None`, serta *drag-and-drop* (`handle_dropped_files`) mendukung impor direktori `.tessel`/`.glb`/`.obj` ke `TesselStudio` dan batch berkas legacy `.tessel` ke `ConverterDialogState`.
+  - Uji: `so2_so3_outliner_distinguishes_studio_hierarchy_and_supports_checked_group_bulk_actions` & `so3_resolve_studio_import_placement_and_drag_drop_work` (`tessel-app`), `cargo test --workspace` 641/641 passed.
 
 ---
 

@@ -198,7 +198,7 @@ pub fn show_converter_dialog(
                 .show(ui, |ui| {
                     if state.source_paths.is_empty() {
                         ui.label(
-                            RichText::new("No legacy .tessel files selected yet.")
+                            RichText::new("No legacy .tessel files selected yet. Drag & drop .tessel files here or click '+ Add .tessel Files...'.")
                                 .size(11.0)
                                 .color(tokens::ON_SURFACE_VARIANT),
                         );
