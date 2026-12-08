@@ -1,6 +1,6 @@
 # Post-v5.9 Audit Remaining Closure & Enhancements Plan
 
-**Status:** `PENDING` (`AR1–AR5: PENDING`)
+**Status:** `IN_PROGRESS` (`AR1: DONE`; `AR2–AR5: PENDING`)
 
 ## Model Routing
 
@@ -36,7 +36,7 @@ Dokumen ini mengangkat seluruh item belum tuntas (`rules <root>/audit.md: 0`, `r
 
 | Fase | Ruang Lingkup Utama | Crates | `contract_change` | `complexity` | `risk` | `required_model` | `effort` | Status |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **AR1** | Audit Formal (`au-001`–`au-003`, `au-005`–`au-028`: `rules audit.md` + `raw audit`) & `knl-view sources sync` | 0 (docs) | `false` | `low` | `low` | **`hydrogen`** | **`medium`** | `PENDING` |
+| **AR1** | Audit Formal (`au-001`–`au-003`, `au-005`–`au-028`: `rules audit.md` + `raw audit`) & `knl-view sources sync` | 0 (docs) | `false` | `low` | `low` | **`hydrogen`** | **`medium`** | `DONE` |
 | **AR2** | Security Hardening Converter v1/v2 (`au-003`), `tessel batch --format`, Interop `.glb` & Clean-Machine QA (`au-018`) | 2 (`io`, `app`) | `true` | `medium` | `high` | **`neon`** | **`medium`** | `PENDING` |
 | **AR3** | Rendering, Shader & GPU Pipeline Enhancements (`au-007`, `au-008`, `au-014`–`au-016`, `au-020`, `au-021`, `au-023`, `au-027`) | 2 (`render`, `core`) | `false` | `high` | `high` | **`neon`** | **`xhigh`** | `PENDING` |
 | **AR4** | Geometry, Baking & glTF I/O Enhancements (`au-021`, `au-022`, `au-024`–`au-028`) | 2 (`core`, `io`) | `true` | `high` | `medium` | **`neon`** | **`xhigh`** | `PENDING` |
@@ -46,9 +46,9 @@ Dokumen ini mengangkat seluruh item belum tuntas (`rules <root>/audit.md: 0`, `r
 
 ## 3. Rincian Eksekusi per Fase
 
-### Fase AR1 — Formal Audit Closure & `knl-view` Sync (`PENDING`)
-1. Jalankan audit formal (`rules <root>/audit.md` dan `raw audit & no knl-view`) untuk 27 entri aktif `au-001`–`au-003` & `au-005`–`au-028` di [`.knowledges/audit-remaining.md`](../audit-remaining.md), lalu perbarui flag `0` → `1` dan ringkas temuan di `notes`.
-2. Pastikan daemon AnchorDB lokal aktif dan jalankan `knl-view sources sync` untuk menutup catatan tertunda pada `au-009`, `au-010`, `au-022`–`au-028`.
+### Fase AR1 — Formal Audit Closure & `knl-view` Sync (`DONE`)
+1. Audit formal (`rules <root>/audit.md` dan `raw audit & no knl-view`) telah dijalankan untuk seluruh 27 entri aktif `au-001`–`au-003` & `au-005`–`au-028` di [`.knowledges/audit-remaining.md`](../audit-remaining.md), seluruh flag diperbarui `0` → `1`, dan temuan diringkas di `notes` (0 `unwrap()`/`expect()` di kode produksi 5 crate, `tessel-core` headless `glam`/`serde`/`thiserror`, determinisme glTF & `DeltaJournal`, guard `ViewRendererReadOnly` & `-32001` `TIMEOUT`, budget arena `<= 32 ref/frame`, `OutlinerRowCache`; catatan `PARTIAL` pada `au-003` converter v1/v2 diteruskan ke `AR2`, serta catatan minor `scene_batch(dry_run: true)` di `au-013` & `active_decals` di `draft_mode` di `au-020`).
+2. Daemon AnchorDB lokal aktif dan `knl-view sources sync` selesai sinkron (`75049 files, 4146 symbols, 10697 edges`), menutup catatan tertunda pada `au-009`, `au-010`, `au-022`–`au-028`.
 
 ### Fase AR2 — Legacy Converter Security Hardening & Batch/Interop QA (`PENDING`)
 1. **Security & Adversarial Edge-Cases (`au-003`, `tessel-io`)**:
