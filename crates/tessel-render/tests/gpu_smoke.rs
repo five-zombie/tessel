@@ -2944,6 +2944,19 @@ fn smoke_mf4c_unified_culling_zone_portal_view_range_and_wall_occluder_vs_transp
     let c_wall = PaletteIndex::new(2).unwrap();
     let c_prop = PaletteIndex::new(4).unwrap();
 
+    let main_gp = tessel_core::GroupPath::studio_group("level_block").unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::CreateStudioGroup {
+                group_path: main_gp.clone(),
+                name: "level_block".into(),
+                type_file: tessel_core::GroupTypeFile::LowPoly,
+                transform: Transform::default(),
+            },
+        )
+        .unwrap();
+
     let add_box_group = |sc: &mut SceneState,
                          hist: &mut tessel_core::HistoryStack,
                          name: &str,
@@ -2954,13 +2967,28 @@ fn smoke_mf4c_unified_culling_zone_portal_view_range_and_wall_occluder_vs_transp
                          zone: &str,
                          macro_landmark: bool|
      -> tessel_core::GroupPath {
+        let gp = main_gp.join(name).unwrap();
         hist.execute(
             sc,
-            tessel_core::Command::CreatePrimitiveMesh {
+            tessel_core::Command::CreateStudioGroup {
+                group_path: gp.clone(),
                 name: name.into(),
-                kind: tessel_core::PrimitiveKind::Cube,
-                size: 1.0,
-                material: color,
+                type_file: tessel_core::GroupTypeFile::LowPoly,
+                transform: Transform::default(),
+            },
+        )
+        .unwrap();
+        hist.execute(
+            sc,
+            tessel_core::Command::CreateInStudioChildGroup {
+                child_group_path: gp.clone(),
+                parent_node: None,
+                command: Box::new(tessel_core::Command::CreatePrimitiveMesh {
+                    name: name.into(),
+                    kind: tessel_core::PrimitiveKind::Cube,
+                    size: 1.0,
+                    material: color,
+                }),
             },
         )
         .unwrap();
@@ -2977,10 +3005,7 @@ fn smoke_mf4c_unified_culling_zone_portal_view_range_and_wall_occluder_vs_transp
             },
         )
         .unwrap();
-        let gp = tessel_core::GroupPath::studio_group(name).unwrap();
-        let mut entry =
-            tessel_core::RenderRefEntry::new(gp.clone(), tessel_core::GroupTypeFile::LowPoly);
-        entry.member_node_ids.insert(nid);
+        let mut entry = sc.render_refs[&gp].clone();
         entry.occluder_role = role;
         entry.zone_id = zone.to_string();
         entry.macro_landmark = macro_landmark;
@@ -3106,8 +3131,8 @@ fn smoke_mf4c_unified_culling_zone_portal_view_range_and_wall_occluder_vs_transp
         "solid Occluder wall must cull hidden_prop behind it"
     );
     assert_eq!(
-        stats_a.visible_groups, 3,
-        "room_a_shell + divider_wall + distant_landmark visible"
+        stats_a.visible_groups, 4,
+        "level_block anchor + room_a_shell + divider_wall + distant_landmark visible"
     );
     let draws_closed = viewport.last_draw_call_count();
     assert_eq!(draws_closed, 3);
@@ -3139,7 +3164,7 @@ fn smoke_mf4c_unified_culling_zone_portal_view_range_and_wall_occluder_vs_transp
         stats_b.culled_by_view_range, 1,
         "far non-landmark still view-range culled"
     );
-    assert_eq!(stats_b.visible_groups, 5);
+    assert_eq!(stats_b.visible_groups, 6);
     assert_eq!(viewport.last_draw_call_count(), 5);
 
     // Pass C: Switch to PBR mode (`structural_clay_only = false`, `fog_enabled = true`) to verify
@@ -3184,18 +3209,58 @@ fn smoke_mf4c_near_mid_shadow_frustum_32_ref_rebuild_budget_and_config_isolation
     scene.environment.show_ground_shadow = false;
     let c1 = PaletteIndex::new(3).unwrap();
 
-    // Create 44 distinct modular low-poly groups spanning 220m (x = 0..215m) plus 4 multi-chunk
-    // modular voxel groups (total = 48 distinct modular refs > 32 ref/frame budget).
+    // Create 44 distinct modular low-poly ChildGroups spanning 220m (x = 0..215m) plus 4 multi-chunk
+    // modular voxel ChildGroups under MainGroups (total = 48 distinct geometry refs > 32 ref/frame budget).
+    let poly_main = tessel_core::GroupPath::studio_group("city_poly").unwrap();
+    let vox_main = tessel_core::GroupPath::studio_group("city_vox").unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::CreateStudioGroup {
+                group_path: poly_main.clone(),
+                name: "city_poly".into(),
+                type_file: tessel_core::GroupTypeFile::LowPoly,
+                transform: Transform::default(),
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::CreateStudioGroup {
+                group_path: vox_main.clone(),
+                name: "city_vox".into(),
+                type_file: tessel_core::GroupTypeFile::Voxel,
+                transform: Transform::default(),
+            },
+        )
+        .unwrap();
     for i in 0..44usize {
         let name = format!("mod_poly_{i:02}");
+        let gp = poly_main.join(&name).unwrap();
         history
             .execute(
                 &mut scene,
-                tessel_core::Command::CreatePrimitiveMesh {
+                tessel_core::Command::CreateStudioGroup {
+                    group_path: gp.clone(),
                     name: name.clone(),
-                    kind: tessel_core::PrimitiveKind::Cube,
-                    size: 1.0,
-                    material: c1,
+                    type_file: tessel_core::GroupTypeFile::LowPoly,
+                    transform: Transform::default(),
+                },
+            )
+            .unwrap();
+        history
+            .execute(
+                &mut scene,
+                tessel_core::Command::CreateInStudioChildGroup {
+                    child_group_path: gp,
+                    parent_node: None,
+                    command: Box::new(tessel_core::Command::CreatePrimitiveMesh {
+                        name: name.clone(),
+                        kind: tessel_core::PrimitiveKind::Cube,
+                        size: 1.0,
+                        material: c1,
+                    }),
                 },
             )
             .unwrap();
@@ -3212,20 +3277,31 @@ fn smoke_mf4c_near_mid_shadow_frustum_32_ref_rebuild_budget_and_config_isolation
                 },
             )
             .unwrap();
-        let gp = tessel_core::GroupPath::studio_group(&name).unwrap();
-        let mut entry =
-            tessel_core::RenderRefEntry::new(gp.clone(), tessel_core::GroupTypeFile::LowPoly);
-        entry.member_node_ids.insert(nid);
-        history
-            .execute(&mut scene, tessel_core::Command::UpsertRenderRef(entry))
-            .unwrap();
     }
     for i in 0..4usize {
         let name = format!("mod_vox_{i:02}");
+        let gp = vox_main.join(&name).unwrap();
         history
             .execute(
                 &mut scene,
-                tessel_core::Command::CreateVoxelVolume { name: name.clone() },
+                tessel_core::Command::CreateStudioGroup {
+                    group_path: gp.clone(),
+                    name: name.clone(),
+                    type_file: tessel_core::GroupTypeFile::Voxel,
+                    transform: Transform::default(),
+                },
+            )
+            .unwrap();
+        history
+            .execute(
+                &mut scene,
+                tessel_core::Command::CreateInStudioChildGroup {
+                    child_group_path: gp,
+                    parent_node: None,
+                    command: Box::new(tessel_core::Command::CreateVoxelVolume {
+                        name: name.clone(),
+                    }),
+                },
             )
             .unwrap();
         let nid = scene.selected_node.unwrap();
@@ -3246,13 +3322,6 @@ fn smoke_mf4c_near_mid_shadow_frustum_32_ref_rebuild_budget_and_config_isolation
                     ],
                 },
             )
-            .unwrap();
-        let gp = tessel_core::GroupPath::studio_group(&name).unwrap();
-        let mut entry =
-            tessel_core::RenderRefEntry::new(gp.clone(), tessel_core::GroupTypeFile::Voxel);
-        entry.member_node_ids.insert(nid);
-        history
-            .execute(&mut scene, tessel_core::Command::UpsertRenderRef(entry))
             .unwrap();
     }
 

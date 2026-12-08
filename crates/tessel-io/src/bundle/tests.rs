@@ -1,8 +1,8 @@
-use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Cursor, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use tessel_core::Transform;
 
 use glam::Vec3;
 use tessel_core::{
@@ -268,50 +268,87 @@ fn mf2a_asset_bundle_rejects_child_group_mixed_medium_and_tampered_type_file() {
 fn build_multi_group_studio_scene() -> (SceneState, GroupPath, GroupPath, GroupPath, GroupPath) {
     let mut scene = SceneState::new();
     scene.studio_render_config = StudioRenderConfig::studio_default();
+    scene.studio_workspace = true;
 
     let gp_showroom = GroupPath::studio_group("zona_f_showroom").unwrap();
+    let gp_showroom_arch = gp_showroom.join("architecture").unwrap();
     let gp_coupe = gp_showroom.join("sports_coupe").unwrap();
-    let gp_sign = GroupPath::studio_group("papan_menu_digital").unwrap();
-    let gp_voxel = GroupPath::studio_group("voxel_props").unwrap();
+    let gp_sign_main = GroupPath::studio_group("papan_menu_digital").unwrap();
+    let gp_sign = gp_sign_main.join("screens").unwrap();
+    let gp_voxel_main = GroupPath::studio_group("voxel_props").unwrap();
+    let gp_voxel = gp_voxel_main.join("benches").unwrap();
 
-    // Group 1: low-poly showroom (also test filename collision with child-group name "sports_coupe").
-    Command::CreatePrimitiveMesh {
-        name: "Lantai dan Dinding".into(),
-        kind: PrimitiveKind::Cube,
-        size: 8.0,
-        material: PaletteIndex::new(2).unwrap(),
+    // Main Group 1: low-poly showroom + Child Group `architecture`
+    Command::CreateStudioGroup {
+        group_path: gp_showroom.clone(),
+        name: "zona_f_showroom".into(),
+        type_file: GroupTypeFile::LowPoly,
+        transform: Transform::default(),
     }
     .apply(&mut scene)
     .unwrap();
-    let floor_id = scene.selected_node.unwrap();
-
-    Command::CreatePrimitiveMesh {
-        name: "sports_coupe".into(), // Intentionally matches child-group folder name!
-        kind: PrimitiveKind::Cube,
-        size: 0.5,
-        material: PaletteIndex::new(4).unwrap(),
+    Command::CreateStudioGroup {
+        group_path: gp_showroom_arch.clone(),
+        name: "architecture".into(),
+        type_file: GroupTypeFile::LowPoly,
+        transform: Transform::default(),
     }
     .apply(&mut scene)
     .unwrap();
-    let plinth_id = scene.selected_node.unwrap();
+    Command::CreateInStudioChildGroup {
+        child_group_path: gp_showroom_arch.clone(),
+        parent_node: None,
+        command: Box::new(Command::CreatePrimitiveMesh {
+            name: "Lantai dan Dinding".into(),
+            kind: PrimitiveKind::Cube,
+            size: 8.0,
+            material: PaletteIndex::new(2).unwrap(),
+        }),
+    }
+    .apply(&mut scene)
+    .unwrap();
+    Command::CreateInStudioChildGroup {
+        child_group_path: gp_showroom_arch.clone(),
+        parent_node: None,
+        command: Box::new(Command::CreatePrimitiveMesh {
+            name: "sports_coupe".into(),
+            kind: PrimitiveKind::Cube,
+            size: 0.5,
+            material: PaletteIndex::new(4).unwrap(),
+        }),
+    }
+    .apply(&mut scene)
+    .unwrap();
+    {
+        let ref_showroom = scene.render_refs.get_mut(&gp_showroom_arch).unwrap();
+        ref_showroom.zone_id = "floor_1_showroom".into();
+        ref_showroom.connected_zones.insert("atrium".into());
+        ref_showroom.occluder_role = OccluderRole::Occluder;
+        ref_showroom.collision_profile = CollisionProfile::StaticTrimesh;
+        ref_showroom.batching_mode = BatchingMode::StaticBatch;
+        ref_showroom.macro_landmark = true;
+        ref_showroom.set_world_aabb(Vec3::new(-4.0, 0.0, -4.0), Vec3::new(4.0, 4.0, 4.0));
+    }
 
-    let mut ref_showroom = RenderRefEntry::new(gp_showroom.clone(), GroupTypeFile::LowPoly);
-    ref_showroom.zone_id = "floor_1_showroom".into();
-    ref_showroom.connected_zones.insert("atrium".into());
-    ref_showroom.occluder_role = OccluderRole::Occluder;
-    ref_showroom.collision_profile = CollisionProfile::StaticTrimesh;
-    ref_showroom.batching_mode = BatchingMode::StaticBatch;
-    ref_showroom.macro_landmark = true;
-    ref_showroom.set_world_aabb(Vec3::new(-4.0, 0.0, -4.0), Vec3::new(4.0, 4.0, 4.0));
-    ref_showroom.member_node_ids = BTreeSet::from([floor_id, plinth_id]);
-    scene.render_refs.insert(gp_showroom.clone(), ref_showroom);
-
-    // Child-group 1a: mid-poly sports_coupe with rig + animations.
-    Command::CreatePrimitiveMesh {
-        name: "Body dan Roda".into(),
-        kind: PrimitiveKind::Sphere,
-        size: 2.0,
-        material: PaletteIndex::new(5).unwrap(),
+    // Child-group 1b: mid-poly sports_coupe with rig + animations.
+    Command::CreateStudioGroup {
+        group_path: gp_coupe.clone(),
+        name: "sports_coupe".into(),
+        type_file: GroupTypeFile::MidPoly,
+        transform: Transform::default(),
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let coupe_root_id = scene.selected_node.unwrap();
+    Command::CreateInStudioChildGroup {
+        child_group_path: gp_coupe.clone(),
+        parent_node: None,
+        command: Box::new(Command::CreatePrimitiveMesh {
+            name: "Body dan Roda".into(),
+            kind: PrimitiveKind::Sphere,
+            size: 2.0,
+            material: PaletteIndex::new(5).unwrap(),
+        }),
     }
     .apply(&mut scene)
     .unwrap();
@@ -327,36 +364,79 @@ fn build_multi_group_studio_scene() -> (SceneState, GroupPath, GroupPath, GroupP
         .nodes
         .iter()
         .find_map(|(&id, n)| (n.kind == tessel_core::NodeKind::RigRoot).then_some(id));
-
-    let mut ref_coupe = RenderRefEntry::new(gp_coupe.clone(), GroupTypeFile::MidPoly);
-    ref_coupe.zone_id = "floor_1_showroom".into();
-    ref_coupe.occluder_role = OccluderRole::Occludee;
-    ref_coupe.collision_profile = CollisionProfile::ConvexOrBox;
-    ref_coupe.batching_mode = BatchingMode::Instanced;
-    ref_coupe.view_range_override = Some([12.0, 35.0, 80.0]);
-    ref_coupe.member_node_ids.insert(coupe_id);
     if let Some(rr) = rig_root_id {
-        ref_coupe.member_node_ids.insert(rr);
+        if let Some(n) = scene.nodes.get_mut(&rr) {
+            n.parent = Some(coupe_root_id);
+        }
+        scene
+            .render_refs
+            .get_mut(&gp_coupe)
+            .unwrap()
+            .member_node_ids
+            .insert(rr);
     }
-    scene.render_refs.insert(gp_coupe.clone(), ref_coupe);
+    {
+        let ref_coupe = scene.render_refs.get_mut(&gp_coupe).unwrap();
+        ref_coupe.zone_id = "floor_1_showroom".into();
+        ref_coupe.occluder_role = OccluderRole::Occludee;
+        ref_coupe.collision_profile = CollisionProfile::ConvexOrBox;
+        ref_coupe.batching_mode = BatchingMode::Instanced;
+        ref_coupe.view_range_override = Some([12.0, 35.0, 80.0]);
+    }
 
-    // Group 2: pixel papan_menu_digital.
-    Command::CreatePixelCanvas {
-        name: "Layar Promo".into(),
-        width: 16,
-        height: 16,
+    // Group 2: pixel papan_menu_digital -> screens.
+    Command::CreateStudioGroup {
+        group_path: gp_sign_main,
+        name: "papan_menu_digital".into(),
+        type_file: GroupTypeFile::Pixel,
+        transform: Transform::default(),
     }
     .apply(&mut scene)
     .unwrap();
-    let sign_id = scene.active_pixel_node().unwrap();
-    let mut ref_sign = RenderRefEntry::new(gp_sign.clone(), GroupTypeFile::Pixel);
-    ref_sign.zone_id = "floor_1_showroom".into();
-    ref_sign.member_node_ids.insert(sign_id);
-    scene.render_refs.insert(gp_sign.clone(), ref_sign);
+    Command::CreateStudioGroup {
+        group_path: gp_sign.clone(),
+        name: "screens".into(),
+        type_file: GroupTypeFile::Pixel,
+        transform: Transform::default(),
+    }
+    .apply(&mut scene)
+    .unwrap();
+    Command::CreateInStudioChildGroup {
+        child_group_path: gp_sign.clone(),
+        parent_node: None,
+        command: Box::new(Command::CreatePixelCanvas {
+            name: "Layar Promo".into(),
+            width: 16,
+            height: 16,
+        }),
+    }
+    .apply(&mut scene)
+    .unwrap();
+    scene.render_refs.get_mut(&gp_sign).unwrap().zone_id = "floor_1_showroom".into();
 
-    // Group 3: voxel props.
-    Command::CreateVoxelVolume {
-        name: "Kiosk Bench".into(),
+    // Group 3: voxel props -> benches.
+    Command::CreateStudioGroup {
+        group_path: gp_voxel_main,
+        name: "voxel_props".into(),
+        type_file: GroupTypeFile::Voxel,
+        transform: Transform::default(),
+    }
+    .apply(&mut scene)
+    .unwrap();
+    Command::CreateStudioGroup {
+        group_path: gp_voxel.clone(),
+        name: "benches".into(),
+        type_file: GroupTypeFile::Voxel,
+        transform: Transform::default(),
+    }
+    .apply(&mut scene)
+    .unwrap();
+    Command::CreateInStudioChildGroup {
+        child_group_path: gp_voxel.clone(),
+        parent_node: None,
+        command: Box::new(Command::CreateVoxelVolume {
+            name: "Kiosk Bench".into(),
+        }),
     }
     .apply(&mut scene)
     .unwrap();
@@ -370,10 +450,7 @@ fn build_multi_group_studio_scene() -> (SceneState, GroupPath, GroupPath, GroupP
     }
     .apply(&mut scene)
     .unwrap();
-    let mut ref_voxel = RenderRefEntry::new(gp_voxel.clone(), GroupTypeFile::Voxel);
-    ref_voxel.zone_id = "atrium".into();
-    ref_voxel.member_node_ids.insert(voxel_id);
-    scene.render_refs.insert(gp_voxel.clone(), ref_voxel);
+    scene.render_refs.get_mut(&gp_voxel).unwrap().zone_id = "atrium".into();
 
     (scene, gp_showroom, gp_coupe, gp_sign, gp_voxel)
 }
@@ -389,7 +466,7 @@ fn mf2a_studio_bundle_roundtrip_cross_medium_child_groups_and_dirty_incremental_
             .unwrap();
     assert_eq!(rep1.kind, BundleKind::Studio);
     assert_eq!(rep1.commit_seq, 1);
-    assert_eq!(rep1.written_groups, 4);
+    assert_eq!(rep1.written_groups, 7);
     assert_eq!(rep1.skipped_groups, 0);
     assert_eq!(rep1.written_items, scene.nodes.len());
     assert!(scene.render_refs.values().all(|r| !r.dirty));
@@ -460,7 +537,7 @@ fn mf2a_studio_bundle_roundtrip_cross_medium_child_groups_and_dirty_incremental_
     assert_eq!(rep2.written_items, 0);
     assert_eq!(rep2.skipped_items, scene.nodes.len());
     assert_eq!(rep2.written_animations, 0);
-    assert_eq!(rep2.skipped_groups, 4);
+    assert_eq!(rep2.skipped_groups, 7);
 
     // 4. Mutate ONLY `voxel_props`, mark ONLY `voxel_props` dirty, save with O(1) incremental_dirty_only().
     let vx_id = scene.active_voxel_node().unwrap();
@@ -483,7 +560,7 @@ fn mf2a_studio_bundle_roundtrip_cross_medium_child_groups_and_dirty_incremental_
     .unwrap();
     assert_eq!(rep3.commit_seq, 3);
     assert_eq!(rep3.written_groups, 1);
-    assert_eq!(rep3.skipped_groups, 3);
+    assert_eq!(rep3.skipped_groups, 6);
     assert_eq!(rep3.written_items, 1);
     assert_eq!(rep3.skipped_items, scene.nodes.len() - 1);
 
@@ -500,9 +577,15 @@ fn mf2a_studio_bundle_roundtrip_cross_medium_child_groups_and_dirty_incremental_
     assert!(loaded_after_edit.scene.render_refs.contains_key(&gp_coupe));
     assert!(loaded_after_edit.scene.render_refs.contains_key(&gp_sign));
 
-    // 5. Remove `voxel_props` group & node -> post-commit GC removes stale files & directory.
+    // 5. Remove `voxel_props` group subtree & node -> post-commit GC removes stale files & directory.
+    let gp_voxel_main = gp_voxel.parent().unwrap();
+    let voxel_child_root = scene.render_refs[&gp_voxel].root_node_id.unwrap();
+    let voxel_main_root = scene.render_refs[&gp_voxel_main].root_node_id.unwrap();
     scene.render_refs.remove(&gp_voxel);
+    scene.render_refs.remove(&gp_voxel_main);
     scene.nodes.remove(&vx_id);
+    scene.nodes.remove(&voxel_child_root);
+    scene.nodes.remove(&voxel_main_root);
     scene.voxel_volumes.remove(&vx_id);
     let rep4 = save_studio_bundle(&studio_dir, &scene, &SaveBundleOptions::default()).unwrap();
     assert_eq!(rep4.commit_seq, 4);
@@ -571,26 +654,44 @@ fn mf2a_primary_loader_rejects_legacy_v1_and_v2_zip_archives() {
 
 #[test]
 fn mf2a_parallel_decode_many_groups_is_deterministic_and_zstd_bomb_fails_closed() {
-    // 1. Parallel decode across 8 groups x 6 items = 48 items.
+    // 1. Parallel decode across 8 MainGroups x ChildGroup x 6 items = 64 nodes (48 meshes + 16 group anchors).
     let mut scene = SceneState::new();
     scene.studio_render_config = StudioRenderConfig::studio_default();
+    scene.studio_workspace = true;
     for g in 0..8 {
-        let gp = GroupPath::studio_group(&format!("zone_{g}")).unwrap();
-        let mut entry = RenderRefEntry::new(gp.clone(), GroupTypeFile::LowPoly);
-        entry.zone_id = format!("z{g}");
+        let main_gp = GroupPath::studio_group(&format!("zone_{g}")).unwrap();
+        let child_gp = main_gp.join("props").unwrap();
+        Command::CreateStudioGroup {
+            group_path: main_gp,
+            name: format!("zone_{g}"),
+            type_file: GroupTypeFile::LowPoly,
+            transform: Transform::default(),
+        }
+        .apply(&mut scene)
+        .unwrap();
+        Command::CreateStudioGroup {
+            group_path: child_gp.clone(),
+            name: "props".into(),
+            type_file: GroupTypeFile::LowPoly,
+            transform: Transform::default(),
+        }
+        .apply(&mut scene)
+        .unwrap();
+        scene.render_refs.get_mut(&child_gp).unwrap().zone_id = format!("z{g}");
         for i in 0..6 {
-            Command::CreatePrimitiveMesh {
-                name: format!("Prop_{g}_{i}"),
-                kind: PrimitiveKind::Cube,
-                size: 0.5 + (i as f32) * 0.1,
-                material: PaletteIndex::new(((g + i) % 12 + 1) as u8).unwrap(),
+            Command::CreateInStudioChildGroup {
+                child_group_path: child_gp.clone(),
+                parent_node: None,
+                command: Box::new(Command::CreatePrimitiveMesh {
+                    name: format!("Prop_{g}_{i}"),
+                    kind: PrimitiveKind::Cube,
+                    size: 0.5 + (i as f32) * 0.1,
+                    material: PaletteIndex::new(((g + i) % 12 + 1) as u8).unwrap(),
+                }),
             }
             .apply(&mut scene)
             .unwrap();
-            let nid = scene.selected_node.unwrap();
-            entry.member_node_ids.insert(nid);
         }
-        scene.render_refs.insert(gp, entry);
     }
 
     let bundle_dir = unique_test_dir("parallel_48.tesselstudio");
@@ -604,7 +705,8 @@ fn mf2a_parallel_decode_many_groups_is_deterministic_and_zstd_bomb_fails_closed(
 
     let first = load_modular_bundle(&bundle_dir).unwrap();
     let second = load_modular_bundle(&bundle_dir).unwrap();
-    assert_eq!(first.scene.nodes.len(), 48);
+    assert_eq!(first.scene.lowpoly_meshes.len(), 48);
+    assert_eq!(first.scene.nodes.len(), 64);
     assert_eq!(first.scene, second.scene);
     assert_eq!(first.scene.lowpoly_meshes, scene.lowpoly_meshes);
 
@@ -749,17 +851,22 @@ fn mf2b_convert_mixed_medium_legacy_splits_into_studio_group_scenes() {
 
     let loaded = load_modular_bundle(&report.output_path).unwrap();
     assert_eq!(loaded.kind, BundleKind::Studio);
-    assert_eq!(loaded.scene.nodes.len(), 3);
+    assert!(tessel_core::validate_studio_hierarchy(&loaded.scene).is_ok());
+    // 3 objects + 3 MainGroup anchors + 3 ChildGroup anchors = 9 nodes.
+    assert_eq!(loaded.scene.nodes.len(), 9);
     assert_eq!(
-        loaded.scene.render_refs[&GroupPath::new("group-scenes/pixel_assets").unwrap()].type_file,
+        loaded.scene.render_refs[&GroupPath::new("group-scenes/pixel_assets/pixel_items").unwrap()]
+            .type_file,
         GroupTypeFile::Pixel
     );
     assert_eq!(
-        loaded.scene.render_refs[&GroupPath::new("group-scenes/voxel_assets").unwrap()].type_file,
+        loaded.scene.render_refs[&GroupPath::new("group-scenes/voxel_assets/voxel_items").unwrap()]
+            .type_file,
         GroupTypeFile::Voxel
     );
     assert_eq!(
-        loaded.scene.render_refs[&GroupPath::new("group-scenes/poly_assets").unwrap()].type_file,
+        loaded.scene.render_refs[&GroupPath::new("group-scenes/poly_assets/poly_items").unwrap()]
+            .type_file,
         GroupTypeFile::LowPoly
     );
 
@@ -870,16 +977,19 @@ fn mf3_contextual_tessel_import_remaps_ids_and_palette_supports_child_group_and_
     let mut studio = SceneState::new();
     let mut history = HistoryStack::new();
     let orig_studio_slot4 = studio.palette.get(custom_red_idx).unwrap().clone();
+    let showroom_gp = GroupPath::studio_group("zona_f_showroom").unwrap();
+    let showroom_floor_gp = showroom_gp.join("floor_shell").unwrap();
     history
         .execute(
             &mut studio,
-            Command::CreateGroupNode {
+            Command::CreateStudioGroup {
+                group_path: showroom_gp.clone(),
                 name: "ShowroomRoot".into(),
+                type_file: GroupTypeFile::LowPoly,
                 transform: Transform {
                     translation: Vec3::new(10.0, 0.0, 0.0),
                     ..Transform::default()
                 },
-                parent: None,
             },
         )
         .unwrap();
@@ -887,32 +997,34 @@ fn mf3_contextual_tessel_import_remaps_ids_and_palette_supports_child_group_and_
     history
         .execute(
             &mut studio,
-            Command::CreatePrimitiveMesh {
-                name: "ShowroomFloor".into(),
-                kind: PrimitiveKind::Cube,
-                size: 8.0,
-                material: custom_red_idx,
+            Command::CreateStudioGroup {
+                group_path: showroom_floor_gp.clone(),
+                name: "FloorShell".into(),
+                type_file: GroupTypeFile::LowPoly,
+                transform: Transform::default(),
             },
         )
         .unwrap();
-    let floor_id = studio.selected_node.unwrap();
     history
         .execute(
             &mut studio,
-            Command::SetNodeParent {
-                node_id: floor_id,
-                parent: Some(showroom_root),
+            Command::CreateInStudioChildGroup {
+                child_group_path: showroom_floor_gp.clone(),
+                parent_node: None,
+                command: Box::new(Command::CreatePrimitiveMesh {
+                    name: "ShowroomFloor".into(),
+                    kind: PrimitiveKind::Cube,
+                    size: 8.0,
+                    material: custom_red_idx,
+                }),
             },
         )
         .unwrap();
-    let showroom_gp = GroupPath::studio_group("zona_f_showroom").unwrap();
-    let mut showroom_ref = RenderRefEntry::new(showroom_gp.clone(), GroupTypeFile::LowPoly);
-    showroom_ref.root_node_id = Some(showroom_root);
-    showroom_ref.member_node_ids = BTreeSet::from([showroom_root, floor_id]);
-    showroom_ref.occluder_role = OccluderRole::Occluder;
-    showroom_ref.collision_profile = CollisionProfile::StaticTrimesh;
+    let mut floor_ref = studio.render_refs[&showroom_floor_gp].clone();
+    floor_ref.occluder_role = OccluderRole::Occluder;
+    floor_ref.collision_profile = CollisionProfile::StaticTrimesh;
     history
-        .execute(&mut studio, Command::UpsertRenderRef(showroom_ref))
+        .execute(&mut studio, Command::UpsertRenderRef(floor_ref))
         .unwrap();
 
     // 3. Auto placement WITH NO selected node -> Opsi 1: creates new Main Group
@@ -1020,7 +1132,7 @@ fn mf3_contextual_tessel_import_remaps_ids_and_palette_supports_child_group_and_
     let studio_dir = work_dir.join("mall_showroom.tesselstudio");
     save_studio_bundle(&studio_dir, &studio, &SaveBundleOptions::default()).unwrap();
     let reloaded = load_studio_bundle(&studio_dir).unwrap();
-    assert_eq!(reloaded.scene.render_refs.len(), 2);
+    assert_eq!(reloaded.scene.render_refs.len(), 3);
     assert_eq!(
         reloaded.scene.render_refs[&child_report.group_path].type_file,
         GroupTypeFile::MidPoly
@@ -1390,81 +1502,104 @@ fn mf3_b7_deduplication_png_cache_khr_quantization_and_modular_godot4_export() {
     let mut studio = SceneState::new();
     studio.studio_render_config = StudioRenderConfig::studio_default();
 
-    // Group A: showroom (LowPoly, Occluder, StaticTrimesh)
-    Command::CreateGroupNode {
+    // Main Group A: showroom + Child Group `walls` (LowPoly, Occluder, StaticTrimesh)
+    let gp_show_main = GroupPath::studio_group("zona_f_showroom").unwrap();
+    let gp_show = gp_show_main.join("walls").unwrap();
+    Command::CreateStudioGroup {
+        group_path: gp_show_main.clone(),
         name: "Showroom".into(),
+        type_file: GroupTypeFile::LowPoly,
         transform: Transform {
             translation: Vec3::new(4.0, 0.0, -2.0),
             ..Transform::default()
         },
-        parent: None,
     }
     .apply(&mut studio)
     .unwrap();
-    let show_root = studio.selected_node.unwrap();
-    Command::CreatePrimitiveMesh {
-        name: "Walls".into(),
-        kind: PrimitiveKind::Cube,
-        size: 6.0,
-        material: PaletteIndex::new(2).unwrap(),
+    Command::CreateStudioGroup {
+        group_path: gp_show.clone(),
+        name: "WallsGroup".into(),
+        type_file: GroupTypeFile::LowPoly,
+        transform: Transform::default(),
     }
     .apply(&mut studio)
     .unwrap();
-    let walls_id = studio.selected_node.unwrap();
-    Command::SetNodeParent {
-        node_id: walls_id,
-        parent: Some(show_root),
+    Command::CreateInStudioChildGroup {
+        child_group_path: gp_show.clone(),
+        parent_node: None,
+        command: Box::new(Command::CreatePrimitiveMesh {
+            name: "Walls".into(),
+            kind: PrimitiveKind::Cube,
+            size: 6.0,
+            material: PaletteIndex::new(2).unwrap(),
+        }),
     }
     .apply(&mut studio)
     .unwrap();
-    let gp_show = GroupPath::studio_group("zona_f_showroom").unwrap();
-    let mut ref_show = RenderRefEntry::new(gp_show.clone(), GroupTypeFile::LowPoly);
-    ref_show.root_node_id = Some(show_root);
-    ref_show.member_node_ids = BTreeSet::from([show_root, walls_id]);
-    ref_show.zone_id = "zone_atrium".into();
-    ref_show.occluder_role = OccluderRole::Occluder;
-    ref_show.collision_profile = CollisionProfile::StaticTrimesh;
-    ref_show.macro_landmark = true;
-    studio.render_refs.insert(gp_show.clone(), ref_show);
+    {
+        let ref_show = studio.render_refs.get_mut(&gp_show).unwrap();
+        ref_show.zone_id = "zone_atrium".into();
+        ref_show.occluder_role = OccluderRole::Occluder;
+        ref_show.collision_profile = CollisionProfile::StaticTrimesh;
+        ref_show.macro_landmark = true;
+    }
 
     // Group B: child-group `sports_coupe` (MidPoly, ConvexOrBox, custom view range)
-    Command::CreateGroupNode {
+    let gp_car = gp_show_main.join("sports_coupe").unwrap();
+    Command::CreateStudioGroup {
+        group_path: gp_car.clone(),
         name: "SportsCoupe".into(),
+        type_file: GroupTypeFile::MidPoly,
         transform: Transform {
             translation: Vec3::new(1.5, 0.0, 0.5),
             ..Transform::default()
         },
-        parent: Some(show_root),
     }
     .apply(&mut studio)
     .unwrap();
-    let car_root = studio.selected_node.unwrap();
-    Command::CreatePrimitiveMesh {
-        name: "Chassis".into(),
-        kind: PrimitiveKind::Cube,
-        size: 1.0,
-        material: PaletteIndex::new(5).unwrap(),
+    Command::CreateInStudioChildGroup {
+        child_group_path: gp_car.clone(),
+        parent_node: None,
+        command: Box::new(Command::CreatePrimitiveMesh {
+            name: "Chassis".into(),
+            kind: PrimitiveKind::Cube,
+            size: 1.0,
+            material: PaletteIndex::new(5).unwrap(),
+        }),
     }
     .apply(&mut studio)
     .unwrap();
-    let chassis_id = studio.selected_node.unwrap();
-    Command::SetNodeParent {
-        node_id: chassis_id,
-        parent: Some(car_root),
+    {
+        let ref_car = studio.render_refs.get_mut(&gp_car).unwrap();
+        ref_car.collision_profile = CollisionProfile::ConvexOrBox;
+        ref_car.view_range_override = Some([10.0, 25.0, 60.0]);
     }
-    .apply(&mut studio)
-    .unwrap();
-    let gp_car = gp_show.join("sports_coupe").unwrap();
-    let mut ref_car = RenderRefEntry::new(gp_car.clone(), GroupTypeFile::MidPoly);
-    ref_car.root_node_id = Some(car_root);
-    ref_car.member_node_ids = BTreeSet::from([car_root, chassis_id]);
-    ref_car.collision_profile = CollisionProfile::ConvexOrBox;
-    ref_car.view_range_override = Some([10.0, 25.0, 60.0]);
-    studio.render_refs.insert(gp_car.clone(), ref_car);
 
     // Group C: Voxel pillar (Instanced -> MultiMeshInstance3D hint)
-    Command::CreateVoxelVolume {
-        name: "PillarVoxel".into(),
+    let gp_vox_main = GroupPath::studio_group("pillar_voxel").unwrap();
+    let gp_vox = gp_vox_main.join("pillars").unwrap();
+    Command::CreateStudioGroup {
+        group_path: gp_vox_main,
+        name: "pillar_voxel".into(),
+        type_file: GroupTypeFile::Voxel,
+        transform: Transform::default(),
+    }
+    .apply(&mut studio)
+    .unwrap();
+    Command::CreateStudioGroup {
+        group_path: gp_vox.clone(),
+        name: "pillars".into(),
+        type_file: GroupTypeFile::Voxel,
+        transform: Transform::default(),
+    }
+    .apply(&mut studio)
+    .unwrap();
+    Command::CreateInStudioChildGroup {
+        child_group_path: gp_vox.clone(),
+        parent_node: None,
+        command: Box::new(Command::CreateVoxelVolume {
+            name: "PillarVoxel".into(),
+        }),
     }
     .apply(&mut studio)
     .unwrap();
@@ -1478,25 +1613,38 @@ fn mf3_b7_deduplication_png_cache_khr_quantization_and_modular_godot4_export() {
     }
     .apply(&mut studio)
     .unwrap();
-    let gp_vox = GroupPath::studio_group("pillar_voxel").unwrap();
-    let mut ref_vox = RenderRefEntry::new(gp_vox.clone(), GroupTypeFile::Voxel);
-    ref_vox.member_node_ids = BTreeSet::from([vox_id]);
-    ref_vox.batching_mode = BatchingMode::Instanced;
-    studio.render_refs.insert(gp_vox.clone(), ref_vox);
+    studio.render_refs.get_mut(&gp_vox).unwrap().batching_mode = BatchingMode::Instanced;
 
     // Group D: Pixel 2D signage (skipped cleanly from 3D export)
-    Command::CreatePixelCanvas {
-        name: "MenuScreen".into(),
-        width: 16,
-        height: 16,
+    let gp_pix_main = GroupPath::studio_group("menu_sign").unwrap();
+    let gp_pix = gp_pix_main.join("screens").unwrap();
+    Command::CreateStudioGroup {
+        group_path: gp_pix_main.clone(),
+        name: "menu_sign".into(),
+        type_file: GroupTypeFile::Pixel,
+        transform: Transform::default(),
     }
     .apply(&mut studio)
     .unwrap();
-    let pix_id = studio.selected_node.unwrap();
-    let gp_pix = GroupPath::studio_group("menu_sign").unwrap();
-    let mut ref_pix = RenderRefEntry::new(gp_pix.clone(), GroupTypeFile::Pixel);
-    ref_pix.member_node_ids = BTreeSet::from([pix_id]);
-    studio.render_refs.insert(gp_pix.clone(), ref_pix);
+    Command::CreateStudioGroup {
+        group_path: gp_pix.clone(),
+        name: "screens".into(),
+        type_file: GroupTypeFile::Pixel,
+        transform: Transform::default(),
+    }
+    .apply(&mut studio)
+    .unwrap();
+    Command::CreateInStudioChildGroup {
+        child_group_path: gp_pix.clone(),
+        parent_node: None,
+        command: Box::new(Command::CreatePixelCanvas {
+            name: "MenuScreen".into(),
+            width: 16,
+            height: 16,
+        }),
+    }
+    .apply(&mut studio)
+    .unwrap();
 
     // Full modular `.glb` export + Godot 4 manifest!
     let glb_out_dir = work_dir.join("godot_export_glb");
@@ -1513,7 +1661,7 @@ fn mf3_b7_deduplication_png_cache_khr_quantization_and_modular_godot4_export() {
 
     assert_eq!(report.manifest.format, GODOT_MODULAR_MANIFEST_FORMAT);
     assert_eq!(report.manifest.groups.len(), 3);
-    assert_eq!(report.manifest.skipped_non_3d_groups, vec![gp_pix.clone()]);
+    assert!(report.manifest.skipped_non_3d_groups.contains(&gp_pix));
     assert!(
         report.png_cache_hits >= 2,
         "palette PNG must be reused across all 3 modular groups"
@@ -1553,7 +1701,7 @@ fn mf3_b7_deduplication_png_cache_khr_quantization_and_modular_godot4_export() {
         .iter()
         .find(|g| g.group_path == gp_car)
         .unwrap();
-    assert_eq!(car_entry.parent_group, Some(gp_show.clone()));
+    assert_eq!(car_entry.parent_group, Some(gp_show_main.clone()));
     assert_eq!(car_entry.godot_collision_hint, "convex_static_body");
     assert!((car_entry.visibility_range.end - 60.0).abs() < 1e-3);
     // Child group world translation is showroom(4,0,-2) + local(1.5,0,0.5) = (5.5, 0, -1.5).
@@ -2081,10 +2229,12 @@ fn ar2_converter_mixed_scene_topological_flattening_and_world_transform_preserva
     assert!(!legacy_path.exists());
 
     let loaded = load_modular_bundle(&rep.output_path).unwrap().scene;
-    let voxel_gp = GroupPath::new("group-scenes/voxel_assets").unwrap();
-    let poly_gp = GroupPath::new("group-scenes/poly_assets").unwrap();
+    assert!(tessel_core::validate_studio_hierarchy(&loaded).is_ok());
+    let voxel_gp = GroupPath::new("group-scenes/voxel_assets/voxel_items").unwrap();
+    let poly_gp = GroupPath::new("group-scenes/poly_assets/poly_items").unwrap();
+    let voxel_child_root = loaded.render_refs[&voxel_gp].root_node_id.unwrap();
 
-    // ParentGroup & ChildGroup must both belong to voxel_assets (bottom-up resolution).
+    // ParentGroup & ChildGroup must both belong to voxel_assets/voxel_items (bottom-up resolution).
     assert!(loaded.render_refs[&voxel_gp]
         .member_node_ids
         .contains(&parent_group_id));
@@ -2095,14 +2245,77 @@ fn ar2_converter_mixed_scene_topological_flattening_and_world_transform_preserva
         .member_node_ids
         .contains(&parent_group_id));
 
-    // VoxelCross detached from PolyB must preserve full ancestor chain (10, 5, 3).
+    // VoxelCross detached from PolyB is now parented under `voxel_items` Child Group anchor
+    // and preserves full ancestor world translation (10, 5, 3).
     let detached_voxel = &loaded.nodes[&voxel_cross_id];
-    assert_eq!(detached_voxel.parent, None);
+    assert_eq!(detached_voxel.parent, Some(voxel_child_root));
     assert!(
         (detached_voxel.transform.translation - Vec3::new(10.0, 5.0, 3.0)).length() < 1e-4,
         "expected world translation (10,5,3), got {:?}",
         detached_voxel.transform.translation
     );
+
+    let _ = fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn f4_save_and_load_studio_bundle_reject_flat_2_level_groups() {
+    let work_dir = unique_test_dir("f4_reject_flat_studio");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    // 1. save_studio_bundle rejects a manually constructed 2-level MainGroup -> Object scene.
+    let mut flat = SceneState::new();
+    Command::CreatePrimitiveMesh {
+        name: "LooseCube".into(),
+        kind: PrimitiveKind::Cube,
+        size: 1.0,
+        material: PaletteIndex::DEFAULT_ACTIVE,
+    }
+    .apply(&mut flat)
+    .unwrap();
+    let cube_id = flat.selected_node.unwrap();
+    let flat_gp = GroupPath::studio_group("flat_main").unwrap();
+    let mut flat_ref = RenderRefEntry::new(flat_gp.clone(), GroupTypeFile::LowPoly);
+    flat_ref.member_node_ids.insert(cube_id);
+    flat.render_refs.insert(flat_gp.clone(), flat_ref);
+
+    let save_err = save_studio_bundle(
+        &work_dir.join("flat.tesselstudio"),
+        &flat,
+        &SaveBundleOptions::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(save_err, IoError::InvalidBundleLayout(_)));
+
+    // 2. load_studio_bundle rejects a bundle on disk whose studio/ref has a tampered 2-level group.
+    let (valid_scene, gp_showroom, gp_coupe, _, _) = build_multi_group_studio_scene();
+    let tampered_dir = work_dir.join("tampered.tesselstudio");
+    save_studio_bundle(&tampered_dir, &valid_scene, &SaveBundleOptions::default()).unwrap();
+
+    // Tamper `studio/ref` so `gp_showroom` (MainGroup) claims a non-group object directly.
+    let ref_path = tampered_dir.join("studio/ref");
+    let raw_bytes = fs::read(&ref_path).unwrap();
+    let mut ref_file: crate::bundle::schema::StudioRefFile =
+        crate::bundle::codec::decode_msgpack_zstd(&raw_bytes, 16 * 1024 * 1024).unwrap();
+    let coupe_mesh_id = valid_scene.render_refs[&gp_coupe]
+        .member_node_ids
+        .iter()
+        .copied()
+        .find(|id| valid_scene.lowpoly_meshes.contains_key(id))
+        .unwrap();
+    ref_file
+        .groups
+        .get_mut(&gp_showroom)
+        .unwrap()
+        .render_ref
+        .member_node_ids
+        .insert(coupe_mesh_id);
+    let encoded = crate::bundle::codec::encode_msgpack_named(&ref_file).unwrap();
+    let compressed = crate::bundle::codec::compress_zstd(&encoded, 3).unwrap();
+    fs::write(&ref_path, compressed).unwrap();
+
+    let load_err = load_studio_bundle(&tampered_dir).unwrap_err();
+    assert!(matches!(load_err, IoError::InvalidBundleLayout(_)));
 
     let _ = fs::remove_dir_all(&work_dir);
 }

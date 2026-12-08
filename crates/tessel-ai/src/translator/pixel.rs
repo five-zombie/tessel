@@ -27,6 +27,7 @@ pub(super) fn execute(
     history: &mut HistoryStack,
     allowed_export_dir: &Path,
     active_workspace: Option<&tessel_io::WorkspaceEntry>,
+    target_group: Option<&tessel_core::GroupPath>,
 ) -> Result<Value, AiError> {
     match name {
         "pixel_create_canvas" => {
@@ -57,13 +58,16 @@ pub(super) fn execute(
                     "pixel canvas dimensions must be 1..={max_dim}"
                 )));
             }
-            history.execute(
+            super::guards::execute_node_creation(
+                history,
                 scene,
                 Command::CreatePixelCanvas {
                     name,
                     width: width as u32,
                     height: height as u32,
                 },
+                target_group,
+                None,
             )?;
             let node_id = scene
                 .active_pixel_node()
@@ -669,13 +673,17 @@ pub(super) fn execute(
                 .and_then(Value::as_str)
                 .unwrap_or("Converted Voxel")
                 .to_string();
-            history.execute(
+            super::guards::execute_studio_conversion(
+                history,
                 scene,
                 Command::ConvertPixelToVoxel {
                     pixel_node_id,
                     depth,
                     name,
                 },
+                target_group,
+                "converted_voxel",
+                tessel_core::GroupTypeFile::Voxel,
             )?;
             Ok(json!({ "ok": true, "new_node_id": scene.selected_node.map(|n| n.0) }))
         }

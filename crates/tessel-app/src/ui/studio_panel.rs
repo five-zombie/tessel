@@ -211,15 +211,15 @@ pub fn show_studio_left_toolbar(
                 ) {
                     create_studio_group(ui.ctx(), scene, history, None);
                 }
-                let active_group = resolve_active_studio_group(ui.ctx(), scene);
-                ui.add_enabled_ui(active_group.is_some(), |ui| {
+                let active_main = resolve_active_studio_main_group(ui.ctx(), scene);
+                ui.add_enabled_ui(active_main.is_some(), |ui| {
                     if studio_action_button(
                         ui,
                         if *compact { "+Sub" } else { "+ Child Group" },
                         false,
-                        "Create a nested child-group under the selected group-scene",
+                        "Create a Child Group under the selected Main Group (MainGroup -> ChildGroup -> Object)",
                     ) {
-                        if let Some(parent_gp) = active_group {
+                        if let Some(parent_gp) = active_main {
                             create_studio_group(ui.ctx(), scene, history, Some(&parent_gp));
                         }
                     }
@@ -759,67 +759,88 @@ fn store_selected_studio_group(ctx: &egui::Context, gp: &GroupPath) {
     });
 }
 
-fn resolve_active_studio_group(ctx: &egui::Context, scene: &SceneState) -> Option<GroupPath> {
+pub(super) fn resolve_active_studio_group(
+    ctx: &egui::Context,
+    scene: &SceneState,
+) -> Option<GroupPath> {
     if let Some(nid) = scene.selected_node {
         if let Some(gp) = scene.group_path_for_node(nid) {
-            if !gp.is_single_asset_root() {
+            if gp.is_studio_group() {
                 return Some(gp.clone());
             }
         }
     }
     let stored = ctx.data(|d| d.get_temp::<String>(egui::Id::new(STUDIO_SELECTED_GROUP_KEY)))?;
     let gp = GroupPath::new(stored).ok()?;
-    (!gp.is_single_asset_root() && scene.render_refs.contains_key(&gp)).then_some(gp)
+    (gp.is_studio_group() && scene.render_refs.contains_key(&gp)).then_some(gp)
 }
 
-fn create_studio_group(
+/// Resolves the active enclosing top-level studio `MainGroup` (`group-scenes/<main>`), normalizing
+/// any selected `ChildGroup` or object back up to its owning `MainGroup` (`F2`).
+pub(super) fn resolve_active_studio_main_group(
+    ctx: &egui::Context,
+    scene: &SceneState,
+) -> Option<GroupPath> {
+    resolve_active_studio_group(ctx, scene)
+        .and_then(|gp| gp.studio_main_group())
+        .filter(|mgp| scene.render_refs.contains_key(mgp))
+}
+
+/// Single atomic helper creating a studio `MainGroup` (`parent == None`) or `ChildGroup`
+/// (`parent == Some(...)`, always normalized via [`GroupPath::studio_main_group`]) via
+/// [`Command::CreateStudioGroup`] — shared by the Studio left panel and Scene Outliner (`F1`, `F2`).
+pub(super) fn create_studio_group(
     ctx: &egui::Context,
     scene: &mut SceneState,
     history: &mut HistoryStack,
     parent: Option<&GroupPath>,
 ) {
-    let base = if parent.is_some() { "child" } else { "group" };
-    let mut idx = 1usize;
-    let group_path = loop {
-        let seg = format!("{base}_{idx}");
-        let candidate = match parent {
-            Some(p) => p.join(&seg),
-            None => GroupPath::studio_group(&seg),
-        };
-        match candidate {
-            Ok(gp) if !scene.render_refs.contains_key(&gp) => break gp,
-            Ok(_) => idx += 1,
+    let normalized_main = match parent {
+        Some(raw) => match raw.studio_main_group() {
+            Some(mgp) if scene.render_refs.contains_key(&mgp) => Some(mgp),
+            _ => {
+                super::push_ui_error(
+                    ctx,
+                    tessel_core::CoreError::StudioHierarchyViolation(format!(
+                        "parent '{}' is not a registered TesselStudio Main Group",
+                        raw.as_str()
+                    )),
+                );
+                return;
+            }
+        },
+        None => None,
+    };
+    let base = if normalized_main.is_some() {
+        "child"
+    } else {
+        "group"
+    };
+    let group_path =
+        match tessel_core::next_unique_studio_group_path(scene, normalized_main.as_ref(), base) {
+            Ok(gp) => gp,
             Err(err) => {
                 super::push_ui_error(ctx, err);
                 return;
             }
-        }
-    };
-    let parent_node = parent
-        .and_then(|p| scene.render_refs.get(p))
-        .and_then(|e| e.root_node_id);
+        };
     let label = group_path.leaf().to_string();
-    let entry = RenderRefEntry::new(group_path.clone(), GroupTypeFile::LowPoly);
+    let type_file = normalized_main
+        .as_ref()
+        .and_then(|mgp| scene.render_refs.get(mgp))
+        .map(|e| e.type_file)
+        .unwrap_or(GroupTypeFile::LowPoly);
     super::exec_history(
         ctx,
         history,
         scene,
-        Command::Transaction(vec![
-            Command::CreateGroupNode {
-                name: label,
-                transform: Transform::default(),
-                parent: parent_node,
-            },
-            Command::UpsertRenderRef(entry),
-        ]),
+        Command::CreateStudioGroup {
+            group_path: group_path.clone(),
+            name: label,
+            type_file,
+            transform: Transform::default(),
+        },
     );
-    if let Some(new_id) = scene.selected_node {
-        if let Some(mut updated) = scene.render_refs.get(&group_path).cloned() {
-            updated.root_node_id = Some(new_id);
-            updated.member_node_ids.insert(new_id);
-            let _ = Command::UpsertRenderRef(updated).apply(scene);
-        }
-    }
     store_selected_studio_group(ctx, &group_path);
 }
 
@@ -940,9 +961,29 @@ mod tests {
         history
             .execute(
                 &mut scene,
-                Command::UpsertRenderRef(RenderRefEntry::new(gp, GroupTypeFile::MidPoly)),
+                Command::CreateStudioGroup {
+                    group_path: gp.clone(),
+                    name: "zone_a".into(),
+                    type_file: GroupTypeFile::MidPoly,
+                    transform: Transform::default(),
+                },
             )
             .unwrap();
+        // F2: Calling create_studio_group with a ChildGroup selected normalizes to MainGroup (never depth 4).
+        create_studio_group(&ctx, &mut scene, &mut history, Some(&gp));
+        let first_child_gp = scene
+            .selected_node
+            .and_then(|nid| scene.group_path_for_node(nid).cloned())
+            .expect("first child group");
+        assert!(first_child_gp.is_studio_direct_child_group());
+        create_studio_group(&ctx, &mut scene, &mut history, Some(&first_child_gp));
+        let second_child_gp = scene
+            .selected_node
+            .and_then(|nid| scene.group_path_for_node(nid).cloned())
+            .expect("second child group");
+        assert!(second_child_gp.is_studio_direct_child_group());
+        assert_eq!(second_child_gp.studio_main_group(), Some(gp));
+        assert!(tessel_core::validate_studio_hierarchy(&scene).is_ok());
 
         let mut tool = ViewportInteractionTool::Select;
         let mut show_gizmo = true;

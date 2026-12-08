@@ -1,6 +1,6 @@
 # Post-v5.9 TesselStudio Strict Group Import & Right-Sidebar Scene Organizer Plan
 
-**Status:** `DONE` (`SO1: DONE` [commit `95478d8`]; `SO2–SO3: DONE`)
+**Status:** `DONE` (`SO1: DONE` [commit `95478d8`]; `SO2–SO3: DONE`; `SO4 Invariant Hardening [F1–F6]: DONE`)
 
 ## Model Routing
 
@@ -42,6 +42,7 @@ required_model: neon
 | **SO1** | Invarian `MainGroup -> ChildGroup -> Object` di `TesselStudio` & refactor import `.tessel`/`.obj`/`.glb` (`prepare_module_import`, `project_import_module`) | 3 (`core`, `io`, `ai`) | `true` | `high` | `high` | **`neon`** | **`high`** | `DONE` |
 | **SO2** | Lebarkan & rapikan sidebar kanan, pembedaan tree `TesselStudio` vs `Tessel`, nama panjang `...` + hover tooltip, serta kontrol *hide* & *delete* | 1 (`app`) | `false` | `low` | `low` | **`hydrogen`** | **`medium`** | `DONE` |
 | **SO3** | Checkbox `[ ]` per `Main Group` / `Child Group` (bulk *select*, *move*, *hide*, *delete*) & wiring jalur import GUI `TesselStudio` di `app.rs` | 1 (`app`) | `false` | `medium` | `low` | **`hydrogen`** | **`medium`** | `DONE` |
+| **SO4** | Penutupan temuan audit `studio-strict-group-invariant-leaks_v1.md` (`F1`–`F6`): validator domain `studio_hierarchy.rs`, guard command bus & save/load, Outliner/Studio Panel/Parent ComboBox, converter/batch/MCP 3-level, dan glyph Phosphor | 5 (`core`, `io`, `ai`, `app`, `render` tests) | `true` | `high` | `high` | **`neon`** | **`high`** | `DONE` |
 
 ---
 
@@ -82,6 +83,13 @@ required_model: neon
   - `crates/tessel-app/src/ui/inspector.rs`: checkbox `[ ]` per grup (`OutlinerRenameState::checked_groups`) dengan bar aksi massal `Checked Groups (N)` (`Select`, `Move Δ` via `Command::Transaction`, `Hide`/`Show`, dan `Delete` subtree secara atomik).
   - `crates/tessel-app/src/app.rs` & `crates/tessel-app/src/ui/converter_dialog.rs`: wiring import GUI (`Cmd/Ctrl+I` dan `top_actions.import_mesh`) dirutekan lewat `import_studio_module` / `prepare_module_import` di `TesselStudio`, `resolve_studio_import_placement` memakai satu `Main Group` tercentang saat `selected_node` bernilai `None`, serta *drag-and-drop* (`handle_dropped_files`) mendukung impor direktori `.tessel`/`.glb`/`.obj` ke `TesselStudio` dan batch berkas legacy `.tessel` ke `ConverterDialogState`.
   - Uji: `so2_so3_outliner_distinguishes_studio_hierarchy_and_supports_checked_group_bulk_actions` & `so3_resolve_studio_import_placement_and_drag_drop_work` (`tessel-app`), `cargo test --workspace` 641/641 passed.
+
+### Fase SO4 — Domain-Wide Strict Invariant Hardening & Outliner Glyph Fix (`DONE`, menutup `studio-strict-group-invariant-leaks_v1.md` `F1`–`F6`)
+- **`tessel-core`**: Menambah unit `crates/tessel-core/src/scene/studio_hierarchy.rs` (`validate_studio_hierarchy`, `validate_studio_reparent`, `valid_studio_parent_candidates`, `next_unique_studio_group_path`, `wrap_nodes_into_studio_main_child`, `wrap_scene_into_studio_main_child`), `CoreError::StudioHierarchyViolation`, `SceneState::studio_workspace` / `is_studio_workspace()`, command atomik `SetStudioWorkspace`, `CreateStudioGroup`, `CreateInStudioChildGroup`, serta guard Studio pada `insert_validated_scene_node`, `SetNodeParent`, `DuplicateNode`, `DeleteNode`, dan `UpsertRenderRef`.
+- **`tessel-io`**: Memanggil `validate_studio_hierarchy` di `save_studio_bundle` & `load_studio_bundle` (`bundle/studio.rs`) dan membungkus hasil `partition_mixed_scene_into_studio_groups` (`bundle/converter.rs`) ke 3-level `group-scenes/<medium>/<medium>_items`.
+- **`tessel-ai`**: Memperbarui `batch.rs`, `error.rs` (`STUDIO_HIERARCHY_VIOLATION`), `guards.rs` (`execute_node_creation`, `execute_studio_conversion`), `translator/mesh.rs` (`mesh_import` & `mesh_create_*`), `voxel.rs`, `pixel.rs`, `scene.rs`, dan `tessel_change.rs` agar seluruh pintu MCP mematuhi 3-level Studio.
+- **`tessel-app`**: Memperbarui `studio_panel.rs` (normalisasi `studio_main_group()` + `Command::CreateStudioGroup`), `inspector.rs` (Outliner `+ Main`/`+ Child`/`+`/`+ Light` sadar Studio, filter ComboBox `Parent`, toggle expand/collapse Phosphor `ToolIcon::Add`/`ToolIcon::Remove`), `icons.rs` (`LoopCut` → `INTERSECT` + uji ketersediaan glyph font), `tabs.rs`, dan `app.rs`.
+- **Verifikasi**: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo tree -p tessel-core --depth 1`, `knl-view sources sync`, dan total **668/668** test lintas 5 crate (termasuk `gpu_smoke` 32/32) seluruhnya lulus.
 
 ---
 

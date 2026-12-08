@@ -63,6 +63,9 @@ pub enum CoreError {
     #[error("render ref not found for group path '{0}'")]
     RenderRefNotFound(String),
 
+    #[error("studio hierarchy violation: {0}")]
+    StudioHierarchyViolation(String),
+
     #[error("rollback batch is not active")]
     RollbackBatchNotActive,
 

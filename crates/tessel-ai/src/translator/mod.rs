@@ -193,11 +193,35 @@ pub(crate) fn execute_tool_call_with_context_and_group(
     ) {
         spatial::execute(name, args, scene, history, effective_dir)
     } else if name.starts_with("voxel_") {
-        voxel::execute(name, args, scene, history, effective_dir, active_workspace)
+        voxel::execute(
+            name,
+            args,
+            scene,
+            history,
+            effective_dir,
+            active_workspace,
+            target_group.as_ref(),
+        )
     } else if name.starts_with("pixel_") {
-        pixel::execute(name, args, scene, history, effective_dir, active_workspace)
+        pixel::execute(
+            name,
+            args,
+            scene,
+            history,
+            effective_dir,
+            active_workspace,
+            target_group.as_ref(),
+        )
     } else if name.starts_with("mesh_") {
-        mesh::execute(name, args, scene, history, effective_dir, active_workspace)
+        mesh::execute(
+            name,
+            args,
+            scene,
+            history,
+            effective_dir,
+            active_workspace,
+            target_group.as_ref(),
+        )
     } else if name.starts_with("character_") || name == "scene_create_clip" {
         character::execute(name, args, scene, history, effective_dir, active_workspace)
     } else if name.starts_with("project_") {
@@ -220,6 +244,7 @@ pub(crate) fn execute_tool_call_with_context_and_group(
             effective_dir,
             tool_modes,
             active_workspace,
+            target_group.as_ref(),
         )
     } else {
         match name {

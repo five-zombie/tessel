@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tessel_core::{GroupPath, GroupTypeFile, HistoryStack, RenderRefEntry, SceneState};
+use tessel_core::{GroupPath, GroupTypeFile, HistoryStack, SceneState};
 use tessel_io::{
     export_scene_to_dir, inspect_bundle_kind, load_modular_bundle, load_tessel_project,
     save_modular_bundle, save_tessel_project_atomic, BundleKind, ExportFormat, ExportPreset,
@@ -142,36 +142,32 @@ pub fn parse_export_preset(name: &str) -> Result<ExportPreset, AiError> {
 }
 
 fn prepare_scene_for_studio_save(scene: &mut SceneState) {
-    if let Some(mut asset_entry) = scene.render_refs.remove(&GroupPath::single_asset_root()) {
-        if let Ok(gp) = GroupPath::studio_group("main") {
-            asset_entry.group_path = gp.clone();
-            if asset_entry.member_node_ids.is_empty() {
-                asset_entry.member_node_ids = scene.nodes.keys().copied().collect();
-            }
-            asset_entry.dirty = true;
-            scene.render_refs.insert(gp.clone(), asset_entry);
-            let _ = scene.recompute_render_ref_bounds(&gp);
-        }
-    }
-    if !scene.render_refs.is_empty() || scene.nodes.is_empty() {
+    let single_tf = scene
+        .render_refs
+        .get(&GroupPath::single_asset_root())
+        .map(|e| e.type_file);
+    let already_studio = scene.render_refs.keys().any(GroupPath::is_studio_group);
+    if already_studio && tessel_core::validate_studio_hierarchy(scene).is_ok() {
+        scene.studio_workspace = true;
         return;
     }
-    let inferred = if !scene.lowpoly_meshes.is_empty() || scene.character_rig.is_some() {
-        GroupTypeFile::LowPoly
-    } else if !scene.voxel_volumes.is_empty() {
-        GroupTypeFile::Voxel
-    } else if !scene.pixel_canvases.is_empty() {
-        GroupTypeFile::Pixel
-    } else {
-        GroupTypeFile::LowPoly
-    };
-    if let Ok(gp) = GroupPath::studio_group("main") {
-        let mut entry = RenderRefEntry::new(gp.clone(), inferred);
-        entry.member_node_ids = scene.nodes.keys().copied().collect();
-        entry.dirty = true;
-        scene.render_refs.insert(gp.clone(), entry);
-        let _ = scene.recompute_render_ref_bounds(&gp);
+    if scene.nodes.is_empty() {
+        scene.render_refs.remove(&GroupPath::single_asset_root());
+        scene.studio_workspace = true;
+        return;
     }
+    let inferred = single_tf.unwrap_or_else(|| {
+        if !scene.lowpoly_meshes.is_empty() || scene.character_rig.is_some() {
+            GroupTypeFile::LowPoly
+        } else if !scene.voxel_volumes.is_empty() {
+            GroupTypeFile::Voxel
+        } else if !scene.pixel_canvases.is_empty() {
+            GroupTypeFile::Pixel
+        } else {
+            GroupTypeFile::LowPoly
+        }
+    });
+    let _ = tessel_core::wrap_scene_into_studio_main_child(scene, "main", "items", inferred);
 }
 
 /// Executes a headless `open -> operations -> save -> export` pipeline deterministically.

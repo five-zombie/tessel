@@ -72,6 +72,7 @@ impl AiError {
             Self::Core(CoreError::InvalidGroupTypeFile(_)) => "INVALID_GROUP_TYPE_FILE",
             Self::Core(CoreError::InvalidGroupPath(_)) => "INVALID_GROUP_PATH",
             Self::Core(CoreError::RenderRefNotFound(_)) => "RENDER_REF_NOT_FOUND",
+            Self::Core(CoreError::StudioHierarchyViolation(_)) => "STUDIO_HIERARCHY_VIOLATION",
             Self::Core(CoreError::PolycountGuardExceeded { .. }) => "POLYCOUNT_LIMIT_EXCEEDED",
             Self::Io(IoError::UnsupportedNestedStudioImport(_)) => {
                 "UNSUPPORTED_NESTED_STUDIO_IMPORT"
@@ -109,6 +110,7 @@ impl AiError {
             "INVALID_GROUP_TYPE_FILE" => "Use one of: pixel, voxel, low-poly, low-mid-poly, mid-poly, mid-high-poly (high-poly is not supported).",
             "INVALID_GROUP_PATH" => "Use a canonical relative POSIX group path like 'group-scene' or 'group-scenes/<group>' without '..' or leading/trailing '/'.",
             "RENDER_REF_NOT_FOUND" => "Call scene_inspect to list active studio/ref group_paths before targeting one.",
+            "STUDIO_HIERARCHY_VIOLATION" => "TesselStudio strictly enforces MainGroup (group-scenes/<main>) -> ChildGroup (group-scenes/<main>/<child>) -> Object. Target a Child Group or import via project_import_module.", 
             "POLYCOUNT_LIMIT_EXCEEDED" => "Reduce subdivision iterations, texture bake resolution/samples, or remesh resolution (or pass a higher max_triangles within your group type_file tier, or run mesh_decimate first).",
             "UNSUPPORTED_NESTED_STUDIO_IMPORT" => "Import .tessel, .glb, or .obj modules into .tesselstudio; nesting a .tesselstudio inside another .tesselstudio is forbidden.",
             "LEGACY_FORMAT_REQUIRES_CONVERTER" => "Convert legacy v1/v2 .tessel archives first using project_convert_legacy.",

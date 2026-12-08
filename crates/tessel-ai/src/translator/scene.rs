@@ -13,6 +13,7 @@ use super::{
 use crate::error::AiError;
 use crate::tools::ToolMode;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn execute(
     name: &str,
     args: &Value,
@@ -21,6 +22,7 @@ pub(super) fn execute(
     allowed_export_dir: &Path,
     tool_modes: &[ToolMode],
     active_workspace: Option<&tessel_io::WorkspaceEntry>,
+    target_group: Option<&tessel_core::GroupPath>,
 ) -> Result<Value, AiError> {
     match name {
         "scene_set_mode" => {
@@ -907,6 +909,9 @@ pub(super) fn execute(
                                 | AiError::Core(tessel_core::CoreError::InvalidGroupTypeFile(_))
                                 | AiError::Core(tessel_core::CoreError::InvalidGroupPath(_))
                                 | AiError::Core(tessel_core::CoreError::RenderRefNotFound(_))
+                                | AiError::Core(tessel_core::CoreError::StudioHierarchyViolation(
+                                    _
+                                ),)
                                 | AiError::Io(tessel_io::IoError::WorkspaceAccessDenied(_))
                                 | AiError::Io(tessel_io::IoError::ExportPathDenied(_))
                                 | AiError::Io(tessel_io::IoError::UnsupportedNestedStudioImport(_))
@@ -1011,13 +1016,16 @@ pub(super) fn execute(
             }
             let parent =
                 resolve_optional_single_node_id(args, "parent_node_id", "parent_node_name", scene)?;
-            history.execute(
+            super::guards::execute_node_creation(
+                history,
                 scene,
                 Command::CreateGroupNode {
                     name: name.clone(),
                     transform,
                     parent,
                 },
+                target_group,
+                parent,
             )?;
             let id = scene.selected_node.ok_or_else(|| {
                 AiError::InvalidArguments("group creation produced no node".into())
@@ -1494,7 +1502,8 @@ pub(super) fn execute(
                 scale: glam::Vec3::ONE,
             };
 
-            history.execute(
+            super::guards::execute_node_creation(
+                history,
                 scene,
                 Command::AddLightNode {
                     name,
@@ -1502,6 +1511,8 @@ pub(super) fn execute(
                     transform,
                     parent,
                 },
+                target_group,
+                parent,
             )?;
             let id = scene.selected_node.ok_or_else(|| {
                 AiError::InvalidArguments("light creation produced no node".into())
@@ -1785,7 +1796,8 @@ pub(super) fn execute(
                 scale: glam::Vec3::ONE,
             };
 
-            history.execute(
+            super::guards::execute_node_creation(
+                history,
                 scene,
                 Command::AddDecalNode {
                     name,
@@ -1793,6 +1805,8 @@ pub(super) fn execute(
                     transform,
                     parent,
                 },
+                target_group,
+                parent,
             )?;
             let id = scene.selected_node.ok_or_else(|| {
                 AiError::InvalidArguments("decal creation produced no node".into())

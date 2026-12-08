@@ -269,6 +269,8 @@ pub fn extract_virtual_studio_group(
         let _ = isolated.recompute_render_ref_bounds(&gp);
     }
 
+    isolated.virtual_studio_isolated = true;
+    isolated.studio_workspace = false;
     apply_virtual_studio_stage(&mut isolated, VirtualStudioStage::Modeling);
 
     Ok(VirtualStudioExtraction {
@@ -377,12 +379,20 @@ pub fn merge_virtual_studio_into_main(
 
     // 3. Apply surviving & newly added nodes back into `next` (preserving `Arc` CoW handles).
     let mut merged_member_ids = BTreeSet::new();
-    let fallback_external_parent = origin
-        .original_parents
-        .values()
-        .flatten()
-        .copied()
-        .find(|pid| next.nodes.contains_key(pid));
+    let isolated_group_root = origin
+        .group_path
+        .as_ref()
+        .and_then(|gp| next.render_refs.get(gp))
+        .and_then(|e| e.root_node_id)
+        .filter(|rid| edited_scene.nodes.contains_key(rid));
+    let fallback_external_parent = isolated_group_root.or_else(|| {
+        origin
+            .original_parents
+            .values()
+            .flatten()
+            .copied()
+            .find(|pid| next.nodes.contains_key(pid))
+    });
 
     for (&edited_id, edited_node) in &edited_scene.nodes {
         let Some(&target_id) = id_remap.get(&edited_id) else {
@@ -556,7 +566,7 @@ mod tests {
     use crate::command::{Command, HistoryStack};
     use crate::mesh::PrimitiveKind;
     use crate::palette::{PaletteEntry, PaletteIndex, Rgba8};
-    use crate::scene::ViewRendererState;
+    use crate::scene::{Transform, ViewRendererState};
 
     #[test]
     fn mf5c_virtual_studio_3_stage_extract_edit_commit_isolates_dirty_ref_and_preserves_untouched_arc(
@@ -565,47 +575,78 @@ mod tests {
         let mut main_history = HistoryStack::new();
         let mat1 = PaletteIndex::new(1).unwrap();
 
-        // Group A: showroom room
+        // Main Group: showroom, Child Group A: room_shell, Child Group B: sports_coupe
+        let gp_main = GroupPath::studio_group("showroom").unwrap();
+        let gp_room = gp_main.join("room_shell").unwrap();
+        let gp_car = gp_main.join("sports_coupe").unwrap();
         main_history
             .execute(
                 &mut main,
-                Command::CreatePrimitiveMesh {
-                    name: "Room".into(),
-                    kind: PrimitiveKind::Cube,
-                    size: 4.0,
-                    material: mat1,
+                Command::CreateStudioGroup {
+                    group_path: gp_main.clone(),
+                    name: "Showroom".into(),
+                    type_file: GroupTypeFile::LowPoly,
+                    transform: Transform::default(),
+                },
+            )
+            .unwrap();
+        main_history
+            .execute(
+                &mut main,
+                Command::CreateStudioGroup {
+                    group_path: gp_room.clone(),
+                    name: "RoomShell".into(),
+                    type_file: GroupTypeFile::LowPoly,
+                    transform: Transform::default(),
+                },
+            )
+            .unwrap();
+        main_history
+            .execute(
+                &mut main,
+                Command::CreateInStudioChildGroup {
+                    child_group_path: gp_room.clone(),
+                    parent_node: None,
+                    command: Box::new(Command::CreatePrimitiveMesh {
+                        name: "Room".into(),
+                        kind: PrimitiveKind::Cube,
+                        size: 4.0,
+                        material: mat1,
+                    }),
                 },
             )
             .unwrap();
         let room_id = main.selected_node.unwrap();
-        let gp_room = GroupPath::studio_group("showroom").unwrap();
-        let mut ref_room = RenderRefEntry::new(gp_room.clone(), GroupTypeFile::LowPoly);
-        ref_room.member_node_ids.insert(room_id);
-        ref_room.dirty = false;
-        main_history
-            .execute(&mut main, Command::UpsertRenderRef(ref_room))
-            .unwrap();
+        main.render_refs.get_mut(&gp_room).unwrap().dirty = false;
 
-        // Group B: sports_coupe child-group
         main_history
             .execute(
                 &mut main,
-                Command::CreatePrimitiveMesh {
-                    name: "CoupeBody".into(),
-                    kind: PrimitiveKind::Cube,
-                    size: 1.0,
-                    material: mat1,
+                Command::CreateStudioGroup {
+                    group_path: gp_car.clone(),
+                    name: "SportsCoupe".into(),
+                    type_file: GroupTypeFile::MidPoly,
+                    transform: Transform::default(),
+                },
+            )
+            .unwrap();
+        main_history
+            .execute(
+                &mut main,
+                Command::CreateInStudioChildGroup {
+                    child_group_path: gp_car.clone(),
+                    parent_node: None,
+                    command: Box::new(Command::CreatePrimitiveMesh {
+                        name: "CoupeBody".into(),
+                        kind: PrimitiveKind::Cube,
+                        size: 1.0,
+                        material: mat1,
+                    }),
                 },
             )
             .unwrap();
         let car_id = main.selected_node.unwrap();
-        let gp_car = gp_room.join("sports_coupe").unwrap();
-        let mut ref_car = RenderRefEntry::new(gp_car.clone(), GroupTypeFile::MidPoly);
-        ref_car.member_node_ids.insert(car_id);
-        ref_car.dirty = false;
-        main_history
-            .execute(&mut main, Command::UpsertRenderRef(ref_car))
-            .unwrap();
+        main.render_refs.get_mut(&gp_car).unwrap().dirty = false;
 
         // Record untouched room Arc pointer before Virtual Studio roundtrip.
         let room_arc_before = Arc::clone(&main.lowpoly_meshes[&room_id]);
@@ -613,7 +654,7 @@ mod tests {
 
         // Extract ONLY Group B into Virtual Studio (Stage 1: Modeling).
         let mut extraction = extract_virtual_studio_group(&main, Some(&gp_car), None).unwrap();
-        assert_eq!(extraction.isolated_scene.nodes.len(), 1);
+        assert_eq!(extraction.isolated_scene.nodes.len(), 2);
         assert!(extraction.isolated_scene.nodes.contains_key(&car_id));
         assert!(!extraction.isolated_scene.nodes.contains_key(&room_id));
         assert!(
@@ -678,10 +719,12 @@ mod tests {
             .execute(&mut main, Command::ReplaceSceneState(Arc::new(merged)))
             .unwrap();
 
-        assert_eq!(main.nodes.len(), 3); // Room + CoupeBody + Wheel
+        assert!(crate::scene::validate_studio_hierarchy(&main).is_ok());
+        assert_eq!(main.lowpoly_meshes.len(), 3); // Room + CoupeBody + Wheel
+        assert_eq!(main.nodes.len(), 6); // MainGroup + 2 ChildGroups + 3 meshes
         assert!(main.render_refs[&gp_car].dirty);
         assert!(!main.render_refs[&gp_room].dirty);
-        assert_eq!(main.render_refs[&gp_car].member_node_ids.len(), 2);
+        assert_eq!(main.render_refs[&gp_car].member_node_ids.len(), 3);
         assert_eq!(main.palette.get(paint_idx).unwrap().name, "RacingRed");
         // Untouched room mesh preserves exact Arc pointer and MeshVersion (zero rebuild in Main Studio!).
         assert!(Arc::ptr_eq(
@@ -692,7 +735,7 @@ mod tests {
 
         // Undo in Main Studio restores pre-commit state cleanly.
         main_history.undo(&mut main).unwrap();
-        assert_eq!(main.nodes.len(), 2);
+        assert_eq!(main.nodes.len(), 5);
         assert!(!main.render_refs[&gp_car].dirty);
     }
 
@@ -700,23 +743,44 @@ mod tests {
     fn mf5c_virtual_studio_enforces_type_file_and_view_renderer_lock() {
         let mut main = SceneState::new();
         let mut history = HistoryStack::new();
+        let gp_main = GroupPath::studio_group("mesh_group").unwrap();
+        let gp = gp_main.join("items").unwrap();
         history
             .execute(
                 &mut main,
-                Command::CreatePrimitiveMesh {
-                    name: "MeshA".into(),
-                    kind: PrimitiveKind::Cube,
-                    size: 1.0,
-                    material: PaletteIndex::new(1).unwrap(),
+                Command::CreateStudioGroup {
+                    group_path: gp_main,
+                    name: "mesh_group".into(),
+                    type_file: GroupTypeFile::LowPoly,
+                    transform: Transform::default(),
                 },
             )
             .unwrap();
-        let nid = main.selected_node.unwrap();
-        let gp = GroupPath::studio_group("mesh_group").unwrap();
-        let mut entry = RenderRefEntry::new(gp.clone(), GroupTypeFile::LowPoly);
-        entry.member_node_ids.insert(nid);
         history
-            .execute(&mut main, Command::UpsertRenderRef(entry))
+            .execute(
+                &mut main,
+                Command::CreateStudioGroup {
+                    group_path: gp.clone(),
+                    name: "items".into(),
+                    type_file: GroupTypeFile::LowPoly,
+                    transform: Transform::default(),
+                },
+            )
+            .unwrap();
+        history
+            .execute(
+                &mut main,
+                Command::CreateInStudioChildGroup {
+                    child_group_path: gp.clone(),
+                    parent_node: None,
+                    command: Box::new(Command::CreatePrimitiveMesh {
+                        name: "MeshA".into(),
+                        kind: PrimitiveKind::Cube,
+                        size: 1.0,
+                        material: PaletteIndex::new(1).unwrap(),
+                    }),
+                },
+            )
             .unwrap();
 
         let mut ext = extract_virtual_studio_group(&main, Some(&gp), None).unwrap();

@@ -27,6 +27,7 @@ pub(super) fn execute(
     history: &mut HistoryStack,
     allowed_export_dir: &Path,
     active_workspace: Option<&tessel_io::WorkspaceEntry>,
+    target_group: Option<&tessel_core::GroupPath>,
 ) -> Result<Value, AiError> {
     let is_ws = active_workspace.is_some();
     match name {
@@ -110,12 +111,15 @@ pub(super) fn execute(
                     *vert *= actual_v;
                 }
                 apply_primitive_anchor(&mut mesh, anchor);
-                history.execute(
+                super::guards::execute_node_creation(
+                    history,
                     scene,
                     Command::ImportLowPolyMesh {
                         name,
                         mesh: Box::new(mesh),
                     },
+                    target_group,
+                    None,
                 )?;
                 let was_clamped = (actual_v - v).abs().max_element() > 1e-6;
                 (json!(actual_v.to_array()), was_clamped)
@@ -123,16 +127,20 @@ pub(super) fn execute(
                 let actual_s = size.max(min_s);
                 let mut mesh = tessel_core::mesh::ops::create_primitive(kind, actual_s, material);
                 apply_primitive_anchor(&mut mesh, anchor);
-                history.execute(
+                super::guards::execute_node_creation(
+                    history,
                     scene,
                     Command::ImportLowPolyMesh {
                         name,
                         mesh: Box::new(mesh),
                     },
+                    target_group,
+                    None,
                 )?;
                 (json!(actual_s), (actual_s - size).abs() > 1e-6)
             } else {
-                history.execute(
+                super::guards::execute_node_creation(
+                    history,
                     scene,
                     Command::CreatePrimitiveMesh {
                         name,
@@ -140,6 +148,8 @@ pub(super) fn execute(
                         size,
                         material,
                     },
+                    target_group,
+                    None,
                 )?;
                 let actual_s = size.max(min_s);
                 (json!(actual_s), (actual_s - size).abs() > 1e-6)
@@ -293,13 +303,16 @@ pub(super) fn execute(
                 default_material,
                 smooth_shading,
             };
-            history.execute(
+            super::guards::execute_node_creation(
+                history,
                 scene,
                 Command::CreateTerrainMesh {
                     name: name.clone(),
                     params,
                     transform,
                 },
+                target_group,
+                None,
             )?;
             let node_id = scene.selected_node.ok_or_else(|| {
                 AiError::InvalidArguments("terrain creation produced no node".into())
@@ -382,12 +395,15 @@ pub(super) fn execute(
             let vert_count = mesh.vertices.len();
             let face_count = mesh.faces.len();
             let (lo, hi) = mesh.bounds();
-            history.execute(
+            super::guards::execute_node_creation(
+                history,
                 scene,
                 Command::ImportLowPolyMesh {
                     name,
                     mesh: Box::new(mesh),
                 },
+                target_group,
+                None,
             )?;
             let created_id = scene.selected_node;
             if let (Some(node_id), true) =
@@ -462,12 +478,15 @@ pub(super) fn execute(
             let vert_count = mesh.vertices.len();
             let face_count = mesh.faces.len();
             let (lo, hi) = mesh.bounds();
-            history.execute(
+            super::guards::execute_node_creation(
+                history,
                 scene,
                 Command::ImportLowPolyMesh {
                     name,
                     mesh: Box::new(mesh),
                 },
+                target_group,
+                None,
             )?;
             let created_id = scene.selected_node;
             if let (Some(node_id), true) =
@@ -551,12 +570,15 @@ pub(super) fn execute(
             let vert_count = mesh.vertices.len();
             let face_count = mesh.faces.len();
             let (lo, hi) = mesh.bounds();
-            history.execute(
+            super::guards::execute_node_creation(
+                history,
                 scene,
                 Command::ImportLowPolyMesh {
                     name,
                     mesh: Box::new(mesh),
                 },
+                target_group,
+                None,
             )?;
             let created_id = scene.selected_node;
             if let (Some(node_id), true) =
@@ -697,12 +719,15 @@ pub(super) fn execute(
                 None
             };
             let sc = parse_opt_vec3(args, "scale")?;
-            history.execute(
+            super::guards::execute_node_creation(
+                history,
                 scene,
                 Command::ImportLowPolyMesh {
                     name,
                     mesh: Box::new(mesh),
                 },
+                target_group,
+                None,
             )?;
             let created_id = scene.selected_node;
             if let (Some(node_id), true) =
@@ -822,7 +847,8 @@ pub(super) fn execute(
                 .and_then(Value::as_str)
                 .unwrap_or("StrapCurve")
                 .to_string();
-            history.execute(
+            super::guards::execute_node_creation(
+                history,
                 scene,
                 Command::CreateCurveTubeMesh {
                     name,
@@ -832,6 +858,8 @@ pub(super) fn execute(
                     flatness,
                     material,
                 },
+                target_group,
+                None,
             )?;
             let node_id = scene.selected_node;
             let faces = node_id
@@ -937,7 +965,8 @@ pub(super) fn execute(
                 .and_then(Value::as_str)
                 .unwrap_or("SweepMesh")
                 .to_string();
-            history.execute(
+            super::guards::execute_node_creation(
+                history,
                 scene,
                 Command::CreateSweepMesh {
                     name,
@@ -949,6 +978,8 @@ pub(super) fn execute(
                     scale_end,
                     material,
                 },
+                target_group,
+                None,
             )?;
             let node_id = scene.selected_node;
             let faces = node_id
@@ -1028,19 +1059,144 @@ pub(super) fn execute(
                 .and_then(Value::as_str)
                 .map(ToString::to_string)
                 .unwrap_or(default_name);
-            history.execute(
-                scene,
-                Command::ImportLowPolyMesh {
-                    name,
-                    mesh: Box::new(mesh),
-                },
-            )?;
+            let mut studio_import_meta: Option<(String, String, Option<u64>)> = None;
+            let imported_node_id = if scene.is_studio_workspace() {
+                if let Some(child_gp) = target_group.filter(|gp| gp.is_studio_direct_child_group())
+                {
+                    super::guards::execute_node_creation(
+                        history,
+                        scene,
+                        Command::ImportLowPolyMesh {
+                            name,
+                            mesh: Box::new(mesh),
+                        },
+                        Some(child_gp),
+                        None,
+                    )?;
+                    let main_str = child_gp
+                        .studio_main_group()
+                        .map(|m| m.as_str().to_string())
+                        .unwrap_or_default();
+                    studio_import_meta = Some((main_str, child_gp.as_str().to_string(), None));
+                    scene.selected_node
+                } else {
+                    let existing_main = scene.selected_node.and_then(|nid| {
+                        tessel_core::resolve_studio_main_group_for_node(scene, nid)
+                    });
+                    let (main_gp, child_gp, root_parent, create_main_group) = if let Some(mgp) =
+                        existing_main
+                    {
+                        let cgp =
+                            tessel_core::next_unique_studio_group_path(scene, Some(&mgp), &name)?;
+                        let main_root = scene.render_refs.get(&mgp).and_then(|e| e.root_node_id);
+                        let create_main = if main_root.is_none() {
+                            Some(mgp.leaf().to_string())
+                        } else {
+                            None
+                        };
+                        (mgp, cgp, main_root, create_main)
+                    } else {
+                        let mgp = tessel_core::next_unique_studio_group_path(scene, None, &name)?;
+                        let cgp =
+                            tessel_core::next_unique_studio_group_path(scene, Some(&mgp), &name)?;
+                        (mgp, cgp, None, Some(name.clone()))
+                    };
+                    let child_label = child_gp.leaf().to_string();
+                    let nodes = vec![
+                        tessel_core::PrefabSubtreeNode {
+                            local_id: 1,
+                            name: child_label,
+                            kind: tessel_core::NodeKind::Group,
+                            visible: true,
+                            parent_local_id: None,
+                            transform: tessel_core::Transform::default(),
+                            lowpoly_mesh: None,
+                            voxel_volume: None,
+                            pixel_canvas: None,
+                            material_override: None,
+                            extras: None,
+                            collision_hull: None,
+                            mesh_instances: None,
+                            scene_light: None,
+                            decal: None,
+                        },
+                        tessel_core::PrefabSubtreeNode {
+                            local_id: 2,
+                            name: name.clone(),
+                            kind: tessel_core::NodeKind::LowPolyMesh,
+                            visible: true,
+                            parent_local_id: Some(1),
+                            transform: tessel_core::Transform::default(),
+                            lowpoly_mesh: Some(mesh),
+                            voxel_volume: None,
+                            pixel_canvas: None,
+                            material_override: None,
+                            extras: None,
+                            collision_hull: None,
+                            mesh_instances: None,
+                            scene_light: None,
+                            decal: None,
+                        },
+                    ];
+                    history.execute(
+                        scene,
+                        Command::ImportModuleGroup {
+                            group_path: child_gp.clone(),
+                            type_file: tessel_core::GroupTypeFile::LowPoly,
+                            nodes,
+                            palette_entries: Vec::new(),
+                            root_parent,
+                            root_transform: None,
+                            rig: None,
+                            replace_existing_rig: false,
+                            render_ref_template: None,
+                            create_main_group,
+                        },
+                    )?;
+                    let child_root = scene
+                        .render_refs
+                        .get(&child_gp)
+                        .and_then(|e| e.root_node_id);
+                    let mesh_id = scene
+                        .render_refs
+                        .get(&child_gp)
+                        .and_then(|e| {
+                            e.member_node_ids
+                                .iter()
+                                .copied()
+                                .find(|id| scene.lowpoly_meshes.contains_key(id))
+                        })
+                        .or(scene.selected_node);
+                    studio_import_meta = Some((
+                        main_gp.as_str().to_string(),
+                        child_gp.as_str().to_string(),
+                        child_root.map(|n| n.0),
+                    ));
+                    mesh_id
+                }
+            } else {
+                history.execute(
+                    scene,
+                    Command::ImportLowPolyMesh {
+                        name,
+                        mesh: Box::new(mesh),
+                    },
+                )?;
+                scene.selected_node
+            };
             let mut out = json!({
                 "ok": true,
-                "node_id": scene.selected_node.map(|n| n.0),
+                "node_id": imported_node_id.map(|n| n.0),
                 "vertices": verts,
                 "faces": faces
             });
+            if let Some((main_gp, child_gp, child_root)) = studio_import_meta {
+                out["main_group_path"] = json!(main_gp);
+                out["group_path"] = json!(child_gp);
+                if let Some(cr) = child_root {
+                    out["child_group_node_id"] = json!(cr);
+                }
+            }
             if let Some(rep) = norm_report {
                 out["normalized"] = json!({
                     "rotated_z_to_y": rep.rotated_z_to_y,
@@ -4794,7 +4950,13 @@ pub(super) fn execute(
                 material,
                 bake_visibility_track,
             };
-            history.execute(scene, Command::BakeProceduralRibbon { params })?;
+            super::guards::execute_node_creation(
+                history,
+                scene,
+                Command::BakeProceduralRibbon { params },
+                target_group,
+                None,
+            )?;
             let id = scene.selected_node.map(|n| n.0);
             Ok(json!({ "ok": true, "node_id": id }))
         }
@@ -4968,7 +5130,9 @@ pub(super) fn execute(
         "mesh_apply_modifiers" => super::mesh_d1::execute_apply_modifiers(args, scene, history),
         "mesh_boolean" => super::mesh_d2::execute_boolean(args, scene, history),
         "mesh_bridge" => super::mesh_d2::execute_bridge(args, scene, history),
-        "mesh_create_billboard" => super::mesh_d2::execute_create_billboard(args, scene, history),
+        "mesh_create_billboard" => {
+            super::mesh_d2::execute_create_billboard(args, scene, history, target_group)
+        }
         "mesh_unwrap_auto" => super::mesh_d2::execute_unwrap_auto(args, scene, history),
         other => Err(AiError::UnknownTool(other.to_string())),
     }

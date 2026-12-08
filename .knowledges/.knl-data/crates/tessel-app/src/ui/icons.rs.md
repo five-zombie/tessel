@@ -16,4 +16,4 @@
 - `pixel_tool_icon` (function, line 444) calls 0 linked, 6 skipped (local-receiver 6)
 - `voxel_tool_icon` (function, line 456) calls 0 linked, 6 skipped (local-receiver 6)
 - `primitive_icon` (function, line 468) calls 0 linked, 7 skipped (local-receiver 7)
-- `all_tool_icons_paint_without_panic` (function, line 485) calls 8 linked, 8 skipped (local-receiver 6, external-callee 2)
+- `all_tool_icons_paint_without_panic_and_have_valid_font_glyphs` (function, line 485) calls 8 linked, 23 skipped (local-receiver 21, external-callee 2)

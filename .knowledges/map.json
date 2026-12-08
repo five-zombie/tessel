@@ -127,6 +127,7 @@
       "order": 6,
       "meta": "Laporan audit, gap analysis, dan evaluasi arsitektur",
       "docs": {
+        "studio-strict-group-invariant-leaks_v1.md": { "title": "Studio Strict Group Invariant Leaks & Outliner Expand Glyph v1", "order": 0 },
         "phase-ar2-audit_v1.md": { "title": "Phase AR2 Audit: Legacy Converter Hardening & Batch/Interop QA v1", "order": 0 },
         "modular-studio-format-and-per-ref-render_v1.md": { "title": "Modular Studio Format (MessagePack+Zstd) & Per-Ref Render v1", "order": 0 },
         "mcp-tunnel-connecting-latency_v1.md": { "title": "MCP Tunnel \"Connecting\" Latency v1", "order": 1 },

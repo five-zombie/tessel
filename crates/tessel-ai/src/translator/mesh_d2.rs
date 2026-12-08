@@ -527,6 +527,7 @@ pub(super) fn execute_create_billboard(
     args: &Value,
     scene: &mut SceneState,
     history: &mut HistoryStack,
+    target_group: Option<&tessel_core::GroupPath>,
 ) -> Result<Value, AiError> {
     let name = parse_opt_str(args, "name")?
         .map(str::trim)
@@ -664,13 +665,16 @@ pub(super) fn execute_create_billboard(
         ..Transform::default()
     };
 
-    history.execute(
+    super::guards::execute_node_creation(
+        history,
         scene,
         Command::CreateBillboardMesh {
             name: name.clone(),
             params,
             transform,
         },
+        target_group,
+        None,
     )?;
 
     let node_id = scene

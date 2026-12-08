@@ -167,7 +167,7 @@ impl ToolIcon {
             Self::SceneCamera => r::VIDEO_CAMERA,
             Self::CameraGizmo => r::APERTURE,
             Self::Keyboard => r::KEYBOARD,
-            Self::LoopCut => "┼",
+            Self::LoopCut => r::INTERSECT,
         }
     }
 }
@@ -482,8 +482,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_tool_icons_paint_without_panic() {
+    fn all_tool_icons_paint_without_panic_and_have_valid_font_glyphs() {
         let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+        ctx.set_fonts(fonts);
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -509,6 +512,32 @@ mod tests {
                     let (icon, tip) = primitive_icon(kind);
                     let _ = icon_button(ui, icon, tip, false);
                 }
+                // F5: Verify every ToolIcon glyph resolves to a real non-fallback glyph in the loaded font.
+                let font_id = egui::FontId::proportional(14.0);
+                ui.fonts(|fonts| {
+                    for icon in ALL {
+                        let glyph = icon.glyph();
+                        assert!(!glyph.is_empty(), "{icon:?} has empty glyph");
+                        for ch in glyph.chars() {
+                            let galley = fonts.layout_no_wrap(
+                                ch.to_string(),
+                                font_id.clone(),
+                                egui::Color32::WHITE,
+                            );
+                            let missing = galley
+                                .rows
+                                .first()
+                                .and_then(|r| r.glyphs.first())
+                                .map(|g| g.chr == '\u{FFFD}' || g.uv_rect.size == egui::Vec2::ZERO)
+                                .unwrap_or(true);
+                            assert!(
+                                !missing,
+                                "ToolIcon::{icon:?} glyph U+{:04X} is missing from loaded fonts (would render as tofu box)",
+                                ch as u32
+                            );
+                        }
+                    }
+                });
             });
         });
     }

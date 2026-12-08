@@ -940,6 +940,24 @@ pub enum Command {
         #[serde(default)]
         create_main_group: Option<String>,
     },
+    /// Marks or clears the explicit `.tesselstudio` workspace invariant flag.
+    SetStudioWorkspace(bool),
+    /// Atomically creates a `.tesselstudio` Main Group (`group-scenes/<main>`) or Child Group
+    /// (`group-scenes/<main>/<child>`) along with its anchor `Group` node and `RenderRefEntry`.
+    CreateStudioGroup {
+        group_path: crate::scene::GroupPath,
+        name: String,
+        type_file: crate::scene::GroupTypeFile,
+        transform: Transform,
+    },
+    /// Atomically executes a single-node creation command inside a registered `.tesselstudio`
+    /// Child Group (`group-scenes/<main>/<child>`), parenting the node and updating `member_node_ids`.
+    CreateInStudioChildGroup {
+        child_group_path: crate::scene::GroupPath,
+        #[serde(default)]
+        parent_node: Option<NodeId>,
+        command: Box<Command>,
+    },
     Transaction(Vec<Command>),
 }
 
@@ -967,6 +985,7 @@ pub enum UndoDelta {
         previous_light: Option<crate::scene::SceneLight>,
         previous_decal: Option<crate::scene::DecalNode>,
         previous_render_refs: Vec<(crate::scene::GroupPath, bool, bool)>,
+        removed_render_ref: Option<(crate::scene::GroupPath, Box<crate::scene::RenderRefEntry>)>,
     },
     RestoreSelection(Option<NodeId>),
     RestoreNodeTransform {
@@ -976,6 +995,11 @@ pub enum UndoDelta {
     RestoreNodeParent {
         node_id: NodeId,
         previous: Option<NodeId>,
+        moved_render_refs: Vec<(
+            NodeId,
+            Option<crate::scene::GroupPath>,
+            crate::scene::GroupPath,
+        )>,
     },
     RestoreLightDirection {
         azimuth: f32,
@@ -1266,6 +1290,13 @@ pub enum UndoDelta {
         previous_rig: Option<Box<CharacterRig>>,
         rig_was_modified: bool,
     },
+    RestoreStudioWorkspace(bool),
+    RemoveStudioGroup {
+        id: NodeId,
+        group_path: crate::scene::GroupPath,
+        previous_selection: Option<NodeId>,
+        previous_studio_workspace: bool,
+    },
     Transaction(Vec<UndoDelta>),
 }
 
@@ -1277,6 +1308,39 @@ pub(super) fn insert_validated_scene_node(
     transform: Transform,
 ) -> Result<(NodeId, Option<NodeId>), CoreError> {
     let name = crate::scene::validate_node_name(raw_name)?;
+    let studio_target_child_gp = if scene.is_studio_workspace() && !scene.bypass_studio_create_guard
+    {
+        let Some(pid) = parent else {
+            return Err(CoreError::StudioHierarchyViolation(format!(
+                "cannot create '{name}' ({kind:?}) at scene root in TesselStudio; place objects inside a Child Group (or create groups via Command::CreateStudioGroup)"
+            )));
+        };
+        if let Some(main_gp) = crate::scene::is_node_studio_main_group_root(scene, pid) {
+            return Err(CoreError::StudioHierarchyViolation(format!(
+                "cannot create '{name}' ({kind:?}) directly under Main Group '{}'; place objects inside a Child Group (or create Child Groups via Command::CreateStudioGroup)",
+                main_gp.as_str()
+            )));
+        }
+        let Some(child_gp) = crate::scene::resolve_studio_child_group_for_node(scene, pid) else {
+            return Err(CoreError::StudioHierarchyViolation(format!(
+                "parent node {} is not inside a registered TesselStudio Child Group ('group-scenes/<main>/<child>')",
+                pid.0
+            )));
+        };
+        if let Some(entry) = scene.render_refs.get(&child_gp) {
+            if !entry.type_file.allows_node_kind(kind) {
+                return Err(CoreError::GroupTypeMismatch {
+                    group_path: child_gp.to_string(),
+                    expected: entry.type_file.to_string(),
+                    kind,
+                });
+            }
+        }
+        Some(child_gp)
+    } else {
+        None
+    };
+
     let id = scene.allocate_node_id();
     let previous_selection = scene.selected_node;
     scene.nodes.insert(
@@ -1290,6 +1354,13 @@ pub(super) fn insert_validated_scene_node(
             transform,
         },
     );
+    if let Some(child_gp) = studio_target_child_gp {
+        if let Some(entry) = scene.render_refs.get_mut(&child_gp) {
+            entry.member_node_ids.insert(id);
+            entry.dirty = true;
+        }
+        let _ = scene.recompute_render_ref_bounds(&child_gp);
+    }
     scene.selected_node = Some(id);
     scene.selected_face = None;
     scene.mesh_selection.clear();
@@ -1355,7 +1426,10 @@ impl Command {
             | Self::UpsertRenderRef(..)
             | Self::RemoveRenderRef(..)
             | Self::SetGroupTypeFile { .. }
-            | Self::ImportModuleGroup { .. } => scene_cmd::apply(self, scene),
+            | Self::ImportModuleGroup { .. }
+            | Self::SetStudioWorkspace(..)
+            | Self::CreateStudioGroup { .. }
+            | Self::CreateInStudioChildGroup { .. } => scene_cmd::apply(self, scene),
             Self::CreateVoxelVolume { .. }
             | Self::ImportVoxelVolume { .. }
             | Self::SetVoxels { .. }
@@ -1609,7 +1683,10 @@ pub(super) fn bump_generation_counters_for_delta(delta: &UndoDelta, scene: &mut 
             scene.bump_lighting_gen();
             scene.bump_render_settings_gen();
         }
-        UndoDelta::RemovePrefabSubtree { .. } | UndoDelta::RemoveImportedModuleGroup { .. } => {
+        UndoDelta::RemovePrefabSubtree { .. }
+        | UndoDelta::RemoveImportedModuleGroup { .. }
+        | UndoDelta::RemoveStudioGroup { .. }
+        | UndoDelta::RestoreStudioWorkspace(..) => {
             scene.bump_geometry_gen();
             scene.bump_transform_gen();
             scene.bump_lighting_gen();

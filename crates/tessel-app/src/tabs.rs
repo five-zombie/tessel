@@ -176,6 +176,7 @@ pub fn create_project_scene(kind: NewProjectKind) -> Result<(SceneState, History
         ]),
         NewProjectKind::TesselStudio => Command::Transaction(vec![
             Command::SetMode(tessel_core::AppMode::LowPoly),
+            Command::SetStudioWorkspace(true),
             Command::SetStudioRenderConfig(StudioRenderConfig::studio_default()),
         ]),
     };
@@ -216,10 +217,11 @@ pub fn infer_bundle_kind(scene: &SceneState, path: Option<&Path>) -> BundleKind 
             return BundleKind::Studio;
         }
     }
-    if scene
-        .render_refs
-        .keys()
-        .any(|gp| !gp.is_single_asset_root())
+    if scene.studio_workspace
+        || scene
+            .render_refs
+            .keys()
+            .any(|gp| !gp.is_single_asset_root())
     {
         return BundleKind::Studio;
     }
@@ -955,24 +957,44 @@ mod tests {
         let mut mgr = make_manager();
         let parent_id = mgr.active_id();
         let tab = mgr.active_mut();
+        let gp_main = tessel_core::GroupPath::studio_group("tower_main").unwrap();
+        let gp = gp_main.join("tower").unwrap();
         tab.history
             .execute(
                 &mut tab.scene,
-                Command::CreatePrimitiveMesh {
-                    name: "Tower".into(),
-                    kind: tessel_core::PrimitiveKind::Cube,
-                    size: 1.0,
-                    material: tessel_core::PaletteIndex::DEFAULT_ACTIVE,
+                Command::CreateStudioGroup {
+                    group_path: gp_main,
+                    name: "tower_main".into(),
+                    type_file: tessel_core::GroupTypeFile::LowPoly,
+                    transform: tessel_core::Transform::default(),
                 },
             )
             .unwrap();
-        let nid = tab.scene.selected_node.unwrap();
-        let gp = tessel_core::GroupPath::studio_group("tower").unwrap();
-        let mut entry =
-            tessel_core::RenderRefEntry::new(gp.clone(), tessel_core::GroupTypeFile::LowPoly);
-        entry.member_node_ids.insert(nid);
         tab.history
-            .execute(&mut tab.scene, Command::UpsertRenderRef(entry))
+            .execute(
+                &mut tab.scene,
+                Command::CreateStudioGroup {
+                    group_path: gp.clone(),
+                    name: "tower".into(),
+                    type_file: tessel_core::GroupTypeFile::LowPoly,
+                    transform: tessel_core::Transform::default(),
+                },
+            )
+            .unwrap();
+        tab.history
+            .execute(
+                &mut tab.scene,
+                Command::CreateInStudioChildGroup {
+                    child_group_path: gp.clone(),
+                    parent_node: None,
+                    command: Box::new(Command::CreatePrimitiveMesh {
+                        name: "Tower".into(),
+                        kind: tessel_core::PrimitiveKind::Cube,
+                        size: 1.0,
+                        material: tessel_core::PaletteIndex::DEFAULT_ACTIVE,
+                    }),
+                },
+            )
             .unwrap();
 
         let ext1 = tessel_core::extract_virtual_studio_group(&tab.scene, Some(&gp), None).unwrap();

@@ -27,6 +27,7 @@ pub(super) fn execute(
     history: &mut HistoryStack,
     allowed_export_dir: &Path,
     active_workspace: Option<&tessel_io::WorkspaceEntry>,
+    target_group: Option<&tessel_core::GroupPath>,
 ) -> Result<Value, AiError> {
     match name {
         "voxel_create_volume" => {
@@ -35,7 +36,13 @@ pub(super) fn execute(
                 .and_then(Value::as_str)
                 .unwrap_or("Voxel Volume")
                 .to_string();
-            history.execute(scene, Command::CreateVoxelVolume { name: name.clone() })?;
+            super::guards::execute_node_creation(
+                history,
+                scene,
+                Command::CreateVoxelVolume { name: name.clone() },
+                target_group,
+                None,
+            )?;
             let node_id = scene.selected_node.map_or(0, |n| n.0);
             Ok(json!({ "ok": true, "node_id": node_id, "name": name }))
         }
@@ -98,7 +105,13 @@ pub(super) fn execute(
                 })
                 .collect();
             let count = edits.len();
-            history.execute(scene, Command::CreateVoxelVolume { name: name.clone() })?;
+            super::guards::execute_node_creation(
+                history,
+                scene,
+                Command::CreateVoxelVolume { name: name.clone() },
+                target_group,
+                None,
+            )?;
             let node_id = scene
                 .selected_node
                 .ok_or_else(|| AiError::InvalidArguments("failed to create voxel volume".into()))?;
@@ -368,13 +381,17 @@ pub(super) fn execute(
                     .into_result()?
             };
             let eff_iters = remesh.effective_smooth_iterations();
-            history.execute(
+            super::guards::execute_studio_conversion(
+                history,
                 scene,
                 Command::ConvertVoxelToLowPoly {
                     voxel_node_id,
                     name,
                     remesh,
                 },
+                target_group,
+                "converted_lowpoly",
+                tessel_core::GroupTypeFile::LowPoly,
             )?;
             let new_id = scene.selected_node;
             let (vertices, faces, triangles, out_smooth) = new_id

@@ -355,6 +355,7 @@ pub fn estimate_command_bytes(cmd: &Command) -> usize {
             });
             nodes_bytes.saturating_add(rig.as_deref().map_or(0, estimate_character_rig_bytes))
         }
+        Command::CreateInStudioChildGroup { command, .. } => estimate_command_bytes(command),
         Command::Transaction(cmds) => cmds.iter().fold(0usize, |acc, c| {
             acc.saturating_add(estimate_command_bytes(c))
         }),

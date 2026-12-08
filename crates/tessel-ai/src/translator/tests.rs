@@ -6306,7 +6306,7 @@ fn x1_node_name_parity_for_prefab_save_and_node_tint() {
 
 #[test]
 fn mf6_tessel_change_pagination_dry_run_gpu_budget_and_delta_rollback() {
-    use tessel_core::{GroupPath, GroupTypeFile, RenderRefEntry};
+    use tessel_core::{GroupPath, GroupTypeFile};
 
     let mut scene = SceneState::new();
     let mut history = HistoryStack::new();
@@ -6314,21 +6314,39 @@ fn mf6_tessel_change_pagination_dry_run_gpu_budget_and_delta_rollback() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    // Register 3 distinct studio groups in `studio/ref`.
+    // Register 3 distinct studio MainGroup -> ChildGroup pairs in `studio/ref`.
     for gname in ["zone_a", "zone_b", "zone_c"] {
-        let gp = GroupPath::studio_group(gname).unwrap();
-        let mut entry = RenderRefEntry::new(gp.clone(), GroupTypeFile::LowPoly);
+        let main_gp = GroupPath::studio_group(gname).unwrap();
+        let child_gp = main_gp.join("items").unwrap();
+        tessel_core::Command::CreateStudioGroup {
+            group_path: main_gp.clone(),
+            name: gname.to_string(),
+            type_file: GroupTypeFile::LowPoly,
+            transform: tessel_core::Transform::default(),
+        }
+        .apply(&mut scene)
+        .unwrap();
+        tessel_core::Command::CreateStudioGroup {
+            group_path: child_gp.clone(),
+            name: "items".to_string(),
+            type_file: GroupTypeFile::LowPoly,
+            transform: tessel_core::Transform::default(),
+        }
+        .apply(&mut scene)
+        .unwrap();
+        let entry = scene.render_refs.get_mut(&child_gp).unwrap();
         entry.zone_id = gname.to_string();
         entry.dirty = false;
-        scene.render_refs.insert(gp, entry);
+        scene.render_refs.get_mut(&main_gp).unwrap().dirty = false;
     }
+    let anchor_nodes = scene.nodes.len(); // 3 Main + 3 Child = 6
 
     let targets = json!([
-        { "group_path": "group-scenes/zone_a", "name": "mesh_create_primitive", "arguments": { "name": "BoxA1", "kind": "cube", "size": 1.0 } },
-        { "group_path": "group-scenes/zone_a", "name": "mesh_create_primitive", "arguments": { "name": "BoxA2", "kind": "cube", "size": 1.0 } },
-        { "group_path": "group-scenes/zone_b", "name": "mesh_create_primitive", "arguments": { "name": "BoxB1", "kind": "cube", "size": 1.0 } },
-        { "group_path": "group-scenes/zone_c", "name": "mesh_create_primitive", "arguments": { "name": "BoxC1", "kind": "cube", "size": 1.0 } },
-        { "group_path": "group-scenes/zone_c", "name": "mesh_create_primitive", "arguments": { "name": "BoxC2", "kind": "cube", "size": 1.0 } }
+        { "group_path": "group-scenes/zone_a/items", "name": "mesh_create_primitive", "arguments": { "name": "BoxA1", "kind": "cube", "size": 1.0 } },
+        { "group_path": "group-scenes/zone_a/items", "name": "mesh_create_primitive", "arguments": { "name": "BoxA2", "kind": "cube", "size": 1.0 } },
+        { "group_path": "group-scenes/zone_b/items", "name": "mesh_create_primitive", "arguments": { "name": "BoxB1", "kind": "cube", "size": 1.0 } },
+        { "group_path": "group-scenes/zone_c/items", "name": "mesh_create_primitive", "arguments": { "name": "BoxC1", "kind": "cube", "size": 1.0 } },
+        { "group_path": "group-scenes/zone_c/items", "name": "mesh_create_primitive", "arguments": { "name": "BoxC2", "kind": "cube", "size": 1.0 } }
     ]);
 
     // 1. Dry-run previews affected groups without mutating scene or history.
@@ -6344,11 +6362,11 @@ fn mf6_tessel_change_pagination_dry_run_gpu_budget_and_delta_rollback() {
     assert_eq!(dry["dry_run"], true);
     assert_eq!(dry["planned_count"], 2);
     assert_eq!(dry["next_cursor"], 2);
-    assert_eq!(dry["affected_groups"], json!(["group-scenes/zone_a"]));
-    assert_eq!(scene.nodes.len(), 0);
+    assert_eq!(dry["affected_groups"], json!(["group-scenes/zone_a/items"]));
+    assert_eq!(scene.nodes.len(), anchor_nodes);
     assert_eq!(history.undo_len(), 0);
 
-    // 2. Paginated execution with `gpu_rebuild_budget: 2` stops before touching 3rd distinct group (`zone_c`).
+    // 2. Paginated execution with `gpu_rebuild_budget: 2` stops before touching 3rd distinct group (`zone_c/items`).
     let page1 = execute_tool_call(
         "tessel_change",
         &json!({ "targets": targets, "cursor": 0, "max_targets": 5, "gpu_rebuild_budget": 2 }),
@@ -6361,10 +6379,10 @@ fn mf6_tessel_change_pagination_dry_run_gpu_budget_and_delta_rollback() {
     assert_eq!(page1["applied_count"], 3);
     assert_eq!(page1["gpu_budget_reached"], true);
     assert_eq!(page1["next_cursor"], 3);
-    assert_eq!(scene.nodes.len(), 3);
-    assert!(scene.render_refs[&GroupPath::studio_group("zone_a").unwrap()].dirty);
-    assert!(scene.render_refs[&GroupPath::studio_group("zone_b").unwrap()].dirty);
-    assert!(!scene.render_refs[&GroupPath::studio_group("zone_c").unwrap()].dirty);
+    assert_eq!(scene.nodes.len(), anchor_nodes + 3);
+    assert!(scene.render_refs[&GroupPath::new("group-scenes/zone_a/items").unwrap()].dirty);
+    assert!(scene.render_refs[&GroupPath::new("group-scenes/zone_b/items").unwrap()].dirty);
+    assert!(!scene.render_refs[&GroupPath::new("group-scenes/zone_c/items").unwrap()].dirty);
 
     // 3. Resume from `next_cursor: 3` to finish remaining 2 targets.
     let page2 = execute_tool_call(
@@ -6379,8 +6397,9 @@ fn mf6_tessel_change_pagination_dry_run_gpu_budget_and_delta_rollback() {
     assert_eq!(page2["applied_count"], 2);
     assert!(page2["next_cursor"].is_null());
     assert!(page2.get("results").is_none());
-    assert_eq!(scene.nodes.len(), 5);
-    assert!(scene.render_refs[&GroupPath::studio_group("zone_c").unwrap()].dirty);
+    assert_eq!(scene.nodes.len(), anchor_nodes + 5);
+    assert!(scene.render_refs[&GroupPath::new("group-scenes/zone_c/items").unwrap()].dirty);
+    assert!(tessel_core::validate_studio_hierarchy(&scene).is_ok());
 
     // 4. Atomic Delta-Journal rollback reverts entire page on error without leaving partial nodes.
     let nodes_before = scene.nodes.len();
@@ -6389,8 +6408,8 @@ fn mf6_tessel_change_pagination_dry_run_gpu_budget_and_delta_rollback() {
         "tessel_change",
         &json!({
             "targets": [
-                { "group_path": "group-scenes/zone_a", "name": "mesh_create_primitive", "arguments": { "name": "TempOk", "kind": "cube", "size": 1.0 } },
-                { "group_path": "group-scenes/zone_a", "name": "scene_delete_node", "arguments": { "node_id": 999999 } }
+                { "group_path": "group-scenes/zone_a/items", "name": "mesh_create_primitive", "arguments": { "name": "TempOk", "kind": "cube", "size": 1.0 } },
+                { "group_path": "group-scenes/zone_a/items", "name": "scene_delete_node", "arguments": { "node_id": 999999 } }
             ]
         }),
         &mut scene,
@@ -6416,32 +6435,60 @@ fn mf6_tessel_change_pagination_dry_run_gpu_budget_and_delta_rollback() {
 
 #[test]
 fn mf6_scene_inspect_paginated_group_scoped_and_studio_ref_bounds() {
-    use tessel_core::{GroupPath, GroupTypeFile, RenderRefEntry};
+    use tessel_core::{GroupPath, GroupTypeFile};
 
     let mut scene = SceneState::new();
     let mut history = HistoryStack::new();
     let dir = std::env::temp_dir();
 
-    let gp_showroom = GroupPath::studio_group("zona_f_showroom").unwrap();
-    let gp_signage = GroupPath::studio_group("papan_menu_digital").unwrap();
-    let mut ref_a = RenderRefEntry::new(gp_showroom.clone(), GroupTypeFile::LowPoly);
-    ref_a.zone_id = "floor_1".to_string();
-    let mut ref_b = RenderRefEntry::new(gp_signage.clone(), GroupTypeFile::Pixel);
-    ref_b.zone_id = "floor_2".to_string();
-    scene.render_refs.insert(gp_showroom.clone(), ref_a);
-    scene.render_refs.insert(gp_signage.clone(), ref_b);
+    let gp_showroom_main = GroupPath::studio_group("zona_f_showroom").unwrap();
+    let gp_showroom = gp_showroom_main.join("pillars").unwrap();
+    let gp_signage_main = GroupPath::studio_group("papan_menu_digital").unwrap();
+    let gp_signage = gp_signage_main.join("screens").unwrap();
+    for (main_gp, child_gp, tf, zone) in [
+        (
+            &gp_showroom_main,
+            &gp_showroom,
+            GroupTypeFile::LowPoly,
+            "floor_1",
+        ),
+        (
+            &gp_signage_main,
+            &gp_signage,
+            GroupTypeFile::Pixel,
+            "floor_2",
+        ),
+    ] {
+        tessel_core::Command::CreateStudioGroup {
+            group_path: main_gp.clone(),
+            name: main_gp.leaf().to_string(),
+            type_file: tf,
+            transform: tessel_core::Transform::default(),
+        }
+        .apply(&mut scene)
+        .unwrap();
+        tessel_core::Command::CreateStudioGroup {
+            group_path: child_gp.clone(),
+            name: child_gp.leaf().to_string(),
+            type_file: tf,
+            transform: tessel_core::Transform::default(),
+        }
+        .apply(&mut scene)
+        .unwrap();
+        scene.render_refs.get_mut(child_gp).unwrap().zone_id = zone.to_string();
+    }
 
-    // Populate 5 meshes in zona_f_showroom and 1 pixel canvas in papan_menu_digital via tessel_change.
+    // Populate 5 meshes in zona_f_showroom/pillars and 1 pixel canvas in papan_menu_digital/screens via tessel_change.
     let mut targets = Vec::new();
     for i in 0..5 {
         targets.push(json!({
-            "group_path": "group-scenes/zona_f_showroom",
+            "group_path": "group-scenes/zona_f_showroom/pillars",
             "name": "mesh_create_primitive",
             "arguments": { "name": format!("Pillar_{i}"), "kind": "cube", "size": 1.0, "position": [i as f32 * 2.0, 0.0, 0.0] }
         }));
     }
     targets.push(json!({
-        "group_path": "group-scenes/papan_menu_digital",
+        "group_path": "group-scenes/papan_menu_digital/screens",
         "name": "pixel_create_canvas",
         "arguments": { "name": "MenuBoard", "width": 16, "height": 16 }
     }));
@@ -6453,12 +6500,13 @@ fn mf6_scene_inspect_paginated_group_scoped_and_studio_ref_bounds() {
         &dir,
     )
     .unwrap();
+    assert!(tessel_core::validate_studio_hierarchy(&scene).is_ok());
 
     // Scoped + paginated inspect with `include_bounds: false`, `summary_only: true`, `include_palette: false`.
     let page1 = execute_tool_call(
         "scene_inspect",
         &json!({
-            "group_path": "group-scenes/zona_f_showroom",
+            "group_path": "group-scenes/zona_f_showroom/pillars",
             "limit": 2,
             "offset": 0,
             "include_bounds": false,
@@ -6473,8 +6521,8 @@ fn mf6_scene_inspect_paginated_group_scoped_and_studio_ref_bounds() {
     assert_eq!(page1["ok"], true);
     assert!(page1.get("palette").is_none());
     let sc = &page1["scene"];
-    assert_eq!(sc["total_nodes"], 6);
-    assert_eq!(sc["filtered_nodes"], 5);
+    assert_eq!(sc["total_nodes"], 10); // 4 group anchors + 5 pillars + 1 canvas
+    assert_eq!(sc["filtered_nodes"], 6); // pillars child group anchor + 5 pillars
     assert_eq!(sc["returned_nodes"], 2);
     assert_eq!(sc["has_more"], true);
     assert_eq!(sc["next_offset"], 2);
@@ -6484,17 +6532,20 @@ fn mf6_scene_inspect_paginated_group_scoped_and_studio_ref_bounds() {
     assert!(nodes[0].get("world_bounds").is_none());
     let groups = sc["groups"].as_array().unwrap();
     assert_eq!(groups.len(), 1);
-    assert_eq!(groups[0]["group_path"], "group-scenes/zona_f_showroom");
+    assert_eq!(
+        groups[0]["group_path"],
+        "group-scenes/zona_f_showroom/pillars"
+    );
     assert_eq!(groups[0]["type_file"], "low-poly");
     assert_eq!(groups[0]["zone_id"], "floor_1");
-    assert_eq!(groups[0]["member_count"], 5);
+    assert_eq!(groups[0]["member_count"], 6);
     assert!(groups[0]["world_aabb"]["max"][0].as_f64().unwrap() > 7.0);
 
-    // Fetch final page (offset 4, limit 2 -> 1 node, has_more=false, next_offset=null).
+    // Fetch final page (offset 4, limit 2 -> 2 nodes, has_more=false, next_offset=null).
     let page3 = execute_tool_call(
         "scene_inspect",
         &json!({
-            "group_path": "group-scenes/zona_f_showroom",
+            "group_path": "group-scenes/zona_f_showroom/pillars",
             "limit": 2,
             "offset": 4,
             "include_bounds": false,
@@ -6505,7 +6556,7 @@ fn mf6_scene_inspect_paginated_group_scoped_and_studio_ref_bounds() {
         &dir,
     )
     .unwrap();
-    assert_eq!(page3["scene"]["returned_nodes"], 1);
+    assert_eq!(page3["scene"]["returned_nodes"], 2);
     assert_eq!(page3["scene"]["has_more"], false);
     assert!(page3["scene"]["next_offset"].is_null());
 
@@ -6533,7 +6584,7 @@ fn mf6_scene_inspect_paginated_group_scoped_and_studio_ref_bounds() {
 
 #[test]
 fn mf6_project_import_module_and_reject_nested_tesselstudio() {
-    use tessel_core::{GroupPath, GroupTypeFile, RenderRefEntry};
+    use tessel_core::{GroupPath, GroupTypeFile};
     use tessel_io::{save_asset_bundle, save_studio_bundle, SaveBundleOptions};
 
     let dir = std::env::temp_dir().join("tessel_mf6_import_module_test");
@@ -6559,12 +6610,17 @@ fn mf6_project_import_module_and_reject_nested_tesselstudio() {
     )
     .unwrap();
 
-    // Build a `.tesselstudio` bundle inside sandbox (must be rejected when imported into studio).
+    // Build a valid `.tesselstudio` bundle inside sandbox (must be rejected when imported into studio).
     let mut studio_src = SceneState::new();
     let gp = GroupPath::studio_group("hall").unwrap();
-    studio_src
-        .render_refs
-        .insert(gp.clone(), RenderRefEntry::new(gp, GroupTypeFile::LowPoly));
+    tessel_core::Command::CreateStudioGroup {
+        group_path: gp,
+        name: "hall".to_string(),
+        type_file: GroupTypeFile::LowPoly,
+        transform: tessel_core::Transform::default(),
+    }
+    .apply(&mut studio_src)
+    .unwrap();
     let studio_bundle_path = dir.join("nested.tesselstudio");
     save_studio_bundle(
         &studio_bundle_path,
@@ -6979,29 +7035,38 @@ fn mf6_type_file_guard_enforces_medium_and_poly_tier_limits_across_mcp_tools() {
     // 2. `.tesselstudio` with `low-poly` vs `mid-poly` vs `voxel` groups.
     let mut studio = SceneState::new();
     let mut hist = HistoryStack::new();
-    let gp_low = GroupPath::studio_group("arch_low").unwrap();
-    let gp_mid = GroupPath::studio_group("hero_mid").unwrap();
-    let gp_vox = GroupPath::studio_group("props_vox").unwrap();
-    studio.render_refs.insert(
-        gp_low.clone(),
-        RenderRefEntry::new(gp_low.clone(), GroupTypeFile::LowPoly),
-    );
-    studio.render_refs.insert(
-        gp_mid.clone(),
-        RenderRefEntry::new(gp_mid.clone(), GroupTypeFile::MidPoly),
-    );
-    studio.render_refs.insert(
-        gp_vox.clone(),
-        RenderRefEntry::new(gp_vox.clone(), GroupTypeFile::Voxel),
-    );
+    for (mname, cname, tf) in [
+        ("arch_low", "walls", GroupTypeFile::LowPoly),
+        ("hero_mid", "heroes", GroupTypeFile::MidPoly),
+        ("props_vox", "crates", GroupTypeFile::Voxel),
+    ] {
+        let mgp = GroupPath::studio_group(mname).unwrap();
+        let cgp = mgp.join(cname).unwrap();
+        tessel_core::Command::CreateStudioGroup {
+            group_path: mgp,
+            name: mname.to_string(),
+            type_file: tf,
+            transform: tessel_core::Transform::default(),
+        }
+        .apply(&mut studio)
+        .unwrap();
+        tessel_core::Command::CreateStudioGroup {
+            group_path: cgp,
+            name: cname.to_string(),
+            type_file: tf,
+            transform: tessel_core::Transform::default(),
+        }
+        .apply(&mut studio)
+        .unwrap();
+    }
 
     let res = execute_tool_call(
         "tessel_change",
         &json!({
             "targets": [
-                { "group_path": "group-scenes/arch_low", "name": "mesh_create_primitive", "arguments": { "name": "LowWall", "kind": "cube", "size": 1.0 } },
-                { "group_path": "group-scenes/hero_mid", "name": "mesh_create_primitive", "arguments": { "name": "MidHero", "kind": "cube", "size": 1.0 } },
-                { "group_path": "group-scenes/props_vox", "name": "voxel_create_volume", "arguments": { "name": "VoxCrate" } }
+                { "group_path": "group-scenes/arch_low/walls", "name": "mesh_create_primitive", "arguments": { "name": "LowWall", "kind": "cube", "size": 1.0 } },
+                { "group_path": "group-scenes/hero_mid/heroes", "name": "mesh_create_primitive", "arguments": { "name": "MidHero", "kind": "cube", "size": 1.0 } },
+                { "group_path": "group-scenes/props_vox/crates", "name": "voxel_create_volume", "arguments": { "name": "VoxCrate" } }
             ]
         }),
         &mut studio,
@@ -7070,7 +7135,85 @@ fn mf6_type_file_guard_enforces_medium_and_poly_tier_limits_across_mcp_tools() {
         &dir,
     )
     .unwrap_err();
+
     assert_eq!(subdiv_mid_3.structured_code(), "GROUP_TYPE_MISMATCH");
+}
+
+#[test]
+fn f3_mcp_mesh_import_mesh_create_and_batch_enforce_studio_3_level_hierarchy() {
+    let dir = std::env::temp_dir().join("tessel_f3_studio_mcp_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Prepare a small .obj file inside sandbox.
+    let obj_path = dir.join("crate_unit.obj");
+    std::fs::write(&obj_path, "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n").unwrap();
+
+    // 1. In a Studio workspace with no ChildGroup selected, mesh_create_primitive is rejected at root.
+    let mut studio = SceneState::new();
+    studio.studio_workspace = true;
+    let mut history = HistoryStack::new();
+    let create_err = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "LooseMesh", "kind": "cube", "size": 1.0 }),
+        &mut studio,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(create_err.structured_code(), "STUDIO_HIERARCHY_VIOLATION");
+
+    // 2. mesh_import in a Studio workspace automatically wraps into MainGroup -> ChildGroup -> Object!
+    let imp = execute_tool_call(
+        "mesh_import",
+        &json!({ "filename": "crate_unit.obj", "name": "CrateUnit" }),
+        &mut studio,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(imp["ok"], true);
+    assert_eq!(imp["main_group_path"], "group-scenes/crateunit");
+    assert_eq!(imp["group_path"], "group-scenes/crateunit/crateunit");
+    assert!(tessel_core::validate_studio_hierarchy(&studio).is_ok());
+
+    // 3. With the newly imported mesh/ChildGroup selected, mesh_create_primitive places the new mesh
+    //    inside the active ChildGroup (maintaining strict 3-level invariant) and Undo/Redo works!
+    let created = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "SubProp", "kind": "cube", "size": 0.5 }),
+        &mut studio,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(created["ok"], true);
+    assert!(tessel_core::validate_studio_hierarchy(&studio).is_ok());
+    history.undo(&mut studio).unwrap();
+    assert!(tessel_core::validate_studio_hierarchy(&studio).is_ok());
+    history.redo(&mut studio).unwrap();
+    assert!(tessel_core::validate_studio_hierarchy(&studio).is_ok());
+
+    // 4. Batch runner saving to `.tesselstudio` wraps loose assets into valid 3-level hierarchy on disk.
+    let batch_out = dir.join("batch_scene.tesselstudio");
+    let cfg = crate::batch::BatchConfig {
+        open_path: None,
+        operations: vec![crate::batch::BatchOperation {
+            tool: "mesh_create_primitive".into(),
+            args: json!({ "name": "BatchCube", "kind": "cube", "size": 1.0 }),
+        }],
+        save_path: Some(batch_out.clone()),
+        save_format: crate::batch::BatchSaveFormat::Auto,
+        export_dir: dir.clone(),
+        export_filename: None,
+        export_preset: tessel_io::ExportPreset::Godot4,
+    };
+    let report = crate::batch::run_batch(&cfg).unwrap();
+    assert_eq!(report.operations_executed, 1);
+    let loaded = tessel_io::load_studio_bundle(&batch_out).unwrap();
+    assert!(tessel_core::validate_studio_hierarchy(&loaded.scene).is_ok());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

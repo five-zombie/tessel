@@ -2279,6 +2279,54 @@ fn outliner_add_tooltip(scene: &SceneState) -> &'static str {
     }
 }
 
+fn create_studio_outliner_node_command(
+    scene: &SceneState,
+    child_group_path: &tessel_core::GroupPath,
+) -> Option<Command> {
+    let tf = scene.render_refs.get(child_group_path)?.type_file;
+    let inner = match tf {
+        tessel_core::GroupTypeFile::Pixel => Command::CreatePixelCanvas {
+            name: next_outliner_node_name(scene, "Sprite 32x32"),
+            width: 32,
+            height: 32,
+        },
+        tessel_core::GroupTypeFile::Voxel => Command::CreateVoxelVolume {
+            name: next_outliner_node_name(scene, "Voxel Volume"),
+        },
+        tessel_core::GroupTypeFile::LowPoly
+        | tessel_core::GroupTypeFile::LowMidPoly
+        | tessel_core::GroupTypeFile::MidPoly
+        | tessel_core::GroupTypeFile::MidHighPoly => Command::CreatePrimitiveMesh {
+            name: next_outliner_node_name(scene, "Mesh"),
+            kind: tessel_core::PrimitiveKind::Cube,
+            size: 0.8,
+            material: scene.active_color,
+        },
+    };
+    Some(Command::CreateInStudioChildGroup {
+        child_group_path: child_group_path.clone(),
+        parent_node: None,
+        command: Box::new(inner),
+    })
+}
+
+fn create_studio_outliner_light_command(
+    scene: &SceneState,
+    child_group_path: &tessel_core::GroupPath,
+    kind: tessel_core::SceneLightKind,
+) -> Option<Command> {
+    let tf = scene.render_refs.get(child_group_path)?.type_file;
+    if !tf.allows_node_kind(tessel_core::NodeKind::Light) {
+        return None;
+    }
+    let inner = create_outliner_light_command(scene, kind);
+    Some(Command::CreateInStudioChildGroup {
+        child_group_path: child_group_path.clone(),
+        parent_node: None,
+        command: Box::new(inner),
+    })
+}
+
 fn create_outliner_node_command(scene: &SceneState) -> Command {
     match scene.active_mode {
         AppMode::Pixel => Command::CreatePixelCanvas {
@@ -2559,7 +2607,8 @@ fn show_outliner_section(
     history: &mut HistoryStack,
     outliner_rename: &mut OutlinerRenameState,
 ) {
-    let is_studio_workspace = super::active_tab_is_studio_workspace(ui.ctx());
+    let is_studio_workspace =
+        super::active_tab_is_studio_workspace(ui.ctx()) || scene.is_studio_workspace();
     outliner_rename
         .collapsed_nodes
         .retain(|id| scene.nodes.contains_key(id));
@@ -2581,34 +2630,111 @@ fn show_outliner_section(
 
     let header_width = ui.available_width().max(96.0);
     let add_tooltip = outliner_add_tooltip(scene);
+    let active_studio_child = is_studio_workspace
+        .then(|| {
+            scene
+                .selected_node
+                .and_then(|nid| tessel_core::resolve_studio_child_group_for_node(scene, nid))
+        })
+        .flatten();
+    let active_studio_main = is_studio_workspace
+        .then(|| super::studio_panel::resolve_active_studio_main_group(ui.ctx(), scene))
+        .flatten();
+
     ui.allocate_ui_with_layout(
         egui::vec2(header_width, 22.0),
         egui::Layout::right_to_left(egui::Align::Center),
         |ui| {
-            if outliner_icon_button(ui, ToolIcon::Add, add_tooltip, false, false) {
-                let add_cmd = create_outliner_node_command(scene);
-                super::exec_history(ui.ctx(), history, scene, add_cmd);
-            }
-            if scene.active_mode != AppMode::Pixel {
-                let at_light_cap = scene.scene_lights.len() >= tessel_core::MAX_SCENE_LIGHT_NODES;
-                let tip = if at_light_cap {
-                    "Light limit (64) reached"
-                } else {
-                    "Add Point Light"
+            if is_studio_workspace {
+                let can_add_obj = active_studio_child.is_some();
+                let obj_tip = match &active_studio_child {
+                    Some(cgp) => format!("Add object inside Child Group '{}'", cgp.as_str()),
+                    None => "Select a Child Group first (Main Group -> Child Group -> Object)"
+                        .to_string(),
                 };
-                ui.add_enabled_ui(!at_light_cap, |ui| {
-                    if outliner_text_button(ui, "+ Light", tip) {
-                        let light_cmd = create_outliner_light_command(
-                            scene,
-                            tessel_core::SceneLightKind::Point,
-                        );
-                        super::exec_history(ui.ctx(), history, scene, light_cmd);
+                ui.add_enabled_ui(can_add_obj, |ui| {
+                    if outliner_icon_button(ui, ToolIcon::Add, &obj_tip, false, false) {
+                        if let Some(ref cgp) = active_studio_child {
+                            if let Some(add_cmd) = create_studio_outliner_node_command(scene, cgp) {
+                                super::exec_history(ui.ctx(), history, scene, add_cmd);
+                            }
+                        }
                     }
                 });
-            }
-            if outliner_text_button(ui, "+ Group", "Add Group") {
-                let group_cmd = create_outliner_group_command(scene);
-                super::exec_history(ui.ctx(), history, scene, group_cmd);
+                let at_light_cap = scene.scene_lights.len() >= tessel_core::MAX_SCENE_LIGHT_NODES;
+                let light_allowed = active_studio_child.as_ref().is_some_and(|cgp| {
+                    scene
+                        .render_refs
+                        .get(cgp)
+                        .is_some_and(|e| e.type_file.allows_node_kind(tessel_core::NodeKind::Light))
+                });
+                let light_tip = if at_light_cap {
+                    "Light limit (64) reached"
+                } else if light_allowed {
+                    "Add Point Light inside selected Child Group"
+                } else {
+                    "Select a non-Pixel Child Group to add a Point Light"
+                };
+                ui.add_enabled_ui(!at_light_cap && light_allowed, |ui| {
+                    if outliner_text_button(ui, "+ Light", light_tip) {
+                        if let Some(ref cgp) = active_studio_child {
+                            if let Some(light_cmd) = create_studio_outliner_light_command(
+                                scene,
+                                cgp,
+                                tessel_core::SceneLightKind::Point,
+                            ) {
+                                super::exec_history(ui.ctx(), history, scene, light_cmd);
+                            }
+                        }
+                    }
+                });
+                let child_tip = if active_studio_main.is_some() {
+                    "Add Child Group under selected Main Group"
+                } else {
+                    "Create or select a Main Group first"
+                };
+                ui.add_enabled_ui(active_studio_main.is_some(), |ui| {
+                    if outliner_text_button(ui, "+ Child", child_tip) {
+                        if let Some(ref mgp) = active_studio_main {
+                            super::studio_panel::create_studio_group(
+                                ui.ctx(),
+                                scene,
+                                history,
+                                Some(mgp),
+                            );
+                        }
+                    }
+                });
+                if outliner_text_button(ui, "+ Main", "Add Main Group (group-scenes/<name>)") {
+                    super::studio_panel::create_studio_group(ui.ctx(), scene, history, None);
+                }
+            } else {
+                if outliner_icon_button(ui, ToolIcon::Add, add_tooltip, false, false) {
+                    let add_cmd = create_outliner_node_command(scene);
+                    super::exec_history(ui.ctx(), history, scene, add_cmd);
+                }
+                if scene.active_mode != AppMode::Pixel {
+                    let at_light_cap =
+                        scene.scene_lights.len() >= tessel_core::MAX_SCENE_LIGHT_NODES;
+                    let tip = if at_light_cap {
+                        "Light limit (64) reached"
+                    } else {
+                        "Add Point Light"
+                    };
+                    ui.add_enabled_ui(!at_light_cap, |ui| {
+                        if outliner_text_button(ui, "+ Light", tip) {
+                            let light_cmd = create_outliner_light_command(
+                                scene,
+                                tessel_core::SceneLightKind::Point,
+                            );
+                            super::exec_history(ui.ctx(), history, scene, light_cmd);
+                        }
+                    });
+                }
+                if outliner_text_button(ui, "+ Group", "Add Group") {
+                    let group_cmd = create_outliner_group_command(scene);
+                    super::exec_history(ui.ctx(), history, scene, group_cmd);
+                }
             }
             let title_width = ui.available_width().max(24.0);
             ui.allocate_ui_with_layout(
@@ -2719,6 +2845,11 @@ fn show_outliner_section(
                             ui.spacing_mut().item_spacing.x = 2.0;
                             // Allocate compact right-aligned action buttons first inside a fixed 24px row
                             // so long node names never overlap icons and vertical padding stays tight.
+                            let is_studio_group_anchor = is_studio_workspace
+                                && (tessel_core::is_node_studio_main_group_root(scene, id)
+                                    .is_some()
+                                    || tessel_core::is_node_studio_child_group_root(scene, id)
+                                        .is_some());
                             if outliner_icon_button(ui, ToolIcon::Close, "Delete node", false, true)
                             {
                                 if outliner_rename
@@ -2728,26 +2859,46 @@ fn show_outliner_section(
                                 {
                                     outliner_rename.clear_rename();
                                 }
-                                super::exec_history(
-                                    ui.ctx(),
-                                    history,
-                                    scene,
-                                    Command::DeleteNode(id),
-                                );
+                                let del_cmd = if is_studio_group_anchor {
+                                    let subtree = collect_group_subtree_ids(scene, &[id]);
+                                    if subtree.len() > 1 {
+                                        Command::Transaction(
+                                            subtree
+                                                .into_iter()
+                                                .rev()
+                                                .map(Command::DeleteNode)
+                                                .collect(),
+                                        )
+                                    } else {
+                                        Command::DeleteNode(id)
+                                    }
+                                } else {
+                                    Command::DeleteNode(id)
+                                };
+                                super::exec_history(ui.ctx(), history, scene, del_cmd);
                             }
-                            if outliner_text_button(ui, "Dup", "Duplicate node (Ctrl+D)") {
-                                let dup_name =
-                                    next_outliner_node_name(scene, &format!("{} Copy", row.name));
-                                super::exec_history(
-                                    ui.ctx(),
-                                    history,
-                                    scene,
-                                    Command::DuplicateNode {
-                                        node_id: id,
-                                        name: Some(dup_name),
-                                    },
-                                );
-                            }
+                            ui.add_enabled_ui(!is_studio_group_anchor, |ui| {
+                                let dup_tip = if is_studio_group_anchor {
+                                    "Studio Main/Child Groups use + Main / + Child instead of Duplicate"
+                                } else {
+                                    "Duplicate node (Ctrl+D)"
+                                };
+                                if outliner_text_button(ui, "Dup", dup_tip) {
+                                    let dup_name = next_outliner_node_name(
+                                        scene,
+                                        &format!("{} Copy", row.name),
+                                    );
+                                    super::exec_history(
+                                        ui.ctx(),
+                                        history,
+                                        scene,
+                                        Command::DuplicateNode {
+                                            node_id: id,
+                                            name: Some(dup_name),
+                                        },
+                                    );
+                                }
+                            });
                             if outliner_icon_button(
                                 ui,
                                 ToolIcon::Pencil,
@@ -2806,17 +2957,17 @@ fn show_outliner_section(
                                         ui.add_space(indent);
                                     }
                                     if row.has_children {
-                                        let (glyph, tip) = if row.collapsed {
-                                            ("▸", "Expand children")
+                                        let (icon, tip) = if row.collapsed {
+                                            (ToolIcon::Add, "Expand children")
                                         } else {
-                                            ("▾", "Collapse children")
+                                            (ToolIcon::Remove, "Collapse children")
                                         };
                                         let toggle_btn = egui::Button::new(
-                                            RichText::new(glyph)
+                                            RichText::new(icon.glyph())
                                                 .size(11.0)
                                                 .color(tokens::ON_SURFACE_VARIANT),
                                         )
-                                        .min_size(egui::vec2(14.0, 18.0))
+                                        .min_size(egui::vec2(16.0, 18.0))
                                         .fill(Color32::TRANSPARENT)
                                         .corner_radius(CornerRadius::same(2));
                                         if ui.add(toggle_btn).on_hover_text(tip).clicked() {
@@ -2949,6 +3100,11 @@ fn show_transform_section(
                     }
                 });
             });
+            let is_studio_ws =
+                super::active_tab_is_studio_workspace(ui.ctx()) || scene.is_studio_workspace();
+            let is_studio_anchor = is_studio_ws
+                && (tessel_core::is_node_studio_main_group_root(scene, node_id).is_some()
+                    || tessel_core::is_node_studio_child_group_root(scene, node_id).is_some());
             let current_parent = scene.nodes.get(&node_id).and_then(|n| n.parent);
             let current_parent_label = current_parent
                 .and_then(|pid| scene.nodes.get(&pid).map(|n| n.name.as_str()))
@@ -2960,32 +3116,17 @@ fn show_transform_section(
                         .size(11.0)
                         .color(tokens::ON_SURFACE_VARIANT),
                 );
-                egui::ComboBox::from_id_salt(("node_parent_selector", node_id))
-                    .width(ui.available_width().max(96.0))
-                    .selected_text(current_parent_label)
-                    .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_label(current_parent.is_none(), "None (Root)")
-                            .clicked()
-                            && current_parent.is_some()
-                        {
-                            super::exec_history(
-                                ui.ctx(),
-                                history,
-                                scene,
-                                Command::SetNodeParent {
-                                    node_id,
-                                    parent: None,
-                                },
-                            );
-                        }
-                        let parent_candidates = valid_parent_candidates(scene, node_id);
-                        for (cand_id, cand_name) in &parent_candidates {
-                            ui.push_id(*cand_id, |ui| {
-                                if ui
-                                    .selectable_label(current_parent == Some(*cand_id), cand_name)
-                                    .clicked()
-                                    && current_parent != Some(*cand_id)
+                ui.add_enabled_ui(!is_studio_anchor, |ui| {
+                    let combo_resp =
+                        egui::ComboBox::from_id_salt(("node_parent_selector", node_id))
+                            .width(ui.available_width().max(96.0))
+                            .selected_text(current_parent_label)
+                            .show_ui(ui, |ui| {
+                                if !is_studio_ws
+                                    && ui
+                                        .selectable_label(current_parent.is_none(), "None (Root)")
+                                        .clicked()
+                                    && current_parent.is_some()
                                 {
                                     super::exec_history(
                                         ui.ctx(),
@@ -2993,13 +3134,44 @@ fn show_transform_section(
                                         scene,
                                         Command::SetNodeParent {
                                             node_id,
-                                            parent: Some(*cand_id),
+                                            parent: None,
                                         },
                                     );
                                 }
+                                let parent_candidates = if is_studio_ws {
+                                    tessel_core::valid_studio_parent_candidates(scene, node_id)
+                                } else {
+                                    valid_parent_candidates(scene, node_id)
+                                };
+                                for (cand_id, cand_name) in &parent_candidates {
+                                    ui.push_id(*cand_id, |ui| {
+                                        if ui
+                                            .selectable_label(
+                                                current_parent == Some(*cand_id),
+                                                cand_name,
+                                            )
+                                            .clicked()
+                                            && current_parent != Some(*cand_id)
+                                        {
+                                            super::exec_history(
+                                                ui.ctx(),
+                                                history,
+                                                scene,
+                                                Command::SetNodeParent {
+                                                    node_id,
+                                                    parent: Some(*cand_id),
+                                                },
+                                            );
+                                        }
+                                    });
+                                }
                             });
-                        }
-                    });
+                    if is_studio_anchor {
+                        combo_resp.response.on_disabled_hover_text(
+                            "Studio Main/Child Group anchors preserve strict MainGroup -> ChildGroup -> Object hierarchy",
+                        );
+                    }
+                });
             });
             if scene.active_mode != AppMode::Pixel {
                 let mut gizmo_active = super::viewport::is_transform_gizmo_enabled(
@@ -8442,65 +8614,46 @@ mod tests {
         let mut scene = SceneState::default();
         let mut history = HistoryStack::default();
 
+        let main_gp = tessel_core::GroupPath::new("group-scenes/city_block").unwrap();
+        let child_gp = tessel_core::GroupPath::new("group-scenes/city_block/tower_unit").unwrap();
         history
             .execute(
                 &mut scene,
-                Command::CreateGroupNode {
+                Command::CreateStudioGroup {
+                    group_path: main_gp,
                     name: "city_block".into(),
+                    type_file: tessel_core::GroupTypeFile::LowPoly,
                     transform: tessel_core::Transform::default(),
-                    parent: None,
                 },
             )
             .unwrap();
         let main_id = scene.selected_node.unwrap();
-        let main_gp = tessel_core::GroupPath::new("group-scenes/city_block").unwrap();
-        let mut main_ref =
-            tessel_core::RenderRefEntry::new(main_gp.clone(), tessel_core::GroupTypeFile::LowPoly);
-        main_ref.root_node_id = Some(main_id);
-        history
-            .execute(&mut scene, Command::UpsertRenderRef(main_ref))
-            .unwrap();
-
         history
             .execute(
                 &mut scene,
-                Command::CreateGroupNode {
+                Command::CreateStudioGroup {
+                    group_path: child_gp.clone(),
                     name: "tower_unit".into(),
+                    type_file: tessel_core::GroupTypeFile::LowPoly,
                     transform: tessel_core::Transform::default(),
-                    parent: Some(main_id),
                 },
             )
             .unwrap();
         let child_id = scene.selected_node.unwrap();
-        let child_gp = tessel_core::GroupPath::new("group-scenes/city_block/tower_unit").unwrap();
-        let mut child_ref =
-            tessel_core::RenderRefEntry::new(child_gp, tessel_core::GroupTypeFile::LowPoly);
-        child_ref.root_node_id = Some(child_id);
-
         history
             .execute(
                 &mut scene,
-                Command::CreatePrimitiveMesh {
-                    name: "VeryLongTowerMeshNameThatShouldTruncateWithEllipsisInSidebar".into(),
-                    kind: tessel_core::PrimitiveKind::Cube,
-                    size: 1.0,
-                    material: tessel_core::PaletteIndex::DEFAULT_ACTIVE,
+                Command::CreateInStudioChildGroup {
+                    child_group_path: child_gp,
+                    parent_node: None,
+                    command: Box::new(Command::CreatePrimitiveMesh {
+                        name: "VeryLongTowerMeshNameThatShouldTruncateWithEllipsisInSidebar".into(),
+                        kind: tessel_core::PrimitiveKind::Cube,
+                        size: 1.0,
+                        material: tessel_core::PaletteIndex::DEFAULT_ACTIVE,
+                    }),
                 },
             )
-            .unwrap();
-        let mesh_id = scene.selected_node.unwrap();
-        history
-            .execute(
-                &mut scene,
-                Command::SetNodeParent {
-                    node_id: mesh_id,
-                    parent: Some(child_id),
-                },
-            )
-            .unwrap();
-        child_ref.member_node_ids.insert(mesh_id);
-        history
-            .execute(&mut scene, Command::UpsertRenderRef(child_ref))
             .unwrap();
 
         let ctx = egui::Context::default();
@@ -8585,6 +8738,104 @@ mod tests {
         history.undo(&mut scene).unwrap();
         assert!(scene.nodes.contains_key(&main_id));
         assert!(scene.nodes.contains_key(&child_id));
+        assert!(tessel_core::validate_studio_hierarchy(&scene).is_ok());
+    }
+
+    #[test]
+    fn f1_f5_studio_outliner_enforces_strict_main_child_object_creation_and_phosphor_toggle() {
+        let mut scene = SceneState::default();
+        let mut history = HistoryStack::default();
+        history
+            .execute(&mut scene, Command::SetStudioWorkspace(true))
+            .unwrap();
+
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+        ctx.set_fonts(fonts);
+        crate::ui::set_active_tab_is_studio_workspace(&ctx, true);
+
+        let mut rename_state = OutlinerRenameState::default();
+        let base_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(480.0, 640.0),
+            )),
+            ..Default::default()
+        };
+        let render_outliner = |c: &egui::Context,
+                               s: &mut SceneState,
+                               h: &mut HistoryStack,
+                               r: &mut OutlinerRenameState| {
+            egui::SidePanel::right("test_f1_studio_outliner")
+                .default_width(304.0)
+                .show(c, |ui| {
+                    show_outliner_section(ui, s, h, r);
+                });
+        };
+
+        // 1. Studio Outliner shows "+ Main" and "+ Child" (not raw "+ Group").
+        let out0 = ctx.run(base_input.clone(), |c| {
+            render_outliner(c, &mut scene, &mut history, &mut rename_state)
+        });
+        assert!(find_label_center(&out0.shapes, "+ Group").is_none());
+        let main_btn = find_label_center(&out0.shapes, "+ Main").expect("+ Main button");
+        click_at(&ctx, main_btn, |c| {
+            render_outliner(c, &mut scene, &mut history, &mut rename_state)
+        });
+        assert_eq!(scene.render_refs.len(), 1);
+        assert!(tessel_core::validate_studio_hierarchy(&scene).is_ok());
+
+        // 2. Click "+ Child" while Main Group is selected -> creates direct Child Group (depth 3).
+        let out1 = ctx.run(base_input.clone(), |c| {
+            render_outliner(c, &mut scene, &mut history, &mut rename_state)
+        });
+        let child_btn = find_label_center(&out1.shapes, "+ Child").expect("+ Child button");
+        click_at(&ctx, child_btn, |c| {
+            render_outliner(c, &mut scene, &mut history, &mut rename_state)
+        });
+        let child_gp = scene
+            .selected_node
+            .and_then(|nid| scene.group_path_for_node(nid).cloned())
+            .expect("selected child group");
+        assert!(child_gp.is_studio_direct_child_group());
+        assert!(tessel_core::validate_studio_hierarchy(&scene).is_ok());
+
+        // 3. Click "+ Child" again while Child Group is selected -> normalizes to Main Group (sibling Child Group, never depth 4!).
+        let out2 = ctx.run(base_input.clone(), |c| {
+            render_outliner(c, &mut scene, &mut history, &mut rename_state)
+        });
+        let child_btn2 = find_label_center(&out2.shapes, "+ Child").expect("+ Child button 2");
+        click_at(&ctx, child_btn2, |c| {
+            render_outliner(c, &mut scene, &mut history, &mut rename_state)
+        });
+        let sibling_gp = scene
+            .selected_node
+            .and_then(|nid| scene.group_path_for_node(nid).cloned())
+            .expect("sibling child group");
+        assert!(sibling_gp.is_studio_direct_child_group());
+        assert_eq!(sibling_gp.studio_main_group(), child_gp.studio_main_group());
+        assert!(tessel_core::validate_studio_hierarchy(&scene).is_ok());
+
+        // 4. Adding object & light inside active Child Group keeps strict 3-level hierarchy valid.
+        let add_cmd = create_studio_outliner_node_command(&scene, &sibling_gp).unwrap();
+        history.execute(&mut scene, add_cmd).unwrap();
+        let light_cmd = create_studio_outliner_light_command(
+            &scene,
+            &sibling_gp,
+            tessel_core::SceneLightKind::Point,
+        )
+        .unwrap();
+        history.execute(&mut scene, light_cmd).unwrap();
+        assert!(tessel_core::validate_studio_hierarchy(&scene).is_ok());
+
+        // 5. Render tree with children -> expand/collapse toggle uses Phosphor ToolIcon::Remove (not raw "▾"/"▸").
+        let out3 = ctx.run(base_input, |c| {
+            render_outliner(c, &mut scene, &mut history, &mut rename_state)
+        });
+        assert!(find_label_center(&out3.shapes, "▾").is_none());
+        assert!(find_label_center(&out3.shapes, "▸").is_none());
+        assert!(find_label_center(&out3.shapes, ToolIcon::Remove.glyph()).is_some());
     }
 
     #[test]

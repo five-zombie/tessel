@@ -71,7 +71,50 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             }
         }
         Command::DeleteNode(id) => {
+            let studio_mode = scene.is_studio_workspace();
+            let studio_group_to_remove = if studio_mode {
+                if let Some(main_gp) = crate::scene::is_node_studio_main_group_root(scene, *id) {
+                    let has_child_groups = scene.render_refs.keys().any(|gp| {
+                        gp.is_studio_direct_child_group() && gp.parent().as_ref() == Some(&main_gp)
+                    });
+                    let has_children = scene.nodes.values().any(|n| n.parent == Some(*id));
+                    if has_child_groups || has_children {
+                        return Err(CoreError::StudioHierarchyViolation(format!(
+                            "cannot delete Main Group '{}' while it still contains Child Groups or objects; delete its children first",
+                            main_gp.as_str()
+                        )));
+                    }
+                    Some(main_gp)
+                } else if let Some(child_gp) =
+                    crate::scene::is_node_studio_child_group_root(scene, *id)
+                {
+                    let has_children = scene.nodes.values().any(|n| n.parent == Some(*id));
+                    let has_other_members = scene.render_refs.get(&child_gp).is_some_and(|e| {
+                        e.member_node_ids
+                            .iter()
+                            .any(|&mid| mid != *id && scene.nodes.contains_key(&mid))
+                    });
+                    if has_children || has_other_members {
+                        return Err(CoreError::StudioHierarchyViolation(format!(
+                            "cannot delete Child Group '{}' while it still contains objects; delete its children first",
+                            child_gp.as_str()
+                        )));
+                    }
+                    Some(child_gp)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             let node = scene.nodes.remove(id).ok_or(CoreError::NodeNotFound(*id))?;
+            let removed_render_ref = studio_group_to_remove.and_then(|gp| {
+                scene
+                    .render_refs
+                    .remove(&gp)
+                    .map(|entry| (gp, Box::new(entry)))
+            });
             let pixel_canvas = scene.pixel_canvases.remove(id);
             let voxel_volume = scene.voxel_volumes.remove(id);
             let lowpoly_mesh = scene.lowpoly_meshes.remove(id);
@@ -101,10 +144,11 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 scene.mesh_selection.clear();
                 scene.mesh_edit_mode = crate::mesh::MeshEditMode::Object;
             }
+            let orphan_fallback_parent = if studio_mode { node.parent } else { None };
             let mut orphaned_children = Vec::new();
             for (child_id, child) in scene.nodes.iter_mut() {
                 if child.parent == Some(*id) {
-                    child.parent = None;
+                    child.parent = orphan_fallback_parent;
                     orphaned_children.push(*child_id);
                 }
             }
@@ -156,6 +200,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 previous_light,
                 previous_decal,
                 previous_render_refs,
+                removed_render_ref,
             }
         }
         Command::SelectNode(target) => {
@@ -211,15 +256,55 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     }
                 }
             }
+            let studio_reparent_move = if scene.is_studio_workspace() {
+                crate::scene::validate_studio_reparent(scene, *node_id, *parent)?
+            } else {
+                None
+            };
+            let subtree_to_move = if studio_reparent_move.is_some() {
+                crate::scene::collect_node_subtree_ids(scene, *node_id)
+            } else {
+                Vec::new()
+            };
             let node = scene
                 .nodes
                 .get_mut(node_id)
                 .ok_or(CoreError::NodeNotFound(*node_id))?;
             let previous = node.parent;
             node.parent = *parent;
+
+            let mut moved_render_refs = Vec::new();
+            if let Some((old_gp_opt, target_gp)) = studio_reparent_move {
+                for sid in subtree_to_move {
+                    let prev_owner = old_gp_opt.clone().or_else(|| {
+                        scene.render_refs.iter().find_map(|(gp, e)| {
+                            (gp != &target_gp && e.member_node_ids.contains(&sid))
+                                .then(|| gp.clone())
+                        })
+                    });
+                    if prev_owner.as_ref() != Some(&target_gp) {
+                        if let Some(ref old_gp) = prev_owner {
+                            if let Some(old_entry) = scene.render_refs.get_mut(old_gp) {
+                                old_entry.member_node_ids.remove(&sid);
+                                old_entry.dirty = true;
+                            }
+                        }
+                        if let Some(new_entry) = scene.render_refs.get_mut(&target_gp) {
+                            new_entry.member_node_ids.insert(sid);
+                            new_entry.dirty = true;
+                        }
+                        moved_render_refs.push((sid, prev_owner, target_gp.clone()));
+                    }
+                }
+                if let Some(ref old_gp) = old_gp_opt {
+                    let _ = scene.recompute_render_ref_bounds(old_gp);
+                }
+                let _ = scene.recompute_render_ref_bounds(&target_gp);
+            }
             UndoDelta::RestoreNodeParent {
                 node_id: *node_id,
                 previous,
+                moved_render_refs,
             }
         }
         Command::SetLightDirection { azimuth, elevation } => {
@@ -307,6 +392,34 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .get(node_id)
                 .ok_or(CoreError::NodeNotFound(*node_id))?
                 .clone();
+            let studio_dup_child_gp = if scene.is_studio_workspace() {
+                if let Some(main_gp) = crate::scene::is_node_studio_main_group_root(scene, *node_id)
+                {
+                    return Err(CoreError::StudioHierarchyViolation(format!(
+                        "cannot duplicate Main Group '{}' with DuplicateNode; use CreateStudioGroup or ImportModuleGroup",
+                        main_gp.as_str()
+                    )));
+                }
+                if let Some(child_gp) =
+                    crate::scene::is_node_studio_child_group_root(scene, *node_id)
+                {
+                    return Err(CoreError::StudioHierarchyViolation(format!(
+                        "cannot duplicate Child Group '{}' with DuplicateNode; use CreateStudioGroup or ImportModuleGroup",
+                        child_gp.as_str()
+                    )));
+                }
+                let Some(child_gp) =
+                    crate::scene::resolve_studio_child_group_for_node(scene, *node_id)
+                else {
+                    return Err(CoreError::StudioHierarchyViolation(format!(
+                        "cannot duplicate node {} ('{}') outside a registered TesselStudio Child Group",
+                        node_id.0, source.name
+                    )));
+                };
+                Some(child_gp)
+            } else {
+                None
+            };
             if source.kind == NodeKind::Light
                 && scene.scene_lights.len() >= crate::scene::MAX_SCENE_LIGHT_NODES
             {
@@ -335,6 +448,13 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             node.name = next_name;
             node.transform.translation += glam::Vec3::new(0.5, 0.0, 0.0);
             scene.nodes.insert(id, node);
+            if let Some(child_gp) = studio_dup_child_gp {
+                if let Some(entry) = scene.render_refs.get_mut(&child_gp) {
+                    entry.member_node_ids.insert(id);
+                    entry.dirty = true;
+                }
+                let _ = scene.recompute_render_ref_bounds(&child_gp);
+            }
             if let Some(mesh) = scene.lowpoly_meshes.get(node_id).cloned() {
                 scene.lowpoly_meshes.insert(id, mesh);
             }
@@ -999,6 +1119,32 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
         }
         Command::UpsertRenderRef(entry) => {
             entry.validated()?;
+            if entry.group_path.is_studio_group() {
+                if !entry.group_path.is_studio_main_group()
+                    && !entry.group_path.is_studio_direct_child_group()
+                {
+                    return Err(CoreError::StudioHierarchyViolation(format!(
+                        "studio group path '{}' must be a Main Group ('group-scenes/<main>') or Child Group ('group-scenes/<main>/<child>')",
+                        entry.group_path.as_str()
+                    )));
+                }
+                if entry.group_path.is_studio_main_group() {
+                    for &nid in &entry.member_node_ids {
+                        let non_self = Some(nid) != entry.root_node_id;
+                        let non_group = scene
+                            .nodes
+                            .get(&nid)
+                            .is_some_and(|n| n.kind != NodeKind::Group);
+                        if non_self || non_group {
+                            return Err(CoreError::StudioHierarchyViolation(format!(
+                                "Main Group '{}' cannot directly own object node {}; place objects inside a Child Group ('group-scenes/<main>/<child>')",
+                                entry.group_path.as_str(),
+                                nid.0
+                            )));
+                        }
+                    }
+                }
+            }
             for &nid in &entry.member_node_ids {
                 if let Some(node) = scene.nodes.get(&nid) {
                     if !entry.type_file.allows_node_kind(node.kind) {
@@ -1433,6 +1579,198 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 previous_rig,
                 rig_was_modified,
             }
+        }
+        Command::SetStudioWorkspace(enabled) => {
+            let previous = scene.studio_workspace;
+            scene.studio_workspace = *enabled;
+            UndoDelta::RestoreStudioWorkspace(previous)
+        }
+        Command::CreateStudioGroup {
+            group_path,
+            name,
+            type_file,
+            transform,
+        } => {
+            validate_transform_finite(transform)?;
+            let valid_name = crate::scene::validate_node_name(name)?;
+            if !group_path.is_studio_main_group() && !group_path.is_studio_direct_child_group() {
+                return Err(CoreError::StudioHierarchyViolation(format!(
+                    "CreateStudioGroup requires 'group-scenes/<main>' or 'group-scenes/<main>/<child>', got '{}'",
+                    group_path.as_str()
+                )));
+            }
+            if scene.render_refs.contains_key(group_path) {
+                return Err(CoreError::StudioHierarchyViolation(format!(
+                    "studio group '{}' already exists",
+                    group_path.as_str()
+                )));
+            }
+            let parent_node = if group_path.is_studio_direct_child_group() {
+                let main_gp = group_path
+                    .parent()
+                    .filter(|p| p.is_studio_main_group())
+                    .ok_or_else(|| CoreError::InvalidGroupPath(group_path.to_string()))?;
+                let main_entry = scene
+                    .render_refs
+                    .get(&main_gp)
+                    .ok_or_else(|| CoreError::RenderRefNotFound(main_gp.to_string()))?;
+                let main_root_id = main_entry.root_node_id.ok_or_else(|| {
+                    CoreError::StudioHierarchyViolation(format!(
+                        "parent Main Group '{}' has no anchor Group node",
+                        main_gp.as_str()
+                    ))
+                })?;
+                let valid_anchor = scene
+                    .nodes
+                    .get(&main_root_id)
+                    .is_some_and(|n| n.kind == NodeKind::Group && n.parent.is_none());
+                if !valid_anchor {
+                    return Err(CoreError::StudioHierarchyViolation(format!(
+                        "parent Main Group '{}' anchor node {} must be a root Group node",
+                        main_gp.as_str(),
+                        main_root_id.0
+                    )));
+                }
+                Some(main_root_id)
+            } else {
+                None
+            };
+
+            let mut sanitized_transform = *transform;
+            sanitized_transform.rotation =
+                crate::character::safe_quat_normalize(sanitized_transform.rotation);
+            let id = scene.allocate_node_id();
+            let previous_selection = scene.selected_node;
+            let previous_studio_workspace = scene.studio_workspace;
+            scene.nodes.insert(
+                id,
+                SceneNode {
+                    id,
+                    name: valid_name,
+                    kind: NodeKind::Group,
+                    visible: true,
+                    parent: parent_node,
+                    transform: sanitized_transform,
+                },
+            );
+            let mut ref_entry = crate::scene::RenderRefEntry::new(group_path.clone(), *type_file);
+            ref_entry.root_node_id = Some(id);
+            ref_entry.member_node_ids.insert(id);
+            ref_entry.dirty = true;
+            scene.render_refs.insert(group_path.clone(), ref_entry);
+            scene.studio_workspace = true;
+            scene.selected_node = Some(id);
+            scene.selected_face = None;
+            scene.mesh_selection.clear();
+            scene.mesh_edit_mode = crate::mesh::MeshEditMode::Object;
+
+            UndoDelta::RemoveStudioGroup {
+                id,
+                group_path: group_path.clone(),
+                previous_selection,
+                previous_studio_workspace,
+            }
+        }
+        Command::CreateInStudioChildGroup {
+            child_group_path,
+            parent_node,
+            command,
+        } => {
+            if !child_group_path.is_studio_direct_child_group() {
+                return Err(CoreError::StudioHierarchyViolation(format!(
+                    "CreateInStudioChildGroup requires a Child Group 'group-scenes/<main>/<child>', got '{}'",
+                    child_group_path.as_str()
+                )));
+            }
+            let (child_root_id, child_type_file) = {
+                let entry = scene
+                    .render_refs
+                    .get(child_group_path)
+                    .ok_or_else(|| CoreError::RenderRefNotFound(child_group_path.to_string()))?;
+                let rid = entry.root_node_id.ok_or_else(|| {
+                    CoreError::StudioHierarchyViolation(format!(
+                        "Child Group '{}' has no anchor Group node",
+                        child_group_path.as_str()
+                    ))
+                })?;
+                let valid_anchor = scene
+                    .nodes
+                    .get(&rid)
+                    .is_some_and(|n| n.kind == NodeKind::Group && n.parent.is_some());
+                if !valid_anchor {
+                    return Err(CoreError::StudioHierarchyViolation(format!(
+                        "Child Group '{}' anchor node {} must be a Group node parented under its Main Group",
+                        child_group_path.as_str(),
+                        rid.0
+                    )));
+                }
+                (rid, entry.type_file)
+            };
+
+            let attach_parent = match *parent_node {
+                Some(pid) => {
+                    if crate::scene::resolve_studio_child_group_for_node(scene, pid).as_ref()
+                        != Some(child_group_path)
+                    {
+                        return Err(CoreError::StudioHierarchyViolation(format!(
+                            "parent_node {} does not belong to Child Group '{}'",
+                            pid.0,
+                            child_group_path.as_str()
+                        )));
+                    }
+                    pid
+                }
+                None => child_root_id,
+            };
+
+            let expected_kind = match command.as_ref() {
+                Command::CreatePrimitiveMesh { .. }
+                | Command::CreateTerrainMesh { .. }
+                | Command::CreateCurveTubeMesh { .. }
+                | Command::CreateSweepMesh { .. }
+                | Command::CreateBillboardMesh { .. }
+                | Command::ImportLowPolyMesh { .. }
+                | Command::ConvertVoxelToLowPoly { .. }
+                | Command::BakeProceduralRibbon { .. } => NodeKind::LowPolyMesh,
+                Command::CreatePixelCanvas { .. } => NodeKind::PixelCanvas,
+                Command::CreateVoxelVolume { .. }
+                | Command::ImportVoxelVolume { .. }
+                | Command::ConvertPixelToVoxel { .. } => NodeKind::VoxelVolume,
+                Command::AddLightNode { .. } => NodeKind::Light,
+                Command::AddDecalNode { .. } => NodeKind::Decal,
+                Command::CreateGroupNode { .. } => NodeKind::Group,
+                Command::CreateNode { kind, .. } => *kind,
+                _ => {
+                    return Err(CoreError::StudioHierarchyViolation(
+                        "CreateInStudioChildGroup only wraps single-node creation commands".into(),
+                    ));
+                }
+            };
+            if !child_type_file.allows_node_kind(expected_kind) {
+                return Err(CoreError::GroupTypeMismatch {
+                    group_path: child_group_path.to_string(),
+                    expected: child_type_file.to_string(),
+                    kind: expected_kind,
+                });
+            }
+
+            let prev_bypass = scene.bypass_studio_create_guard;
+            scene.bypass_studio_create_guard = true;
+            let apply_res = command.apply(scene);
+            scene.bypass_studio_create_guard = prev_bypass;
+            let inner_delta = apply_res?;
+
+            if let UndoDelta::RemoveNode { id, .. } = inner_delta {
+                if let Some(created) = scene.nodes.get_mut(&id) {
+                    created.parent = Some(attach_parent);
+                }
+                if let Some(entry) = scene.render_refs.get_mut(child_group_path) {
+                    entry.member_node_ids.insert(id);
+                    entry.dirty = true;
+                }
+                let _ = scene.recompute_render_ref_bounds(child_group_path);
+            }
+            inner_delta
         }
         _ => return Err(CoreError::OutOfBounds),
     };

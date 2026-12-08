@@ -107,6 +107,7 @@ impl UndoDelta {
                 previous_light,
                 previous_decal,
                 previous_render_refs,
+                removed_render_ref,
             } => {
                 if let Some(canvas) = pixel_canvas {
                     scene.pixel_canvases.insert(node.id, (**canvas).clone());
@@ -136,6 +137,11 @@ impl UndoDelta {
                 }
                 if let Some(decal) = previous_decal {
                     scene.decals.insert(restored_id, decal.clone());
+                }
+                if let Some((gp, prev_entry)) = removed_render_ref {
+                    let mut restored_entry = (**prev_entry).clone();
+                    restored_entry.dirty = true;
+                    scene.render_refs.insert(gp.clone(), restored_entry);
                 }
                 for (group_path, was_root, was_member) in previous_render_refs {
                     if let Some(entry) = scene.render_refs.get_mut(group_path) {
@@ -181,12 +187,28 @@ impl UndoDelta {
                     .ok_or(CoreError::NodeNotFound(*node_id))?;
                 node.transform = *previous;
             }
-            Self::RestoreNodeParent { node_id, previous } => {
+            Self::RestoreNodeParent {
+                node_id,
+                previous,
+                moved_render_refs,
+            } => {
                 let node = scene
                     .nodes
                     .get_mut(node_id)
                     .ok_or(CoreError::NodeNotFound(*node_id))?;
                 node.parent = *previous;
+                for (sid, prev_owner, new_owner) in moved_render_refs {
+                    if let Some(new_entry) = scene.render_refs.get_mut(new_owner) {
+                        new_entry.member_node_ids.remove(sid);
+                        new_entry.dirty = true;
+                    }
+                    if let Some(old_gp) = prev_owner {
+                        if let Some(old_entry) = scene.render_refs.get_mut(old_gp) {
+                            old_entry.member_node_ids.insert(*sid);
+                            old_entry.dirty = true;
+                        }
+                    }
+                }
             }
             Self::RestoreLightDirection { azimuth, elevation } => {
                 scene.light_azimuth = *azimuth;
@@ -1022,6 +1044,21 @@ impl UndoDelta {
                 if let Some(rect) = dirty_rect {
                     canvas.mark_dirty_rect(rect);
                 }
+            }
+            Self::RestoreStudioWorkspace(previous) => {
+                scene.studio_workspace = *previous;
+            }
+            Self::RemoveStudioGroup {
+                id,
+                group_path,
+                previous_selection,
+                previous_studio_workspace,
+            } => {
+                scene.render_refs.remove(group_path);
+                remove_node_data(scene, *id);
+                scene.selected_node = *previous_selection;
+                scene.studio_workspace = *previous_studio_workspace;
+                scene.prune_mesh_selection();
             }
             Self::Transaction(deltas) => {
                 for delta in deltas.iter().rev() {

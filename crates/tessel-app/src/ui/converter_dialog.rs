@@ -486,7 +486,7 @@ mod tests {
                 source_schema_version: 2,
                 target_kind: BundleKind::Studio,
                 assigned_groups: vec![(
-                    GroupPath::new("group-scenes/poly_assets").unwrap(),
+                    GroupPath::new("group-scenes/poly_assets/poly_items").unwrap(),
                     GroupTypeFile::LowPoly,
                 )],
                 pruned_palette_entries: 4,

@@ -1489,7 +1489,7 @@ mod tests {
     use crate::command::{Command, HistoryStack};
     use crate::mesh::{Face, LowPolyMesh, PrimitiveKind};
     use crate::palette::PaletteIndex;
-    use crate::scene::{GroupPath, GroupTypeFile, NodeId, OccluderRole, RenderRefEntry, Transform};
+    use crate::scene::{GroupPath, GroupTypeFile, NodeId, OccluderRole, Transform};
 
     fn make_box_mesh(min: Vec3, max: Vec3) -> LowPolyMesh {
         let mat = PaletteIndex::new(1).unwrap();
@@ -1589,19 +1589,45 @@ mod tests {
         profile: CollisionProfile,
         role: OccluderRole,
     ) -> NodeId {
+        let main_gp = GroupPath::studio_group(group).unwrap();
+        let child_gp = main_gp.join("items").unwrap();
         history
             .execute(
                 scene,
-                Command::ImportLowPolyMesh {
-                    name: name.into(),
-                    mesh: Box::new(mesh),
+                Command::CreateStudioGroup {
+                    group_path: main_gp,
+                    name: group.into(),
+                    type_file: GroupTypeFile::LowPoly,
+                    transform: Transform::default(),
+                },
+            )
+            .unwrap();
+        history
+            .execute(
+                scene,
+                Command::CreateStudioGroup {
+                    group_path: child_gp.clone(),
+                    name: format!("{group}_items"),
+                    type_file: GroupTypeFile::LowPoly,
+                    transform: Transform::default(),
+                },
+            )
+            .unwrap();
+        history
+            .execute(
+                scene,
+                Command::CreateInStudioChildGroup {
+                    child_group_path: child_gp.clone(),
+                    parent_node: None,
+                    command: Box::new(Command::ImportLowPolyMesh {
+                        name: name.into(),
+                        mesh: Box::new(mesh),
+                    }),
                 },
             )
             .unwrap();
         let nid = scene.selected_node.unwrap();
-        let gp = GroupPath::studio_group(group).unwrap();
-        let mut entry = RenderRefEntry::new(gp, GroupTypeFile::LowPoly);
-        entry.member_node_ids.insert(nid);
+        let mut entry = scene.render_refs[&child_gp].clone();
         entry.collision_profile = profile;
         entry.occluder_role = role;
         history

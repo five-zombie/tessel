@@ -298,12 +298,35 @@ pub(super) fn enforce_type_file_guard(
             Ok(inferred)
         }
         ToolTypeRequirement::CreateKind(kind) => {
+            let is_studio = scene.is_studio_workspace();
             let target_group = if let Some(gp) = explicit_group_path {
+                if is_studio && !gp.is_studio_direct_child_group() {
+                    return Err(AiError::Core(CoreError::StudioHierarchyViolation(format!(
+                        "cannot create {:?} in '{}'; TesselStudio requires targeting a Child Group ('group-scenes/<main>/<child>')",
+                        kind,
+                        gp.as_str()
+                    ))));
+                }
                 Some(gp.clone())
             } else if let Ok(Some(pid)) =
                 resolve_optional_single_node_id(args, "parent_node_id", "parent_node_name", scene)
             {
-                scene.group_path_for_node(pid).cloned()
+                if is_studio {
+                    let Some(cgp) = tessel_core::resolve_studio_child_group_for_node(scene, pid)
+                    else {
+                        return Err(AiError::Core(CoreError::StudioHierarchyViolation(format!(
+                            "parent node {} is not inside a registered TesselStudio Child Group",
+                            pid.0
+                        ))));
+                    };
+                    Some(cgp)
+                } else {
+                    scene.group_path_for_node(pid).cloned()
+                }
+            } else if is_studio {
+                scene
+                    .selected_node
+                    .and_then(|nid| tessel_core::resolve_studio_child_group_for_node(scene, nid))
             } else if scene.standalone_asset_type_file_lock().is_some() {
                 Some(GroupPath::single_asset_root())
             } else {
@@ -336,6 +359,12 @@ pub(super) fn enforce_type_file_guard(
                 }
             }
             if let Some(gp) = explicit_group_path {
+                if scene.is_studio_workspace() && !gp.is_studio_direct_child_group() {
+                    return Err(AiError::Core(CoreError::StudioHierarchyViolation(format!(
+                        "cross-medium conversion target '{}' must be a Child Group ('group-scenes/<main>/<child>')",
+                        gp.as_str()
+                    ))));
+                }
                 if let Some(entry) = scene.render_refs.get(gp) {
                     if !entry.type_file.allows_node_kind(dest_kind) {
                         return Err(AiError::Core(CoreError::GroupTypeMismatch {
@@ -434,7 +463,7 @@ pub(super) fn enforce_type_file_guard(
 /// `target_group` (or allocates a destination studio group on cross-medium conversions) and marks
 /// touched groups dirty with refreshed `world_aabb` (`MF6`).
 pub(super) fn sync_render_refs_after_tool(
-    name: &str,
+    _name: &str,
     scene: &mut SceneState,
     before_node_ids: &BTreeSet<NodeId>,
     target_group: Option<&GroupPath>,
@@ -453,50 +482,22 @@ pub(super) fn sync_render_refs_after_tool(
     let mut touched_groups = BTreeSet::new();
 
     if !created_ids.is_empty() {
-        let is_studio = scene.standalone_asset_type_file_lock().is_none();
-        match (name, is_studio) {
-            ("pixel_convert_to_voxel", true) | ("voxel_convert_to_lowpoly", true)
-                if target_group.is_none() =>
-            {
-                let dest_tf = if name == "pixel_convert_to_voxel" {
-                    GroupTypeFile::Voxel
-                } else {
-                    GroupTypeFile::LowPoly
-                };
-                let prefix = if name == "pixel_convert_to_voxel" {
-                    "converted_voxel"
-                } else {
-                    "converted_lowpoly"
-                };
-                if let Some(gp) = allocate_converted_studio_group(scene, prefix) {
-                    let mut entry = RenderRefEntry::new(gp.clone(), dest_tf);
-                    entry.root_node_id = created_ids.first().copied();
-                    entry.member_node_ids = created_ids.iter().copied().collect();
-                    entry.dirty = true;
-                    scene.render_refs.insert(gp.clone(), entry);
-                    let _ = scene.recompute_render_ref_bounds(&gp);
-                    touched_groups.insert(gp);
-                }
-            }
-            _ => {
-                if let Some(gp) = target_group {
-                    if let Some(entry) = scene.render_refs.get_mut(gp) {
-                        for &cid in &created_ids {
-                            if let Some(node) = scene.nodes.get(&cid) {
-                                if entry.type_file.allows_node_kind(node.kind) {
-                                    entry.member_node_ids.insert(cid);
-                                    if entry.root_node_id.is_none() {
-                                        entry.root_node_id = Some(cid);
-                                    }
-                                    entry.dirty = true;
-                                }
+        if let Some(gp) = target_group {
+            if let Some(entry) = scene.render_refs.get_mut(gp) {
+                for &cid in &created_ids {
+                    if let Some(node) = scene.nodes.get(&cid) {
+                        if entry.type_file.allows_node_kind(node.kind) {
+                            entry.member_node_ids.insert(cid);
+                            if entry.root_node_id.is_none() && gp.is_single_asset_root() {
+                                entry.root_node_id = Some(cid);
                             }
+                            entry.dirty = true;
                         }
                     }
-                    let _ = scene.recompute_render_ref_bounds(gp);
-                    touched_groups.insert(gp.clone());
                 }
             }
+            let _ = scene.recompute_render_ref_bounds(gp);
+            touched_groups.insert(gp.clone());
         }
     }
 
@@ -518,20 +519,97 @@ pub(super) fn sync_render_refs_after_tool(
     touched_groups.into_iter().collect()
 }
 
-fn allocate_converted_studio_group(scene: &SceneState, base: &str) -> Option<GroupPath> {
-    if let Ok(first) = GroupPath::studio_group(base) {
-        if !scene.render_refs.contains_key(&first) {
-            return Some(first);
-        }
+/// Executes a single-node creation `Command` respecting `.tesselstudio` strict 3-level
+/// `MainGroup -> ChildGroup -> Object` invariants when `scene.is_studio_workspace()` is active.
+pub(super) fn execute_node_creation(
+    history: &mut tessel_core::HistoryStack,
+    scene: &mut SceneState,
+    cmd: tessel_core::Command,
+    target_group: Option<&GroupPath>,
+    parent_node: Option<NodeId>,
+) -> Result<(), AiError> {
+    if !scene.is_studio_workspace() {
+        history.execute(scene, cmd)?;
+        return Ok(());
     }
-    for seq in 2u32..10_000 {
-        if let Ok(cand) = GroupPath::studio_group(&format!("{base}_{seq}")) {
-            if !scene.render_refs.contains_key(&cand) {
-                return Some(cand);
-            }
-        }
+    let resolved_child = target_group
+        .filter(|gp| gp.is_studio_direct_child_group())
+        .cloned()
+        .or_else(|| {
+            parent_node.and_then(|pid| tessel_core::resolve_studio_child_group_for_node(scene, pid))
+        })
+        .or_else(|| {
+            scene
+                .selected_node
+                .and_then(|nid| tessel_core::resolve_studio_child_group_for_node(scene, nid))
+        })
+        .ok_or_else(|| {
+            AiError::Core(CoreError::StudioHierarchyViolation(
+                "TesselStudio requires creating objects inside a registered Child Group ('group-scenes/<main>/<child>'); select a Child Group or pass group_path via tessel_change".into(),
+            ))
+        })?;
+    history.execute(
+        scene,
+        tessel_core::Command::CreateInStudioChildGroup {
+            child_group_path: resolved_child,
+            parent_node,
+            command: Box::new(cmd),
+        },
+    )?;
+    Ok(())
+}
+
+/// Executes a cross-medium conversion (`ConvertPixelToVoxel` / `ConvertVoxelToLowPoly`) in
+/// `.tesselstudio`, creating a dedicated 3-level `MainGroup -> ChildGroup` when `target_group`
+/// is not provided.
+pub(super) fn execute_studio_conversion(
+    history: &mut tessel_core::HistoryStack,
+    scene: &mut SceneState,
+    cmd: tessel_core::Command,
+    target_group: Option<&GroupPath>,
+    base_name: &str,
+    dest_type_file: GroupTypeFile,
+) -> Result<(), AiError> {
+    if !scene.is_studio_workspace() {
+        history.execute(scene, cmd)?;
+        return Ok(());
     }
-    None
+    if let Some(gp) = target_group.filter(|gp| gp.is_studio_direct_child_group()) {
+        history.execute(
+            scene,
+            tessel_core::Command::CreateInStudioChildGroup {
+                child_group_path: gp.clone(),
+                parent_node: None,
+                command: Box::new(cmd),
+            },
+        )?;
+        return Ok(());
+    }
+    let main_gp = tessel_core::next_unique_studio_group_path(scene, None, base_name)?;
+    let child_gp = main_gp.join("items")?;
+    history.execute(
+        scene,
+        tessel_core::Command::Transaction(vec![
+            tessel_core::Command::CreateStudioGroup {
+                group_path: main_gp.clone(),
+                name: main_gp.leaf().to_string(),
+                type_file: dest_type_file,
+                transform: tessel_core::Transform::default(),
+            },
+            tessel_core::Command::CreateStudioGroup {
+                group_path: child_gp.clone(),
+                name: "items".to_string(),
+                type_file: dest_type_file,
+                transform: tessel_core::Transform::default(),
+            },
+            tessel_core::Command::CreateInStudioChildGroup {
+                child_group_path: child_gp,
+                parent_node: None,
+                command: Box::new(cmd),
+            },
+        ]),
+    )?;
+    Ok(())
 }
 
 /// Validates workspace auth & sandbox paths for disk-write tools during `dry_run` so security

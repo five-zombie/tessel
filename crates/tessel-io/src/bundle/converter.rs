@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use tessel_core::{
     AppMode, GroupPath, GroupTypeFile, NodeId, NodeKind, Palette, PaletteEntry, PaletteIndex,
-    RenderRefEntry, Rgba8, SceneState, Transform,
+    Rgba8, SceneState, Transform,
 };
 use zip::ZipArchive;
 
@@ -71,13 +71,20 @@ enum MediumBucket {
 }
 
 impl MediumBucket {
-    fn group_path(self) -> Result<GroupPath, IoError> {
-        let raw = match self {
-            Self::Pixel => "group-scenes/pixel_assets",
-            Self::Voxel => "group-scenes/voxel_assets",
-            Self::Poly => "group-scenes/poly_assets",
-        };
-        GroupPath::new(raw).map_err(|e| IoError::InvalidBundleLayout(e.to_string()))
+    const fn main_segment(self) -> &'static str {
+        match self {
+            Self::Pixel => "pixel_assets",
+            Self::Voxel => "voxel_assets",
+            Self::Poly => "poly_assets",
+        }
+    }
+
+    const fn child_segment(self) -> &'static str {
+        match self {
+            Self::Pixel => "pixel_items",
+            Self::Voxel => "voxel_items",
+            Self::Poly => "poly_items",
+        }
     }
 
     const fn default_type_file(self) -> GroupTypeFile {
@@ -430,7 +437,8 @@ fn partition_mixed_scene_into_studio_groups(
         }
     }
 
-    // 3. Populate `scene.render_refs` with one `group-scenes/<medium>` per active bucket.
+    // 3. Wrap each active medium bucket into strict 3-level `MainGroup -> ChildGroup -> Object`
+    //    (`group-scenes/<medium>/<medium>_items`) using the core studio hierarchy helper.
     let mut members_by_bucket: BTreeMap<MediumBucket, BTreeSet<NodeId>> = BTreeMap::new();
     for (nid, bucket) in node_buckets {
         members_by_bucket.entry(bucket).or_default().insert(nid);
@@ -440,14 +448,18 @@ fn partition_mixed_scene_into_studio_groups(
     let mut assigned = Vec::with_capacity(members_by_bucket.len());
 
     for (bucket, members) in members_by_bucket {
-        let gp = bucket.group_path()?;
         let tf = bucket.default_type_file();
-        let mut entry = RenderRefEntry::new(gp.clone(), tf);
-        entry.member_node_ids = members;
-        entry.dirty = true;
-        scene.render_refs.insert(gp.clone(), entry);
-        let _ = scene.recompute_render_ref_bounds(&gp);
-        assigned.push((gp, tf));
+        let (_main_gp, child_gp, _main_id, _child_id) =
+            tessel_core::wrap_nodes_into_studio_main_child(
+                scene,
+                bucket.main_segment(),
+                bucket.main_segment(),
+                bucket.child_segment(),
+                bucket.child_segment(),
+                tf,
+                &members,
+            )?;
+        assigned.push((child_gp, tf));
     }
 
     Ok(assigned)

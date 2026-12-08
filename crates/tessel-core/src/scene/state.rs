@@ -1207,6 +1207,18 @@ pub struct SceneState {
     /// Studio-wide lightweight render pipeline, 3-ring view-range, and V-Fog settings (`studio/config`).
     #[serde(default)]
     pub studio_render_config: StudioRenderConfig,
+    /// Explicit `.tesselstudio` workspace flag enabling strict `MainGroup -> ChildGroup -> Object`
+    /// domain invariants even while the scene is empty or Clay Pass is toggled off.
+    #[serde(default)]
+    pub studio_workspace: bool,
+    /// Non-serialized flag marking an isolated Virtual Studio editing tab where single-group
+    /// authoring is temporarily relaxed until merged back into Main Studio.
+    #[serde(skip)]
+    pub(crate) virtual_studio_isolated: bool,
+    /// Internal non-serialized guard bypass used exclusively by managed core commands
+    /// (`Command::CreateInStudioChildGroup`) during atomic child insertion.
+    #[serde(skip)]
+    pub(crate) bypass_studio_create_guard: bool,
     /// Modular per-group render, occlusion, batching, collision, and `type_file` index (`studio/ref`).
     #[serde(default)]
     pub render_refs: BTreeMap<GroupPath, RenderRefEntry>,
@@ -1397,6 +1409,9 @@ impl SceneState {
             environment: EnvironmentSettings::default(),
             lighting: LightingSettings::default(),
             studio_render_config: StudioRenderConfig::default(),
+            studio_workspace: false,
+            virtual_studio_isolated: false,
+            bypass_studio_create_guard: false,
             render_refs: BTreeMap::new(),
             view_renderer: ViewRendererState::default(),
             nodes: BTreeMap::new(),
@@ -1484,6 +1499,15 @@ impl SceneState {
     /// Returns `true` when strict read-only `View Renderer` walkthrough mode is active (`§5.1`).
     pub const fn is_view_renderer_locked(&self) -> bool {
         self.view_renderer.active
+    }
+
+    /// Returns `true` when this scene is a `.tesselstudio` assembly workspace governed by strict
+    /// `MainGroup -> ChildGroup -> Object` hierarchy invariants (excluding isolated Virtual Studio tabs).
+    pub fn is_studio_workspace(&self) -> bool {
+        if self.virtual_studio_isolated {
+            return false;
+        }
+        self.studio_workspace || self.render_refs.keys().any(GroupPath::is_studio_group)
     }
 
     /// Updates `View Renderer` walkthrough state without polluting Undo/Redo (ephemeral viewport toggle).

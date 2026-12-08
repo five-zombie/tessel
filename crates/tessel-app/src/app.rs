@@ -11,9 +11,8 @@ use winit::window::{Window, WindowId};
 
 use tessel_ai::LiveMcpServerHandle;
 use tessel_core::{
-    Command, GroupPath, GroupTypeFile, HistoryStack, NodeId, PixelCoord, RenderRefEntry,
-    SceneState, TwoLevelBvh, ViewRendererHelper, WalkthroughCharacterConfig,
-    WalkthroughCharacterState, WalkthroughInput,
+    Command, GroupTypeFile, HistoryStack, NodeId, PixelCoord, SceneState, TwoLevelBvh,
+    ViewRendererHelper, WalkthroughCharacterConfig, WalkthroughCharacterState, WalkthroughInput,
 };
 use tessel_render::{
     CameraPreset, OrbitCamera, RenderError, ViewportRenderer, WalkthroughCapsuleOverlay,
@@ -281,10 +280,11 @@ fn normalize_bundle_save_path(
 }
 
 fn prepare_scene_for_bundle_save(scene: &mut SceneState, kind: tessel_io::BundleKind) {
-    if kind != tessel_io::BundleKind::Studio
-        || !scene.render_refs.is_empty()
-        || scene.nodes.is_empty()
-    {
+    if kind != tessel_io::BundleKind::Studio {
+        return;
+    }
+    scene.studio_workspace = true;
+    if !scene.render_refs.is_empty() || scene.nodes.is_empty() {
         return;
     }
     let has_pixel = !scene.pixel_canvases.is_empty();
@@ -299,13 +299,7 @@ fn prepare_scene_for_bundle_save(scene: &mut SceneState, kind: tessel_io::Bundle
     } else {
         GroupTypeFile::LowPoly
     };
-    if let Ok(gp) = GroupPath::studio_group("main") {
-        let mut entry = RenderRefEntry::new(gp.clone(), inferred);
-        entry.member_node_ids = scene.nodes.keys().copied().collect();
-        entry.dirty = true;
-        scene.render_refs.insert(gp.clone(), entry);
-        let _ = scene.recompute_render_ref_bounds(&gp);
-    }
+    let _ = tessel_core::wrap_scene_into_studio_main_child(scene, "main", "items", inferred);
 }
 
 fn save_scene_bundle_to_path(
@@ -6209,7 +6203,10 @@ mod tests {
             .ok()
             .expect("modular v3 .tesselstudio bundle must load cleanly");
         assert_eq!(loaded.kind, tessel_io::BundleKind::Studio);
-        assert_eq!(loaded.scene.nodes.len(), 1);
+        assert!(tessel_core::validate_studio_hierarchy(&loaded.scene).is_ok());
+        // 1 mesh + MainGroup anchor + ChildGroup anchor = 3 nodes.
+        assert_eq!(loaded.scene.lowpoly_meshes.len(), 1);
+        assert_eq!(loaded.scene.nodes.len(), 3);
         assert!(!loaded.scene.render_refs.is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
@@ -6220,59 +6217,100 @@ mod tests {
         let mut studio = StudioState::default();
         let main_tab_id = studio.tabs.active_id();
 
-        // Author a Studio scene with 2 separate groups: 'house' and 'tree'.
+        // Author a strict 3-level Studio scene with 2 separate groups: 'house/main' and 'tree/main'.
         let mut scene = SceneState::new();
         let mut history = HistoryStack::new();
+        let gp_house_main = tessel_core::GroupPath::studio_group("house").unwrap();
+        let gp_house = gp_house_main.join("unit").unwrap();
         history
             .execute(
                 &mut scene,
-                Command::CreatePrimitiveMesh {
-                    name: "House".into(),
-                    kind: tessel_core::PrimitiveKind::Cube,
-                    size: 2.0,
-                    material: tessel_core::PaletteIndex::DEFAULT_ACTIVE,
+                Command::CreateStudioGroup {
+                    group_path: gp_house_main,
+                    name: "house".into(),
+                    type_file: GroupTypeFile::LowPoly,
+                    transform: tessel_core::Transform::default(),
+                },
+            )
+            .unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::CreateStudioGroup {
+                    group_path: gp_house.clone(),
+                    name: "unit".into(),
+                    type_file: GroupTypeFile::LowPoly,
+                    transform: tessel_core::Transform::default(),
+                },
+            )
+            .unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::CreateInStudioChildGroup {
+                    child_group_path: gp_house.clone(),
+                    parent_node: None,
+                    command: Box::new(Command::CreatePrimitiveMesh {
+                        name: "House".into(),
+                        kind: tessel_core::PrimitiveKind::Cube,
+                        size: 2.0,
+                        material: tessel_core::PaletteIndex::DEFAULT_ACTIVE,
+                    }),
                 },
             )
             .unwrap();
         let house_id = scene.selected_node.unwrap();
-        let gp_house = GroupPath::studio_group("house").unwrap();
-        let mut ref_house = RenderRefEntry::new(gp_house.clone(), GroupTypeFile::LowPoly);
-        ref_house.member_node_ids.insert(house_id);
-        ref_house.dirty = false;
-        history
-            .execute(&mut scene, Command::UpsertRenderRef(ref_house))
-            .unwrap();
 
+        let gp_tree_main = tessel_core::GroupPath::studio_group("tree").unwrap();
+        let gp_tree = gp_tree_main.join("unit").unwrap();
         history
             .execute(
                 &mut scene,
-                Command::CreatePrimitiveMesh {
-                    name: "Tree".into(),
-                    kind: tessel_core::PrimitiveKind::Cube,
-                    size: 1.0,
-                    material: tessel_core::PaletteIndex::DEFAULT_ACTIVE,
+                Command::CreateStudioGroup {
+                    group_path: gp_tree_main,
+                    name: "tree".into(),
+                    type_file: GroupTypeFile::LowPoly,
+                    transform: tessel_core::Transform::default(),
                 },
             )
             .unwrap();
-        let tree_id = scene.selected_node.unwrap();
-        let gp_tree = GroupPath::studio_group("tree").unwrap();
-        let mut ref_tree = RenderRefEntry::new(gp_tree.clone(), GroupTypeFile::LowPoly);
-        ref_tree.member_node_ids.insert(tree_id);
-        ref_tree.dirty = false;
         history
-            .execute(&mut scene, Command::UpsertRenderRef(ref_tree))
+            .execute(
+                &mut scene,
+                Command::CreateStudioGroup {
+                    group_path: gp_tree.clone(),
+                    name: "unit".into(),
+                    type_file: GroupTypeFile::LowPoly,
+                    transform: tessel_core::Transform::default(),
+                },
+            )
             .unwrap();
-        // Reset dirty flags after UpsertRenderRef.
+        history
+            .execute(
+                &mut scene,
+                Command::CreateInStudioChildGroup {
+                    child_group_path: gp_tree.clone(),
+                    parent_node: None,
+                    command: Box::new(Command::CreatePrimitiveMesh {
+                        name: "Tree".into(),
+                        kind: tessel_core::PrimitiveKind::Cube,
+                        size: 1.0,
+                        material: tessel_core::PaletteIndex::DEFAULT_ACTIVE,
+                    }),
+                },
+            )
+            .unwrap();
+        // Reset dirty flags after setup.
         for e in scene.render_refs.values_mut() {
             e.dirty = false;
         }
         studio.replace_scene(scene, history, true);
 
-        // Open 'house' in Virtual Studio -> switches to isolated VS tab.
+        // Open 'house/unit' in Virtual Studio -> switches to isolated VS tab (ChildGroup anchor + House).
         let vs_id = studio.open_virtual_studio_for_node(house_id, None).unwrap();
         assert_eq!(studio.tabs.active_id(), vs_id);
         assert!(studio.tabs.active().is_virtual_studio());
-        assert_eq!(studio.tabs.active().scene.nodes.len(), 1);
+        assert_eq!(studio.tabs.active().scene.nodes.len(), 2);
 
         // Step through Virtual Studio stages and edit the house node.
         {

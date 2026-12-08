@@ -178,11 +178,23 @@ pub fn save_studio_bundle(
     scene: &SceneState,
     options: &SaveBundleOptions,
 ) -> Result<BundleSaveReport, IoError> {
-    // 1. Validate all studio group paths and render_ref metadata before touching disk.
+    // 1. Validate all studio group paths, strict 3-level hierarchy, and render_ref metadata before touching disk.
     scene
         .studio_render_config
         .validated()
         .map_err(|e| IoError::InvalidFormat(format!("invalid studio_render_config: {e}")))?;
+    tessel_core::validate_studio_hierarchy(scene).map_err(|e| match e {
+        tessel_core::CoreError::GroupTypeMismatch {
+            group_path,
+            expected,
+            kind,
+        } => IoError::GroupTypeViolation {
+            group_path,
+            type_file: expected,
+            detail: format!("node kind {kind:?} violates group type_file"),
+        },
+        other => IoError::InvalidBundleLayout(other.to_string()),
+    })?;
     for (gp, entry) in &scene.render_refs {
         if !is_valid_studio_group_path(gp) {
             return Err(IoError::InvalidBundleLayout(format!(
@@ -903,8 +915,21 @@ pub fn load_studio_bundle(bundle_dir: &Path) -> Result<LoadedBundle, IoError> {
         payload.insert_into_scene(&mut scene);
     }
 
+    scene.studio_workspace = true;
     scene.sync_next_node_id(ref_file.next_node_id);
     validate_loaded_scene(&mut scene)?;
+    tessel_core::validate_studio_hierarchy(&scene).map_err(|e| match e {
+        tessel_core::CoreError::GroupTypeMismatch {
+            group_path,
+            expected,
+            kind,
+        } => IoError::GroupTypeViolation {
+            group_path,
+            type_file: expected,
+            detail: format!("node kind {kind:?} violates group type_file"),
+        },
+        other => IoError::InvalidBundleLayout(other.to_string()),
+    })?;
 
     let thumb_path = bundle_dir.join("thumbnail.png");
     let thumbnail_png = if is_regular_non_symlink_file(&thumb_path) {

@@ -818,7 +818,7 @@ mod tests {
     use super::*;
     use crate::mesh::PrimitiveKind;
     use crate::palette::PaletteIndex;
-    use crate::scene::{AppMode, GroupTypeFile, RenderRefEntry, Transform, ViewRendererHelper};
+    use crate::scene::{AppMode, GroupTypeFile, Transform, ViewRendererHelper};
     use glam::Vec3;
 
     #[test]
@@ -1012,21 +1012,42 @@ mod tests {
         let mut hist = TesselChangeHistory::new();
         let mat = PaletteIndex::DEFAULT_ACTIVE;
 
-        let g1 = GroupPath::studio_group("zone_1").unwrap();
+        let main_g1 = GroupPath::studio_group("zone_1").unwrap();
+        let g1 = main_g1.join("props").unwrap();
         hist.execute_studio_global(
             &mut scene,
-            Command::UpsertRenderRef(RenderRefEntry::new(g1.clone(), GroupTypeFile::LowPoly)),
+            Command::CreateStudioGroup {
+                group_path: main_g1.clone(),
+                name: "zone_1".into(),
+                type_file: GroupTypeFile::LowPoly,
+                transform: Transform::default(),
+            },
+            1,
+        )
+        .unwrap();
+        hist.execute_studio_global(
+            &mut scene,
+            Command::CreateStudioGroup {
+                group_path: g1.clone(),
+                name: "props".into(),
+                type_file: GroupTypeFile::LowPoly,
+                transform: Transform::default(),
+            },
             1,
         )
         .unwrap();
         hist.execute_scene_turn(
             &mut scene,
             g1.clone(),
-            Command::CreatePrimitiveMesh {
-                name: "Box".into(),
-                kind: PrimitiveKind::Cube,
-                size: 1.0,
-                material: mat,
+            Command::CreateInStudioChildGroup {
+                child_group_path: g1.clone(),
+                parent_node: None,
+                command: Box::new(Command::CreatePrimitiveMesh {
+                    name: "Box".into(),
+                    kind: PrimitiveKind::Cube,
+                    size: 1.0,
+                    material: mat,
+                }),
             },
             2,
         )

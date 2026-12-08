@@ -35,4 +35,4 @@
 - `transform_aabb_finite` (function, line 762) calls 0 linked, 10 skipped (external-callee 3, local-receiver 7)
 - `mf1c_world_matrix_table_matches_deep_hierarchy_and_syncs_o1` (function, line 791) calls 4 linked, 32 skipped (local-receiver 23, external-callee 9)
 - `mf1c_two_level_bvh_persists_blas_across_transforms_and_selective_edits` (function, line 884) calls 6 linked, 27 skipped (local-receiver 20, external-callee 7)
-- `mf1c_two_level_bvh_collider_and_aabb_queries_respect_studio_refs` (function, line 1002) calls 12 linked, 52 skipped (local-receiver 43, external-callee 9)
+- `mf1c_two_level_bvh_collider_and_aabb_queries_respect_studio_refs` (function, line 1002) calls 12 linked, 58 skipped (local-receiver 49, external-callee 9)

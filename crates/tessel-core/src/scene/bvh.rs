@@ -1067,7 +1067,10 @@ mod tests {
             )
             .unwrap();
 
-        let wall_gp = GroupPath::studio_group("walls").unwrap();
+        let wall_gp = GroupPath::studio_group("walls")
+            .unwrap()
+            .join("items")
+            .unwrap();
         let mut wall_ref = RenderRefEntry::new(wall_gp.clone(), GroupTypeFile::LowPoly);
         wall_ref.member_node_ids.insert(wall_id);
         wall_ref.occluder_role = OccluderRole::Occluder;
@@ -1076,7 +1079,10 @@ mod tests {
             .execute(&mut scene, Command::UpsertRenderRef(wall_ref))
             .unwrap();
 
-        let prop_gp = GroupPath::studio_group("decor").unwrap();
+        let prop_gp = GroupPath::studio_group("decor")
+            .unwrap()
+            .join("items")
+            .unwrap();
         let mut prop_ref = RenderRefEntry::new(prop_gp.clone(), GroupTypeFile::MidPoly);
         prop_ref.member_node_ids.insert(prop_id);
         prop_ref.occluder_role = OccluderRole::Occludee;
@@ -1085,7 +1091,10 @@ mod tests {
             .execute(&mut scene, Command::UpsertRenderRef(prop_ref))
             .unwrap();
 
-        let stair_gp = GroupPath::studio_group("stairs").unwrap();
+        let stair_gp = GroupPath::studio_group("stairs")
+            .unwrap()
+            .join("items")
+            .unwrap();
         let mut stair_ref = RenderRefEntry::new(stair_gp.clone(), GroupTypeFile::Voxel);
         stair_ref.member_node_ids.insert(stair_id);
         stair_ref.collision_profile = CollisionProfile::StaticTrimesh;

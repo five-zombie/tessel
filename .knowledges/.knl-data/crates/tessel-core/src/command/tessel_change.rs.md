@@ -51,4 +51,4 @@
 - `TesselChangeHistory.commit_scene_turn` (method, line 699) calls 5 linked, 10 skipped (local-receiver 10)
 - `TesselChangeHistory.enforce_byte_cap` (method, line 755) calls 5 linked, 24 skipped (local-receiver 24)
 - `mf1c_two_tier_history_non_contiguous_bursts_undo_redo_and_truncation` (function, line 825) calls 9 linked, 38 skipped (local-receiver 34, external-callee 4)
-- `mf1c_tessel_change_paginated_dry_run_atomic_rollback_and_byte_cap` (function, line 1010) calls 9 linked, 38 skipped (local-receiver 33, external-callee 5)
+- `mf1c_tessel_change_paginated_dry_run_atomic_rollback_and_byte_cap` (function, line 1010) calls 10 linked, 46 skipped (local-receiver 42, external-callee 4)

@@ -8,6 +8,7 @@ pub mod scatter;
 pub mod spatial;
 mod state;
 pub mod studio;
+pub mod studio_hierarchy;
 pub mod transform_cache;
 pub mod virtual_studio;
 
@@ -55,6 +56,12 @@ pub use studio::{
     BatchingMode, CollisionProfile, GroupPath, GroupTypeFile, OccluderRole, RenderRefEntry,
     StudioRenderConfig, ViewRendererHelper, ViewRendererState, MAX_GROUP_PATH_DEPTH,
     MAX_GROUP_PATH_LEN, SINGLE_ASSET_GROUP_PATH, STUDIO_GROUPS_PREFIX,
+};
+pub use studio_hierarchy::{
+    collect_node_subtree_ids, is_node_studio_child_group_root, is_node_studio_main_group_root,
+    next_unique_studio_group_path, resolve_studio_child_group_for_node,
+    resolve_studio_main_group_for_node, valid_studio_parent_candidates, validate_studio_hierarchy,
+    validate_studio_reparent, wrap_nodes_into_studio_main_child, wrap_scene_into_studio_main_child,
 };
 pub use transform_cache::WorldMatrixTable;
 pub use virtual_studio::{
