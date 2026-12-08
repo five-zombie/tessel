@@ -1,6 +1,6 @@
 # Post-v5.9 Human-Friendly GUI Editing, Viewport Gizmos & Poly Edit Mode Plan
 
-**Status:** `PARTIAL` (`UX1–UX3: DONE` [commits `5620672`, `491abb6`, `df7c000`], `UX4: PENDING`)
+**Status:** `DONE` (`UX1–UX4: DONE` [commits `5620672`, `491abb6`, `df7c000`, `ff1b1a4`])
 
 ## Model Routing
 
@@ -46,7 +46,7 @@ Walaupun pipeline **MCP-first** sudah sangat matang, pengeditan manual via GUI (
 | **UX1** | Always-On Camera + Gizmo Coexistence, Planar Move Handles, Shortcut `W/E/R`, & Draggable Camera Pivot/Gizmo | 2 (`render`, `app`) | `false` | `medium` | `high` | **`neon`** | **`high`** | `DONE` (`5620672`) |
 | **UX2** | Viewport 3D Gizmo & Direct Picking/Drag untuk `SceneLight` (`Point`/`Spot`/`Rim`) + Sun Gadget aktif di *Render Preview* | 2 (`render`, `app`) | `false` | `medium` | `low` | **`neon`** | **`medium`** | `DONE` (`491abb6`) |
 | **UX3** | `Object Mode` vs `Edit Mode` (`Vertex`/`Edge`/`Face`), Multi-Select Sub-Elemen, Highlight Overlay & Gizmo Sub-Elemen | 3 (`core`, `render`, `app`) | `true` | `high` | `high` | **`neon`** | **`xhigh`** | `DONE` (`df7c000`) |
-| **UX4** | Interactive Drag-to-Extrude / Inset / Bevel di Viewport + Visual `Loop Cut`, `Mirror X`, & `Proportional Falloff` Controls | 1 (`app`) | `false` | `medium` | `low` | **`hydrogen`** | **`high`** | `PENDING` |
+| **UX4** | Interactive Drag-to-Extrude / Inset / Bevel di Viewport + Visual `Loop Cut`, `Mirror X`, & `Proportional Falloff` Controls | 1 (`app`) | `false` | `medium` | `low` | **`hydrogen`** | **`high`** | `DONE` (`ff1b1a4`) |
 
 ---
 
@@ -93,7 +93,7 @@ Walaupun pipeline **MCP-first** sudah sangat matang, pengeditan manual via GUI (
 > - `tessel-app`: `Object`/`Edit` Mode toggle (`Tab`), `1`/`2`/`3` `Vertex`/`Edge`/`Face` switching & `Delete` guard (`input.rs`), screen-space & depth-aware Vertex/Edge/Face picking with `Shift+Click` multi-select, `A` select-all toggle, `O` proportional toggle, `Esc` two-stage clear/exit, 2D Tactile Precision Studio sub-element highlight overlays & floating Edit Mode bar, shared Move/Rotate/Scale sub-element gizmo drag with zero-texture-clone live preview & single atomic Command Bus commit (`TranslateMeshFace` / `MoveMeshVertices` / `SetMeshVerticesBatch`) in `ui/viewport.rs` & `ui/rotate_gizmo.rs`, Toolbar `Obj|Edit`, `Vtx|Edge|Face`, `Sym X`, `Prop` falloff/radius & multi-face/mirror `Extrude`/`Inset` (`ui/toolbar.rs`), Inspector Edit Mode centroid & 6-axis nudge (`ui/inspector.rs`), Status Bar badge & Shortcuts Dialog section (`ui/status_bar.rs`, `ui/shortcuts_dialog.rs`), unit tests `ux3_edit_mode_routes_num123_to_sub_elements_and_guards_delete_node` & `ux3_edit_mode_sub_element_picking_shortcuts_and_gizmo_transforms`.
 > - All 5 verification gates passed: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`654/654` passed: `tessel-core`: 225, `tessel-app`: 142, `tessel-ai`: 130 [126 lib + 3 `direct_ai_e2e` + 1 `mcp_http_fuzz_smoke`], `tessel-io`: 76 [75 lib + 1 `parser_fuzz_smoke`], `tessel-render`: 81 [49 lib + 32 `gpu_smoke`]), `cargo tree -p tessel-core --depth 1` (headless invariant clean), `knl-view sources sync`.
 
-### Fase UX4 — Interactive Drag Poly Tools (`Extrude`, `Inset`, `Bevel`, `Loop Cut`) (`PENDING`)
+### Fase UX4 — Interactive Drag Poly Tools (`Extrude`, `Inset`, `Bevel`, `Loop Cut`) (`DONE`, commit `ff1b1a4`)
 1. **Interactive Viewport Drag (`viewport.rs` & `toolbar.rs`)**:
    - Ubah `Extrude`, `Inset`, dan `Bevel` dari tombol *one-shot* (`distance: 0.25`) menjadi mode drag interaktif dengan live preview sebelum di-commit ke `HistoryStack`.
 2. **Akses Cepat Tool Poly `tessel-core`**:
@@ -103,6 +103,16 @@ Walaupun pipeline **MCP-first** sudah sangat matang, pengeditan manual via GUI (
    - Kontrol GUI Inspector/Toolbar untuk `Boolean` & `Bridge` serta toggle `Live Mirror-X` (`au-024`).
    - Kontrol *soft-paint* (`falloff`/`hardness`/`opacity`), opsi *organic remesh* (`Dual Contouring` / `Laplacian`) pada `Convert to Mesh` di mode Voxel, dan dialog/preset pembuatan `Billboard` (`au-025`).
    - Tombol/dialog `Auto-Unwrap UV` (`angle limit`, `margin`, `LSCM` toggle) dan toast/warning visual `Polycount Guard` (`au-026`).
+
+> **Verification Summary (`UX4`, commit `ff1b1a4`)**:
+> - `tessel-app`:
+>   - `ui/icons.rs` & `ui/mod.rs`: `ToolIcon::LoopCut`, `ToolbarAction::{LoopCut, BillboardDialog, AutoUnwrapDialog}`, `UiWarningToast` (`push_ui_warning`, `report_polyguard_warnings`, `show_ui_warning_toast`), `LowPolyPaintBrushSettings` (`SculptFalloff`, `hardness`, `opacity`), `VoxelConvertSettings` (`VoxelRemeshMode::{Greedy, DualContouring, Laplacian}`, smooth iterations), `BillboardDialogState` (`open_billboard_dialog`), `AutoUnwrapDialogState` (`open_auto_unwrap_dialog`), & `show_ux4_dialogs`.
+>   - `ui/viewport.rs`: `PolyInteractiveTool::{Extrude, Inset, Bevel, LoopCut}` (`PolyToolDragState`, `LoopCutUiState`, `cancel_poly_tool_drag`, `handle_poly_tool_input`, `draw_poly_tool_overlay`) untuk live preview drag-to-commit/cancel (`Esc`/`RMB`), `Loop Cut` `Cuts`/`Slide`/`Axis` interaktif, shortcut `M` `Live Mirror-X`, drag rim handle ring gizmo *proportional editing* (`proportional_ring_geometry`, `handle_proportional_ring_gizmo_input`, `draw_proportional_ring_gizmo_overlay`), serta soft-paint brush (`LowPolyPaintBrushSettings`) & sculpt stroke (`SculptBrushKind::{Flatten, Pinch, DrawSharp}`).
+>   - `ui/toolbar.rs`: wiring interactive tool toggle `Extrude`/`Inset`/`Bevel`/`LoopCut` (`toggle_poly_interactive_tool`), kontrol `Soft Paint` (`Sm`/`Lin`/`Shp`/`Cst`, `Hardness`, `Opacity`), `Voxel -> Mesh` remesh selector (`Grd`/`DC`/`Lap` + smooth iterations), tombol `Billboard` & `Auto-Unwrap`, serta guard `Polycount Guard` pada `SmoothSubdivideMesh` & `ConvertVoxelToLowPoly`.
+>   - `ui/inspector.rs` & `ui/inspector_s4.rs`: kontrol `Auto-Smooth` + `Split Angle` (`0..=180°`, `Command::SetMeshSmoothShading`), reorder modifier stack (`↑`/`↓` via atomic `Command::Transaction`, `×` remove, `+ Mirror`/`+ Bevel`/`+ Solidify`/`+ Decimate`, `Apply All Modifiers`), `Live Mirror-X (Symmetry)`, panel `CSG Boolean` & `Bridge / Stitch` (`EdgeLoop`/`VoxelRemesh`), `Billboard Card` (`Options…`, `Quick Foliage`), dan `Auto-Unwrap UV` (`angle`, `margin`, `LSCM` toggle, `Dialog…`) dengan `report_polyguard_warnings`.
+>   - `app.rs`, `ui/shortcuts_dialog.rs`, & `ui/status_bar.rs`: `cancel_poly_tool_drag` sebelum flush/save, `show_ux4_dialogs` + `show_ui_warning_toast` di frame UI, shortcut `M` (`Live Mirror-X`), & dokumentasi drag `Extrude / Inset / Bevel / Loop Cut`.
+>   - Unit tests: `ux4_interactive_poly_tool_drag_preview_commit_cancel_and_prop_ring` (`ui/viewport.rs`) & `ux4_parity_controls_toolbar_modifiers_boolean_bridge_unwrap_and_polyguard` (`ui/inspector.rs`).
+> - All 5 verification gates passed: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace -- --test-threads=1` (`656/656` passed: `tessel-core`: 225, `tessel-app`: 144, `tessel-ai`: 130 [126 lib + 3 `direct_ai_e2e` + 1 `mcp_http_fuzz_smoke`], `tessel-io`: 76 [75 lib + 1 `parser_fuzz_smoke`], `tessel-render`: 81 [49 lib + 32 `gpu_smoke`]), `cargo tree -p tessel-core --depth 1` (`glam`, `serde`, `thiserror` only — headless invariant clean), `knl-view sources sync`.
 
 ---
 
