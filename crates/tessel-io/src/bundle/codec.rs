@@ -302,9 +302,12 @@ pub fn allocate_entry_filename(
     candidate
 }
 
-/// Inspects a regular file to determine whether it is a legacy v1/v2 `.tessel` ZIP+JSON archive.
-/// Returns `Ok(Some(schema_version))` when a legacy `tessel-project` ZIP archive is detected.
-pub fn detect_legacy_zip_archive(path: &Path) -> Result<Option<u32>, IoError> {
+/// Reads and inspects a regular file once to determine whether it is a legacy v1/v2 `.tessel`
+/// ZIP+JSON archive, returning both the detected schema version and the bounded file bytes to
+/// avoid TOCTOU re-reads in callers such as `convert_legacy_tessel`.
+pub(crate) fn read_legacy_zip_archive_bytes(
+    path: &Path,
+) -> Result<Option<(u32, Vec<u8>)>, IoError> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Ok(None);
@@ -312,39 +315,50 @@ pub fn detect_legacy_zip_archive(path: &Path) -> Result<Option<u32>, IoError> {
     if meta.len() < 4 || meta.len() > MAX_LEGACY_PROBE_BYTES {
         return Ok(None);
     }
-    let mut header = [0u8; 4];
+
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
     {
-        let mut f = fs::File::open(path)?;
-        if f.read_exact(&mut header).is_err() {
-            return Ok(None);
-        }
+        let f = fs::File::open(path)?;
+        f.take(MAX_LEGACY_PROBE_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)?;
     }
+    if bytes.len() < 4 || bytes.len() as u64 > MAX_LEGACY_PROBE_BYTES {
+        return Ok(None);
+    }
+    let header = &bytes[..4];
     let is_zip_magic =
-        header == *b"PK\x03\x04" || header == *b"PK\x05\x06" || header == *b"PK\x07\x08";
+        header == b"PK\x03\x04" || header == b"PK\x05\x06" || header == b"PK\x07\x08";
     if !is_zip_magic {
         return Ok(None);
     }
 
-    let bytes = fs::read(path)?;
-    let Ok(mut archive) = ZipArchive::new(Cursor::new(bytes)) else {
+    let Ok(mut archive) = ZipArchive::new(Cursor::new(&bytes)) else {
         return Ok(None);
     };
     let Ok(manifest_entry) = archive.by_name("manifest.json") else {
         return Ok(None);
     };
     let mut manifest_buf = String::new();
-    if manifest_entry
-        .take(MAX_LEGACY_MANIFEST_BYTES)
+    let Ok(read_len) = manifest_entry
+        .take(MAX_LEGACY_MANIFEST_BYTES.saturating_add(1))
         .read_to_string(&mut manifest_buf)
-        .is_err()
-    {
+    else {
+        return Ok(None);
+    };
+    if read_len as u64 > MAX_LEGACY_MANIFEST_BYTES {
         return Ok(None);
     }
     let Ok(manifest) = serde_json::from_str::<ProjectManifest>(&manifest_buf) else {
         return Ok(None);
     };
     if manifest.format == PROJECT_FORMAT_ID && (1..=2).contains(&manifest.schema_version) {
-        return Ok(Some(manifest.schema_version));
+        return Ok(Some((manifest.schema_version, bytes)));
     }
     Ok(None)
+}
+
+/// Inspects a regular file to determine whether it is a legacy v1/v2 `.tessel` ZIP+JSON archive.
+/// Returns `Ok(Some(schema_version))` when a legacy `tessel-project` ZIP archive is detected.
+pub fn detect_legacy_zip_archive(path: &Path) -> Result<Option<u32>, IoError> {
+    Ok(read_legacy_zip_archive_bytes(path)?.map(|(version, _)| version))
 }

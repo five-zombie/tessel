@@ -9,8 +9,8 @@ pub mod tools;
 pub mod translator;
 
 pub use batch::{
-    infer_export_format, parse_batch_script, parse_export_preset, run_batch, BatchConfig,
-    BatchOperation, BatchReport,
+    infer_export_format, parse_batch_save_format, parse_batch_script, parse_export_preset,
+    run_batch, BatchConfig, BatchOperation, BatchReport, BatchSaveFormat,
 };
 pub use chunk_store::ScreenshotChunkStore;
 pub use direct::{AiProviderKind, DirectAiConfig};

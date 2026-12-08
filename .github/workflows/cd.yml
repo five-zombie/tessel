@@ -139,6 +139,10 @@ jobs:
           cp "${RPM_TOP}"/RPMS/x86_64/tessel-*.rpm dist/
           rm -rf "${RPM_TOP}" tessel.desktop
 
+      - name: Clean-machine smoke & headless .glb interop QA (Linux)
+        if: runner.os == 'Linux'
+        run: python3 packaging/verify_release_smoke.py target/release/tessel
+
       - name: Build Windows packages (.exe, .zip)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -150,6 +154,11 @@ jobs:
           Copy-Item README.md, LICENSE dist/tessel-windows-x86_64/
           Compress-Archive -Path dist/tessel-windows-x86_64 -DestinationPath dist/tessel-windows-x86_64.zip -Force
           Remove-Item -Recurse -Force dist/tessel-windows-x86_64
+
+      - name: Clean-machine smoke & headless .glb interop QA (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python packaging/verify_release_smoke.py dist/tessel-windows-x86_64.exe
 
       - name: Build macOS Universal packages (.tar.gz, .dmg)
         if: runner.os == 'macOS'
@@ -167,6 +176,9 @@ jobs:
             -output dist/tessel-macos-universal/tessel
           cp README.md LICENSE dist/tessel-macos-universal/
           tar -czf dist/tessel-macos-universal.tar.gz -C dist tessel-macos-universal
+
+          # Clean-machine smoke & headless .glb interop QA on universal binary before packaging .dmg
+          python3 packaging/verify_release_smoke.py dist/tessel-macos-universal/tessel
 
           # Launcher icon (.icns built from the committed iconset)
           iconutil -c icns packaging/macos/tessel.iconset -o dist/tessel.icns

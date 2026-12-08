@@ -13,10 +13,13 @@ use crate::error::IoError;
 use crate::project::decode_tessel_project;
 use crate::write_file_bytes_atomic;
 
-use super::codec::{detect_legacy_zip_archive, DEFAULT_ZSTD_LEVEL, MAX_THUMBNAIL_BYTES};
+use super::codec::{read_legacy_zip_archive_bytes, DEFAULT_ZSTD_LEVEL, MAX_THUMBNAIL_BYTES};
 use super::{save_modular_bundle, BundleKind, BundleSaveReport, SaveBundleOptions};
 
 const CHUNK_SIZE: usize = 16;
+const MAX_THUMBNAIL_DIM: u32 = 4096;
+const MAX_BACKUP_SEQUENCE: u32 = 10_000;
+const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
 /// Configuration for converting legacy v1/v2 `.tessel` (ZIP+JSON) files into modular v3 bundles.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +89,18 @@ impl MediumBucket {
     }
 }
 
+fn is_valid_png_thumbnail(bytes: &[u8]) -> bool {
+    if bytes.len() < 24 || !bytes.starts_with(&PNG_SIGNATURE) {
+        return false;
+    }
+    if &bytes[12..16] != b"IHDR" {
+        return false;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    (1..=MAX_THUMBNAIL_DIM).contains(&width) && (1..=MAX_THUMBNAIL_DIM).contains(&height)
+}
+
 fn extract_legacy_thumbnail(zip_bytes: &[u8]) -> Option<Vec<u8>> {
     let mut archive = ZipArchive::new(Cursor::new(zip_bytes)).ok()?;
     let entry = archive.by_name("thumbnail.png").ok()?;
@@ -97,32 +112,60 @@ fn extract_legacy_thumbnail(zip_bytes: &[u8]) -> Option<Vec<u8>> {
         .take(MAX_THUMBNAIL_BYTES.saturating_add(1))
         .read_to_end(&mut buf)
         .ok()?;
-    if buf.len() as u64 > MAX_THUMBNAIL_BYTES || buf.is_empty() {
+    if buf.len() as u64 > MAX_THUMBNAIL_BYTES || !is_valid_png_thumbnail(&buf) {
         return None;
     }
     Some(buf)
 }
 
-fn allocate_backup_path(source_path: &Path) -> PathBuf {
+/// Returns `true` if `path` exists as any filesystem entry — including a dangling symlink —
+/// so symlinked destinations are never silently treated as absent.
+fn path_is_occupied(path: &Path) -> bool {
+    !matches!(
+        fs::symlink_metadata(path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+fn allocate_backup_path(source_path: &Path) -> Result<PathBuf, IoError> {
     let base_os = source_path.as_os_str();
     let mut candidate = PathBuf::from({
         let mut s = base_os.to_os_string();
         s.push(".bak");
         s
     });
-    if !candidate.exists() {
-        return candidate;
+    if !path_is_occupied(&candidate) {
+        return Ok(candidate);
     }
-    let mut seq = 1u32;
-    loop {
+    for seq in 1..=MAX_BACKUP_SEQUENCE {
         let mut s = base_os.to_os_string();
         s.push(format!(".bak.{seq}"));
         candidate = PathBuf::from(s);
-        if !candidate.exists() {
-            return candidate;
+        if !path_is_occupied(&candidate) {
+            return Ok(candidate);
         }
-        seq = seq.saturating_add(1);
     }
+    Err(IoError::InvalidBundleLayout(format!(
+        "exhausted backup slots for '{}'",
+        source_path.display()
+    )))
+}
+
+fn allocate_in_place_staging_path(source_path: &Path) -> Result<PathBuf, IoError> {
+    let base_os = source_path.as_os_str();
+    let pid = std::process::id();
+    for seq in 0..=MAX_BACKUP_SEQUENCE {
+        let mut s = base_os.to_os_string();
+        s.push(format!(".tessel_conv_tmp.{pid}.{seq}"));
+        let candidate = PathBuf::from(s);
+        if !path_is_occupied(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err(IoError::InvalidBundleLayout(format!(
+        "exhausted staging slots for '{}'",
+        source_path.display()
+    )))
 }
 
 fn collect_used_palette_indices(scene: &SceneState) -> BTreeSet<PaletteIndex> {
@@ -253,6 +296,42 @@ fn resolve_single_asset_type(
     }
 }
 
+fn node_hierarchy_depth(scene: &SceneState, start: NodeId) -> usize {
+    let mut depth = 0usize;
+    let mut cur = scene.nodes.get(&start).and_then(|n| n.parent);
+    let mut visited = BTreeSet::from([start]);
+    while let Some(pid) = cur {
+        if !visited.insert(pid) {
+            break;
+        }
+        depth = depth.saturating_add(1);
+        cur = scene.nodes.get(&pid).and_then(|n| n.parent);
+    }
+    depth
+}
+
+fn compute_node_world_transform(scene: &SceneState, start: NodeId) -> Transform {
+    let mut chain = Vec::new();
+    let mut cur = Some(start);
+    let mut visited = BTreeSet::new();
+    while let Some(nid) = cur {
+        if !visited.insert(nid) {
+            break;
+        }
+        if let Some(node) = scene.nodes.get(&nid) {
+            chain.push(node.transform);
+            cur = node.parent;
+        } else {
+            break;
+        }
+    }
+    let mut acc = Transform::default();
+    for local in chain.into_iter().rev() {
+        acc = compose_transform(acc, local);
+    }
+    acc
+}
+
 fn partition_mixed_scene_into_studio_groups(
     scene: &mut SceneState,
     has_voxel: bool,
@@ -281,15 +360,17 @@ fn partition_mixed_scene_into_studio_groups(
         }
     }
 
-    // 2. Flatten Group nodes whose parent/descendant hierarchy crosses medium boundaries so
-    //    `SceneState::group_path_for_node` never inherits a conflicting group.
-    let group_ids: Vec<NodeId> = scene
+    // 2. Flatten Group nodes bottom-up (deepest descendants first) so nested Groups inherit
+    //    their children's resolved medium buckets accurately regardless of NodeId ordering.
+    let mut group_ids: Vec<(usize, NodeId)> = scene
         .nodes
         .iter()
-        .filter_map(|(&nid, n)| (n.kind == NodeKind::Group).then_some(nid))
+        .filter(|&(_, n)| n.kind == NodeKind::Group)
+        .map(|(&nid, _)| (node_hierarchy_depth(scene, nid), nid))
         .collect();
+    group_ids.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-    for gid in group_ids {
+    for (_, gid) in group_ids {
         let group_transform = scene.nodes.get(&gid).map(|n| n.transform);
         let group_parent = scene.nodes.get(&gid).and_then(|n| n.parent);
 
@@ -327,20 +408,25 @@ fn partition_mixed_scene_into_studio_groups(
         }
     }
 
-    // Ensure no remaining parent link crosses bucket boundaries.
-    let all_ids: Vec<NodeId> = scene.nodes.keys().copied().collect();
-    for nid in all_ids {
+    // Ensure no remaining parent link crosses bucket boundaries. Precompute full world transforms
+    // before detaching so multi-level chains (A -> B -> C) preserve ancestor transforms regardless
+    // of NodeId ordering.
+    let mut detachments: Vec<(NodeId, Transform)> = Vec::new();
+    for (&nid, node) in &scene.nodes {
+        let Some(pid) = node.parent else {
+            continue;
+        };
         let my_bucket = node_buckets.get(&nid).copied();
-        let parent_id = scene.nodes.get(&nid).and_then(|n| n.parent);
-        if let (Some(mb), Some(pid)) = (my_bucket, parent_id) {
-            if node_buckets.get(&pid).copied() != Some(mb) {
-                if let Some(parent_t) = scene.nodes.get(&pid).map(|p| p.transform) {
-                    if let Some(node) = scene.nodes.get_mut(&nid) {
-                        node.transform = compose_transform(parent_t, node.transform);
-                        node.parent = None;
-                    }
-                }
-            }
+        let parent_bucket = node_buckets.get(&pid).copied();
+        let parent_missing = !scene.nodes.contains_key(&pid);
+        if parent_missing || my_bucket != parent_bucket {
+            detachments.push((nid, compute_node_world_transform(scene, nid)));
+        }
+    }
+    for (nid, world_t) in detachments {
+        if let Some(node) = scene.nodes.get_mut(&nid) {
+            node.transform = world_t;
+            node.parent = None;
         }
     }
 
@@ -391,14 +477,14 @@ pub fn convert_legacy_tessel(
     output_path: Option<&Path>,
     options: &LegacyConversionOptions,
 ) -> Result<LegacyConversionReport, IoError> {
-    let Some(source_schema_version) = detect_legacy_zip_archive(source_path)? else {
+    let Some((source_schema_version, legacy_bytes)) = read_legacy_zip_archive_bytes(source_path)?
+    else {
         return Err(IoError::InvalidFormat(format!(
             "'{}' is not a legacy v1/v2 .tessel (ZIP+JSON) archive",
             source_path.display()
         )));
     };
 
-    let legacy_bytes = fs::read(source_path)?;
     let mut scene = decode_tessel_project(&legacy_bytes)?;
     let thumbnail_png = extract_legacy_thumbnail(&legacy_bytes);
 
@@ -434,8 +520,9 @@ pub fn convert_legacy_tessel(
         (BundleKind::Studio, out, assigned, None)
     };
 
-    // Guard against clobbering an existing unrelated v3 bundle unless replacing the legacy file.
-    if effective_output.exists() && effective_output != source_path {
+    // Guard against clobbering any existing filesystem entry (including dangling symlinks)
+    // unless replacing the legacy source file itself.
+    if effective_output != source_path && path_is_occupied(&effective_output) {
         return Err(IoError::InvalidBundleLayout(format!(
             "converter output path '{}' already exists",
             effective_output.display()
@@ -443,20 +530,12 @@ pub fn convert_legacy_tessel(
     }
 
     let backup_path = if options.create_backup {
-        let bak = allocate_backup_path(source_path);
+        let bak = allocate_backup_path(source_path)?;
         write_file_bytes_atomic(&bak, &legacy_bytes)?;
         Some(bak)
     } else {
         None
     };
-
-    if options.replace_in_place && source_path.is_file() {
-        let same_path = effective_output == source_path;
-        let auto_split_in_place = target_kind == BundleKind::Studio && output_path.is_none();
-        if same_path || auto_split_in_place {
-            fs::remove_file(source_path)?;
-        }
-    }
 
     let mut save_opts = SaveBundleOptions {
         zstd_level: options.zstd_level,
@@ -468,7 +547,37 @@ pub fn convert_legacy_tessel(
         save_opts.asset_type_file = None;
     }
 
-    let save_report = save_modular_bundle(&effective_output, target_kind, &scene, &save_opts)?;
+    let same_path = effective_output == source_path;
+    let auto_split_in_place = target_kind == BundleKind::Studio && output_path.is_none();
+
+    let save_report = if options.replace_in_place && same_path {
+        // Stage the new directory bundle alongside `source_path` and only remove the legacy
+        // regular file after the v3 bundle commit has succeeded completely.
+        let staging_dir = allocate_in_place_staging_path(source_path)?;
+        let report = match save_modular_bundle(&staging_dir, target_kind, &scene, &save_opts) {
+            Ok(report) => report,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Err(err);
+            }
+        };
+        if let Err(err) = fs::remove_file(source_path) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err.into());
+        }
+        if let Err(err) = fs::rename(&staging_dir, &effective_output) {
+            let _ = write_file_bytes_atomic(source_path, &legacy_bytes);
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err.into());
+        }
+        report
+    } else {
+        let report = save_modular_bundle(&effective_output, target_kind, &scene, &save_opts)?;
+        if options.replace_in_place && auto_split_in_place && source_path.is_file() {
+            fs::remove_file(source_path)?;
+        }
+        report
+    };
 
     Ok(LegacyConversionReport {
         source_path: source_path.to_path_buf(),

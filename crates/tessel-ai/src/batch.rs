@@ -32,12 +32,37 @@ enum BatchScriptEnvelope {
     Object { operations: Vec<BatchOperation> },
 }
 
+/// Explicit save format for `tessel batch --save`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BatchSaveFormat {
+    /// Infer format from destination extension or existing bundle directory.
+    #[default]
+    Auto,
+    /// Save as a modular v3 `.tessel` single-asset directory bundle regardless of extension.
+    Asset,
+    /// Save as a modular v3 `.tesselstudio` multi-group directory bundle regardless of extension.
+    Studio,
+}
+
+/// Parses an explicit `--format` value (`asset|studio|auto`).
+pub fn parse_batch_save_format(raw: &str) -> Result<BatchSaveFormat, AiError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(BatchSaveFormat::Auto),
+        "asset" | "tessel" => Ok(BatchSaveFormat::Asset),
+        "studio" | "tesselstudio" => Ok(BatchSaveFormat::Studio),
+        other => Err(AiError::InvalidArguments(format!(
+            "unknown save format '{other}', expected asset|studio"
+        ))),
+    }
+}
+
 /// Configuration for a headless `open -> batch -> save/export` pipeline run.
 #[derive(Debug, Clone)]
 pub struct BatchConfig {
     pub open_path: Option<PathBuf>,
     pub export_dir: PathBuf,
     pub save_path: Option<PathBuf>,
+    pub save_format: BatchSaveFormat,
     pub export_filename: Option<String>,
     pub export_preset: ExportPreset,
     pub operations: Vec<BatchOperation>,
@@ -117,6 +142,17 @@ pub fn parse_export_preset(name: &str) -> Result<ExportPreset, AiError> {
 }
 
 fn prepare_scene_for_studio_save(scene: &mut SceneState) {
+    if let Some(mut asset_entry) = scene.render_refs.remove(&GroupPath::single_asset_root()) {
+        if let Ok(gp) = GroupPath::studio_group("main") {
+            asset_entry.group_path = gp.clone();
+            if asset_entry.member_node_ids.is_empty() {
+                asset_entry.member_node_ids = scene.nodes.keys().copied().collect();
+            }
+            asset_entry.dirty = true;
+            scene.render_refs.insert(gp.clone(), asset_entry);
+            let _ = scene.recompute_render_ref_bounds(&gp);
+        }
+    }
     if !scene.render_refs.is_empty() || scene.nodes.is_empty() {
         return;
     }
@@ -195,26 +231,47 @@ pub fn run_batch(config: &BatchConfig) -> Result<BatchReport, AiError> {
     }
 
     let saved = if let Some(save_path) = &config.save_path {
-        let is_studio = save_path
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("tesselstudio"));
-        if is_studio {
-            prepare_scene_for_studio_save(&mut scene);
-            save_modular_bundle(
-                save_path,
-                BundleKind::Studio,
-                &scene,
-                &SaveBundleOptions::default(),
-            )?;
-        } else if save_path.is_dir() {
-            let kind = inspect_bundle_kind(save_path).unwrap_or(BundleKind::Asset);
-            if kind == BundleKind::Studio {
+        match config.save_format {
+            BatchSaveFormat::Studio => {
                 prepare_scene_for_studio_save(&mut scene);
+                save_modular_bundle(
+                    save_path,
+                    BundleKind::Studio,
+                    &scene,
+                    &SaveBundleOptions::default(),
+                )?;
             }
-            save_modular_bundle(save_path, kind, &scene, &SaveBundleOptions::default())?;
-        } else {
-            save_tessel_project_atomic(save_path, &scene)?;
+            BatchSaveFormat::Asset => {
+                save_modular_bundle(
+                    save_path,
+                    BundleKind::Asset,
+                    &scene,
+                    &SaveBundleOptions::default(),
+                )?;
+            }
+            BatchSaveFormat::Auto => {
+                let is_studio = save_path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("tesselstudio"));
+                if is_studio {
+                    prepare_scene_for_studio_save(&mut scene);
+                    save_modular_bundle(
+                        save_path,
+                        BundleKind::Studio,
+                        &scene,
+                        &SaveBundleOptions::default(),
+                    )?;
+                } else if save_path.is_dir() {
+                    let kind = inspect_bundle_kind(save_path).unwrap_or(BundleKind::Asset);
+                    if kind == BundleKind::Studio {
+                        prepare_scene_for_studio_save(&mut scene);
+                    }
+                    save_modular_bundle(save_path, kind, &scene, &SaveBundleOptions::default())?;
+                } else {
+                    save_tessel_project_atomic(save_path, &scene)?;
+                }
+            }
         }
         Some(save_path.display().to_string())
     } else {
@@ -278,6 +335,7 @@ mod tests {
             open_path: None,
             export_dir: dir.clone(),
             save_path: Some(proj_path.clone()),
+            save_format: BatchSaveFormat::Auto,
             export_filename: None,
             export_preset: ExportPreset::Godot4,
             operations: parse_batch_script(
@@ -297,6 +355,7 @@ mod tests {
             open_path: Some(proj_path.clone()),
             export_dir: dir.clone(),
             save_path: Some(proj_path.clone()),
+            save_format: BatchSaveFormat::Auto,
             export_filename: Some("crate_final.glb".into()),
             export_preset: ExportPreset::Godot4,
             operations: parse_batch_script(
@@ -327,6 +386,7 @@ mod tests {
             open_path: None,
             export_dir: dir.clone(),
             save_path: Some(studio_path.clone()),
+            save_format: BatchSaveFormat::Auto,
             export_filename: None,
             export_preset: ExportPreset::Godot4,
             operations: parse_batch_script(
@@ -344,6 +404,7 @@ mod tests {
             open_path: Some(studio_path.clone()),
             export_dir: dir.clone(),
             save_path: Some(studio_path.clone()),
+            save_format: BatchSaveFormat::Auto,
             export_filename: Some("assembly_out.glb".into()),
             export_preset: ExportPreset::Godot4,
             operations: parse_batch_script(
@@ -355,6 +416,64 @@ mod tests {
         assert!(rep2.ok);
         assert!(rep2.opened.is_some());
         assert!(dir.join("assembly_out.glb").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_batch_explicit_format_asset_and_studio_without_extension_hint() {
+        let dir = std::env::temp_dir().join("tessel_ar2_batch_explicit_format_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Explicit `asset` format creates a v3 `.tessel` directory bundle even without extension.
+        let asset_out = dir.join("prop_v3_bundle");
+        let rep_asset = run_batch(&BatchConfig {
+            open_path: None,
+            export_dir: dir.clone(),
+            save_path: Some(asset_out.clone()),
+            save_format: BatchSaveFormat::Asset,
+            export_filename: None,
+            export_preset: ExportPreset::Godot4,
+            operations: parse_batch_script(
+                r#"[{"tool":"mesh_create_primitive","args":{"name":"Prop","primitive":"cube","size":1.0}}]"#,
+            )
+            .unwrap(),
+        })
+        .unwrap();
+        assert!(rep_asset.ok);
+        assert!(asset_out.is_dir());
+        assert_eq!(inspect_bundle_kind(&asset_out).unwrap(), BundleKind::Asset);
+
+        // Explicit `studio` format creates a v3 `.tesselstudio` directory bundle without `.tesselstudio` extension.
+        let studio_out = dir.join("world_bundle_no_ext");
+        let rep_studio = run_batch(&BatchConfig {
+            open_path: Some(asset_out.clone()),
+            export_dir: dir.clone(),
+            save_path: Some(studio_out.clone()),
+            save_format: BatchSaveFormat::Studio,
+            export_filename: Some("world.glb".into()),
+            export_preset: ExportPreset::ThreeJs,
+            operations: Vec::new(),
+        })
+        .unwrap();
+        assert!(rep_studio.ok);
+        assert!(studio_out.is_dir());
+        assert_eq!(
+            inspect_bundle_kind(&studio_out).unwrap(),
+            BundleKind::Studio
+        );
+        assert!(dir.join("world.glb").exists());
+
+        assert_eq!(
+            parse_batch_save_format("asset").unwrap(),
+            BatchSaveFormat::Asset
+        );
+        assert_eq!(
+            parse_batch_save_format("STUDIO").unwrap(),
+            BatchSaveFormat::Studio
+        );
+        assert!(parse_batch_save_format("fbx").is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

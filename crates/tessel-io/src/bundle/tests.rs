@@ -73,7 +73,13 @@ fn mf2a_asset_bundle_roundtrip_mesh_texture_rig_animations_and_layout() {
     assert!(rig_anim_count >= 1);
 
     let bundle_dir = unique_test_dir("asset_coupe.tessel");
-    let thumb = vec![0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    let thumb = vec![
+        0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, // PNG signature
+        0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R', // IHDR chunk (13 bytes)
+        0x00, 0x00, 0x00, 0x01, // width = 1
+        0x00, 0x00, 0x00, 0x01, // height = 1
+        0x08, 0x06, 0x00, 0x00, 0x00, // 8-bit RGBA
+    ];
     let opts = SaveBundleOptions::default()
         .with_asset_type_file(GroupTypeFile::MidPoly)
         .with_thumbnail(thumb.clone());
@@ -648,7 +654,13 @@ fn mf2b_convert_single_medium_legacy_creates_bak_cleans_palette_and_loads_v3_ass
     .apply(&mut scene)
     .unwrap();
 
-    let thumb = vec![0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    let thumb = vec![
+        0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, // PNG signature
+        0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R', // IHDR chunk (13 bytes)
+        0x00, 0x00, 0x00, 0x01, // width = 1
+        0x00, 0x00, 0x00, 0x01, // height = 1
+        0x08, 0x06, 0x00, 0x00, 0x00, // 8-bit RGBA
+    ];
     save_tessel_project_with_thumbnail(&legacy_path, &scene, Some(&thumb)).unwrap();
     let original_bytes = fs::read(&legacy_path).unwrap();
 
@@ -1772,6 +1784,325 @@ f 5 6 7 8
     assert_eq!(rep_standalone.group_path.as_str(), "group-scene");
     assert!(!rep_standalone.is_child_group);
     assert_eq!(standalone.nodes.len(), 2);
+
+    let _ = fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn ar2_converter_rejects_zip_traversal_oversized_manifest_and_bad_thumbnail() {
+    use std::io::{Cursor, Write};
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    let work_dir = unique_test_dir("ar2_converter_adversarial");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let mut scene = SceneState::new();
+    Command::CreatePrimitiveMesh {
+        name: "SafeBox".into(),
+        kind: PrimitiveKind::Cube,
+        size: 1.0,
+        material: PaletteIndex::new(1).unwrap(),
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let scene_json = serde_json::to_vec(&scene).unwrap();
+    let valid_manifest = br#"{"format":"tessel-project","schema_version":2,"app_version":"0.5.9"}"#;
+
+    // 1. Legacy ZIP containing a path-traversal entry must be rejected.
+    let mut traversal_zip = Cursor::new(Vec::new());
+    {
+        let mut zw = ZipWriter::new(&mut traversal_zip);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zw.start_file("manifest.json", opts).unwrap();
+        zw.write_all(valid_manifest).unwrap();
+        zw.start_file("scene.json", opts).unwrap();
+        zw.write_all(&scene_json).unwrap();
+        zw.start_file("../escape.txt", opts).unwrap();
+        zw.write_all(b"pwned").unwrap();
+        zw.finish().unwrap();
+    }
+    let traversal_path = work_dir.join("traversal.tessel");
+    fs::write(&traversal_path, traversal_zip.into_inner()).unwrap();
+    let err = convert_legacy_tessel(&traversal_path, None, &LegacyConversionOptions::default())
+        .unwrap_err();
+    assert!(
+        matches!(err, IoError::InvalidFormat(ref msg) if msg.contains("unsafe ZIP entry path")),
+        "expected InvalidFormat for ZIP path traversal, got {err:?}"
+    );
+    // Original file must remain untouched on rejection.
+    assert!(traversal_path.is_file());
+
+    // 2. Oversized manifest.json (> 64 KiB) must be rejected with PayloadTooLarge in decode_tessel_project.
+    let mut big_manifest_zip = Cursor::new(Vec::new());
+    {
+        let mut zw = ZipWriter::new(&mut big_manifest_zip);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zw.start_file("manifest.json", opts).unwrap();
+        let huge = format!(
+            "{{\"format\":\"tessel-project\",\"schema_version\":2,\"app_version\":\"{}\"}}",
+            "x".repeat(70 * 1024)
+        );
+        zw.write_all(huge.as_bytes()).unwrap();
+        zw.start_file("scene.json", opts).unwrap();
+        zw.write_all(&scene_json).unwrap();
+        zw.finish().unwrap();
+    }
+    let big_err = crate::decode_tessel_project(&big_manifest_zip.into_inner()).unwrap_err();
+    assert!(
+        matches!(big_err, IoError::PayloadTooLarge(_)),
+        "expected PayloadTooLarge for >64 KiB manifest.json, got {big_err:?}"
+    );
+
+    // 3. Invalid (non-PNG) thumbnail.png inside legacy archive is safely dropped instead of copied.
+    let mut bad_thumb_zip = Cursor::new(Vec::new());
+    {
+        let mut zw = ZipWriter::new(&mut bad_thumb_zip);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zw.start_file("manifest.json", opts).unwrap();
+        zw.write_all(valid_manifest).unwrap();
+        zw.start_file("scene.json", opts).unwrap();
+        zw.write_all(&scene_json).unwrap();
+        zw.start_file("thumbnail.png", opts).unwrap();
+        zw.write_all(b"NOT_A_VALID_PNG_HEADER_AT_ALL").unwrap();
+        zw.finish().unwrap();
+    }
+    let bad_thumb_path = work_dir.join("bad_thumb.tessel");
+    fs::write(&bad_thumb_path, bad_thumb_zip.into_inner()).unwrap();
+    let rep =
+        convert_legacy_tessel(&bad_thumb_path, None, &LegacyConversionOptions::default()).unwrap();
+    assert!(rep.output_path.is_dir());
+    assert!(!rep.output_path.join("thumbnail.png").exists());
+
+    let _ = fs::remove_dir_all(&work_dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn ar2_converter_skips_dangling_bak_symlink_and_rejects_dangling_output_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let work_dir = unique_test_dir("ar2_converter_dangling_symlink");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let mut scene = SceneState::new();
+    Command::CreatePrimitiveMesh {
+        name: "Box".into(),
+        kind: PrimitiveKind::Cube,
+        size: 1.0,
+        material: PaletteIndex::new(1).unwrap(),
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let legacy_bytes = crate::encode_tessel_project(&scene).unwrap();
+    let src_path = work_dir.join("legacy.tessel");
+    fs::write(&src_path, &legacy_bytes).unwrap();
+
+    // Place a dangling symlink at `legacy.tessel.bak` -> must be skipped in favor of `.bak.1`.
+    let dangling_bak = work_dir.join("legacy.tessel.bak");
+    symlink(work_dir.join("nonexistent_target"), &dangling_bak).unwrap();
+
+    // Also verify dangling symlink at explicit output path is rejected.
+    let dangling_out = work_dir.join("dangling_out.tessel");
+    symlink(work_dir.join("nonexistent_out"), &dangling_out).unwrap();
+    let out_err = convert_legacy_tessel(
+        &src_path,
+        Some(&dangling_out),
+        &LegacyConversionOptions::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(out_err, IoError::InvalidBundleLayout(_)));
+
+    // In-place conversion must succeed, advance backup to `.bak.1`, and preserve `.bak` untouched.
+    let rep = convert_legacy_tessel(&src_path, None, &LegacyConversionOptions::default()).unwrap();
+    assert_eq!(
+        rep.backup_path.as_deref(),
+        Some(work_dir.join("legacy.tessel.bak.1").as_path())
+    );
+    assert!(work_dir.join("legacy.tessel.bak.1").is_file());
+    assert!(src_path.is_dir());
+    assert_eq!(load_modular_bundle(&src_path).unwrap().scene.nodes.len(), 1);
+
+    let _ = fs::remove_dir_all(&work_dir);
+}
+
+#[test]
+fn ar2_converter_mixed_scene_topological_flattening_and_world_transform_preservation() {
+    use tessel_core::{NodeId, SceneNode, Transform, VoxelVolume};
+
+    let make_node =
+        |id: NodeId, name: &str, kind: NodeKind, parent: Option<NodeId>, t: Vec3| SceneNode {
+            id,
+            name: name.into(),
+            kind,
+            visible: true,
+            parent,
+            transform: Transform {
+                translation: t,
+                ..Transform::default()
+            },
+        };
+
+    let mut cube_donor = SceneState::new();
+    Command::CreatePrimitiveMesh {
+        name: "Donor".into(),
+        kind: PrimitiveKind::Cube,
+        size: 1.0,
+        material: PaletteIndex::new(1).unwrap(),
+    }
+    .apply(&mut cube_donor)
+    .unwrap();
+    let cube = cube_donor.lowpoly_meshes.values().next().unwrap().clone();
+
+    let work_dir = unique_test_dir("ar2_converter_mixed_flattening");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let mut scene = SceneState::new();
+    // Intentionally assign inverted NodeIds:
+    // - ParentGroup (id=1) -> ChildGroup (id=50) -> VoxelLeaf (id=20)
+    // - PolyA (id=2, t=(10,0,0)) -> PolyB (id=60, t=(0,5,0)) -> VoxelCross (id=10, t=(0,0,3))
+    let parent_group_id = NodeId(1);
+    let child_group_id = NodeId(50);
+    let voxel_leaf_id = NodeId(20);
+    let poly_a_id = NodeId(2);
+    let poly_b_id = NodeId(60);
+    let voxel_cross_id = NodeId(10);
+
+    scene.nodes.insert(
+        parent_group_id,
+        make_node(
+            parent_group_id,
+            "ParentVoxelGroup",
+            NodeKind::Group,
+            None,
+            Vec3::new(1.0, 2.0, 3.0),
+        ),
+    );
+    scene.nodes.insert(
+        child_group_id,
+        make_node(
+            child_group_id,
+            "ChildVoxelGroup",
+            NodeKind::Group,
+            Some(parent_group_id),
+            Vec3::new(0.0, 4.0, 0.0),
+        ),
+    );
+    scene.nodes.insert(
+        voxel_leaf_id,
+        make_node(
+            voxel_leaf_id,
+            "VoxelLeaf",
+            NodeKind::VoxelVolume,
+            Some(child_group_id),
+            Vec3::ZERO,
+        ),
+    );
+    scene
+        .voxel_volumes
+        .insert(voxel_leaf_id, VoxelVolume::new());
+
+    scene.nodes.insert(
+        poly_a_id,
+        make_node(
+            poly_a_id,
+            "PolyA",
+            NodeKind::LowPolyMesh,
+            None,
+            Vec3::new(10.0, 0.0, 0.0),
+        ),
+    );
+    scene.lowpoly_meshes.insert(poly_a_id, cube.clone());
+
+    scene.nodes.insert(
+        poly_b_id,
+        make_node(
+            poly_b_id,
+            "PolyB",
+            NodeKind::LowPolyMesh,
+            Some(poly_a_id),
+            Vec3::new(0.0, 5.0, 0.0),
+        ),
+    );
+    scene.lowpoly_meshes.insert(poly_b_id, cube.clone());
+
+    scene.nodes.insert(
+        voxel_cross_id,
+        make_node(
+            voxel_cross_id,
+            "VoxelCross",
+            NodeKind::VoxelVolume,
+            Some(poly_b_id),
+            Vec3::new(0.0, 0.0, 3.0),
+        ),
+    );
+    scene
+        .voxel_volumes
+        .insert(voxel_cross_id, VoxelVolume::new());
+
+    // Also add 60 extra nodes across Poly/Voxel to test large mixed-scene partitioning.
+    for i in 0..30u64 {
+        let mid = NodeId(100 + i);
+        scene.nodes.insert(
+            mid,
+            make_node(
+                mid,
+                &format!("BatchPoly_{i}"),
+                NodeKind::LowPolyMesh,
+                None,
+                Vec3::ZERO,
+            ),
+        );
+        scene.lowpoly_meshes.insert(mid, cube.clone());
+
+        let vid = NodeId(200 + i);
+        scene.nodes.insert(
+            vid,
+            make_node(
+                vid,
+                &format!("BatchVoxel_{i}"),
+                NodeKind::VoxelVolume,
+                None,
+                Vec3::ZERO,
+            ),
+        );
+        scene.voxel_volumes.insert(vid, VoxelVolume::new());
+    }
+    scene.sync_next_node_id(300);
+
+    let legacy_path = work_dir.join("mixed_large.tessel");
+    fs::write(&legacy_path, crate::encode_tessel_project(&scene).unwrap()).unwrap();
+
+    let rep =
+        convert_legacy_tessel(&legacy_path, None, &LegacyConversionOptions::default()).unwrap();
+    assert_eq!(rep.target_kind, BundleKind::Studio);
+    assert!(rep.output_path.is_dir());
+    // In-place auto-split removes legacy source file only after successful save.
+    assert!(!legacy_path.exists());
+
+    let loaded = load_modular_bundle(&rep.output_path).unwrap().scene;
+    let voxel_gp = GroupPath::new("group-scenes/voxel_assets").unwrap();
+    let poly_gp = GroupPath::new("group-scenes/poly_assets").unwrap();
+
+    // ParentGroup & ChildGroup must both belong to voxel_assets (bottom-up resolution).
+    assert!(loaded.render_refs[&voxel_gp]
+        .member_node_ids
+        .contains(&parent_group_id));
+    assert!(loaded.render_refs[&voxel_gp]
+        .member_node_ids
+        .contains(&child_group_id));
+    assert!(!loaded.render_refs[&poly_gp]
+        .member_node_ids
+        .contains(&parent_group_id));
+
+    // VoxelCross detached from PolyB must preserve full ancestor chain (10, 5, 3).
+    let detached_voxel = &loaded.nodes[&voxel_cross_id];
+    assert_eq!(detached_voxel.parent, None);
+    assert!(
+        (detached_voxel.transform.translation - Vec3::new(10.0, 5.0, 3.0)).length() < 1e-4,
+        "expected world translation (10,5,3), got {:?}",
+        detached_voxel.transform.translation
+    );
 
     let _ = fs::remove_dir_all(&work_dir);
 }

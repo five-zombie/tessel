@@ -342,15 +342,54 @@ pub(crate) fn validate_loaded_scene(scene: &mut SceneState) -> Result<(), IoErro
     Ok(())
 }
 
+const MAX_LEGACY_ZIP_ENTRIES: usize = 128;
+
+pub(crate) fn validate_legacy_zip_entries<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+) -> Result<(), IoError> {
+    if archive.len() > MAX_LEGACY_ZIP_ENTRIES {
+        return Err(IoError::InvalidFormat(format!(
+            "legacy .tessel archive has {} entries (limit {MAX_LEGACY_ZIP_ENTRIES})",
+            archive.len()
+        )));
+    }
+    for idx in 0..archive.len() {
+        let entry = archive.by_index(idx)?;
+        let raw_name = entry.name()?;
+        let name_str = raw_name.as_ref();
+        let has_drive_prefix = name_str.as_bytes().get(1) == Some(&b':');
+        let is_unsafe = name_str.is_empty()
+            || name_str.contains('\0')
+            || name_str.starts_with('/')
+            || name_str.starts_with('\\')
+            || name_str.contains('\\')
+            || name_str.split('/').any(|seg| seg == "..")
+            || has_drive_prefix
+            || entry.enclosed_name().is_none();
+        if is_unsafe {
+            return Err(IoError::InvalidFormat(format!(
+                "legacy .tessel archive contains unsafe ZIP entry path '{name_str}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Decodes `.tessel` archive bytes with forward schema version checking and decompression bounds.
 pub fn decode_tessel_project(bytes: &[u8]) -> Result<SceneState, IoError> {
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+    validate_legacy_zip_entries(&mut archive)?;
 
     let mut manifest_buf = String::new();
-    archive
+    let manifest_read = archive
         .by_name("manifest.json")?
-        .take(MAX_MANIFEST_JSON_BYTES)
+        .take(MAX_MANIFEST_JSON_BYTES.saturating_add(1))
         .read_to_string(&mut manifest_buf)?;
+    if manifest_read as u64 > MAX_MANIFEST_JSON_BYTES {
+        return Err(IoError::PayloadTooLarge(
+            "manifest.json exceeds 64 KiB decompressed limit".into(),
+        ));
+    }
     let manifest: ProjectManifest = serde_json::from_str(&manifest_buf)?;
     if manifest.format != PROJECT_FORMAT_ID {
         return Err(IoError::InvalidFormat(format!(
