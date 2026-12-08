@@ -1,10 +1,12 @@
 mod array;
+mod atlas;
 mod auto_unwrap;
 mod billboard;
 mod bridge;
 mod csg;
 mod displace;
 mod edit;
+mod lod;
 mod loop_cut;
 mod primitives;
 mod spatial_select;
@@ -16,12 +18,14 @@ mod voxel_remesh;
 mod tests;
 
 pub use array::*;
+pub use atlas::*;
 pub use auto_unwrap::*;
 pub use billboard::*;
 pub use bridge::*;
 pub use csg::*;
 pub use displace::*;
 pub use edit::*;
+pub use lod::*;
 pub use loop_cut::*;
 pub use primitives::*;
 pub use spatial_select::*;

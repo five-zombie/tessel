@@ -244,6 +244,81 @@ impl CollectedMesh {
         out
     }
 
+    /// Partitions this mesh by exact palette slot index (`0..=255`) so each used palette slot
+    /// exports with its own consistent, named glTF material (`Palette_NNN_Name`, `D3b`).
+    pub fn split_by_palette_slot(
+        &self,
+        palette: &tessel_core::Palette,
+    ) -> Vec<(u8, PaletteMaterialGroup, Self)> {
+        if self.positions.is_empty() || self.indices.is_empty() {
+            return Vec::new();
+        }
+        let has_skin =
+            self.joints.len() == self.positions.len() && self.weights.len() == self.positions.len();
+        let mut slots: std::collections::BTreeMap<u8, Self> = std::collections::BTreeMap::new();
+        for tri in self.indices.as_chunks::<3>().0 {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            if i0 >= self.positions.len()
+                || i1 >= self.positions.len()
+                || i2 >= self.positions.len()
+            {
+                continue;
+            }
+            let raw_pal = self.palette_indices.get(i0).copied().unwrap_or(0);
+            let dst = slots.entry(raw_pal).or_insert_with(Self::empty);
+            let base = dst.positions.len() as u32;
+            for &vi in &[i0, i1, i2] {
+                dst.positions.push(self.positions[vi]);
+                dst.normals.push(self.normals[vi]);
+                dst.uvs.push(self.uvs[vi]);
+                dst.palette_indices
+                    .push(self.palette_indices.get(vi).copied().unwrap_or(0));
+                if has_skin {
+                    dst.joints.push(self.joints[vi]);
+                    dst.weights.push(self.weights[vi]);
+                }
+            }
+            dst.indices.extend_from_slice(&[base, base + 1, base + 2]);
+        }
+        slots
+            .into_iter()
+            .map(|(slot, sub)| {
+                let entry = tessel_core::PaletteIndex::new(slot)
+                    .ok()
+                    .and_then(|idx| palette.get(idx));
+                let group = PaletteMaterialGroup::from_palette_entry(entry);
+                (slot, group, sub)
+            })
+            .collect()
+    }
+
+    /// Builds a local-space `CollectedMesh` from a single untextured `LowPolyMesh` scaled by
+    /// `scale` so instanced or grouped palette meshes can split cleanly by palette slot (`D3b`).
+    pub fn from_lowpoly_local(mesh: &tessel_core::LowPolyMesh, scale: f32) -> Self {
+        let tri = mesh.to_triangulated_flat();
+        let mut positions = Vec::with_capacity(tri.vertices.len());
+        let mut normals = Vec::with_capacity(tri.vertices.len());
+        let mut uvs = Vec::with_capacity(tri.vertices.len());
+        let mut palette_indices = Vec::with_capacity(tri.vertices.len());
+        for v in &tri.vertices {
+            let lp = Vec3::from_array(v.position) * scale;
+            let ln = Vec3::from_array(v.normal).normalize_or_zero();
+            positions.push(lp.to_array());
+            normals.push(ln.to_array());
+            uvs.push([(f32::from(v.palette_index.get()) + 0.5) / 256.0, 0.5]);
+            palette_indices.push(v.palette_index.get());
+        }
+        Self {
+            positions,
+            normals,
+            uvs,
+            palette_indices,
+            joints: Vec::new(),
+            weights: Vec::new(),
+            indices: tri.indices,
+        }
+    }
+
     pub fn from_scene_untextured(
         scene: &SceneState,
         scale: f32,

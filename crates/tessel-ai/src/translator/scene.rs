@@ -2115,6 +2115,207 @@ pub(super) fn execute(
                 Ok(json!({ "ok": true, "node_id": new_id.0 }))
             }
         }
+        "scene_instance_node" => {
+            let node_id =
+                match resolve_optional_single_node_id(args, "node_id", "node_name", scene)? {
+                    Some(id) => id,
+                    None => scene
+                        .active_lowpoly_node()
+                        .ok_or_else(|| AiError::InvalidArguments("no lowpoly node found".into()))?,
+                };
+            if !scene.lowpoly_meshes.contains_key(&node_id) {
+                return Err(AiError::InvalidArguments(format!(
+                    "node {} is not a LowPolyMesh; scene_instance_node requires a LowPolyMesh node",
+                    node_id.0
+                )));
+            }
+            let source_node = scene
+                .nodes
+                .get(&node_id)
+                .ok_or_else(|| AiError::InvalidArguments(format!("node {} not found", node_id.0)))?
+                .clone();
+            let mode = parse_opt_str(args, "mode")?.unwrap_or("instance");
+            match mode {
+                "linked_node" => {
+                    let name = parse_opt_str(args, "name")?.map(str::to_string);
+                    let pos_override = parse_opt_vec3(args, "position")?;
+                    let rot_override = if args.get("rotation_deg").is_some() {
+                        Some(parse_rotation_deg(args)?)
+                    } else {
+                        None
+                    };
+                    let scale_override = parse_opt_vec3(args, "scale")?;
+                    let mut transform = source_node.transform;
+                    if let Some(p) = pos_override {
+                        transform.translation = p;
+                    } else {
+                        transform.translation += glam::Vec3::new(0.5, 0.0, 0.0);
+                    }
+                    if let Some(r) = rot_override {
+                        transform.rotation = r;
+                    }
+                    if let Some(s) = scale_override {
+                        transform.scale = s;
+                    }
+                    let predicted = NodeId(scene.next_node_id());
+                    history.execute(
+                        scene,
+                        Command::Transaction(vec![
+                            Command::DuplicateNode { node_id, name },
+                            Command::SetNodeTransform {
+                                node_id: predicted,
+                                transform,
+                            },
+                        ]),
+                    )?;
+                    let new_id = scene.selected_node.unwrap_or(predicted);
+                    Ok(json!({
+                        "ok": true,
+                        "mode": "linked_node",
+                        "source_node_id": node_id.0,
+                        "node_id": new_id.0,
+                        "shared_mesh": true
+                    }))
+                }
+                "instance" => {
+                    let clear = parse_opt_bool_default(args, "clear", false)?;
+                    if clear {
+                        history.execute(
+                            scene,
+                            Command::SetMeshInstances {
+                                node_id,
+                                transforms: Vec::new(),
+                            },
+                        )?;
+                        return Ok(json!({
+                            "ok": true,
+                            "mode": "instance",
+                            "node_id": node_id.0,
+                            "extra_instances": 0,
+                            "total_instances": 1
+                        }));
+                    }
+                    let space = parse_opt_str(args, "space")?.unwrap_or("parent");
+                    if !matches!(space, "parent" | "local") {
+                        return Err(AiError::InvalidArguments(format!(
+                            "unsupported 'space' '{space}'; expected 'parent' or 'local'"
+                        )));
+                    }
+                    let replace = parse_opt_bool_default(args, "replace", false)?;
+                    let mut requested: Vec<tessel_core::Transform> = Vec::new();
+                    if let Some(arr_val) = args.get("transforms") {
+                        let arr = arr_val.as_array().ok_or_else(|| {
+                            AiError::InvalidArguments("'transforms' must be an array".into())
+                        })?;
+                        if arr.is_empty() || arr.len() > 512 {
+                            return Err(AiError::InvalidArguments(
+                                "'transforms' must contain 1..=512 entries".into(),
+                            ));
+                        }
+                        for (idx, item) in arr.iter().enumerate() {
+                            if !item.is_object() {
+                                return Err(AiError::InvalidArguments(format!(
+                                    "'transforms[{idx}]' must be an object"
+                                )));
+                            }
+                            let pos = parse_opt_vec3(item, "position")?;
+                            let rot = if item.get("rotation_deg").is_some() {
+                                Some(parse_rotation_deg(item)?)
+                            } else {
+                                None
+                            };
+                            let sc = parse_opt_vec3(item, "scale")?;
+                            let tr = if space == "local" {
+                                tessel_core::Transform {
+                                    translation: pos.unwrap_or(glam::Vec3::ZERO),
+                                    rotation: rot.unwrap_or(glam::Quat::IDENTITY),
+                                    scale: sc.unwrap_or(glam::Vec3::ONE),
+                                }
+                            } else {
+                                tessel_core::Transform {
+                                    translation: pos.unwrap_or(source_node.transform.translation),
+                                    rotation: rot.unwrap_or(source_node.transform.rotation),
+                                    scale: sc.unwrap_or(source_node.transform.scale),
+                                }
+                            };
+                            requested.push(tr);
+                        }
+                    } else {
+                        let pos = parse_opt_vec3(args, "position")?;
+                        let rot = if args.get("rotation_deg").is_some() {
+                            Some(parse_rotation_deg(args)?)
+                        } else {
+                            None
+                        };
+                        let sc = parse_opt_vec3(args, "scale")?;
+                        let tr = if space == "local" {
+                            tessel_core::Transform {
+                                translation: pos.unwrap_or(glam::Vec3::new(0.5, 0.0, 0.0)),
+                                rotation: rot.unwrap_or(glam::Quat::IDENTITY),
+                                scale: sc.unwrap_or(glam::Vec3::ONE),
+                            }
+                        } else {
+                            tessel_core::Transform {
+                                translation: pos.unwrap_or(
+                                    source_node.transform.translation
+                                        + glam::Vec3::new(0.5, 0.0, 0.0),
+                                ),
+                                rotation: rot.unwrap_or(source_node.transform.rotation),
+                                scale: sc.unwrap_or(source_node.transform.scale),
+                            }
+                        };
+                        requested.push(tr);
+                    }
+
+                    let new_rel: Vec<tessel_core::Transform> = if space == "local" {
+                        requested
+                    } else {
+                        let base_mat = glam::Mat4::from_scale_rotation_translation(
+                            source_node.transform.scale,
+                            tessel_core::safe_quat_normalize(source_node.transform.rotation),
+                            source_node.transform.translation,
+                        );
+                        tessel_core::compute_relative_instance_transforms(base_mat, &requested)?
+                    };
+
+                    let mut combined = if replace {
+                        Vec::with_capacity(new_rel.len())
+                    } else {
+                        scene
+                            .mesh_instances
+                            .get(&node_id)
+                            .cloned()
+                            .unwrap_or_default()
+                    };
+                    if combined.len().saturating_add(new_rel.len()) > 4096 {
+                        return Err(AiError::InvalidArguments(
+                            "total extra mesh_instances per node cannot exceed 4096".into(),
+                        ));
+                    }
+                    let added = new_rel.len();
+                    combined.extend(new_rel);
+                    let extra_count = combined.len();
+                    history.execute(
+                        scene,
+                        Command::SetMeshInstances {
+                            node_id,
+                            transforms: combined,
+                        },
+                    )?;
+                    Ok(json!({
+                        "ok": true,
+                        "mode": "instance",
+                        "node_id": node_id.0,
+                        "added_instances": added,
+                        "extra_instances": extra_count,
+                        "total_instances": extra_count + 1
+                    }))
+                }
+                other => Err(AiError::InvalidArguments(format!(
+                    "unsupported 'mode' '{other}'; expected 'instance' or 'linked_node'"
+                ))),
+            }
+        }
         "scene_set_node_visibility" => {
             let target_ids = resolve_multi_node_ids(args, scene, false)?;
             let visible = args

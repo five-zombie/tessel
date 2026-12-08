@@ -4950,7 +4950,13 @@ pub(super) fn execute(
                     "'max_triangles' must be in 1..=500000".into(),
                 ));
             }
-            let report = tessel_core::preflight_check_scene(scene, max_tris);
+            let top_n = parse_opt_usize(args, "top_n", 10)?;
+            if !(1..=50).contains(&top_n) {
+                return Err(AiError::InvalidArguments(
+                    "'top_n' must be in 1..=50".into(),
+                ));
+            }
+            let report = tessel_core::preflight_check_scene_with_top_n(scene, max_tris, top_n);
             Ok(serde_json::to_value(report)?)
         }
         "mesh_array_linear" => super::mesh_d1::execute_array_linear(args, scene, history),

@@ -11,6 +11,10 @@ use crate::{prepare_scene_for_export, ExportOptions, ExportPreset};
 
 use super::cache::{with_global_png_cache, GlbPngCache};
 use super::collect::{CollectedMesh, PaletteMaterialGroup};
+use super::optimize::{
+    apply_texture_atlas_merging, build_lod_scene, collect_instanced_lowpoly_nodes,
+    format_palette_material_name, AtlasMergeSummary,
+};
 use super::quantize::{
     deduplicate_collected_mesh, dequantization_scale, pack_indices_compact, quantize_normals_i8x4,
     quantize_positions_u16x4, try_quantize_uvs_u16x2, CustomMorphBuffers, CustomPrimitiveBuffers,
@@ -20,9 +24,10 @@ fn default_true() -> bool {
     true
 }
 
-/// Extended glTF 2.0 Binary (`.glb`) export options controlling vertex welding and
-/// `KHR_mesh_quantization` (`MF3`, `B7`).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// Extended glTF 2.0 Binary (`.glb`) export options controlling vertex welding,
+/// `KHR_mesh_quantization` (`MF3`, `B7`), Auto-LOD generation, texture atlas merging,
+/// shared-mesh instancing, and per-slot palette material naming (`D3b`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GlbExportOptions {
     #[serde(default)]
     pub base: ExportOptions,
@@ -34,6 +39,24 @@ pub struct GlbExportOptions {
     /// and static positions with node dequantization transforms) for smaller Godot 4 assets (`B7`).
     #[serde(default)]
     pub quantize_mesh: bool,
+    /// Optional Auto-LOD triangle ratios (e.g. `[1.0, 0.5, 0.25]`, `D3b`).
+    /// LOD0 is exported as the active scene; LOD1..LODn are embedded via `MSFT_lod` + `extras`.
+    #[serde(default)]
+    pub generate_lods: Vec<f32>,
+    /// Merge compatible textured meshes into shared RGBA8 texture atlases on export (`D3b`).
+    #[serde(default)]
+    pub merge_texture_atlas: bool,
+    /// Texture atlas packing configuration when `merge_texture_atlas` is enabled (`D3b`).
+    #[serde(default)]
+    pub atlas_options: tessel_core::AtlasOptions,
+    /// Preserve shared `Arc<LowPolyMesh>` links and `SceneState::mesh_instances` as glTF
+    /// shared-mesh nodes (`D3b`, default `true`).
+    #[serde(default = "default_true")]
+    pub preserve_instances: bool,
+    /// Export each used palette slot with its own consistent material name (`Palette_NNN_Name`,
+    /// `D3b`, default `true`).
+    #[serde(default = "default_true")]
+    pub split_palette_materials: bool,
 }
 
 impl Default for GlbExportOptions {
@@ -42,6 +65,11 @@ impl Default for GlbExportOptions {
             base: ExportOptions::default(),
             deduplicate_vertices: true,
             quantize_mesh: false,
+            generate_lods: Vec::new(),
+            merge_texture_atlas: false,
+            atlas_options: tessel_core::AtlasOptions::default(),
+            preserve_instances: true,
+            split_palette_materials: true,
         }
     }
 }
@@ -50,18 +78,29 @@ impl GlbExportOptions {
     pub fn from_export_options(base: ExportOptions) -> Self {
         Self {
             base,
-            deduplicate_vertices: true,
-            quantize_mesh: false,
+            ..Self::default()
         }
     }
 
     pub fn quantized(base: ExportOptions) -> Self {
         Self {
             base,
-            deduplicate_vertices: true,
             quantize_mesh: true,
+            ..Self::default()
         }
     }
+}
+
+/// Telemetry returned alongside exported `.glb` bytes (`D3b`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GlbExportMetadata {
+    pub triangles: usize,
+    pub material_count: usize,
+    pub unique_mesh_count: usize,
+    pub instanced_node_count: usize,
+    pub atlas_merged_textures: usize,
+    pub atlas_dimensions: Option<[u32; 2]>,
+    pub embedded_lod_count: usize,
 }
 
 #[derive(Default)]
@@ -71,6 +110,7 @@ struct GltfExtensionFlags {
     transmission: bool,
     ior: bool,
     mesh_quantization: bool,
+    msft_lod: bool,
 }
 
 impl GltfExtensionFlags {
@@ -90,6 +130,9 @@ impl GltfExtensionFlags {
         }
         if self.mesh_quantization {
             out.push("KHR_mesh_quantization");
+        }
+        if self.msft_lod {
+            out.push("MSFT_lod");
         }
         out
     }
@@ -425,12 +468,23 @@ pub fn export_glb_bytes_with_options(
 }
 
 /// Builds a valid glTF 2.0 Binary (`.glb`) with full control over vertex deduplication,
-/// `KHR_mesh_quantization`, and an explicit reusable [`GlbPngCache`] (`MF3`, `B7`).
+/// `KHR_mesh_quantization`, Auto-LODs, texture atlas merging, instancing, and an explicit
+/// reusable [`GlbPngCache`] (`MF3`, `B7`, `D3b`).
 pub fn export_glb_bytes_with_glb_options(
     orig_scene: &SceneState,
     glb_opts: GlbExportOptions,
     png_cache: Option<&mut GlbPngCache>,
 ) -> Result<(Vec<u8>, usize), IoError> {
+    let (bytes, meta) = export_glb_with_metadata(orig_scene, glb_opts, png_cache)?;
+    Ok((bytes, meta.triangles))
+}
+
+/// Builds a valid glTF 2.0 Binary (`.glb`) and returns detailed export telemetry (`D3b`).
+pub fn export_glb_with_metadata(
+    orig_scene: &SceneState,
+    glb_opts: GlbExportOptions,
+    png_cache: Option<&mut GlbPngCache>,
+) -> Result<(Vec<u8>, GlbExportMetadata), IoError> {
     match png_cache {
         Some(cache) => export_glb_bytes_inner(orig_scene, glb_opts, cache),
         None => with_global_png_cache(|cache| export_glb_bytes_inner(orig_scene, glb_opts, cache)),
@@ -441,13 +495,41 @@ fn export_glb_bytes_inner(
     orig_scene: &SceneState,
     glb_opts: GlbExportOptions,
     png_cache: &mut GlbPngCache,
-) -> Result<(Vec<u8>, usize), IoError> {
+) -> Result<(Vec<u8>, GlbExportMetadata), IoError> {
     let opts = glb_opts.base;
     let scale = opts.effective_scale()?;
+    let lod_ratios = if glb_opts.generate_lods.is_empty() {
+        Vec::new()
+    } else {
+        tessel_core::normalize_lod_ratios(&glb_opts.generate_lods).map_err(|_| {
+            IoError::InvalidFormat(
+                "generate_lods must contain 1..=6 finite ratios in 0.05..=1.0".into(),
+            )
+        })?
+    };
+
     let prepared = prepare_scene_for_export(orig_scene, &opts)?;
     let inv_weight_xform = Mat4::from_translation(-prepared.pivot_shift * scale)
         * Mat4::from_quat(prepared.up_rot.inverse());
-    let scene = prepared.scene.as_ref();
+
+    let mut atlas_summary = AtlasMergeSummary::default();
+    let owned_atlas_scene: Option<SceneState> = if glb_opts.merge_texture_atlas {
+        let mut cloned = prepared.scene.as_ref().clone();
+        atlas_summary = apply_texture_atlas_merging(&mut cloned, glb_opts.atlas_options)?;
+        Some(cloned)
+    } else {
+        None
+    };
+    let lod_source_scene: &SceneState = owned_atlas_scene
+        .as_ref()
+        .unwrap_or_else(|| prepared.scene.as_ref());
+    let owned_lod0_scene: Option<SceneState> = if lod_ratios.first().is_some_and(|&r| r < 0.999) {
+        Some(build_lod_scene(lod_source_scene, lod_ratios[0])?)
+    } else {
+        None
+    };
+    let scene: &SceneState = owned_lod0_scene.as_ref().unwrap_or(lod_source_scene);
+
     let skin_solver = scene.character_rig.as_ref().and_then(|export_rig| {
         let weight_rig = orig_scene
             .character_rig
@@ -465,6 +547,8 @@ fn export_glb_bytes_inner(
                 .as_ref()
                 .is_some_and(|rig| rig.should_skin_node(node_id))
     };
+    let instanced_nodes =
+        collect_instanced_lowpoly_nodes(scene, glb_opts.preserve_instances, node_is_skinned);
     let (mesh, static_mesh) = if skin_solver.is_some() {
         (
             CollectedMesh::from_scene_untextured_filtered(
@@ -474,12 +558,14 @@ fn export_glb_bytes_inner(
                 &node_is_skinned,
             ),
             CollectedMesh::from_scene_untextured_filtered(scene, scale, None, |nid| {
-                !node_is_skinned(nid)
+                !node_is_skinned(nid) && !instanced_nodes.contains(&nid)
             }),
         )
     } else {
         (
-            CollectedMesh::from_scene_untextured(scene, scale, None),
+            CollectedMesh::from_scene_untextured_filtered(scene, scale, None, |nid| {
+                !instanced_nodes.contains(&nid)
+            }),
             CollectedMesh::empty(),
         )
     };
@@ -493,66 +579,68 @@ fn export_glb_bytes_inner(
     // node `translation` + `scale` when `KHR_mesh_quantization` is active (`B7`).
     let vis_animated_pre = collect_visibility_animated_nodes(scene);
     let node_trs_animated_pre = collect_node_transform_animated(scene);
-    let compute_merged_bounds = |base_positions: &[[f32; 3]],
-                                 want_static_bucket: bool|
-     -> Option<([f32; 3], [f32; 3])> {
-        if !glb_opts.quantize_mesh {
-            return None;
-        }
-        let mut bmin = [f32::INFINITY; 3];
-        let mut bmax = [f32::NEG_INFINITY; 3];
-        let mut any = false;
-        let mut extend = |p: [f32; 3]| {
-            for axis in 0..3 {
-                bmin[axis] = bmin[axis].min(p[axis]);
-                bmax[axis] = bmax[axis].max(p[axis]);
+    let compute_merged_bounds =
+        |base_positions: &[[f32; 3]], want_static_bucket: bool| -> Option<([f32; 3], [f32; 3])> {
+            if !glb_opts.quantize_mesh {
+                return None;
             }
-            any = true;
+            let mut bmin = [f32::INFINITY; 3];
+            let mut bmax = [f32::NEG_INFINITY; 3];
+            let mut any = false;
+            let mut extend = |p: [f32; 3]| {
+                for axis in 0..3 {
+                    bmin[axis] = bmin[axis].min(p[axis]);
+                    bmax[axis] = bmax[axis].max(p[axis]);
+                }
+                any = true;
+            };
+            for &p in base_positions {
+                extend(p);
+            }
+            for (node_id, lp_mesh) in &scene.lowpoly_meshes {
+                let is_local_trs_node =
+                    node_trs_animated_pre.contains(node_id) || has_group_ancestor(scene, *node_id);
+                let is_morphed = is_morphed_export_node(
+                    scene,
+                    *node_id,
+                    lp_mesh,
+                    &vis_animated_pre,
+                    &node_trs_animated_pre,
+                );
+                let has_custom_material = lp_mesh.texture.is_some()
+                    || lp_mesh.normal_map.is_some()
+                    || lp_mesh.ao_map.is_some()
+                    || lp_mesh.lightmap.is_some()
+                    || !lp_mesh.vertex_colors.is_empty()
+                    || lp_mesh.material != tessel_core::MeshMaterial::default();
+                if !(scene.nodes.get(node_id).map(|n| n.visible).unwrap_or(true)
+                    || vis_animated_pre.contains(node_id))
+                    || lp_mesh.faces.is_empty()
+                    || (!has_custom_material && !is_morphed)
+                {
+                    continue;
+                }
+                if !lp_mesh.morphs.is_empty()
+                    || vis_animated_pre.contains(node_id)
+                    || is_local_trs_node
+                    || instanced_nodes.contains(node_id)
+                {
+                    continue;
+                }
+                let is_skinned_node = node_is_skinned(*node_id);
+                let lands_in_static = !is_skinned_node && skin_solver.is_some();
+                if lands_in_static != want_static_bucket {
+                    continue;
+                }
+                let (node_mat, _) = node_world_matrices(scene, *node_id);
+                for &v in &lp_mesh.vertices {
+                    let wp = (node_mat.transform_point3(v) * scale).to_array();
+                    extend(wp);
+                }
+            }
+            (any && bmin.iter().all(|v| v.is_finite()) && bmax.iter().all(|v| v.is_finite()))
+                .then_some((bmin, bmax))
         };
-        for &p in base_positions {
-            extend(p);
-        }
-        for (node_id, lp_mesh) in &scene.lowpoly_meshes {
-            let is_local_trs_node =
-                node_trs_animated_pre.contains(node_id) || has_group_ancestor(scene, *node_id);
-            let is_morphed = is_morphed_export_node(
-                scene,
-                *node_id,
-                lp_mesh,
-                &vis_animated_pre,
-                &node_trs_animated_pre,
-            );
-            let has_custom_material = lp_mesh.texture.is_some()
-                || lp_mesh.normal_map.is_some()
-                || lp_mesh.ao_map.is_some()
-                || lp_mesh.lightmap.is_some()
-                || !lp_mesh.vertex_colors.is_empty()
-                || lp_mesh.material != tessel_core::MeshMaterial::default();
-            if !(scene.nodes.get(node_id).map(|n| n.visible).unwrap_or(true)
-                || vis_animated_pre.contains(node_id))
-                || lp_mesh.faces.is_empty()
-                || (!has_custom_material && !is_morphed)
-            {
-                continue;
-            }
-            if !lp_mesh.morphs.is_empty() || vis_animated_pre.contains(node_id) || is_local_trs_node
-            {
-                continue;
-            }
-            let is_skinned_node = node_is_skinned(*node_id);
-            let lands_in_static = !is_skinned_node && skin_solver.is_some();
-            if lands_in_static != want_static_bucket {
-                continue;
-            }
-            let (node_mat, _) = node_world_matrices(scene, *node_id);
-            for &v in &lp_mesh.vertices {
-                let wp = (node_mat.transform_point3(v) * scale).to_array();
-                extend(wp);
-            }
-        }
-        (any && bmin.iter().all(|v| v.is_finite()) && bmax.iter().all(|v| v.is_finite()))
-            .then_some((bmin, bmax))
-    };
     let root_quant_bounds = if skin_solver.is_none() {
         compute_merged_bounds(&mesh.positions, false)
     } else {
@@ -581,9 +669,11 @@ fn export_glb_bytes_inner(
     let mut palette_tex_index: Option<usize> = None;
     let mut palette_mat_index: Option<usize> = None;
     let mut palette_group_materials: BTreeMap<PaletteMaterialGroup, usize> = BTreeMap::new();
+    let mut palette_slot_materials: BTreeMap<u8, usize> = BTreeMap::new();
     let mut png_bytes_to_tex_index: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
     let mut ext_flags = GltfExtensionFlags::default();
     let mut total_triangles = 0usize;
+    let mut instanced_node_count = 0usize;
 
     let ensure_palette_tex = |palette_tex_index: &mut Option<usize>,
                               bin: &mut Vec<u8>,
@@ -610,8 +700,19 @@ fn export_glb_bytes_inner(
     };
 
     if has_palette_prim {
-        let groups = mesh.split_by_palette_material(&scene.palette);
-        for (group, mut sub) in groups {
+        let entries: Vec<(Option<u8>, PaletteMaterialGroup, CollectedMesh)> =
+            if glb_opts.split_palette_materials {
+                mesh.split_by_palette_slot(&scene.palette)
+                    .into_iter()
+                    .map(|(slot, grp, sub)| (Some(slot), grp, sub))
+                    .collect()
+            } else {
+                mesh.split_by_palette_material(&scene.palette)
+                    .into_iter()
+                    .map(|(grp, sub)| (None, grp, sub))
+                    .collect()
+            };
+        for (slot_opt, group, mut sub) in entries {
             if sub.positions.is_empty() || sub.indices.is_empty() {
                 continue;
             }
@@ -655,7 +756,28 @@ fn export_glb_bytes_inner(
                 &mut images,
                 &mut textures,
             );
-            let mat_idx = if let Some(&existing) = palette_group_materials.get(&group) {
+            let mat_idx = if let Some(slot) = slot_opt {
+                if let Some(&existing) = palette_slot_materials.get(&slot) {
+                    existing
+                } else {
+                    let m_idx = materials.len();
+                    let entry = tessel_core::PaletteIndex::new(slot)
+                        .ok()
+                        .and_then(|idx| scene.palette.get(idx));
+                    let mat_name = format_palette_material_name(slot, entry);
+                    materials.push(build_palette_group_material_json(
+                        mat_name,
+                        tex_idx,
+                        group,
+                        &mut ext_flags,
+                    ));
+                    palette_slot_materials.insert(slot, m_idx);
+                    if group.is_default && palette_mat_index.is_none() {
+                        palette_mat_index = Some(m_idx);
+                    }
+                    m_idx
+                }
+            } else if let Some(&existing) = palette_group_materials.get(&group) {
                 existing
             } else {
                 let m_idx = materials.len();
@@ -722,8 +844,21 @@ fn export_glb_bytes_inner(
     }
 
     if has_static_palette_prim {
-        let groups = static_mesh.split_by_palette_material(&scene.palette);
-        for (group, mut sub) in groups {
+        let entries: Vec<(Option<u8>, PaletteMaterialGroup, CollectedMesh)> =
+            if glb_opts.split_palette_materials {
+                static_mesh
+                    .split_by_palette_slot(&scene.palette)
+                    .into_iter()
+                    .map(|(slot, grp, sub)| (Some(slot), grp, sub))
+                    .collect()
+            } else {
+                static_mesh
+                    .split_by_palette_material(&scene.palette)
+                    .into_iter()
+                    .map(|(grp, sub)| (None, grp, sub))
+                    .collect()
+            };
+        for (slot_opt, group, mut sub) in entries {
             if sub.positions.is_empty() || sub.indices.is_empty() {
                 continue;
             }
@@ -767,7 +902,28 @@ fn export_glb_bytes_inner(
                 &mut images,
                 &mut textures,
             );
-            let mat_idx = if let Some(&existing) = palette_group_materials.get(&group) {
+            let mat_idx = if let Some(slot) = slot_opt {
+                if let Some(&existing) = palette_slot_materials.get(&slot) {
+                    existing
+                } else {
+                    let m_idx = materials.len();
+                    let entry = tessel_core::PaletteIndex::new(slot)
+                        .ok()
+                        .and_then(|idx| scene.palette.get(idx));
+                    let mat_name = format_palette_material_name(slot, entry);
+                    materials.push(build_palette_group_material_json(
+                        mat_name,
+                        tex_idx,
+                        group,
+                        &mut ext_flags,
+                    ));
+                    palette_slot_materials.insert(slot, m_idx);
+                    if group.is_default && palette_mat_index.is_none() {
+                        palette_mat_index = Some(m_idx);
+                    }
+                    m_idx
+                }
+            } else if let Some(&existing) = palette_group_materials.get(&group) {
                 existing
             } else {
                 let m_idx = materials.len();
@@ -2031,10 +2187,18 @@ fn export_glb_bytes_inner(
             pmat,
         );
     }
-    let mut morphed: Vec<(tessel_core::NodeId, Value, Vec<f64>)> = Vec::new();
+    enum DedicatedMeshPayload {
+        Primitives(Vec<Value>, Vec<f64>, usize),
+        SharedArc(usize, usize),
+    }
+    let mut arc_mesh_prims: BTreeMap<usize, (Vec<Value>, usize)> = BTreeMap::new();
+    let mut morphed: Vec<(tessel_core::NodeId, DedicatedMeshPayload)> = Vec::new();
+    let mut instanced_exports: Vec<(tessel_core::NodeId, DedicatedMeshPayload)> = Vec::new();
     for (node_id, lp_mesh) in &scene.lowpoly_meshes {
-        let is_local_trs_node =
-            node_trs_animated.contains(node_id) || has_group_ancestor(scene, *node_id);
+        let is_instanced = instanced_nodes.contains(node_id);
+        let is_local_trs_node = node_trs_animated.contains(node_id)
+            || has_group_ancestor(scene, *node_id)
+            || is_instanced;
         let is_morphed = is_morphed_export_node(
             scene,
             *node_id,
@@ -2053,10 +2217,150 @@ fn export_glb_bytes_inner(
         if !(scene.nodes.get(node_id).map(|n| n.visible).unwrap_or(true)
             || vis_animated_nodes.contains(node_id))
             || lp_mesh.faces.is_empty()
-            || (!has_custom_material && !is_morphed)
+            || (!has_custom_material && !is_morphed && !is_instanced)
         {
             continue;
         }
+        let is_skinned_node = node_is_skinned(*node_id) && !is_local_trs_node;
+        let can_share_arc = is_instanced && lp_mesh.morphs.is_empty() && !is_skinned_node;
+        let arc_ptr = Arc::as_ptr(lp_mesh) as usize;
+        if can_share_arc {
+            if let Some(&(_, base_tris)) = arc_mesh_prims.get(&arc_ptr) {
+                if is_morphed {
+                    morphed.push((
+                        *node_id,
+                        DedicatedMeshPayload::SharedArc(arc_ptr, base_tris),
+                    ));
+                } else {
+                    instanced_exports.push((
+                        *node_id,
+                        DedicatedMeshPayload::SharedArc(arc_ptr, base_tris),
+                    ));
+                }
+                total_triangles += base_tris;
+                instanced_node_count += 1;
+                continue;
+            }
+        }
+
+        // Dedicated/instanced untextured default-material meshes split by palette slot so
+        // consistent `Palette_NNN_Name` materials are preserved across groups and instances (`D3b`).
+        if !has_custom_material
+            && lp_mesh.morphs.is_empty()
+            && !is_skinned_node
+            && glb_opts.split_palette_materials
+            && (is_local_trs_node || is_instanced)
+        {
+            let local_col = CollectedMesh::from_lowpoly_local(lp_mesh, scale);
+            let slot_groups = local_col.split_by_palette_slot(&scene.palette);
+            let mut slot_prims = Vec::with_capacity(slot_groups.len());
+            let mut base_tris = 0usize;
+            for (slot, group, mut sub) in slot_groups {
+                if sub.positions.is_empty() || sub.indices.is_empty() {
+                    continue;
+                }
+                if glb_opts.deduplicate_vertices {
+                    deduplicate_collected_mesh(&mut sub);
+                }
+                let p_acc = push_positions_accessor(
+                    &mut bin,
+                    &mut buffer_views,
+                    &mut accessors,
+                    &sub.positions,
+                    None,
+                    &mut ext_flags,
+                );
+                let n_acc = push_normals_accessor(
+                    &mut bin,
+                    &mut buffer_views,
+                    &mut accessors,
+                    &sub.normals,
+                    glb_opts.quantize_mesh,
+                    &mut ext_flags,
+                );
+                let u_acc = push_uvs_accessor(
+                    &mut bin,
+                    &mut buffer_views,
+                    &mut accessors,
+                    &sub.uvs,
+                    glb_opts.quantize_mesh,
+                );
+                let i_acc = push_indices_accessor(
+                    &mut bin,
+                    &mut buffer_views,
+                    &mut accessors,
+                    &sub.indices,
+                    sub.positions.len(),
+                );
+                let tex_idx = ensure_palette_tex(
+                    &mut palette_tex_index,
+                    &mut bin,
+                    &mut buffer_views,
+                    &mut images,
+                    &mut textures,
+                );
+                let mat_idx = if let Some(&existing) = palette_slot_materials.get(&slot) {
+                    existing
+                } else {
+                    let m_idx = materials.len();
+                    let entry = tessel_core::PaletteIndex::new(slot)
+                        .ok()
+                        .and_then(|idx| scene.palette.get(idx));
+                    let mat_name = format_palette_material_name(slot, entry);
+                    materials.push(build_palette_group_material_json(
+                        mat_name,
+                        tex_idx,
+                        group,
+                        &mut ext_flags,
+                    ));
+                    palette_slot_materials.insert(slot, m_idx);
+                    if group.is_default && palette_mat_index.is_none() {
+                        palette_mat_index = Some(m_idx);
+                    }
+                    m_idx
+                };
+                slot_prims.push(json!({
+                    "attributes": {
+                        "POSITION": p_acc,
+                        "NORMAL": n_acc,
+                        "TEXCOORD_0": u_acc
+                    },
+                    "indices": i_acc,
+                    "material": mat_idx
+                }));
+                base_tris += sub.indices.len() / 3;
+            }
+            if slot_prims.is_empty() {
+                continue;
+            }
+            if can_share_arc {
+                arc_mesh_prims.insert(arc_ptr, (slot_prims, base_tris));
+                if is_morphed {
+                    morphed.push((
+                        *node_id,
+                        DedicatedMeshPayload::SharedArc(arc_ptr, base_tris),
+                    ));
+                } else {
+                    instanced_exports.push((
+                        *node_id,
+                        DedicatedMeshPayload::SharedArc(arc_ptr, base_tris),
+                    ));
+                }
+            } else if is_morphed {
+                morphed.push((
+                    *node_id,
+                    DedicatedMeshPayload::Primitives(slot_prims, Vec::new(), base_tris),
+                ));
+            } else {
+                instanced_exports.push((
+                    *node_id,
+                    DedicatedMeshPayload::Primitives(slot_prims, Vec::new(), base_tris),
+                ));
+            }
+            total_triangles += base_tris;
+            continue;
+        }
+
         let (node_mat, normal_mat) = if is_local_trs_node {
             (Mat4::IDENTITY, Mat4::IDENTITY)
         } else {
@@ -2109,7 +2413,6 @@ fn export_glb_bytes_inner(
         } else {
             None
         };
-        let is_skinned_node = node_is_skinned(*node_id) && !is_local_trs_node;
         let (t_joints, t_weights) = if is_skinned_node {
             if let Some(solver) = &skin_solver {
                 let mut j_vec = Vec::with_capacity(t_pos.len());
@@ -2535,6 +2838,7 @@ fn export_glb_bytes_inner(
             custom_attrs["JOINTS_0"] = json!(j_acc);
             custom_attrs["WEIGHTS_0"] = json!(w_acc);
         }
+        let base_tris = custom_bufs.indices.len() / 3;
         if !custom_bufs.morphs.is_empty() {
             let mut targets = Vec::with_capacity(custom_bufs.morphs.len());
             for morph_buf in &custom_bufs.morphs {
@@ -2574,14 +2878,46 @@ fn export_glb_bytes_inner(
                 "material": mat_idx
             });
             prim_json["targets"] = Value::Array(targets);
-            morphed.push((*node_id, prim_json, morph_weights));
-        } else if vis_animated_nodes.contains(node_id) || is_local_trs_node {
+            morphed.push((
+                *node_id,
+                DedicatedMeshPayload::Primitives(vec![prim_json], morph_weights, base_tris),
+            ));
+        } else if vis_animated_nodes.contains(node_id) || is_morphed {
             let prim_json = json!({
                 "attributes": custom_attrs,
                 "indices": i_acc,
                 "material": mat_idx
             });
-            morphed.push((*node_id, prim_json, Vec::new()));
+            if can_share_arc {
+                arc_mesh_prims.insert(arc_ptr, (vec![prim_json], base_tris));
+                morphed.push((
+                    *node_id,
+                    DedicatedMeshPayload::SharedArc(arc_ptr, base_tris),
+                ));
+            } else {
+                morphed.push((
+                    *node_id,
+                    DedicatedMeshPayload::Primitives(vec![prim_json], Vec::new(), base_tris),
+                ));
+            }
+        } else if is_instanced {
+            let prim_json = json!({
+                "attributes": custom_attrs,
+                "indices": i_acc,
+                "material": mat_idx
+            });
+            if can_share_arc {
+                arc_mesh_prims.insert(arc_ptr, (vec![prim_json], base_tris));
+                instanced_exports.push((
+                    *node_id,
+                    DedicatedMeshPayload::SharedArc(arc_ptr, base_tris),
+                ));
+            } else {
+                instanced_exports.push((
+                    *node_id,
+                    DedicatedMeshPayload::Primitives(vec![prim_json], Vec::new(), base_tris),
+                ));
+            }
         } else {
             let prim_val = json!({
                 "attributes": custom_attrs,
@@ -2594,10 +2930,14 @@ fn export_glb_bytes_inner(
                 static_primitives.push(prim_val);
             }
         }
-        total_triangles += custom_bufs.indices.len() / 3;
+        total_triangles += base_tris;
     }
 
-    if primitives.is_empty() && static_primitives.is_empty() && morphed.is_empty() {
+    if primitives.is_empty()
+        && static_primitives.is_empty()
+        && morphed.is_empty()
+        && instanced_exports.is_empty()
+    {
         return Err(IoError::EmptyCanvas);
     }
 
@@ -2605,9 +2945,10 @@ fn export_glb_bytes_inner(
     // node actually references skinning, avoiding orphaned `UNUSED_OBJECT` skins on
     // all-unrigged exports.
     let any_skinned_export = (!primitives.is_empty() && skin_solver.is_some())
-        || morphed.iter().any(|(mnode, _, _)| {
-            let is_local_trs_node =
-                node_trs_animated.contains(mnode) || has_group_ancestor(scene, *mnode);
+        || morphed.iter().any(|(mnode, _)| {
+            let is_local_trs_node = node_trs_animated.contains(mnode)
+                || has_group_ancestor(scene, *mnode)
+                || instanced_nodes.contains(mnode);
             node_is_skinned(*mnode) && !is_local_trs_node
         });
     if any_skinned_export {
@@ -2682,18 +3023,43 @@ fn export_glb_bytes_inner(
     // morph weight channels above (same BTreeMap order, same filters).
     debug_assert!(morphed
         .iter()
-        .map(|(id, _, _)| *id)
+        .map(|(id, _)| *id)
         .eq(morphed_order.iter().copied()));
-    for (mnode, prim, weights) in morphed {
-        let mesh_idx = meshes.len();
-        let mut mesh_json = json!({
-            "name": format!("TesselMesh_{}", mnode.0),
-            "primitives": [prim]
-        });
-        if !weights.is_empty() {
-            mesh_json["weights"] = json!(weights);
-        }
-        meshes.push(mesh_json);
+    let mut arc_to_mesh_idx: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut pending_mesh_instances: Vec<(tessel_core::NodeId, usize, usize, usize)> = Vec::new();
+    for (mnode, payload) in morphed {
+        let (mesh_idx, base_tris) = match payload {
+            DedicatedMeshPayload::Primitives(prims, weights, base_tris) => {
+                let idx = meshes.len();
+                let mut mesh_json = json!({
+                    "name": format!("TesselMesh_{}", mnode.0),
+                    "primitives": prims
+                });
+                if !weights.is_empty() {
+                    mesh_json["weights"] = json!(weights);
+                }
+                meshes.push(mesh_json);
+                (idx, base_tris)
+            }
+            DedicatedMeshPayload::SharedArc(arc_ptr, base_tris) => {
+                let idx = if let Some(&existing) = arc_to_mesh_idx.get(&arc_ptr) {
+                    existing
+                } else {
+                    let prims = arc_mesh_prims
+                        .remove(&arc_ptr)
+                        .map(|(p, _)| p)
+                        .unwrap_or_default();
+                    let next = meshes.len();
+                    meshes.push(json!({
+                        "name": format!("TesselSharedMesh_{}", mnode.0),
+                        "primitives": prims
+                    }));
+                    arc_to_mesh_idx.insert(arc_ptr, next);
+                    next
+                };
+                (idx, base_tris)
+            }
+        };
         let node_idx = nodes.len();
         let node_name = scene
             .nodes
@@ -2704,12 +3070,14 @@ fn export_glb_bytes_inner(
             "name": node_name,
             "mesh": mesh_idx
         });
-        let is_local_trs_node =
-            node_trs_animated.contains(&mnode) || has_group_ancestor(scene, mnode);
+        let is_local_trs_node = node_trs_animated.contains(&mnode)
+            || has_group_ancestor(scene, mnode)
+            || instanced_nodes.contains(&mnode);
         if is_local_trs_node {
             if let Some(snode) = scene.nodes.get(&mnode) {
                 mnode_json["translation"] = json!((snode.transform.translation * scale).to_array());
-                mnode_json["rotation"] = json!(snode.transform.rotation.normalize().to_array());
+                mnode_json["rotation"] =
+                    json!(tessel_core::safe_quat_normalize(snode.transform.rotation).to_array());
                 mnode_json["scale"] = json!(snode.transform.scale.to_array());
             }
         }
@@ -2717,6 +3085,13 @@ fn export_glb_bytes_inner(
             mnode_json["skin"] = json!(0);
         }
         nodes.push(mnode_json);
+        if scene
+            .mesh_instances
+            .get(&mnode)
+            .is_some_and(|v| !v.is_empty())
+        {
+            pending_mesh_instances.push((mnode, node_idx, mesh_idx, base_tris));
+        }
         let parent_is_group = scene
             .nodes
             .get(&mnode)
@@ -2724,6 +3099,102 @@ fn export_glb_bytes_inner(
             .is_some_and(|pid| group_to_gltf.contains_key(&pid));
         if !parent_is_group {
             root_nodes.push(node_idx);
+        }
+    }
+
+    // Emit shared-mesh / instanced Low-Poly root nodes (`D3b`) after `morphed_order` so
+    // animation channel node indices remain unchanged.
+    for (inode, payload) in instanced_exports {
+        let (mesh_idx, base_tris) = match payload {
+            DedicatedMeshPayload::Primitives(prims, _, base_tris) => {
+                let idx = meshes.len();
+                meshes.push(json!({
+                    "name": format!("TesselMesh_{}", inode.0),
+                    "primitives": prims
+                }));
+                (idx, base_tris)
+            }
+            DedicatedMeshPayload::SharedArc(arc_ptr, base_tris) => {
+                let idx = if let Some(&existing) = arc_to_mesh_idx.get(&arc_ptr) {
+                    existing
+                } else {
+                    let prims = arc_mesh_prims
+                        .remove(&arc_ptr)
+                        .map(|(p, _)| p)
+                        .unwrap_or_default();
+                    let next = meshes.len();
+                    meshes.push(json!({
+                        "name": format!("TesselSharedMesh_{}", inode.0),
+                        "primitives": prims
+                    }));
+                    arc_to_mesh_idx.insert(arc_ptr, next);
+                    next
+                };
+                (idx, base_tris)
+            }
+        };
+        let node_idx = nodes.len();
+        let node_name = scene
+            .nodes
+            .get(&inode)
+            .map(|n| n.name.clone())
+            .unwrap_or_else(|| format!("TesselAsset_{}", inode.0));
+        let (w_scale, w_rot, w_trans) =
+            tessel_core::safe_decompose_trs(scene.node_rest_world_matrix(inode));
+        nodes.push(json!({
+            "name": node_name,
+            "mesh": mesh_idx,
+            "translation": (w_trans * scale).to_array(),
+            "rotation": tessel_core::safe_quat_normalize(w_rot).to_array(),
+            "scale": w_scale.to_array()
+        }));
+        root_nodes.push(node_idx);
+        if scene
+            .mesh_instances
+            .get(&inode)
+            .is_some_and(|v| !v.is_empty())
+        {
+            pending_mesh_instances.push((inode, node_idx, mesh_idx, base_tris));
+        }
+    }
+
+    // Emit child glTF nodes for every `SceneState::mesh_instances` transform referencing the
+    // master node's exact shared glTF `mesh` index (`D3b`).
+    for (master_id, master_gltf_node, shared_mesh_idx, base_tris) in pending_mesh_instances {
+        let Some(extra_instances) = scene.mesh_instances.get(&master_id) else {
+            continue;
+        };
+        let master_name = scene
+            .nodes
+            .get(&master_id)
+            .map(|n| n.name.clone())
+            .unwrap_or_else(|| format!("TesselAsset_{}", master_id.0));
+        let mut child_indices = Vec::with_capacity(extra_instances.len());
+        for (i, inst_tr) in extra_instances.iter().enumerate() {
+            let child_idx = nodes.len();
+            nodes.push(json!({
+                "name": format!("{master_name}_Instance_{}", i + 1),
+                "mesh": shared_mesh_idx,
+                "translation": (inst_tr.translation * scale).to_array(),
+                "rotation": tessel_core::safe_quat_normalize(inst_tr.rotation).to_array(),
+                "scale": inst_tr.scale.to_array()
+            }));
+            child_indices.push(child_idx);
+            total_triangles += base_tris;
+            instanced_node_count += 1;
+        }
+        if !child_indices.is_empty() {
+            if let Some(obj) = nodes[master_gltf_node].as_object_mut() {
+                let children = obj
+                    .entry("children")
+                    .or_insert_with(|| json!([]))
+                    .as_array_mut();
+                if let Some(arr) = children {
+                    for cidx in child_indices {
+                        arr.push(json!(cidx));
+                    }
+                }
+            }
         }
     }
 
@@ -2745,6 +3216,323 @@ fn export_glb_bytes_inner(
         nodes.push(static_node);
         root_nodes.push(static_node_idx);
     }
+
+    // Embed LOD1..LODn meshes & non-scene nodes via `MSFT_lod` + `extras.tessel_lods` (`D3b`)
+    // reusing already-emitted materials and textures so viewers never z-fight LODs on top of LOD0.
+    let mut embedded_lod_count = 0usize;
+    if lod_ratios.len() > 1 {
+        let mut lod_node_ids: Vec<usize> = Vec::new();
+        let mut lod_meta_entries: Vec<Value> = Vec::new();
+        for (lod_level, &ratio) in lod_ratios.iter().enumerate().skip(1) {
+            let lod_scene = build_lod_scene(lod_source_scene, ratio)?;
+            let mut lod_prims: Vec<Value> = Vec::new();
+            let mut lod_tris = 0usize;
+
+            // Palette-driven geometry in this LOD level.
+            let lod_untextured = CollectedMesh::from_scene_untextured(&lod_scene, scale, None);
+            if !lod_untextured.positions.is_empty() && !lod_untextured.indices.is_empty() {
+                let slot_entries: Vec<(Option<u8>, PaletteMaterialGroup, CollectedMesh)> =
+                    if glb_opts.split_palette_materials {
+                        lod_untextured
+                            .split_by_palette_slot(&lod_scene.palette)
+                            .into_iter()
+                            .map(|(s, g, m)| (Some(s), g, m))
+                            .collect()
+                    } else {
+                        lod_untextured
+                            .split_by_palette_material(&lod_scene.palette)
+                            .into_iter()
+                            .map(|(g, m)| (None, g, m))
+                            .collect()
+                    };
+                for (slot_opt, group, mut sub) in slot_entries {
+                    if sub.positions.is_empty() || sub.indices.is_empty() {
+                        continue;
+                    }
+                    if glb_opts.deduplicate_vertices {
+                        deduplicate_collected_mesh(&mut sub);
+                    }
+                    let p_acc = push_positions_accessor(
+                        &mut bin,
+                        &mut buffer_views,
+                        &mut accessors,
+                        &sub.positions,
+                        None,
+                        &mut ext_flags,
+                    );
+                    let n_acc = push_normals_accessor(
+                        &mut bin,
+                        &mut buffer_views,
+                        &mut accessors,
+                        &sub.normals,
+                        glb_opts.quantize_mesh,
+                        &mut ext_flags,
+                    );
+                    let u_acc = push_uvs_accessor(
+                        &mut bin,
+                        &mut buffer_views,
+                        &mut accessors,
+                        &sub.uvs,
+                        glb_opts.quantize_mesh,
+                    );
+                    let i_acc = push_indices_accessor(
+                        &mut bin,
+                        &mut buffer_views,
+                        &mut accessors,
+                        &sub.indices,
+                        sub.positions.len(),
+                    );
+                    let tex_idx = ensure_palette_tex(
+                        &mut palette_tex_index,
+                        &mut bin,
+                        &mut buffer_views,
+                        &mut images,
+                        &mut textures,
+                    );
+                    let mat_idx = if let Some(slot) = slot_opt {
+                        if let Some(&existing) = palette_slot_materials.get(&slot) {
+                            existing
+                        } else {
+                            let m_idx = materials.len();
+                            let entry = tessel_core::PaletteIndex::new(slot)
+                                .ok()
+                                .and_then(|idx| lod_scene.palette.get(idx));
+                            let mat_name = format_palette_material_name(slot, entry);
+                            materials.push(build_palette_group_material_json(
+                                mat_name,
+                                tex_idx,
+                                group,
+                                &mut ext_flags,
+                            ));
+                            palette_slot_materials.insert(slot, m_idx);
+                            m_idx
+                        }
+                    } else if let Some(&existing) = palette_group_materials.get(&group) {
+                        existing
+                    } else {
+                        let m_idx = materials.len();
+                        let mat_name = if group.is_default {
+                            "TesselPaletteMaterial".to_string()
+                        } else {
+                            format!("TesselPaletteMaterial_{m_idx}")
+                        };
+                        materials.push(build_palette_group_material_json(
+                            mat_name,
+                            tex_idx,
+                            group,
+                            &mut ext_flags,
+                        ));
+                        palette_group_materials.insert(group, m_idx);
+                        m_idx
+                    };
+                    lod_prims.push(json!({
+                        "attributes": {
+                            "POSITION": p_acc,
+                            "NORMAL": n_acc,
+                            "TEXCOORD_0": u_acc
+                        },
+                        "indices": i_acc,
+                        "material": mat_idx
+                    }));
+                    lod_tris += sub.indices.len() / 3;
+                }
+            }
+
+            // Custom-textured / custom-material meshes in this LOD level.
+            let lod_vis_anim = collect_visibility_animated_nodes(&lod_scene);
+            let lod_trs_anim = collect_node_transform_animated(&lod_scene);
+            for (nid, lp_mesh) in &lod_scene.lowpoly_meshes {
+                let visible = lod_scene.nodes.get(nid).map(|n| n.visible).unwrap_or(true)
+                    && !has_hidden_group_ancestor(&lod_scene, *nid);
+                if !visible || lp_mesh.faces.is_empty() {
+                    continue;
+                }
+                let is_custom = super::helpers::is_custom_export_mesh(
+                    &lod_scene,
+                    *nid,
+                    lp_mesh,
+                    &lod_vis_anim,
+                    &lod_trs_anim,
+                );
+                if !is_custom {
+                    continue;
+                }
+                let (node_mat, normal_mat) = node_world_matrices(&lod_scene, *nid);
+                let tri = lp_mesh.to_triangulated_flat();
+                if tri.vertices.is_empty() || tri.indices.is_empty() {
+                    continue;
+                }
+                let mut t_pos = Vec::with_capacity(tri.vertices.len());
+                let mut t_norm = Vec::with_capacity(tri.vertices.len());
+                let mut t_uv = Vec::with_capacity(tri.vertices.len());
+                for v in &tri.vertices {
+                    let wp = node_mat.transform_point3(Vec3::from_array(v.position)) * scale;
+                    let wn = normal_mat
+                        .transform_vector3(Vec3::from_array(v.normal))
+                        .normalize_or_zero();
+                    t_pos.push(wp.to_array());
+                    t_norm.push(wn.to_array());
+                    if lp_mesh.texture.is_some() {
+                        t_uv.push(v.uv);
+                    } else {
+                        t_uv.push([(f32::from(v.palette_index.get()) + 0.5) / 256.0, 0.5]);
+                    }
+                }
+                let mut buf = CustomPrimitiveBuffers {
+                    positions: t_pos,
+                    normals: t_norm,
+                    uvs: t_uv,
+                    uv1s: None,
+                    colors: None,
+                    joints: None,
+                    weights: None,
+                    morphs: Vec::new(),
+                    indices: tri.indices,
+                };
+                if glb_opts.deduplicate_vertices {
+                    buf.deduplicate();
+                }
+                let p_acc = push_positions_accessor(
+                    &mut bin,
+                    &mut buffer_views,
+                    &mut accessors,
+                    &buf.positions,
+                    None,
+                    &mut ext_flags,
+                );
+                let n_acc = push_normals_accessor(
+                    &mut bin,
+                    &mut buffer_views,
+                    &mut accessors,
+                    &buf.normals,
+                    glb_opts.quantize_mesh,
+                    &mut ext_flags,
+                );
+                let u_acc = push_uvs_accessor(
+                    &mut bin,
+                    &mut buffer_views,
+                    &mut accessors,
+                    &buf.uvs,
+                    glb_opts.quantize_mesh,
+                );
+                let i_acc = push_indices_accessor(
+                    &mut bin,
+                    &mut buffer_views,
+                    &mut accessors,
+                    &buf.indices,
+                    buf.positions.len(),
+                );
+                let tex_idx = if let Some(tex) = &lp_mesh.texture {
+                    let exported_tex =
+                        if lp_mesh.material.alpha_mode == tessel_core::AlphaMode::Opaque {
+                            tessel_core::dilate_rgba_texture(tex, 2)
+                        } else {
+                            tex.clone()
+                        };
+                    let tex_png = png_cache.get_or_encode_rgba(
+                        exported_tex.width,
+                        exported_tex.height,
+                        &exported_tex.rgba,
+                    )?;
+                    if let Some(&existing) = png_bytes_to_tex_index.get(tex_png.as_ref()) {
+                        existing
+                    } else {
+                        let t_img_bv = push_view(&mut bin, &mut buffer_views, &tex_png, None);
+                        let img_idx = images.len();
+                        images.push(json!({ "bufferView": t_img_bv, "mimeType": "image/png" }));
+                        let idx = textures.len();
+                        textures.push(json!({ "sampler": 0, "source": img_idx }));
+                        png_bytes_to_tex_index.insert(tex_png.to_vec(), idx);
+                        idx
+                    }
+                } else {
+                    ensure_palette_tex(
+                        &mut palette_tex_index,
+                        &mut bin,
+                        &mut buffer_views,
+                        &mut images,
+                        &mut textures,
+                    )
+                };
+                let mat_idx = material_cache
+                    .iter()
+                    .find_map(|(k, &idx)| (k.0 == tex_idx).then_some(idx))
+                    .or(palette_mat_index)
+                    .unwrap_or_else(|| {
+                        let idx = materials.len();
+                        materials.push(json!({
+                            "name": format!("TesselLodMaterial_{idx}"),
+                            "pbrMetallicRoughness": {
+                                "baseColorTexture": { "index": tex_idx },
+                                "metallicFactor": lp_mesh.material.metallic,
+                                "roughnessFactor": lp_mesh.material.roughness
+                            }
+                        }));
+                        idx
+                    });
+                lod_prims.push(json!({
+                    "attributes": {
+                        "POSITION": p_acc,
+                        "NORMAL": n_acc,
+                        "TEXCOORD_0": u_acc
+                    },
+                    "indices": i_acc,
+                    "material": mat_idx
+                }));
+                lod_tris += buf.indices.len() / 3;
+            }
+
+            if !lod_prims.is_empty() {
+                let lod_mesh_idx = meshes.len();
+                meshes.push(json!({
+                    "name": format!("TesselMesh_LOD{lod_level}"),
+                    "primitives": lod_prims
+                }));
+                let lod_node_idx = nodes.len();
+                nodes.push(json!({
+                    "name": format!("TesselAsset_LOD{lod_level}"),
+                    "mesh": lod_mesh_idx
+                }));
+                lod_node_ids.push(lod_node_idx);
+                lod_meta_entries.push(json!({
+                    "level": lod_level,
+                    "ratio": ratio,
+                    "node": lod_node_idx,
+                    "mesh": lod_mesh_idx,
+                    "triangles": lod_tris
+                }));
+                embedded_lod_count += 1;
+            }
+        }
+
+        if !lod_node_ids.is_empty() {
+            ext_flags.msft_lod = true;
+            let host_idx = root_nodes
+                .iter()
+                .copied()
+                .find(|&idx| nodes.get(idx).and_then(|n| n.get("mesh")).is_some())
+                .unwrap_or(0);
+            if let Some(obj) = nodes[host_idx].as_object_mut() {
+                let exts = obj
+                    .entry("extensions")
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut();
+                if let Some(ext_map) = exts {
+                    ext_map.insert("MSFT_lod".into(), json!({ "ids": lod_node_ids }));
+                }
+                let extras = obj
+                    .entry("extras")
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut();
+                if let Some(ex_map) = extras {
+                    ex_map.insert("tessel_lods".into(), Value::Array(lod_meta_entries));
+                }
+            }
+        }
+    }
+
+    let final_material_count = materials.len();
+    let final_unique_mesh_count = meshes.len();
 
     let mut gltf_json = json!({
         "asset": {
@@ -2806,5 +3594,16 @@ fn export_glb_bytes_inner(
         glb.extend_from_slice(&bin);
     }
 
-    Ok((glb, total_triangles))
+    Ok((
+        glb,
+        GlbExportMetadata {
+            triangles: total_triangles,
+            material_count: final_material_count,
+            unique_mesh_count: final_unique_mesh_count,
+            instanced_node_count,
+            atlas_merged_textures: atlas_summary.merged_texture_count,
+            atlas_dimensions: atlas_summary.atlas_dimensions,
+            embedded_lod_count,
+        },
+    ))
 }

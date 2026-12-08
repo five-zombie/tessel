@@ -613,7 +613,7 @@ pub fn export_modular_studio(
             continue;
         }
         let extracted = extract_group_export_scene(scene, gp, scale)?;
-        let mut per_group_opts = options.glb_options;
+        let mut per_group_opts = options.glb_options.clone();
         per_group_opts.base.selected_only = false;
 
         let export_res = match options.format {

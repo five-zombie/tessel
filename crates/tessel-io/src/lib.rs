@@ -37,7 +37,7 @@ pub use bundle::{
 pub use error::IoError;
 pub use gltf::{
     export_glb_bytes, export_glb_bytes_with_glb_options, export_glb_bytes_with_options,
-    GlbExportOptions, GlbPngCache,
+    export_glb_with_metadata, AtlasMergeSummary, GlbExportMetadata, GlbExportOptions, GlbPngCache,
 };
 pub use mesh_io::{
     export_obj_string, export_obj_string_with_options, export_stl_bytes,
@@ -279,6 +279,24 @@ fn compute_visible_3d_bounds(scene: &SceneState) -> Option<(Vec3, Vec3)> {
                 bmin = bmin.min(wp);
                 bmax = bmax.max(wp);
                 any = true;
+            }
+        }
+        if let Some(instances) = scene.mesh_instances.get(node_id) {
+            for tr in instances {
+                let inst_mat = glam::Mat4::from_scale_rotation_translation(
+                    tr.scale,
+                    tessel_core::safe_quat_normalize(tr.rotation),
+                    tr.translation,
+                );
+                let combined = mat * inst_mat;
+                for &v in &mesh.vertices {
+                    let wp = combined.transform_point3(v);
+                    if wp.is_finite() {
+                        bmin = bmin.min(wp);
+                        bmax = bmax.max(wp);
+                        any = true;
+                    }
+                }
             }
         }
     }
@@ -553,11 +571,33 @@ pub(crate) fn prepare_scene_for_export<'a>(
     })
 }
 
+/// Per-LOD exported file summary returned when `generate_lods` is enabled on `.glb` export (`D3b`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LodExportEntry {
+    pub level: usize,
+    pub ratio: f32,
+    pub output_path: String,
+    pub file_size_bytes: usize,
+    pub triangles: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportReport {
     pub output_path: String,
     pub file_size_bytes: usize,
     pub triangles: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lod_outputs: Vec<LodExportEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atlas_merged_textures: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atlas_dimensions: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instanced_nodes_exported: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unique_mesh_count: Option<usize>,
 }
 
 /// Validates that `filename` is a safe relative path without parent traversal (`..`),
@@ -841,10 +881,88 @@ pub fn export_scene_to_dir_in_sandbox(
     opts: ExportOptions,
     is_workspace: bool,
 ) -> Result<ExportReport, IoError> {
+    export_scene_to_dir_in_sandbox_with_glb_options(
+        scene,
+        root_dir,
+        filename,
+        format,
+        GlbExportOptions::from_export_options(opts),
+        is_workspace,
+    )
+}
+
+fn lod_sibling_filename(filename: &str, level: usize) -> String {
+    if let Some(stem) = filename.strip_suffix(".glb") {
+        format!("{stem}_lod{level}.glb")
+    } else if let Some(stem) = filename.strip_suffix(".GLB") {
+        format!("{stem}_lod{level}.glb")
+    } else {
+        format!("{filename}_lod{level}.glb")
+    }
+}
+
+/// Exports the current scene in `format` inside `root_dir` honoring extended [`GlbExportOptions`]
+/// (`generate_lods`, `merge_texture_atlas`, `preserve_instances`, `split_palette_materials`,
+/// `deduplicate_vertices`, `quantize_mesh`, `D3b`).
+pub fn export_scene_to_dir_in_sandbox_with_glb_options(
+    scene: &SceneState,
+    root_dir: &Path,
+    filename: &str,
+    format: ExportFormat,
+    glb_opts: GlbExportOptions,
+    is_workspace: bool,
+) -> Result<ExportReport, IoError> {
+    let opts = glb_opts.base;
     let target = resolve_sandbox_file_path(root_dir, filename, is_workspace)?;
 
+    let mut glb_meta: Option<GlbExportMetadata> = None;
+    let mut lod_outputs: Vec<LodExportEntry> = Vec::new();
     let (bytes, triangles) = match format {
-        ExportFormat::Glb => export_glb_bytes_with_options(scene, opts)?,
+        ExportFormat::Glb => {
+            let mut png_cache = GlbPngCache::default();
+            let normalized_lods = if glb_opts.generate_lods.is_empty() {
+                Vec::new()
+            } else {
+                tessel_core::normalize_lod_ratios(&glb_opts.generate_lods).map_err(|_| {
+                    IoError::InvalidFormat(
+                        "generate_lods must contain 1..=6 finite ratios in 0.05..=1.0".into(),
+                    )
+                })?
+            };
+            let (primary_bytes, meta) =
+                export_glb_with_metadata(scene, glb_opts.clone(), Some(&mut png_cache))?;
+            let primary_tris = meta.triangles;
+            let primary_size = primary_bytes.len();
+            glb_meta = Some(meta);
+
+            if normalized_lods.len() > 1 {
+                lod_outputs.push(LodExportEntry {
+                    level: 0,
+                    ratio: normalized_lods[0],
+                    output_path: target.display().to_string(),
+                    file_size_bytes: primary_size,
+                    triangles: primary_tris,
+                });
+                for (level, &ratio) in normalized_lods.iter().enumerate().skip(1) {
+                    let sib_name = lod_sibling_filename(filename, level);
+                    let sib_target = resolve_sandbox_file_path(root_dir, &sib_name, is_workspace)?;
+                    let mut single_opts = glb_opts.clone();
+                    single_opts.generate_lods = vec![ratio];
+                    let (lod_bytes, lod_meta) =
+                        export_glb_with_metadata(scene, single_opts, Some(&mut png_cache))?;
+                    write_sandbox_bytes_atomic(root_dir, &sib_target, &lod_bytes, is_workspace)?;
+                    lod_outputs.push(LodExportEntry {
+                        level,
+                        ratio,
+                        output_path: sib_target.display().to_string(),
+                        file_size_bytes: lod_bytes.len(),
+                        triangles: lod_meta.triangles,
+                    });
+                }
+            }
+
+            (primary_bytes, primary_tris)
+        }
         ExportFormat::Obj => {
             let (s, tris) = export_obj_string_with_options(scene, opts)?;
             (s.into_bytes(), tris)
@@ -914,6 +1032,7 @@ pub fn export_scene_to_dir_in_sandbox(
         selected_only = opts.selected_only,
         file_size_bytes = size,
         triangles,
+        lod_count = lod_outputs.len(),
         output_path = %target.display(),
         "Exported scene"
     );
@@ -921,6 +1040,16 @@ pub fn export_scene_to_dir_in_sandbox(
         output_path: target.display().to_string(),
         file_size_bytes: size,
         triangles,
+        lod_outputs,
+        atlas_merged_textures: glb_meta
+            .filter(|m| m.atlas_merged_textures > 0)
+            .map(|m| m.atlas_merged_textures),
+        atlas_dimensions: glb_meta.and_then(|m| m.atlas_dimensions),
+        instanced_nodes_exported: glb_meta
+            .filter(|m| m.instanced_node_count > 0)
+            .map(|m| m.instanced_node_count),
+        material_count: glb_meta.map(|m| m.material_count),
+        unique_mesh_count: glb_meta.map(|m| m.unique_mesh_count),
     })
 }
 

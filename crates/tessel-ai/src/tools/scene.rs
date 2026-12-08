@@ -607,6 +607,38 @@ pub(super) fn scene_tools() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "scene_instance_node",
+            "description": "Create linked shared-mesh instance(s) of a Low-Poly node (Phase D3b). Default mode 'instance' appends GPU/glTF-instanced transforms to SceneState::mesh_instances (1 draw call, edits to the master mesh update all instances, exported as shared glTF mesh nodes); mode 'linked_node' creates a separate named Outliner node sharing the same Arc<LowPolyMesh> until edited. Supports single placement (position/rotation_deg/scale), batch 'transforms', 'replace', 'clear', and 'space' ('parent' default or 'local'). Undoable.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "node_name": { "type": "string", "description": "Exact name or unique glob pattern of the source Low-Poly node" },
+                    "mode": { "type": "string", "enum": ["instance", "linked_node"], "description": "Instancing mode: 'instance' (default, GPU/glTF shared-mesh instances on the master node) or 'linked_node' (named Outliner node sharing the same mesh)" },
+                    "space": { "type": "string", "enum": ["parent", "local"], "description": "Coordinate space for 'instance' placements: 'parent' (default, same space as node transform) or 'local' (offset relative to master node)" },
+                    "name": { "type": "string", "description": "Optional node name when mode is 'linked_node'" },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "transforms": {
+                        "type": "array",
+                        "maxItems": 512,
+                        "description": "Optional batch list of instance placements ({ position?, rotation_deg?, scale? })",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                                "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                                "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                            }
+                        }
+                    },
+                    "replace": { "type": "boolean", "description": "When true in 'instance' mode, replaces existing extra instances instead of appending (default false)" },
+                    "clear": { "type": "boolean", "description": "When true in 'instance' mode, removes all extra instances from the node (default false)" }
+                }
+            }
+        }),
+        json!({
             "name": "scene_set_node_visibility",
             "description": "Show or hide scene node(s) by node_id or node_name (supports * / ? glob; undoable).",
             "inputSchema": {

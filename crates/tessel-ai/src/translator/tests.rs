@@ -8617,3 +8617,191 @@ fn phase_d2d_single_bounce_gi_lightmap_and_vertex_gi_mcp_roundtrip_and_undo() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn phase_d3b_instancing_palette_names_lods_atlas_and_budget_preflight_roundtrip() {
+    let dir = std::env::temp_dir().join("tessel_phase_d3b_mcp_roundtrip_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // 1. Named palette slots + instanced pillar via scene_instance_node (instance + linked_node + undo).
+    execute_tool_call(
+        "palette_set_color",
+        &json!({ "palette_index": 1, "name": "Wall Stone", "hex": "#8c8a84" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "palette_set_color",
+        &json!({ "palette_index": 2, "name": "Roof Clay", "hex": "#b9583e" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let pillar = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "PillarMaster", "kind": "sphere", "size": 1.0, "palette_index": 1 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let pillar_id = pillar["node_id"].as_u64().unwrap();
+    execute_tool_call(
+        "mesh_smooth_subdivide",
+        &json!({ "node_id": pillar_id }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    let inst_res = execute_tool_call(
+        "scene_instance_node",
+        &json!({
+            "node_id": pillar_id,
+            "transforms": [
+                { "position": [3.0, 0.0, 0.0] },
+                { "position": [6.0, 0.0, 0.0] }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(inst_res["extra_instances"], json!(2));
+    assert_eq!(inst_res["total_instances"], json!(3));
+
+    // Undo and redo scene_instance_node cleanly.
+    execute_tool_call("history_undo", &json!({}), &mut scene, &mut history, &dir).unwrap();
+    assert!(!scene.mesh_instances.contains_key(&NodeId(pillar_id)));
+    execute_tool_call("history_redo", &json!({}), &mut scene, &mut history, &dir).unwrap();
+    assert_eq!(scene.mesh_instances[&NodeId(pillar_id)].len(), 2);
+
+    // Linked node mode shares Arc<LowPolyMesh>.
+    let linked = execute_tool_call(
+        "scene_instance_node",
+        &json!({
+            "node_id": pillar_id,
+            "mode": "linked_node",
+            "name": "PillarLinked",
+            "position": [9.0, 0.0, 0.0]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let linked_id = linked["node_id"].as_u64().unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &scene.lowpoly_meshes[&NodeId(pillar_id)],
+        &scene.lowpoly_meshes[&NodeId(linked_id)]
+    ));
+
+    // 2. Add two textured cubes to verify Texture Atlas Merging + Preflight Budget Report.
+    for (idx, pal) in [1u8, 2u8].into_iter().enumerate() {
+        let cube = execute_tool_call(
+            "mesh_create_primitive",
+            &json!({ "name": format!("Crate_{idx}"), "kind": "cube", "size": 1.0, "palette_index": pal }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+        let cid = cube["node_id"].as_u64().unwrap();
+        execute_tool_call(
+            "mesh_project_uvs",
+            &json!({ "node_id": cid, "mode": "box" }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+        execute_tool_call(
+            "mesh_fill_texture",
+            &json!({ "node_id": cid, "palette_index": pal }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+    }
+
+    // 3. mesh_preflight returns rich Scene Budget & Performance Report.
+    let preflight = execute_tool_call(
+        "mesh_preflight",
+        &json!({ "max_triangles": 50000, "top_n": 3 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let budget = &preflight["budget"];
+    assert_eq!(budget["visible_node_count"], json!(4));
+    assert_eq!(budget["total_instance_count"], json!(6)); // 3 PillarMaster + 1 PillarLinked + 2 Crates
+    assert!(budget["unique_draw_calls"].as_u64().unwrap() >= 3);
+    assert!(budget["texture_memory_bytes"].as_u64().unwrap() > 0);
+    let top_nodes = budget["top_heavy_nodes"].as_array().unwrap();
+    assert_eq!(top_nodes.len(), 3);
+    assert_eq!(top_nodes[0]["name"], json!("PillarMaster"));
+    assert_eq!(top_nodes[0]["instance_count"], json!(3));
+
+    // 4. project_export with generate_lods + merge_texture_atlas + preserve_instances + split_palette_materials.
+    let export_res = execute_tool_call(
+        "project_export",
+        &json!({
+            "filename": "fortress.glb",
+            "format": "glb",
+            "preset": "godot4",
+            "generate_lods": [1.0, 0.5, 0.25],
+            "merge_texture_atlas": true,
+            "atlas_max_size": 1024,
+            "atlas_padding": 2,
+            "preserve_instances": true,
+            "split_palette_materials": true
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(export_res["atlas_merged_textures"], json!(2));
+    assert!(export_res["atlas_dimensions"].is_array());
+    assert_eq!(export_res["instanced_nodes_exported"], json!(3));
+    let lods = export_res["lod_outputs"].as_array().unwrap();
+    assert_eq!(lods.len(), 3);
+    let t0 = lods[0]["triangles"].as_u64().unwrap();
+    let t1 = lods[1]["triangles"].as_u64().unwrap();
+    let t2 = lods[2]["triangles"].as_u64().unwrap();
+    assert!(
+        t1 < t0 && t2 < t1,
+        "expected strict LOD reduction: {t0} > {t1} > {t2}"
+    );
+    assert!(dir.join("fortress.glb").exists());
+    assert!(dir.join("fortress_lod1.glb").exists());
+    assert!(dir.join("fortress_lod2.glb").exists());
+
+    // Verify exported GLB JSON chunk contains consistent Palette_001_Wall_Stone material name.
+    let glb_bytes = std::fs::read(dir.join("fortress.glb")).unwrap();
+    assert_eq!(&glb_bytes[0..4], b"glTF");
+    let json_len = u32::from_le_bytes(glb_bytes[12..16].try_into().unwrap()) as usize;
+    let gltf_json: Value = serde_json::from_slice(&glb_bytes[20..20 + json_len]).unwrap();
+    let mat_names: Vec<&str> = gltf_json["materials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["name"].as_str())
+        .collect();
+    assert!(
+        mat_names.contains(&"Palette_001_Wall_Stone"),
+        "expected Palette_001_Wall_Stone in {mat_names:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

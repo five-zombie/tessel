@@ -1128,11 +1128,12 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_preflight",
-            "description": "Run unified pre-export QA gate (polycount budget, degenerate/non-manifold topology, missing UVs, texture resolution, duplicate node names) returning pass/warn/fail (v5.9).",
+            "description": "Run unified pre-export QA gate (polycount budget, degenerate/non-manifold topology, missing UVs, texture resolution, duplicate node names) plus Scene Budget & Performance Report (total/lowpoly/voxel triangles, unique draw calls, unique materials/textures, estimated texture memory bytes, and top_heavy_nodes) returning pass/warn/fail (v5.9, Phase D3b).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 500000 }
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 500000 },
+                    "top_n": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum number of top_heavy_nodes to return in the budget report (default 10)" }
                 }
             }
         }),

@@ -1999,3 +1999,235 @@ fn d2d_gi_lightmap_and_vertex_gi_glb_export_roundtrip() {
         "textured mesh lightmap shares TEXCOORD_0"
     );
 }
+
+#[test]
+fn d3b_glb_export_preserves_palette_material_names_shared_mesh_instancing_lods_and_atlas() {
+    use super::{export_glb_with_metadata, GlbExportOptions};
+
+    // 1. Consistent palette slot material names + shared mesh instancing (`mesh_instances` & `DuplicateNode`).
+    let mut scene = SceneState::new();
+    let stone_idx = PaletteIndex::new(1).unwrap();
+    let roof_idx = PaletteIndex::new(2).unwrap();
+    Command::SetPaletteEntry {
+        index: stone_idx,
+        entry: tessel_core::PaletteEntry::matte("Stone Wall", Rgba8::rgb(140, 138, 132)),
+    }
+    .apply(&mut scene)
+    .unwrap();
+    Command::SetPaletteEntry {
+        index: roof_idx,
+        entry: tessel_core::PaletteEntry::matte("Terracotta Roof", Rgba8::rgb(185, 88, 62)),
+    }
+    .apply(&mut scene)
+    .unwrap();
+
+    Command::CreatePrimitiveMesh {
+        name: "WallPillar".into(),
+        kind: PrimitiveKind::Cube,
+        size: 1.0,
+        material: stone_idx,
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let pillar_id = scene.selected_node.unwrap();
+    // Paint top face with roof_idx so one instanced mesh spans 2 named palette materials.
+    Command::SetMeshFaceMaterials {
+        node_id: pillar_id,
+        face_ids: vec![tessel_core::FaceId(0)],
+        material: roof_idx,
+    }
+    .apply(&mut scene)
+    .unwrap();
+    Command::SetMeshInstances {
+        node_id: pillar_id,
+        transforms: vec![
+            tessel_core::Transform {
+                translation: glam::Vec3::new(3.0, 0.0, 0.0),
+                ..Default::default()
+            },
+            tessel_core::Transform {
+                translation: glam::Vec3::new(6.0, 0.0, 0.0),
+                ..Default::default()
+            },
+        ],
+    }
+    .apply(&mut scene)
+    .unwrap();
+    // Also duplicate node (shared Arc<LowPolyMesh>) to confirm linked-node instancing shares the same glTF mesh.
+    Command::DuplicateNode {
+        node_id: pillar_id,
+        name: Some("WallPillarLinked".into()),
+    }
+    .apply(&mut scene)
+    .unwrap();
+
+    let (glb, meta) = export_glb_with_metadata(&scene, GlbExportOptions::default(), None).unwrap();
+    let parsed = gltf::Gltf::from_slice(&glb).unwrap();
+    let mat_names: Vec<String> = parsed
+        .materials()
+        .filter_map(|m| m.name().map(str::to_string))
+        .collect();
+    assert!(
+        mat_names.contains(&"Palette_001_Stone_Wall".to_string()),
+        "missing named stone material: {mat_names:?}"
+    );
+    assert!(
+        mat_names.contains(&"Palette_002_Terracotta_Roof".to_string()),
+        "missing named roof material: {mat_names:?}"
+    );
+    // All 4 placed copies (master + 2 mesh_instances + 1 linked DuplicateNode) share ONE glTF mesh!
+    assert_eq!(parsed.meshes().count(), 1);
+    let mesh_node_count = parsed.nodes().filter(|n| n.mesh().is_some()).count();
+    assert_eq!(mesh_node_count, 4);
+    assert_eq!(meta.instanced_node_count, 3); // 1 linked Arc + 2 extra mesh_instances
+    assert_eq!(meta.triangles, 12 * 4);
+
+    // 2. Auto-LOD (`generate_lods: [1.0, 0.5, 0.25]`) embeds MSFT_lod + standalone sibling .glb files.
+    let mut lod_scene = SceneState::new();
+    Command::CreatePrimitiveMesh {
+        name: "TowerDome".into(),
+        kind: PrimitiveKind::Sphere,
+        size: 2.0,
+        material: stone_idx,
+    }
+    .apply(&mut lod_scene)
+    .unwrap();
+    let dome_id = lod_scene.selected_node.unwrap();
+    Command::SmoothSubdivideMesh {
+        node_id: dome_id,
+        max_triangles: None,
+    }
+    .apply(&mut lod_scene)
+    .unwrap();
+
+    let dir = std::env::temp_dir().join("tessel_d3b_lod_export_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lod_opts = GlbExportOptions {
+        generate_lods: vec![1.0, 0.5, 0.25],
+        ..GlbExportOptions::default()
+    };
+    let report = crate::export_scene_to_dir_in_sandbox_with_glb_options(
+        &lod_scene,
+        &dir,
+        "dome.glb",
+        crate::ExportFormat::Glb,
+        lod_opts,
+        false,
+    )
+    .unwrap();
+    assert_eq!(report.lod_outputs.len(), 3);
+    let t0 = report.lod_outputs[0].triangles;
+    let t1 = report.lod_outputs[1].triangles;
+    let t2 = report.lod_outputs[2].triangles;
+    assert!(t1 < t0, "expected LOD1 ({t1}) < LOD0 ({t0})");
+    assert!(t2 < t1, "expected LOD2 ({t2}) < LOD1 ({t1})");
+    assert!(dir.join("dome.glb").exists());
+    assert!(dir.join("dome_lod1.glb").exists());
+    assert!(dir.join("dome_lod2.glb").exists());
+
+    let primary_bytes = std::fs::read(dir.join("dome.glb")).unwrap();
+    let primary_glb = gltf::Glb::from_slice(&primary_bytes).unwrap();
+    let primary_json: Value = serde_json::from_slice(&primary_glb.json).unwrap();
+    let parsed_primary = gltf::Gltf::from_slice(&primary_bytes).unwrap();
+    assert_eq!(parsed_primary.meshes().count(), 3); // LOD0 + LOD1 + LOD2
+    assert!(primary_json["extensionsUsed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_str() == Some("MSFT_lod")));
+    assert!(primary_json.get("extensionsRequired").is_none());
+    let lod_meta = primary_json["nodes"][0]["extras"]["tessel_lods"]
+        .as_array()
+        .expect("tessel_lods metadata");
+    assert_eq!(lod_meta.len(), 2);
+    // Standalone LOD1 file parses cleanly.
+    let lod1_bytes = std::fs::read(dir.join("dome_lod1.glb")).unwrap();
+    assert!(gltf::Gltf::from_slice(&lod1_bytes).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 3. Texture Atlas Merging collapses 3 separate textured meshes (albedo + normal) into 1 material & 2 images.
+    let mut atlas_scene = SceneState::new();
+    for (idx, color) in [
+        Rgba8::rgb(220, 60, 60),
+        Rgba8::rgb(60, 220, 60),
+        Rgba8::rgb(60, 60, 220),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        Command::CreatePrimitiveMesh {
+            name: format!("SmartProp_{idx}"),
+            kind: PrimitiveKind::Cube,
+            size: 1.0,
+            material: stone_idx,
+        }
+        .apply(&mut atlas_scene)
+        .unwrap();
+        let nid = atlas_scene.selected_node.unwrap();
+        Command::SetNodeTransform {
+            node_id: nid,
+            transform: tessel_core::Transform {
+                translation: glam::Vec3::new((idx as f32) * 2.5, 0.0, 0.0),
+                ..Default::default()
+            },
+        }
+        .apply(&mut atlas_scene)
+        .unwrap();
+        Command::ProjectMeshUvs {
+            node_id: nid,
+            mode: tessel_core::mesh::UvProjection::Box,
+        }
+        .apply(&mut atlas_scene)
+        .unwrap();
+        let mut rgba = Vec::with_capacity(32 * 32 * 4);
+        let mut norm = Vec::with_capacity(32 * 32 * 4);
+        for _ in 0..(32 * 32) {
+            rgba.extend_from_slice(&[color.r, color.g, color.b, 255]);
+            norm.extend_from_slice(&[128 + idx as u8 * 10, 128, 255, 255]);
+        }
+        Command::SetMeshTexture {
+            node_id: nid,
+            texture: Some(tessel_core::MeshTexture {
+                width: 32,
+                height: 32,
+                rgba,
+            }),
+        }
+        .apply(&mut atlas_scene)
+        .unwrap();
+        Command::SetMeshNormalMap {
+            node_id: nid,
+            normal_map: Some(tessel_core::MeshTexture {
+                width: 32,
+                height: 32,
+                rgba: norm,
+            }),
+        }
+        .apply(&mut atlas_scene)
+        .unwrap();
+    }
+
+    let (unmerged_glb, unmerged_meta) =
+        export_glb_with_metadata(&atlas_scene, GlbExportOptions::default(), None).unwrap();
+    let parsed_unmerged = gltf::Gltf::from_slice(&unmerged_glb).unwrap();
+    assert_eq!(unmerged_meta.material_count, 3);
+    assert_eq!(parsed_unmerged.images().count(), 6); // 3 albedos + 3 normals
+
+    let atlas_opts = GlbExportOptions {
+        merge_texture_atlas: true,
+        atlas_options: tessel_core::AtlasOptions {
+            max_size: 512,
+            padding_px: 2,
+        },
+        ..GlbExportOptions::default()
+    };
+    let (merged_glb, merged_meta) =
+        export_glb_with_metadata(&atlas_scene, atlas_opts, None).unwrap();
+    let parsed_merged = gltf::Gltf::from_slice(&merged_glb).unwrap();
+    assert_eq!(merged_meta.atlas_merged_textures, 3);
+    assert!(merged_meta.atlas_dimensions.is_some());
+    assert_eq!(merged_meta.material_count, 1);
+    assert_eq!(parsed_merged.materials().count(), 1);
+    assert_eq!(parsed_merged.images().count(), 2); // 1 Albedo Atlas + 1 Normal Atlas!
+}

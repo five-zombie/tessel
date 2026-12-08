@@ -119,7 +119,9 @@ fn classify_tool_type_requirement(name: &str) -> ToolTypeRequirement {
         "scene_add_light" => ToolTypeRequirement::CreateKind(NodeKind::Light),
         "scene_add_decal" => ToolTypeRequirement::CreateKind(NodeKind::Decal),
         "scene_set_parent" => ToolTypeRequirement::Reparent,
-        "scene_duplicate_node" | "scene_scatter" => ToolTypeRequirement::Duplicate,
+        "scene_duplicate_node" | "scene_instance_node" | "scene_scatter" => {
+            ToolTypeRequirement::Duplicate
+        }
         n if n.starts_with("mesh_create_") || n == "mesh_import" => {
             ToolTypeRequirement::CreateKind(NodeKind::LowPolyMesh)
         }

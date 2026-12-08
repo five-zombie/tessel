@@ -3,10 +3,11 @@ use std::path::Path;
 use serde_json::{json, Value};
 use tessel_core::{AppMode, Command, GroupPath, GroupTypeFile, HistoryStack, SceneState};
 use tessel_io::{
-    convert_legacy_tessel, encode_tessel_project, export_scene_to_dir_in_sandbox,
+    convert_legacy_tessel, encode_tessel_project, export_scene_to_dir_in_sandbox_with_glb_options,
     import_module_into_scene, load_modular_bundle, load_tessel_project, resolve_sandbox_file_path,
     resolve_workspace_path, write_sandbox_bytes_atomic, ContextualGroupPlacement, ExportFormat,
-    ExportPreset, LegacyConversionOptions, ModuleImportOptions, ModuleImportTarget, WorkspaceEntry,
+    ExportPreset, GlbExportOptions, LegacyConversionOptions, ModuleImportOptions,
+    ModuleImportTarget, WorkspaceEntry,
 };
 
 use super::helpers::{
@@ -362,6 +363,74 @@ pub(super) fn execute(
                     }
                 }
             };
+            let generate_lods: Vec<f32> = match args.get("generate_lods") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(v) => {
+                    let arr = v.as_array().ok_or_else(|| {
+                        AiError::InvalidArguments(
+                            "'generate_lods' must be an array of 1..=6 numbers in 0.05..=1.0"
+                                .into(),
+                        )
+                    })?;
+                    let mut raw = Vec::with_capacity(arr.len());
+                    for entry in arr {
+                        let r = entry.as_f64().ok_or_else(|| {
+                            AiError::InvalidArguments(
+                                "'generate_lods' entries must be finite numbers in 0.05..=1.0"
+                                    .into(),
+                            )
+                        })? as f32;
+                        raw.push(r);
+                    }
+                    tessel_core::normalize_lod_ratios(&raw).map_err(|_| {
+                        AiError::InvalidArguments(
+                            "'generate_lods' must contain 1..=6 finite ratios in 0.05..=1.0".into(),
+                        )
+                    })?
+                }
+            };
+            let merge_texture_atlas = parse_opt_bool_default(args, "merge_texture_atlas", false)?;
+            let atlas_max_size = match args.get("atlas_max_size") {
+                None | Some(Value::Null) => tessel_core::DEFAULT_ATLAS_MAX_SIZE,
+                Some(v) => {
+                    let n = v.as_u64().ok_or_else(|| {
+                        AiError::InvalidArguments(
+                            "'atlas_max_size' must be an integer 128..=4096".into(),
+                        )
+                    })?;
+                    if !(u64::from(tessel_core::MIN_ATLAS_SIZE)
+                        ..=u64::from(tessel_core::MAX_ATLAS_SIZE))
+                        .contains(&n)
+                    {
+                        return Err(AiError::InvalidArguments(
+                            "'atlas_max_size' must be in 128..=4096".into(),
+                        ));
+                    }
+                    n as u32
+                }
+            };
+            let atlas_padding = match args.get("atlas_padding") {
+                None | Some(Value::Null) => tessel_core::DEFAULT_ATLAS_PADDING_PX,
+                Some(v) => {
+                    let n = v.as_u64().ok_or_else(|| {
+                        AiError::InvalidArguments(
+                            "'atlas_padding' must be an integer 0..=16".into(),
+                        )
+                    })?;
+                    if n > u64::from(tessel_core::MAX_ATLAS_PADDING_PX) {
+                        return Err(AiError::InvalidArguments(
+                            "'atlas_padding' must be in 0..=16".into(),
+                        ));
+                    }
+                    n as u32
+                }
+            };
+            let preserve_instances = parse_opt_bool_default(args, "preserve_instances", true)?;
+            let split_palette_materials =
+                parse_opt_bool_default(args, "split_palette_materials", true)?;
+            let deduplicate_vertices = parse_opt_bool_default(args, "deduplicate_vertices", true)?;
+            let quantize_mesh = parse_opt_bool_default(args, "quantize_mesh", false)?;
+
             let opts = tessel_io::ExportOptions {
                 preset,
                 custom_scale,
@@ -374,17 +443,34 @@ pub(super) fn execute(
                     loop_count: gif_loop_count,
                 },
             };
-            let mut report = export_scene_to_dir_in_sandbox(
+            let glb_opts = GlbExportOptions {
+                base: opts,
+                deduplicate_vertices,
+                quantize_mesh,
+                generate_lods,
+                merge_texture_atlas,
+                atlas_options: tessel_core::AtlasOptions {
+                    max_size: atlas_max_size,
+                    padding_px: atlas_padding,
+                },
+                preserve_instances,
+                split_palette_materials,
+            };
+            let mut report = export_scene_to_dir_in_sandbox_with_glb_options(
                 scene,
                 allowed_export_dir,
                 filename,
                 format,
-                opts,
+                glb_opts,
                 is_ws,
             )?;
             if let Some(ws) = active_workspace {
                 report.output_path =
                     rel_display(&ws.root_dir, std::path::Path::new(&report.output_path));
+                for lod in &mut report.lod_outputs {
+                    lod.output_path =
+                        rel_display(&ws.root_dir, std::path::Path::new(&lod.output_path));
+                }
             }
             Ok(serde_json::to_value(report)?)
         }

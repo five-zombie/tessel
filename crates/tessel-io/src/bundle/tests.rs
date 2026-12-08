@@ -1229,16 +1229,19 @@ fn mf3_b7_deduplication_png_cache_khr_quantization_and_modular_godot4_export() {
         base: ExportOptions::default(),
         deduplicate_vertices: false,
         quantize_mesh: false,
+        ..GlbExportOptions::default()
     };
     let dedup_opts = GlbExportOptions {
         base: ExportOptions::default(),
         deduplicate_vertices: true,
         quantize_mesh: false,
+        ..GlbExportOptions::default()
     };
     let quant_opts = GlbExportOptions {
         base: ExportOptions::default(),
         deduplicate_vertices: true,
         quantize_mesh: true,
+        ..GlbExportOptions::default()
     };
 
     let (glb_unwelded, tris_unwelded) =
