@@ -1,6 +1,6 @@
 # crates/tessel-io/src/lib.rs
 
-- imports: 11 exact, 0 lazy (136 specifiers unresolved)
+- imports: 11 exact, 0 lazy (139 specifiers unresolved)
 - `ExportFormat` (enum, line 76)
 - `ExportFormat.extension` (method, line 95)
 - `ExportPreset` (enum, line 109)
@@ -14,22 +14,25 @@
 - `ExportOptions.from_preset` (method, line 214) calls 0 linked, 1 skipped (local-receiver 1)
 - `ExportOptions.effective_scale` (method, line 221) calls 1 linked, 7 skipped (external-callee 3, local-receiver 4)
 - `is_node_effectively_visible` (function, line 232) calls 0 linked, 2 skipped (external-callee 1, local-receiver 1)
-- `compute_visible_3d_bounds` (function, line 251) calls 2 linked, 19 skipped (external-callee 3, local-receiver 16)
-- `PreparedExportScene` (struct, line 289)
-- `prepare_scene_for_export` (function, line 297) calls 3 linked, 115 skipped (external-callee 7, local-receiver 108)
-- `ExportReport` (struct, line 557)
-- `resolve_safe_export_path` (function, line 565) calls 9 linked, 51 skipped (local-receiver 37, external-callee 14)
-- `unique_temp_suffix` (function, line 653) calls 0 linked, 12 skipped (local-receiver 11, external-callee 1)
-- `write_export_bytes_atomic` (function, line 671) calls 1 linked, 0 skipped
-- `write_sandbox_bytes_atomic` (function, line 681) calls 4 linked, 39 skipped (external-callee 16, local-receiver 23)
-- `write_file_bytes_atomic` (function, line 745) calls 1 linked, 17 skipped (local-receiver 13, external-callee 4)
-- `write_bytes_to_canonical_dir` (function, line 763) calls 3 linked, 23 skipped (local-receiver 15, external-callee 8)
-- `export_scene_to_dir` (function, line 807) calls 2 linked, 0 skipped
-- `export_scene_to_dir_with_options` (function, line 824) calls 1 linked, 0 skipped
-- `export_scene_to_dir_in_sandbox` (function, line 836) calls 8 linked, 26 skipped (local-receiver 25, external-callee 1)
-- `path_traversal_is_blocked` (function, line 932) calls 0 linked, 1 skipped (external-callee 1)
-- `symlink_escape_is_blocked` (function, line 942) calls 0 linked, 9 skipped (local-receiver 5, external-callee 4)
-- `s4_export_options_scale_zup_pivot_and_selected_only` (function, line 953) calls 6 linked, 32 skipped (local-receiver 28, external-callee 4)
-- `zup_animation_morph_skinning_and_selected_only_regressions` (function, line 1032) calls 17 linked, 139 skipped (local-receiver 124, external-callee 15)
-- `audit_gltf_extras_unified_channels_export_space_and_dot_path_guard` (function, line 1334) calls 5 linked, 63 skipped (local-receiver 55, external-callee 8)
-- `resolve_safe_export_path_rejects_null_and_backslash_and_writes_atomically` (function, line 1487) calls 2 linked, 8 skipped (local-receiver 5, external-callee 3)
+- `compute_visible_3d_bounds` (function, line 251) calls 2 linked, 26 skipped (external-callee 3, local-receiver 23)
+- `PreparedExportScene` (struct, line 307)
+- `prepare_scene_for_export` (function, line 315) calls 3 linked, 115 skipped (external-callee 7, local-receiver 108)
+- `LodExportEntry` (struct, line 576)
+- `ExportReport` (struct, line 585)
+- `resolve_safe_export_path` (function, line 605) calls 9 linked, 51 skipped (local-receiver 37, external-callee 14)
+- `unique_temp_suffix` (function, line 693) calls 0 linked, 12 skipped (local-receiver 11, external-callee 1)
+- `write_export_bytes_atomic` (function, line 711) calls 1 linked, 0 skipped
+- `write_sandbox_bytes_atomic` (function, line 721) calls 4 linked, 39 skipped (external-callee 16, local-receiver 23)
+- `write_file_bytes_atomic` (function, line 785) calls 1 linked, 17 skipped (local-receiver 13, external-callee 4)
+- `write_bytes_to_canonical_dir` (function, line 803) calls 3 linked, 23 skipped (local-receiver 15, external-callee 8)
+- `export_scene_to_dir` (function, line 847) calls 2 linked, 0 skipped
+- `export_scene_to_dir_with_options` (function, line 864) calls 1 linked, 0 skipped
+- `export_scene_to_dir_in_sandbox` (function, line 876) calls 2 linked, 0 skipped
+- `lod_sibling_filename` (function, line 894) calls 0 linked, 2 skipped (local-receiver 2)
+- `export_scene_to_dir_in_sandbox_with_glb_options` (function, line 907) calls 13 linked, 57 skipped (local-receiver 52, external-callee 5)
+- `path_traversal_is_blocked` (function, line 1061) calls 0 linked, 1 skipped (external-callee 1)
+- `symlink_escape_is_blocked` (function, line 1071) calls 0 linked, 9 skipped (local-receiver 5, external-callee 4)
+- `s4_export_options_scale_zup_pivot_and_selected_only` (function, line 1082) calls 6 linked, 32 skipped (local-receiver 28, external-callee 4)
+- `zup_animation_morph_skinning_and_selected_only_regressions` (function, line 1161) calls 17 linked, 139 skipped (local-receiver 124, external-callee 15)
+- `audit_gltf_extras_unified_channels_export_space_and_dot_path_guard` (function, line 1463) calls 5 linked, 63 skipped (local-receiver 55, external-callee 8)
+- `resolve_safe_export_path_rejects_null_and_backslash_and_writes_atomically` (function, line 1616) calls 2 linked, 8 skipped (local-receiver 5, external-callee 3)

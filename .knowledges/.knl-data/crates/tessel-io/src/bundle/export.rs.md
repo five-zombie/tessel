@@ -21,4 +21,4 @@
 - `godot_collision_hint` (function, line 483)
 - `compute_group_world_aabb` (function, line 491) calls 2 linked, 10 skipped (local-receiver 8, external-callee 2)
 - `export_modular_group_bytes` (function, line 533) calls 3 linked, 3 skipped (local-receiver 2, external-callee 1)
-- `export_modular_studio` (function, line 560) calls 19 linked, 56 skipped (external-callee 10, local-receiver 46)
+- `export_modular_studio` (function, line 560) calls 19 linked, 57 skipped (external-callee 10, local-receiver 47)

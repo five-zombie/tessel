@@ -1,0 +1,99 @@
+# Post-v5.9 Human-Friendly GUI Editing, Viewport Gizmos & Poly Edit Mode Plan
+
+**Status:** `PENDING` (`UX1–UX4: PENDING`)
+
+## Model Routing
+
+```yaml
+rule_ref: docs/plan-model-routing-rule.md#plan-model-routing-v1
+crates_touched: 3
+contract_change: true
+complexity: high
+risk: high
+required_model: neon
+```
+
+> **Catatan Routing per Sub-Fase**:
+> - **`UX1`**: Wajib **`neon`** (`crates_touched: 2` [`tessel-render`, `tessel-app`], `contract_change: false`, `complexity: medium`, `risk: high` — merombak state navigasi kamera vs seleksi/gizmo, menambah planar handles & modal shortcuts, serta memberi gizmo Move/Target pada `showcase_camera`).
+> - **`UX2`**: Wajib **`neon`** (`crates_touched: 2` [`tessel-render`, `tessel-app`], `contract_change: false`, `complexity: medium`, `risk: low` — rendering ikon/gizmo 3D `SceneLight` di `tessel-render` + picking/drag di `viewport.rs` dan membuka kunci gadget Sun saat *Render Preview*).
+> - **`UX3`**: Wajib **`neon`** (`crates_touched: 3` [`tessel-core`, `tessel-render`, `tessel-app`], `contract_change: true`, `complexity: high`, `risk: high` — penambahan sub-element selection state `Vertex`/`Edge`/`Face`, highlight overlay di `tessel-render`, serta Transform Gizmo langsung pada face/vertex terpilih).
+> - **`UX4`**: Cukup **`hydrogen`** (`crates_touched: 1` [`tessel-app`], `contract_change: false`, `complexity: medium`, `risk: low` — mengubah *one-shot hardcoded* `Extrude`/`Inset`/`Bevel` di `toolbar.rs` & `viewport.rs` menjadi interactive drag preview + wiring UI `Loop Cut` & `Mirror X` berbasis `Command` yang sudah ada di `tessel-core`).
+
+---
+
+## 1. Konteks & Akar Masalah UX Saat Ini
+
+Walaupun pipeline **MCP-first** sudah sangat matang, pengeditan manual via GUI (`crates/tessel-app/src/ui/viewport.rs`, `toolbar.rs`, `inspector.rs`) masih terasa kaku dan *not human-friendly* karena:
+
+1. **Pindah Object & Camera Saling Mengunci**:
+   - `is_transform_gizmo_enabled` mematikan gizmo 3D setiap kali `free_view` (Handfree/Pan/Walk) atau `render_preview` aktif.
+   - Move/Scale gizmo hanya mendukung 1 sumbu (`X`, `Y`, `Z`) tanpa *planar drag* (`XZ`/`XY`/`YZ`) dan tanpa shortcut cepat `W/E/R` (`G/R/S`).
+   - Banyaknya mode kamera terpisah (`Handfree`, `Pan`, `Walk`, `CameraHelperMode` 4 tombol) menjebak user di mode kamera terkunci di mana objek tidak bisa diklik/digeser.
+2. **Sumbu Camera & Pencahayaan Selalu Terkunci di Center**:
+   - **Camera Gadget (`showcase_camera`)**: Drag `LMB` biasa pada ikon kamera di viewport hanya memutar `yaw`/`pitch` mengorbit `target` (`[0, 0, 0]`); untuk menggeser sumbu/pusatnya harus tahu shortcut tersembunyi `Shift + Drag` (`pan_mode`).
+   - **Sun Gadget**: Posisinya selalu dihitung mengelilingi `camera_3d.target` (karena hanya sudut `azimuth`/`elevation`), dan ikut mati total saat `free_view` atau `render_preview` aktif.
+   - **`SceneLight` (`Point` / `Spot` / `Rim`)**: Belum punya wujud/gizmo 3D di viewport, sehingga tidak bisa diklik/digeser langsung di 3D dan memaksa user mengedit angka `X/Y/Z` di Inspector.
+3. **Edit Object Poly (`AppMode::LowPoly`) Terlalu Kaku**:
+   - `Extrude`, `Inset`, dan `Bevel` di `toolbar.rs` bersifat *one-shot hardcoded* (mis. `Extrude` selalu `distance: 0.25` pada `selected_face.unwrap_or(FaceId(0))`), bukan tarikan (*drag*) interaktif di viewport.
+   - Belum ada pemisahan `Object Mode` vs `Edit Mode (Vertex / Edge / Face)` dengan multi-select & Transform Gizmo sub-elemen.
+
+---
+
+## 2. Matriks Fase & Routing Model
+
+| Fase | Ruang Lingkup Utama | Crates | `contract_change` | `complexity` | `risk` | `required_model` | `effort` | Status |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **UX1** | Always-On Camera + Gizmo Coexistence, Planar Move Handles, Shortcut `W/E/R`, & Draggable Camera Pivot/Gizmo | 2 (`render`, `app`) | `false` | `medium` | `high` | **`neon`** | **`high`** | `PENDING` |
+| **UX2** | Viewport 3D Gizmo & Direct Picking/Drag untuk `SceneLight` (`Point`/`Spot`/`Rim`) + Sun Gadget aktif di *Render Preview* | 2 (`render`, `app`) | `false` | `medium` | `low` | **`neon`** | **`medium`** | `PENDING` |
+| **UX3** | `Object Mode` vs `Edit Mode` (`Vertex`/`Edge`/`Face`), Multi-Select Sub-Elemen, Highlight Overlay & Gizmo Sub-Elemen | 3 (`core`, `render`, `app`) | `true` | `high` | `high` | **`neon`** | **`xhigh`** | `PENDING` |
+| **UX4** | Interactive Drag-to-Extrude / Inset / Bevel di Viewport + Visual `Loop Cut`, `Mirror X`, & `Proportional Falloff` Controls | 1 (`app`) | `false` | `medium` | `low` | **`hydrogen`** | **`high`** | `PENDING` |
+
+---
+
+## 3. Rincian Eksekusi per Fase
+
+### Fase UX1 — Transparent Camera Navigation, Planar Gizmos & Camera Axis Unlock (`PENDING`)
+1. **Koeksistensi Kamera & Seleksi**:
+   - Pastikan navigasi standar (`RMB` orbit, `MMB`/`Shift+RMB` pan, `Scroll` zoom) selalu bekerja mulus di mode `Select` tanpa mematikan gizmo, dan sederhanakan indikator mode kamera agar user tidak terjebak di `free_view`.
+2. **Planar Handles & Shortcut Transform**:
+   - Tambah kotak handle bidang (`XY`, `XZ`, `YZ`) pada Move Gizmo serta shortcut cepat `W/E/R` (atau `G/R/S`) untuk berpindah `Move`/`Rotate`/`Scale`.
+3. **Sumbu `showcase_camera` Bisa Dipindah**:
+   - Saat ikon `showcase_camera` diklik/dipilih di viewport, tampilkan Transform Gizmo untuk menggeser posisi & target kamera secara langsung (bukan terkunci orbit di `[0, 0, 0]`).
+4. **Ergonomi Pan & `View Renderer` *(Dari `audit-remaining.md` `au-009`, `au-012`)***:
+   - Shortcut keyboard cepat (`H`/`V`) untuk toggle kunci sumbu pan saat mode pan aktif dan indikator visual di sudut *Camera Helper Dock* saat target mencapai batas `PanBounds`.
+   - Opsi sudut pandang *first-person eye-cam* pada `Spawn Character Helper` dan preset kustom tinggi/step-up karakter di HUD `View Renderer`.
+
+### Fase UX2 — Viewport Lighting Gizmos (`SceneLight` & Sun Preview) (`PENDING`)
+1. **3D Gizmo untuk `SceneLight`**:
+   - Gambar ikon/wireframe gizmo untuk setiap `Point`, `Spot` (dengan kerucut arah), dan `Rim` light di `tessel-render`/`viewport.rs`, lengkap dengan raycast picking agar bisa diklik & digeser langsung pakai Move/Rotate Gizmo.
+2. **Sun Gadget Aktif di *Render Preview***:
+   - Pisahkan kontrol visibilitas gizmo Sun dari penguncian `render_preview` agar user bisa menggeser arah matahari sambil melihat bayangan dan pencahayaan final secara real-time.
+3. **Gizmo Cepat `DecalNode` *(Dari `audit-remaining.md` `au-020`)***:
+   - Tambah gizmo edit cepat di viewport untuk properti proyeksi `DecalNode` (posisi, orientasi normal, ukuran).
+
+### Fase UX3 — Low-Poly `Object Mode` vs `Edit Mode` (`Vertex` / `Edge` / `Face`) (`PENDING`)
+1. **Sub-Element Selection & Highlight**:
+   - Tambah state seleksi `Vertex` / `Edge` / `Face` (single & `Shift+Click` multi-select) di `tessel-core` serta overlay highlight titik/garis/muka yang jelas di `tessel-render`.
+2. **Transform Gizmo Sub-Elemen**:
+   - Gunakan Move / Rotate / Scale gizmo langsung pada `selected_faces` / `selected_vertices` (memanggil `TranslateMeshFace` / `MoveMeshVertices` dengan `ProportionalFalloff` & `Mirror X` saat aktif).
+
+### Fase UX4 — Interactive Drag Poly Tools (`Extrude`, `Inset`, `Bevel`, `Loop Cut`) (`PENDING`)
+1. **Interactive Viewport Drag (`viewport.rs` & `toolbar.rs`)**:
+   - Ubah `Extrude`, `Inset`, dan `Bevel` dari tombol *one-shot* (`distance: 0.25`) menjadi mode drag interaktif dengan live preview sebelum di-commit ke `HistoryStack`.
+2. **Akses Cepat Tool Poly `tessel-core`**:
+   - Tambah preview/klik interaktif untuk `Loop Cut` dan toggle `Mirror X` langsung saat Edit Mode aktif.
+3. **Paritas Kontrol Edit & Sculpt/UV/Remesh di Viewport/Toolbar *(Dari `audit-remaining.md` `au-023`–`au-026`)***:
+   - Ring gizmo radius *proportional editing* interaktif di viewport, slider `auto_smooth_angle_deg`, dan kontrol *reorder* modifier (`mesh_move_modifier`) (`au-023`).
+   - Kontrol GUI Inspector/Toolbar untuk `Boolean` & `Bridge` serta toggle `Live Mirror-X` (`au-024`).
+   - Kontrol *soft-paint* (`falloff`/`hardness`/`opacity`), opsi *organic remesh* (`Dual Contouring` / `Laplacian`) pada `Convert to Mesh` di mode Voxel, dan dialog/preset pembuatan `Billboard` (`au-025`).
+   - Tombol/dialog `Auto-Unwrap UV` (`angle limit`, `margin`, `LSCM` toggle) dan toast/warning visual `Polycount Guard` (`au-026`).
+
+---
+
+## 4. Verification Gates
+
+1. `cargo fmt --check`
+2. `cargo clippy --workspace --all-targets -- -D warnings`
+3. `cargo test --workspace`
+4. `cargo tree -p tessel-core --depth 1` (verifikasi *headless invariant*)
+5. `knl-view sources sync`

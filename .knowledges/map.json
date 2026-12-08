@@ -52,6 +52,10 @@
         "post-v5-9-csg-sculpt-remesh-and-billboards-plan.md": { "title": "Tini: D2a–b CSG, Sculpt, Remesh & Billboards", "order": 27 },
         "post-v5-9-auto-unwrap-gi-bake-and-polyguard-plan.md": { "title": "Tini: D2c–d PolyGuard, Auto-Unwrap & GI Bake", "order": 28 },
         "post-v5-9-glb-handoff-lods-atlas-and-prefabs-plan.md": { "title": "Tini: D3a–b .glb Handoff, LODs, Atlas & Prefabs", "order": 29 },
+        "post-v5-9-studio-organizer-and-strict-group-import-plan.md": { "title": "TesselStudio Strict Group Import & Right-Sidebar Organizer", "order": 30 },
+        "post-v5-9-human-friendly-gui-ergonomics-plan.md": { "title": "Human-Friendly GUI Editing, Viewport Gizmos & Poly Edit Mode", "order": 31 },
+        "post-v5-9-studio-ui-layout-and-view-menu-plan.md": { "title": "Studio UI Layout, View Menu Checkboxes & Panel Ergonomics", "order": 32 },
+        "post-v5-9-audit-remaining-closure-and-enhancements-plan.md": { "title": "Audit Remaining Closure & Enhancements", "order": 33 },
         "post-v5-9-tesselstudio-modular-format-plan.md": { "title": "[URGENT P0] Modular .tessel & .tesselstudio, type_file, Two-Tier tessel_change, View Renderer & Perf", "order": 0 }
       }
     },

@@ -26,3 +26,5 @@
 - `morphs_survive_move_but_not_rebuild` (function, line 385) calls 5 linked, 6 skipped (local-receiver 4, external-callee 2)
 - `skin_weights_survive_move_but_not_rebuild` (function, line 396) calls 5 linked, 5 skipped (local-receiver 4, external-callee 1)
 - `weight_paint_brush_blends_smoothly_and_normalizes` (function, line 407) calls 7 linked, 12 skipped (local-receiver 10, external-callee 2)
+- `d1c_auto_smooth_splits_sharp_edges_and_smooths_curved_sides` (function, line 450) calls 2 linked, 29 skipped (local-receiver 23, external-callee 6)
+- `d1d_proportional_editing_falloff_curves_respect_radius_and_ordering` (function, line 514) calls 8 linked, 15 skipped (local-receiver 7, external-callee 8)

@@ -1,0 +1,98 @@
+# Post-v5.9 Audit Remaining Closure & Enhancements Plan
+
+**Status:** `PENDING` (`AR1–AR5: PENDING`)
+
+## Model Routing
+
+```yaml
+rule_ref: docs/plan-model-routing-rule.md#plan-model-routing-v1
+crates_touched: 5
+contract_change: true
+complexity: high
+risk: high
+required_model: neon
+```
+
+> **Catatan Routing per Sub-Fase**:
+> - **`AR1`**: Cukup **`hydrogen`** (`crates_touched: 0` [audit & dokumentasi `.knowledges/`], `contract_change: false`, `complexity: low`, `risk: low` — eksekusi audit formal atas 27 entri `au-001`–`au-003` & `au-005`–`au-028` di `.knowledges/audit-remaining.md` serta sinkronisasi `knl-view sources sync`).
+> - **`AR2`**: Wajib **`neon`** (`crates_touched: 2` [`tessel-io`, `tessel-app`], `contract_change: true`, `complexity: medium`, `risk: high` — hardening keamanan *legacy converter* `.tessel` v1/v2 [symlink `.bak`, ZIP path traversal, *flattening* scene besar], flag CLI `--format asset|studio`, serta uji interop `.glb` & *clean-machine* rilis).
+> - **`AR3`**: Wajib **`neon`** (`crates_touched: 2` [`tessel-render`, `tessel-core`], `contract_change: false`, `complexity: high`, `risk: high` — *indirect multi-draw* & Hi-Z occlusion culling, GPU skinning, *half-res* SSAO/DoF, *shadow-dissolve*, *tilted planar reflection*, 3D LUT `.cube`, *custom decal texture* + normal blending, *local-space triplanar*, *live modifier preview*, dan HDR lightmap).
+> - **`AR4`**: Wajib **`neon`** (`crates_touched: 2` [`tessel-core`, `tessel-io`], `contract_change: true`, `complexity: high`, `risk: medium` — ORM roughness map glTF, *scatter tint jitter* + spatial grid, *coplanar quad re-merge* CSG, QEF Dual Contouring, paralelisasi Rayon LSCM & GI bake + 2nd bounce, LOD normal re-bake, dan warning VRAM di `mesh_preflight`).
+> - **`AR5`**: Wajib **`neon`** (`crates_touched: 2` [`tessel-ai`, `tessel-app`], `contract_change: true`, `complexity: medium`, `risk: medium` — *server-side paginated session token* untuk `tessel_change`, ekspos `TesselChangeHistory` per-grup via MCP, *lossy WebP* di `encode_rgba_image`, dan SSE progress streaming untuk ekspor besar).
+
+---
+
+## 1. Konteks & Pemetaan dari `.knowledges/audit-remaining.md`
+
+Dokumen ini mengangkat seluruh item belum tuntas (`rules <root>/audit.md: 0`, `raw audit & no knl-view: 0`, serta `potensi` peningkatan) dari [`.knowledges/audit-remaining.md`](../audit-remaining.md) (`au-001`–`au-028`) yang belum tercakup oleh 3 plan `PENDING` lainnya:
+- Item GUI *organizer* & *drag-and-drop import* (`au-011`, `au-012`) telah digabungkan ke [`post-v5-9-studio-organizer-and-strict-group-import-plan.md`](./post-v5-9-studio-organizer-and-strict-group-import-plan.md) (`SO3`).
+- Item *viewport gizmo*, kamera, & kontrol edit interaktif (`au-009`, `au-012`, `au-020`, `au-023`–`au-026`) telah digabungkan ke [`post-v5-9-human-friendly-gui-ergonomics-plan.md`](./post-v5-9-human-friendly-gui-ergonomics-plan.md) (`UX1`, `UX2`, `UX4`).
+- Item panel Inspector, Timeline, Status Bar, & Export Dialog (`au-011`, `au-015`, `au-017`, `au-020`–`au-022`, `au-027`–`au-028`) telah digabungkan ke [`post-v5-9-studio-ui-layout-and-view-menu-plan.md`](./post-v5-9-studio-ui-layout-and-view-menu-plan.md) (`UL3`, `UL4`).
+- Catatan: `au-004` (*pending scope* `MF3–MF6`) telah diselesaikan dan digantikan oleh `au-005`–`au-013`.
+
+---
+
+## 2. Matriks Fase & Routing Model
+
+| Fase | Ruang Lingkup Utama | Crates | `contract_change` | `complexity` | `risk` | `required_model` | `effort` | Status |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **AR1** | Audit Formal (`au-001`–`au-003`, `au-005`–`au-028`: `rules audit.md` + `raw audit`) & `knl-view sources sync` | 0 (docs) | `false` | `low` | `low` | **`hydrogen`** | **`medium`** | `PENDING` |
+| **AR2** | Security Hardening Converter v1/v2 (`au-003`), `tessel batch --format`, Interop `.glb` & Clean-Machine QA (`au-018`) | 2 (`io`, `app`) | `true` | `medium` | `high` | **`neon`** | **`medium`** | `PENDING` |
+| **AR3** | Rendering, Shader & GPU Pipeline Enhancements (`au-007`, `au-008`, `au-014`–`au-016`, `au-020`, `au-021`, `au-023`, `au-027`) | 2 (`render`, `core`) | `false` | `high` | `high` | **`neon`** | **`xhigh`** | `PENDING` |
+| **AR4** | Geometry, Baking & glTF I/O Enhancements (`au-021`, `au-022`, `au-024`–`au-028`) | 2 (`core`, `io`) | `true` | `high` | `medium` | **`neon`** | **`xhigh`** | `PENDING` |
+| **AR5** | MCP Server Session Token, History Inspect/Undo, Lossy WebP & Export SSE (`au-013`, `au-019`) | 2 (`ai`, `app`) | `true` | `medium` | `medium` | **`neon`** | **`medium`** | `PENDING` |
+
+---
+
+## 3. Rincian Eksekusi per Fase
+
+### Fase AR1 — Formal Audit Closure & `knl-view` Sync (`PENDING`)
+1. Jalankan audit formal (`rules <root>/audit.md` dan `raw audit & no knl-view`) untuk 27 entri aktif `au-001`–`au-003` & `au-005`–`au-028` di [`.knowledges/audit-remaining.md`](../audit-remaining.md), lalu perbarui flag `0` → `1` dan ringkas temuan di `notes`.
+2. Pastikan daemon AnchorDB lokal aktif dan jalankan `knl-view sources sync` untuk menutup catatan tertunda pada `au-009`, `au-010`, `au-022`–`au-028`.
+
+### Fase AR2 — Legacy Converter Security Hardening & Batch/Interop QA (`PENDING`)
+1. **Security & Adversarial Edge-Cases (`au-003`, `tessel-io`)**:
+   - Lindungi `convert_legacy_tessel` terhadap *symlinked `.bak` destination*, *path traversal* pada entri ZIP legacy, dan *edge-case flattening* grup *mixed-scene* berukuran besar.
+2. **CLI & Release Interop QA (`au-018`, `tessel-app`, `tester-kit`)**:
+   - Tambah flag eksplisit `--format asset|studio` pada `tessel batch --save` untuk membuat bundel direktori v3 `.tessel` tanpa mengandalkan ekstensi.
+   - Integrasikan uji interop `.glb` *headless* (Godot 4 / Blender / Three.js) dan *smoke test clean-machine* Windows/macOS di pipeline rilis.
+
+### Fase AR3 — Rendering, Shader & GPU Pipeline Enhancements (`PENDING`)
+1. **GPU Culling, Arena & Skinning (`au-007`, `au-008`, `au-020`)**:
+   - *Indirect multi-draw* (`multi_draw_indexed_indirect`) + per-arena *frustum* & *hierarchical* software/GPU Hi-Z occlusion culling untuk *occluder* gabungan multi-dinding.
+   - GPU *skinning* untuk karakter *rigged* agar animasi bebas *re-upload* vertex CPU, *sub-allocation*/*compaction* `GroupArenaPool`, serta opsi *cascade shadow map split* Near/Mid (`0–10m`).
+2. **SSAO, Dissolve, Reflections, DoF & Post-Process (`au-014`–`au-016`)**:
+   - Opsi *half-resolution* SSAO dengan *bilateral upsample*, dukungan *alpha-mask cutout* pada *prepass* SSAO, dan pemisahan modulasi ambient/IBL pada `mesh_3d.wgsl`.
+   - Evaluasi *noise dissolve* di `shadow_depth.wgsl` serta opsi *emissive dissolve burn-edge* untuk VFX.
+   - Dukungan *planar reflection* pada bidang miring/arbitrer + kontrol *blur roughness* multi-mip, *half-res* DoF dengan *depth-aware bilateral upsample*, dan LUT *color grading* 3D (`.cube`).
+3. **Decals, Triplanar, Live Modifiers & HDR Lightmap (`au-020`, `au-021`, `au-023`, `au-027`)**:
+   - Upload *custom image texture* pada `DecalNode::texture_id` dan *normal-map blending* pada `DecalPass`.
+   - Opsi *local-space triplanar mapping* untuk mesh bergerak/beranimasi, *live non-destructive modifier stack preview* sebelum `mesh_apply_modifiers`, serta dukungan HDR RGBM/`Rgba16Float` *lightmap* untuk intensitas GI `> 1.0`.
+
+### Fase AR4 — Geometry, Baking & glTF I/O Enhancements (`PENDING`)
+1. **Material Bake & glTF Export (`au-021`, `au-028`)**:
+   - Ekspor *roughness map* per-texel (`ORM`) pada `tessel-io` glTF 2.0 saat `roughness_variation > 0`.
+   - *Re-baking* normal map ruang tangen untuk mesh LOD rendah (`D3b`) dan peringatan otomatis bila estimasi memori tekstur melewati target VRAM preset engine di `mesh_preflight`.
+2. **Scatter, CSG & Voxel Remesh (`au-022`, `au-024`, `au-025`)**:
+   - *Per-instance color tint jitter* pada `scene_scatter` via `InstanceRaw::inst_color_tint` + akselerasi *spatial grid* Poisson-disc untuk `> 512` *instance*.
+   - *Coplanar quad re-merging* pada hasil CSG Boolean (`au-024`) agar lebih bersih untuk `mesh_loop_cut`, serta opsi QEF *sharp-feature* Dual Contouring untuk *hard-surface* voxel (`au-025`).
+3. **Rayon Parallelization & UV/GI Quality (`au-026`, `au-027`)**:
+   - Paralelisasi LSCM *chart flattening* lintas pulau via Rayon untuk mesh `> 30k` segitiga serta opsi margin pulau UV berbasis piksel target (`margin_px`).
+   - Paralelisasi rasterisasi & *raytrace texel* `bake_gi.rs` untuk *lightmap* `>= 512px` serta opsi GI *2nd bounce*.
+
+### Fase AR5 — MCP Server & Streaming Enhancements (`PENDING`)
+1. **Scalable `tessel_change` & History (`au-013`, `tessel-ai`)**:
+   - *Server-side paginated session token* untuk `tessel_change` berkapasitas ribuan target agar klien tidak perlu mengirim ulang array `targets` di tiap halaman.
+   - Ekspos inspeksi/undo per-grup `TesselChangeHistory` via MCP.
+2. **Payload Compression & Export Progress (`au-019`, `tessel-ai`, `tessel-app`)**:
+   - Dukungan *lossy WebP* (`quality 1..=100`) di `encode_rgba_image` dan *streaming progress* SSE opsional untuk ekspor bundel besar (`project_export` / `project_convert_legacy`).
+
+---
+
+## 4. Verification Gates
+
+1. `cargo fmt --check`
+2. `cargo clippy --workspace --all-targets -- -D warnings`
+3. `cargo test --workspace`
+4. `cargo tree -p tessel-core --depth 1` (verifikasi *headless invariant*)
+5. `knl-view sources sync`

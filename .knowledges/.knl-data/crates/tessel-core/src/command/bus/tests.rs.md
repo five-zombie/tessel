@@ -1,6 +1,6 @@
 # crates/tessel-core/src/command/bus/tests.rs
 
-- imports: 2 exact, 0 lazy (10 specifiers unresolved)
+- imports: 4 exact, 0 lazy (10 specifiers unresolved)
 - `rename_and_duplicate_enforce_node_name_bounds` (function, line 5) calls 2 linked, 11 skipped (local-receiver 11)
 - `phase_i_audit_rejects_inverted_rotation_limits_and_invalid_constraints` (function, line 91) calls 2 linked, 4 skipped (local-receiver 4)
 - `phase_i_audit_delete_node_cleans_and_restores_metadata` (function, line 137) calls 2 linked, 18 skipped (local-receiver 17, external-callee 1)
@@ -24,3 +24,4 @@
 - `c2c_post_process_grading_vignette_dof_validation_serde_and_undo` (function, line 2352) calls 2 linked, 16 skipped (local-receiver 16)
 - `c2d_environment_reflection_probe_and_planar_validation_and_undo` (function, line 2426) calls 2 linked, 13 skipped (local-receiver 13)
 - `c2e_add_update_duplicate_delete_decal_node_undo_redo_and_cap` (function, line 2482) calls 5 linked, 34 skipped (external-callee 2, local-receiver 32)
+- `so1_import_module_group_enforces_strict_main_child_object_hierarchy_and_undo_redo` (function, line 2589) calls 13 linked, 54 skipped (local-receiver 48, external-callee 6)

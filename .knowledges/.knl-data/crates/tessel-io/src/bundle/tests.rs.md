@@ -1,6 +1,6 @@
 # crates/tessel-io/src/bundle/tests.rs
 
-- imports: 6 exact, 0 lazy (37 specifiers unresolved)
+- imports: 6 exact, 0 lazy (40 specifiers unresolved)
 - `unique_test_dir` (function, line 25) calls 0 linked, 6 skipped (external-callee 2, local-receiver 4)
 - `mf2a_asset_bundle_roundtrip_mesh_texture_rig_animations_and_layout` (function, line 35) calls 8 linked, 30 skipped (local-receiver 27, external-callee 3)
 - `mf2a_asset_bundle_roundtrip_pixel_and_voxel_mediums` (function, line 129) calls 14 linked, 22 skipped (local-receiver 19, external-callee 3)
@@ -12,6 +12,7 @@
 - `mf2b_convert_single_medium_legacy_creates_bak_cleans_palette_and_loads_v3_asset` (function, line 626) calls 7 linked, 20 skipped (local-receiver 16, external-callee 4)
 - `mf2b_convert_mixed_medium_legacy_splits_into_studio_group_scenes` (function, line 693) calls 7 linked, 21 skipped (local-receiver 18, external-callee 3)
 - `mf2b_convert_v1_preserves_existing_bak_and_rejects_non_legacy` (function, line 758) calls 5 linked, 34 skipped (local-receiver 26, external-callee 8)
-- `mf3_contextual_tessel_import_remaps_ids_and_palette_supports_child_group_and_undo_redo` (function, line 809) calls 20 linked, 65 skipped (local-receiver 54, external-callee 11)
-- `mf3_glb_and_obj_contextual_import_preserves_materials_rig_and_standalone_rules` (function, line 1038) calls 10 linked, 31 skipped (local-receiver 25, external-callee 6)
-- `mf3_b7_deduplication_png_cache_khr_quantization_and_modular_godot4_export` (function, line 1184) calls 31 linked, 147 skipped (local-receiver 120, external-callee 27)
+- `mf3_contextual_tessel_import_remaps_ids_and_palette_supports_child_group_and_undo_redo` (function, line 809) calls 20 linked, 67 skipped (local-receiver 56, external-callee 11)
+- `mf3_glb_and_obj_contextual_import_preserves_materials_rig_and_standalone_rules` (function, line 1064) calls 10 linked, 36 skipped (local-receiver 30, external-callee 6)
+- `mf3_b7_deduplication_png_cache_khr_quantization_and_modular_godot4_export` (function, line 1225) calls 34 linked, 147 skipped (local-receiver 120, external-callee 27)
+- `so1_strict_studio_import_wraps_grouped_tessel_glb_obj_into_main_child_object_and_roundtrips` (function, line 1579) calls 16 linked, 52 skipped (local-receiver 42, external-callee 10)
