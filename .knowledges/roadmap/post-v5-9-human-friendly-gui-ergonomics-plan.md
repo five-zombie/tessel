@@ -1,6 +1,6 @@
 # Post-v5.9 Human-Friendly GUI Editing, Viewport Gizmos & Poly Edit Mode Plan
 
-**Status:** `PARTIAL` (`UX1: DONE` [commit `5620672`], `UX2–UX4: PENDING`)
+**Status:** `PARTIAL` (`UX1–UX2: DONE` [commits `5620672`, `491abb6`], `UX3–UX4: PENDING`)
 
 ## Model Routing
 
@@ -44,7 +44,7 @@ Walaupun pipeline **MCP-first** sudah sangat matang, pengeditan manual via GUI (
 | Fase | Ruang Lingkup Utama | Crates | `contract_change` | `complexity` | `risk` | `required_model` | `effort` | Status |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **UX1** | Always-On Camera + Gizmo Coexistence, Planar Move Handles, Shortcut `W/E/R`, & Draggable Camera Pivot/Gizmo | 2 (`render`, `app`) | `false` | `medium` | `high` | **`neon`** | **`high`** | `DONE` (`5620672`) |
-| **UX2** | Viewport 3D Gizmo & Direct Picking/Drag untuk `SceneLight` (`Point`/`Spot`/`Rim`) + Sun Gadget aktif di *Render Preview* | 2 (`render`, `app`) | `false` | `medium` | `low` | **`neon`** | **`medium`** | `PENDING` |
+| **UX2** | Viewport 3D Gizmo & Direct Picking/Drag untuk `SceneLight` (`Point`/`Spot`/`Rim`) + Sun Gadget aktif di *Render Preview* | 2 (`render`, `app`) | `false` | `medium` | `low` | **`neon`** | **`medium`** | `DONE` (`491abb6`) |
 | **UX3** | `Object Mode` vs `Edit Mode` (`Vertex`/`Edge`/`Face`), Multi-Select Sub-Elemen, Highlight Overlay & Gizmo Sub-Elemen | 3 (`core`, `render`, `app`) | `true` | `high` | `high` | **`neon`** | **`xhigh`** | `PENDING` |
 | **UX4** | Interactive Drag-to-Extrude / Inset / Bevel di Viewport + Visual `Loop Cut`, `Mirror X`, & `Proportional Falloff` Controls | 1 (`app`) | `false` | `medium` | `low` | **`hydrogen`** | **`high`** | `PENDING` |
 
@@ -68,13 +68,18 @@ Walaupun pipeline **MCP-first** sudah sangat matang, pengeditan manual via GUI (
 > - `tessel-app`: default `Select` mode (`free_view = false`), camera-gizmo coexistence (`is_transform_gizmo_enabled` & `is_scene_gadget_interaction_enabled` stay active alongside `free_view`, toggle-off dock/HUD buttons & `Select` exit button), `W`/`E`/`R` transform shortcuts & `Esc` exit (`handle_viewport_navigation_shortcuts`), screen-space planar Move quads (`draw_move_planar_handles_overlay`), selectable `showcase_camera` `Position` (Rig) & `Target` pivot Move Gizmo (`ShowcaseCameraHandle`, `SceneGadgetDrag::CameraGizmo`, clickable Target diamond & `[CAM Rig | Target | ×]` switcher), `H`/`V` pan axis lock shortcuts & amber `PanBounds` corner/`BOUND` indicator on Camera Helper Dock (`au-009`), and `View Renderer` `FirstPersonEye` (`C` toggle) + `WalkthroughCharacterPreset` / custom `H` & `Step` controls (`au-012`).
 > - All 5 verification gates passed: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`645/645` passed: `tessel-core`: 222, `tessel-app`: 139, `tessel-ai`: 130, `tessel-io`: 76, `tessel-render`: 78 [46 lib + 32 `gpu_smoke`]), `cargo tree -p tessel-core --depth 1` (headless invariant clean), `knl-view sources sync`.
 
-### Fase UX2 — Viewport Lighting Gizmos (`SceneLight` & Sun Preview) (`PENDING`)
+### Fase UX2 — Viewport Lighting Gizmos (`SceneLight` & Sun Preview) (`DONE`, commit `491abb6`)
 1. **3D Gizmo untuk `SceneLight`**:
    - Gambar ikon/wireframe gizmo untuk setiap `Point`, `Spot` (dengan kerucut arah), dan `Rim` light di `tessel-render`/`viewport.rs`, lengkap dengan raycast picking agar bisa diklik & digeser langsung pakai Move/Rotate Gizmo.
 2. **Sun Gadget Aktif di *Render Preview***:
    - Pisahkan kontrol visibilitas gizmo Sun dari penguncian `render_preview` agar user bisa menggeser arah matahari sambil melihat bayangan dan pencahayaan final secara real-time.
 3. **Gizmo Cepat `DecalNode` *(Dari `audit-remaining.md` `au-020`)***:
    - Tambah gizmo edit cepat di viewport untuk properti proyeksi `DecalNode` (posisi, orientasi normal, ukuran).
+
+> **Verification Summary (`UX2`, commit `491abb6`)**:
+> - `tessel-render`: `push_scene_light_gizmo` (`Point` octahedron + 6 star rays + selected equatorial range ring, `Spot` direction arrow + 12-seg outer cone + 4 ribs + selected inner cone, `Rim` direction arrow + twin grazing-edge crescent arcs), `push_decal_gizmo` (projection box + outward `+Z` normal arrow + `-Z` depth ray + selected `+X`/`+Y`/`-Z` extent crosshairs), unit tests `ux2_push_scene_light_gizmo_emits_distinct_point_spot_and_rim_wireframes` & `ux2_push_decal_gizmo_emits_projection_box_normal_arrow_and_selected_handles`.
+> - `tessel-app`: `effective_gadget_visibility` decoupling Sun gadget visibility from `render_preview` so Sun stays draggable live during Render Preview while Camera proxy hides, 3D raycast picking (`intersect_ray_sphere` / `intersect_ray_aabb`) in `pick_scene_node` + screen-space clickable badges (`pick_viewport_light_or_decal_badge`, `draw_scene_light_and_decal_badges`) & exact `selected_node_world_bounds` for `SceneLight` and `DecalNode`, direct Decal quick-edit viewport handles (`DecalGizmoHandle::{NormalTip, ExtentX, ExtentY, ExtentZ}`, `SceneGadgetDrag::DecalHandle`, `handle_decal_gizmo_input`, `draw_selected_decal_handles`) + floating `DECAL` quick-edit pill (normal presets `+Y/-Y/+X/-X/+Z/-Z/View` + `W/H/D` DragValues) in `show_camera_helper_dock` (`au-020`), unit tests `scene_gadget_interaction_coexists_with_free_view_and_keeps_sun_in_preview` & `ux2_scene_light_and_decal_raycast_picking_bounds_and_quick_edit_gizmo`.
+> - All 5 verification gates passed: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`648/648` passed: `tessel-core`: 222, `tessel-app`: 140, `tessel-ai`: 130, `tessel-render`: 80 [48 lib + 32 `gpu_smoke`], `tessel-io`: 76), `cargo tree -p tessel-core --depth 1` (headless invariant clean), `knl-view sources sync`.
 
 ### Fase UX3 — Low-Poly `Object Mode` vs `Edit Mode` (`Vertex` / `Edge` / `Face`) (`PENDING`)
 1. **Sub-Element Selection & Highlight**:
