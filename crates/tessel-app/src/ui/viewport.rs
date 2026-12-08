@@ -184,6 +184,94 @@ pub fn compute_move_gizmo_world_delta(
     }
 }
 
+/// Interactive projection handles for a selected `DecalNode` in the 3D viewport (`UX2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecalGizmoHandle {
+    /// Outward `+Z` normal tip handle for aiming the decal projection orientation.
+    NormalTip,
+    /// `+X` face-center handle for resizing `box_extents[0]` (width).
+    ExtentX,
+    /// `+Y` face-center handle for resizing `box_extents[1]` (height).
+    ExtentY,
+    /// `-Z` back-face handle for resizing `box_extents[2]` (projection depth).
+    ExtentZ,
+}
+
+impl DecalGizmoHandle {
+    pub const ALL: [Self; 4] = [Self::NormalTip, Self::ExtentX, Self::ExtentY, Self::ExtentZ];
+
+    /// Local-space anchor position of this handle on a decal with half-extents `ext`.
+    pub fn local_pos(self, ext: glam::Vec3) -> glam::Vec3 {
+        match self {
+            Self::NormalTip => glam::Vec3::new(0.0, 0.0, ext.z + 0.35),
+            Self::ExtentX => glam::Vec3::new(ext.x, 0.0, 0.0),
+            Self::ExtentY => glam::Vec3::new(0.0, ext.y, 0.0),
+            Self::ExtentZ => glam::Vec3::new(0.0, 0.0, -ext.z),
+        }
+    }
+
+    /// World-space anchor position of this handle.
+    pub fn world_pos(self, world_mat: glam::Mat4, ext: [f32; 3]) -> glam::Vec3 {
+        let e = glam::Vec3::from_array(ext).max(glam::Vec3::splat(0.01));
+        world_mat.transform_point3(self.local_pos(e))
+    }
+
+    /// Local axis direction along which dragging this extent handle grows the extent.
+    pub fn local_axis(self) -> Option<glam::Vec3> {
+        match self {
+            Self::NormalTip => None,
+            Self::ExtentX => Some(glam::Vec3::X),
+            Self::ExtentY => Some(glam::Vec3::Y),
+            Self::ExtentZ => Some(glam::Vec3::NEG_Z),
+        }
+    }
+}
+
+/// Computes updated `box_extents` when dragging a `DecalGizmoHandle` along its local axis by `delta_t`.
+pub fn compute_decal_extent_drag(
+    start_extents: [f32; 3],
+    handle: DecalGizmoHandle,
+    delta_t: f32,
+) -> [f32; 3] {
+    if !delta_t.is_finite() {
+        return start_extents;
+    }
+    let mut next = start_extents;
+    match handle {
+        DecalGizmoHandle::ExtentX => {
+            next[0] = (start_extents[0] + delta_t).clamp(0.05, 50.0);
+        }
+        DecalGizmoHandle::ExtentY => {
+            next[1] = (start_extents[1] + delta_t).clamp(0.05, 50.0);
+        }
+        DecalGizmoHandle::ExtentZ => {
+            next[2] = (start_extents[2] + delta_t).clamp(0.02, 25.0);
+        }
+        DecalGizmoHandle::NormalTip => {}
+    }
+    next
+}
+
+/// Computes a roll-free decal rotation quaternion whose local `+Z` outward normal points from
+/// `decal_world_origin` toward the ray intersection on the view plane passing through `decal_world_origin`.
+pub fn compute_decal_normal_from_ray(
+    decal_world_origin: glam::Vec3,
+    ray_origin: glam::Vec3,
+    ray_dir: glam::Vec3,
+    camera_forward: glam::Vec3,
+) -> Option<glam::Quat> {
+    let plane_normal = camera_forward.normalize_or_zero();
+    if plane_normal.length_squared() < 1e-6 {
+        return None;
+    }
+    let hit = intersect_ray_plane(ray_origin, ray_dir, decal_world_origin, plane_normal)?;
+    let aim = hit - decal_world_origin;
+    if !aim.is_finite() || aim.length_squared() < 1e-4 {
+        return None;
+    }
+    tessel_core::quat_from_decal_normal(aim.normalize()).ok()
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum SceneGadgetDrag {
     Sun {
@@ -201,13 +289,20 @@ pub enum SceneGadgetDrag {
         start_axis_t: f32,
         start_plane_hit: glam::Vec3,
     },
+    DecalHandle {
+        node_id: NodeId,
+        handle: DecalGizmoHandle,
+        start_transform: Transform,
+        start_box_extents: [f32; 3],
+        start_axis_t: f32,
+    },
 }
 
 impl SceneGadgetDrag {
     pub fn active_camera_gizmo_axis(self) -> Option<GizmoAxis> {
         match self {
             Self::CameraGizmo { axis, .. } => Some(axis),
-            Self::Sun { .. } | Self::Camera { .. } => None,
+            Self::Sun { .. } | Self::Camera { .. } | Self::DecalHandle { .. } => None,
         }
     }
 }
@@ -228,6 +323,20 @@ impl Default for ViewportGadgetVisibility {
     }
 }
 
+/// Resolves effective viewport gadget visibility for the current `render_preview` state (`UX2`).
+///
+/// The `Camera` proxy gizmo hides during `render_preview`, while the `Sun` gizmo remains
+/// independently toggleable via `visibility.sun` so users can adjust shadows & key light live.
+pub fn effective_gadget_visibility(
+    visibility: ViewportGadgetVisibility,
+    render_preview: bool,
+) -> ViewportGadgetVisibility {
+    ViewportGadgetVisibility {
+        camera: visibility.camera && !render_preview,
+        sun: visibility.sun,
+    }
+}
+
 /// Cancels an in-progress gizmo drag and restores the node's pre-drag transform so no
 /// unrecorded mutation leaks outside the `Command` bus and `scene.revision` stays clean.
 pub fn cancel_gizmo_drag(scene: &mut SceneState, gizmo_drag: &mut Option<GizmoDragState>) {
@@ -237,9 +346,15 @@ pub fn cancel_gizmo_drag(scene: &mut SceneState, gizmo_drag: &mut Option<GizmoDr
 }
 
 /// Single authoritative gate deciding whether scene gadgets (`Sun` / `Showcase Camera`) are
-/// interactive in the 3D viewport. Coexists with `free_view` navigation (`UX1`) and hides in `render_preview`.
-fn is_scene_gadget_interaction_enabled(_free_view: bool, render_preview: bool) -> bool {
-    !render_preview
+/// interactive in the 3D viewport. Coexists with `free_view` navigation (`UX1`); in `render_preview`
+/// only the Sun gadget stays active when `visibility.sun` is enabled (`UX2`).
+fn is_scene_gadget_interaction_enabled(
+    _free_view: bool,
+    render_preview: bool,
+    visibility: ViewportGadgetVisibility,
+) -> bool {
+    let eff = effective_gadget_visibility(visibility, render_preview);
+    eff.camera || eff.sun
 }
 
 /// Single authoritative gate deciding whether the 3D transform gizmo (Move / Floating Rotate / Scale)
@@ -434,6 +549,18 @@ pub fn cancel_scene_gadget_drag(
         | Some(SceneGadgetDrag::CameraGizmo { start_camera, .. }) => {
             *showcase_camera = start_camera;
         }
+        Some(SceneGadgetDrag::DecalHandle {
+            node_id,
+            start_transform,
+            start_box_extents,
+            ..
+        }) => {
+            scene.preview_node_transform(node_id, start_transform);
+            if let Some(decal) = scene.decals.get_mut(&node_id) {
+                decal.box_extents = start_box_extents;
+                scene.dirty_viewport = true;
+            }
+        }
         None => {}
     }
 }
@@ -558,15 +685,12 @@ pub fn show_viewport(
             if *walk_view {
                 *pan_view = false;
             }
-            if !gadget_visibility.camera || *render_preview {
+            let eff_gadget_vis = effective_gadget_visibility(*gadget_visibility, *render_preview);
+            if !eff_gadget_vis.camera {
                 *selected_showcase_camera = None;
             }
             let scene_bounds = cached_scene_world_bounds(ui.ctx(), scene, gizmo_drag.is_some());
-            let cam_gizmo_consumed = if !is_scene_gadget_interaction_enabled(
-                *free_view,
-                *render_preview,
-            ) || !gadget_visibility.camera
-                || selected_showcase_camera.is_none()
+            let cam_gizmo_consumed = if !eff_gadget_vis.camera || selected_showcase_camera.is_none()
             {
                 if matches!(scene_gadget_drag, Some(SceneGadgetDrag::CameraGizmo { .. })) {
                     cancel_scene_gadget_drag(scene, showcase_camera, scene_gadget_drag);
@@ -586,9 +710,32 @@ pub fn show_viewport(
             } else {
                 false
             };
-            let gadget_consumed = if cam_gizmo_consumed {
+            let decal_gizmo_consumed = if cam_gizmo_consumed
+                || *render_preview
+                || selected_showcase_camera.is_some()
+            {
+                if matches!(scene_gadget_drag, Some(SceneGadgetDrag::DecalHandle { .. })) {
+                    cancel_scene_gadget_drag(scene, showcase_camera, scene_gadget_drag);
+                }
+                false
+            } else {
+                handle_decal_gizmo_input(
+                    ui,
+                    rect,
+                    &response,
+                    scene,
+                    history,
+                    camera_3d,
+                    scene_gadget_drag,
+                )
+            };
+            let gadget_consumed = if cam_gizmo_consumed || decal_gizmo_consumed {
                 true
-            } else if !is_scene_gadget_interaction_enabled(*free_view, *render_preview) {
+            } else if !is_scene_gadget_interaction_enabled(
+                *free_view,
+                *render_preview,
+                *gadget_visibility,
+            ) {
                 cancel_scene_gadget_drag(scene, showcase_camera, scene_gadget_drag);
                 false
             } else {
@@ -606,7 +753,7 @@ pub fn show_viewport(
                     scene_bounds,
                     scene_gadget_drag,
                     selected_showcase_camera,
-                    *gadget_visibility,
+                    eff_gadget_vis,
                 )
             };
             let gizmo_enabled = selected_showcase_camera.is_none()
@@ -681,7 +828,21 @@ pub fn show_viewport(
                     ];
                     let aspect = rect.width() / rect.height().max(1.0);
                     let (orig, dir) = camera_3d.screen_ray(uv, aspect);
-                    if scene.active_mode == AppMode::Character {
+                    if let Some(badge_nid) =
+                        (!*render_preview)
+                            .then(|| pick_viewport_light_or_decal_badge(scene, camera_3d, rect, pointer))
+                            .flatten()
+                    {
+                        if scene.selected_node != Some(badge_nid) {
+                            super::exec_history(
+                                ui.ctx(),
+                                history,
+                                scene,
+                                Command::SelectNode(Some(badge_nid)),
+                            );
+                        }
+                        scene.select_face_ui(None);
+                    } else if scene.active_mode == AppMode::Character {
                         if let Some(rig) = &scene.character_rig {
                             let picked = rig.pick_bone(orig, dir, 0.16);
                             scene.select_bone_ui(picked);
@@ -749,7 +910,24 @@ pub fn show_viewport(
                                     ];
                                     let aspect = rect.width() / rect.height().max(1.0);
                                     let (orig, dir) = camera_3d.screen_ray(uv, aspect);
-                                    if let Some((hit_nid, face_id)) =
+                                    if let Some(badge_nid) = (!*render_preview)
+                                        .then(|| {
+                                            pick_viewport_light_or_decal_badge(
+                                                scene, camera_3d, rect, pointer,
+                                            )
+                                        })
+                                        .flatten()
+                                    {
+                                        if scene.selected_node != Some(badge_nid) {
+                                            super::exec_history(
+                                                ui.ctx(),
+                                                history,
+                                                scene,
+                                                Command::SelectNode(Some(badge_nid)),
+                                            );
+                                        }
+                                        scene.select_face_ui(None);
+                                    } else if let Some((hit_nid, face_id)) =
                                         pick_scene_node(scene, orig, dir)
                                     {
                                         if scene.selected_node != Some(hit_nid) {
@@ -993,6 +1171,23 @@ pub fn show_viewport(
                                                 }
                                             }
                                         }
+                                    } else if let Some(badge_nid) = (!*render_preview)
+                                        .then(|| {
+                                            pick_viewport_light_or_decal_badge(
+                                                scene, camera_3d, rect, pointer,
+                                            )
+                                        })
+                                        .flatten()
+                                    {
+                                        if scene.selected_node != Some(badge_nid) {
+                                            super::exec_history(
+                                                ui.ctx(),
+                                                history,
+                                                scene,
+                                                Command::SelectNode(Some(badge_nid)),
+                                            );
+                                        }
+                                        scene.select_face_ui(None);
                                     } else if let Some((hit_nid, face_id)) =
                                         pick_scene_node(scene, orig, dir)
                                     {
@@ -1120,7 +1315,24 @@ pub fn show_viewport(
                                     ];
                                     let aspect = rect.width() / rect.height().max(1.0);
                                     let (orig, dir) = camera_3d.screen_ray(uv, aspect);
-                                    if let Some(rig) = &scene.character_rig {
+                                    if let Some(badge_nid) = (!*render_preview)
+                                        .then(|| {
+                                            pick_viewport_light_or_decal_badge(
+                                                scene, camera_3d, rect, pointer,
+                                            )
+                                        })
+                                        .flatten()
+                                    {
+                                        if scene.selected_node != Some(badge_nid) {
+                                            super::exec_history(
+                                                ui.ctx(),
+                                                history,
+                                                scene,
+                                                Command::SelectNode(Some(badge_nid)),
+                                            );
+                                        }
+                                        scene.select_face_ui(None);
+                                    } else if let Some(rig) = &scene.character_rig {
                                         let picked = rig.pick_bone(orig, dir, 0.16);
                                         scene.select_bone_ui(picked);
                                     }
@@ -1232,6 +1444,20 @@ pub fn show_viewport(
                     selected_bounds,
                 );
             }
+            draw_scene_light_and_decal_badges(ui, rect, &response, scene, camera_3d);
+            if selected_showcase_camera.is_none() {
+                draw_selected_decal_handles(
+                    ui,
+                    rect,
+                    &response,
+                    scene,
+                    camera_3d,
+                    *scene_gadget_drag,
+                );
+            }
+        }
+        if !is_pixel_2d && !view_locked {
+            let eff_gadget_vis = effective_gadget_visibility(*gadget_visibility, *render_preview);
             let scene_bounds = cached_scene_world_bounds(ui.ctx(), scene, gizmo_drag.is_some());
             draw_scene_gadgets(
                 ui,
@@ -1243,7 +1469,7 @@ pub fn show_viewport(
                 scene_bounds,
                 *scene_gadget_drag,
                 *selected_showcase_camera,
-                *gadget_visibility,
+                eff_gadget_vis,
             );
         }
 
@@ -1271,11 +1497,14 @@ pub fn show_viewport(
                 ui,
                 rect,
                 scene,
+                history,
+                camera_3d,
                 interaction_tool,
                 free_view,
                 pan_view,
                 pan_axis_lock,
                 walk_view,
+                *render_preview,
                 show_rotate_ui,
                 at_pan_bounds,
                 selected_showcase_camera,
@@ -1382,7 +1611,122 @@ pub fn raycast_placement_point(
     None
 }
 
-/// Picks the closest visible `LowPolyMesh` or `VoxelVolume` node intersected by `(orig, dir)`.
+/// Ray-sphere intersection returning the nearest non-negative hit distance `t`.
+pub fn intersect_ray_sphere(
+    orig: glam::Vec3,
+    dir: glam::Vec3,
+    center: glam::Vec3,
+    radius: f32,
+) -> Option<f32> {
+    if !radius.is_finite() || radius <= 0.0 {
+        return None;
+    }
+    let oc = orig - center;
+    let b = oc.dot(dir);
+    let c = oc.length_squared() - radius * radius;
+    let disc = b * b - c;
+    if disc < 0.0 || !disc.is_finite() {
+        return None;
+    }
+    let sqrt_d = disc.sqrt();
+    let t0 = -b - sqrt_d;
+    let t1 = -b + sqrt_d;
+    if t0 >= 0.0 {
+        Some(t0)
+    } else if t1 >= 0.0 {
+        Some(t1)
+    } else {
+        None
+    }
+}
+
+/// Ray-AABB slab intersection returning the nearest non-negative hit distance `t`.
+pub fn intersect_ray_aabb(
+    orig: glam::Vec3,
+    dir: glam::Vec3,
+    min: glam::Vec3,
+    max: glam::Vec3,
+) -> Option<f32> {
+    let mut tmin = 0.0_f32;
+    let mut tmax = f32::INFINITY;
+    for i in 0..3 {
+        let o = orig[i];
+        let d = dir[i];
+        if d.abs() < 1e-8 {
+            if o < min[i] || o > max[i] {
+                return None;
+            }
+        } else {
+            let inv_d = 1.0 / d;
+            let mut t1 = (min[i] - o) * inv_d;
+            let mut t2 = (max[i] - o) * inv_d;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return None;
+            }
+        }
+    }
+    (tmax >= 0.0 && tmin.is_finite()).then_some(tmin)
+}
+
+const VIEWPORT_BADGE_HIT_RADIUS_PX: f32 = 14.0;
+
+/// Picks a visible `SceneLight` or `DecalNode` whose projected screen-space icon badge is under `pointer`.
+pub fn pick_viewport_light_or_decal_badge(
+    scene: &SceneState,
+    camera: &OrbitCamera,
+    rect: egui::Rect,
+    pointer: egui::Pos2,
+) -> Option<NodeId> {
+    let cam_pos = camera.position();
+    let mut best: Option<(f32, f32, NodeId)> = None;
+
+    for &light_id in scene.scene_lights.keys() {
+        if !tessel_core::is_light_node_effectively_visible(scene, light_id) {
+            continue;
+        }
+        let world_pos = tessel_core::light_node_world_matrix(scene, light_id)
+            .transform_point3(glam::Vec3::ZERO);
+        if let Some(sp) = project_world_point(world_pos, camera, rect) {
+            let px_dist = pointer.distance(sp);
+            if px_dist <= VIEWPORT_BADGE_HIT_RADIUS_PX {
+                let cam_dist_sq = (world_pos - cam_pos).length_squared();
+                if best.is_none_or(|(bp, bd, _)| {
+                    px_dist < bp - 2.0 || ((px_dist - bp).abs() <= 2.0 && cam_dist_sq < bd)
+                }) {
+                    best = Some((px_dist, cam_dist_sq, light_id));
+                }
+            }
+        }
+    }
+
+    for &decal_id in scene.decals.keys() {
+        if !tessel_core::is_decal_node_effectively_visible(scene, decal_id) {
+            continue;
+        }
+        let world_pos = tessel_core::decal_node_world_matrix(scene, decal_id)
+            .transform_point3(glam::Vec3::ZERO);
+        if let Some(sp) = project_world_point(world_pos, camera, rect) {
+            let px_dist = pointer.distance(sp);
+            if px_dist <= VIEWPORT_BADGE_HIT_RADIUS_PX {
+                let cam_dist_sq = (world_pos - cam_pos).length_squared();
+                if best.is_none_or(|(bp, bd, _)| {
+                    px_dist < bp - 2.0 || ((px_dist - bp).abs() <= 2.0 && cam_dist_sq < bd)
+                }) {
+                    best = Some((px_dist, cam_dist_sq, decal_id));
+                }
+            }
+        }
+    }
+
+    best.map(|(_, _, nid)| nid)
+}
+
+/// Picks the closest visible `LowPolyMesh`, `VoxelVolume`, `SceneLight`, or `DecalNode` intersected by `(orig, dir)`.
 pub fn pick_scene_node(
     scene: &SceneState,
     orig: glam::Vec3,
@@ -1430,6 +1774,41 @@ pub fn pick_scene_node(
             let dist_sq = (world_hit - orig).length_squared();
             if best.is_none_or(|(d, _, _)| dist_sq < d) {
                 best = Some((dist_sq, nid, None));
+            }
+        }
+    }
+
+    for &light_id in scene.scene_lights.keys() {
+        if !tessel_core::is_light_node_effectively_visible(scene, light_id) {
+            continue;
+        }
+        let pos = tessel_core::light_node_world_matrix(scene, light_id)
+            .transform_point3(glam::Vec3::ZERO);
+        if !pos.is_finite() {
+            continue;
+        }
+        if let Some(t) = intersect_ray_sphere(orig, dir, pos, 0.24) {
+            let dist_sq = t * t;
+            if best.is_none_or(|(d, _, _)| dist_sq < d) {
+                best = Some((dist_sq, light_id, None));
+            }
+        }
+    }
+
+    for (&decal_id, decal) in &scene.decals {
+        if !tessel_core::is_decal_node_effectively_visible(scene, decal_id) {
+            continue;
+        }
+        let mat = tessel_core::decal_node_world_matrix(scene, decal_id);
+        let Some((_, l_orig, l_dir)) = world_ray_to_local(mat, orig, dir) else {
+            continue;
+        };
+        let ext = glam::Vec3::from_array(decal.box_extents).max(glam::Vec3::splat(0.04));
+        if let Some(t_local) = intersect_ray_aabb(l_orig, l_dir, -ext, ext) {
+            let world_hit = mat.transform_point3(l_orig + l_dir * t_local);
+            let dist_sq = (world_hit - orig).length_squared();
+            if best.is_none_or(|(d, _, _)| dist_sq < d) {
+                best = Some((dist_sq, decal_id, None));
             }
         }
     }
@@ -2402,7 +2781,7 @@ fn show_viewport_hud(
                                 if icons::hud_icon_button(
                                     ui,
                                     ToolIcon::Preview,
-                                    "Render Preview: hide grid, wireframe, gizmo, and compass",
+                                    "Render Preview: hide grid, wireframe, gizmo, and compass (Sun gadget stays toggleable)",
                                     *render_preview,
                                 ) {
                                     *render_preview = !*render_preview;
@@ -2620,11 +2999,14 @@ fn show_camera_helper_dock(
     ui: &egui::Ui,
     rect: egui::Rect,
     scene: &mut SceneState,
+    history: &mut HistoryStack,
+    camera_3d: &OrbitCamera,
     interaction_tool: &mut ViewportInteractionTool,
     free_view: &mut bool,
     pan_view: &mut bool,
     pan_axis_lock: &mut PanAxisLock,
     walk_view: &mut bool,
+    render_preview: bool,
     rotate_hud_visible: bool,
     at_pan_bounds: bool,
     selected_showcase_camera: &mut Option<ShowcaseCameraHandle>,
@@ -2703,6 +3085,135 @@ fn show_camera_helper_dock(
                                 }
                             });
                         });
+                } else if !render_preview {
+                    if let Some(decal_id) = scene.selected_node {
+                        if tessel_core::is_decal_node_effectively_visible(scene, decal_id) {
+                            if let Some(decal_snapshot) = scene.decals.get(&decal_id).cloned() {
+                                Frame::NONE
+                                    .fill(egui::Color32::from_rgba_unmultiplied(
+                                        0x18, 0x24, 0x24, 232,
+                                    ))
+                                    .stroke(Stroke::new(
+                                        1.0_f32,
+                                        egui::Color32::from_rgb(89, 217, 184),
+                                    ))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(6, 3))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 3.0;
+                                            ui.label(
+                                                egui::RichText::new("DECAL")
+                                                    .strong()
+                                                    .monospace()
+                                                    .size(10.0)
+                                                    .color(egui::Color32::from_rgb(89, 217, 184)),
+                                            );
+                                            let presets: [(&str, glam::Vec3); 6] = [
+                                                ("+Y", glam::Vec3::Y),
+                                                ("-Y", glam::Vec3::NEG_Y),
+                                                ("+X", glam::Vec3::X),
+                                                ("-X", glam::Vec3::NEG_X),
+                                                ("+Z", glam::Vec3::Z),
+                                                ("-Z", glam::Vec3::NEG_Z),
+                                            ];
+                                            for (lbl, nrm) in presets {
+                                                if ui
+                                                    .small_button(lbl)
+                                                    .on_hover_text(format!(
+                                                        "Align decal outward normal (+Z) to {lbl}"
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    if let (Some(node), Ok(rot)) = (
+                                                        scene.nodes.get(&decal_id),
+                                                        tessel_core::quat_from_decal_normal(nrm),
+                                                    ) {
+                                                        let mut tx = node.transform;
+                                                        tx.rotation = rot;
+                                                        super::exec_history(
+                                                            ui.ctx(),
+                                                            history,
+                                                            scene,
+                                                            Command::SetNodeTransform {
+                                                                node_id: decal_id,
+                                                                transform: tx,
+                                                            },
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            if ui
+                                                .small_button("View")
+                                                .on_hover_text(
+                                                    "Align decal outward normal (+Z) toward current camera",
+                                                )
+                                                .clicked()
+                                            {
+                                                let cam_nrm = (camera_3d.position()
+                                                    - camera_3d.target)
+                                                    .normalize_or_zero();
+                                                if let (Some(node), Ok(rot)) = (
+                                                    scene.nodes.get(&decal_id),
+                                                    tessel_core::quat_from_decal_normal(cam_nrm),
+                                                ) {
+                                                    let mut tx = node.transform;
+                                                    tx.rotation = rot;
+                                                    super::exec_history(
+                                                        ui.ctx(),
+                                                        history,
+                                                        scene,
+                                                        Command::SetNodeTransform {
+                                                            node_id: decal_id,
+                                                            transform: tx,
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                            ui.separator();
+                                            let mut ext = decal_snapshot.box_extents;
+                                            let mut ext_changed = false;
+                                            for (idx, lbl, rng) in [
+                                                (0usize, "W", 0.05..=50.0_f32),
+                                                (1usize, "H", 0.05..=50.0_f32),
+                                                (2usize, "D", 0.02..=25.0_f32),
+                                            ] {
+                                                ui.label(
+                                                    egui::RichText::new(lbl)
+                                                        .monospace()
+                                                        .size(10.0)
+                                                        .color(tokens::ON_SURFACE_VARIANT),
+                                                );
+                                                if ui
+                                                    .add(
+                                                        egui::DragValue::new(&mut ext[idx])
+                                                            .speed(0.02)
+                                                            .range(rng)
+                                                            .fixed_decimals(2),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    ext_changed = true;
+                                                }
+                                            }
+                                            if ext_changed {
+                                                let mut updated = decal_snapshot;
+                                                updated.box_extents = ext;
+                                                super::exec_history(
+                                                    ui.ctx(),
+                                                    history,
+                                                    scene,
+                                                    Command::UpdateDecalNode {
+                                                        node_id: decal_id,
+                                                        decal: updated,
+                                                    },
+                                                );
+                                            }
+                                        });
+                                    });
+                            }
+                        }
+                    }
                 }
 
                 let dock_stroke = if at_pan_bounds {
@@ -3375,6 +3886,24 @@ pub fn selected_node_world_bounds(
     }
     if let Some(bounds) = selected_node_geometry_bounds(scene, node_id, 0) {
         return Some(bounds);
+    }
+    if let Some(decal) = scene.decals.get(&node_id) {
+        let mat = tessel_core::decal_node_world_matrix(scene, node_id);
+        let ext = glam::Vec3::from_array(decal.box_extents).max(glam::Vec3::splat(0.01));
+        let (wmin, wmax) = transform_aabb(mat, -ext, ext);
+        if wmin.is_finite() && wmax.is_finite() {
+            return Some((wmin, wmax));
+        }
+    }
+    if scene.scene_lights.contains_key(&node_id) {
+        let center =
+            tessel_core::light_node_world_matrix(scene, node_id).transform_point3(glam::Vec3::ZERO);
+        if center.is_finite() {
+            return Some((
+                center - glam::Vec3::splat(0.24),
+                center + glam::Vec3::splat(0.24),
+            ));
+        }
     }
     let center = scene
         .node_world_matrix(node_id)
@@ -4109,7 +4638,7 @@ fn handle_scene_gadget_input(
                 }
                 *gadget_drag = None;
             }
-            SceneGadgetDrag::CameraGizmo { .. } => {}
+            SceneGadgetDrag::CameraGizmo { .. } | SceneGadgetDrag::DecalHandle { .. } => {}
         }
     }
 
@@ -4388,6 +4917,438 @@ fn draw_scene_gadgets(
     }
 }
 
+const DECAL_HANDLE_HIT_RADIUS_PX: f32 = 12.0;
+
+/// Handles direct viewport dragging of the selected `DecalNode`'s outward normal tip (`NormalTip`)
+/// and half-extent handles (`ExtentX`, `ExtentY`, `ExtentZ`) (`UX2` / `au-020`).
+#[allow(clippy::too_many_arguments)]
+fn handle_decal_gizmo_input(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    response: &egui::Response,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+    camera: &OrbitCamera,
+    gadget_drag: &mut Option<SceneGadgetDrag>,
+) -> bool {
+    let active_decal_drag = match *gadget_drag {
+        Some(SceneGadgetDrag::DecalHandle { node_id, .. }) => Some(node_id),
+        _ => None,
+    };
+    let Some(decal_id) = active_decal_drag.or(scene.selected_node) else {
+        return false;
+    };
+    if !scene.decals.contains_key(&decal_id)
+        || !tessel_core::is_decal_node_effectively_visible(scene, decal_id)
+    {
+        if matches!(gadget_drag, Some(SceneGadgetDrag::DecalHandle { .. })) {
+            let mut dummy_cam = *camera;
+            cancel_scene_gadget_drag(scene, &mut dummy_cam, gadget_drag);
+        }
+        return false;
+    }
+
+    let pointer_ray = |pos: egui::Pos2| -> (glam::Vec3, glam::Vec3) {
+        let uv = [
+            (pos.x - rect.min.x) / rect.width().max(1.0),
+            (pos.y - rect.min.y) / rect.height().max(1.0),
+        ];
+        let aspect = rect.width() / rect.height().max(1.0);
+        camera.screen_ray(uv, aspect)
+    };
+
+    let alt_down = ui.input(|i| i.modifiers.alt);
+
+    if gadget_drag.is_none() && !alt_down && response.drag_started_by(egui::PointerButton::Primary)
+    {
+        if let (Some(pos), Some(node), Some(decal)) = (
+            response.interact_pointer_pos(),
+            scene.nodes.get(&decal_id),
+            scene.decals.get(&decal_id),
+        ) {
+            let world_mat = tessel_core::decal_node_world_matrix(scene, decal_id);
+            let mut hit_handle: Option<(f32, DecalGizmoHandle)> = None;
+            for handle in DecalGizmoHandle::ALL {
+                let wp = handle.world_pos(world_mat, decal.box_extents);
+                if let Some(sp) = project_world_point(wp, camera, rect) {
+                    let dist = pos.distance(sp);
+                    if dist <= DECAL_HANDLE_HIT_RADIUS_PX
+                        && hit_handle.is_none_or(|(best_d, _)| dist < best_d)
+                    {
+                        hit_handle = Some((dist, handle));
+                    }
+                }
+            }
+            if let Some((_, handle)) = hit_handle {
+                let (orig, dir) = pointer_ray(pos);
+                let origin_w = world_mat.transform_point3(glam::Vec3::ZERO);
+                let start_axis_t = handle
+                    .local_axis()
+                    .and_then(|la| {
+                        let wa = world_mat.transform_vector3(la).normalize_or_zero();
+                        closest_point_on_axis(orig, dir, origin_w, wa).map(|(t, _)| t)
+                    })
+                    .unwrap_or(0.0);
+                *gadget_drag = Some(SceneGadgetDrag::DecalHandle {
+                    node_id: decal_id,
+                    handle,
+                    start_transform: node.transform,
+                    start_box_extents: decal.box_extents,
+                    start_axis_t,
+                });
+                return true;
+            }
+        }
+    }
+
+    if let Some(SceneGadgetDrag::DecalHandle {
+        node_id,
+        handle,
+        start_transform,
+        start_box_extents,
+        start_axis_t,
+    }) = *gadget_drag
+    {
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            let mut dummy_cam = *camera;
+            cancel_scene_gadget_drag(scene, &mut dummy_cam, gadget_drag);
+            return true;
+        }
+        if response.dragged_by(egui::PointerButton::Primary) {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let (orig, dir) = pointer_ray(pos);
+                let world_mat = tessel_core::decal_node_world_matrix(scene, node_id);
+                let origin_w = world_mat.transform_point3(glam::Vec3::ZERO);
+                match handle {
+                    DecalGizmoHandle::NormalTip => {
+                        let cam_fwd = (camera.target - camera.position()).normalize_or_zero();
+                        if let Some(world_rot) =
+                            compute_decal_normal_from_ray(origin_w, orig, dir, cam_fwd)
+                        {
+                            let parent_rot = scene
+                                .nodes
+                                .get(&node_id)
+                                .and_then(|n| n.parent)
+                                .map(|pid| node_world_rotation(scene, pid))
+                                .unwrap_or(glam::Quat::IDENTITY);
+                            let local_rot = (parent_rot.inverse() * world_rot).normalize();
+                            if local_rot.is_finite() {
+                                let mut next_tx = start_transform;
+                                next_tx.rotation = local_rot;
+                                scene.preview_node_transform(node_id, next_tx);
+                            }
+                        }
+                    }
+                    DecalGizmoHandle::ExtentX
+                    | DecalGizmoHandle::ExtentY
+                    | DecalGizmoHandle::ExtentZ => {
+                        if let Some(la) = handle.local_axis() {
+                            let wa = world_mat.transform_vector3(la).normalize_or_zero();
+                            if let Some((cur_t, _)) = closest_point_on_axis(orig, dir, origin_w, wa)
+                            {
+                                let next_ext = compute_decal_extent_drag(
+                                    start_box_extents,
+                                    handle,
+                                    cur_t - start_axis_t,
+                                );
+                                if let Some(decal) = scene.decals.get_mut(&node_id) {
+                                    decal.box_extents = next_ext;
+                                    scene.dirty_viewport = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        if response.drag_stopped_by(egui::PointerButton::Primary) {
+            match handle {
+                DecalGizmoHandle::NormalTip => {
+                    let final_tx = scene
+                        .nodes
+                        .get(&node_id)
+                        .map(|n| n.transform)
+                        .unwrap_or(start_transform);
+                    scene.preview_node_transform(node_id, start_transform);
+                    if final_tx != start_transform {
+                        super::exec_history(
+                            ui.ctx(),
+                            history,
+                            scene,
+                            Command::SetNodeTransform {
+                                node_id,
+                                transform: final_tx,
+                            },
+                        );
+                    }
+                }
+                DecalGizmoHandle::ExtentX
+                | DecalGizmoHandle::ExtentY
+                | DecalGizmoHandle::ExtentZ => {
+                    let final_decal = scene.decals.get(&node_id).cloned();
+                    if let Some(decal) = scene.decals.get_mut(&node_id) {
+                        decal.box_extents = start_box_extents;
+                        scene.dirty_viewport = true;
+                    }
+                    if let Some(updated) = final_decal {
+                        if updated.box_extents != start_box_extents {
+                            super::exec_history(
+                                ui.ctx(),
+                                history,
+                                scene,
+                                Command::UpdateDecalNode {
+                                    node_id,
+                                    decal: updated,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            *gadget_drag = None;
+            return true;
+        }
+        let mut dummy_cam = *camera;
+        cancel_scene_gadget_drag(scene, &mut dummy_cam, gadget_drag);
+        return true;
+    }
+
+    false
+}
+
+/// Draws clickable screen-space icon badges for visible `SceneLight` and `DecalNode` nodes (`UX2`).
+fn draw_scene_light_and_decal_badges(
+    ui: &egui::Ui,
+    viewport_rect: egui::Rect,
+    response: &egui::Response,
+    scene: &SceneState,
+    camera: &OrbitCamera,
+) {
+    if scene.scene_lights.is_empty() && scene.decals.is_empty() {
+        return;
+    }
+    let painter = ui.painter_at(viewport_rect);
+    let hover = response.hover_pos();
+
+    for (&light_id, light) in &scene.scene_lights {
+        if !tessel_core::is_light_node_effectively_visible(scene, light_id) {
+            continue;
+        }
+        let world_pos = tessel_core::light_node_world_matrix(scene, light_id)
+            .transform_point3(glam::Vec3::ZERO);
+        let Some(sp) = project_world_point(world_pos, camera, viewport_rect) else {
+            continue;
+        };
+        let is_selected = scene.selected_node == Some(light_id);
+        let is_hovered = hover.is_some_and(|h| h.distance(sp) <= VIEWPORT_BADGE_HIT_RADIUS_PX);
+        let r_u8 = (light.color[0].clamp(0.25, 1.0) * 255.0) as u8;
+        let g_u8 = (light.color[1].clamp(0.25, 1.0) * 255.0) as u8;
+        let b_u8 = (light.color[2].clamp(0.25, 1.0) * 255.0) as u8;
+        let alpha = if !light.enabled {
+            115
+        } else if is_selected || is_hovered {
+            255
+        } else {
+            215
+        };
+        let tint = egui::Color32::from_rgba_unmultiplied(r_u8, g_u8, b_u8, alpha);
+        let ring = if is_selected {
+            egui::Color32::from_rgb(255, 224, 102)
+        } else {
+            tint
+        };
+        let radius = if is_selected || is_hovered {
+            12.0
+        } else {
+            10.0
+        };
+        let fill = if is_selected {
+            egui::Color32::from_rgba_unmultiplied(46, 38, 22, 232)
+        } else {
+            egui::Color32::from_rgba_unmultiplied(22, 24, 30, 205)
+        };
+        painter.circle_filled(sp, radius, fill);
+        painter.circle_stroke(
+            sp,
+            radius,
+            Stroke::new(if is_selected { 2.0_f32 } else { 1.3_f32 }, ring),
+        );
+        let tag = match light.kind {
+            tessel_core::SceneLightKind::Point => "P",
+            tessel_core::SceneLightKind::Spot => "S",
+            tessel_core::SceneLightKind::Rim => "R",
+        };
+        painter.text(
+            sp,
+            egui::Align2::CENTER_CENTER,
+            tag,
+            egui::FontId::monospace(10.5),
+            tint,
+        );
+        if is_selected || is_hovered {
+            let name = scene
+                .nodes
+                .get(&light_id)
+                .map(|n| n.name.as_str())
+                .unwrap_or("Light");
+            painter.text(
+                sp + egui::vec2(0.0, radius + 5.0),
+                egui::Align2::CENTER_TOP,
+                format!("{} ({}) {:.1}", name, light.kind.label(), light.intensity),
+                egui::FontId::monospace(9.5),
+                ring,
+            );
+        }
+    }
+
+    for (&decal_id, decal) in &scene.decals {
+        if !tessel_core::is_decal_node_effectively_visible(scene, decal_id) {
+            continue;
+        }
+        let world_pos = tessel_core::decal_node_world_matrix(scene, decal_id)
+            .transform_point3(glam::Vec3::ZERO);
+        let Some(sp) = project_world_point(world_pos, camera, viewport_rect) else {
+            continue;
+        };
+        let is_selected = scene.selected_node == Some(decal_id);
+        let is_hovered = hover.is_some_and(|h| h.distance(sp) <= VIEWPORT_BADGE_HIT_RADIUS_PX);
+        let col = if is_selected {
+            egui::Color32::from_rgb(245, 184, 66)
+        } else if !decal.enabled {
+            egui::Color32::from_rgba_unmultiplied(128, 136, 150, 140)
+        } else {
+            egui::Color32::from_rgb(89, 217, 184)
+        };
+        let r = if is_selected || is_hovered { 9.5 } else { 8.0 };
+        let diamond = vec![
+            egui::pos2(sp.x, sp.y - r),
+            egui::pos2(sp.x + r, sp.y),
+            egui::pos2(sp.x, sp.y + r),
+            egui::pos2(sp.x - r, sp.y),
+        ];
+        painter.add(egui::Shape::convex_polygon(
+            diamond,
+            egui::Color32::from_rgba_unmultiplied(20, 26, 28, 215),
+            Stroke::new(if is_selected { 2.0_f32 } else { 1.3_f32 }, col),
+        ));
+        painter.text(
+            sp,
+            egui::Align2::CENTER_CENTER,
+            "D",
+            egui::FontId::monospace(9.5),
+            col,
+        );
+        if is_selected || is_hovered {
+            let name = scene
+                .nodes
+                .get(&decal_id)
+                .map(|n| n.name.as_str())
+                .unwrap_or("Decal");
+            painter.text(
+                sp + egui::vec2(0.0, r + 5.0),
+                egui::Align2::CENTER_TOP,
+                format!("{} ({})", name, decal.preset.label()),
+                egui::FontId::monospace(9.5),
+                col,
+            );
+        }
+    }
+}
+
+/// Draws interactive Normal & Extent (`W`/`H`/`D`) handles for the currently selected `DecalNode` (`UX2`).
+fn draw_selected_decal_handles(
+    ui: &egui::Ui,
+    viewport_rect: egui::Rect,
+    response: &egui::Response,
+    scene: &SceneState,
+    camera: &OrbitCamera,
+    active_drag: Option<SceneGadgetDrag>,
+) {
+    let Some(decal_id) = scene.selected_node else {
+        return;
+    };
+    let Some(decal) = scene.decals.get(&decal_id) else {
+        return;
+    };
+    if !tessel_core::is_decal_node_effectively_visible(scene, decal_id) {
+        return;
+    }
+    let world_mat = tessel_core::decal_node_world_matrix(scene, decal_id);
+    let painter = ui.painter_at(viewport_rect);
+    let hover = response.hover_pos();
+    let dragging_handle = match active_drag {
+        Some(SceneGadgetDrag::DecalHandle {
+            node_id, handle, ..
+        }) if node_id == decal_id => Some(handle),
+        _ => None,
+    };
+
+    for handle in DecalGizmoHandle::ALL {
+        let wp = handle.world_pos(world_mat, decal.box_extents);
+        let Some(sp) = project_world_point(wp, camera, viewport_rect) else {
+            continue;
+        };
+        let is_active = dragging_handle == Some(handle)
+            || hover.is_some_and(|h| h.distance(sp) <= DECAL_HANDLE_HIT_RADIUS_PX);
+        let (col, label) = match handle {
+            DecalGizmoHandle::NormalTip => (egui::Color32::from_rgb(102, 230, 255), "N"),
+            DecalGizmoHandle::ExtentX => (egui::Color32::from_rgb(245, 92, 92), "W"),
+            DecalGizmoHandle::ExtentY => (egui::Color32::from_rgb(92, 232, 128), "H"),
+            DecalGizmoHandle::ExtentZ => (egui::Color32::from_rgb(96, 196, 255), "D"),
+        };
+        let r = if is_active { 7.5 } else { 5.5 };
+        if handle == DecalGizmoHandle::NormalTip {
+            painter.circle_filled(
+                sp,
+                r,
+                egui::Color32::from_rgba_unmultiplied(16, 36, 44, 235),
+            );
+            painter.circle_stroke(
+                sp,
+                r,
+                Stroke::new(if is_active { 2.0_f32 } else { 1.4_f32 }, col),
+            );
+        } else {
+            let hrect = egui::Rect::from_center_size(sp, egui::vec2(r * 2.0, r * 2.0));
+            painter.rect_filled(
+                hrect,
+                CornerRadius::same(2),
+                egui::Color32::from_rgba_unmultiplied(20, 22, 28, 230),
+            );
+            painter.rect_stroke(
+                hrect,
+                CornerRadius::same(2),
+                Stroke::new(if is_active { 2.0_f32 } else { 1.4_f32 }, col),
+                egui::StrokeKind::Middle,
+            );
+        }
+        if is_active {
+            let readout = match handle {
+                DecalGizmoHandle::NormalTip => "NORMAL (drag)".to_string(),
+                DecalGizmoHandle::ExtentX => format!("W {:.2}m", decal.box_extents[0]),
+                DecalGizmoHandle::ExtentY => format!("H {:.2}m", decal.box_extents[1]),
+                DecalGizmoHandle::ExtentZ => format!("D {:.2}m", decal.box_extents[2]),
+            };
+            painter.text(
+                sp + egui::vec2(0.0, -(r + 6.0)),
+                egui::Align2::CENTER_BOTTOM,
+                readout,
+                egui::FontId::monospace(9.5),
+                col,
+            );
+        } else {
+            painter.text(
+                sp,
+                egui::Align2::CENTER_CENTER,
+                label,
+                egui::FontId::monospace(8.0),
+                col,
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4600,11 +5561,35 @@ mod tests {
     }
 
     #[test]
-    fn scene_gadget_interaction_coexists_with_free_view_and_locks_during_preview() {
-        assert!(is_scene_gadget_interaction_enabled(false, false));
-        assert!(is_scene_gadget_interaction_enabled(true, false));
-        assert!(!is_scene_gadget_interaction_enabled(false, true));
-        assert!(!is_scene_gadget_interaction_enabled(true, true));
+    fn scene_gadget_interaction_coexists_with_free_view_and_keeps_sun_in_preview() {
+        let both = ViewportGadgetVisibility {
+            camera: true,
+            sun: true,
+        };
+        let sun_only = ViewportGadgetVisibility {
+            camera: false,
+            sun: true,
+        };
+        let cam_only = ViewportGadgetVisibility {
+            camera: true,
+            sun: false,
+        };
+        let none = ViewportGadgetVisibility {
+            camera: false,
+            sun: false,
+        };
+
+        // Outside render_preview: both camera and sun are preserved.
+        assert_eq!(effective_gadget_visibility(both, false), both);
+        assert!(is_scene_gadget_interaction_enabled(false, false, both));
+        assert!(is_scene_gadget_interaction_enabled(true, false, both));
+
+        // Inside render_preview (UX2): camera hides, sun stays independently toggleable.
+        assert_eq!(effective_gadget_visibility(both, true), sun_only);
+        assert!(is_scene_gadget_interaction_enabled(false, true, both));
+        assert!(is_scene_gadget_interaction_enabled(true, true, sun_only));
+        assert!(!is_scene_gadget_interaction_enabled(false, true, cam_only));
+        assert!(!is_scene_gadget_interaction_enabled(true, true, none));
     }
 
     #[test]
@@ -5127,6 +6112,8 @@ mod tests {
             )),
             ..Default::default()
         };
+        let mut history = HistoryStack::new();
+        let cam = OrbitCamera::new();
         for rotate_hud_visible in [false, true] {
             for at_pan_bounds in [false, true] {
                 let mut sel_cam = at_pan_bounds.then_some(ShowcaseCameraHandle::Position);
@@ -5137,11 +6124,14 @@ mod tests {
                             ui,
                             rect,
                             &mut scene,
+                            &mut history,
+                            &cam,
                             &mut tool,
                             &mut free_view,
                             &mut pan_view,
                             &mut pan_axis_lock,
                             &mut walk_view,
+                            false,
                             rotate_hud_visible,
                             at_pan_bounds,
                             &mut sel_cam,
@@ -5368,5 +6358,116 @@ mod tests {
             ));
         });
         assert!(!free_view);
+    }
+
+    #[test]
+    fn ux2_scene_light_and_decal_raycast_picking_bounds_and_quick_edit_gizmo() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+
+        // 1. Add a Spot light at (2, 1, 0) and verify 3D raycast picking + bounds.
+        history
+            .execute(
+                &mut scene,
+                Command::AddLightNode {
+                    name: "KeySpot".into(),
+                    light: tessel_core::SceneLight::default_for_kind(
+                        tessel_core::SceneLightKind::Spot,
+                    ),
+                    transform: Transform {
+                        translation: glam::Vec3::new(2.0, 1.0, 0.0),
+                        ..Transform::default()
+                    },
+                    parent: None,
+                },
+            )
+            .unwrap();
+        let light_id = scene.selected_node.unwrap();
+
+        let hit_light = pick_scene_node(&scene, glam::Vec3::new(2.0, 1.0, 5.0), glam::Vec3::NEG_Z);
+        assert_eq!(hit_light, Some((light_id, None)));
+        let (lmin, lmax) = selected_node_world_bounds(&scene, light_id).unwrap();
+        assert!((lmin - glam::Vec3::new(1.76, 0.76, -0.24)).length() < 1e-4);
+        assert!((lmax - glam::Vec3::new(2.24, 1.24, 0.24)).length() < 1e-4);
+
+        // Hidden light must not be picked.
+        scene.nodes.get_mut(&light_id).unwrap().visible = false;
+        assert_eq!(
+            pick_scene_node(&scene, glam::Vec3::new(2.0, 1.0, 5.0), glam::Vec3::NEG_Z),
+            None
+        );
+        scene.nodes.get_mut(&light_id).unwrap().visible = true;
+
+        // 2. Add a DecalNode at (-2, 1, 0) and verify 3D OBB raycast picking + bounds.
+        history
+            .execute(
+                &mut scene,
+                Command::AddDecalNode {
+                    name: "WallCrack".into(),
+                    decal: tessel_core::DecalNode {
+                        box_extents: [0.6, 0.4, 0.2],
+                        ..tessel_core::DecalNode::default()
+                    },
+                    transform: Transform {
+                        translation: glam::Vec3::new(-2.0, 1.0, 0.0),
+                        ..Transform::default()
+                    },
+                    parent: None,
+                },
+            )
+            .unwrap();
+        let decal_id = scene.selected_node.unwrap();
+
+        let hit_decal = pick_scene_node(&scene, glam::Vec3::new(-2.0, 1.0, 4.0), glam::Vec3::NEG_Z);
+        assert_eq!(hit_decal, Some((decal_id, None)));
+        let (dmin, dmax) = selected_node_world_bounds(&scene, decal_id).unwrap();
+        assert!((dmin - glam::Vec3::new(-2.6, 0.6, -0.2)).length() < 1e-4);
+        assert!((dmax - glam::Vec3::new(-1.4, 1.4, 0.2)).length() < 1e-4);
+
+        // 3. Decal quick-edit extent drag math & clamping.
+        let ext_x = compute_decal_extent_drag([0.6, 0.4, 0.2], DecalGizmoHandle::ExtentX, 0.35);
+        assert!((ext_x[0] - 0.95).abs() < 1e-5 && (ext_x[1] - 0.4).abs() < 1e-5);
+        let ext_y = compute_decal_extent_drag([0.6, 0.4, 0.2], DecalGizmoHandle::ExtentY, -10.0);
+        assert!((ext_y[1] - 0.05).abs() < 1e-5);
+        let ext_z = compute_decal_extent_drag([0.6, 0.4, 0.2], DecalGizmoHandle::ExtentZ, 0.5);
+        assert!((ext_z[2] - 0.7).abs() < 1e-5);
+
+        // 4. Decal normal aim ray computes valid quaternion aligned to dragged direction.
+        let q = compute_decal_normal_from_ray(
+            glam::Vec3::ZERO,
+            glam::Vec3::new(0.0, 2.0, 5.0),
+            glam::Vec3::NEG_Z,
+            glam::Vec3::NEG_Z,
+        )
+        .expect("normal ray hit");
+        let outward = (q * glam::Vec3::Z).normalize();
+        assert!(
+            (outward - glam::Vec3::Y).length() < 1e-4,
+            "outward +Z normal should align with +Y, got {outward:?}"
+        );
+
+        // 5. Cancelling a DecalHandle drag restores both Transform and box_extents cleanly.
+        let orig_tx = scene.nodes.get(&decal_id).unwrap().transform;
+        let orig_ext = scene.decals.get(&decal_id).unwrap().box_extents;
+        scene.preview_node_transform(
+            decal_id,
+            Transform {
+                rotation: q,
+                ..orig_tx
+            },
+        );
+        scene.decals.get_mut(&decal_id).unwrap().box_extents = [2.0, 2.0, 1.0];
+        let mut drag = Some(SceneGadgetDrag::DecalHandle {
+            node_id: decal_id,
+            handle: DecalGizmoHandle::ExtentX,
+            start_transform: orig_tx,
+            start_box_extents: orig_ext,
+            start_axis_t: 0.6,
+        });
+        let mut sc = OrbitCamera::new();
+        cancel_scene_gadget_drag(&mut scene, &mut sc, &mut drag);
+        assert!(drag.is_none());
+        assert_eq!(scene.nodes.get(&decal_id).unwrap().transform, orig_tx);
+        assert_eq!(scene.decals.get(&decal_id).unwrap().box_extents, orig_ext);
     }
 }

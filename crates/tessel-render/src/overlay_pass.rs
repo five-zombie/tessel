@@ -284,126 +284,16 @@ impl OverlayPass {
                         continue;
                     }
                     let world_mat = tessel_core::light_node_world_matrix(scene, light_id);
-                    let pos = world_mat.transform_point3(Vec3::ZERO);
-                    if !pos.is_finite() {
-                        continue;
-                    }
                     let is_selected = scene.selected_node == Some(light_id);
-                    let alpha = if !light.enabled {
-                        0.35
-                    } else if is_selected {
-                        1.0
-                    } else {
-                        0.85
-                    };
-                    let col = if is_selected {
-                        [
-                            (light.color[0] * 0.65 + 0.35).clamp(0.0, 1.0),
-                            (light.color[1] * 0.65 + 0.35).clamp(0.0, 1.0),
-                            (light.color[2] * 0.65 + 0.35).clamp(0.0, 1.0),
-                            alpha,
-                        ]
-                    } else {
-                        [
-                            light.color[0].clamp(0.15, 1.0),
-                            light.color[1].clamp(0.15, 1.0),
-                            light.color[2].clamp(0.15, 1.0),
-                            alpha,
-                        ]
-                    };
-                    let r = if is_selected { 0.18 } else { 0.12 };
-                    let pts = [
-                        pos + Vec3::X * r,
-                        pos - Vec3::X * r,
-                        pos + Vec3::Y * r,
-                        pos - Vec3::Y * r,
-                        pos + Vec3::Z * r,
-                        pos - Vec3::Z * r,
-                    ];
-                    for &tip in &[pts[2], pts[3]] {
-                        for &ring in &[pts[0], pts[1], pts[4], pts[5]] {
-                            push_line(&mut lines, tip, ring, col);
-                        }
-                    }
-                    push_line(&mut lines, pts[0], pts[4], col);
-                    push_line(&mut lines, pts[4], pts[1], col);
-                    push_line(&mut lines, pts[1], pts[5], col);
-                    push_line(&mut lines, pts[5], pts[0], col);
-
-                    if matches!(
-                        light.kind,
-                        tessel_core::SceneLightKind::Spot | tessel_core::SceneLightKind::Rim
-                    ) {
-                        let dir = tessel_core::light_direction_from_world_matrix(world_mat);
-                        let arrow_len = if is_selected { 0.75 } else { 0.50 };
-                        push_line(&mut lines, pos, pos + dir * arrow_len, col);
-                        if light.kind == tessel_core::SceneLightKind::Spot {
-                            let ref_up = if dir.y.abs() > 0.95 { Vec3::X } else { Vec3::Y };
-                            let right = ref_up.cross(dir).normalize_or_zero();
-                            let up = dir.cross(right).normalize_or_zero();
-                            let cone_len = arrow_len * 0.85;
-                            let cone_rad =
-                                cone_len * light.outer_cone_deg.clamp(1.0, 75.0).to_radians().tan();
-                            let center = pos + dir * cone_len;
-                            let ring_pts = [
-                                center + right * cone_rad,
-                                center + up * cone_rad,
-                                center - right * cone_rad,
-                                center - up * cone_rad,
-                            ];
-                            for i in 0..4 {
-                                push_line(&mut lines, pos, ring_pts[i], col);
-                                push_line(&mut lines, ring_pts[i], ring_pts[(i + 1) % 4], col);
-                            }
-                        }
-                    }
+                    push_scene_light_gizmo(&mut lines, world_mat, light, is_selected);
                 }
                 for (&decal_id, decal) in &scene.decals {
                     if !tessel_core::is_decal_node_effectively_visible(scene, decal_id) {
                         continue;
                     }
                     let world_mat = tessel_core::decal_node_world_matrix(scene, decal_id);
-                    let ext = Vec3::from_array(decal.box_extents).max(Vec3::splat(0.01));
                     let is_selected = scene.selected_node == Some(decal_id);
-                    let col = if is_selected {
-                        [0.95, 0.72, 0.25, 0.95]
-                    } else if !decal.enabled {
-                        [0.45, 0.50, 0.58, 0.30]
-                    } else {
-                        [0.35, 0.85, 0.72, 0.55]
-                    };
-                    let corners = [
-                        world_mat.transform_point3(Vec3::new(-ext.x, -ext.y, -ext.z)),
-                        world_mat.transform_point3(Vec3::new(ext.x, -ext.y, -ext.z)),
-                        world_mat.transform_point3(Vec3::new(ext.x, ext.y, -ext.z)),
-                        world_mat.transform_point3(Vec3::new(-ext.x, ext.y, -ext.z)),
-                        world_mat.transform_point3(Vec3::new(-ext.x, -ext.y, ext.z)),
-                        world_mat.transform_point3(Vec3::new(ext.x, -ext.y, ext.z)),
-                        world_mat.transform_point3(Vec3::new(ext.x, ext.y, ext.z)),
-                        world_mat.transform_point3(Vec3::new(-ext.x, ext.y, ext.z)),
-                    ];
-                    if corners.iter().all(|c| c.is_finite()) {
-                        const EDGES: [(usize, usize); 12] = [
-                            (0, 1),
-                            (1, 2),
-                            (2, 3),
-                            (3, 0),
-                            (4, 5),
-                            (5, 6),
-                            (6, 7),
-                            (7, 4),
-                            (0, 4),
-                            (1, 5),
-                            (2, 6),
-                            (3, 7),
-                        ];
-                        for (a, b) in EDGES {
-                            push_line(&mut lines, corners[a], corners[b], col);
-                        }
-                        let front_center = world_mat.transform_point3(Vec3::new(0.0, 0.0, ext.z));
-                        let back_center = world_mat.transform_point3(Vec3::new(0.0, 0.0, -ext.z));
-                        push_line(&mut lines, front_center, back_center, col);
-                    }
+                    push_decal_gizmo(&mut lines, world_mat, decal, is_selected);
                 }
                 if let Some(ghost) = placement_ghost {
                     let p = Vec3::from_array(ghost.position);
@@ -1016,6 +906,256 @@ fn append_lowpoly_wireframe_lines(
     }
 }
 
+fn push_circle_ring(
+    lines: &mut Vec<OverlayVertex>,
+    center: Vec3,
+    axis_u: Vec3,
+    axis_v: Vec3,
+    radius: f32,
+    segments: usize,
+    color: [f32; 4],
+) {
+    if !center.is_finite() || !radius.is_finite() || radius <= 1e-4 || segments < 3 {
+        return;
+    }
+    let step = std::f32::consts::TAU / segments as f32;
+    let mut prev = center + axis_u * radius;
+    for i in 1..=segments {
+        let angle = step * i as f32;
+        let next = center + (axis_u * angle.cos() + axis_v * angle.sin()) * radius;
+        push_line(lines, prev, next, color);
+        prev = next;
+    }
+}
+
+fn push_scene_light_gizmo(
+    lines: &mut Vec<OverlayVertex>,
+    world_mat: glam::Mat4,
+    light: &tessel_core::SceneLight,
+    is_selected: bool,
+) {
+    let pos = world_mat.transform_point3(Vec3::ZERO);
+    if !pos.is_finite() {
+        return;
+    }
+    let alpha = if !light.enabled {
+        0.35
+    } else if is_selected {
+        1.0
+    } else {
+        0.85
+    };
+    let col = if is_selected {
+        [
+            (light.color[0] * 0.65 + 0.35).clamp(0.0, 1.0),
+            (light.color[1] * 0.65 + 0.35).clamp(0.0, 1.0),
+            (light.color[2] * 0.65 + 0.35).clamp(0.0, 1.0),
+            alpha,
+        ]
+    } else {
+        [
+            light.color[0].clamp(0.15, 1.0),
+            light.color[1].clamp(0.15, 1.0),
+            light.color[2].clamp(0.15, 1.0),
+            alpha,
+        ]
+    };
+
+    let r = if is_selected { 0.18 } else { 0.12 };
+    let pts = [
+        pos + Vec3::X * r,
+        pos - Vec3::X * r,
+        pos + Vec3::Y * r,
+        pos - Vec3::Y * r,
+        pos + Vec3::Z * r,
+        pos - Vec3::Z * r,
+    ];
+    for &tip in &[pts[2], pts[3]] {
+        for &ring in &[pts[0], pts[1], pts[4], pts[5]] {
+            push_line(lines, tip, ring, col);
+        }
+    }
+    push_line(lines, pts[0], pts[4], col);
+    push_line(lines, pts[4], pts[1], col);
+    push_line(lines, pts[1], pts[5], col);
+    push_line(lines, pts[5], pts[0], col);
+
+    match light.kind {
+        tessel_core::SceneLightKind::Point => {
+            let ray_in = r * 1.25;
+            let ray_out = r * 2.05;
+            for axis in [
+                Vec3::X,
+                Vec3::NEG_X,
+                Vec3::Y,
+                Vec3::NEG_Y,
+                Vec3::Z,
+                Vec3::NEG_Z,
+            ] {
+                push_line(lines, pos + axis * ray_in, pos + axis * ray_out, col);
+            }
+            if is_selected {
+                let preview_r = light.range.clamp(0.35, 8.0);
+                let ring_col = [col[0], col[1], col[2], (alpha * 0.40).clamp(0.15, 0.55)];
+                push_circle_ring(lines, pos, Vec3::X, Vec3::Z, preview_r, 16, ring_col);
+            }
+        }
+        tessel_core::SceneLightKind::Spot => {
+            let dir = tessel_core::light_direction_from_world_matrix(world_mat);
+            let ref_up = if dir.y.abs() > 0.95 { Vec3::X } else { Vec3::Y };
+            let right = ref_up.cross(dir).normalize_or_zero();
+            let up = dir.cross(right).normalize_or_zero();
+            let arrow_len = if is_selected { 0.85 } else { 0.55 };
+            let tip = pos + dir * arrow_len;
+            push_line(lines, pos, tip, col);
+            let head = arrow_len * 0.16;
+            push_line(lines, tip, tip - dir * head + right * (head * 0.55), col);
+            push_line(lines, tip, tip - dir * head - right * (head * 0.55), col);
+
+            let cone_len = arrow_len * 0.85;
+            let outer_rad = cone_len * light.outer_cone_deg.clamp(1.0, 75.0).to_radians().tan();
+            let center = pos + dir * cone_len;
+            for radial in [right, up, -right, -up] {
+                push_line(lines, pos, center + radial * outer_rad, col);
+            }
+            push_circle_ring(lines, center, right, up, outer_rad, 12, col);
+            if is_selected && light.inner_cone_deg > 0.5 {
+                let inner_rad = cone_len
+                    * light
+                        .inner_cone_deg
+                        .min(light.outer_cone_deg)
+                        .clamp(0.5, 74.0)
+                        .to_radians()
+                        .tan();
+                let inner_col = [col[0], col[1], col[2], (alpha * 0.60).clamp(0.20, 0.75)];
+                push_circle_ring(lines, center, right, up, inner_rad, 12, inner_col);
+            }
+        }
+        tessel_core::SceneLightKind::Rim => {
+            let dir = tessel_core::light_direction_from_world_matrix(world_mat);
+            let ref_up = if dir.y.abs() > 0.95 { Vec3::X } else { Vec3::Y };
+            let right = ref_up.cross(dir).normalize_or_zero();
+            let up = dir.cross(right).normalize_or_zero();
+            let arrow_len = if is_selected { 0.80 } else { 0.52 };
+            let tip = pos + dir * arrow_len;
+            push_line(lines, pos, tip, col);
+            let head = arrow_len * 0.16;
+            push_line(lines, tip, tip - dir * head + right * (head * 0.55), col);
+            push_line(lines, tip, tip - dir * head - right * (head * 0.55), col);
+
+            // Twin grazing-rim crescent arcs flanking the emitter plane.
+            let arc_r = if is_selected { 0.34 } else { 0.24 };
+            let back = pos - dir * (r * 0.5);
+            for sign in [-1.0_f32, 1.0_f32] {
+                let a0 = back + right * (sign * arc_r) + up * (arc_r * 0.65);
+                let a1 = back + right * (sign * arc_r * 1.18);
+                let a2 = back + right * (sign * arc_r) - up * (arc_r * 0.65);
+                push_line(lines, a0, a1, col);
+                push_line(lines, a1, a2, col);
+                push_line(lines, a1, a1 + dir * (arrow_len * 0.45), col);
+            }
+        }
+    }
+}
+
+fn push_decal_gizmo(
+    lines: &mut Vec<OverlayVertex>,
+    world_mat: glam::Mat4,
+    decal: &tessel_core::DecalNode,
+    is_selected: bool,
+) {
+    let ext = Vec3::from_array(decal.box_extents).max(Vec3::splat(0.01));
+    let col = if is_selected {
+        [0.95, 0.72, 0.25, 0.95]
+    } else if !decal.enabled {
+        [0.45, 0.50, 0.58, 0.30]
+    } else {
+        [0.35, 0.85, 0.72, 0.55]
+    };
+    let corners = [
+        world_mat.transform_point3(Vec3::new(-ext.x, -ext.y, -ext.z)),
+        world_mat.transform_point3(Vec3::new(ext.x, -ext.y, -ext.z)),
+        world_mat.transform_point3(Vec3::new(ext.x, ext.y, -ext.z)),
+        world_mat.transform_point3(Vec3::new(-ext.x, ext.y, -ext.z)),
+        world_mat.transform_point3(Vec3::new(-ext.x, -ext.y, ext.z)),
+        world_mat.transform_point3(Vec3::new(ext.x, -ext.y, ext.z)),
+        world_mat.transform_point3(Vec3::new(ext.x, ext.y, ext.z)),
+        world_mat.transform_point3(Vec3::new(-ext.x, ext.y, ext.z)),
+    ];
+    if !corners.iter().all(|c| c.is_finite()) {
+        return;
+    }
+    const EDGES: [(usize, usize); 12] = [
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 0),
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 4),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+    ];
+    for (a, b) in EDGES {
+        push_line(lines, corners[a], corners[b], col);
+    }
+
+    // Projection depth axis (-Z into surface) & outward normal arrow (+Z).
+    let front_center = world_mat.transform_point3(Vec3::new(0.0, 0.0, ext.z));
+    let back_center = world_mat.transform_point3(Vec3::new(0.0, 0.0, -ext.z));
+    push_line(lines, front_center, back_center, col);
+
+    let normal_stem = if is_selected { 0.35 } else { 0.22 };
+    let normal_tip = world_mat.transform_point3(Vec3::new(0.0, 0.0, ext.z + normal_stem));
+    let normal_col = if is_selected {
+        [0.40, 0.90, 1.0, 1.0]
+    } else {
+        col
+    };
+    push_line(lines, front_center, normal_tip, normal_col);
+    let head = normal_stem * 0.30;
+    let wing_a =
+        world_mat.transform_point3(Vec3::new(head * 0.55, 0.0, ext.z + normal_stem - head));
+    let wing_b =
+        world_mat.transform_point3(Vec3::new(-head * 0.55, 0.0, ext.z + normal_stem - head));
+    push_line(lines, normal_tip, wing_a, normal_col);
+    push_line(lines, normal_tip, wing_b, normal_col);
+
+    if is_selected {
+        let tick = 0.07;
+        // +X Width handle crosshair (red)
+        let hx = world_mat.transform_point3(Vec3::new(ext.x, 0.0, 0.0));
+        let hx_u = world_mat.transform_vector3(Vec3::Y).normalize_or_zero() * tick;
+        let hx_v = world_mat.transform_vector3(Vec3::Z).normalize_or_zero() * tick;
+        push_line(lines, hx - hx_u, hx + hx_u, [0.95, 0.30, 0.30, 1.0]);
+        push_line(lines, hx - hx_v, hx + hx_v, [0.95, 0.30, 0.30, 1.0]);
+        // +Y Height handle crosshair (green)
+        let hy = world_mat.transform_point3(Vec3::new(0.0, ext.y, 0.0));
+        let hy_u = world_mat.transform_vector3(Vec3::X).normalize_or_zero() * tick;
+        let hy_v = world_mat.transform_vector3(Vec3::Z).normalize_or_zero() * tick;
+        push_line(lines, hy - hy_u, hy + hy_u, [0.30, 0.92, 0.42, 1.0]);
+        push_line(lines, hy - hy_v, hy + hy_v, [0.30, 0.92, 0.42, 1.0]);
+        // -Z Depth handle crosshair (cyan)
+        let hz_u = world_mat.transform_vector3(Vec3::X).normalize_or_zero() * tick;
+        let hz_v = world_mat.transform_vector3(Vec3::Y).normalize_or_zero() * tick;
+        push_line(
+            lines,
+            back_center - hz_u,
+            back_center + hz_u,
+            [0.32, 0.78, 1.0, 1.0],
+        );
+        push_line(
+            lines,
+            back_center - hz_v,
+            back_center + hz_v,
+            [0.32, 0.78, 1.0, 1.0],
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1166,5 +1306,49 @@ mod tests {
         assert_eq!(lines.len(), 66);
         let highlight = [1.0, 0.92, 0.40, 1.0];
         assert!(lines.iter().any(|v| v.color == highlight));
+    }
+
+    #[test]
+    fn ux2_push_scene_light_gizmo_emits_distinct_point_spot_and_rim_wireframes() {
+        let mat = glam::Mat4::from_translation(Vec3::new(1.0, 2.0, 0.0));
+
+        let mut point_unsel = Vec::new();
+        let point = tessel_core::SceneLight::default_for_kind(tessel_core::SceneLightKind::Point);
+        push_scene_light_gizmo(&mut point_unsel, mat, &point, false);
+        // Octahedron (12 segs) + 6 star rays = 18 segs = 36 verts
+        assert_eq!(point_unsel.len(), 36);
+
+        let mut point_sel = Vec::new();
+        push_scene_light_gizmo(&mut point_sel, mat, &point, true);
+        // Selected point adds a 16-segment range ring (+32 verts)
+        assert_eq!(point_sel.len(), 68);
+
+        let mut spot_sel = Vec::new();
+        let spot = tessel_core::SceneLight::default_for_kind(tessel_core::SceneLightKind::Spot);
+        push_scene_light_gizmo(&mut spot_sel, mat, &spot, true);
+        // Octahedron (12) + arrow (1) + arrowhead (2) + 4 cone ribs + 12 outer ring + 12 inner ring = 43 segs = 86 verts
+        assert_eq!(spot_sel.len(), 86);
+
+        let mut rim_unsel = Vec::new();
+        let rim = tessel_core::SceneLight::default_for_kind(tessel_core::SceneLightKind::Rim);
+        push_scene_light_gizmo(&mut rim_unsel, mat, &rim, false);
+        // Octahedron (12) + arrow (1) + arrowhead (2) + 6 grazing arc segments = 21 segs = 42 verts
+        assert_eq!(rim_unsel.len(), 42);
+    }
+
+    #[test]
+    fn ux2_push_decal_gizmo_emits_projection_box_normal_arrow_and_selected_handles() {
+        let mat = glam::Mat4::from_translation(Vec3::new(0.0, 1.0, 0.0));
+        let decal = tessel_core::DecalNode::default();
+
+        let mut unsel = Vec::new();
+        push_decal_gizmo(&mut unsel, mat, &decal, false);
+        // 12 box edges + 1 projection ray + 1 outward normal stem + 2 normal arrowhead fins = 16 segs = 32 verts
+        assert_eq!(unsel.len(), 32);
+
+        let mut sel = Vec::new();
+        push_decal_gizmo(&mut sel, mat, &decal, true);
+        // Selected adds 3 color-coded extent handle crosshairs (+6 segs = +12 verts)
+        assert_eq!(sel.len(), 44);
     }
 }
