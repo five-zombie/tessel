@@ -25,6 +25,10 @@ const SECTIONS: &[ShortcutSection] = &[
                 action: "Pan 3D camera target (LMB directly in Pan View mode)",
             },
             ShortcutEntry {
+                keys: "H / V (Pan View Mode)",
+                action: "Toggle Horizontal XZ / Vertical Y pan axis lock",
+            },
+            ShortcutEntry {
                 keys: "WASD / Arrows (Walk Mode)",
                 action: "Walk 3D camera horizontally (Shift to sprint, Drag to look, Esc to exit)",
             },
@@ -55,7 +59,11 @@ const SECTIONS: &[ShortcutSection] = &[
             },
             ShortcutEntry {
                 keys: "Space (Spawn Character Helper)",
-                action: "Jump with gravity & collision (1.75m human capsule, step <= 0.35m)",
+                action: "Jump with gravity & collision (presets or custom height & step-up)",
+            },
+            ShortcutEntry {
+                keys: "C (Spawn Character Helper)",
+                action: "Toggle First-Person Eye-Cam vs Third-Person orbit view",
             },
             ShortcutEntry {
                 keys: "Shift",
@@ -70,6 +78,15 @@ const SECTIONS: &[ShortcutSection] = &[
     ShortcutSection {
         title: "3D Gizmos, Gadgets & Authoring",
         entries: &[
+            ShortcutEntry {
+                keys: "W / E / R",
+                action: "Switch 3D Transform Gizmo: Move (axes + XY/XZ/YZ planes) / Rotate / Scale",
+            },
+            ShortcutEntry {
+                keys: "Click Camera Gizmo / Target",
+                action:
+                    "Select Showcase Camera to show Move Gizmo for rig position or look-at target",
+            },
             ShortcutEntry {
                 keys: "Drag Sun Gizmo",
                 action: "Adjust directional sunlight azimuth & elevation (screen-view POV)",
@@ -112,7 +129,8 @@ const SECTIONS: &[ShortcutSection] = &[
             },
             ShortcutEntry {
                 keys: "Esc",
-                action: "Cancel active gizmo / gadget drag or close topmost modal",
+                action:
+                    "Cancel active drag, deselect camera gizmo, exit Pan/Orbit/Walk, or close modal",
             },
         ],
     },

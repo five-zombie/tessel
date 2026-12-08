@@ -112,7 +112,7 @@ pub fn show_studio_left_toolbar(
                     ui,
                     "Move",
                     *show_transform_gizmo && *gizmo_mode == TransformGizmoMode::Move,
-                    "Translate selected module (G)",
+                    "Translate selected module (W)",
                 ) {
                     *interaction_tool = ViewportInteractionTool::Select;
                     *show_transform_gizmo = true;
@@ -123,7 +123,7 @@ pub fn show_studio_left_toolbar(
                     ui,
                     "Rotate",
                     *show_transform_gizmo && *gizmo_mode == TransformGizmoMode::Rotate,
-                    "Rotate selected module (R)",
+                    "Rotate selected module (E)",
                 ) {
                     *interaction_tool = ViewportInteractionTool::Select;
                     *show_transform_gizmo = true;
@@ -134,7 +134,7 @@ pub fn show_studio_left_toolbar(
                     ui,
                     "Scale",
                     *show_transform_gizmo && *gizmo_mode == TransformGizmoMode::Scale,
-                    "Scale selected module (S)",
+                    "Scale selected module (R)",
                 ) {
                     *interaction_tool = ViewportInteractionTool::Select;
                     *show_transform_gizmo = true;

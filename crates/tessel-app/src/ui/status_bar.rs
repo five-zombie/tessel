@@ -1,6 +1,6 @@
 use egui::{Frame, Margin, RichText, Stroke};
 use tessel_core::{AppMode, HistoryStack, SceneState, ViewRendererHelper};
-use tessel_render::{OrbitCamera, PixelCamera2D};
+use tessel_render::{OrbitCamera, PanAxisLock, PixelCamera2D};
 
 use super::theme::tokens;
 
@@ -34,22 +34,22 @@ pub fn status_bar_hints(
             if walk_view {
                 "WASD / Arrows: Walk  |  Shift: Sprint  |  Drag: Look  |  Esc: Exit"
             } else if free_view && pan_view {
-                "LMB: Pan  |  RMB: Orbit  |  Space: Play/Pause  |  F: Focus  |  ?: Shortcuts"
+                "LMB: Pan  |  H/V: Axis Lock  |  RMB: Orbit  |  Space: Play/Pause  |  Esc: Select"
             } else if free_view {
-                "LMB: Orbit  |  MMB / Shift+RMB: Pan  |  Space: Play/Pause  |  F: Focus  |  ?: Shortcuts"
+                "LMB/RMB: Orbit  |  MMB / Shift+RMB: Pan  |  Space: Play/Pause  |  Esc: Select"
             } else {
-                "LMB: Pick Bone/Gizmo  |  MMB / Shift+RMB: Pan  |  Space: Play/Pause  |  F: Focus  |  ?: Shortcuts"
+                "LMB: Pick Bone/Gizmo  |  RMB: Orbit  |  W/E/R: Transform  |  Space: Play/Pause  |  ?: Shortcuts"
             }
         }
         AppMode::Voxel | AppMode::LowPoly => {
             if walk_view {
                 "WASD / Arrows: Walk  |  Shift: Sprint  |  Drag: Look  |  Esc: Exit"
             } else if free_view && pan_view {
-                "LMB: Pan  |  RMB: Orbit  |  Scroll: Zoom  |  F: Focus  |  ?: Shortcuts"
+                "LMB: Pan  |  H/V: Axis Lock  |  RMB: Orbit  |  Scroll: Zoom  |  Esc: Select"
             } else if free_view {
-                "LMB: Orbit  |  MMB / Shift+RMB: Pan  |  Scroll: Zoom  |  F: Focus  |  ?: Shortcuts"
+                "LMB/RMB: Orbit  |  MMB / Shift+RMB: Pan  |  W/E/R: Transform  |  Esc: Select"
             } else {
-                "LMB: Select/Gizmo  |  MMB / Shift+RMB: Pan  |  F: Focus  |  ?: Shortcuts"
+                "LMB: Select/Gizmo  |  RMB: Orbit  |  MMB/Shift+RMB: Pan  |  W/E/R: Move/Rot/Scale  |  ?: Shortcuts"
             }
         }
     }
@@ -64,6 +64,7 @@ pub fn show_status_bar(
     camera_2d: &PixelCamera2D,
     free_view: bool,
     pan_view: bool,
+    pan_axis_lock: PanAxisLock,
     walk_view: bool,
     unsaved: bool,
 ) {
@@ -93,11 +94,16 @@ pub fn show_status_bar(
                     ui.separator();
                 } else if scene.active_mode != AppMode::Pixel {
                     let (badge, color) = if walk_view {
-                        ("WALK", tokens::PRIMARY)
+                        ("WALK (Esc)", tokens::PRIMARY)
                     } else if free_view && pan_view {
-                        ("PAN VIEW", tokens::PRIMARY)
+                        let lbl = match pan_axis_lock {
+                            PanAxisLock::Free => "PAN · FREE",
+                            PanAxisLock::Horizontal => "PAN · XZ [H]",
+                            PanAxisLock::Vertical => "PAN · Y [V]",
+                        };
+                        (lbl, tokens::PRIMARY)
                     } else if free_view {
-                        ("HANDFREE", tokens::ON_SURFACE_VARIANT)
+                        ("ORBIT (Esc)", tokens::ON_SURFACE_VARIANT)
                     } else {
                         ("SELECT", tokens::PRIMARY)
                     };
@@ -111,7 +117,7 @@ pub fn show_status_bar(
                             "WASD / Arrows: Fly  |  Q / E: Down / Up  |  Shift: Sprint  |  Drag: Look  |  Esc: Exit View Renderer"
                         }
                         ViewRendererHelper::SpawnCharacterHelper => {
-                            "WASD / Arrows: Walk  |  Space: Jump  |  Shift: Sprint  |  Drag: Look  |  Esc: Exit View Renderer"
+                            "WASD / Arrows: Walk  |  Space: Jump  |  C: 1st/3rd Eye-Cam  |  Shift: Sprint  |  Esc: Exit"
                         }
                     }
                 } else {
@@ -250,7 +256,16 @@ mod tests {
         };
         let out = ctx.run(raw_input, |ctx| {
             show_status_bar(
-                ctx, &scene, &history, &cam3d, &cam2d, false, false, false, true,
+                ctx,
+                &scene,
+                &history,
+                &cam3d,
+                &cam2d,
+                false,
+                false,
+                PanAxisLock::Free,
+                false,
+                true,
             );
         });
         assert!(!out.shapes.is_empty());

@@ -5,7 +5,7 @@ use glam::Vec3;
 use tessel_core::{AppMode, NodeId, SceneState, VoxelCoord};
 use wgpu::util::DeviceExt;
 
-use crate::camera::{GizmoAxis, TransformGizmoMode};
+use crate::camera::{GizmoAxis, TransformGizmoMode, GIZMO_PLANE_MAX, GIZMO_PLANE_MIN};
 use crate::shaders;
 use crate::vertex::CameraUniform;
 
@@ -166,6 +166,7 @@ impl OverlayPass {
         active_gizmo_axis: Option<GizmoAxis>,
         gizmo_mode: TransformGizmoMode,
         show_gizmo: bool,
+        gizmo_origin_override: Option<[f32; 3]>,
         placement_ghost: Option<PlacementGhost>,
         walkthrough_capsule: Option<WalkthroughCapsuleOverlay>,
     ) {
@@ -426,7 +427,12 @@ impl OverlayPass {
                     );
                 }
                 if show_gizmo {
-                    if let Some(selected_id) = scene.selected_node {
+                    if let Some(override_origin) = gizmo_origin_override {
+                        let world_origin = Vec3::from_array(override_origin);
+                        if world_origin.is_finite() {
+                            push_move_gizmo(&mut lines, world_origin, active_gizmo_axis);
+                        }
+                    } else if let Some(selected_id) = scene.selected_node {
                         let rig_visible = scene
                             .character_rig
                             .as_ref()
@@ -682,7 +688,14 @@ fn push_move_gizmo(out: &mut Vec<OverlayVertex>, origin: Vec3, active: Option<Gi
     let highlight = [1.0, 0.92, 0.40, 1.0];
 
     for (axis, dir, base_color) in axes {
-        let color = if active == Some(axis) {
+        let axis_highlighted = active == Some(axis)
+            || matches!(
+                (axis, active),
+                (GizmoAxis::X, Some(GizmoAxis::XY | GizmoAxis::XZ))
+                    | (GizmoAxis::Y, Some(GizmoAxis::XY | GizmoAxis::YZ))
+                    | (GizmoAxis::Z, Some(GizmoAxis::XZ | GizmoAxis::YZ))
+            );
+        let color = if axis_highlighted {
             highlight
         } else {
             base_color
@@ -703,6 +716,32 @@ fn push_move_gizmo(out: &mut Vec<OverlayVertex>, origin: Vec3, active: Option<Gi
         push_line(out, tip, back - ortho_a * spread, color);
         push_line(out, tip, back + ortho_b * spread, color);
         push_line(out, tip, back - ortho_b * spread, color);
+    }
+
+    // Planar move square handles (XY = blue normal Z, XZ = green normal Y, YZ = red normal X).
+    let planes = [
+        (GizmoAxis::XY, Vec3::X, Vec3::Y, [0.32, 0.58, 0.96, 0.95]),
+        (GizmoAxis::XZ, Vec3::X, Vec3::Z, [0.35, 0.88, 0.42, 0.95]),
+        (GizmoAxis::YZ, Vec3::Y, Vec3::Z, [0.95, 0.30, 0.30, 0.95]),
+    ];
+    for (plane, u, v, base_color) in planes {
+        let color = if active == Some(plane) {
+            highlight
+        } else {
+            base_color
+        };
+        let p00 = origin + u * GIZMO_PLANE_MIN + v * GIZMO_PLANE_MIN;
+        let p10 = origin + u * GIZMO_PLANE_MAX + v * GIZMO_PLANE_MIN;
+        let p11 = origin + u * GIZMO_PLANE_MAX + v * GIZMO_PLANE_MAX;
+        let p01 = origin + u * GIZMO_PLANE_MIN + v * GIZMO_PLANE_MAX;
+        push_line(out, p00, p10, color);
+        push_line(out, p10, p11, color);
+        push_line(out, p11, p01, color);
+        push_line(out, p01, p00, color);
+        // Subtle inner diagonal hatch so planar handles read clearly against the 3D grid.
+        let hatch_color = [color[0], color[1], color[2], color[3] * 0.55];
+        push_line(out, p00, p11, hatch_color);
+        push_line(out, p10, p01, hatch_color);
     }
 }
 
@@ -1116,5 +1155,16 @@ mod tests {
             [0.8, 0.8, 0.8, 0.5],
         );
         assert_eq!(budgeted_lines.len(), MAX_LOWPOLY_WIREFRAME_SEGMENTS * 2);
+    }
+
+    #[test]
+    fn ux1_push_move_gizmo_emits_axis_arrows_and_planar_squares() {
+        let mut lines = Vec::new();
+        push_move_gizmo(&mut lines, Vec3::ZERO, Some(GizmoAxis::XZ));
+        // 3 axes * (1 shaft + 4 arrowhead fins) = 15 segments (30 verts)
+        // 3 planes * (4 border + 2 diagonal hatch) = 18 segments (36 verts)
+        assert_eq!(lines.len(), 66);
+        let highlight = [1.0, 0.92, 0.40, 1.0];
+        assert!(lines.iter().any(|v| v.color == highlight));
     }
 }

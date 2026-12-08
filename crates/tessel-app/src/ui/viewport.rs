@@ -7,8 +7,9 @@ use tessel_core::{
 };
 use tessel_render::overlay_pass::GIZMO_AXIS_LEN;
 use tessel_render::{
-    closest_point_on_axis, pick_move_gizmo, CameraPreset, GizmoAxis, OrbitCamera, PanAxisLock,
-    PanBounds, PixelCamera2D, PlacementGhost, TransformGizmoMode,
+    closest_point_on_axis, intersect_ray_plane, pick_move_gizmo, CameraPreset, GizmoAxis,
+    OrbitCamera, PanAxisLock, PanBounds, PixelCamera2D, PlacementGhost, TransformGizmoMode,
+    GIZMO_PLANE_MAX, GIZMO_PLANE_MIN, MAX_CAMERA_DISTANCE, MIN_CAMERA_DISTANCE,
 };
 
 use super::icons::{self, ToolIcon};
@@ -43,6 +44,7 @@ pub enum GizmoDragState {
         start_world_pos: glam::Vec3,
         parent_world_inv: glam::Mat4,
         start_axis_t: f32,
+        start_plane_hit: glam::Vec3,
     },
     Rotate(RotateDragState),
     Scale {
@@ -98,6 +100,90 @@ impl GizmoDragState {
     }
 }
 
+/// Selected Move gizmo anchor when the viewport `showcase_camera` gadget is selected (`UX1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShowcaseCameraHandle {
+    /// Gizmo anchored at `showcase_camera.position()` — translates camera position & target together.
+    Position,
+    /// Gizmo anchored at `showcase_camera.target` — moves the look-at pivot while keeping eye fixed.
+    Target,
+}
+
+/// Returns the world-space anchor position for the selected [`ShowcaseCameraHandle`].
+pub fn showcase_camera_handle_world_pos(
+    showcase_camera: &OrbitCamera,
+    handle: ShowcaseCameraHandle,
+) -> glam::Vec3 {
+    match handle {
+        ShowcaseCameraHandle::Position => showcase_camera.position(),
+        ShowcaseCameraHandle::Target => showcase_camera.target,
+    }
+}
+
+/// Applies a world-space translation delta to `showcase_camera` from `start_camera` according to `handle`:
+/// - [`ShowcaseCameraHandle::Position`]: translates both camera eye and target together (unlocks from `[0, 0, 0]`).
+/// - [`ShowcaseCameraHandle::Target`]: moves `target` while keeping the camera's eye position fixed.
+pub fn apply_showcase_camera_world_delta(
+    showcase_camera: &mut OrbitCamera,
+    start_camera: OrbitCamera,
+    handle: ShowcaseCameraHandle,
+    world_delta: glam::Vec3,
+) {
+    if !world_delta.is_finite() {
+        return;
+    }
+    let clamped = world_delta.clamp_length_max(500.0);
+    match handle {
+        ShowcaseCameraHandle::Position => {
+            *showcase_camera = start_camera;
+            let next_target = start_camera.target + clamped;
+            if next_target.is_finite() {
+                showcase_camera.target = next_target;
+            }
+        }
+        ShowcaseCameraHandle::Target => {
+            let eye = start_camera.position();
+            let next_target = start_camera.target + clamped;
+            if !eye.is_finite() || !next_target.is_finite() {
+                return;
+            }
+            let offset = eye - next_target;
+            let dist = offset.length();
+            if dist.is_finite() && dist >= MIN_CAMERA_DISTANCE {
+                let dir = offset / dist;
+                *showcase_camera = start_camera;
+                showcase_camera.target = next_target;
+                if dir.x.hypot(dir.z) > 1e-5 {
+                    showcase_camera.yaw = dir.x.atan2(dir.z);
+                }
+                showcase_camera.pitch = dir.y.clamp(-1.0, 1.0).asin().clamp(-1.52, 1.52);
+                showcase_camera.set_distance(dist.clamp(MIN_CAMERA_DISTANCE, MAX_CAMERA_DISTANCE));
+            }
+        }
+    }
+}
+
+/// Computes the world-space translation delta along a single axis (`X`/`Y`/`Z`) or plane (`XY`/`XZ`/`YZ`).
+pub fn compute_move_gizmo_world_delta(
+    axis: GizmoAxis,
+    ray_origin: glam::Vec3,
+    ray_dir: glam::Vec3,
+    start_world_pos: glam::Vec3,
+    start_axis_t: f32,
+    start_plane_hit: glam::Vec3,
+) -> Option<glam::Vec3> {
+    if let Some((normal, axis_u, axis_v)) = axis.plane_basis() {
+        let cur_hit = intersect_ray_plane(ray_origin, ray_dir, start_world_pos, normal)?;
+        let raw = cur_hit - start_plane_hit;
+        let delta = axis_u * raw.dot(axis_u) + axis_v * raw.dot(axis_v);
+        delta.is_finite().then(|| delta.clamp_length_max(500.0))
+    } else {
+        let (cur_t, _) = closest_point_on_axis(ray_origin, ray_dir, start_world_pos, axis.dir())?;
+        let delta = axis.dir() * (cur_t - start_axis_t);
+        delta.is_finite().then(|| delta.clamp_length_max(500.0))
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum SceneGadgetDrag {
     Sun {
@@ -107,6 +193,23 @@ pub enum SceneGadgetDrag {
     Camera {
         start_camera: OrbitCamera,
     },
+    CameraGizmo {
+        handle: ShowcaseCameraHandle,
+        axis: GizmoAxis,
+        start_camera: OrbitCamera,
+        start_world_pos: glam::Vec3,
+        start_axis_t: f32,
+        start_plane_hit: glam::Vec3,
+    },
+}
+
+impl SceneGadgetDrag {
+    pub fn active_camera_gizmo_axis(self) -> Option<GizmoAxis> {
+        match self {
+            Self::CameraGizmo { axis, .. } => Some(axis),
+            Self::Sun { .. } | Self::Camera { .. } => None,
+        }
+    }
 }
 
 /// Per-gadget visibility toggles for the 3D viewport overlay (`camera` proxy & `sun` light).
@@ -133,26 +236,160 @@ pub fn cancel_gizmo_drag(scene: &mut SceneState, gizmo_drag: &mut Option<GizmoDr
     }
 }
 
-/// Single authoritative gate deciding whether the 3D transform gizmo (Move / Floating Rotate / Scale)
-/// is active for the current viewport mode, tool state, and sidebar `Viewport Gizmo` checkbox.
-fn is_scene_gadget_interaction_enabled(free_view: bool, render_preview: bool) -> bool {
-    !render_preview && !free_view
+/// Single authoritative gate deciding whether scene gadgets (`Sun` / `Showcase Camera`) are
+/// interactive in the 3D viewport. Coexists with `free_view` navigation (`UX1`) and hides in `render_preview`.
+fn is_scene_gadget_interaction_enabled(_free_view: bool, render_preview: bool) -> bool {
+    !render_preview
 }
 
+/// Single authoritative gate deciding whether the 3D transform gizmo (Move / Floating Rotate / Scale)
+/// is active for the current viewport mode, tool state, and sidebar `Viewport Gizmo` checkbox.
+/// Remains enabled alongside `free_view` navigation so camera navigation and gizmo editing never lock each other (`UX1`).
 pub fn is_transform_gizmo_enabled(
     scene: &SceneState,
     interaction_tool: ViewportInteractionTool,
-    free_view: bool,
+    _free_view: bool,
     render_preview: bool,
     show_viewport_gizmo: bool,
 ) -> bool {
     show_viewport_gizmo
         && !scene.is_view_renderer_locked()
         && scene.active_mode != AppMode::Pixel
-        && !free_view
         && !render_preview
         && interaction_tool == ViewportInteractionTool::Select
         && !(scene.active_mode == AppMode::Character && scene.weight_paint_mode)
+}
+
+/// Toggles [`PanAxisLock`] from unmodified `H` (Horizontal XZ) or `V` (Vertical Y) key presses.
+/// Pressing the currently active axis key toggles back to [`PanAxisLock::Free`].
+pub fn toggle_pan_axis_lock_from_key(
+    pan_axis_lock: &mut PanAxisLock,
+    pressed_h: bool,
+    pressed_v: bool,
+) -> bool {
+    if pressed_h {
+        *pan_axis_lock = if *pan_axis_lock == PanAxisLock::Horizontal {
+            PanAxisLock::Free
+        } else {
+            PanAxisLock::Horizontal
+        };
+        true
+    } else if pressed_v {
+        *pan_axis_lock = if *pan_axis_lock == PanAxisLock::Vertical {
+            PanAxisLock::Free
+        } else {
+            PanAxisLock::Vertical
+        };
+        true
+    } else {
+        false
+    }
+}
+
+/// Processes 3D viewport ergonomic shortcuts (`UX1`):
+/// - `W` / `E` / `R`: switch Move / Rotate / Scale gizmo (exiting `free_view` / `pan_view` / `render_preview`).
+/// - `H` / `V` (when Pan View is active): toggle Horizontal XZ / Vertical Y pan axis lock.
+/// - `Esc`: deselect Showcase Camera gizmo, or exit `free_view` / `pan_view` / `walk_view` back to `Select`.
+#[allow(clippy::too_many_arguments)]
+pub fn handle_viewport_navigation_shortcuts(
+    ctx: &egui::Context,
+    scene: &mut SceneState,
+    gizmo_mode: &mut TransformGizmoMode,
+    show_viewport_gizmo: &mut bool,
+    interaction_tool: &mut ViewportInteractionTool,
+    free_view: &mut bool,
+    pan_view: &mut bool,
+    pan_axis_lock: &mut PanAxisLock,
+    walk_view: &mut bool,
+    render_preview: &mut bool,
+    selected_showcase_camera: &mut Option<ShowcaseCameraHandle>,
+) -> bool {
+    if ctx.wants_keyboard_input()
+        || scene.is_view_renderer_locked()
+        || scene.active_mode == AppMode::Pixel
+    {
+        return false;
+    }
+
+    let (esc, key_w, key_e, key_r, key_h, key_v) = ctx.input(|i| {
+        let plain =
+            !i.modifiers.command && !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift;
+        (
+            i.key_pressed(egui::Key::Escape),
+            plain && i.key_pressed(egui::Key::W),
+            plain && i.key_pressed(egui::Key::E),
+            plain && i.key_pressed(egui::Key::R),
+            plain && i.key_pressed(egui::Key::H),
+            plain && i.key_pressed(egui::Key::V),
+        )
+    });
+
+    if esc {
+        if selected_showcase_camera.is_some() {
+            *selected_showcase_camera = None;
+            return true;
+        }
+        if *walk_view || *free_view || *pan_view {
+            *walk_view = false;
+            *free_view = false;
+            *pan_view = false;
+            *pan_axis_lock = PanAxisLock::Free;
+            return true;
+        }
+        return false;
+    }
+
+    if *walk_view {
+        return false;
+    }
+
+    if key_w {
+        activate_transform_gizmo(
+            scene,
+            show_viewport_gizmo,
+            free_view,
+            render_preview,
+            interaction_tool,
+        );
+        *gizmo_mode = TransformGizmoMode::Move;
+        *pan_view = false;
+        *pan_axis_lock = PanAxisLock::Free;
+        return true;
+    }
+    if key_e {
+        activate_transform_gizmo(
+            scene,
+            show_viewport_gizmo,
+            free_view,
+            render_preview,
+            interaction_tool,
+        );
+        *gizmo_mode = TransformGizmoMode::Rotate;
+        *pan_view = false;
+        *pan_axis_lock = PanAxisLock::Free;
+        *selected_showcase_camera = None;
+        return true;
+    }
+    if key_r {
+        activate_transform_gizmo(
+            scene,
+            show_viewport_gizmo,
+            free_view,
+            render_preview,
+            interaction_tool,
+        );
+        *gizmo_mode = TransformGizmoMode::Scale;
+        *pan_view = false;
+        *pan_axis_lock = PanAxisLock::Free;
+        *selected_showcase_camera = None;
+        return true;
+    }
+
+    if *free_view && *pan_view {
+        return toggle_pan_axis_lock_from_key(pan_axis_lock, key_h, key_v);
+    }
+
+    false
 }
 
 /// Single authoritative helper for activating 3D transform gizmos from either the Inspector
@@ -193,7 +430,8 @@ pub fn cancel_scene_gadget_drag(
         }) => {
             scene.preview_lighting(start_azimuth, start_elevation);
         }
-        Some(SceneGadgetDrag::Camera { start_camera }) => {
+        Some(SceneGadgetDrag::Camera { start_camera })
+        | Some(SceneGadgetDrag::CameraGizmo { start_camera, .. }) => {
             *showcase_camera = start_camera;
         }
         None => {}
@@ -221,6 +459,7 @@ pub fn show_viewport(
     rotate_axis_mode: &mut RotateAxisMode,
     show_viewport_gizmo: &mut bool,
     scene_gadget_drag: &mut Option<SceneGadgetDrag>,
+    selected_showcase_camera: &mut Option<ShowcaseCameraHandle>,
     gadget_visibility: &mut ViewportGadgetVisibility,
     interaction_tool: &mut ViewportInteractionTool,
     free_view: &mut bool,
@@ -236,7 +475,9 @@ pub fn show_viewport(
 ) {
     let mut desired_size = (1, 1);
     let mut hover_voxel = None;
-    let mut active_gizmo_axis = gizmo_drag.and_then(|d| d.active_3d_axis());
+    let mut active_gizmo_axis = gizmo_drag
+        .and_then(|d| d.active_3d_axis())
+        .or_else(|| scene_gadget_drag.and_then(SceneGadgetDrag::active_camera_gizmo_axis));
     let mut placement_ghost: Option<PlacementGhost> = None;
     let frame = Frame::NONE.fill(tokens::SURFACE).inner_margin(Margin::ZERO);
 
@@ -269,10 +510,12 @@ pub fn show_viewport(
             *interaction_tool = ViewportInteractionTool::Select;
         }
 
+        let mut at_pan_bounds = false;
         if is_pixel_2d {
             *pan_view = false;
             *pan_axis_lock = PanAxisLock::Free;
             *walk_view = false;
+            *selected_showcase_camera = None;
             cancel_scene_gadget_drag(scene, showcase_camera, scene_gadget_drag);
             cancel_gizmo_drag(scene, gizmo_drag);
             active_gizmo_axis = None;
@@ -290,6 +533,7 @@ pub fn show_viewport(
             *pan_view = false;
             *pan_axis_lock = PanAxisLock::Free;
             *walk_view = false;
+            *selected_showcase_camera = None;
             cancel_scene_gadget_drag(scene, showcase_camera, scene_gadget_drag);
             cancel_gizmo_drag(scene, gizmo_drag);
             active_gizmo_axis = None;
@@ -314,38 +558,70 @@ pub fn show_viewport(
             if *walk_view {
                 *pan_view = false;
             }
+            if !gadget_visibility.camera || *render_preview {
+                *selected_showcase_camera = None;
+            }
             let scene_bounds = cached_scene_world_bounds(ui.ctx(), scene, gizmo_drag.is_some());
-            let gadget_consumed =
-                if !is_scene_gadget_interaction_enabled(*free_view, *render_preview) {
-                    cancel_scene_gadget_drag(scene, showcase_camera, scene_gadget_drag);
-                    false
-                } else {
-                    handle_scene_gadget_input(
-                        ui,
-                        rect,
-                        &response,
-                        scene,
-                        history,
-                        camera_3d,
-                        camera_3d_target,
-                        showcase_camera,
-                        showcase_camera_target,
-                        display_light,
-                        scene_bounds,
-                        scene_gadget_drag,
-                        *gadget_visibility,
-                    )
-                };
-            let gizmo_enabled = is_transform_gizmo_enabled(
-                scene,
-                *interaction_tool,
+            let cam_gizmo_consumed = if !is_scene_gadget_interaction_enabled(
                 *free_view,
                 *render_preview,
-                *show_viewport_gizmo,
-            );
+            ) || !gadget_visibility.camera
+                || selected_showcase_camera.is_none()
+            {
+                if matches!(scene_gadget_drag, Some(SceneGadgetDrag::CameraGizmo { .. })) {
+                    cancel_scene_gadget_drag(scene, showcase_camera, scene_gadget_drag);
+                }
+                false
+            } else if let Some(handle) = *selected_showcase_camera {
+                handle_showcase_camera_gizmo_input(
+                    rect,
+                    &response,
+                    camera_3d,
+                    showcase_camera,
+                    showcase_camera_target,
+                    handle,
+                    scene_gadget_drag,
+                    &mut active_gizmo_axis,
+                )
+            } else {
+                false
+            };
+            let gadget_consumed = if cam_gizmo_consumed {
+                true
+            } else if !is_scene_gadget_interaction_enabled(*free_view, *render_preview) {
+                cancel_scene_gadget_drag(scene, showcase_camera, scene_gadget_drag);
+                false
+            } else {
+                handle_scene_gadget_input(
+                    ui,
+                    rect,
+                    &response,
+                    scene,
+                    history,
+                    camera_3d,
+                    camera_3d_target,
+                    showcase_camera,
+                    showcase_camera_target,
+                    display_light,
+                    scene_bounds,
+                    scene_gadget_drag,
+                    selected_showcase_camera,
+                    *gadget_visibility,
+                )
+            };
+            let gizmo_enabled = selected_showcase_camera.is_none()
+                && is_transform_gizmo_enabled(
+                    scene,
+                    *interaction_tool,
+                    *free_view,
+                    *render_preview,
+                    *show_viewport_gizmo,
+                );
             let gizmo_consumed = if !gizmo_enabled || gadget_consumed {
                 cancel_gizmo_drag(scene, gizmo_drag);
-                active_gizmo_axis = None;
+                if selected_showcase_camera.is_none() {
+                    active_gizmo_axis = None;
+                }
                 false
             } else {
                 handle_gizmo_drag_input(
@@ -381,6 +657,7 @@ pub fn show_viewport(
                     *free_view && *pan_view,
                 );
             }
+            at_pan_bounds = pan_bounds.is_at_boundary(camera_3d.target, 1e-2);
 
             if matches!(
                 *interaction_tool,
@@ -391,7 +668,44 @@ pub fn show_viewport(
                 *interaction_tool = ViewportInteractionTool::Select;
             }
 
+            if !any_gadget_consumed
+                && *free_view
+                && *interaction_tool == ViewportInteractionTool::Select
+                && response.clicked_by(egui::PointerButton::Primary)
+            {
+                *selected_showcase_camera = None;
+                if let Some(pointer) = response.interact_pointer_pos() {
+                    let uv = [
+                        (pointer.x - rect.min.x) / rect.width().max(1.0),
+                        (pointer.y - rect.min.y) / rect.height().max(1.0),
+                    ];
+                    let aspect = rect.width() / rect.height().max(1.0);
+                    let (orig, dir) = camera_3d.screen_ray(uv, aspect);
+                    if scene.active_mode == AppMode::Character {
+                        if let Some(rig) = &scene.character_rig {
+                            let picked = rig.pick_bone(orig, dir, 0.16);
+                            scene.select_bone_ui(picked);
+                        }
+                    } else if let Some((hit_nid, face_id)) = pick_scene_node(scene, orig, dir) {
+                        if scene.selected_node != Some(hit_nid) {
+                            super::exec_history(
+                                ui.ctx(),
+                                history,
+                                scene,
+                                Command::SelectNode(Some(hit_nid)),
+                            );
+                        }
+                        scene.select_face_ui(face_id);
+                    } else {
+                        scene.select_face_ui(None);
+                    }
+                }
+            }
+
             if !any_gadget_consumed && !*free_view {
+                if response.clicked_by(egui::PointerButton::Primary) {
+                    *selected_showcase_camera = None;
+                }
                 if let ViewportInteractionTool::PlacePrimitive(kind) = *interaction_tool {
                     if let Some(pointer) = response
                         .hover_pos()
@@ -819,13 +1133,16 @@ pub fn show_viewport(
             }
         }
 
-        let gizmo_visible = is_transform_gizmo_enabled(
-            scene,
-            *interaction_tool,
-            *free_view,
-            *render_preview,
-            *show_viewport_gizmo,
-        ) && has_visible_selected_node(scene);
+        let gizmo_visible = selected_showcase_camera.is_none()
+            && is_transform_gizmo_enabled(
+                scene,
+                *interaction_tool,
+                *free_view,
+                *render_preview,
+                *show_viewport_gizmo,
+            )
+            && has_visible_selected_node(scene);
+        let show_move_ui = gizmo_visible && *gizmo_mode == TransformGizmoMode::Move;
         let show_rotate_ui = gizmo_visible && *gizmo_mode == TransformGizmoMode::Rotate;
         let show_scale_ui = gizmo_visible && *gizmo_mode == TransformGizmoMode::Scale;
 
@@ -869,7 +1186,32 @@ pub fn show_viewport(
                 .selected_node
                 .and_then(|id| scene.nodes.get(&id).map(|n| n.name.as_str()));
             draw_selection_brackets(ui, rect, selected_bounds, selected_name, camera_3d);
-            if show_rotate_ui {
+            if let Some(handle) = *selected_showcase_camera {
+                if gadget_visibility.camera {
+                    let cam_gizmo_origin =
+                        showcase_camera_handle_world_pos(showcase_camera, handle);
+                    draw_move_planar_handles_overlay(
+                        ui,
+                        rect,
+                        cam_gizmo_origin,
+                        camera_3d,
+                        active_gizmo_axis,
+                    );
+                }
+            } else if show_move_ui {
+                if let Some(nid) = scene.selected_node {
+                    let world_origin = scene
+                        .node_world_matrix(nid)
+                        .transform_point3(glam::Vec3::ZERO);
+                    draw_move_planar_handles_overlay(
+                        ui,
+                        rect,
+                        world_origin,
+                        camera_3d,
+                        active_gizmo_axis,
+                    );
+                }
+            } else if show_rotate_ui {
                 draw_floating_rotate_disc(
                     ui,
                     rect,
@@ -900,6 +1242,7 @@ pub fn show_viewport(
                 showcase_camera,
                 scene_bounds,
                 *scene_gadget_drag,
+                *selected_showcase_camera,
                 *gadget_visibility,
             );
         }
@@ -934,6 +1277,8 @@ pub fn show_viewport(
                 pan_axis_lock,
                 walk_view,
                 show_rotate_ui,
+                at_pan_bounds,
+                selected_showcase_camera,
             );
         }
         if !is_pixel_2d && !*render_preview && !view_locked {
@@ -1352,6 +1697,77 @@ fn draw_scale_gizmo_overlay(
     }
 }
 
+/// Renders crisp semi-transparent screen-space filled quads for the Move gizmo's `XY`, `XZ`, `YZ`
+/// planar drag handles over the 3D wireframe overlay (`UX1`).
+fn draw_move_planar_handles_overlay(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    world_origin: glam::Vec3,
+    camera: &OrbitCamera,
+    active_axis: Option<GizmoAxis>,
+) {
+    if rect.width() <= 1.0 || rect.height() <= 1.0 || !world_origin.is_finite() {
+        return;
+    }
+    let painter = ui.painter().with_clip_rect(rect);
+    let highlight = egui::Color32::from_rgb(255, 235, 102);
+    let planes = [
+        (
+            GizmoAxis::XY,
+            glam::Vec3::X,
+            glam::Vec3::Y,
+            egui::Color32::from_rgb(86, 152, 245),
+        ),
+        (
+            GizmoAxis::XZ,
+            glam::Vec3::X,
+            glam::Vec3::Z,
+            egui::Color32::from_rgb(92, 220, 112),
+        ),
+        (
+            GizmoAxis::YZ,
+            glam::Vec3::Y,
+            glam::Vec3::Z,
+            egui::Color32::from_rgb(240, 82, 82),
+        ),
+    ];
+
+    for (plane, u, v, base_col) in planes {
+        let corners_3d = [
+            world_origin + u * GIZMO_PLANE_MIN + v * GIZMO_PLANE_MIN,
+            world_origin + u * GIZMO_PLANE_MAX + v * GIZMO_PLANE_MIN,
+            world_origin + u * GIZMO_PLANE_MAX + v * GIZMO_PLANE_MAX,
+            world_origin + u * GIZMO_PLANE_MIN + v * GIZMO_PLANE_MAX,
+        ];
+        let Some(p0) = project_world_point(corners_3d[0], camera, rect) else {
+            continue;
+        };
+        let Some(p1) = project_world_point(corners_3d[1], camera, rect) else {
+            continue;
+        };
+        let Some(p2) = project_world_point(corners_3d[2], camera, rect) else {
+            continue;
+        };
+        let Some(p3) = project_world_point(corners_3d[3], camera, rect) else {
+            continue;
+        };
+        let is_active = active_axis == Some(plane);
+        let col = if is_active { highlight } else { base_col };
+        let fill_alpha = if is_active { 120 } else { 48 };
+        let stroke_alpha = if is_active { 245 } else { 185 };
+        let fill = egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), fill_alpha);
+        let stroke = Stroke::new(
+            if is_active { 1.8_f32 } else { 1.1_f32 },
+            egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), stroke_alpha),
+        );
+        painter.add(egui::Shape::convex_polygon(
+            vec![p0, p1, p2, p3],
+            fill,
+            stroke,
+        ));
+    }
+}
+
 /// Computes the updated local `Transform` after dragging a Scale gizmo handle by normalized
 /// screen distance `delta_t`. Preserves mirrored/negative scale signs and preserves exact aspect
 /// ratio under `uniform` (`Shift`) clamping within `0.005..=100.0`.
@@ -1393,6 +1809,7 @@ pub fn compute_scale_gizmo_transform(
             GizmoAxis::X => out.scale.x = scale_axis(start_transform.scale.x, raw_factor),
             GizmoAxis::Y => out.scale.y = scale_axis(start_transform.scale.y, raw_factor),
             GizmoAxis::Z => out.scale.z = scale_axis(start_transform.scale.z, raw_factor),
+            GizmoAxis::XY | GizmoAxis::XZ | GizmoAxis::YZ => {}
         }
     }
     out
@@ -1530,9 +1947,14 @@ fn handle_gizmo_drag_input(
                         } else {
                             glam::Mat4::IDENTITY
                         };
-                        if let Some((start_t, _)) =
+                        let start_anchor = if let Some((normal, _, _)) = axis.plane_basis() {
+                            intersect_ray_plane(orig, dir, world_origin, normal)
+                                .map(|hit| (0.0_f32, hit))
+                        } else {
                             closest_point_on_axis(orig, dir, world_origin, axis.dir())
-                        {
+                                .map(|(t, _)| (t, world_origin))
+                        };
+                        if let Some((start_t, start_plane_hit)) = start_anchor {
                             *gizmo_drag = Some(GizmoDragState::Move {
                                 node_id,
                                 axis,
@@ -1540,6 +1962,7 @@ fn handle_gizmo_drag_input(
                                 start_world_pos: world_origin,
                                 parent_world_inv,
                                 start_axis_t: start_t,
+                                start_plane_hit,
                             });
                             *active_axis = Some(axis);
                             return true;
@@ -1618,12 +2041,17 @@ fn handle_gizmo_drag_input(
                         start_world_pos,
                         parent_world_inv,
                         start_axis_t,
+                        start_plane_hit,
                     } => {
                         let (orig, dir) = pointer_ray(pos);
-                        if let Some((cur_t, _)) =
-                            closest_point_on_axis(orig, dir, *start_world_pos, axis.dir())
-                        {
-                            let world_delta = axis.dir() * (cur_t - *start_axis_t);
+                        if let Some(world_delta) = compute_move_gizmo_world_delta(
+                            *axis,
+                            orig,
+                            dir,
+                            *start_world_pos,
+                            *start_axis_t,
+                            *start_plane_hit,
+                        ) {
                             let local_delta = parent_world_inv.transform_vector3(world_delta);
                             let mut preview_tx = *start_transform;
                             preview_tx.translation = start_transform.translation + local_delta;
@@ -1823,7 +2251,7 @@ fn show_viewport_hud(
                                 if icons::hud_icon_button(
                                     ui,
                                     ToolIcon::Select,
-                                    "Move Gizmo: select objects & drag X/Y/Z arrows to translate",
+                                    "Move Gizmo (W): drag X/Y/Z arrows or XY/XZ/YZ planes",
                                     is_transform_gizmo_enabled(
                                         scene,
                                         *interaction_tool,
@@ -1839,12 +2267,14 @@ fn show_viewport_hud(
                                         render_preview,
                                         interaction_tool,
                                     );
+                                    *pan_view = false;
+                                    *walk_view = false;
                                     *gizmo_mode = TransformGizmoMode::Move;
                                 }
                                 if icons::hud_icon_button(
                                     ui,
                                     ToolIcon::RotateButton,
-                                    "Rotate Gizmo: drag floating disc (Free / X / Y / Z, Shift snap 15°)",
+                                    "Rotate Gizmo (E): drag floating disc (Free / X / Y / Z, Shift snap 15°)",
                                     is_transform_gizmo_enabled(
                                         scene,
                                         *interaction_tool,
@@ -1860,12 +2290,14 @@ fn show_viewport_hud(
                                         render_preview,
                                         interaction_tool,
                                     );
+                                    *pan_view = false;
+                                    *walk_view = false;
                                     *gizmo_mode = TransformGizmoMode::Rotate;
                                 }
                                 if icons::hud_icon_button(
                                     ui,
                                     ToolIcon::ScaleButton,
-                                    "Scale Gizmo: drag X/Y/Z handles to resize object (Shift for uniform)",
+                                    "Scale Gizmo (R): drag X/Y/Z handles to resize object (Shift for uniform)",
                                     is_transform_gizmo_enabled(
                                         scene,
                                         *interaction_tool,
@@ -1881,6 +2313,8 @@ fn show_viewport_hud(
                                         render_preview,
                                         interaction_tool,
                                     );
+                                    *pan_view = false;
+                                    *walk_view = false;
                                     *gizmo_mode = TransformGizmoMode::Scale;
                                 }
                                 if let ViewportInteractionTool::PlacePrimitive(kind) =
@@ -1903,35 +2337,49 @@ fn show_viewport_hud(
                                         *interaction_tool = ViewportInteractionTool::Select;
                                     }
                                 }
+                                let hand_active = *free_view && !*pan_view && !*walk_view;
                                 if icons::hud_icon_button(
                                     ui,
                                     ToolIcon::Hand,
-                                    "Handfree Orbit Mode: drag LMB to orbit camera (objects locked)",
-                                    *free_view && !*pan_view && !*walk_view,
+                                    "Orbit Mode (toggle): drag LMB to orbit (RMB always orbits; click again or Esc to exit)",
+                                    hand_active,
                                 ) {
-                                    *free_view = true;
-                                    *pan_view = false;
-                                    *walk_view = false;
-                                    *interaction_tool = ViewportInteractionTool::Select;
-                                    scene.lowpoly_paint_mode = false;
-                                    scene.sculpt_mode = false;
-                                    scene.weight_paint_mode = false;
+                                    if hand_active {
+                                        *free_view = false;
+                                        *pan_view = false;
+                                        *walk_view = false;
+                                    } else {
+                                        *free_view = true;
+                                        *pan_view = false;
+                                        *walk_view = false;
+                                        *interaction_tool = ViewportInteractionTool::Select;
+                                        scene.lowpoly_paint_mode = false;
+                                        scene.sculpt_mode = false;
+                                        scene.weight_paint_mode = false;
+                                    }
                                 }
+                                let pan_active = *free_view && *pan_view && !*walk_view;
                                 if icons::hud_icon_button(
                                     ui,
                                     ToolIcon::Pan,
-                                    "Pan View Mode: drag LMB to pan camera (MMB or Shift+RMB anytime)",
-                                    *free_view && *pan_view && !*walk_view,
+                                    "Pan Mode (toggle): drag LMB to pan, H/V locks axis (MMB or Shift+RMB anytime; Esc to exit)",
+                                    pan_active,
                                 ) {
-                                    apply_camera_helper_mode(
-                                        scene,
-                                        interaction_tool,
-                                        free_view,
-                                        pan_view,
-                                        pan_axis_lock,
-                                        walk_view,
-                                        CameraHelperMode::FreePan,
-                                    );
+                                    if pan_active {
+                                        *free_view = false;
+                                        *pan_view = false;
+                                        *pan_axis_lock = PanAxisLock::Free;
+                                    } else {
+                                        apply_camera_helper_mode(
+                                            scene,
+                                            interaction_tool,
+                                            free_view,
+                                            pan_view,
+                                            pan_axis_lock,
+                                            walk_view,
+                                            CameraHelperMode::FreePan,
+                                        );
+                                    }
                                 }
                                 if icons::hud_icon_button(
                                     ui,
@@ -1947,6 +2395,8 @@ fn show_viewport_hud(
                                         scene.lowpoly_paint_mode = false;
                                         scene.sculpt_mode = false;
                                         scene.weight_paint_mode = false;
+                                    } else {
+                                        *free_view = false;
                                     }
                                 }
                                 if icons::hud_icon_button(
@@ -2160,6 +2610,10 @@ pub fn apply_camera_helper_mode(
 
 /// Renders the bottom-right floating Camera Helper Dock:
 /// `[Hand (Bounded Free Pan), Horizontal-Arrow (XZ Pan), Vertical-Arrow (Y Pan), Rotate (Orbit)]`.
+/// - Clicking an active mode toggles back to `Select` so users are never trapped in `free_view` (`UX1`).
+/// - Displays an amber corner indicator + `BOUND` pill whenever `camera_3d.target` reaches [`PanBounds`] (`au-009`).
+/// - Displays a compact `[Cam: Pos | Target | ×]` switcher when `showcase_camera` is selected (`UX1`).
+///
 /// Automatically shifts upward when the Rotate Axis & Ruler HUD is visible so they never overlap.
 #[allow(clippy::too_many_arguments)]
 fn show_camera_helper_dock(
@@ -2172,6 +2626,8 @@ fn show_camera_helper_dock(
     pan_axis_lock: &mut PanAxisLock,
     walk_view: &mut bool,
     rotate_hud_visible: bool,
+    at_pan_bounds: bool,
+    selected_showcase_camera: &mut Option<ShowcaseCameraHandle>,
 ) {
     if rect.width() < 240.0 || rect.height() < 100.0 {
         return;
@@ -2187,6 +2643,7 @@ fn show_camera_helper_dock(
     let vert_pan_active =
         *free_view && *pan_view && !*walk_view && *pan_axis_lock == PanAxisLock::Vertical;
     let orbit_active = *free_view && !*pan_view && !*walk_view;
+    let bound_amber = egui::Color32::from_rgb(245, 178, 66);
 
     egui::Area::new(egui::Id::new("tessel_camera_helper_dock"))
         .anchor(
@@ -2194,80 +2651,202 @@ fn show_camera_helper_dock(
             egui::vec2(target.x - screen.right(), target.y - screen.bottom()),
         )
         .show(ui.ctx(), |ui| {
-            Frame::NONE
-                .fill(egui::Color32::from_rgba_unmultiplied(0x19, 0x1C, 0x22, 225))
-                .stroke(Stroke::new(1.0_f32, tokens::OUTLINE_VARIANT))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(5, 4))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        if icons::hud_icon_button(
-                            ui,
-                            ToolIcon::Hand,
-                            "Bounded Free Pan: drag LMB to pan within scene bounds",
-                            free_pan_active,
-                        ) {
-                            apply_camera_helper_mode(
-                                scene,
-                                interaction_tool,
-                                free_view,
-                                pan_view,
-                                pan_axis_lock,
-                                walk_view,
-                                CameraHelperMode::FreePan,
-                            );
-                        }
-                        if icons::hud_icon_button(
-                            ui,
-                            ToolIcon::PanHorizontal,
-                            "Horizontal XZ Pan: drag LMB across floor plane (Y height locked)",
-                            horiz_pan_active,
-                        ) {
-                            apply_camera_helper_mode(
-                                scene,
-                                interaction_tool,
-                                free_view,
-                                pan_view,
-                                pan_axis_lock,
-                                walk_view,
-                                CameraHelperMode::HorizontalPan,
-                            );
-                        }
-                        if icons::hud_icon_button(
-                            ui,
-                            ToolIcon::PanVertical,
-                            "Vertical Y Pan: drag LMB up/down between floors (XZ locked)",
-                            vert_pan_active,
-                        ) {
-                            apply_camera_helper_mode(
-                                scene,
-                                interaction_tool,
-                                free_view,
-                                pan_view,
-                                pan_axis_lock,
-                                walk_view,
-                                CameraHelperMode::VerticalPan,
-                            );
-                        }
-                        if icons::hud_icon_button(
-                            ui,
-                            ToolIcon::RotateButton,
-                            "Camera Orbit: drag LMB to rotate camera around target",
-                            orbit_active,
-                        ) {
-                            apply_camera_helper_mode(
-                                scene,
-                                interaction_tool,
-                                free_view,
-                                pan_view,
-                                pan_axis_lock,
-                                walk_view,
-                                CameraHelperMode::Orbit,
-                            );
-                        }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+
+                if let Some(active_handle) = *selected_showcase_camera {
+                    Frame::NONE
+                        .fill(egui::Color32::from_rgba_unmultiplied(0x16, 0x22, 0x2C, 232))
+                        .stroke(Stroke::new(1.0_f32, egui::Color32::from_rgb(92, 196, 255)))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(6, 3))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.label(
+                                    egui::RichText::new("CAM")
+                                        .strong()
+                                        .monospace()
+                                        .size(10.0)
+                                        .color(egui::Color32::from_rgb(92, 196, 255)),
+                                );
+                                if ui
+                                    .selectable_label(
+                                        active_handle == ShowcaseCameraHandle::Position,
+                                        "Rig",
+                                    )
+                                    .on_hover_text(
+                                        "Move Camera Position + Target together using 3D Move Gizmo",
+                                    )
+                                    .clicked()
+                                {
+                                    *selected_showcase_camera = Some(ShowcaseCameraHandle::Position);
+                                }
+                                if ui
+                                    .selectable_label(
+                                        active_handle == ShowcaseCameraHandle::Target,
+                                        "Target",
+                                    )
+                                    .on_hover_text(
+                                        "Move Camera Look-At Target pivot directly using 3D Move Gizmo",
+                                    )
+                                    .clicked()
+                                {
+                                    *selected_showcase_camera = Some(ShowcaseCameraHandle::Target);
+                                }
+                                if ui
+                                    .small_button("×")
+                                    .on_hover_text("Deselect Showcase Camera (Esc)")
+                                    .clicked()
+                                {
+                                    *selected_showcase_camera = None;
+                                }
+                            });
+                        });
+                }
+
+                let dock_stroke = if at_pan_bounds {
+                    Stroke::new(1.4_f32, bound_amber)
+                } else {
+                    Stroke::new(1.0_f32, tokens::OUTLINE_VARIANT)
+                };
+                let dock_resp = Frame::NONE
+                    .fill(egui::Color32::from_rgba_unmultiplied(0x19, 0x1C, 0x22, 225))
+                    .stroke(dock_stroke)
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(5, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if *free_view
+                                && ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Select")
+                                                .strong()
+                                                .size(10.0)
+                                                .color(tokens::ON_PRIMARY),
+                                        )
+                                        .fill(tokens::PRIMARY_CONTAINER)
+                                        .corner_radius(CornerRadius::same(4)),
+                                    )
+                                    .on_hover_text(
+                                        "Return to Select mode (Esc) — RMB still orbits & MMB still pans",
+                                    )
+                                    .clicked()
+                            {
+                                *free_view = false;
+                                *pan_view = false;
+                                *walk_view = false;
+                                *pan_axis_lock = PanAxisLock::Free;
+                            }
+                            if icons::hud_icon_button(
+                                ui,
+                                ToolIcon::Hand,
+                                "Bounded Free Pan (toggle): drag LMB within scene bounds, H/V locks axis",
+                                free_pan_active,
+                            ) {
+                                if free_pan_active {
+                                    *free_view = false;
+                                    *pan_view = false;
+                                    *pan_axis_lock = PanAxisLock::Free;
+                                } else {
+                                    apply_camera_helper_mode(
+                                        scene,
+                                        interaction_tool,
+                                        free_view,
+                                        pan_view,
+                                        pan_axis_lock,
+                                        walk_view,
+                                        CameraHelperMode::FreePan,
+                                    );
+                                }
+                            }
+                            if icons::hud_icon_button(
+                                ui,
+                                ToolIcon::PanHorizontal,
+                                "Horizontal XZ Pan (H): drag LMB across floor plane (Y locked)",
+                                horiz_pan_active,
+                            ) {
+                                if horiz_pan_active {
+                                    *free_view = false;
+                                    *pan_view = false;
+                                    *pan_axis_lock = PanAxisLock::Free;
+                                } else {
+                                    apply_camera_helper_mode(
+                                        scene,
+                                        interaction_tool,
+                                        free_view,
+                                        pan_view,
+                                        pan_axis_lock,
+                                        walk_view,
+                                        CameraHelperMode::HorizontalPan,
+                                    );
+                                }
+                            }
+                            if icons::hud_icon_button(
+                                ui,
+                                ToolIcon::PanVertical,
+                                "Vertical Y Pan (V): drag LMB up/down between floors (XZ locked)",
+                                vert_pan_active,
+                            ) {
+                                if vert_pan_active {
+                                    *free_view = false;
+                                    *pan_view = false;
+                                    *pan_axis_lock = PanAxisLock::Free;
+                                } else {
+                                    apply_camera_helper_mode(
+                                        scene,
+                                        interaction_tool,
+                                        free_view,
+                                        pan_view,
+                                        pan_axis_lock,
+                                        walk_view,
+                                        CameraHelperMode::VerticalPan,
+                                    );
+                                }
+                            }
+                            if icons::hud_icon_button(
+                                ui,
+                                ToolIcon::RotateButton,
+                                "Camera Orbit (toggle): drag LMB to orbit (RMB always orbits)",
+                                orbit_active,
+                            ) {
+                                if orbit_active {
+                                    *free_view = false;
+                                    *pan_view = false;
+                                    *walk_view = false;
+                                } else {
+                                    apply_camera_helper_mode(
+                                        scene,
+                                        interaction_tool,
+                                        free_view,
+                                        pan_view,
+                                        pan_axis_lock,
+                                        walk_view,
+                                        CameraHelperMode::Orbit,
+                                    );
+                                }
+                            }
+                            if at_pan_bounds {
+                                ui.label(
+                                    egui::RichText::new("BOUND")
+                                        .strong()
+                                        .monospace()
+                                        .size(9.5)
+                                        .color(bound_amber),
+                                )
+                                .on_hover_text(
+                                    "Camera target reached PanBounds limit (press F to focus or Shift+F to reset)",
+                                );
+                            }
+                        });
                     });
-                });
+                if at_pan_bounds {
+                    let corner = dock_resp.response.rect.right_top() + egui::vec2(-3.0, 3.0);
+                    ui.painter().circle_filled(corner, 3.5, bound_amber);
+                }
+            });
         });
 }
 
@@ -3249,6 +3828,129 @@ pub fn sun_gizmo_radius(
         .clamp(2.2, max_allowed)
 }
 
+/// Handles 3D Move Gizmo (axis arrows + planar squares) picking and dragging when the
+/// `showcase_camera` gadget (`Position` rig or `Target` pivot) is selected (`UX1`).
+#[allow(clippy::too_many_arguments)]
+fn handle_showcase_camera_gizmo_input(
+    rect: egui::Rect,
+    response: &egui::Response,
+    view_camera: &OrbitCamera,
+    showcase_camera: &mut OrbitCamera,
+    showcase_camera_target: &mut Option<OrbitCamera>,
+    handle: ShowcaseCameraHandle,
+    gadget_drag: &mut Option<SceneGadgetDrag>,
+    active_axis: &mut Option<GizmoAxis>,
+) -> bool {
+    let world_origin = showcase_camera_handle_world_pos(showcase_camera, handle);
+    let pointer_ray = |pos: egui::Pos2| -> (glam::Vec3, glam::Vec3) {
+        let uv = [
+            (pos.x - rect.min.x) / rect.width().max(1.0),
+            (pos.y - rect.min.y) / rect.height().max(1.0),
+        ];
+        let aspect = rect.width() / rect.height().max(1.0);
+        view_camera.screen_ray(uv, aspect)
+    };
+
+    if gadget_drag.is_none() {
+        *active_axis = response.hover_pos().and_then(|hover| {
+            let (orig, dir) = pointer_ray(hover);
+            pick_move_gizmo(orig, dir, world_origin, GIZMO_AXIS_LEN, 0.14)
+        });
+    }
+
+    let alt_down = response.ctx.input(|i| i.modifiers.alt);
+    if gadget_drag.is_none() && !alt_down && response.clicked_by(egui::PointerButton::Primary) {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let (orig, dir) = pointer_ray(pos);
+            if pick_move_gizmo(orig, dir, world_origin, GIZMO_AXIS_LEN, 0.16).is_some() {
+                return true;
+            }
+        }
+    }
+
+    if gadget_drag.is_none() && !alt_down && response.drag_started_by(egui::PointerButton::Primary)
+    {
+        let start_pos = response
+            .ctx
+            .input(|i| i.pointer.press_origin())
+            .or_else(|| response.interact_pointer_pos());
+        if let Some(pos) = start_pos {
+            let (orig, dir) = pointer_ray(pos);
+            if let Some(axis) = pick_move_gizmo(orig, dir, world_origin, GIZMO_AXIS_LEN, 0.16) {
+                let start_anchor = if let Some((normal, _, _)) = axis.plane_basis() {
+                    intersect_ray_plane(orig, dir, world_origin, normal).map(|hit| (0.0_f32, hit))
+                } else {
+                    closest_point_on_axis(orig, dir, world_origin, axis.dir())
+                        .map(|(t, _)| (t, world_origin))
+                };
+                if let Some((start_axis_t, start_plane_hit)) = start_anchor {
+                    *showcase_camera_target = None;
+                    *gadget_drag = Some(SceneGadgetDrag::CameraGizmo {
+                        handle,
+                        axis,
+                        start_camera: *showcase_camera,
+                        start_world_pos: world_origin,
+                        start_axis_t,
+                        start_plane_hit,
+                    });
+                    *active_axis = Some(axis);
+                    return true;
+                }
+            }
+        }
+    }
+
+    if let Some(SceneGadgetDrag::CameraGizmo {
+        handle: drag_handle,
+        axis,
+        start_camera,
+        start_world_pos,
+        start_axis_t,
+        start_plane_hit,
+    }) = *gadget_drag
+    {
+        if response.ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            *showcase_camera = start_camera;
+            *gadget_drag = None;
+            *active_axis = None;
+            return true;
+        }
+        if response.dragged_by(egui::PointerButton::Primary) {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let (orig, dir) = pointer_ray(pos);
+                if let Some(world_delta) = compute_move_gizmo_world_delta(
+                    axis,
+                    orig,
+                    dir,
+                    start_world_pos,
+                    start_axis_t,
+                    start_plane_hit,
+                ) {
+                    *showcase_camera_target = None;
+                    apply_showcase_camera_world_delta(
+                        showcase_camera,
+                        start_camera,
+                        drag_handle,
+                        world_delta,
+                    );
+                }
+            }
+            *active_axis = Some(axis);
+            return true;
+        }
+        if response.drag_stopped_by(egui::PointerButton::Primary) {
+            *gadget_drag = None;
+            *active_axis = None;
+            return true;
+        }
+        *showcase_camera = start_camera;
+        *gadget_drag = None;
+        *active_axis = None;
+    }
+
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_scene_gadget_input(
     ui: &egui::Ui,
@@ -3263,6 +3965,7 @@ fn handle_scene_gadget_input(
     display_light: (f32, f32),
     scene_bounds: Option<(glam::Vec3, glam::Vec3)>,
     gadget_drag: &mut Option<SceneGadgetDrag>,
+    selected_showcase_camera: &mut Option<ShowcaseCameraHandle>,
     visibility: ViewportGadgetVisibility,
 ) -> bool {
     cancel_hidden_scene_gadget_drag(scene, showcase_camera, gadget_drag, visibility);
@@ -3283,6 +3986,11 @@ fn handle_scene_gadget_input(
     } else {
         None
     };
+    let cam_target_screen = if visibility.camera && selected_showcase_camera.is_some() {
+        project_world_point(showcase_camera.target, camera_3d, rect)
+    } else {
+        None
+    };
 
     let alt_down = ui.input(|i| i.modifiers.alt);
     if !alt_down && response.double_clicked_by(egui::PointerButton::Primary) {
@@ -3290,6 +3998,23 @@ fn handle_scene_gadget_input(
             if pos.distance(cs) <= GADGET_HIT_RADIUS_PX {
                 *camera_3d_target = Some(*showcase_camera);
                 return true;
+            }
+        }
+    }
+
+    if gadget_drag.is_none() && !alt_down && response.clicked_by(egui::PointerButton::Primary) {
+        if let Some(pos) = response.interact_pointer_pos() {
+            if let Some(ts) = cam_target_screen {
+                if pos.distance(ts) <= GADGET_HIT_RADIUS_PX {
+                    *selected_showcase_camera = Some(ShowcaseCameraHandle::Target);
+                    return true;
+                }
+            }
+            if let Some(cs) = cam_screen {
+                if pos.distance(cs) <= GADGET_HIT_RADIUS_PX {
+                    *selected_showcase_camera = Some(ShowcaseCameraHandle::Position);
+                    return true;
+                }
             }
         }
     }
@@ -3309,6 +4034,7 @@ fn handle_scene_gadget_input(
             if let Some(cs) = cam_screen {
                 if pos.distance(cs) <= GADGET_HIT_RADIUS_PX {
                     *showcase_camera_target = None;
+                    *selected_showcase_camera = Some(ShowcaseCameraHandle::Position);
                     *gadget_drag = Some(SceneGadgetDrag::Camera {
                         start_camera: *showcase_camera,
                     });
@@ -3383,6 +4109,7 @@ fn handle_scene_gadget_input(
                 }
                 *gadget_drag = None;
             }
+            SceneGadgetDrag::CameraGizmo { .. } => {}
         }
     }
 
@@ -3413,7 +4140,9 @@ fn cancel_hidden_scene_gadget_drag(
         Some(SceneGadgetDrag::Sun { .. }) if !visibility.sun => {
             cancel_scene_gadget_drag(scene, showcase_camera, gadget_drag);
         }
-        Some(SceneGadgetDrag::Camera { .. }) if !visibility.camera => {
+        Some(SceneGadgetDrag::Camera { .. } | SceneGadgetDrag::CameraGizmo { .. })
+            if !visibility.camera =>
+        {
             cancel_scene_gadget_drag(scene, showcase_camera, gadget_drag);
         }
         _ => {}
@@ -3430,6 +4159,7 @@ fn draw_scene_gadgets(
     showcase_camera: &OrbitCamera,
     scene_bounds: Option<(glam::Vec3, glam::Vec3)>,
     active_drag: Option<SceneGadgetDrag>,
+    selected_showcase_camera: Option<ShowcaseCameraHandle>,
     visibility: ViewportGadgetVisibility,
 ) {
     if !visibility.sun && !visibility.camera {
@@ -3495,18 +4225,25 @@ fn draw_scene_gadgets(
         }
     }
 
-    // 2. Draggable Camera / Projector proxy gizmo + frustum pyramid
+    // 2. Draggable & Selectable Camera / Projector proxy gizmo + frustum pyramid + Target pivot handle
     if visibility.camera {
         let cam_origin = showcase_camera.position();
+        let cam_selected = selected_showcase_camera.is_some();
+        let cam_cyan = egui::Color32::from_rgb(92, 196, 255);
+        let target_gold = egui::Color32::from_rgb(255, 224, 102);
+
         if let Some(cam_pos) = project_world_point(cam_origin, camera_3d, viewport_rect) {
-            let cam_active = matches!(active_drag, Some(SceneGadgetDrag::Camera { .. }))
+            let cam_active = cam_selected
+                || matches!(
+                    active_drag,
+                    Some(SceneGadgetDrag::Camera { .. } | SceneGadgetDrag::CameraGizmo { .. })
+                )
                 || hover.is_some_and(|h| h.distance(cam_pos) <= GADGET_HIT_RADIUS_PX);
-            let cam_cyan = egui::Color32::from_rgb(92, 196, 255);
             let frustum_col = egui::Color32::from_rgba_unmultiplied(
                 92,
                 196,
                 255,
-                if cam_active { 200 } else { 120 },
+                if cam_active { 210 } else { 120 },
             );
 
             let fwd = (showcase_camera.target - cam_origin).normalize_or_zero();
@@ -3541,17 +4278,25 @@ fn draw_scene_gadgets(
                 painter.line_segment(
                     [cam_pos, target_pos],
                     Stroke::new(
-                        1.0_f32,
+                        if cam_selected { 1.4_f32 } else { 1.0_f32 },
                         egui::Color32::from_rgba_unmultiplied(
                             92,
                             196,
                             255,
-                            if cam_active { 125 } else { 55 },
+                            if cam_selected {
+                                175
+                            } else if cam_active {
+                                125
+                            } else {
+                                55
+                            },
                         ),
                     ),
                 );
             }
 
+            let pos_selected = selected_showcase_camera == Some(ShowcaseCameraHandle::Position);
+            let ring_col = if pos_selected { target_gold } else { cam_cyan };
             let fill = if cam_active {
                 egui::Color32::from_rgba_unmultiplied(20, 48, 68, 235)
             } else {
@@ -3561,25 +4306,82 @@ fn draw_scene_gadgets(
             painter.circle_stroke(
                 cam_pos,
                 14.5,
-                Stroke::new(if cam_active { 2.2_f32 } else { 1.5_f32 }, cam_cyan),
+                Stroke::new(if cam_active { 2.2_f32 } else { 1.5_f32 }, ring_col),
             );
             painter.text(
                 cam_pos,
                 egui::Align2::CENTER_CENTER,
                 ToolIcon::SceneCamera.glyph(),
                 egui::FontId::proportional(15.5),
-                cam_cyan,
+                ring_col,
             );
             if cam_active {
+                let caption = match selected_showcase_camera {
+                    Some(ShowcaseCameraHandle::Position) => format!(
+                        "CAM RIG ({:.1}, {:.1}, {:.1}) · drag gizmo / click Target",
+                        cam_origin.x, cam_origin.y, cam_origin.z
+                    ),
+                    Some(ShowcaseCameraHandle::Target) => format!(
+                        "CAM d={:.1} · click Cam to move Rig",
+                        showcase_camera.distance
+                    ),
+                    None => format!(
+                        "CAM d={:.1} (click:gizmo / drag:move / 2x click:view)",
+                        showcase_camera.distance
+                    ),
+                };
                 painter.text(
                     cam_pos + egui::vec2(0.0, 21.0),
                     egui::Align2::CENTER_TOP,
-                    format!(
-                        "CAM d={:.1} (drag:move / Shift:pan / Ctrl:dolly / Scroll / 2x click)",
-                        showcase_camera.distance
-                    ),
+                    caption,
                     egui::FontId::monospace(10.0),
-                    cam_cyan,
+                    ring_col,
+                );
+            }
+        }
+
+        // Selectable Target Pivot diamond marker whenever Showcase Camera is selected.
+        if cam_selected {
+            if let Some(target_pos) =
+                project_world_point(showcase_camera.target, camera_3d, viewport_rect)
+            {
+                let target_selected =
+                    selected_showcase_camera == Some(ShowcaseCameraHandle::Target);
+                let target_hover =
+                    hover.is_some_and(|h| h.distance(target_pos) <= GADGET_HIT_RADIUS_PX);
+                let col = if target_selected || target_hover {
+                    target_gold
+                } else {
+                    cam_cyan
+                };
+                let r = if target_selected { 9.5 } else { 7.5 };
+                let diamond = vec![
+                    target_pos + egui::vec2(0.0, -r),
+                    target_pos + egui::vec2(r, 0.0),
+                    target_pos + egui::vec2(0.0, r),
+                    target_pos + egui::vec2(-r, 0.0),
+                ];
+                painter.add(egui::Shape::convex_polygon(
+                    diamond,
+                    egui::Color32::from_rgba_unmultiplied(
+                        col.r(),
+                        col.g(),
+                        col.b(),
+                        if target_selected { 90 } else { 42 },
+                    ),
+                    Stroke::new(if target_selected { 2.0_f32 } else { 1.4_f32 }, col),
+                ));
+                let t = showcase_camera.target;
+                painter.text(
+                    target_pos + egui::vec2(0.0, r + 9.0),
+                    egui::Align2::CENTER_TOP,
+                    if target_selected {
+                        format!("TARGET ({:.1}, {:.1}, {:.1})", t.x, t.y, t.z)
+                    } else {
+                        "TARGET (click)".to_string()
+                    },
+                    egui::FontId::monospace(9.5),
+                    col,
                 );
             }
         }
@@ -3798,9 +4600,9 @@ mod tests {
     }
 
     #[test]
-    fn scene_gadget_interaction_locked_during_free_view_or_preview() {
+    fn scene_gadget_interaction_coexists_with_free_view_and_locks_during_preview() {
         assert!(is_scene_gadget_interaction_enabled(false, false));
-        assert!(!is_scene_gadget_interaction_enabled(true, false));
+        assert!(is_scene_gadget_interaction_enabled(true, false));
         assert!(!is_scene_gadget_interaction_enabled(false, true));
         assert!(!is_scene_gadget_interaction_enabled(true, true));
     }
@@ -3902,6 +4704,7 @@ mod tests {
             start_world_pos: glam::Vec3::ZERO,
             parent_world_inv: glam::Mat4::IDENTITY,
             start_axis_t: 0.0,
+            start_plane_hit: glam::Vec3::ZERO,
         });
         cancel_gizmo_drag(&mut scene, &mut gizmo_drag);
         assert!(gizmo_drag.is_none());
@@ -4325,22 +5128,245 @@ mod tests {
             ..Default::default()
         };
         for rotate_hud_visible in [false, true] {
-            let _ = ctx.run(raw.clone(), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    let rect = ui.max_rect();
-                    show_camera_helper_dock(
-                        ui,
-                        rect,
-                        &mut scene,
-                        &mut tool,
-                        &mut free_view,
-                        &mut pan_view,
-                        &mut pan_axis_lock,
-                        &mut walk_view,
-                        rotate_hud_visible,
-                    );
+            for at_pan_bounds in [false, true] {
+                let mut sel_cam = at_pan_bounds.then_some(ShowcaseCameraHandle::Position);
+                let _ = ctx.run(raw.clone(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let rect = ui.max_rect();
+                        show_camera_helper_dock(
+                            ui,
+                            rect,
+                            &mut scene,
+                            &mut tool,
+                            &mut free_view,
+                            &mut pan_view,
+                            &mut pan_axis_lock,
+                            &mut walk_view,
+                            rotate_hud_visible,
+                            at_pan_bounds,
+                            &mut sel_cam,
+                        );
+                    });
                 });
-            });
+            }
         }
+    }
+
+    #[test]
+    fn ux1_camera_gizmo_coexistence_wer_shortcuts_pan_locks_and_planar_move() {
+        let mut scene = SceneState::new();
+        scene.active_mode = AppMode::LowPoly;
+        // Gizmo stays enabled alongside free_view so camera navigation and gizmos coexist.
+        assert!(is_transform_gizmo_enabled(
+            &scene,
+            ViewportInteractionTool::Select,
+            true,
+            false,
+            true
+        ));
+        assert!(!is_transform_gizmo_enabled(
+            &scene,
+            ViewportInteractionTool::Select,
+            false,
+            true,
+            true
+        ));
+
+        // Planar Move delta along XZ constrains Y strictly to 0.
+        let origin = glam::Vec3::new(1.0, 2.0, 3.0);
+        let start_hit = origin + glam::Vec3::new(0.3, 0.0, 0.3);
+        let delta_xz = compute_move_gizmo_world_delta(
+            GizmoAxis::XZ,
+            origin + glam::Vec3::new(2.3, 5.0, -1.7),
+            glam::Vec3::NEG_Y,
+            origin,
+            0.0,
+            start_hit,
+        )
+        .unwrap();
+        assert!((delta_xz.x - 2.0).abs() < 1e-4);
+        assert!(delta_xz.y.abs() < 1e-5);
+        assert!((delta_xz.z + 2.0).abs() < 1e-4);
+
+        // Showcase camera Position handle translates both position & target together;
+        // Target handle moves pivot while keeping eye position fixed.
+        let start_cam = OrbitCamera::default_showcase();
+        let start_eye = start_cam.position();
+        let mut cam_pos_move = start_cam;
+        apply_showcase_camera_world_delta(
+            &mut cam_pos_move,
+            start_cam,
+            ShowcaseCameraHandle::Position,
+            glam::Vec3::new(3.0, 1.0, -2.0),
+        );
+        assert!(
+            (cam_pos_move.target - (start_cam.target + glam::Vec3::new(3.0, 1.0, -2.0))).length()
+                < 1e-4
+        );
+        assert!(
+            (cam_pos_move.position() - (start_eye + glam::Vec3::new(3.0, 1.0, -2.0))).length()
+                < 1e-4
+        );
+
+        let mut cam_tgt_move = start_cam;
+        apply_showcase_camera_world_delta(
+            &mut cam_tgt_move,
+            start_cam,
+            ShowcaseCameraHandle::Target,
+            glam::Vec3::new(1.5, 0.5, 0.0),
+        );
+        assert!(
+            (cam_tgt_move.target - (start_cam.target + glam::Vec3::new(1.5, 0.5, 0.0))).length()
+                < 1e-4
+        );
+        assert!(
+            (cam_tgt_move.position() - start_eye).length() < 1e-3,
+            "Target handle must keep camera eye fixed"
+        );
+
+        // H / V pan axis lock toggling.
+        let mut lock = PanAxisLock::Free;
+        assert!(toggle_pan_axis_lock_from_key(&mut lock, true, false));
+        assert_eq!(lock, PanAxisLock::Horizontal);
+        assert!(toggle_pan_axis_lock_from_key(&mut lock, true, false));
+        assert_eq!(lock, PanAxisLock::Free);
+        assert!(toggle_pan_axis_lock_from_key(&mut lock, false, true));
+        assert_eq!(lock, PanAxisLock::Vertical);
+        assert!(toggle_pan_axis_lock_from_key(&mut lock, false, true));
+        assert_eq!(lock, PanAxisLock::Free);
+
+        // W / E / R shortcuts switch Move / Rotate / Scale and exit free_view / pan_view;
+        // H / V work during Pan mode; Esc exits camera selection and free_view cleanly.
+        let ctx = egui::Context::default();
+        let mut gizmo_mode = TransformGizmoMode::Move;
+        let mut show_gizmo = false;
+        let mut tool = ViewportInteractionTool::Edit;
+        let mut free_view = true;
+        let mut pan_view = true;
+        let mut pan_lock = PanAxisLock::Free;
+        let mut walk_view = false;
+        let mut render_preview = true;
+        let mut sel_cam = Some(ShowcaseCameraHandle::Position);
+
+        let press_key = |key: egui::Key| egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+
+        // H in Pan mode switches pan_lock to Horizontal.
+        let _ = ctx.run(press_key(egui::Key::H), |ctx| {
+            assert!(handle_viewport_navigation_shortcuts(
+                ctx,
+                &mut scene,
+                &mut gizmo_mode,
+                &mut show_gizmo,
+                &mut tool,
+                &mut free_view,
+                &mut pan_view,
+                &mut pan_lock,
+                &mut walk_view,
+                &mut render_preview,
+                &mut sel_cam,
+            ));
+        });
+        assert_eq!(pan_lock, PanAxisLock::Horizontal);
+
+        // E switches to Rotate gizmo and clears free_view / pan_view / render_preview / sel_cam.
+        let _ = ctx.run(press_key(egui::Key::E), |ctx| {
+            assert!(handle_viewport_navigation_shortcuts(
+                ctx,
+                &mut scene,
+                &mut gizmo_mode,
+                &mut show_gizmo,
+                &mut tool,
+                &mut free_view,
+                &mut pan_view,
+                &mut pan_lock,
+                &mut walk_view,
+                &mut render_preview,
+                &mut sel_cam,
+            ));
+        });
+        assert_eq!(gizmo_mode, TransformGizmoMode::Rotate);
+        assert!(show_gizmo && !free_view && !pan_view && !render_preview);
+        assert!(sel_cam.is_none());
+
+        // R switches to Scale; W switches back to Move.
+        let _ = ctx.run(press_key(egui::Key::R), |ctx| {
+            assert!(handle_viewport_navigation_shortcuts(
+                ctx,
+                &mut scene,
+                &mut gizmo_mode,
+                &mut show_gizmo,
+                &mut tool,
+                &mut free_view,
+                &mut pan_view,
+                &mut pan_lock,
+                &mut walk_view,
+                &mut render_preview,
+                &mut sel_cam,
+            ));
+        });
+        assert_eq!(gizmo_mode, TransformGizmoMode::Scale);
+
+        let _ = ctx.run(press_key(egui::Key::W), |ctx| {
+            assert!(handle_viewport_navigation_shortcuts(
+                ctx,
+                &mut scene,
+                &mut gizmo_mode,
+                &mut show_gizmo,
+                &mut tool,
+                &mut free_view,
+                &mut pan_view,
+                &mut pan_lock,
+                &mut walk_view,
+                &mut render_preview,
+                &mut sel_cam,
+            ));
+        });
+        assert_eq!(gizmo_mode, TransformGizmoMode::Move);
+
+        // Esc deselects showcase camera first, then exits free_view on next press.
+        sel_cam = Some(ShowcaseCameraHandle::Target);
+        free_view = true;
+        let _ = ctx.run(press_key(egui::Key::Escape), |ctx| {
+            assert!(handle_viewport_navigation_shortcuts(
+                ctx,
+                &mut scene,
+                &mut gizmo_mode,
+                &mut show_gizmo,
+                &mut tool,
+                &mut free_view,
+                &mut pan_view,
+                &mut pan_lock,
+                &mut walk_view,
+                &mut render_preview,
+                &mut sel_cam,
+            ));
+        });
+        assert!(sel_cam.is_none());
+        assert!(free_view);
+        let _ = ctx.run(press_key(egui::Key::Escape), |ctx| {
+            assert!(handle_viewport_navigation_shortcuts(
+                ctx,
+                &mut scene,
+                &mut gizmo_mode,
+                &mut show_gizmo,
+                &mut tool,
+                &mut free_view,
+                &mut pan_view,
+                &mut pan_lock,
+                &mut walk_view,
+                &mut render_preview,
+                &mut sel_cam,
+            ));
+        });
+        assert!(!free_view);
     }
 }

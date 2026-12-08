@@ -710,6 +710,8 @@ pub struct ViewportRenderer {
     last_gizmo_mode: TransformGizmoMode,
     show_gizmo: bool,
     last_show_gizmo: bool,
+    gizmo_origin_override: Option<[f32; 3]>,
+    last_gizmo_origin_override: Option<[f32; 3]>,
     placement_ghost: Option<PlacementGhost>,
     last_placement_ghost: Option<PlacementGhost>,
     walkthrough_capsule: Option<WalkthroughCapsuleOverlay>,
@@ -837,6 +839,8 @@ impl ViewportRenderer {
             last_gizmo_mode: TransformGizmoMode::Move,
             show_gizmo: true,
             last_show_gizmo: true,
+            gizmo_origin_override: None,
+            last_gizmo_origin_override: None,
             placement_ghost: None,
             last_placement_ghost: None,
             walkthrough_capsule: None,
@@ -1162,6 +1166,11 @@ impl ViewportRenderer {
         self.show_gizmo = show;
     }
 
+    /// Overrides the 3D Move gizmo world origin (e.g. when the Showcase Camera or its Target is selected).
+    pub fn set_gizmo_origin_override(&mut self, origin: Option<[f32; 3]>) {
+        self.gizmo_origin_override = origin;
+    }
+
     /// Sets or clears the 3D wireframe ghost box shown during interactive object placement.
     pub fn set_placement_ghost(&mut self, ghost: Option<PlacementGhost>) {
         self.placement_ghost = ghost;
@@ -1262,7 +1271,8 @@ impl ViewportRenderer {
             let hover_changed = self.last_hover_voxel != hover_voxel;
             let gizmo_changed = self.last_gizmo_axis != active_gizmo_axis
                 || self.last_gizmo_mode != self.gizmo_mode
-                || self.last_show_gizmo != self.show_gizmo;
+                || self.last_show_gizmo != self.show_gizmo
+                || self.last_gizmo_origin_override != self.gizmo_origin_override;
             let ghost_changed = self.last_placement_ghost != self.placement_ghost;
             let capsule_changed = self.last_walkthrough_capsule != self.walkthrough_capsule;
             let light_angles = (scene.light_azimuth, scene.light_elevation);
@@ -1282,6 +1292,7 @@ impl ViewportRenderer {
                     active_gizmo_axis,
                     self.gizmo_mode,
                     self.show_gizmo,
+                    self.gizmo_origin_override,
                     self.placement_ghost,
                     self.walkthrough_capsule,
                 );
@@ -1289,6 +1300,7 @@ impl ViewportRenderer {
                 self.last_gizmo_axis = active_gizmo_axis;
                 self.last_gizmo_mode = self.gizmo_mode;
                 self.last_show_gizmo = self.show_gizmo;
+                self.last_gizmo_origin_override = self.gizmo_origin_override;
                 self.last_placement_ghost = self.placement_ghost;
                 self.last_walkthrough_capsule = self.walkthrough_capsule;
                 self.last_light_angles = light_angles;

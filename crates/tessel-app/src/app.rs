@@ -59,6 +59,7 @@ struct StudioState {
     show_transform_gizmo: bool,
     outliner_rename: ui::inspector::OutlinerRenameState,
     scene_gadget_drag: Option<ui::viewport::SceneGadgetDrag>,
+    selected_showcase_camera: Option<ui::viewport::ShowcaseCameraHandle>,
     gadget_visibility: ui::viewport::ViewportGadgetVisibility,
     interaction_tool: ui::viewport::ViewportInteractionTool,
     free_view: bool,
@@ -74,6 +75,10 @@ struct StudioState {
     quick_start: ui::quick_start::QuickStartState,
     walkthrough_bvh: TwoLevelBvh,
     walkthrough_character: Option<WalkthroughCharacterState>,
+    walkthrough_camera_view: ui::view_renderer_bar::WalkthroughCameraView,
+    walkthrough_third_person_distance: f32,
+    walkthrough_character_preset: ui::view_renderer_bar::WalkthroughCharacterPreset,
+    walkthrough_character_config: WalkthroughCharacterConfig,
     about_open: bool,
     shortcuts_open: bool,
     confirm_new_project: bool,
@@ -1607,8 +1612,9 @@ impl StudioState {
         self.show_transform_gizmo = true;
         self.outliner_rename.clear();
         self.scene_gadget_drag = None;
+        self.selected_showcase_camera = None;
         self.interaction_tool = ui::viewport::ViewportInteractionTool::Select;
-        self.free_view = true;
+        self.free_view = false;
         self.pan_view = false;
         self.pan_axis_lock = tessel_render::PanAxisLock::Free;
         self.walk_view = false;
@@ -1626,6 +1632,7 @@ impl StudioState {
         self.pending_quick_start_confirm = None;
         self.pending_close_tab = None;
         self.walkthrough_character = None;
+        self.walkthrough_camera_view = ui::view_renderer_bar::WalkthroughCameraView::ThirdPerson;
     }
 
     fn open_loaded_bundle_in_gui(
@@ -1683,43 +1690,102 @@ impl StudioState {
             self.free_view = true;
             self.pan_view = false;
             self.walk_view = false;
+            self.selected_showcase_camera = None;
             self.interaction_tool = ui::viewport::ViewportInteractionTool::Select;
             tab.scene.lowpoly_paint_mode = false;
             tab.scene.sculpt_mode = false;
             tab.scene.weight_paint_mode = false;
             self.walkthrough_bvh.sync(&tab.scene);
             if next_helper == ViewRendererHelper::SpawnCharacterHelper {
+                if tab.camera_3d.distance > 1.0 {
+                    self.walkthrough_third_person_distance = tab.camera_3d.distance;
+                }
                 let target = tab.camera_3d.target;
                 let yaw = tab.camera_3d.yaw;
-                self.walkthrough_character = Some(tessel_core::spawn_walkthrough_character(
+                let spawned = tessel_core::spawn_walkthrough_character(
                     &tab.scene,
                     &self.walkthrough_bvh,
                     [target.x, target.z],
                     target.y,
                     yaw,
-                    WalkthroughCharacterConfig::default(),
-                ));
+                    self.walkthrough_character_config,
+                );
+                ui::view_renderer_bar::apply_walkthrough_camera_pose(
+                    &mut tab.camera_3d,
+                    &spawned,
+                    self.walkthrough_camera_view,
+                );
+                self.walkthrough_character = Some(spawned);
             } else {
+                if self.walkthrough_camera_view
+                    == ui::view_renderer_bar::WalkthroughCameraView::FirstPersonEye
+                {
+                    tab.camera_3d
+                        .set_distance(self.walkthrough_third_person_distance.max(2.0));
+                }
                 self.walkthrough_character = None;
             }
         } else {
+            if self.walkthrough_camera_view
+                == ui::view_renderer_bar::WalkthroughCameraView::FirstPersonEye
+            {
+                tab.camera_3d
+                    .set_distance(self.walkthrough_third_person_distance.max(2.0));
+            }
             self.walkthrough_character = None;
+            self.free_view = false;
+        }
+    }
+
+    fn set_walkthrough_camera_view(
+        &mut self,
+        next_view: ui::view_renderer_bar::WalkthroughCameraView,
+    ) {
+        if self.walkthrough_camera_view == next_view {
+            return;
+        }
+        let tab = self.tabs.active_mut();
+        match next_view {
+            ui::view_renderer_bar::WalkthroughCameraView::FirstPersonEye => {
+                if tab.camera_3d.distance > 0.8 {
+                    self.walkthrough_third_person_distance = tab.camera_3d.distance;
+                }
+            }
+            ui::view_renderer_bar::WalkthroughCameraView::ThirdPerson => {
+                tab.camera_3d
+                    .set_distance(self.walkthrough_third_person_distance.max(2.5));
+            }
+        }
+        self.walkthrough_camera_view = next_view;
+        tab.camera_3d_target = None;
+        if let Some(ch) = self.walkthrough_character.as_ref() {
+            ui::view_renderer_bar::apply_walkthrough_camera_pose(
+                &mut tab.camera_3d,
+                ch,
+                self.walkthrough_camera_view,
+            );
         }
     }
 
     fn respawn_walkthrough_character(&mut self) {
-        let tab = self.tabs.active();
+        let tab = self.tabs.active_mut();
         self.walkthrough_bvh.sync(&tab.scene);
         let target = tab.camera_3d.target;
         let yaw = tab.camera_3d.yaw;
-        self.walkthrough_character = Some(tessel_core::spawn_walkthrough_character(
+        let spawned = tessel_core::spawn_walkthrough_character(
             &tab.scene,
             &self.walkthrough_bvh,
             [target.x, target.z],
             target.y,
             yaw,
-            WalkthroughCharacterConfig::default(),
-        ));
+            self.walkthrough_character_config,
+        );
+        ui::view_renderer_bar::apply_walkthrough_camera_pose(
+            &mut tab.camera_3d,
+            &spawned,
+            self.walkthrough_camera_view,
+        );
+        self.walkthrough_character = Some(spawned);
     }
 
     fn open_virtual_studio_for_node(
@@ -1887,9 +1953,10 @@ impl Default for StudioState {
             show_transform_gizmo: true,
             outliner_rename: ui::inspector::OutlinerRenameState::default(),
             scene_gadget_drag: None,
+            selected_showcase_camera: None,
             gadget_visibility: ui::viewport::ViewportGadgetVisibility::default(),
             interaction_tool: ui::viewport::ViewportInteractionTool::default(),
-            free_view: true,
+            free_view: false,
             pan_view: false,
             pan_axis_lock: tessel_render::PanAxisLock::Free,
             walk_view: false,
@@ -1907,6 +1974,11 @@ impl Default for StudioState {
             },
             walkthrough_bvh: TwoLevelBvh::new(),
             walkthrough_character: None,
+            walkthrough_camera_view: ui::view_renderer_bar::WalkthroughCameraView::ThirdPerson,
+            walkthrough_third_person_distance: 4.5,
+            walkthrough_character_preset:
+                ui::view_renderer_bar::WalkthroughCharacterPreset::HumanStandard,
+            walkthrough_character_config: WalkthroughCharacterConfig::default(),
             about_open: false,
             shortcuts_open: false,
             confirm_new_project: false,
@@ -2252,6 +2324,19 @@ impl GpuState {
                                 }
                             }
                             ViewRendererHelper::SpawnCharacterHelper => {
+                                let toggle_eye_cam = ctx.input(|i| {
+                                    !i.modifiers.command
+                                        && !i.modifiers.ctrl
+                                        && !i.modifiers.alt
+                                        && !i.modifiers.shift
+                                        && i.key_pressed(egui::Key::C)
+                                });
+                                if toggle_eye_cam {
+                                    studio.set_walkthrough_camera_view(
+                                        studio.walkthrough_camera_view.toggled(),
+                                    );
+                                    ctx.request_repaint();
+                                }
                                 let tab = studio.tabs.active_mut();
                                 studio.walkthrough_bvh.sync(&tab.scene);
                                 if studio.walkthrough_character.is_none() {
@@ -2263,7 +2348,7 @@ impl GpuState {
                                             [t.x, t.z],
                                             t.y,
                                             tab.camera_3d.yaw,
-                                            WalkthroughCharacterConfig::default(),
+                                            studio.walkthrough_character_config,
                                         ));
                                 }
                                 if let Some(ch) = studio.walkthrough_character.as_mut() {
@@ -2282,8 +2367,11 @@ impl GpuState {
                                         step_dt,
                                     );
                                     tab.camera_3d_target = None;
-                                    tab.camera_3d.target = ch.feet_position
-                                        + glam::Vec3::Y * (ch.config.height * 0.78);
+                                    ui::view_renderer_bar::apply_walkthrough_camera_pose(
+                                        &mut tab.camera_3d,
+                                        ch,
+                                        studio.walkthrough_camera_view,
+                                    );
                                     if forward != 0.0
                                         || right != 0.0
                                         || jump_pressed
@@ -2310,6 +2398,7 @@ impl GpuState {
             {
                 if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                     studio.walk_view = false;
+                    studio.free_view = false;
                 } else {
                     let (forward, right, sprint, dt) = ctx.input(|i| {
                         let mut f = 0.0_f32;
@@ -2356,6 +2445,21 @@ impl GpuState {
                 ) {
                     tracing::error!("{err}");
                     studio.last_error = Some(err);
+                }
+                if ui::viewport::handle_viewport_navigation_shortcuts(
+                    ctx,
+                    &mut tab.scene,
+                    &mut studio.gizmo_mode,
+                    &mut studio.show_transform_gizmo,
+                    &mut studio.interaction_tool,
+                    &mut studio.free_view,
+                    &mut studio.pan_view,
+                    &mut studio.pan_axis_lock,
+                    &mut studio.walk_view,
+                    &mut tab.render_preview,
+                    &mut studio.selected_showcase_camera,
+                ) {
+                    ctx.request_repaint();
                 }
             }
             if !ctx.wants_keyboard_input()
@@ -2474,6 +2578,9 @@ impl GpuState {
                     ctx,
                     studio.tabs.active().scene.view_renderer,
                     studio.walkthrough_character.as_ref(),
+                    studio.walkthrough_camera_view,
+                    studio.walkthrough_character_preset,
+                    studio.walkthrough_character_config,
                 );
                 if bar_act != ui::view_renderer_bar::ViewRendererBarAction::None {
                     vr_bar_action = bar_act;
@@ -2490,6 +2597,7 @@ impl GpuState {
                     &tab.camera_2d,
                     studio.free_view,
                     studio.pan_view,
+                    studio.pan_axis_lock,
                     studio.walk_view,
                     tab.is_dirty(),
                 );
@@ -2564,7 +2672,7 @@ impl GpuState {
             }
             let (vp_size, hv, g_axis, p_ghost) = {
                 let tab = studio.tabs.active_mut();
-                ui::viewport::show_viewport(
+                let out = ui::viewport::show_viewport(
                     ctx,
                     self.viewport_texture_id,
                     &mut tab.scene,
@@ -2581,6 +2689,7 @@ impl GpuState {
                     &mut studio.rotate_axis_mode,
                     &mut studio.show_transform_gizmo,
                     &mut studio.scene_gadget_drag,
+                    &mut studio.selected_showcase_camera,
                     &mut studio.gadget_visibility,
                     &mut studio.interaction_tool,
                     &mut studio.free_view,
@@ -2588,7 +2697,22 @@ impl GpuState {
                     &mut studio.pan_axis_lock,
                     &mut studio.walk_view,
                     &mut tab.render_preview,
-                )
+                );
+                if tab.scene.view_renderer.active
+                    && tab.scene.view_renderer.active_helper
+                        == ViewRendererHelper::SpawnCharacterHelper
+                    && studio.walkthrough_camera_view
+                        == ui::view_renderer_bar::WalkthroughCameraView::FirstPersonEye
+                {
+                    if let Some(ch) = studio.walkthrough_character.as_ref() {
+                        ui::view_renderer_bar::apply_walkthrough_camera_pose(
+                            &mut tab.camera_3d,
+                            ch,
+                            studio.walkthrough_camera_view,
+                        );
+                    }
+                }
+                out
             };
             desired_viewport = vp_size;
             hover_voxel = hv;
@@ -3858,6 +3982,39 @@ impl GpuState {
                 studio.respawn_walkthrough_character();
                 ui_dirty_post_ui = true;
             }
+            ui::view_renderer_bar::ViewRendererBarAction::SetCameraView(view) => {
+                studio.set_walkthrough_camera_view(view);
+                ui_dirty_post_ui = true;
+            }
+            ui::view_renderer_bar::ViewRendererBarAction::SetCharacterPreset(preset) => {
+                studio.walkthrough_character_preset = preset;
+                let updated = preset.apply_to(studio.walkthrough_character_config);
+                studio.walkthrough_character_config = updated;
+                if let Some(ch) = studio.walkthrough_character.as_mut() {
+                    ch.config = updated;
+                    ui::view_renderer_bar::apply_walkthrough_camera_pose(
+                        &mut studio.tabs.active_mut().camera_3d,
+                        ch,
+                        studio.walkthrough_camera_view,
+                    );
+                }
+                ui_dirty_post_ui = true;
+            }
+            ui::view_renderer_bar::ViewRendererBarAction::UpdateCharacterConfig(cfg) => {
+                let sanitized = cfg.sanitized();
+                studio.walkthrough_character_preset =
+                    ui::view_renderer_bar::WalkthroughCharacterPreset::Custom;
+                studio.walkthrough_character_config = sanitized;
+                if let Some(ch) = studio.walkthrough_character.as_mut() {
+                    ch.config = sanitized;
+                    ui::view_renderer_bar::apply_walkthrough_camera_pose(
+                        &mut studio.tabs.active_mut().camera_3d,
+                        ch,
+                        studio.walkthrough_camera_view,
+                    );
+                }
+                ui_dirty_post_ui = true;
+            }
             ui::view_renderer_bar::ViewRendererBarAction::ExitViewRenderer => {
                 studio.set_view_renderer_mode(false, None, Some(&self.egui_ctx));
                 ui_dirty_post_ui = true;
@@ -4307,9 +4464,26 @@ impl GpuState {
             studio.tabs.active().render_preview,
             studio.show_transform_gizmo,
         );
+        let cam_gizmo_origin = {
+            let tab = studio.tabs.active();
+            (!tab.render_preview
+                && !tab.scene.is_view_renderer_locked()
+                && tab.scene.active_mode != tessel_core::AppMode::Pixel
+                && studio.gadget_visibility.camera)
+                .then_some(studio.selected_showcase_camera)
+                .flatten()
+                .map(|handle| {
+                    ui::viewport::showcase_camera_handle_world_pos(&tab.showcase_camera, handle)
+                        .to_array()
+                })
+        };
         let walkthrough_capsule = {
             let vr = studio.tabs.active().scene.view_renderer;
-            if vr.active && vr.active_helper == ViewRendererHelper::SpawnCharacterHelper {
+            if vr.active
+                && vr.active_helper == ViewRendererHelper::SpawnCharacterHelper
+                && studio.walkthrough_camera_view
+                    == ui::view_renderer_bar::WalkthroughCameraView::ThirdPerson
+            {
                 studio
                     .walkthrough_character
                     .map(|ch| WalkthroughCapsuleOverlay {
@@ -4325,7 +4499,10 @@ impl GpuState {
             }
         };
         self.viewport_renderer.set_gizmo_mode(studio.gizmo_mode);
-        self.viewport_renderer.set_show_gizmo(show_3d_gizmo);
+        self.viewport_renderer
+            .set_show_gizmo(show_3d_gizmo || cam_gizmo_origin.is_some());
+        self.viewport_renderer
+            .set_gizmo_origin_override(cam_gizmo_origin);
         self.viewport_renderer.set_placement_ghost(placement_ghost);
         self.viewport_renderer
             .set_walkthrough_capsule(walkthrough_capsule);

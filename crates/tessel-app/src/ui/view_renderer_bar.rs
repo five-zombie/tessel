@@ -1,14 +1,124 @@
 use egui::{CornerRadius, Frame, Margin, RichText, Stroke};
-use tessel_core::{ViewRendererHelper, ViewRendererState, WalkthroughCharacterState};
+use glam::Vec3;
+use tessel_core::{
+    ViewRendererHelper, ViewRendererState, WalkthroughCharacterConfig, WalkthroughCharacterState,
+};
+use tessel_render::{OrbitCamera, MIN_CAMERA_DISTANCE};
 
 use super::theme::tokens;
 
-/// Actions emitted by the `View Renderer` read-only walkthrough top bar (`MF5c`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Camera perspective mode while inspecting with `Spawn Character Helper` (`UX1`, `au-012`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WalkthroughCameraView {
+    /// Orbits around the character capsule torso/head so the creator sees the capsule silhouette.
+    #[default]
+    ThirdPerson,
+    /// Places the camera directly at the character's eye position (`height * eye_height_ratio`).
+    FirstPersonEye,
+}
+
+impl WalkthroughCameraView {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ThirdPerson => "3rd Person",
+            Self::FirstPersonEye => "1st Person (Eye)",
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::ThirdPerson => Self::FirstPersonEye,
+            Self::FirstPersonEye => Self::ThirdPerson,
+        }
+    }
+}
+
+/// Built-in physical character height / step-up presets for `Spawn Character Helper` (`UX1`, `au-012`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WalkthroughCharacterPreset {
+    #[default]
+    HumanStandard,
+    ShortScout,
+    TallHero,
+    Custom,
+}
+
+impl WalkthroughCharacterPreset {
+    pub const BUILTIN: [Self; 3] = [Self::HumanStandard, Self::ShortScout, Self::TallHero];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::HumanStandard => "Human (1.75m / 0.35m)",
+            Self::ShortScout => "Short (1.20m / 0.25m)",
+            Self::TallHero => "Tall (2.10m / 0.45m)",
+            Self::Custom => "Custom",
+        }
+    }
+
+    /// Applies preset dimensions `(height, radius, step_up_height)` to `base` and sanitizes.
+    pub fn apply_to(self, base: WalkthroughCharacterConfig) -> WalkthroughCharacterConfig {
+        let mut cfg = base;
+        match self {
+            Self::HumanStandard => {
+                cfg.height = 1.75;
+                cfg.radius = 0.30;
+                cfg.step_up_height = 0.35;
+            }
+            Self::ShortScout => {
+                cfg.height = 1.20;
+                cfg.radius = 0.24;
+                cfg.step_up_height = 0.25;
+            }
+            Self::TallHero => {
+                cfg.height = 2.10;
+                cfg.radius = 0.35;
+                cfg.step_up_height = 0.45;
+            }
+            Self::Custom => {}
+        }
+        cfg.sanitized()
+    }
+}
+
+/// Positions `camera` for the active `Spawn Character Helper` perspective (`ThirdPerson` vs `FirstPersonEye`).
+/// In `FirstPersonEye`, aligns `camera.position()` directly to the character's eye level while looking
+/// forward along `(camera.yaw, camera.pitch)`.
+pub fn apply_walkthrough_camera_pose(
+    camera: &mut OrbitCamera,
+    ch: &WalkthroughCharacterState,
+    view: WalkthroughCameraView,
+) {
+    match view {
+        WalkthroughCameraView::ThirdPerson => {
+            camera.target = ch.feet_position + Vec3::Y * (ch.config.height * 0.78);
+        }
+        WalkthroughCameraView::FirstPersonEye => {
+            let eye_pos =
+                ch.feet_position + Vec3::Y * (ch.config.height * ch.config.eye_height_ratio);
+            camera.distance = MIN_CAMERA_DISTANCE;
+            let cos_p = camera.pitch.cos();
+            let offset = Vec3::new(
+                MIN_CAMERA_DISTANCE * cos_p * camera.yaw.sin(),
+                MIN_CAMERA_DISTANCE * camera.pitch.sin(),
+                MIN_CAMERA_DISTANCE * cos_p * camera.yaw.cos(),
+            );
+            let next_target = eye_pos - offset;
+            if next_target.is_finite() {
+                camera.target = next_target;
+            }
+        }
+    }
+}
+
+/// Actions emitted by the `View Renderer` read-only walkthrough top bar (`MF5c`, `UX1`).
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ViewRendererBarAction {
     None,
     SetHelper(ViewRendererHelper),
     RespawnCharacter,
+    SetCameraView(WalkthroughCameraView),
+    SetCharacterPreset(WalkthroughCharacterPreset),
+    UpdateCharacterConfig(WalkthroughCharacterConfig),
     ExitViewRenderer,
 }
 
@@ -18,6 +128,9 @@ pub fn show_view_renderer_bar(
     ctx: &egui::Context,
     view_state: ViewRendererState,
     character: Option<&WalkthroughCharacterState>,
+    camera_view: WalkthroughCameraView,
+    char_preset: WalkthroughCharacterPreset,
+    char_config: WalkthroughCharacterConfig,
 ) -> ViewRendererBarAction {
     if !view_state.active {
         return ViewRendererBarAction::None;
@@ -30,10 +143,10 @@ pub fn show_view_renderer_bar(
         .stroke(Stroke::new(1.0_f32, tokens::PRIMARY));
 
     egui::TopBottomPanel::top("tessel_view_renderer_bar")
-        .exact_height(34.0)
+        .min_height(34.0)
         .frame(frame)
         .show(ctx, |ui| {
-            ui.horizontal_centered(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 Frame::NONE
                     .fill(tokens::PRIMARY_CONTAINER)
                     .corner_radius(CornerRadius::same(4))
@@ -64,7 +177,7 @@ pub fn show_view_renderer_bar(
                     (
                         ViewRendererHelper::SpawnCharacterHelper,
                         "Spawn Character Helper",
-                        "Physical human test capsule (1.75m, r=0.30m, step<=0.35m, slope<=45deg): WASD + Space jump",
+                        "Physical human test capsule (WASD + Space jump, C toggles 1st/3rd person eye-cam)",
                     ),
                 ] {
                     let active = view_state.active_helper == helper;
@@ -90,6 +203,88 @@ pub fn show_view_renderer_bar(
                 }
 
                 if view_state.active_helper == ViewRendererHelper::SpawnCharacterHelper {
+                    let is_fp = camera_view == WalkthroughCameraView::FirstPersonEye;
+                    let cam_btn = egui::Button::new(
+                        RichText::new(camera_view.label())
+                            .strong()
+                            .size(10.5)
+                            .color(if is_fp {
+                                tokens::ON_PRIMARY
+                            } else {
+                                tokens::ON_SURFACE
+                            }),
+                    )
+                    .fill(if is_fp {
+                        tokens::PRIMARY_CONTAINER
+                    } else {
+                        tokens::SURFACE_LOW
+                    })
+                    .corner_radius(CornerRadius::same(4));
+                    if ui
+                        .add(cam_btn)
+                        .on_hover_text(
+                            "Toggle Third-Person orbit vs First-Person Eye-Cam (shortcut: C)",
+                        )
+                        .clicked()
+                    {
+                        action = ViewRendererBarAction::SetCameraView(camera_view.toggled());
+                    }
+
+                    let mut selected_preset = char_preset;
+                    egui::ComboBox::from_id_salt("tessel_vr_char_preset")
+                        .width(138.0)
+                        .selected_text(selected_preset.label())
+                        .show_ui(ui, |ui| {
+                            for preset in WalkthroughCharacterPreset::BUILTIN {
+                                if ui
+                                    .selectable_label(selected_preset == preset, preset.label())
+                                    .clicked()
+                                {
+                                    selected_preset = preset;
+                                }
+                            }
+                            if selected_preset == WalkthroughCharacterPreset::Custom {
+                                let _ = ui.selectable_label(
+                                    true,
+                                    WalkthroughCharacterPreset::Custom.label(),
+                                );
+                            }
+                        });
+                    if selected_preset != char_preset {
+                        action = ViewRendererBarAction::SetCharacterPreset(selected_preset);
+                    }
+
+                    let mut edited_cfg = char_config;
+                    let mut cfg_changed = false;
+                    cfg_changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut edited_cfg.height)
+                                .speed(0.02)
+                                .range(0.70..=3.50)
+                                .fixed_decimals(2)
+                                .prefix("H ")
+                                .suffix("m"),
+                        )
+                        .on_hover_text("Character capsule height in meters (switches to Custom preset)")
+                        .changed();
+                    cfg_changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut edited_cfg.step_up_height)
+                                .speed(0.01)
+                                .range(0.05..=0.80)
+                                .fixed_decimals(2)
+                                .prefix("Step ")
+                                .suffix("m"),
+                        )
+                        .on_hover_text(
+                            "Maximum stair riser step-up height in meters (switches to Custom preset)",
+                        )
+                        .changed();
+                    if cfg_changed {
+                        action =
+                            ViewRendererBarAction::UpdateCharacterConfig(edited_cfg.sanitized());
+                    }
+
                     if ui
                         .add(
                             egui::Button::new(
@@ -128,11 +323,8 @@ pub fn show_view_renderer_bar(
                         );
                         ui.label(
                             RichText::new(format!(
-                                "pos: ({:.1}, {:.2}, {:.1}) · h={:.2}m",
-                                ch.feet_position.x,
-                                ch.feet_position.y,
-                                ch.feet_position.z,
-                                ch.config.height
+                                "pos: ({:.1}, {:.2}, {:.1})",
+                                ch.feet_position.x, ch.feet_position.y, ch.feet_position.z,
                             ))
                             .monospace()
                             .size(10.5)
@@ -167,8 +359,6 @@ pub fn show_view_renderer_bar(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glam::Vec3;
-    use tessel_core::WalkthroughCharacterConfig;
 
     #[test]
     fn view_renderer_bar_renders_noclip_and_character_helper_telemetry() {
@@ -184,16 +374,59 @@ mod tests {
             active: true,
             active_helper: ViewRendererHelper::SpawnCharacterHelper,
         };
-        let ch = WalkthroughCharacterState::new(
-            Vec3::new(1.0, 0.0, -2.0),
-            0.0,
-            WalkthroughCharacterConfig::default(),
-        );
+        let cfg = WalkthroughCharacterConfig::default();
+        let ch = WalkthroughCharacterState::new(Vec3::new(1.0, 0.0, -2.0), 0.0, cfg);
         let mut act = ViewRendererBarAction::None;
         let out = ctx.run(raw, |ctx| {
-            act = show_view_renderer_bar(ctx, state, Some(&ch));
+            act = show_view_renderer_bar(
+                ctx,
+                state,
+                Some(&ch),
+                WalkthroughCameraView::FirstPersonEye,
+                WalkthroughCharacterPreset::HumanStandard,
+                cfg,
+            );
         });
         assert_eq!(act, ViewRendererBarAction::None);
         assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
+    fn ux1_walkthrough_eye_cam_and_character_presets_align_accurately() {
+        let short_cfg =
+            WalkthroughCharacterPreset::ShortScout.apply_to(WalkthroughCharacterConfig::default());
+        assert!((short_cfg.height - 1.20).abs() < 1e-4);
+        assert!((short_cfg.step_up_height - 0.25).abs() < 1e-4);
+
+        let tall_cfg =
+            WalkthroughCharacterPreset::TallHero.apply_to(WalkthroughCharacterConfig::default());
+        assert!((tall_cfg.height - 2.10).abs() < 1e-4);
+        assert!((tall_cfg.step_up_height - 0.45).abs() < 1e-4);
+
+        let ch = WalkthroughCharacterState::new(Vec3::new(3.0, 1.0, -4.0), 0.0, tall_cfg);
+        let expected_eye =
+            ch.feet_position + Vec3::Y * (ch.config.height * ch.config.eye_height_ratio);
+
+        let mut cam = OrbitCamera::new();
+        cam.yaw = 0.45;
+        cam.pitch = -0.15;
+        cam.distance = 6.0;
+        apply_walkthrough_camera_pose(&mut cam, &ch, WalkthroughCameraView::FirstPersonEye);
+        assert!(
+            (cam.position() - expected_eye).length() < 1e-4,
+            "1st-person eye-cam position {:?} must match character eye {:?}",
+            cam.position(),
+            expected_eye
+        );
+        assert!((cam.distance - MIN_CAMERA_DISTANCE).abs() < 1e-5);
+        // Gaze vector (target - position) must align horizontally with (-sin(yaw), -cos(yaw)).
+        let gaze = (cam.target - cam.position()).normalize();
+        let expected_fwd = Vec3::new(-cam.yaw.sin(), 0.0, -cam.yaw.cos());
+        assert!(gaze.x * expected_fwd.x + gaze.z * expected_fwd.z > 0.9);
+
+        // Switching to ThirdPerson restores torso/head target focus.
+        apply_walkthrough_camera_pose(&mut cam, &ch, WalkthroughCameraView::ThirdPerson);
+        let expected_tp = ch.feet_position + Vec3::Y * (ch.config.height * 0.78);
+        assert!((cam.target - expected_tp).length() < 1e-4);
     }
 }

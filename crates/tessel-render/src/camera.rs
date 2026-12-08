@@ -94,23 +94,62 @@ impl PanBounds {
         let hi = self.min.max(self.max);
         point.clamp(lo, hi)
     }
+
+    /// Returns `true` when `point` touches or exceeds any face of this AABB within `epsilon` meters.
+    pub fn is_at_boundary(&self, point: Vec3, epsilon: f32) -> bool {
+        if !point.is_finite() || !epsilon.is_finite() {
+            return false;
+        }
+        let eps = epsilon.max(0.0);
+        let lo = self.min.min(self.max);
+        let hi = self.min.max(self.max);
+        point.x <= lo.x + eps
+            || point.x >= hi.x - eps
+            || point.y <= lo.y + eps
+            || point.y >= hi.y - eps
+            || point.z <= lo.z + eps
+            || point.z >= hi.z - eps
+    }
 }
+
+/// Inner offset (meters, normalized to default `GIZMO_AXIS_LEN = 0.85`) of Move gizmo planar handles.
+pub const GIZMO_PLANE_MIN: f32 = 0.20;
+/// Outer offset (meters, normalized to default `GIZMO_AXIS_LEN = 0.85`) of Move gizmo planar handles.
+pub const GIZMO_PLANE_MAX: f32 = 0.44;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GizmoAxis {
     X,
     Y,
     Z,
+    XY,
+    XZ,
+    YZ,
 }
 
 impl GizmoAxis {
     pub const ALL: [Self; 3] = [Self::X, Self::Y, Self::Z];
+    pub const PLANES: [Self; 3] = [Self::XY, Self::XZ, Self::YZ];
+
+    pub const fn is_plane(self) -> bool {
+        matches!(self, Self::XY | Self::XZ | Self::YZ)
+    }
 
     pub const fn dir(self) -> Vec3 {
         match self {
-            Self::X => Vec3::X,
-            Self::Y => Vec3::Y,
-            Self::Z => Vec3::Z,
+            Self::X | Self::YZ => Vec3::X,
+            Self::Y | Self::XZ => Vec3::Y,
+            Self::Z | Self::XY => Vec3::Z,
+        }
+    }
+
+    /// Returns `(normal, axis_u, axis_v)` for planar handles (`XY`/`XZ`/`YZ`), or `None` for single axes.
+    pub const fn plane_basis(self) -> Option<(Vec3, Vec3, Vec3)> {
+        match self {
+            Self::XY => Some((Vec3::Z, Vec3::X, Vec3::Y)),
+            Self::XZ => Some((Vec3::Y, Vec3::X, Vec3::Z)),
+            Self::YZ => Some((Vec3::X, Vec3::Y, Vec3::Z)),
+            Self::X | Self::Y | Self::Z => None,
         }
     }
 }
@@ -674,7 +713,35 @@ pub fn closest_point_on_axis(
     Some((s, (p_line - p_ray).length()))
 }
 
-/// Picks the closest X/Y/Z move gizmo axis handle at `gizmo_origin`.
+/// Intersects ray `(ray_origin + t * ray_dir)` with plane `(plane_origin, plane_normal)`.
+/// Returns the world-space intersection point when `t >= 0.0` and the ray is not grazing-parallel.
+pub fn intersect_ray_plane(
+    ray_origin: Vec3,
+    ray_dir: Vec3,
+    plane_origin: Vec3,
+    plane_normal: Vec3,
+) -> Option<Vec3> {
+    if !ray_origin.is_finite()
+        || !ray_dir.is_finite()
+        || !plane_origin.is_finite()
+        || !plane_normal.is_finite()
+    {
+        return None;
+    }
+    let denom = ray_dir.dot(plane_normal);
+    if denom.abs() < 1e-3 {
+        return None;
+    }
+    let t = (plane_origin - ray_origin).dot(plane_normal) / denom;
+    if !t.is_finite() || t < 0.0 {
+        return None;
+    }
+    let hit = ray_origin + ray_dir * t;
+    hit.is_finite().then_some(hit)
+}
+
+/// Picks the closest Move gizmo handle (`XY`/`XZ`/`YZ` planar square or `X`/`Y`/`Z` axis shaft)
+/// at `gizmo_origin`.
 pub fn pick_move_gizmo(
     ray_origin: Vec3,
     ray_dir: Vec3,
@@ -682,6 +749,32 @@ pub fn pick_move_gizmo(
     axis_len: f32,
     hit_radius: f32,
 ) -> Option<GizmoAxis> {
+    let scale = (axis_len / 0.85).max(0.05);
+    let p_min = GIZMO_PLANE_MIN * scale;
+    let p_max = GIZMO_PLANE_MAX * scale;
+
+    let mut best_plane: Option<(GizmoAxis, f32)> = None;
+    for plane in GizmoAxis::PLANES {
+        let Some((normal, axis_u, axis_v)) = plane.plane_basis() else {
+            continue;
+        };
+        let Some(hit) = intersect_ray_plane(ray_origin, ray_dir, gizmo_origin, normal) else {
+            continue;
+        };
+        let rel = hit - gizmo_origin;
+        let u = rel.dot(axis_u);
+        let v = rel.dot(axis_v);
+        if (p_min..=p_max).contains(&u) && (p_min..=p_max).contains(&v) {
+            let t = (hit - ray_origin).dot(ray_dir);
+            if t >= 0.0 && best_plane.is_none_or(|(_, best_t)| t < best_t) {
+                best_plane = Some((plane, t));
+            }
+        }
+    }
+    if let Some((plane, _)) = best_plane {
+        return Some(plane);
+    }
+
     let mut best: Option<(GizmoAxis, f32)> = None;
     for axis in GizmoAxis::ALL {
         let Some((s, dist)) = closest_point_on_axis(ray_origin, ray_dir, gizmo_origin, axis.dir())
@@ -963,5 +1056,65 @@ mod tests {
         cam_tight.pan_bounded(10.0, f32::INFINITY, 800.0, tight, PanAxisLock::Horizontal);
         cam_tight.pan_bounded(10.0, 10.0, f32::NAN, tight, PanAxisLock::Vertical);
         assert_eq!(cam_tight.target, before);
+
+        // Boundary detection reports clamped edge contact accurately.
+        assert!(tight.is_at_boundary(Vec3::new(5.0, 0.0, 0.0), 1e-3));
+        assert!(tight.is_at_boundary(Vec3::new(0.0, -5.0, 0.0), 1e-3));
+        assert!(!tight.is_at_boundary(Vec3::ZERO, 1e-3));
+        assert!(!tight.is_at_boundary(Vec3::splat(f32::NAN), 1e-3));
+    }
+
+    #[test]
+    fn ux1_move_gizmo_picks_planar_handles_and_intersects_planes() {
+        let origin = Vec3::new(1.0, 2.0, 3.0);
+        let mid = (GIZMO_PLANE_MIN + GIZMO_PLANE_MAX) * 0.5;
+
+        // Ray straight down onto XZ plane square center picks GizmoAxis::XZ.
+        let xz_hit = pick_move_gizmo(
+            origin + Vec3::new(mid, 4.0, mid),
+            Vec3::NEG_Y,
+            origin,
+            0.85,
+            0.14,
+        );
+        assert_eq!(xz_hit, Some(GizmoAxis::XZ));
+
+        // Ray from +Z onto XY plane square center picks GizmoAxis::XY.
+        let xy_hit = pick_move_gizmo(
+            origin + Vec3::new(mid, mid, 4.0),
+            Vec3::NEG_Z,
+            origin,
+            0.85,
+            0.14,
+        );
+        assert_eq!(xy_hit, Some(GizmoAxis::XY));
+
+        // Ray from +X onto YZ plane square center picks GizmoAxis::YZ.
+        let yz_hit = pick_move_gizmo(
+            origin + Vec3::new(4.0, mid, mid),
+            Vec3::NEG_X,
+            origin,
+            0.85,
+            0.14,
+        );
+        assert_eq!(yz_hit, Some(GizmoAxis::YZ));
+
+        // Ray onto outer X arrow tip still picks GizmoAxis::X.
+        let x_hit = pick_move_gizmo(
+            origin + Vec3::new(0.75, 0.0, 4.0),
+            Vec3::NEG_Z,
+            origin,
+            0.85,
+            0.14,
+        );
+        assert_eq!(x_hit, Some(GizmoAxis::X));
+
+        // Grazing parallel ray safely returns None.
+        assert!(
+            intersect_ray_plane(Vec3::new(0.0, 1.0, 0.0), Vec3::X, Vec3::ZERO, Vec3::Y).is_none()
+        );
+        let pt = intersect_ray_plane(Vec3::new(2.0, 5.0, -3.0), Vec3::NEG_Y, Vec3::ZERO, Vec3::Y)
+            .unwrap();
+        assert!((pt - Vec3::new(2.0, 0.0, -3.0)).length() < 1e-5);
     }
 }

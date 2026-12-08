@@ -19,9 +19,9 @@ pub mod vertex;
 pub mod viewport;
 
 pub use camera::{
-    closest_point_on_axis, pick_move_gizmo, CameraFramingReport, CameraPreset, GizmoAxis,
-    OrbitCamera, PanAxisLock, PanBounds, TransformGizmoMode, DEFAULT_PAN_BOUND_EXTENT,
-    MAX_CAMERA_DISTANCE, MIN_CAMERA_DISTANCE,
+    closest_point_on_axis, intersect_ray_plane, pick_move_gizmo, CameraFramingReport, CameraPreset,
+    GizmoAxis, OrbitCamera, PanAxisLock, PanBounds, TransformGizmoMode, DEFAULT_PAN_BOUND_EXTENT,
+    GIZMO_PLANE_MAX, GIZMO_PLANE_MIN, MAX_CAMERA_DISTANCE, MIN_CAMERA_DISTANCE,
 };
 pub use error::RenderError;
 pub use image_encode::{
