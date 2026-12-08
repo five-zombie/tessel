@@ -349,4 +349,30 @@
 - rules <root>/audit.md : 0
 - raw audit & no knl-view: 0
 - notes: Commit `491abb6` (kalibrasi docs `8661205`) — Fase UX2 (Viewport 3D Gizmo & Direct Picking/Drag untuk `SceneLight` [`Point`/`Spot`/`Rim`], Sun Gadget aktif di *Render Preview*, & Gizmo Cepat `DecalNode`): `crates/tessel-render` (`overlay_pass.rs`: `push_scene_light_gizmo` [`Point` octahedron + 6 star rays + selected equatorial range ring, `Spot` direction arrow + 12-seg outer cone + 4 ribs + selected inner cone, `Rim` direction arrow + twin grazing-edge crescent arcs], `push_decal_gizmo` [projection box + outward `+Z` normal arrow + `-Z` depth ray + selected `+X`/`+Y`/`-Z` extent crosshairs], uji `ux2_push_scene_light_gizmo_emits_distinct_point_spot_and_rim_wireframes` & `ux2_push_decal_gizmo_emits_projection_box_normal_arrow_and_selected_handles`); `crates/tessel-app` (`ui/viewport.rs`: `effective_gadget_visibility` memisahkan visibilitas Sun gadget dari `render_preview` agar Sun tetap draggable live saat Render Preview sementara Camera proxy disembunyikan, 3D raycast picking [`intersect_ray_sphere` / `intersect_ray_aabb`] di `pick_scene_node` + screen-space clickable badges [`pick_viewport_light_or_decal_badge`, `draw_scene_light_and_decal_badges`] & exact `selected_node_world_bounds` untuk `SceneLight` dan `DecalNode`, direct Decal quick-edit viewport handles [`DecalGizmoHandle::{NormalTip, ExtentX, ExtentY, ExtentZ}`, `SceneGadgetDrag::DecalHandle`, `handle_decal_gizmo_input`, `draw_selected_decal_handles`] + floating `DECAL` quick-edit pill [preset normal `+Y/-Y/+X/-X/+Z/-Z/View` + `W/H/D` DragValues] di `show_camera_helper_dock` [`au-020`], uji `scene_gadget_interaction_coexists_with_free_view_and_keeps_sun_in_preview` & `ux2_scene_light_and_decal_raycast_picking_bounds_and_quick_edit_gizmo`). Semua 5 verification gates lulus (`cargo fmt --check` PASS, `cargo clippy --workspace --all-targets -- -D warnings` PASS [0 warnings], `cargo test --workspace` 648/648 passed [`tessel-core`: 222, `tessel-app`: 140, `tessel-ai`: 130, `tessel-render`: 80 (48 lib + 32 `gpu_smoke`), `tessel-io`: 76], `cargo tree -p tessel-core --depth 1` headless invariant PASS, `knl-view sources sync` PASS). Belum diaudit formal.
-- potensi: Tambahkan Rotate Gizmo visual langsung pada arah `Spot`/`Rim` light serta *screen-space scale-invariant sizing* untuk gizmo `SceneLight` dan `DecalNode` pada jarak kamera jauh.
+-------------
+- audit code: au-003
+- audit wave version: v5.9-ar2
+- audit plan ref: .knowledges/roadmap/post-v5-9-audit-remaining-closure-and-enhancements-plan.md
+- phase/wave: AR2 (tessel-io)
+- rules <root>/audit.md : 1
+- raw audit & no knl-view: 1
+- notes: AR2 Closure of `au-003` (closing all 4 AR1 PARTIAL items): Hardened `convert_legacy_tessel` against symlinked `.bak` destinations (`symlink_metadata`), single-read TOCTOU-free ZIP archive bytes reader (`read_legacy_zip_archive_bytes`), path traversal checks & oversized `manifest.json` check (`MAX_MANIFEST_JSON_BYTES + 1` -> `IoError::PayloadTooLarge`), PNG magic + IHDR dimension validation (`1..=4096`), topological bottom-up `node_hierarchy_depth` group flattening & full ancestor-chain world transform preservation across bucket detachments, plus atomic staging-first `replace_in_place` and save-first `auto_split_in_place`. Verified via 3 new adversarial unit tests in `crates/tessel-io/src/bundle/tests.rs` and workspace tests (`661/661` PASS).
+- potensi:
+-------------
+- audit code: au-018
+- audit wave version: v5.9-ar2
+- audit plan ref: .knowledges/roadmap/post-v5-9-audit-remaining-closure-and-enhancements-plan.md
+- phase/wave: AR2 (tessel-ai, tessel-app, packaging, cd.yml)
+- rules <root>/audit.md : 1
+- raw audit & no knl-view: 1
+- notes: AR2 Closure of `au-018`: Implemented explicit `tessel batch --format asset|studio` CLI flag (`--format=<asset|studio>`), `BatchSaveFormat` enum support in `tessel-ai`, and `group-scene` -> `group-scenes/main` studio bundle migration. Integrated `packaging/verify_release_smoke.py` & `tester-kit/scripts/verify_glb_interop.py` (strict glTF 2.0 validator + live headless Godot 4.7.2 `GLTFDocument` import `PASS` on 4 `.glb` exports) into `.github/workflows/cd.yml` clean-machine release smoke jobs (Linux/Windows/macOS). Verified via `verify_t3.py` (13/13 PASS) and recorded in `.knowledges/roasted/phase-ar2-audit_v1.md`.
+- potensi:
+-------------
+- audit code: au-036
+- audit wave version: v5.9-ar2
+- audit plan ref: .knowledges/roadmap/post-v5-9-audit-remaining-closure-and-enhancements-plan.md
+- phase/wave: AR2 (tessel-io, tessel-ai, tessel-app, packaging, cd.yml)
+- rules <root>/audit.md : 1
+- raw audit & no knl-view: 1
+- notes: Comprehensive closure of Phase AR2: Hardened legacy converter security (`au-003`), added explicit batch CLI formatting (`au-018`), integrated headless `.glb` interop QA (`verify_glb_interop.py` + Godot 4.7.2 `PASS`), and clean-machine release smoke testing (`packaging/verify_release_smoke.py` across Linux/Windows/macOS in `.github/workflows/cd.yml`). All 661/661 workspace tests pass, `verify_t3.py` 13/13 pass, and audit is fully recorded in `.knowledges/roasted/phase-ar2-audit_v1.md`.
+- potensi:

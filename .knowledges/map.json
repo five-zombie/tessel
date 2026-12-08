@@ -127,6 +127,7 @@
       "order": 6,
       "meta": "Laporan audit, gap analysis, dan evaluasi arsitektur",
       "docs": {
+        "phase-ar2-audit_v1.md": { "title": "Phase AR2 Audit: Legacy Converter Hardening & Batch/Interop QA v1", "order": 0 },
         "modular-studio-format-and-per-ref-render_v1.md": { "title": "Modular Studio Format (MessagePack+Zstd) & Per-Ref Render v1", "order": 0 },
         "mcp-tunnel-connecting-latency_v1.md": { "title": "MCP Tunnel \"Connecting\" Latency v1", "order": 1 },
         "unbounded-pan-and-bottom-right-camera-helpers_v1.md": { "title": "Unbounded Free Pan & Bottom-Right Camera Helpers v1", "order": 1 },

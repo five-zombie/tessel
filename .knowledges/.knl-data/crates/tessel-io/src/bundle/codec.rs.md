@@ -13,4 +13,5 @@
 - `ensure_real_dir_inside_bundle` (function, line 167) calls 5 linked, 25 skipped (local-receiver 14, external-callee 11)
 - `validate_single_entry_file` (function, line 225) calls 3 linked, 16 skipped (local-receiver 11, external-callee 5)
 - `allocate_entry_filename` (function, line 262) calls 0 linked, 22 skipped (local-receiver 22)
-- `detect_legacy_zip_archive` (function, line 307) calls 0 linked, 29 skipped (external-callee 15, local-receiver 14)
+- `read_legacy_zip_archive_bytes` (function, line 308) calls 0 linked, 34 skipped (external-callee 15, local-receiver 19)
+- `detect_legacy_zip_archive` (function, line 362) calls 1 linked, 2 skipped (external-callee 1, local-receiver 1)

@@ -1,6 +1,6 @@
 # Post-v5.9 Audit Remaining Closure & Enhancements Plan
 
-**Status:** `IN_PROGRESS` (`AR1: DONE`; `AR2–AR5: PENDING`)
+**Status:** `IN_PROGRESS` (`AR1–AR2: DONE`; `AR3–AR5: PENDING`)
 
 ## Model Routing
 
@@ -37,7 +37,7 @@ Dokumen ini mengangkat seluruh item belum tuntas (`rules <root>/audit.md: 0`, `r
 | Fase | Ruang Lingkup Utama | Crates | `contract_change` | `complexity` | `risk` | `required_model` | `effort` | Status |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **AR1** | Audit Formal (`au-001`–`au-003`, `au-005`–`au-028`: `rules audit.md` + `raw audit`) & `knl-view sources sync` | 0 (docs) | `false` | `low` | `low` | **`hydrogen`** | **`medium`** | `DONE` |
-| **AR2** | Security Hardening Converter v1/v2 (`au-003`), `tessel batch --format`, Interop `.glb` & Clean-Machine QA (`au-018`) | 2 (`io`, `app`) | `true` | `medium` | `high` | **`neon`** | **`medium`** | `PENDING` |
+| **AR2** | Security Hardening Converter v1/v2 (`au-003`), `tessel batch --format`, Interop `.glb` & Clean-Machine QA (`au-018`) | 2 (`io`, `app`) | `true` | `medium` | `high` | **`neon`** | **`medium`** | `DONE` |
 | **AR3** | Rendering, Shader & GPU Pipeline Enhancements (`au-007`, `au-008`, `au-014`–`au-016`, `au-020`, `au-021`, `au-023`, `au-027`) | 2 (`render`, `core`) | `false` | `high` | `high` | **`neon`** | **`xhigh`** | `PENDING` |
 | **AR4** | Geometry, Baking & glTF I/O Enhancements (`au-021`, `au-022`, `au-024`–`au-028`) | 2 (`core`, `io`) | `true` | `high` | `medium` | **`neon`** | **`xhigh`** | `PENDING` |
 | **AR5** | MCP Server Session Token, History Inspect/Undo, Lossy WebP & Export SSE (`au-013`, `au-019`) | 2 (`ai`, `app`) | `true` | `medium` | `medium` | **`neon`** | **`medium`** | `PENDING` |
@@ -50,12 +50,12 @@ Dokumen ini mengangkat seluruh item belum tuntas (`rules <root>/audit.md: 0`, `r
 1. Audit formal (`rules <root>/audit.md` dan `raw audit & no knl-view`) telah dijalankan untuk seluruh 27 entri aktif `au-001`–`au-003` & `au-005`–`au-028` di [`.knowledges/audit-remaining.md`](../audit-remaining.md), seluruh flag diperbarui `0` → `1`, dan temuan diringkas di `notes` (0 `unwrap()`/`expect()` di kode produksi 5 crate, `tessel-core` headless `glam`/`serde`/`thiserror`, determinisme glTF & `DeltaJournal`, guard `ViewRendererReadOnly` & `-32001` `TIMEOUT`, budget arena `<= 32 ref/frame`, `OutlinerRowCache`; catatan `PARTIAL` pada `au-003` converter v1/v2 diteruskan ke `AR2`, serta catatan minor `scene_batch(dry_run: true)` di `au-013` & `active_decals` di `draft_mode` di `au-020`).
 2. Daemon AnchorDB lokal aktif dan `knl-view sources sync` selesai sinkron (`75049 files, 4146 symbols, 10697 edges`), menutup catatan tertunda pada `au-009`, `au-010`, `au-022`–`au-028`.
 
-### Fase AR2 — Legacy Converter Security Hardening & Batch/Interop QA (`PENDING`)
+### Fase AR2 — Legacy Converter Security Hardening & Batch/Interop QA (`DONE`)
 1. **Security & Adversarial Edge-Cases (`au-003`, `tessel-io`)**:
-   - Lindungi `convert_legacy_tessel` terhadap *symlinked `.bak` destination*, *path traversal* pada entri ZIP legacy, dan *edge-case flattening* grup *mixed-scene* berukuran besar.
+   - Lindungi `convert_legacy_tessel` terhadap *symlinked `.bak` destination*, *path traversal* pada entri ZIP legacy, dan *edge-case flattening* grup *mixed-scene* berukuran besar (`VERIFIED` via `ar2_converter_skips_dangling_bak_symlink_and_rejects_dangling_output_symlink`, `ar2_converter_rejects_zip_traversal_oversized_manifest_and_bad_thumbnail`, `ar2_converter_mixed_scene_topological_flattening_and_world_transform_preservation`).
 2. **CLI & Release Interop QA (`au-018`, `tessel-app`, `tester-kit`)**:
-   - Tambah flag eksplisit `--format asset|studio` pada `tessel batch --save` untuk membuat bundel direktori v3 `.tessel` tanpa mengandalkan ekstensi.
-   - Integrasikan uji interop `.glb` *headless* (Godot 4 / Blender / Three.js) dan *smoke test clean-machine* Windows/macOS di pipeline rilis.
+   - Tambah flag eksplisit `--format asset|studio` pada `tessel batch --save` untuk membuat bundel direktori v3 `.tessel` tanpa mengandalkan ekstensi (`verify_t3.py` 13/13).
+   - Integrasikan uji interop `.glb` *headless* (Godot 4.7.2 headless import `PASS` via `verify_glb_interop.py`) dan *smoke test clean-machine* Windows/macOS di pipeline rilis `.github/workflows/cd.yml` (recorded in `.knowledges/roasted/phase-ar2-audit_v1.md`).
 
 ### Fase AR3 — Rendering, Shader & GPU Pipeline Enhancements (`PENDING`)
 1. **GPU Culling, Arena & Skinning (`au-007`, `au-008`, `au-020`)**:
