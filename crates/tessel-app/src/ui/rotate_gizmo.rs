@@ -63,6 +63,28 @@ pub struct RotateDragState {
     pub snap_active: bool,
 }
 
+/// Lightweight copyable overlay projection of an active Object or Sub-Element Rotate drag (`UX3`).
+#[derive(Debug, Clone, Copy)]
+pub struct RotateOverlayState {
+    pub anchor_pointer_pos: egui::Pos2,
+    pub current_pointer_pos: egui::Pos2,
+    pub rotate_axis: RotateAxisMode,
+    pub current_delta_deg: f32,
+    pub snap_active: bool,
+}
+
+impl RotateDragState {
+    pub fn overlay_state(self) -> RotateOverlayState {
+        RotateOverlayState {
+            anchor_pointer_pos: self.anchor_pointer_pos,
+            current_pointer_pos: self.current_pointer_pos,
+            rotate_axis: self.rotate_axis,
+            current_delta_deg: self.current_delta_deg,
+            snap_active: self.snap_active,
+        }
+    }
+}
+
 pub const ROTATE_DISC_RADIUS_PX: f32 = 58.0;
 const ROTATE_DEG_PER_PX: f32 = 0.75;
 const ROTATE_SNAP_STEP_DEG: f32 = 15.0;
@@ -174,23 +196,17 @@ pub fn transform_differs(a: Transform, b: Transform) -> bool {
         || (a.scale - b.scale).length_squared() > 1e-10
 }
 
-/// Computes the updated local `Transform` and displayed drag angle (degrees) for the
-/// screen-space floating circular rotate gizmo.
-/// - `RotateAxisMode::Free`: single-axis view-aligned trackball rotation around
-///   `normalize(cam_up * dx + cam_right * dy)` by continuous geodesic angle `|drag| * ROTATE_DEG_PER_PX`
-///   (guaranteed continuous with zero quadrant sign jumps and exact 15° Shift snap).
-/// - `RotateAxisMode::X | Y | Z`: world-axis locked rotation driven by horizontal drag `dx`.
-pub fn compute_floating_rotate_transform(
-    start_transform: Transform,
-    parent_world_rot: glam::Quat,
+/// Computes the world-space rotation quaternion and displayed drag angle (degrees) for the
+/// screen-space floating circular rotate gizmo (`UX3` shared by Object Mode & Edit Mode).
+pub fn compute_floating_rotate_world_delta(
     camera: &OrbitCamera,
     world_origin: glam::Vec3,
     drag_delta_px: egui::Vec2,
     axis_mode: RotateAxisMode,
     snap_15_deg: bool,
-) -> (Transform, f32) {
+) -> (glam::Quat, f32) {
     if !drag_delta_px.x.is_finite() || !drag_delta_px.y.is_finite() {
-        return (start_transform, 0.0);
+        return (glam::Quat::IDENTITY, 0.0);
     }
     let snap = |deg: f32| -> f32 {
         let out = if snap_15_deg {
@@ -201,7 +217,7 @@ pub fn compute_floating_rotate_transform(
         normalize_zero(out)
     };
 
-    let (world_delta, delta_deg) = match axis_mode {
+    match axis_mode {
         RotateAxisMode::Free => {
             let len = drag_delta_px.length();
             if len < 1e-4 {
@@ -231,8 +247,31 @@ pub fn compute_floating_rotate_transform(
             };
             (safe_quat_normalize(q), deg)
         }
-    };
+    }
+}
 
+/// Computes the updated local `Transform` and displayed drag angle (degrees) for the
+/// screen-space floating circular rotate gizmo.
+/// - `RotateAxisMode::Free`: single-axis view-aligned trackball rotation around
+///   `normalize(cam_up * dx + cam_right * dy)` by continuous geodesic angle `|drag| * ROTATE_DEG_PER_PX`
+///   (guaranteed continuous with zero quadrant sign jumps and exact 15° Shift snap).
+/// - `RotateAxisMode::X | Y | Z`: world-axis locked rotation driven by horizontal drag `dx`.
+pub fn compute_floating_rotate_transform(
+    start_transform: Transform,
+    parent_world_rot: glam::Quat,
+    camera: &OrbitCamera,
+    world_origin: glam::Vec3,
+    drag_delta_px: egui::Vec2,
+    axis_mode: RotateAxisMode,
+    snap_15_deg: bool,
+) -> (Transform, f32) {
+    let (world_delta, delta_deg) = compute_floating_rotate_world_delta(
+        camera,
+        world_origin,
+        drag_delta_px,
+        axis_mode,
+        snap_15_deg,
+    );
     let mut out = start_transform;
     let parent_rot = safe_quat_normalize(parent_world_rot);
     let local_delta = parent_rot.conjugate() * world_delta * parent_rot;
@@ -262,29 +301,20 @@ pub fn pressed_rotate_axis_key(ctx: &egui::Context) -> Option<RotateAxisMode> {
     })
 }
 
-/// Renders the screen-space floating circular rotate trackball disc over the selected node.
-/// Displays a crisp ring when idle and fills with semi-transparent white when primary-pressed/dragged.
+/// Renders the screen-space floating circular rotate trackball disc anchored at `world_origin`
+/// (node origin in Object Mode, or selected sub-element centroid in Edit Mode).
 pub fn draw_floating_rotate_disc(
     ui: &egui::Ui,
     rect: egui::Rect,
     response: &egui::Response,
-    scene: &SceneState,
+    world_origin: glam::Vec3,
     camera: &OrbitCamera,
-    active_drag: Option<RotateDragState>,
+    active_drag: Option<RotateOverlayState>,
     rotate_axis_mode: RotateAxisMode,
 ) {
-    if rect.width() <= 1.0 || rect.height() <= 1.0 {
+    if rect.width() <= 1.0 || rect.height() <= 1.0 || !world_origin.is_finite() {
         return;
     }
-    let Some(node_id) = scene.selected_node else {
-        return;
-    };
-    if !node_is_effectively_visible(scene, node_id) {
-        return;
-    }
-    let world_origin = scene
-        .node_world_matrix(node_id)
-        .transform_point3(glam::Vec3::ZERO);
     let Some(center) = project_world_point(world_origin, camera, rect) else {
         return;
     };
@@ -393,7 +423,7 @@ pub fn show_rotate_axis_and_ruler_hud(
     ui: &egui::Ui,
     rect: egui::Rect,
     rotate_axis_mode: &mut RotateAxisMode,
-    active_drag: Option<RotateDragState>,
+    active_drag: Option<RotateOverlayState>,
 ) {
     // Guard against colliding with the bottom-left camera compass on ultra-narrow viewports.
     if rect.width() < 290.0 || rect.height() < 120.0 {

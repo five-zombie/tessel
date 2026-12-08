@@ -3317,7 +3317,96 @@ fn show_transform_section(
                             .color(tokens::ON_SURFACE_VARIANT),
                     );
                 }
-                if let Some(face_id) = scene.selected_face {
+                if scene.is_mesh_edit_active() && scene.edit_mode_mesh_node() == Some(node_id) {
+                    let (sel_count, resolved_verts, single_face, centroid) = scene
+                        .lowpoly_meshes
+                        .get(&node_id)
+                        .map(|mesh| {
+                            let count = scene
+                                .mesh_selection
+                                .count_for_mode(scene.mesh_sub_element_mode);
+                            let verts = scene
+                                .mesh_selection
+                                .resolved_vertex_indices(mesh, scene.mesh_sub_element_mode);
+                            let faces = scene.mesh_selection.resolved_faces(mesh);
+                            let single = if scene.mesh_sub_element_mode
+                                == tessel_core::SubElementMode::Face
+                                && faces.len() == 1
+                                && !scene.lowpoly_mirror_x
+                                && !scene.proportional_edit_enabled
+                            {
+                                Some(faces[0])
+                            } else {
+                                None
+                            };
+                            let c = scene
+                                .mesh_selection
+                                .local_centroid(mesh, scene.mesh_sub_element_mode);
+                            (count, verts, single, c)
+                        })
+                        .unwrap_or((0, Vec::new(), None, None));
+                    if !resolved_verts.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Move {} ({sel_count})",
+                                scene.mesh_sub_element_mode.label()
+                            ))
+                            .strong()
+                            .size(11.5)
+                            .color(tokens::PRIMARY),
+                        );
+                        if let Some(c) = centroid {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Pivot: ({:.2}, {:.2}, {:.2})",
+                                    c.x, c.y, c.z
+                                ))
+                                .monospace()
+                                .size(10.0)
+                                .color(tokens::ON_SURFACE_VARIANT),
+                            );
+                        }
+                        let step = 0.05;
+                        ui.horizontal(|ui| {
+                            for (lbl, d) in [
+                                ("-X", glam::Vec3::new(-step, 0.0, 0.0)),
+                                ("+X", glam::Vec3::new(step, 0.0, 0.0)),
+                                ("-Y", glam::Vec3::new(0.0, -step, 0.0)),
+                                ("+Y", glam::Vec3::new(0.0, step, 0.0)),
+                                ("-Z", glam::Vec3::new(0.0, 0.0, -step)),
+                                ("+Z", glam::Vec3::new(0.0, 0.0, step)),
+                            ] {
+                                if icons::text_icon_button(
+                                    ui,
+                                    lbl,
+                                    &format!("Nudge selection {lbl}"),
+                                    false,
+                                ) {
+                                    let cmd = if let Some(face_id) = single_face {
+                                        Command::TranslateMeshFace {
+                                            node_id,
+                                            face_id,
+                                            delta: d,
+                                        }
+                                    } else {
+                                        Command::MoveMeshVertices {
+                                            node_id,
+                                            vertex_ids: resolved_verts.clone(),
+                                            delta: d,
+                                            falloff_radius: scene.proportional_edit_enabled.then(
+                                                || scene.proportional_edit_radius.clamp(0.05, 50.0),
+                                            ),
+                                            falloff_type: scene.proportional_edit_falloff,
+                                            mirror_x: scene.lowpoly_mirror_x,
+                                        }
+                                    };
+                                    super::exec_history(ui.ctx(), history, scene, cmd);
+                                }
+                            }
+                        });
+                    }
+                } else if let Some(face_id) = scene.selected_face {
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(format!("Move Face #{}", face_id.0))

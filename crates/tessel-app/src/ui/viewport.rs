@@ -2,8 +2,9 @@ use egui::{CornerRadius, Frame, Margin, Sense, Stroke};
 use tessel_core::pixel::ops as pixel_ops;
 use tessel_core::voxel::ops as voxel_ops;
 use tessel_core::{
-    AppMode, Command, FrameIndex, HistoryStack, NodeId, PixelCoord, PixelEdit, PixelTool,
-    SceneState, Transform, VoxelCoord, VoxelEdit, VoxelTool,
+    AppMode, Command, EdgeId, FaceId, FrameIndex, HistoryStack, MeshEditMode, NodeId, PixelCoord,
+    PixelEdit, PixelTool, SceneState, SubElementMode, Transform, VertexId, VoxelCoord, VoxelEdit,
+    VoxelTool,
 };
 use tessel_render::overlay_pass::GIZMO_AXIS_LEN;
 use tessel_render::{
@@ -15,9 +16,10 @@ use tessel_render::{
 use super::icons::{self, ToolIcon};
 pub use super::rotate_gizmo::RotateAxisMode;
 use super::rotate_gizmo::{
-    compute_floating_rotate_transform, draw_floating_rotate_disc, node_is_effectively_visible,
-    node_world_rotation, parent_world_rotation, pressed_rotate_axis_key,
-    show_rotate_axis_and_ruler_hud, transform_differs, RotateDragState, ROTATE_DISC_RADIUS_PX,
+    compute_floating_rotate_transform, compute_floating_rotate_world_delta,
+    draw_floating_rotate_disc, node_is_effectively_visible, node_world_rotation,
+    parent_world_rotation, pressed_rotate_axis_key, show_rotate_axis_and_ruler_hud,
+    transform_differs, RotateDragState, RotateOverlayState, ROTATE_DISC_RADIUS_PX,
 };
 use super::theme::tokens;
 
@@ -34,8 +36,76 @@ pub enum ViewportInteractionTool {
     PlacePrimitive(tessel_core::PrimitiveKind),
 }
 
-/// Active 3D transform gizmo drag state (separated cleanly by mode).
-#[derive(Debug, Clone, Copy)]
+/// Active sub-element Move drag state inside Low-Poly Edit Mode (`UX3`).
+#[derive(Debug, Clone)]
+pub struct SubElementMoveDrag {
+    pub node_id: NodeId,
+    pub axis: GizmoAxis,
+    /// When `Some(fid)`, drag commits via `Command::TranslateMeshFace`; otherwise `Command::MoveMeshVertices`.
+    pub single_face: Option<FaceId>,
+    pub vertex_ids: Vec<usize>,
+    pub initial_vertices: Vec<glam::Vec3>,
+    pub start_world_pos: glam::Vec3,
+    pub node_world_inv: glam::Mat4,
+    pub start_axis_t: f32,
+    pub start_plane_hit: glam::Vec3,
+    pub last_local_delta: glam::Vec3,
+    pub falloff_radius: Option<f32>,
+    pub falloff_type: tessel_core::ProportionalFalloff,
+    pub mirror_x: bool,
+}
+
+/// Active sub-element Rotate drag state inside Low-Poly Edit Mode (`UX3`).
+#[derive(Debug, Clone)]
+pub struct SubElementRotateDrag {
+    pub node_id: NodeId,
+    pub vertex_ids: Vec<usize>,
+    pub initial_vertices: Vec<glam::Vec3>,
+    pub anchor_vertices: Vec<glam::Vec3>,
+    pub local_pivot: glam::Vec3,
+    pub start_world_pos: glam::Vec3,
+    pub node_world_rot: glam::Quat,
+    pub anchor_pointer_pos: egui::Pos2,
+    pub current_pointer_pos: egui::Pos2,
+    pub rotate_axis: RotateAxisMode,
+    pub current_delta_deg: f32,
+    pub snap_active: bool,
+    pub falloff_radius: Option<f32>,
+    pub falloff_type: tessel_core::ProportionalFalloff,
+    pub mirror_x: bool,
+}
+
+impl SubElementRotateDrag {
+    pub fn overlay_state(&self) -> RotateOverlayState {
+        RotateOverlayState {
+            anchor_pointer_pos: self.anchor_pointer_pos,
+            current_pointer_pos: self.current_pointer_pos,
+            rotate_axis: self.rotate_axis,
+            current_delta_deg: self.current_delta_deg,
+            snap_active: self.snap_active,
+        }
+    }
+}
+
+/// Active sub-element Scale drag state inside Low-Poly Edit Mode (`UX3`).
+#[derive(Debug, Clone)]
+pub struct SubElementScaleDrag {
+    pub node_id: NodeId,
+    pub axis: GizmoAxis,
+    pub vertex_ids: Vec<usize>,
+    pub initial_vertices: Vec<glam::Vec3>,
+    pub local_pivot: glam::Vec3,
+    pub start_pointer_pos: egui::Pos2,
+    pub drag_dir_2d: egui::Vec2,
+    pub drag_norm_px: f32,
+    pub current_scale: glam::Vec3,
+    pub falloff_radius: Option<f32>,
+    pub falloff_type: tessel_core::ProportionalFalloff,
+    pub mirror_x: bool,
+}
+
+/// Active 3D transform gizmo drag state (separated cleanly by Object Mode vs Edit Mode).
+#[derive(Debug, Clone)]
 pub enum GizmoDragState {
     Move {
         node_id: NodeId,
@@ -55,47 +125,54 @@ pub enum GizmoDragState {
         drag_dir_2d: egui::Vec2,
         drag_norm_px: f32,
     },
+    SubElementMove(SubElementMoveDrag),
+    SubElementRotate(SubElementRotateDrag),
+    SubElementScale(SubElementScaleDrag),
 }
 
 impl GizmoDragState {
     pub fn node_id(&self) -> NodeId {
-        match *self {
-            Self::Move { node_id, .. } | Self::Scale { node_id, .. } => node_id,
+        match self {
+            Self::Move { node_id, .. } | Self::Scale { node_id, .. } => *node_id,
             Self::Rotate(r) => r.node_id,
+            Self::SubElementMove(d) => d.node_id,
+            Self::SubElementRotate(d) => d.node_id,
+            Self::SubElementScale(d) => d.node_id,
         }
     }
 
     pub fn mode(&self) -> TransformGizmoMode {
         match self {
-            Self::Move { .. } => TransformGizmoMode::Move,
-            Self::Rotate(_) => TransformGizmoMode::Rotate,
-            Self::Scale { .. } => TransformGizmoMode::Scale,
+            Self::Move { .. } | Self::SubElementMove(_) => TransformGizmoMode::Move,
+            Self::Rotate(_) | Self::SubElementRotate(_) => TransformGizmoMode::Rotate,
+            Self::Scale { .. } | Self::SubElementScale(_) => TransformGizmoMode::Scale,
         }
+    }
+
+    pub fn is_sub_element(&self) -> bool {
+        matches!(
+            self,
+            Self::SubElementMove(_) | Self::SubElementRotate(_) | Self::SubElementScale(_)
+        )
     }
 
     pub fn active_3d_axis(&self) -> Option<GizmoAxis> {
-        match *self {
-            Self::Move { axis, .. } | Self::Scale { axis, .. } => Some(axis),
-            Self::Rotate(_) => None,
+        match self {
+            Self::Move { axis, .. } | Self::Scale { axis, .. } => Some(*axis),
+            Self::SubElementMove(d) => Some(d.axis),
+            Self::SubElementScale(d) => Some(d.axis),
+            Self::Rotate(_) | Self::SubElementRotate(_) => None,
         }
     }
 
-    pub fn initial_transform(&self) -> Transform {
-        match *self {
-            Self::Move {
-                start_transform, ..
-            }
-            | Self::Scale {
-                start_transform, ..
-            } => start_transform,
-            Self::Rotate(r) => r.initial_transform,
-        }
-    }
-
-    pub fn as_rotate(&self) -> Option<RotateDragState> {
-        match *self {
-            Self::Rotate(r) => Some(r),
-            Self::Move { .. } | Self::Scale { .. } => None,
+    pub fn rotate_overlay(&self) -> Option<RotateOverlayState> {
+        match self {
+            Self::Rotate(r) => Some(r.overlay_state()),
+            Self::SubElementRotate(d) => Some(d.overlay_state()),
+            Self::Move { .. }
+            | Self::Scale { .. }
+            | Self::SubElementMove(_)
+            | Self::SubElementScale(_) => None,
         }
     }
 }
@@ -337,11 +414,35 @@ pub fn effective_gadget_visibility(
     }
 }
 
-/// Cancels an in-progress gizmo drag and restores the node's pre-drag transform so no
-/// unrecorded mutation leaks outside the `Command` bus and `scene.revision` stays clean.
+/// Cancels an in-progress Object Mode or Edit Mode gizmo drag and restores pre-drag state
+/// without recording any unrequested mutation or bumping `scene.revision`.
 pub fn cancel_gizmo_drag(scene: &mut SceneState, gizmo_drag: &mut Option<GizmoDragState>) {
-    if let Some(drag) = gizmo_drag.take() {
-        scene.preview_node_transform(drag.node_id(), drag.initial_transform());
+    match gizmo_drag.take() {
+        Some(GizmoDragState::Move {
+            node_id,
+            start_transform,
+            ..
+        })
+        | Some(GizmoDragState::Scale {
+            node_id,
+            start_transform,
+            ..
+        }) => {
+            scene.preview_node_transform(node_id, start_transform);
+        }
+        Some(GizmoDragState::Rotate(r)) => {
+            scene.preview_node_transform(r.node_id, r.initial_transform);
+        }
+        Some(GizmoDragState::SubElementMove(d)) => {
+            scene.preview_mesh_vertices(d.node_id, &d.initial_vertices);
+        }
+        Some(GizmoDragState::SubElementRotate(d)) => {
+            scene.preview_mesh_vertices(d.node_id, &d.initial_vertices);
+        }
+        Some(GizmoDragState::SubElementScale(d)) => {
+            scene.preview_mesh_vertices(d.node_id, &d.initial_vertices);
+        }
+        None => {}
     }
 }
 
@@ -426,16 +527,19 @@ pub fn handle_viewport_navigation_shortcuts(
         return false;
     }
 
-    let (esc, key_w, key_e, key_r, key_h, key_v) = ctx.input(|i| {
+    let (esc, key_tab, key_w, key_e, key_r, key_h, key_v, key_o, key_a) = ctx.input(|i| {
         let plain =
             !i.modifiers.command && !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift;
         (
             i.key_pressed(egui::Key::Escape),
+            plain && i.key_pressed(egui::Key::Tab),
             plain && i.key_pressed(egui::Key::W),
             plain && i.key_pressed(egui::Key::E),
             plain && i.key_pressed(egui::Key::R),
             plain && i.key_pressed(egui::Key::H),
             plain && i.key_pressed(egui::Key::V),
+            plain && i.key_pressed(egui::Key::O),
+            plain && i.key_pressed(egui::Key::A),
         )
     });
 
@@ -451,11 +555,50 @@ pub fn handle_viewport_navigation_shortcuts(
             *pan_axis_lock = PanAxisLock::Free;
             return true;
         }
+        if scene.is_mesh_edit_active() {
+            if !scene
+                .mesh_selection
+                .is_empty_for_mode(scene.mesh_sub_element_mode)
+            {
+                scene.clear_mesh_selection_ui();
+            } else {
+                scene.set_mesh_edit_mode(MeshEditMode::Object);
+            }
+            return true;
+        }
         return false;
     }
 
     if *walk_view {
         return false;
+    }
+
+    if key_tab && scene.active_mode == AppMode::LowPoly {
+        if scene.is_mesh_edit_active() {
+            scene.set_mesh_edit_mode(MeshEditMode::Object);
+            return true;
+        } else if scene.set_mesh_edit_mode(MeshEditMode::Edit) {
+            *show_viewport_gizmo = true;
+            *free_view = false;
+            *pan_view = false;
+            *pan_axis_lock = PanAxisLock::Free;
+            *render_preview = false;
+            *selected_showcase_camera = None;
+            *interaction_tool = ViewportInteractionTool::Select;
+            return true;
+        }
+    }
+
+    if scene.is_mesh_edit_active() {
+        if key_o {
+            scene.proportional_edit_enabled = !scene.proportional_edit_enabled;
+            scene.dirty_viewport = true;
+            return true;
+        }
+        if key_a {
+            scene.toggle_select_all_sub_elements_ui();
+            return true;
+        }
     }
 
     if key_w {
@@ -526,10 +669,22 @@ pub fn activate_transform_gizmo(
     scene.weight_paint_mode = false;
 }
 
-fn has_visible_selected_node(scene: &SceneState) -> bool {
-    scene
-        .selected_node
-        .is_some_and(|id| node_is_effectively_visible(scene, id))
+/// Resolves the authoritative 3D Transform Gizmo world anchor:
+/// - In Low-Poly Edit Mode (`UX3`): centroid of selected sub-elements (`None` if 0 selected).
+/// - In Object Mode: world origin of the visible `selected_node`.
+pub fn active_gizmo_world_origin(scene: &SceneState) -> Option<glam::Vec3> {
+    let node_id = scene.selected_node?;
+    if !node_is_effectively_visible(scene, node_id) {
+        return None;
+    }
+    if scene.is_mesh_edit_active() {
+        scene.active_edit_gizmo_origin()
+    } else {
+        let pos = scene
+            .node_world_matrix(node_id)
+            .transform_point3(glam::Vec3::ZERO);
+        pos.is_finite().then_some(pos)
+    }
 }
 
 /// Cancels an in-progress scene gadget drag (Sun light or Showcase Camera) and restores its pre-drag state.
@@ -603,7 +758,8 @@ pub fn show_viewport(
     let mut desired_size = (1, 1);
     let mut hover_voxel = None;
     let mut active_gizmo_axis = gizmo_drag
-        .and_then(|d| d.active_3d_axis())
+        .as_ref()
+        .and_then(GizmoDragState::active_3d_axis)
         .or_else(|| scene_gadget_drag.and_then(SceneGadgetDrag::active_camera_gizmo_axis));
     let mut placement_ghost: Option<PlacementGhost> = None;
     let frame = Frame::NONE.fill(tokens::SURFACE).inner_margin(Margin::ZERO);
@@ -822,43 +978,51 @@ pub fn show_viewport(
             {
                 *selected_showcase_camera = None;
                 if let Some(pointer) = response.interact_pointer_pos() {
-                    let uv = [
-                        (pointer.x - rect.min.x) / rect.width().max(1.0),
-                        (pointer.y - rect.min.y) / rect.height().max(1.0),
-                    ];
-                    let aspect = rect.width() / rect.height().max(1.0);
-                    let (orig, dir) = camera_3d.screen_ray(uv, aspect);
-                    if let Some(badge_nid) =
-                        (!*render_preview)
-                            .then(|| pick_viewport_light_or_decal_badge(scene, camera_3d, rect, pointer))
-                            .flatten()
-                    {
-                        if scene.selected_node != Some(badge_nid) {
-                            super::exec_history(
-                                ui.ctx(),
-                                history,
-                                scene,
-                                Command::SelectNode(Some(badge_nid)),
-                            );
-                        }
-                        scene.select_face_ui(None);
-                    } else if scene.active_mode == AppMode::Character {
-                        if let Some(rig) = &scene.character_rig {
-                            let picked = rig.pick_bone(orig, dir, 0.16);
-                            scene.select_bone_ui(picked);
-                        }
-                    } else if let Some((hit_nid, face_id)) = pick_scene_node(scene, orig, dir) {
-                        if scene.selected_node != Some(hit_nid) {
-                            super::exec_history(
-                                ui.ctx(),
-                                history,
-                                scene,
-                                Command::SelectNode(Some(hit_nid)),
-                            );
-                        }
-                        scene.select_face_ui(face_id);
+                    let additive = ui.ctx().input(|i| i.modifiers.shift);
+                    if scene.is_mesh_edit_active() {
+                        handle_edit_mode_sub_element_click(
+                            scene, camera_3d, rect, pointer, additive,
+                        );
                     } else {
-                        scene.select_face_ui(None);
+                        let uv = [
+                            (pointer.x - rect.min.x) / rect.width().max(1.0),
+                            (pointer.y - rect.min.y) / rect.height().max(1.0),
+                        ];
+                        let aspect = rect.width() / rect.height().max(1.0);
+                        let (orig, dir) = camera_3d.screen_ray(uv, aspect);
+                        if let Some(badge_nid) = (!*render_preview)
+                            .then(|| {
+                                pick_viewport_light_or_decal_badge(scene, camera_3d, rect, pointer)
+                            })
+                            .flatten()
+                        {
+                            if scene.selected_node != Some(badge_nid) {
+                                super::exec_history(
+                                    ui.ctx(),
+                                    history,
+                                    scene,
+                                    Command::SelectNode(Some(badge_nid)),
+                                );
+                            }
+                            scene.select_face_ui(None);
+                        } else if scene.active_mode == AppMode::Character {
+                            if let Some(rig) = &scene.character_rig {
+                                let picked = rig.pick_bone(orig, dir, 0.16);
+                                scene.select_bone_ui(picked);
+                            }
+                        } else if let Some((hit_nid, face_id)) = pick_scene_node(scene, orig, dir) {
+                            if scene.selected_node != Some(hit_nid) {
+                                super::exec_history(
+                                    ui.ctx(),
+                                    history,
+                                    scene,
+                                    Command::SelectNode(Some(hit_nid)),
+                                );
+                            }
+                            scene.select_face_ui(face_id);
+                        } else {
+                            scene.select_face_ui(None);
+                        }
                     }
                 }
             }
@@ -1171,6 +1335,11 @@ pub fn show_viewport(
                                                 }
                                             }
                                         }
+                                    } else if scene.is_mesh_edit_active() {
+                                        let additive = ui.ctx().input(|i| i.modifiers.shift);
+                                        handle_edit_mode_sub_element_click(
+                                            scene, camera_3d, rect, pointer, additive,
+                                        );
                                     } else if let Some(badge_nid) = (!*render_preview)
                                         .then(|| {
                                             pick_viewport_light_or_decal_badge(
@@ -1345,6 +1514,7 @@ pub fn show_viewport(
             }
         }
 
+        let gizmo_world_origin = active_gizmo_world_origin(scene);
         let gizmo_visible = selected_showcase_camera.is_none()
             && is_transform_gizmo_enabled(
                 scene,
@@ -1353,7 +1523,7 @@ pub fn show_viewport(
                 *render_preview,
                 *show_viewport_gizmo,
             )
-            && has_visible_selected_node(scene);
+            && gizmo_world_origin.is_some();
         let show_move_ui = gizmo_visible && *gizmo_mode == TransformGizmoMode::Move;
         let show_rotate_ui = gizmo_visible && *gizmo_mode == TransformGizmoMode::Rotate;
         let show_scale_ui = gizmo_visible && *gizmo_mode == TransformGizmoMode::Scale;
@@ -1363,11 +1533,14 @@ pub fn show_viewport(
                 ui,
                 rect,
                 rotate_axis_mode,
-                gizmo_drag.and_then(|d| d.as_rotate()),
+                gizmo_drag.as_ref().and_then(GizmoDragState::rotate_overlay),
             );
         }
 
         if !is_pixel_2d && !*render_preview && !view_locked {
+            if scene.is_mesh_edit_active() {
+                draw_edit_mode_sub_element_overlay(ui, rect, scene, camera_3d);
+            }
             let selected_bounds = scene.selected_node.and_then(|id| {
                 if gizmo_drag.is_some() {
                     return selected_node_world_bounds(scene, id);
@@ -1397,7 +1570,9 @@ pub fn show_viewport(
             let selected_name = scene
                 .selected_node
                 .and_then(|id| scene.nodes.get(&id).map(|n| n.name.as_str()));
-            draw_selection_brackets(ui, rect, selected_bounds, selected_name, camera_3d);
+            if !scene.is_mesh_edit_active() {
+                draw_selection_brackets(ui, rect, selected_bounds, selected_name, camera_3d);
+            }
             if let Some(handle) = *selected_showcase_camera {
                 if gadget_visibility.camera {
                     let cam_gizmo_origin =
@@ -1410,11 +1585,8 @@ pub fn show_viewport(
                         active_gizmo_axis,
                     );
                 }
-            } else if show_move_ui {
-                if let Some(nid) = scene.selected_node {
-                    let world_origin = scene
-                        .node_world_matrix(nid)
-                        .transform_point3(glam::Vec3::ZERO);
+            } else if let Some(world_origin) = gizmo_world_origin {
+                if show_move_ui {
                     draw_move_planar_handles_overlay(
                         ui,
                         rect,
@@ -1422,27 +1594,28 @@ pub fn show_viewport(
                         camera_3d,
                         active_gizmo_axis,
                     );
+                } else if show_rotate_ui {
+                    draw_floating_rotate_disc(
+                        ui,
+                        rect,
+                        &response,
+                        world_origin,
+                        camera_3d,
+                        gizmo_drag.as_ref().and_then(GizmoDragState::rotate_overlay),
+                        *rotate_axis_mode,
+                    );
+                } else if show_scale_ui {
+                    draw_scale_gizmo_overlay(
+                        ui,
+                        rect,
+                        scene,
+                        world_origin,
+                        camera_3d,
+                        active_gizmo_axis,
+                        gizmo_drag.as_ref(),
+                        selected_bounds,
+                    );
                 }
-            } else if show_rotate_ui {
-                draw_floating_rotate_disc(
-                    ui,
-                    rect,
-                    &response,
-                    scene,
-                    camera_3d,
-                    gizmo_drag.and_then(|d| d.as_rotate()),
-                    *rotate_axis_mode,
-                );
-            } else if show_scale_ui {
-                draw_scale_gizmo_overlay(
-                    ui,
-                    rect,
-                    scene,
-                    camera_3d,
-                    active_gizmo_axis,
-                    *gizmo_drag,
-                    selected_bounds,
-                );
             }
             draw_scene_light_and_decal_badges(ui, rect, &response, scene, camera_3d);
             if selected_showcase_camera.is_none() {
@@ -1455,6 +1628,22 @@ pub fn show_viewport(
                     *scene_gadget_drag,
                 );
             }
+        }
+        if !is_pixel_2d
+            && !*render_preview
+            && !view_locked
+            && scene.active_mode == AppMode::LowPoly
+            && scene.active_lowpoly_node().is_some()
+        {
+            show_lowpoly_edit_mode_bar(
+                ui,
+                rect,
+                scene,
+                history,
+                interaction_tool,
+                show_viewport_gizmo,
+                free_view,
+            );
         }
         if !is_pixel_2d && !view_locked {
             let eff_gadget_vis = effective_gadget_visibility(*gadget_visibility, *render_preview);
@@ -1963,18 +2152,19 @@ fn scale_screen_drag_basis(
 }
 
 /// Renders crisp screen-space X/Y/Z square handles at the tips of the node's local scale axes
-/// plus a live `W × H × D` and `Scale` badge below the selected object.
+/// plus a live `W × H × D` / `Scale` badge (works for both Object Mode & Edit Mode sub-elements).
 #[allow(clippy::too_many_arguments)]
 fn draw_scale_gizmo_overlay(
     ui: &egui::Ui,
     rect: egui::Rect,
     scene: &SceneState,
+    world_origin: glam::Vec3,
     camera: &OrbitCamera,
     active_axis: Option<GizmoAxis>,
-    gizmo_drag: Option<GizmoDragState>,
+    gizmo_drag: Option<&GizmoDragState>,
     selected_bounds: Option<(glam::Vec3, glam::Vec3)>,
 ) {
-    if rect.width() <= 1.0 || rect.height() <= 1.0 {
+    if rect.width() <= 1.0 || rect.height() <= 1.0 || !world_origin.is_finite() {
         return;
     }
     let Some(node_id) = scene.selected_node else {
@@ -1986,9 +2176,6 @@ fn draw_scale_gizmo_overlay(
     let Some(node) = scene.nodes.get(&node_id) else {
         return;
     };
-    let world_origin = scene
-        .node_world_matrix(node_id)
-        .transform_point3(glam::Vec3::ZERO);
     let world_rot = node_world_rotation(scene, node_id);
     let painter = ui.painter().with_clip_rect(rect);
     let highlight = egui::Color32::from_rgb(255, 235, 102);
@@ -2022,29 +2209,48 @@ fn draw_scale_gizmo_overlay(
         }
     }
 
-    // Live sizing badge below the selected node's projected bounds (or origin).
-    let anchor = selected_bounds
-        .and_then(|(wmin, wmax)| {
-            let size = (wmax - wmin).abs();
-            project_bounds_to_screen_rect(wmin, wmax, camera, rect)
-                .map(|sel| (egui::pos2(sel.center().x, sel.bottom() + 14.0), Some(size)))
-        })
-        .or_else(|| {
-            project_world_point(world_origin, camera, rect)
-                .map(|c| (egui::pos2(c.x, c.y + 28.0), None))
-        });
+    let edit_active = scene.is_mesh_edit_active();
+    let anchor = if edit_active {
+        project_world_point(world_origin, camera, rect).map(|c| (egui::pos2(c.x, c.y + 32.0), None))
+    } else {
+        selected_bounds
+            .and_then(|(wmin, wmax)| {
+                let size = (wmax - wmin).abs();
+                project_bounds_to_screen_rect(wmin, wmax, camera, rect)
+                    .map(|sel| (egui::pos2(sel.center().x, sel.bottom() + 14.0), Some(size)))
+            })
+            .or_else(|| {
+                project_world_point(world_origin, camera, rect)
+                    .map(|c| (egui::pos2(c.x, c.y + 28.0), None))
+            })
+    };
 
     if let Some((raw_pos, world_size)) = anchor {
-        let uniform = matches!(gizmo_drag, Some(GizmoDragState::Scale { .. }))
-            && ui.ctx().input(|i| i.modifiers.shift);
-        let s = node.transform.scale;
+        let uniform = matches!(
+            gizmo_drag,
+            Some(GizmoDragState::Scale { .. } | GizmoDragState::SubElementScale(_))
+        ) && ui.ctx().input(|i| i.modifiers.shift);
         let suffix = if uniform { " [Uniform]" } else { "" };
-        let text = match world_size {
-            Some(sz) => format!(
-                "Size {:.2}×{:.2}×{:.2}m  Scale {:.2}, {:.2}, {:.2}{suffix}",
-                sz.x, sz.y, sz.z, s.x, s.y, s.z
-            ),
-            None => format!("Scale {:.2}, {:.2}, {:.2}{suffix}", s.x, s.y, s.z),
+        let text = if let Some(GizmoDragState::SubElementScale(d)) = gizmo_drag {
+            let s = d.current_scale;
+            format!("Edit Scale {:.2}, {:.2}, {:.2}{suffix}", s.x, s.y, s.z)
+        } else if edit_active {
+            format!(
+                "Edit Scale 1.00, 1.00, 1.00 ({} {})",
+                scene
+                    .mesh_selection
+                    .count_for_mode(scene.mesh_sub_element_mode),
+                scene.mesh_sub_element_mode.short_label()
+            )
+        } else {
+            let s = node.transform.scale;
+            match world_size {
+                Some(sz) => format!(
+                    "Size {:.2}×{:.2}×{:.2}m  Scale {:.2}, {:.2}, {:.2}{suffix}",
+                    sz.x, sz.y, sz.z, s.x, s.y, s.z
+                ),
+                None => format!("Scale {:.2}, {:.2}, {:.2}{suffix}", s.x, s.y, s.z),
+            }
         };
         let galley =
             painter.layout_no_wrap(text, egui::FontId::monospace(10.0), egui::Color32::WHITE);
@@ -2211,7 +2417,10 @@ fn handle_gizmo_drag_input(
         *active_axis = None;
         return false;
     };
-    if gizmo_drag.is_some_and(|d| d.node_id() != node_id || d.mode() != gizmo_mode) {
+    let edit_active = scene.is_mesh_edit_active();
+    if gizmo_drag.as_ref().is_some_and(|d| {
+        d.node_id() != node_id || d.mode() != gizmo_mode || d.is_sub_element() != edit_active
+    }) {
         cancel_gizmo_drag(scene, gizmo_drag);
         *active_axis = None;
     }
@@ -2225,11 +2434,14 @@ fn handle_gizmo_drag_input(
         *active_axis = None;
         return false;
     }
+    let Some(world_origin) = active_gizmo_world_origin(scene) else {
+        cancel_gizmo_drag(scene, gizmo_drag);
+        *active_axis = None;
+        return false;
+    };
     let node_transform = node.transform;
     let parent_id = node.parent;
-    let world_origin = scene
-        .node_world_matrix(node_id)
-        .transform_point3(glam::Vec3::ZERO);
+    let node_world_mat = scene.node_world_matrix(node_id);
     let node_world_rot = node_world_rotation(scene, node_id);
 
     // Allow unmodified X/Y/Z key press to toggle axis lock cleanly in Rotate mode.
@@ -2278,7 +2490,7 @@ fn handle_gizmo_drag_input(
     let alt_down = response.ctx.input(|i| i.modifiers.alt);
 
     // Plain click on any active gizmo handle without dragging is consumed by the gizmo
-    // so it does not leak through to object / face / bone picking behind it.
+    // so it does not leak through to object / face / sub-element picking behind it.
     if gizmo_drag.is_none() && !alt_down && response.clicked_by(egui::PointerButton::Primary) {
         if let Some(pos) = response.interact_pointer_pos() {
             let hit = match gizmo_mode {
@@ -2310,71 +2522,134 @@ fn handle_gizmo_drag_input(
             .input(|i| i.pointer.press_origin())
             .or_else(|| response.interact_pointer_pos());
         if let Some(pos) = start_pos {
-            match gizmo_mode {
-                TransformGizmoMode::Move => {
-                    let (orig, dir) = pointer_ray(pos);
-                    if let Some(axis) =
-                        pick_move_gizmo(orig, dir, world_origin, GIZMO_AXIS_LEN, 0.16)
+            if edit_active {
+                let edit_setup = scene.lowpoly_meshes.get(&node_id).and_then(|mesh| {
+                    let vertex_ids = scene
+                        .mesh_selection
+                        .resolved_vertex_indices(mesh, scene.mesh_sub_element_mode);
+                    let local_pivot = scene
+                        .mesh_selection
+                        .local_centroid(mesh, scene.mesh_sub_element_mode)?;
+                    if vertex_ids.is_empty() {
+                        return None;
+                    }
+                    let falloff_radius = scene
+                        .proportional_edit_enabled
+                        .then(|| scene.proportional_edit_radius.clamp(0.05, 50.0));
+                    let falloff_type = scene.proportional_edit_falloff;
+                    let mirror_x = scene.lowpoly_mirror_x;
+                    let faces = scene.mesh_selection.resolved_faces(mesh);
+                    let single_face = if scene.mesh_sub_element_mode == SubElementMode::Face
+                        && faces.len() == 1
+                        && !mirror_x
+                        && falloff_radius.is_none()
                     {
-                        let parent_mat = parent_id
-                            .map(|pid| scene.node_world_matrix(pid))
-                            .unwrap_or(glam::Mat4::IDENTITY);
-                        let parent_det = parent_mat.determinant();
-                        let parent_world_inv = if parent_det.is_finite() && parent_det.abs() > 1e-8
-                        {
-                            parent_mat.inverse()
-                        } else {
-                            glam::Mat4::IDENTITY
-                        };
-                        let start_anchor = if let Some((normal, _, _)) = axis.plane_basis() {
-                            intersect_ray_plane(orig, dir, world_origin, normal)
-                                .map(|hit| (0.0_f32, hit))
-                        } else {
-                            closest_point_on_axis(orig, dir, world_origin, axis.dir())
-                                .map(|(t, _)| (t, world_origin))
-                        };
-                        if let Some((start_t, start_plane_hit)) = start_anchor {
-                            *gizmo_drag = Some(GizmoDragState::Move {
-                                node_id,
-                                axis,
-                                start_transform: node_transform,
-                                start_world_pos: world_origin,
-                                parent_world_inv,
-                                start_axis_t: start_t,
-                                start_plane_hit,
-                            });
-                            *active_axis = Some(axis);
-                            return true;
+                        Some(faces[0])
+                    } else {
+                        None
+                    };
+                    Some((
+                        vertex_ids,
+                        mesh.vertices.clone(),
+                        local_pivot,
+                        single_face,
+                        falloff_radius,
+                        falloff_type,
+                        mirror_x,
+                    ))
+                });
+                if let Some((
+                    vertex_ids,
+                    initial_vertices,
+                    local_pivot,
+                    single_face,
+                    falloff_radius,
+                    falloff_type,
+                    mirror_x,
+                )) = edit_setup
+                {
+                    match gizmo_mode {
+                        TransformGizmoMode::Move => {
+                            let (orig, dir) = pointer_ray(pos);
+                            if let Some(axis) =
+                                pick_move_gizmo(orig, dir, world_origin, GIZMO_AXIS_LEN, 0.16)
+                            {
+                                let det = node_world_mat.determinant();
+                                let node_world_inv = if det.is_finite() && det.abs() > 1e-8 {
+                                    node_world_mat.inverse()
+                                } else {
+                                    glam::Mat4::IDENTITY
+                                };
+                                let start_anchor = if let Some((normal, _, _)) = axis.plane_basis()
+                                {
+                                    intersect_ray_plane(orig, dir, world_origin, normal)
+                                        .map(|hit| (0.0_f32, hit))
+                                } else {
+                                    closest_point_on_axis(orig, dir, world_origin, axis.dir())
+                                        .map(|(t, _)| (t, world_origin))
+                                };
+                                if let Some((start_t, start_plane_hit)) = start_anchor {
+                                    *gizmo_drag =
+                                        Some(GizmoDragState::SubElementMove(SubElementMoveDrag {
+                                            node_id,
+                                            axis,
+                                            single_face,
+                                            vertex_ids,
+                                            initial_vertices,
+                                            start_world_pos: world_origin,
+                                            node_world_inv,
+                                            start_axis_t: start_t,
+                                            start_plane_hit,
+                                            last_local_delta: glam::Vec3::ZERO,
+                                            falloff_radius,
+                                            falloff_type,
+                                            mirror_x,
+                                        }));
+                                    *active_axis = Some(axis);
+                                    return true;
+                                }
+                            }
                         }
-                    }
-                }
-                TransformGizmoMode::Rotate => {
-                    if let Some(disc_center) = project_world_point(world_origin, camera, rect) {
-                        if pos.distance(disc_center) <= ROTATE_DISC_RADIUS_PX {
-                            let cur_pos = response.interact_pointer_pos().unwrap_or(pos);
-                            let snap = response.ctx.input(|i| i.modifiers.shift);
-                            let parent_world_rot = parent_world_rotation(scene, parent_id);
-                            *gizmo_drag = Some(GizmoDragState::Rotate(RotateDragState {
-                                node_id,
-                                initial_transform: node_transform,
-                                anchor_transform: node_transform,
-                                start_world_pos: world_origin,
-                                parent_world_rot,
-                                anchor_pointer_pos: pos,
-                                current_pointer_pos: cur_pos,
-                                rotate_axis: *rotate_axis_mode,
-                                current_delta_deg: 0.0,
-                                snap_active: snap,
-                            }));
-                            *active_axis = None;
-                            return true;
+                        TransformGizmoMode::Rotate => {
+                            if let Some(disc_center) =
+                                project_world_point(world_origin, camera, rect)
+                            {
+                                if pos.distance(disc_center) <= ROTATE_DISC_RADIUS_PX {
+                                    let cur_pos = response.interact_pointer_pos().unwrap_or(pos);
+                                    let snap = response.ctx.input(|i| i.modifiers.shift);
+                                    *gizmo_drag = Some(GizmoDragState::SubElementRotate(
+                                        SubElementRotateDrag {
+                                            node_id,
+                                            vertex_ids,
+                                            anchor_vertices: initial_vertices.clone(),
+                                            initial_vertices,
+                                            local_pivot,
+                                            start_world_pos: world_origin,
+                                            node_world_rot,
+                                            anchor_pointer_pos: pos,
+                                            current_pointer_pos: cur_pos,
+                                            rotate_axis: *rotate_axis_mode,
+                                            current_delta_deg: 0.0,
+                                            snap_active: snap,
+                                            falloff_radius,
+                                            falloff_type,
+                                            mirror_x,
+                                        },
+                                    ));
+                                    *active_axis = None;
+                                    return true;
+                                }
+                            }
                         }
-                    }
-                }
-                TransformGizmoMode::Scale => {
-                    let (orig, dir) = pointer_ray(pos);
-                    if let Some(axis) =
-                        pick_scale_handle_screen(pos, world_origin, node_world_rot, camera, rect)
+                        TransformGizmoMode::Scale => {
+                            let (orig, dir) = pointer_ray(pos);
+                            if let Some(axis) = pick_scale_handle_screen(
+                                pos,
+                                world_origin,
+                                node_world_rot,
+                                camera,
+                                rect,
+                            )
                             .or_else(|| {
                                 pick_oriented_scale_shaft(
                                     orig,
@@ -2383,29 +2658,128 @@ fn handle_gizmo_drag_input(
                                     node_world_rot,
                                     0.16,
                                 )
-                            })
-                    {
-                        let axis_dir = (node_world_rot * axis.dir()).normalize_or_zero();
-                        let (drag_dir_2d, drag_norm_px) =
-                            scale_screen_drag_basis(world_origin, axis_dir, camera, rect);
-                        *gizmo_drag = Some(GizmoDragState::Scale {
-                            node_id,
-                            axis,
-                            start_transform: node_transform,
-                            start_pointer_pos: pos,
-                            drag_dir_2d,
-                            drag_norm_px,
-                        });
-                        *active_axis = Some(axis);
-                        return true;
+                            }) {
+                                let axis_dir = (node_world_rot * axis.dir()).normalize_or_zero();
+                                let (drag_dir_2d, drag_norm_px) =
+                                    scale_screen_drag_basis(world_origin, axis_dir, camera, rect);
+                                *gizmo_drag =
+                                    Some(GizmoDragState::SubElementScale(SubElementScaleDrag {
+                                        node_id,
+                                        axis,
+                                        vertex_ids,
+                                        initial_vertices,
+                                        local_pivot,
+                                        start_pointer_pos: pos,
+                                        drag_dir_2d,
+                                        drag_norm_px,
+                                        current_scale: glam::Vec3::ONE,
+                                        falloff_radius,
+                                        falloff_type,
+                                        mirror_x,
+                                    }));
+                                *active_axis = Some(axis);
+                                return true;
+                            }
+                        }
+                    }
+                }
+            } else {
+                match gizmo_mode {
+                    TransformGizmoMode::Move => {
+                        let (orig, dir) = pointer_ray(pos);
+                        if let Some(axis) =
+                            pick_move_gizmo(orig, dir, world_origin, GIZMO_AXIS_LEN, 0.16)
+                        {
+                            let parent_mat = parent_id
+                                .map(|pid| scene.node_world_matrix(pid))
+                                .unwrap_or(glam::Mat4::IDENTITY);
+                            let parent_det = parent_mat.determinant();
+                            let parent_world_inv =
+                                if parent_det.is_finite() && parent_det.abs() > 1e-8 {
+                                    parent_mat.inverse()
+                                } else {
+                                    glam::Mat4::IDENTITY
+                                };
+                            let start_anchor = if let Some((normal, _, _)) = axis.plane_basis() {
+                                intersect_ray_plane(orig, dir, world_origin, normal)
+                                    .map(|hit| (0.0_f32, hit))
+                            } else {
+                                closest_point_on_axis(orig, dir, world_origin, axis.dir())
+                                    .map(|(t, _)| (t, world_origin))
+                            };
+                            if let Some((start_t, start_plane_hit)) = start_anchor {
+                                *gizmo_drag = Some(GizmoDragState::Move {
+                                    node_id,
+                                    axis,
+                                    start_transform: node_transform,
+                                    start_world_pos: world_origin,
+                                    parent_world_inv,
+                                    start_axis_t: start_t,
+                                    start_plane_hit,
+                                });
+                                *active_axis = Some(axis);
+                                return true;
+                            }
+                        }
+                    }
+                    TransformGizmoMode::Rotate => {
+                        if let Some(disc_center) = project_world_point(world_origin, camera, rect) {
+                            if pos.distance(disc_center) <= ROTATE_DISC_RADIUS_PX {
+                                let cur_pos = response.interact_pointer_pos().unwrap_or(pos);
+                                let snap = response.ctx.input(|i| i.modifiers.shift);
+                                let parent_world_rot = parent_world_rotation(scene, parent_id);
+                                *gizmo_drag = Some(GizmoDragState::Rotate(RotateDragState {
+                                    node_id,
+                                    initial_transform: node_transform,
+                                    anchor_transform: node_transform,
+                                    start_world_pos: world_origin,
+                                    parent_world_rot,
+                                    anchor_pointer_pos: pos,
+                                    current_pointer_pos: cur_pos,
+                                    rotate_axis: *rotate_axis_mode,
+                                    current_delta_deg: 0.0,
+                                    snap_active: snap,
+                                }));
+                                *active_axis = None;
+                                return true;
+                            }
+                        }
+                    }
+                    TransformGizmoMode::Scale => {
+                        let (orig, dir) = pointer_ray(pos);
+                        if let Some(axis) = pick_scale_handle_screen(
+                            pos,
+                            world_origin,
+                            node_world_rot,
+                            camera,
+                            rect,
+                        )
+                        .or_else(|| {
+                            pick_oriented_scale_shaft(orig, dir, world_origin, node_world_rot, 0.16)
+                        }) {
+                            let axis_dir = (node_world_rot * axis.dir()).normalize_or_zero();
+                            let (drag_dir_2d, drag_norm_px) =
+                                scale_screen_drag_basis(world_origin, axis_dir, camera, rect);
+                            *gizmo_drag = Some(GizmoDragState::Scale {
+                                node_id,
+                                axis,
+                                start_transform: node_transform,
+                                start_pointer_pos: pos,
+                                drag_dir_2d,
+                                drag_norm_px,
+                            });
+                            *active_axis = Some(axis);
+                            return true;
+                        }
                     }
                 }
             }
         }
     }
 
-    if let Some(mut drag) = *gizmo_drag {
+    if let Some(mut drag) = gizmo_drag.take() {
         if response.ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            *gizmo_drag = Some(drag);
             cancel_gizmo_drag(scene, gizmo_drag);
             *active_axis = None;
             return true;
@@ -2487,38 +2861,745 @@ fn handle_gizmo_drag_input(
                         );
                         scene.preview_node_transform(*node_id, preview_tx);
                     }
+                    GizmoDragState::SubElementMove(d) => {
+                        let (orig, dir) = pointer_ray(pos);
+                        if let Some(world_delta) = compute_move_gizmo_world_delta(
+                            d.axis,
+                            orig,
+                            dir,
+                            d.start_world_pos,
+                            d.start_axis_t,
+                            d.start_plane_hit,
+                        ) {
+                            let local_delta = d.node_world_inv.transform_vector3(world_delta);
+                            if local_delta.is_finite() {
+                                if let Ok((preview_verts, _, _)) =
+                                    tessel_core::compute_moved_vertices_symmetric(
+                                        &d.initial_vertices,
+                                        &d.vertex_ids,
+                                        local_delta,
+                                        d.falloff_radius,
+                                        d.falloff_type,
+                                        d.mirror_x,
+                                    )
+                                {
+                                    d.last_local_delta = local_delta;
+                                    scene.preview_mesh_vertices(d.node_id, &preview_verts);
+                                }
+                            }
+                        }
+                    }
+                    GizmoDragState::SubElementRotate(d) => {
+                        if let Some(pressed_axis) = axis_key_pressed {
+                            let next_axis = if d.rotate_axis == pressed_axis {
+                                RotateAxisMode::Free
+                            } else {
+                                pressed_axis
+                            };
+                            if let Some(cur_verts) = scene
+                                .lowpoly_meshes
+                                .get(&d.node_id)
+                                .map(|m| m.vertices.clone())
+                            {
+                                d.anchor_vertices = cur_verts;
+                            }
+                            d.anchor_pointer_pos = pos;
+                            d.rotate_axis = next_axis;
+                            *rotate_axis_mode = next_axis;
+                        }
+                        let snap = response.ctx.input(|i| i.modifiers.shift);
+                        let delta_px = pos - d.anchor_pointer_pos;
+                        let (world_delta, delta_deg) = compute_floating_rotate_world_delta(
+                            camera,
+                            d.start_world_pos,
+                            delta_px,
+                            d.rotate_axis,
+                            snap,
+                        );
+                        let local_rot =
+                            d.node_world_rot.conjugate() * world_delta * d.node_world_rot;
+                        d.current_pointer_pos = pos;
+                        d.current_delta_deg = delta_deg;
+                        d.snap_active = snap;
+                        if let Ok((preview_verts, _, _)) =
+                            tessel_core::compute_transformed_vertices_symmetric(
+                                &d.anchor_vertices,
+                                &d.vertex_ids,
+                                d.local_pivot,
+                                local_rot,
+                                glam::Vec3::ONE,
+                                d.falloff_radius,
+                                d.falloff_type,
+                                d.mirror_x,
+                            )
+                        {
+                            scene.preview_mesh_vertices(d.node_id, &preview_verts);
+                        }
+                    }
+                    GizmoDragState::SubElementScale(d) => {
+                        let delta_t =
+                            (pos - d.start_pointer_pos).dot(d.drag_dir_2d) / d.drag_norm_px;
+                        let uniform = response.ctx.input(|i| i.modifiers.shift);
+                        let factor = (1.0 + delta_t).clamp(0.05, 20.0);
+                        let scale_vec = if uniform {
+                            glam::Vec3::splat(factor)
+                        } else {
+                            match d.axis {
+                                GizmoAxis::X => glam::Vec3::new(factor, 1.0, 1.0),
+                                GizmoAxis::Y => glam::Vec3::new(1.0, factor, 1.0),
+                                GizmoAxis::Z => glam::Vec3::new(1.0, 1.0, factor),
+                                GizmoAxis::XY | GizmoAxis::XZ | GizmoAxis::YZ => glam::Vec3::ONE,
+                            }
+                        };
+                        d.current_scale = scale_vec;
+                        if let Ok((preview_verts, _, _)) =
+                            tessel_core::compute_transformed_vertices_symmetric(
+                                &d.initial_vertices,
+                                &d.vertex_ids,
+                                d.local_pivot,
+                                glam::Quat::IDENTITY,
+                                scale_vec,
+                                d.falloff_radius,
+                                d.falloff_type,
+                                d.mirror_x,
+                            )
+                        {
+                            scene.preview_mesh_vertices(d.node_id, &preview_verts);
+                        }
+                    }
                 }
-                *gizmo_drag = Some(drag);
             }
+            *gizmo_drag = Some(drag);
             return true;
         }
         if response.drag_stopped_by(egui::PointerButton::Primary) {
-            let drag_node_id = drag.node_id();
-            let initial_tx = drag.initial_transform();
-            if let Some(final_tx) = scene.nodes.get(&drag_node_id).map(|n| n.transform) {
-                scene.preview_node_transform(drag_node_id, initial_tx);
-                if transform_differs(final_tx, initial_tx) {
-                    super::exec_history(
-                        &response.ctx,
-                        history,
-                        scene,
-                        Command::SetNodeTransform {
-                            node_id: drag_node_id,
-                            transform: final_tx,
-                        },
-                    );
+            match drag {
+                GizmoDragState::Move {
+                    node_id,
+                    start_transform,
+                    ..
+                }
+                | GizmoDragState::Scale {
+                    node_id,
+                    start_transform,
+                    ..
+                } => {
+                    if let Some(final_tx) = scene.nodes.get(&node_id).map(|n| n.transform) {
+                        scene.preview_node_transform(node_id, start_transform);
+                        if transform_differs(final_tx, start_transform) {
+                            super::exec_history(
+                                &response.ctx,
+                                history,
+                                scene,
+                                Command::SetNodeTransform {
+                                    node_id,
+                                    transform: final_tx,
+                                },
+                            );
+                        }
+                    }
+                }
+                GizmoDragState::Rotate(r) => {
+                    if let Some(final_tx) = scene.nodes.get(&r.node_id).map(|n| n.transform) {
+                        scene.preview_node_transform(r.node_id, r.initial_transform);
+                        if transform_differs(final_tx, r.initial_transform) {
+                            super::exec_history(
+                                &response.ctx,
+                                history,
+                                scene,
+                                Command::SetNodeTransform {
+                                    node_id: r.node_id,
+                                    transform: final_tx,
+                                },
+                            );
+                        }
+                    }
+                }
+                GizmoDragState::SubElementMove(d) => {
+                    scene.preview_mesh_vertices(d.node_id, &d.initial_vertices);
+                    if d.last_local_delta.is_finite() && d.last_local_delta.length_squared() > 1e-10
+                    {
+                        let cmd = if let Some(face_id) = d.single_face {
+                            Command::TranslateMeshFace {
+                                node_id: d.node_id,
+                                face_id,
+                                delta: d.last_local_delta,
+                            }
+                        } else {
+                            Command::MoveMeshVertices {
+                                node_id: d.node_id,
+                                vertex_ids: d.vertex_ids,
+                                delta: d.last_local_delta,
+                                falloff_radius: d.falloff_radius,
+                                falloff_type: d.falloff_type,
+                                mirror_x: d.mirror_x,
+                            }
+                        };
+                        super::exec_history(&response.ctx, history, scene, cmd);
+                    }
+                }
+                GizmoDragState::SubElementRotate(d) => {
+                    let final_verts = scene
+                        .lowpoly_meshes
+                        .get(&d.node_id)
+                        .map(|m| m.vertices.clone());
+                    scene.preview_mesh_vertices(d.node_id, &d.initial_vertices);
+                    if let Some(after) = final_verts {
+                        let updates =
+                            tessel_core::compute_mesh_vertex_updates(&d.initial_vertices, &after);
+                        if !updates.is_empty() {
+                            super::exec_history(
+                                &response.ctx,
+                                history,
+                                scene,
+                                Command::SetMeshVerticesBatch {
+                                    node_id: d.node_id,
+                                    updates,
+                                },
+                            );
+                        }
+                    }
+                }
+                GizmoDragState::SubElementScale(d) => {
+                    let final_verts = scene
+                        .lowpoly_meshes
+                        .get(&d.node_id)
+                        .map(|m| m.vertices.clone());
+                    scene.preview_mesh_vertices(d.node_id, &d.initial_vertices);
+                    if let Some(after) = final_verts {
+                        let updates =
+                            tessel_core::compute_mesh_vertex_updates(&d.initial_vertices, &after);
+                        if !updates.is_empty() {
+                            super::exec_history(
+                                &response.ctx,
+                                history,
+                                scene,
+                                Command::SetMeshVerticesBatch {
+                                    node_id: d.node_id,
+                                    updates,
+                                },
+                            );
+                        }
+                    }
                 }
             }
-            *gizmo_drag = None;
             *active_axis = None;
             return true;
         }
         // Drag was interrupted without a normal stop (e.g. focus loss or modal); restore state.
+        *gizmo_drag = Some(drag);
         cancel_gizmo_drag(scene, gizmo_drag);
         *active_axis = None;
     }
 
     false
+}
+
+/// Computes shortest 2D Euclidean distance from `p` to segment `[a, b]` and interpolation factor `t in [0, 1]`.
+pub fn dist_point_to_segment_2d(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> (f32, f32) {
+    let ab = b - a;
+    let len_sq = ab.length_sq();
+    if !len_sq.is_finite() || len_sq <= 1e-8 {
+        return (p.distance(a), 0.0);
+    }
+    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+    let closest = a + ab * t;
+    (p.distance(closest), t)
+}
+
+/// Picks the closest visible vertex of `node_id` within `hit_radius_px` screen pixels (`UX3`),
+/// strongly preferring unoccluded front-side vertices near the camera.
+pub fn pick_mesh_vertex(
+    scene: &SceneState,
+    node_id: NodeId,
+    camera: &OrbitCamera,
+    rect: egui::Rect,
+    pointer: egui::Pos2,
+    hit_radius_px: f32,
+) -> Option<VertexId> {
+    let mesh = scene.lowpoly_meshes.get(&node_id)?;
+    if mesh.vertices.is_empty() || rect.width() <= 1.0 || rect.height() <= 1.0 {
+        return None;
+    }
+    let mat = scene.node_world_matrix(node_id);
+    let cam_pos = camera.position();
+
+    // Optional surface depth reference so front-facing vertices win over occluded back vertices.
+    let uv = [
+        (pointer.x - rect.min.x) / rect.width().max(1.0),
+        (pointer.y - rect.min.y) / rect.height().max(1.0),
+    ];
+    let aspect = rect.width() / rect.height().max(1.0);
+    let (orig, dir) = camera.screen_ray(uv, aspect);
+    let surface_depth = world_ray_to_local(mat, orig, dir)
+        .and_then(|(_, lo, ld)| tessel_core::mesh::ops::raycast_mesh_hit(mesh, lo, ld))
+        .map(|h| (mat.transform_point3(h.point) - cam_pos).length());
+
+    let (bmin, bmax) = mesh.bounds();
+    let depth_eps = ((bmax - bmin).length() * 0.08).clamp(0.04, 0.5);
+
+    let mut best_front: Option<(f32, f32, VertexId)> = None;
+    let mut best_any: Option<(f32, f32, VertexId)> = None;
+
+    for (vi, &lv) in mesh.vertices.iter().enumerate() {
+        let wp = mat.transform_point3(lv);
+        let Some(sp) = project_world_point(wp, camera, rect) else {
+            continue;
+        };
+        let px_dist = pointer.distance(sp);
+        if px_dist > hit_radius_px {
+            continue;
+        }
+        let cam_dist = (wp - cam_pos).length();
+        let is_better = |cur: Option<(f32, f32, VertexId)>| {
+            cur.is_none_or(|(bp, bd, _)| {
+                px_dist < bp - 2.5 || ((px_dist - bp).abs() <= 2.5 && cam_dist < bd)
+            })
+        };
+        if is_better(best_any) {
+            best_any = Some((px_dist, cam_dist, VertexId(vi)));
+        }
+        let unoccluded = surface_depth.is_none_or(|sd| cam_dist <= sd + depth_eps);
+        if unoccluded && is_better(best_front) {
+            best_front = Some((px_dist, cam_dist, VertexId(vi)));
+        }
+    }
+
+    best_front.or(best_any).map(|(_, _, vid)| vid)
+}
+
+/// Picks the closest visible canonical edge of `node_id` within `hit_radius_px` screen pixels (`UX3`).
+pub fn pick_mesh_edge(
+    scene: &SceneState,
+    node_id: NodeId,
+    camera: &OrbitCamera,
+    rect: egui::Rect,
+    pointer: egui::Pos2,
+    hit_radius_px: f32,
+) -> Option<EdgeId> {
+    let mesh = scene.lowpoly_meshes.get(&node_id)?;
+    if mesh.vertices.is_empty() || rect.width() <= 1.0 || rect.height() <= 1.0 {
+        return None;
+    }
+    let mat = scene.node_world_matrix(node_id);
+    let cam_pos = camera.position();
+
+    let uv = [
+        (pointer.x - rect.min.x) / rect.width().max(1.0),
+        (pointer.y - rect.min.y) / rect.height().max(1.0),
+    ];
+    let aspect = rect.width() / rect.height().max(1.0);
+    let (orig, dir) = camera.screen_ray(uv, aspect);
+    let surface_depth = world_ray_to_local(mat, orig, dir)
+        .and_then(|(_, lo, ld)| tessel_core::mesh::ops::raycast_mesh_hit(mesh, lo, ld))
+        .map(|h| (mat.transform_point3(h.point) - cam_pos).length());
+
+    let (bmin, bmax) = mesh.bounds();
+    let depth_eps = ((bmax - bmin).length() * 0.08).clamp(0.04, 0.5);
+
+    let mut best_front: Option<(f32, f32, EdgeId)> = None;
+    let mut best_any: Option<(f32, f32, EdgeId)> = None;
+
+    for edge in tessel_core::mesh_unique_edges(mesh) {
+        let wp_a = mat.transform_point3(mesh.vertices[edge.0]);
+        let wp_b = mat.transform_point3(mesh.vertices[edge.1]);
+        let (Some(sa), Some(sb)) = (
+            project_world_point(wp_a, camera, rect),
+            project_world_point(wp_b, camera, rect),
+        ) else {
+            continue;
+        };
+        let (px_dist, t) = dist_point_to_segment_2d(pointer, sa, sb);
+        if px_dist > hit_radius_px {
+            continue;
+        }
+        let sample_w = wp_a.lerp(wp_b, t);
+        let cam_dist = (sample_w - cam_pos).length();
+        let is_better = |cur: Option<(f32, f32, EdgeId)>| {
+            cur.is_none_or(|(bp, bd, _)| {
+                px_dist < bp - 2.0 || ((px_dist - bp).abs() <= 2.0 && cam_dist < bd)
+            })
+        };
+        if is_better(best_any) {
+            best_any = Some((px_dist, cam_dist, edge));
+        }
+        let unoccluded = surface_depth.is_none_or(|sd| cam_dist <= sd + depth_eps);
+        if unoccluded && is_better(best_front) {
+            best_front = Some((px_dist, cam_dist, edge));
+        }
+    }
+
+    best_front.or(best_any).map(|(_, _, eid)| eid)
+}
+
+/// Raycasts `node_id` in local space and returns the hit [`FaceId`] (`UX3`).
+pub fn pick_mesh_face(
+    scene: &SceneState,
+    node_id: NodeId,
+    orig: glam::Vec3,
+    dir: glam::Vec3,
+) -> Option<FaceId> {
+    let mesh = scene.lowpoly_meshes.get(&node_id)?;
+    let mat = scene.node_world_matrix(node_id);
+    let (_, lo, ld) = world_ray_to_local(mat, orig, dir)?;
+    tessel_core::mesh::ops::raycast_mesh_hit(mesh, lo, ld).map(|h| h.face_id)
+}
+
+/// Routes a primary viewport click inside Low-Poly Edit Mode to Vertex, Edge, or Face selection
+/// (supporting single selection and `Shift+Click` additive multi-select toggle) (`UX3`).
+pub fn handle_edit_mode_sub_element_click(
+    scene: &mut SceneState,
+    camera: &OrbitCamera,
+    rect: egui::Rect,
+    pointer: egui::Pos2,
+    additive: bool,
+) -> bool {
+    let Some(node_id) = scene.edit_mode_mesh_node() else {
+        return false;
+    };
+    match scene.mesh_sub_element_mode {
+        SubElementMode::Vertex => {
+            if let Some(vid) = pick_mesh_vertex(scene, node_id, camera, rect, pointer, 12.0) {
+                scene.select_vertex_ui(vid, additive);
+                return true;
+            }
+        }
+        SubElementMode::Edge => {
+            if let Some(eid) = pick_mesh_edge(scene, node_id, camera, rect, pointer, 10.0) {
+                scene.select_edge_ui(eid, additive);
+                return true;
+            }
+        }
+        SubElementMode::Face => {
+            let uv = [
+                (pointer.x - rect.min.x) / rect.width().max(1.0),
+                (pointer.y - rect.min.y) / rect.height().max(1.0),
+            ];
+            let aspect = rect.width() / rect.height().max(1.0);
+            let (orig, dir) = camera.screen_ray(uv, aspect);
+            if let Some(fid) = pick_mesh_face(scene, node_id, orig, dir) {
+                scene.select_face_multi_ui(fid, additive);
+                return true;
+            }
+        }
+    }
+    if !additive {
+        scene.clear_mesh_selection_ui();
+    }
+    false
+}
+
+/// Renders crisp Tactile Precision Studio 2D screen-space highlights for Low-Poly Edit Mode (`UX3`):
+/// - `Face`: translucent Signal Amber polygon fills + crisp amber border (and soft cyan mirror hints).
+/// - `Edge`: bold Signal Amber line segments + cyan mirror hints.
+/// - `Vertex`: sharp 2px-radius square vertex handles (muted steel unselected, Signal Amber selected, cyan mirrors).
+fn draw_edit_mode_sub_element_overlay(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    scene: &SceneState,
+    camera: &OrbitCamera,
+) {
+    let Some(node_id) = scene.edit_mode_mesh_node() else {
+        return;
+    };
+    let Some(mesh) = scene.lowpoly_meshes.get(&node_id) else {
+        return;
+    };
+    if rect.width() <= 1.0 || rect.height() <= 1.0 {
+        return;
+    }
+    let mat = scene.node_world_matrix(node_id);
+    let painter = ui.painter().with_clip_rect(rect);
+    let amber = egui::Color32::from_rgb(0xE5, 0x8A, 0x3C);
+    let amber_bright = egui::Color32::from_rgb(0xFF, 0xB7, 0x80);
+    let amber_fill = egui::Color32::from_rgba_unmultiplied(0xE5, 0x8A, 0x3C, 76);
+    let mirror_cyan = egui::Color32::from_rgb(86, 210, 245);
+    let mirror_fill = egui::Color32::from_rgba_unmultiplied(86, 210, 245, 38);
+    let dark_outline = egui::Color32::from_rgb(0x11, 0x13, 0x17);
+
+    match scene.mesh_sub_element_mode {
+        SubElementMode::Face => {
+            let selected_faces = scene.mesh_selection.resolved_faces(mesh);
+            let draw_face = |fid: FaceId, fill: egui::Color32, stroke: Stroke| {
+                let Some(face) = mesh.faces.get(fid.0) else {
+                    return;
+                };
+                if face.vertices.len() < 3 {
+                    return;
+                }
+                let mut pts: Vec<egui::Pos2> = Vec::with_capacity(face.vertices.len());
+                for &vi in &face.vertices {
+                    let Some(&lv) = mesh.vertices.get(vi) else {
+                        return;
+                    };
+                    let Some(sp) = project_world_point(mat.transform_point3(lv), camera, rect)
+                    else {
+                        return;
+                    };
+                    pts.push(sp);
+                }
+                // Fan triangles handle both convex and slightly non-convex quad projections cleanly.
+                for k in 1..(pts.len() - 1) {
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![pts[0], pts[k], pts[k + 1]],
+                        fill,
+                        Stroke::NONE,
+                    ));
+                }
+                for i in 0..pts.len() {
+                    painter.line_segment([pts[i], pts[(i + 1) % pts.len()]], stroke);
+                }
+            };
+            for &fid in &selected_faces {
+                draw_face(fid, amber_fill, Stroke::new(1.8_f32, amber_bright));
+            }
+            if scene.lowpoly_mirror_x {
+                for &fid in &selected_faces {
+                    if let Some(mfid) = tessel_core::find_mirror_x_face(mesh, fid) {
+                        if !scene.mesh_selection.faces.contains(&mfid) {
+                            draw_face(mfid, mirror_fill, Stroke::new(1.2_f32, mirror_cyan));
+                        }
+                    }
+                }
+            }
+        }
+        SubElementMode::Edge => {
+            let selected_edges = scene.mesh_selection.resolved_edges(mesh);
+            for edge in &selected_edges {
+                let (Some(sa), Some(sb)) = (
+                    project_world_point(mat.transform_point3(mesh.vertices[edge.0]), camera, rect),
+                    project_world_point(mat.transform_point3(mesh.vertices[edge.1]), camera, rect),
+                ) else {
+                    continue;
+                };
+                painter.line_segment([sa, sb], Stroke::new(2.6_f32, amber));
+                for pt in [sa, sb] {
+                    let r = egui::Rect::from_center_size(pt, egui::vec2(5.0, 5.0));
+                    painter.rect_filled(r, CornerRadius::same(1), amber_bright);
+                }
+            }
+            if scene.lowpoly_mirror_x {
+                for edge in &selected_edges {
+                    if let (Some(ma), Some(mb)) = (
+                        tessel_core::find_mirror_x_vertex(mesh, edge.0),
+                        tessel_core::find_mirror_x_vertex(mesh, edge.1),
+                    ) {
+                        let me = EdgeId::new(ma, mb);
+                        if ma != mb && !scene.mesh_selection.edges.contains(&me) {
+                            if let (Some(sa), Some(sb)) = (
+                                project_world_point(
+                                    mat.transform_point3(mesh.vertices[me.0]),
+                                    camera,
+                                    rect,
+                                ),
+                                project_world_point(
+                                    mat.transform_point3(mesh.vertices[me.1]),
+                                    camera,
+                                    rect,
+                                ),
+                            ) {
+                                painter.line_segment([sa, sb], Stroke::new(1.6_f32, mirror_cyan));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        SubElementMode::Vertex => {
+            let max_unselected = 1_024usize;
+            let stride = (mesh.vertices.len() / max_unselected).max(1);
+            let unselected_fill = egui::Color32::from_rgba_unmultiplied(0xC2, 0xC6, 0xD3, 195);
+            for (vi, &lv) in mesh.vertices.iter().enumerate().step_by(stride) {
+                if scene.mesh_selection.vertices.contains(&VertexId(vi)) {
+                    continue;
+                }
+                if let Some(sp) = project_world_point(mat.transform_point3(lv), camera, rect) {
+                    let r = egui::Rect::from_center_size(sp, egui::vec2(4.0, 4.0));
+                    painter.rect_filled(r, CornerRadius::same(1), unselected_fill);
+                }
+            }
+            if scene.lowpoly_mirror_x {
+                for &vid in &scene.mesh_selection.vertices {
+                    if let Some(mi) = tessel_core::find_mirror_x_vertex(mesh, vid.0) {
+                        if !scene.mesh_selection.vertices.contains(&VertexId(mi)) {
+                            if let Some(sp) = project_world_point(
+                                mat.transform_point3(mesh.vertices[mi]),
+                                camera,
+                                rect,
+                            ) {
+                                let r = egui::Rect::from_center_size(sp, egui::vec2(6.5, 6.5));
+                                painter.rect_filled(r, CornerRadius::same(1), mirror_cyan);
+                                painter.rect_stroke(
+                                    r,
+                                    CornerRadius::same(1),
+                                    Stroke::new(1.0_f32, dark_outline),
+                                    egui::StrokeKind::Outside,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            for &vid in &scene.mesh_selection.vertices {
+                if let Some(&lv) = mesh.vertices.get(vid.0) {
+                    if let Some(sp) = project_world_point(mat.transform_point3(lv), camera, rect) {
+                        let r = egui::Rect::from_center_size(sp, egui::vec2(7.5, 7.5));
+                        painter.rect_filled(r, CornerRadius::same(2), amber);
+                        painter.rect_stroke(
+                            r,
+                            CornerRadius::same(2),
+                            Stroke::new(1.2_f32, dark_outline),
+                            egui::StrokeKind::Outside,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Top-left Low-Poly Object / Edit Mode floating switcher bar (`UX3`).
+#[allow(clippy::too_many_arguments)]
+fn show_lowpoly_edit_mode_bar(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+    interaction_tool: &mut ViewportInteractionTool,
+    show_viewport_gizmo: &mut bool,
+    free_view: &mut bool,
+) {
+    if rect.width() < 260.0 || rect.height() < 120.0 {
+        return;
+    }
+    let pos = rect.left_top() + egui::vec2(10.0, 10.0);
+    let edit_active = scene.is_mesh_edit_active();
+    egui::Area::new(egui::Id::new("tessel_lowpoly_edit_mode_bar"))
+        .fixed_pos(pos)
+        .show(ui.ctx(), |ui| {
+            Frame::NONE
+                .fill(tokens::SURFACE_LOW)
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if edit_active {
+                        tokens::PRIMARY
+                    } else {
+                        tokens::OUTLINE_VARIANT
+                    },
+                ))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::symmetric(6, 3))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if ui
+                            .selectable_label(!edit_active, "Object")
+                            .on_hover_text("Object Mode (Tab): transform whole objects")
+                            .clicked()
+                        {
+                            scene.set_mesh_edit_mode(MeshEditMode::Object);
+                        }
+                        if ui
+                            .selectable_label(edit_active, "Edit")
+                            .on_hover_text(
+                                "Edit Mode (Tab): select & transform Vertex / Edge / Face",
+                            )
+                            .clicked()
+                        {
+                            if scene
+                                .selected_node
+                                .is_none_or(|id| !scene.lowpoly_meshes.contains_key(&id))
+                            {
+                                if let Some(nid) = scene.active_lowpoly_node() {
+                                    super::exec_history(
+                                        ui.ctx(),
+                                        history,
+                                        scene,
+                                        Command::SelectNode(Some(nid)),
+                                    );
+                                }
+                            }
+                            if scene.set_mesh_edit_mode(MeshEditMode::Edit) {
+                                *interaction_tool = ViewportInteractionTool::Select;
+                                *show_viewport_gizmo = true;
+                                *free_view = false;
+                            }
+                        }
+
+                        if edit_active {
+                            ui.separator();
+                            for (idx, sub_mode) in SubElementMode::ALL.into_iter().enumerate() {
+                                if ui
+                                    .selectable_label(
+                                        scene.mesh_sub_element_mode == sub_mode,
+                                        sub_mode.short_label(),
+                                    )
+                                    .on_hover_text(format!(
+                                        "{} Mode (Key {}) — Shift+Click to multi-select",
+                                        sub_mode.label(),
+                                        idx + 1
+                                    ))
+                                    .clicked()
+                                {
+                                    scene.set_sub_element_mode(sub_mode);
+                                }
+                            }
+                            ui.separator();
+                            if ui
+                                .selectable_label(scene.lowpoly_mirror_x, "Sym X")
+                                .on_hover_text(
+                                    "Live X-symmetry during sub-element gizmo transforms",
+                                )
+                                .clicked()
+                            {
+                                scene.lowpoly_mirror_x = !scene.lowpoly_mirror_x;
+                                scene.dirty_viewport = true;
+                            }
+                            if ui
+                                .selectable_label(scene.proportional_edit_enabled, "Prop")
+                                .on_hover_text("Proportional Editing falloff (Key O)")
+                                .clicked()
+                            {
+                                scene.proportional_edit_enabled = !scene.proportional_edit_enabled;
+                                scene.dirty_viewport = true;
+                            }
+                            if scene.proportional_edit_enabled {
+                                let mut r = scene.proportional_edit_radius;
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut r)
+                                            .speed(0.02)
+                                            .range(0.05..=50.0)
+                                            .prefix("R ")
+                                            .fixed_decimals(2),
+                                    )
+                                    .on_hover_text("Proportional Editing radius (local units)")
+                                    .changed()
+                                {
+                                    scene.proportional_edit_radius = r.clamp(0.05, 50.0);
+                                    scene.dirty_viewport = true;
+                                }
+                            }
+                            let count = scene
+                                .mesh_selection
+                                .count_for_mode(scene.mesh_sub_element_mode);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{count} {}",
+                                    scene.mesh_sub_element_mode.short_label()
+                                ))
+                                .monospace()
+                                .size(10.0)
+                                .color(if count > 0 {
+                                    tokens::PRIMARY
+                                } else {
+                                    tokens::ON_SURFACE_VARIANT
+                                }),
+                            );
+                        }
+                    });
+                });
+        });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6469,5 +7550,224 @@ mod tests {
         assert!(drag.is_none());
         assert_eq!(scene.nodes.get(&decal_id).unwrap().transform, orig_tx);
         assert_eq!(scene.decals.get(&decal_id).unwrap().box_extents, orig_ext);
+    }
+
+    #[test]
+    fn ux3_edit_mode_sub_element_picking_shortcuts_and_gizmo_transforms() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        history
+            .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+            .unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::CreatePrimitiveMesh {
+                    name: "EditCube".into(),
+                    kind: tessel_core::PrimitiveKind::Cube,
+                    size: 2.0,
+                    material: tessel_core::PaletteIndex::DEFAULT_ACTIVE,
+                },
+            )
+            .unwrap();
+        let nid = scene.selected_node.unwrap();
+
+        let ctx = egui::Context::default();
+        let mut gizmo_mode = TransformGizmoMode::Move;
+        let mut show_gizmo = false;
+        let mut tool = ViewportInteractionTool::Select;
+        let mut free_view = false;
+        let mut pan_view = false;
+        let mut pan_lock = PanAxisLock::Free;
+        let mut walk_view = false;
+        let mut render_preview = false;
+        let mut sel_cam = None;
+
+        let press = |key: egui::Key| egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+
+        // 1. Tab toggles Object Mode -> Edit Mode and enables gizmo.
+        assert!(!scene.is_mesh_edit_active());
+        let _ = ctx.run(press(egui::Key::Tab), |ctx| {
+            assert!(handle_viewport_navigation_shortcuts(
+                ctx,
+                &mut scene,
+                &mut gizmo_mode,
+                &mut show_gizmo,
+                &mut tool,
+                &mut free_view,
+                &mut pan_view,
+                &mut pan_lock,
+                &mut walk_view,
+                &mut render_preview,
+                &mut sel_cam,
+            ));
+        });
+        assert!(scene.is_mesh_edit_active());
+        assert!(show_gizmo);
+        assert!(
+            active_gizmo_world_origin(&scene).is_none(),
+            "gizmo must hide when 0 sub-elements are selected in Edit Mode"
+        );
+
+        // 2. O toggles Proportional Editing, A toggles Select All / Clear.
+        let _ = ctx.run(press(egui::Key::O), |ctx| {
+            assert!(handle_viewport_navigation_shortcuts(
+                ctx,
+                &mut scene,
+                &mut gizmo_mode,
+                &mut show_gizmo,
+                &mut tool,
+                &mut free_view,
+                &mut pan_view,
+                &mut pan_lock,
+                &mut walk_view,
+                &mut render_preview,
+                &mut sel_cam,
+            ));
+        });
+        assert!(scene.proportional_edit_enabled);
+        let _ = ctx.run(press(egui::Key::A), |ctx| {
+            assert!(handle_viewport_navigation_shortcuts(
+                ctx,
+                &mut scene,
+                &mut gizmo_mode,
+                &mut show_gizmo,
+                &mut tool,
+                &mut free_view,
+                &mut pan_view,
+                &mut pan_lock,
+                &mut walk_view,
+                &mut render_preview,
+                &mut sel_cam,
+            ));
+        });
+        assert_eq!(scene.mesh_selection.faces.len(), 6);
+        assert!(active_gizmo_world_origin(&scene).is_some());
+
+        // Esc clears selection first, second Esc exits Edit Mode -> Object Mode.
+        let _ = ctx.run(press(egui::Key::Escape), |ctx| {
+            assert!(handle_viewport_navigation_shortcuts(
+                ctx,
+                &mut scene,
+                &mut gizmo_mode,
+                &mut show_gizmo,
+                &mut tool,
+                &mut free_view,
+                &mut pan_view,
+                &mut pan_lock,
+                &mut walk_view,
+                &mut render_preview,
+                &mut sel_cam,
+            ));
+        });
+        assert!(scene.is_mesh_edit_active());
+        assert!(scene.mesh_selection.faces.is_empty());
+
+        let _ = ctx.run(press(egui::Key::Escape), |ctx| {
+            assert!(handle_viewport_navigation_shortcuts(
+                ctx,
+                &mut scene,
+                &mut gizmo_mode,
+                &mut show_gizmo,
+                &mut tool,
+                &mut free_view,
+                &mut pan_view,
+                &mut pan_lock,
+                &mut walk_view,
+                &mut render_preview,
+                &mut sel_cam,
+            ));
+        });
+        assert!(!scene.is_mesh_edit_active());
+
+        // 3. Re-enter Edit Mode and verify screen-space Vertex, Edge, & Face picking + Shift multi-select.
+        assert!(scene.set_mesh_edit_mode(MeshEditMode::Edit));
+        let mut cam = OrbitCamera::new();
+        cam.target = glam::Vec3::new(0.0, 1.0, 0.0);
+        cam.yaw = 0.45;
+        cam.pitch = 0.35;
+        cam.set_distance(5.0);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+
+        // Vertex picking + Shift+Click multi-select
+        scene.set_sub_element_mode(SubElementMode::Vertex);
+        let mesh_snap = scene.lowpoly_meshes[&nid].clone();
+        let v0_px = project_world_point(mesh_snap.vertices[0], &cam, rect).unwrap();
+        let v1_px = project_world_point(mesh_snap.vertices[1], &cam, rect).unwrap();
+        assert!(handle_edit_mode_sub_element_click(
+            &mut scene, &cam, rect, v0_px, false
+        ));
+        assert_eq!(scene.mesh_selection.vertices.len(), 1);
+        assert!(handle_edit_mode_sub_element_click(
+            &mut scene, &cam, rect, v1_px, true
+        ));
+        assert_eq!(scene.mesh_selection.vertices.len(), 2);
+
+        // Edge picking
+        scene.set_sub_element_mode(SubElementMode::Edge);
+        let first_edge = tessel_core::mesh_unique_edges(&mesh_snap)[0];
+        let mid_world = (mesh_snap.vertices[first_edge.0] + mesh_snap.vertices[first_edge.1]) * 0.5;
+        let mid_px = project_world_point(mid_world, &cam, rect).unwrap();
+        assert!(handle_edit_mode_sub_element_click(
+            &mut scene, &cam, rect, mid_px, false
+        ));
+        assert_eq!(scene.mesh_selection.edges.len(), 1);
+
+        // Face picking via raycast
+        scene.set_sub_element_mode(SubElementMode::Face);
+        let picked_face = pick_mesh_face(
+            &scene,
+            nid,
+            glam::Vec3::new(0.0, 1.0, 6.0),
+            glam::Vec3::NEG_Z,
+        )
+        .expect("front face hit");
+        scene.select_face_multi_ui(picked_face, false);
+        assert!(active_gizmo_world_origin(&scene).is_some());
+
+        // 4. Cancelling SubElementMove drag restores initial vertices with zero revision bump.
+        let initial_verts = scene.lowpoly_meshes[&nid].vertices.clone();
+        let rev_before = scene.revision;
+        let (previewed, _, _) = tessel_core::compute_moved_vertices_symmetric(
+            &initial_verts,
+            &[0, 1],
+            glam::Vec3::new(0.0, 0.5, 0.0),
+            None,
+            tessel_core::ProportionalFalloff::Smooth,
+            false,
+        )
+        .unwrap();
+        scene.preview_mesh_vertices(nid, &previewed);
+        assert!((scene.lowpoly_meshes[&nid].vertices[0].y - previewed[0].y).abs() < 1e-5);
+        assert_eq!(scene.revision, rev_before);
+
+        let mut drag = Some(GizmoDragState::SubElementMove(SubElementMoveDrag {
+            node_id: nid,
+            axis: GizmoAxis::Y,
+            single_face: Some(picked_face),
+            vertex_ids: vec![0, 1],
+            initial_vertices: initial_verts.clone(),
+            start_world_pos: glam::Vec3::ZERO,
+            node_world_inv: glam::Mat4::IDENTITY,
+            start_axis_t: 0.0,
+            start_plane_hit: glam::Vec3::ZERO,
+            last_local_delta: glam::Vec3::new(0.0, 0.5, 0.0),
+            falloff_radius: None,
+            falloff_type: tessel_core::ProportionalFalloff::Smooth,
+            mirror_x: false,
+        }));
+        cancel_gizmo_drag(&mut scene, &mut drag);
+        assert!(drag.is_none());
+        assert_eq!(scene.lowpoly_meshes[&nid].vertices, initial_verts);
+        assert_eq!(scene.revision, rev_before);
     }
 }

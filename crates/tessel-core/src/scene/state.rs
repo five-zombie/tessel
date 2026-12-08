@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::character::{BoneId, CharacterRig};
 use crate::error::CoreError;
-use crate::mesh::{FaceId, LowPolyMesh};
+use crate::mesh::{
+    EdgeId, FaceId, LowPolyMesh, MeshEditMode, MeshSelection, ProportionalFalloff, SubElementMode,
+    VertexId,
+};
 use crate::palette::{Palette, PaletteIndex};
 use crate::pixel::{PixelCanvas, PixelTool, Symmetry2D};
 use crate::voxel::{Symmetry3D, VoxelTool, VoxelVolume};
@@ -1148,6 +1151,18 @@ pub struct SceneState {
     #[serde(default = "default_lowpoly_brush_radius")]
     pub lowpoly_brush_radius: f32,
     #[serde(default)]
+    pub mesh_edit_mode: MeshEditMode,
+    #[serde(default)]
+    pub mesh_sub_element_mode: SubElementMode,
+    #[serde(default)]
+    pub mesh_selection: MeshSelection,
+    #[serde(default)]
+    pub proportional_edit_enabled: bool,
+    #[serde(default = "default_proportional_edit_radius")]
+    pub proportional_edit_radius: f32,
+    #[serde(default)]
+    pub proportional_edit_falloff: ProportionalFalloff,
+    #[serde(default)]
     pub sculpt_mode: bool,
     #[serde(default)]
     pub sculpt_brush: crate::mesh::SculptBrushKind,
@@ -1314,6 +1329,10 @@ fn default_lowpoly_brush_radius() -> f32 {
     10.0
 }
 
+fn default_proportional_edit_radius() -> f32 {
+    0.75
+}
+
 fn default_sculpt_radius() -> f32 {
     0.35
 }
@@ -1350,6 +1369,12 @@ impl SceneState {
             lowpoly_paint_mode: false,
             lowpoly_mirror_x: false,
             lowpoly_brush_radius: default_lowpoly_brush_radius(),
+            mesh_edit_mode: MeshEditMode::Object,
+            mesh_sub_element_mode: SubElementMode::Face,
+            mesh_selection: MeshSelection::default(),
+            proportional_edit_enabled: false,
+            proportional_edit_radius: default_proportional_edit_radius(),
+            proportional_edit_falloff: ProportionalFalloff::Smooth,
             sculpt_mode: false,
             sculpt_brush: crate::mesh::SculptBrushKind::Smooth,
             sculpt_falloff: crate::mesh::SculptFalloff::Smooth,
@@ -1689,6 +1714,215 @@ impl SceneState {
 
     pub fn select_face_ui(&mut self, face: Option<FaceId>) {
         self.selected_face = face;
+        self.mesh_selection.set_single_face(face);
+        self.dirty_viewport = true;
+    }
+
+    /// Returns the active edited [`NodeId`] when Low-Poly Edit Mode is active on a valid mesh node (`UX3`).
+    pub fn edit_mode_mesh_node(&self) -> Option<NodeId> {
+        if self.active_mode != AppMode::LowPoly
+            || self.mesh_edit_mode != MeshEditMode::Edit
+            || self.is_view_renderer_locked()
+        {
+            return None;
+        }
+        self.selected_node
+            .filter(|id| self.lowpoly_meshes.contains_key(id))
+    }
+
+    /// Returns `true` when Low-Poly sub-element Edit Mode (`Vertex`/`Edge`/`Face`) is active (`UX3`).
+    pub fn is_mesh_edit_active(&self) -> bool {
+        self.edit_mode_mesh_node().is_some()
+    }
+
+    /// Switches Low-Poly between [`MeshEditMode::Object`] and [`MeshEditMode::Edit`] (`UX3`).
+    /// Entering Edit Mode requires a selected `LowPolyMesh` node (returns `false` if unavailable).
+    pub fn set_mesh_edit_mode(&mut self, mode: MeshEditMode) -> bool {
+        match mode {
+            MeshEditMode::Object => {
+                self.mesh_edit_mode = MeshEditMode::Object;
+                self.dirty_viewport = true;
+                false
+            }
+            MeshEditMode::Edit => {
+                if self.active_mode != AppMode::LowPoly || self.is_view_renderer_locked() {
+                    self.mesh_edit_mode = MeshEditMode::Object;
+                    return false;
+                }
+                let Some(nid) = self
+                    .selected_node
+                    .filter(|id| self.lowpoly_meshes.contains_key(id))
+                else {
+                    self.mesh_edit_mode = MeshEditMode::Object;
+                    return false;
+                };
+                self.mesh_edit_mode = MeshEditMode::Edit;
+                self.lowpoly_paint_mode = false;
+                self.sculpt_mode = false;
+                if self.mesh_sub_element_mode == SubElementMode::Face
+                    && self.mesh_selection.faces.is_empty()
+                {
+                    if let Some(fid) = self.selected_face {
+                        self.mesh_selection.set_single_face(Some(fid));
+                    }
+                }
+                if let Some(mesh) = self.lowpoly_meshes.get(&nid) {
+                    self.mesh_selection.prune_for_mesh(mesh);
+                }
+                self.selected_face = self.mesh_selection.active_face;
+                self.dirty_viewport = true;
+                true
+            }
+        }
+    }
+
+    /// Switches active sub-element granularity (`Vertex` / `Edge` / `Face`) in Edit Mode,
+    /// converting any active sub-element selection across domains (`UX3`).
+    pub fn set_sub_element_mode(&mut self, mode: SubElementMode) {
+        let prev = self.mesh_sub_element_mode;
+        if prev != mode {
+            if let Some(nid) = self
+                .selected_node
+                .filter(|id| self.lowpoly_meshes.contains_key(id))
+            {
+                if let Some(mesh) = self.lowpoly_meshes.get(&nid) {
+                    self.mesh_selection.convert_mode(mesh, prev, mode);
+                    self.mesh_selection.prune_for_mesh(mesh);
+                }
+            }
+            self.mesh_sub_element_mode = mode;
+            self.selected_face = self.mesh_selection.active_face;
+            self.dirty_viewport = true;
+        }
+    }
+
+    /// Selects or toggles (`additive == true`) a vertex in Edit Mode (`UX3`).
+    pub fn select_vertex_ui(&mut self, vertex: VertexId, additive: bool) {
+        if let Some(nid) = self.edit_mode_mesh_node() {
+            if self
+                .lowpoly_meshes
+                .get(&nid)
+                .is_some_and(|m| vertex.0 < m.vertices.len())
+            {
+                self.mesh_selection.select_vertex(vertex, additive);
+                self.selected_face = None;
+                self.dirty_viewport = true;
+            }
+        }
+    }
+
+    /// Selects or toggles (`additive == true`) a canonical edge in Edit Mode (`UX3`).
+    pub fn select_edge_ui(&mut self, edge: EdgeId, additive: bool) {
+        if let Some(nid) = self.edit_mode_mesh_node() {
+            if self.lowpoly_meshes.get(&nid).is_some_and(|m| {
+                edge.0 < m.vertices.len() && edge.1 < m.vertices.len() && edge.0 != edge.1
+            }) {
+                self.mesh_selection.select_edge(edge, additive);
+                self.selected_face = None;
+                self.dirty_viewport = true;
+            }
+        }
+    }
+
+    /// Selects or toggles (`additive == true`) a face in Edit Mode (`UX3`).
+    pub fn select_face_multi_ui(&mut self, face: FaceId, additive: bool) {
+        if let Some(nid) = self.edit_mode_mesh_node() {
+            if self
+                .lowpoly_meshes
+                .get(&nid)
+                .is_some_and(|m| face.0 < m.faces.len())
+            {
+                self.mesh_selection.select_face(face, additive);
+                self.selected_face = self.mesh_selection.active_face;
+                self.dirty_viewport = true;
+            }
+        }
+    }
+
+    /// Clears all sub-element selections (`Vertex`, `Edge`, `Face`) and `selected_face` (`UX3`).
+    pub fn clear_mesh_selection_ui(&mut self) {
+        self.mesh_selection.clear();
+        self.selected_face = None;
+        self.dirty_viewport = true;
+    }
+
+    /// Selects every valid sub-element on the active Edit Mode mesh for the current [`SubElementMode`] (`UX3`).
+    pub fn select_all_sub_elements_ui(&mut self) {
+        if let Some(nid) = self.edit_mode_mesh_node() {
+            if let Some(mesh) = self.lowpoly_meshes.get(&nid) {
+                self.mesh_selection
+                    .select_all_for_mode(mesh, self.mesh_sub_element_mode);
+                self.selected_face = self.mesh_selection.active_face;
+                self.dirty_viewport = true;
+            }
+        }
+    }
+
+    /// Toggles Select All / Clear All for the active [`SubElementMode`] (`UX3`).
+    pub fn toggle_select_all_sub_elements_ui(&mut self) {
+        let all_selected = self.edit_mode_mesh_node().is_some_and(|nid| {
+            self.lowpoly_meshes.get(&nid).is_some_and(|m| {
+                self.mesh_selection
+                    .is_all_selected_for_mode(m, self.mesh_sub_element_mode)
+            })
+        });
+        if all_selected {
+            self.clear_mesh_selection_ui();
+        } else {
+            self.select_all_sub_elements_ui();
+        }
+    }
+
+    /// Prunes out-of-bounds sub-element indices against the currently selected mesh (`UX3`).
+    pub fn prune_mesh_selection(&mut self) {
+        if let Some(mesh) = self
+            .selected_node
+            .and_then(|nid| self.lowpoly_meshes.get(&nid))
+        {
+            self.mesh_selection.prune_for_mesh(mesh);
+            if let Some(sf) = self.selected_face {
+                if sf.0 >= mesh.faces.len() {
+                    self.selected_face = self.mesh_selection.active_face;
+                }
+            }
+        } else {
+            self.mesh_selection.clear();
+            self.selected_face = None;
+            if self.mesh_edit_mode == MeshEditMode::Edit {
+                self.mesh_edit_mode = MeshEditMode::Object;
+            }
+        }
+    }
+
+    /// Computes the world-space pivot centroid for the 3D Transform Gizmo while Edit Mode is active (`UX3`).
+    /// Returns `None` when not in Edit Mode or when zero valid sub-elements are selected.
+    pub fn active_edit_gizmo_origin(&self) -> Option<glam::Vec3> {
+        let nid = self.edit_mode_mesh_node()?;
+        let mesh = self.lowpoly_meshes.get(&nid)?;
+        let local_centroid = self
+            .mesh_selection
+            .local_centroid(mesh, self.mesh_sub_element_mode)?;
+        let world_origin = self.node_world_matrix(nid).transform_point3(local_centroid);
+        world_origin.is_finite().then_some(world_origin)
+    }
+
+    /// Ephemeral sub-element gizmo drag preview: updates `LowPolyMesh::vertices` in place without
+    /// bumping `revision` so the caller can restore and commit a single atomic `Command` on release (`UX3`).
+    /// Strictly blocked while `View Renderer` read-only mode is active.
+    pub fn preview_mesh_vertices(&mut self, id: NodeId, vertices: &[glam::Vec3]) {
+        if self.view_renderer.active {
+            return;
+        }
+        let Some(mesh_arc) = self.lowpoly_meshes.get_mut(&id) else {
+            return;
+        };
+        if mesh_arc.vertices.len() != vertices.len() || !vertices.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let mesh = LowPolyMesh::cow_mut(mesh_arc);
+        mesh.vertices.copy_from_slice(vertices);
+        mesh.mark_dirty();
+        self.bump_geometry_gen();
         self.dirty_viewport = true;
     }
 
@@ -2362,5 +2596,71 @@ mod tests {
         custom.hemisphere_sky_color = [0.1, 0.9, 0.2];
         custom.apply_sky_preset(SkyPreset::Custom);
         assert_eq!(custom.hemisphere_sky_color, [0.1, 0.9, 0.2]);
+    }
+
+    #[test]
+    fn ux3_edit_mode_selection_pivot_preview_and_view_renderer_lock() {
+        let mut scene = SceneState::new();
+        let mut history = crate::HistoryStack::new();
+        history
+            .execute(&mut scene, crate::Command::SetMode(AppMode::LowPoly))
+            .unwrap();
+        history
+            .execute(
+                &mut scene,
+                crate::Command::CreatePrimitiveMesh {
+                    name: "EditCube".into(),
+                    kind: crate::PrimitiveKind::Cube,
+                    size: 2.0,
+                    material: PaletteIndex::DEFAULT_ACTIVE,
+                },
+            )
+            .unwrap();
+        let nid = scene.selected_node.unwrap();
+        history
+            .execute(
+                &mut scene,
+                crate::Command::SetNodeTransform {
+                    node_id: nid,
+                    transform: Transform {
+                        translation: glam::Vec3::new(4.0, 0.0, 0.0),
+                        ..Default::default()
+                    },
+                },
+            )
+            .unwrap();
+
+        assert!(!scene.is_mesh_edit_active());
+        assert!(scene.active_edit_gizmo_origin().is_none());
+
+        assert!(scene.set_mesh_edit_mode(MeshEditMode::Edit));
+        assert!(scene.is_mesh_edit_active());
+        assert!(scene.active_edit_gizmo_origin().is_none());
+
+        // Multi-select two faces -> gizmo pivot sits at world centroid of their vertices.
+        scene.select_face_multi_ui(FaceId(0), false);
+        scene.select_face_multi_ui(FaceId(1), true);
+        assert_eq!(scene.mesh_selection.faces.len(), 2);
+        assert_eq!(scene.selected_face, Some(FaceId(1)));
+        let origin = scene.active_edit_gizmo_origin().unwrap();
+        assert!((origin.x - 4.0).abs() <= 1.1);
+
+        // Preview vertices must NOT bump scene.revision, and must be blocked under View Renderer.
+        let rev_before = scene.revision;
+        let orig_verts = scene.lowpoly_meshes[&nid].vertices.clone();
+        let shifted: Vec<glam::Vec3> = orig_verts
+            .iter()
+            .map(|&v| v + glam::Vec3::new(0.0, 0.5, 0.0))
+            .collect();
+        scene.preview_mesh_vertices(nid, &shifted);
+        assert_eq!(scene.revision, rev_before);
+        assert!((scene.lowpoly_meshes[&nid].vertices[0].y - shifted[0].y).abs() < 1e-5);
+
+        // Restore preview before activating View Renderer lock.
+        scene.preview_mesh_vertices(nid, &orig_verts);
+        scene.view_renderer.active = true;
+        assert!(!scene.is_mesh_edit_active());
+        scene.preview_mesh_vertices(nid, &shifted);
+        assert!((scene.lowpoly_meshes[&nid].vertices[0].y - orig_verts[0].y).abs() < 1e-5);
     }
 }

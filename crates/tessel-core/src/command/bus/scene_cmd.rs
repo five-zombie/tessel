@@ -24,6 +24,9 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
         Command::SetMode(mode) => {
             let prev = scene.active_mode;
             scene.active_mode = *mode;
+            if *mode != AppMode::LowPoly {
+                scene.mesh_edit_mode = crate::mesh::MeshEditMode::Object;
+            }
             UndoDelta::RestoreMode(prev)
         }
         Command::CreateNode {
@@ -95,6 +98,8 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             if scene.selected_node == Some(*id) {
                 scene.selected_node = None;
                 scene.selected_face = None;
+                scene.mesh_selection.clear();
+                scene.mesh_edit_mode = crate::mesh::MeshEditMode::Object;
             }
             let mut orphaned_children = Vec::new();
             for (child_id, child) in scene.nodes.iter_mut() {
@@ -161,6 +166,13 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             }
             let prev = scene.selected_node;
             scene.selected_node = *target;
+            if prev != *target {
+                scene.selected_face = None;
+                scene.mesh_selection.clear();
+                if target.is_none_or(|id| !scene.lowpoly_meshes.contains_key(&id)) {
+                    scene.mesh_edit_mode = crate::mesh::MeshEditMode::Object;
+                }
+            }
             UndoDelta::RestoreSelection(prev)
         }
         Command::SetNodeTransform { node_id, transform } => {
@@ -359,6 +371,11 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 }
             }
             scene.selected_node = Some(id);
+            scene.selected_face = None;
+            scene.mesh_selection.clear();
+            if source.kind != NodeKind::LowPolyMesh {
+                scene.mesh_edit_mode = crate::mesh::MeshEditMode::Object;
+            }
             UndoDelta::RemoveNode {
                 id,
                 previous_selection,
@@ -392,6 +409,8 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             }
             scene.selected_node = None;
             scene.selected_face = None;
+            scene.mesh_selection.clear();
+            scene.mesh_edit_mode = crate::mesh::MeshEditMode::Object;
             UndoDelta::Transaction(deltas)
         }
         Command::ResetCharacterPose => {

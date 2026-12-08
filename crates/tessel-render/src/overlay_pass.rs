@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
-use tessel_core::{AppMode, NodeId, SceneState, VoxelCoord};
+use tessel_core::{AppMode, EdgeId, NodeId, SceneState, SubElementMode, VoxelCoord};
 use wgpu::util::DeviceExt;
 
 use crate::camera::{GizmoAxis, TransformGizmoMode, GIZMO_PLANE_MAX, GIZMO_PLANE_MIN};
@@ -15,6 +15,8 @@ pub const GIZMO_AXIS_LEN: f32 = 0.85;
 pub const LOWPOLY_SELECTED_ONLY_FACE_THRESHOLD: usize = 512;
 /// Hard per-frame line-segment budget for `AppMode::LowPoly` wireframe overlays (`O5`).
 pub const MAX_LOWPOLY_WIREFRAME_SEGMENTS: usize = 8_192;
+/// Maximum unselected vertex crosshair markers drawn per frame in Edit Mode (`UX3`).
+pub const MAX_EDIT_VERTEX_MARKERS: usize = 1_024;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
@@ -329,24 +331,36 @@ impl OverlayPass {
                             .and_then(|r| r.node_visibility.get(&selected_id).copied())
                             .unwrap_or(true);
                         if rig_visible && scene.nodes.get(&selected_id).is_some_and(|n| n.visible) {
-                            let world_origin = scene
-                                .node_world_matrix(selected_id)
-                                .transform_point3(Vec3::ZERO);
-                            match gizmo_mode {
-                                TransformGizmoMode::Move => {
-                                    push_move_gizmo(&mut lines, world_origin, active_gizmo_axis);
-                                }
-                                TransformGizmoMode::Rotate => {
-                                    // Rendered in screen-space as a floating circular trackball disc in tessel-app.
-                                }
-                                TransformGizmoMode::Scale => {
-                                    let world_rot = node_world_rotation(scene, selected_id);
-                                    push_scale_gizmo(
-                                        &mut lines,
-                                        world_origin,
-                                        world_rot,
-                                        active_gizmo_axis,
-                                    );
+                            let maybe_origin = if scene.is_mesh_edit_active() {
+                                scene.active_edit_gizmo_origin()
+                            } else {
+                                Some(
+                                    scene
+                                        .node_world_matrix(selected_id)
+                                        .transform_point3(Vec3::ZERO),
+                                )
+                            };
+                            if let Some(world_origin) = maybe_origin.filter(|o| o.is_finite()) {
+                                match gizmo_mode {
+                                    TransformGizmoMode::Move => {
+                                        push_move_gizmo(
+                                            &mut lines,
+                                            world_origin,
+                                            active_gizmo_axis,
+                                        );
+                                    }
+                                    TransformGizmoMode::Rotate => {
+                                        // Rendered in screen-space as a floating circular trackball disc in tessel-app.
+                                    }
+                                    TransformGizmoMode::Scale => {
+                                        let world_rot = node_world_rotation(scene, selected_id);
+                                        push_scale_gizmo(
+                                            &mut lines,
+                                            world_origin,
+                                            world_rot,
+                                            active_gizmo_axis,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -851,6 +865,48 @@ fn append_lowpoly_wireframe_lines(
         }
 
         seen_edges.clear();
+        let is_active_edit_node = scene.edit_mode_mesh_node() == Some(node_id);
+        let effective_wire_color = if is_active_edit_node {
+            [0.64, 0.72, 0.84, 0.62]
+        } else {
+            wire_color
+        };
+
+        if is_active_edit_node {
+            append_edit_mode_sub_element_overlays(
+                scene,
+                node_id,
+                mesh,
+                &world_verts,
+                lines,
+                &mut seen_edges,
+                &mut emitted_segments,
+                amber,
+            );
+            for face in &mesh.faces {
+                if emitted_segments >= MAX_LOWPOLY_WIREFRAME_SEGMENTS {
+                    break;
+                }
+                let n = face.vertices.len();
+                for i in 0..n {
+                    if emitted_segments >= MAX_LOWPOLY_WIREFRAME_SEGMENTS {
+                        break;
+                    }
+                    let va = face.vertices[i];
+                    let vb = face.vertices[(i + 1) % n];
+                    let edge = (va.min(vb), va.max(vb));
+                    if !seen_edges.insert(edge) {
+                        continue;
+                    }
+                    if let (Some(&pa), Some(&pb)) = (world_verts.get(va), world_verts.get(vb)) {
+                        push_line(lines, pa, pb, effective_wire_color);
+                        emitted_segments += 1;
+                    }
+                }
+            }
+            continue;
+        }
+
         let selected_face_idx = if scene.selected_node == Some(node_id) {
             scene.selected_face.map(|f| f.0)
         } else {
@@ -898,10 +954,250 @@ fn append_lowpoly_wireframe_lines(
                     continue;
                 }
                 if let (Some(&pa), Some(&pb)) = (world_verts.get(va), world_verts.get(vb)) {
-                    push_line(lines, pa, pb, wire_color);
+                    push_line(lines, pa, pb, effective_wire_color);
                     emitted_segments += 1;
                 }
             }
+        }
+    }
+}
+
+fn push_vertex_cross(out: &mut Vec<OverlayVertex>, pos: Vec3, radius: f32, color: [f32; 4]) {
+    if !pos.is_finite() || !radius.is_finite() || radius <= 1e-5 {
+        return;
+    }
+    push_line(out, pos - Vec3::X * radius, pos + Vec3::X * radius, color);
+    push_line(out, pos - Vec3::Y * radius, pos + Vec3::Y * radius, color);
+    push_line(out, pos - Vec3::Z * radius, pos + Vec3::Z * radius, color);
+}
+
+fn push_vertex_octahedron(out: &mut Vec<OverlayVertex>, pos: Vec3, radius: f32, color: [f32; 4]) {
+    if !pos.is_finite() || !radius.is_finite() || radius <= 1e-5 {
+        return;
+    }
+    let px = pos + Vec3::X * radius;
+    let nx = pos - Vec3::X * radius;
+    let py = pos + Vec3::Y * radius;
+    let ny = pos - Vec3::Y * radius;
+    let pz = pos + Vec3::Z * radius;
+    let nz = pos - Vec3::Z * radius;
+    for tip in [py, ny] {
+        for ring in [px, nx, pz, nz] {
+            push_line(out, tip, ring, color);
+        }
+    }
+    push_line(out, px, pz, color);
+    push_line(out, pz, nx, color);
+    push_line(out, nx, nz, color);
+    push_line(out, nz, px, color);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_edit_mode_sub_element_overlays(
+    scene: &SceneState,
+    node_id: NodeId,
+    mesh: &tessel_core::LowPolyMesh,
+    world_verts: &[Vec3],
+    lines: &mut Vec<OverlayVertex>,
+    seen_edges: &mut HashSet<(usize, usize)>,
+    emitted_segments: &mut usize,
+    amber: [f32; 4],
+) {
+    let mut wmin = Vec3::splat(f32::INFINITY);
+    let mut wmax = Vec3::splat(f32::NEG_INFINITY);
+    for &p in world_verts {
+        if p.is_finite() {
+            wmin = wmin.min(p);
+            wmax = wmax.max(p);
+        }
+    }
+    let diag = if wmin.is_finite() && wmax.is_finite() {
+        (wmax - wmin).length().max(0.1)
+    } else {
+        1.0
+    };
+    let vtx_radius = (diag * 0.015).clamp(0.012, 0.065);
+    let selected_amber = [1.0, 0.62, 0.16, 1.0];
+    let selected_core = [1.0, 0.94, 0.58, 1.0];
+    let mirror_cyan = [0.32, 0.86, 0.98, 0.88];
+    let unselected_vtx = [0.76, 0.82, 0.92, 0.78];
+
+    match scene.mesh_sub_element_mode {
+        SubElementMode::Vertex => {
+            let mut selected_set = HashSet::new();
+            for &vid in &scene.mesh_selection.vertices {
+                if let Some(&pos) = world_verts.get(vid.0) {
+                    selected_set.insert(vid.0);
+                    push_vertex_octahedron(lines, pos, vtx_radius * 1.45, selected_amber);
+                    push_vertex_cross(lines, pos, vtx_radius * 0.85, selected_core);
+                }
+            }
+            if scene.lowpoly_mirror_x {
+                let mut mirror_drawn = HashSet::new();
+                for &vid in &scene.mesh_selection.vertices {
+                    if let Some(mi) = tessel_core::find_mirror_x_vertex(mesh, vid.0) {
+                        if !selected_set.contains(&mi) && mirror_drawn.insert(mi) {
+                            if let Some(&pos) = world_verts.get(mi) {
+                                push_vertex_octahedron(lines, pos, vtx_radius * 1.2, mirror_cyan);
+                            }
+                        }
+                    }
+                }
+            }
+            let total_verts = world_verts.len();
+            let stride = (total_verts / MAX_EDIT_VERTEX_MARKERS).max(1);
+            let mut drawn = 0usize;
+            for (vi, &pos) in world_verts.iter().enumerate().step_by(stride) {
+                if drawn >= MAX_EDIT_VERTEX_MARKERS {
+                    break;
+                }
+                if selected_set.contains(&vi) {
+                    continue;
+                }
+                push_vertex_cross(lines, pos, vtx_radius * 0.75, unselected_vtx);
+                drawn += 1;
+            }
+        }
+        SubElementMode::Edge => {
+            let mut selected_edge_set: HashSet<EdgeId> = HashSet::new();
+            for edge in scene.mesh_selection.resolved_edges(mesh) {
+                let key = (edge.0, edge.1);
+                selected_edge_set.insert(edge);
+                if let (Some(&pa), Some(&pb)) = (world_verts.get(edge.0), world_verts.get(edge.1)) {
+                    seen_edges.insert(key);
+                    push_line(lines, pa, pb, selected_amber);
+                    *emitted_segments += 1;
+                    push_vertex_cross(lines, pa, vtx_radius * 0.9, selected_core);
+                    push_vertex_cross(lines, pb, vtx_radius * 0.9, selected_core);
+                }
+            }
+            if scene.lowpoly_mirror_x {
+                for edge in scene.mesh_selection.resolved_edges(mesh) {
+                    if let (Some(ma), Some(mb)) = (
+                        tessel_core::find_mirror_x_vertex(mesh, edge.0),
+                        tessel_core::find_mirror_x_vertex(mesh, edge.1),
+                    ) {
+                        if ma != mb {
+                            let mirror_e = EdgeId::new(ma, mb);
+                            if !selected_edge_set.contains(&mirror_e) {
+                                let key = (mirror_e.0, mirror_e.1);
+                                if seen_edges.insert(key) {
+                                    if let (Some(&pa), Some(&pb)) =
+                                        (world_verts.get(mirror_e.0), world_verts.get(mirror_e.1))
+                                    {
+                                        push_line(lines, pa, pb, mirror_cyan);
+                                        *emitted_segments += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        SubElementMode::Face => {
+            let selected_faces = scene.mesh_selection.resolved_faces(mesh);
+            let selected_face_set: HashSet<usize> = selected_faces.iter().map(|f| f.0).collect();
+            let normal_len = (diag * 0.10).clamp(0.08, 0.35);
+
+            for &fid in &selected_faces {
+                let Some(face) = mesh.faces.get(fid.0) else {
+                    continue;
+                };
+                let n = face.vertices.len();
+                if n < 3 {
+                    continue;
+                }
+                let mut centroid = Vec3::ZERO;
+                let mut valid_pts: Vec<Vec3> = Vec::with_capacity(n);
+                for &vi in &face.vertices {
+                    if let Some(&p) = world_verts.get(vi) {
+                        centroid += p;
+                        valid_pts.push(p);
+                    }
+                }
+                if valid_pts.len() != n {
+                    continue;
+                }
+                centroid /= n as f32;
+                let inset_col = [
+                    amber[0],
+                    amber[1],
+                    amber[2],
+                    (amber[3] * 0.72).clamp(0.25, 0.85),
+                ];
+
+                for i in 0..n {
+                    let va = face.vertices[i];
+                    let vb = face.vertices[(i + 1) % n];
+                    let edge = (va.min(vb), va.max(vb));
+                    if seen_edges.insert(edge) {
+                        push_line(lines, valid_pts[i], valid_pts[(i + 1) % n], selected_amber);
+                        *emitted_segments += 1;
+                    }
+                    // Inner inset loop gives unmistakable multi-face highlight against shaded surfaces.
+                    let ia = valid_pts[i].lerp(centroid, 0.10);
+                    let ib = valid_pts[(i + 1) % n].lerp(centroid, 0.10);
+                    push_line(lines, ia, ib, inset_col);
+                }
+                let face_nrm = (valid_pts[1] - valid_pts[0])
+                    .cross(valid_pts[2] - valid_pts[0])
+                    .normalize_or_zero();
+                if face_nrm.length_squared() > 1e-6 {
+                    push_line(
+                        lines,
+                        centroid,
+                        centroid + face_nrm * normal_len,
+                        selected_core,
+                    );
+                }
+            }
+
+            if scene.lowpoly_mirror_x {
+                let mut mirror_drawn = HashSet::new();
+                for &fid in &selected_faces {
+                    if let Some(mfid) = tessel_core::find_mirror_x_face(mesh, fid) {
+                        if !selected_face_set.contains(&mfid.0) && mirror_drawn.insert(mfid.0) {
+                            if let Some(face) = mesh.faces.get(mfid.0) {
+                                let n = face.vertices.len();
+                                for i in 0..n {
+                                    let va = face.vertices[i];
+                                    let vb = face.vertices[(i + 1) % n];
+                                    let edge = (va.min(vb), va.max(vb));
+                                    if seen_edges.insert(edge) {
+                                        if let (Some(&pa), Some(&pb)) =
+                                            (world_verts.get(va), world_verts.get(vb))
+                                        {
+                                            push_line(lines, pa, pb, mirror_cyan);
+                                            *emitted_segments += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Proportional Editing falloff radius preview rings in 3D space.
+    if scene.proportional_edit_enabled {
+        if let Some(origin) = scene.active_edit_gizmo_origin() {
+            let world_mat = scene.node_world_matrix(node_id);
+            let max_scale = world_mat
+                .x_axis
+                .truncate()
+                .length()
+                .max(world_mat.y_axis.truncate().length())
+                .max(world_mat.z_axis.truncate().length())
+                .max(1e-3);
+            let world_radius =
+                (scene.proportional_edit_radius.clamp(0.05, 50.0) * max_scale).clamp(0.05, 500.0);
+            let ring_col = [0.95, 0.72, 0.25, 0.42];
+            push_circle_ring(lines, origin, Vec3::X, Vec3::Z, world_radius, 24, ring_col);
+            push_circle_ring(lines, origin, Vec3::X, Vec3::Y, world_radius, 24, ring_col);
+            push_circle_ring(lines, origin, Vec3::Y, Vec3::Z, world_radius, 24, ring_col);
         }
     }
 }
@@ -1350,5 +1646,69 @@ mod tests {
         push_decal_gizmo(&mut sel, mat, &decal, true);
         // Selected adds 3 color-coded extent handle crosshairs (+6 segs = +12 verts)
         assert_eq!(sel.len(), 44);
+    }
+
+    #[test]
+    fn ux3_edit_mode_emits_vertex_edge_and_face_highlights_mirror_x_and_proportional_rings() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        history
+            .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+            .unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::CreatePrimitiveMesh {
+                    name: "EditCube".into(),
+                    kind: PrimitiveKind::Cube,
+                    size: 2.0,
+                    material: PaletteIndex::DEFAULT_ACTIVE,
+                },
+            )
+            .unwrap();
+        let amber = [0.90, 0.54, 0.24, 0.95];
+        let wire = [0.85, 0.76, 0.70, 0.45];
+        let sel_amber = [1.0, 0.62, 0.16, 1.0];
+        let mirror_cyan = [0.32, 0.86, 0.98, 0.88];
+
+        assert!(scene.set_mesh_edit_mode(tessel_core::MeshEditMode::Edit));
+        scene.lowpoly_mirror_x = true;
+        scene.proportional_edit_enabled = true;
+        scene.proportional_edit_radius = 1.0;
+
+        // 1. Vertex mode highlights selected vertex, mirror twin, unselected vertices, and proportional rings.
+        scene.set_sub_element_mode(SubElementMode::Vertex);
+        scene.select_vertex_ui(tessel_core::VertexId(0), false);
+        let mut vtx_lines = Vec::new();
+        append_lowpoly_wireframe_lines(&scene, &mut vtx_lines, amber, wire);
+        assert!(vtx_lines.iter().any(|v| v.color == sel_amber));
+        assert!(vtx_lines.iter().any(|v| v.color == mirror_cyan));
+        assert!(
+            vtx_lines
+                .iter()
+                .any(|v| v.color == [0.95, 0.72, 0.25, 0.42]),
+            "proportional falloff rings must be emitted"
+        );
+
+        // 2. Edge mode highlights selected edge and mirrored edge.
+        scene.set_sub_element_mode(SubElementMode::Edge);
+        let nid = scene.selected_node.unwrap();
+        let first_edge = tessel_core::mesh_unique_edges(&scene.lowpoly_meshes[&nid])[0];
+        scene.select_edge_ui(first_edge, false);
+        let mut edge_lines = Vec::new();
+        append_lowpoly_wireframe_lines(&scene, &mut edge_lines, amber, wire);
+        assert!(edge_lines.iter().any(|v| v.color == sel_amber));
+
+        // 3. Face mode highlights multi-selected faces with inner inset & normal tick.
+        scene.set_sub_element_mode(SubElementMode::Face);
+        scene.select_face_multi_ui(FaceId(0), false);
+        scene.select_face_multi_ui(FaceId(1), true);
+        let mut face_lines = Vec::new();
+        append_lowpoly_wireframe_lines(&scene, &mut face_lines, amber, wire);
+        assert!(face_lines.iter().any(|v| v.color == sel_amber));
+        assert!(
+            face_lines.len() > 24,
+            "inset + normal + proportional rings expand segment count"
+        );
     }
 }

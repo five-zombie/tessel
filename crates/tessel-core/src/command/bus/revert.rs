@@ -75,6 +75,9 @@ impl UndoDelta {
         match self {
             Self::RestoreMode(mode) => {
                 scene.active_mode = *mode;
+                if *mode != AppMode::LowPoly {
+                    scene.mesh_edit_mode = crate::mesh::MeshEditMode::Object;
+                }
             }
             Self::RemoveNode {
                 id,
@@ -86,6 +89,7 @@ impl UndoDelta {
                 }
                 remove_node_data(scene, *id);
                 scene.selected_node = *previous_selection;
+                scene.prune_mesh_selection();
             }
             Self::RestoreNode {
                 node,
@@ -154,9 +158,21 @@ impl UndoDelta {
                 }
                 scene.selected_node = *previous_selection;
                 scene.selected_face = *previous_selected_face;
+                scene
+                    .mesh_selection
+                    .set_single_face(*previous_selected_face);
+                scene.prune_mesh_selection();
             }
             Self::RestoreSelection(prev) => {
+                let changed = scene.selected_node != *prev;
                 scene.selected_node = *prev;
+                if changed {
+                    scene.selected_face = None;
+                    scene.mesh_selection.clear();
+                    if prev.is_none_or(|id| !scene.lowpoly_meshes.contains_key(&id)) {
+                        scene.mesh_edit_mode = crate::mesh::MeshEditMode::Object;
+                    }
+                }
             }
             Self::RestoreNodeTransform { node_id, previous } => {
                 let node = scene

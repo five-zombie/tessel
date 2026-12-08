@@ -1291,6 +1291,11 @@ pub(super) fn insert_validated_scene_node(
         },
     );
     scene.selected_node = Some(id);
+    scene.selected_face = None;
+    scene.mesh_selection.clear();
+    if kind != NodeKind::LowPolyMesh {
+        scene.mesh_edit_mode = crate::mesh::MeshEditMode::Object;
+    }
     Ok((id, previous_selection))
 }
 
@@ -1540,6 +1545,9 @@ pub(super) fn bump_mesh_versions_for_delta(delta: &UndoDelta, scene: &mut SceneS
         | UndoDelta::RestoreMorphDefaultWeight { node_id, .. } => {
             if let Some(mesh) = scene.lowpoly_meshes.get_mut(node_id) {
                 LowPolyMesh::cow_mut(mesh).mark_dirty();
+            }
+            if scene.selected_node == Some(*node_id) {
+                scene.prune_mesh_selection();
             }
         }
         UndoDelta::RemoveNode { id, .. } => {

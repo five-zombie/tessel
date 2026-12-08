@@ -94,20 +94,37 @@ pub fn show_status_bar(
                     ui.separator();
                 } else if scene.active_mode != AppMode::Pixel {
                     let (badge, color) = if walk_view {
-                        ("WALK (Esc)", tokens::PRIMARY)
+                        ("WALK (Esc)".to_string(), tokens::PRIMARY)
                     } else if free_view && pan_view {
                         let lbl = match pan_axis_lock {
                             PanAxisLock::Free => "PAN · FREE",
                             PanAxisLock::Horizontal => "PAN · XZ [H]",
                             PanAxisLock::Vertical => "PAN · Y [V]",
                         };
-                        (lbl, tokens::PRIMARY)
+                        (lbl.to_string(), tokens::PRIMARY)
                     } else if free_view {
-                        ("ORBIT (Esc)", tokens::ON_SURFACE_VARIANT)
+                        ("ORBIT (Esc)".to_string(), tokens::ON_SURFACE_VARIANT)
+                    } else if scene.is_mesh_edit_active() {
+                        let sel_count = scene
+                            .mesh_selection
+                            .count_for_mode(scene.mesh_sub_element_mode);
+                        (
+                            format!(
+                                "EDIT · {} ({sel_count})",
+                                scene.mesh_sub_element_mode.short_label().to_uppercase()
+                            ),
+                            tokens::PRIMARY,
+                        )
                     } else {
-                        ("SELECT", tokens::PRIMARY)
+                        ("SELECT".to_string(), tokens::PRIMARY)
                     };
-                    ui.label(RichText::new(badge).strong().monospace().size(10.5).color(color));
+                    ui.label(
+                        RichText::new(badge)
+                            .strong()
+                            .monospace()
+                            .size(10.5)
+                            .color(color),
+                    );
                     ui.separator();
                 }
 
@@ -120,6 +137,8 @@ pub fn show_status_bar(
                             "WASD / Arrows: Walk  |  Space: Jump  |  C: 1st/3rd Eye-Cam  |  Shift: Sprint  |  Esc: Exit"
                         }
                     }
+                } else if scene.is_mesh_edit_active() && !walk_view && !free_view {
+                    "LMB / Shift+LMB: Select Sub-Elem  |  1/2/3: Vtx/Edge/Face  |  W/E/R: Transform  |  O: Prop  |  A: All  |  Tab: Object"
                 } else {
                     status_bar_hints(scene.active_mode, free_view, pan_view, walk_view)
                 };

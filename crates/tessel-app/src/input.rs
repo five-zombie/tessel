@@ -241,7 +241,7 @@ pub fn handle_global_shortcuts(
         }
     }
 
-    if delete_selected {
+    if delete_selected && !scene.is_mesh_edit_active() {
         if let Some(id) = scene.selected_node {
             if let Err(err) = history.execute(scene, Command::DeleteNode(id)) {
                 last_err = Some(format!("Delete failed: {err}"));
@@ -250,7 +250,14 @@ pub fn handle_global_shortcuts(
     }
 
     if let Some(target_mode) = mode_switch {
-        if scene.active_mode != target_mode {
+        if scene.is_mesh_edit_active() {
+            match target_mode {
+                AppMode::Pixel => scene.set_sub_element_mode(tessel_core::SubElementMode::Vertex),
+                AppMode::Voxel => scene.set_sub_element_mode(tessel_core::SubElementMode::Edge),
+                AppMode::LowPoly => scene.set_sub_element_mode(tessel_core::SubElementMode::Face),
+                AppMode::Character => {}
+            }
+        } else if scene.active_mode != target_mode {
             *requested_mode = Some(target_mode);
         }
     }
@@ -614,5 +621,85 @@ mod tests {
         assert_eq!(scene.revision, rev_before);
         assert!(req_mode.is_none());
         assert!(!scene.character_rig.as_ref().unwrap().playing);
+    }
+
+    #[test]
+    fn ux3_edit_mode_routes_num123_to_sub_elements_and_guards_delete_node() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        history
+            .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+            .unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::CreatePrimitiveMesh {
+                    name: "EditBox".into(),
+                    kind: tessel_core::PrimitiveKind::Cube,
+                    size: 1.0,
+                    material: tessel_core::PaletteIndex::DEFAULT_ACTIVE,
+                },
+            )
+            .unwrap();
+        assert!(scene.set_mesh_edit_mode(tessel_core::MeshEditMode::Edit));
+
+        let ctx = egui::Context::default();
+        let mut cam3d = OrbitCamera::new();
+        let mut cam_target = None;
+        let mut cam2d = PixelCamera2D::new();
+        let mut req_mode = None;
+
+        let press = |key: egui::Key| egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+
+        // 1 -> Vertex, 2 -> Edge, 3 -> Face (without triggering AppMode switch).
+        for (key, expected) in [
+            (egui::Key::Num1, tessel_core::SubElementMode::Vertex),
+            (egui::Key::Num2, tessel_core::SubElementMode::Edge),
+            (egui::Key::Num3, tessel_core::SubElementMode::Face),
+        ] {
+            let _ = ctx.run(press(key), |ctx| {
+                handle_global_shortcuts(
+                    ctx,
+                    GlobalShortcutContext {
+                        scene: &mut scene,
+                        history: &mut history,
+                        camera_3d: &mut cam3d,
+                        camera_3d_target: &mut cam_target,
+                        camera_2d: &mut cam2d,
+                        viewport_logical_size: [800.0, 600.0],
+                        requested_mode: &mut req_mode,
+                    },
+                );
+            });
+            assert_eq!(scene.mesh_sub_element_mode, expected);
+            assert!(req_mode.is_none());
+        }
+
+        // Delete in Edit Mode must NOT delete the active mesh node.
+        let count_before = scene.nodes.len();
+        let _ = ctx.run(press(egui::Key::Delete), |ctx| {
+            handle_global_shortcuts(
+                ctx,
+                GlobalShortcutContext {
+                    scene: &mut scene,
+                    history: &mut history,
+                    camera_3d: &mut cam3d,
+                    camera_3d_target: &mut cam_target,
+                    camera_2d: &mut cam2d,
+                    viewport_logical_size: [800.0, 600.0],
+                    requested_mode: &mut req_mode,
+                },
+            );
+        });
+        assert_eq!(scene.nodes.len(), count_before);
     }
 }

@@ -290,10 +290,180 @@ pub fn show_toolbar(
                         }
                     }
                     AppMode::LowPoly => {
+                        let has_mesh = scene.active_lowpoly_node().is_some();
+                        let edit_active = scene.is_mesh_edit_active();
+                        ui.label(
+                            RichText::new("MODE")
+                                .size(10.0)
+                                .color(tokens::ON_SURFACE_VARIANT),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            if ui
+                                .selectable_label(!edit_active, "Obj")
+                                .on_hover_text("Object Mode (Tab): select & transform whole mesh")
+                                .clicked()
+                            {
+                                scene.set_mesh_edit_mode(tessel_core::MeshEditMode::Object);
+                                *interaction_tool = ViewportInteractionTool::Select;
+                                *free_view = false;
+                            }
+                            ui.add_enabled_ui(has_mesh, |ui| {
+                                if ui
+                                    .selectable_label(edit_active, "Edit")
+                                    .on_hover_text(
+                                        "Edit Mode (Tab): select & transform Vertex / Edge / Face",
+                                    )
+                                    .clicked()
+                                {
+                                    if scene
+                                        .selected_node
+                                        .is_none_or(|id| !scene.lowpoly_meshes.contains_key(&id))
+                                    {
+                                        if let Some(nid) = scene.active_lowpoly_node() {
+                                            super::exec_history(
+                                                ui.ctx(),
+                                                history,
+                                                scene,
+                                                Command::SelectNode(Some(nid)),
+                                            );
+                                        }
+                                    }
+                                    scene.set_mesh_edit_mode(tessel_core::MeshEditMode::Edit);
+                                    *interaction_tool = ViewportInteractionTool::Select;
+                                    *free_view = false;
+                                }
+                            });
+                        });
+                        if edit_active {
+                            ui.add_space(3.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                for (idx, sub_mode) in
+                                    tessel_core::SubElementMode::ALL.into_iter().enumerate()
+                                {
+                                    if ui
+                                        .selectable_label(
+                                            scene.mesh_sub_element_mode == sub_mode,
+                                            sub_mode.short_label(),
+                                        )
+                                        .on_hover_text(format!(
+                                            "{} Selection (Key {})",
+                                            sub_mode.label(),
+                                            idx + 1
+                                        ))
+                                        .clicked()
+                                    {
+                                        scene.set_sub_element_mode(sub_mode);
+                                    }
+                                }
+                            });
+                            let sel_count = scene
+                                .mesh_selection
+                                .count_for_mode(scene.mesh_sub_element_mode);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{sel_count} {} sel",
+                                    scene.mesh_sub_element_mode.short_label()
+                                ))
+                                .monospace()
+                                .size(9.5)
+                                .color(if sel_count > 0 {
+                                    tokens::PRIMARY
+                                } else {
+                                    tokens::ON_SURFACE_VARIANT
+                                }),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                if ui
+                                    .small_button("All")
+                                    .on_hover_text("Select all sub-elements (A)")
+                                    .clicked()
+                                {
+                                    scene.select_all_sub_elements_ui();
+                                }
+                                if ui
+                                    .small_button("Clr")
+                                    .on_hover_text("Clear sub-element selection (Esc)")
+                                    .clicked()
+                                {
+                                    scene.clear_mesh_selection_ui();
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                if ui
+                                    .selectable_label(scene.lowpoly_mirror_x, "Sym X")
+                                    .on_hover_text("Live X-symmetry during sub-element transforms")
+                                    .clicked()
+                                {
+                                    scene.lowpoly_mirror_x = !scene.lowpoly_mirror_x;
+                                    scene.dirty_viewport = true;
+                                }
+                                if ui
+                                    .selectable_label(scene.proportional_edit_enabled, "Prop")
+                                    .on_hover_text("Proportional Editing falloff (O)")
+                                    .clicked()
+                                {
+                                    scene.proportional_edit_enabled =
+                                        !scene.proportional_edit_enabled;
+                                    scene.dirty_viewport = true;
+                                }
+                            });
+                            if scene.proportional_edit_enabled {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    for (lbl, curve) in [
+                                        ("Sm", tessel_core::ProportionalFalloff::Smooth),
+                                        ("Lin", tessel_core::ProportionalFalloff::Linear),
+                                        ("Shp", tessel_core::ProportionalFalloff::Sharp),
+                                    ] {
+                                        if ui
+                                            .selectable_label(
+                                                scene.proportional_edit_falloff == curve,
+                                                lbl,
+                                            )
+                                            .on_hover_text(format!(
+                                                "Proportional falloff: {}",
+                                                curve.as_str()
+                                            ))
+                                            .clicked()
+                                        {
+                                            scene.proportional_edit_falloff = curve;
+                                            scene.dirty_viewport = true;
+                                        }
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(format!(
+                                        "R:{:.2}",
+                                        scene.proportional_edit_radius
+                                    ))
+                                    .monospace()
+                                    .size(9.5)
+                                    .color(tokens::ON_SURFACE_VARIANT),
+                                );
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut scene.proportional_edit_radius,
+                                            0.05..=5.0,
+                                        )
+                                        .show_value(false),
+                                    )
+                                    .changed()
+                                {
+                                    scene.dirty_viewport = true;
+                                }
+                            }
+                            ui.separator();
+                        }
                         let select_group = [IconItem {
                             icon: icons::ToolIcon::Select,
                             tip: "Select / Transform Object",
                             active: *interaction_tool == ViewportInteractionTool::Select
+                                && !edit_active
                                 && !scene.lowpoly_paint_mode
                                 && !scene.sculpt_mode,
                             action: ToolbarAction::SelectObject,
@@ -499,6 +669,7 @@ pub fn show_toolbar(
                                 scene.sculpt_mode = !scene.sculpt_mode;
                                 if scene.sculpt_mode {
                                     scene.lowpoly_paint_mode = false;
+                                    scene.set_mesh_edit_mode(tessel_core::MeshEditMode::Object);
                                     *interaction_tool = ViewportInteractionTool::Edit;
                                     *free_view = false;
                                 } else {
@@ -703,6 +874,7 @@ fn fire_toolbar_action(
     match action {
         ToolbarAction::SelectObject => {
             *interaction_tool = ViewportInteractionTool::Select;
+            scene.set_mesh_edit_mode(tessel_core::MeshEditMode::Object);
             scene.lowpoly_paint_mode = false;
             scene.sculpt_mode = false;
             *free_view = false;
@@ -718,6 +890,7 @@ fn fire_toolbar_action(
                 *interaction_tool = ViewportInteractionTool::Select;
             } else {
                 *interaction_tool = ViewportInteractionTool::PlacePrimitive(kind);
+                scene.set_mesh_edit_mode(tessel_core::MeshEditMode::Object);
                 scene.lowpoly_paint_mode = false;
                 scene.sculpt_mode = false;
                 *free_view = false;
@@ -786,6 +959,7 @@ fn fire_toolbar_action(
         ToolbarAction::TogglePaint => {
             scene.lowpoly_paint_mode = !scene.lowpoly_paint_mode;
             if scene.lowpoly_paint_mode {
+                scene.set_mesh_edit_mode(tessel_core::MeshEditMode::Object);
                 scene.sculpt_mode = false;
                 *interaction_tool = ViewportInteractionTool::Edit;
                 *free_view = false;
@@ -849,32 +1023,70 @@ fn fire_toolbar_action(
         }
         ToolbarAction::Extrude => {
             if let Some(node_id) = scene.active_lowpoly_node() {
-                let face_id = scene.selected_face.unwrap_or(FaceId(0));
-                super::exec_history(
-                    ctx,
-                    history,
-                    scene,
+                let selected_faces = scene
+                    .lowpoly_meshes
+                    .get(&node_id)
+                    .map(|m| scene.mesh_selection.resolved_faces(m))
+                    .unwrap_or_default();
+                let cmd = if selected_faces.len() > 1 || scene.lowpoly_mirror_x {
+                    let face_ids = if selected_faces.is_empty() {
+                        vec![scene.selected_face.unwrap_or(FaceId(0))]
+                    } else {
+                        selected_faces
+                    };
+                    Command::ExtrudeMeshFaces {
+                        node_id,
+                        face_ids,
+                        distance: 0.25,
+                        mirror_x: scene.lowpoly_mirror_x,
+                    }
+                } else {
+                    let face_id = selected_faces
+                        .first()
+                        .copied()
+                        .or(scene.selected_face)
+                        .unwrap_or(FaceId(0));
                     Command::ExtrudeMeshFace {
                         node_id,
                         face_id,
                         distance: 0.25,
-                    },
-                );
+                    }
+                };
+                super::exec_history(ctx, history, scene, cmd);
             }
         }
         ToolbarAction::Inset => {
             if let Some(node_id) = scene.active_lowpoly_node() {
-                let face_id = scene.selected_face.unwrap_or(FaceId(0));
-                super::exec_history(
-                    ctx,
-                    history,
-                    scene,
+                let selected_faces = scene
+                    .lowpoly_meshes
+                    .get(&node_id)
+                    .map(|m| scene.mesh_selection.resolved_faces(m))
+                    .unwrap_or_default();
+                let cmd = if selected_faces.len() > 1 || scene.lowpoly_mirror_x {
+                    let face_ids = if selected_faces.is_empty() {
+                        vec![scene.selected_face.unwrap_or(FaceId(0))]
+                    } else {
+                        selected_faces
+                    };
+                    Command::InsetMeshFaces {
+                        node_id,
+                        face_ids,
+                        factor: 0.3,
+                        mirror_x: scene.lowpoly_mirror_x,
+                    }
+                } else {
+                    let face_id = selected_faces
+                        .first()
+                        .copied()
+                        .or(scene.selected_face)
+                        .unwrap_or(FaceId(0));
                     Command::InsetMeshFace {
                         node_id,
                         face_id,
                         factor: 0.3,
-                    },
-                );
+                    }
+                };
+                super::exec_history(ctx, history, scene, cmd);
             }
         }
         ToolbarAction::Bevel => {

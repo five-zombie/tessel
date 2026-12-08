@@ -135,6 +135,39 @@ const SECTIONS: &[ShortcutSection] = &[
         ],
     },
     ShortcutSection {
+        title: "Low-Poly Edit Mode (Sub-Element Editing)",
+        entries: &[
+            ShortcutEntry {
+                keys: "Tab (Low-Poly Mode)",
+                action: "Toggle between Object Mode and Edit Mode on selected mesh",
+            },
+            ShortcutEntry {
+                keys: "1 / 2 / 3 (Edit Mode)",
+                action: "Switch sub-element selection: Vertex / Edge / Face",
+            },
+            ShortcutEntry {
+                keys: "Click / Shift + Click",
+                action: "Single-select or multi-select toggle vertices, edges, or faces",
+            },
+            ShortcutEntry {
+                keys: "W / E / R (Edit Mode)",
+                action: "Move / Rotate / Scale selected sub-elements with live preview & Undo",
+            },
+            ShortcutEntry {
+                keys: "O (Edit Mode)",
+                action: "Toggle Proportional Editing falloff radius",
+            },
+            ShortcutEntry {
+                keys: "A (Edit Mode)",
+                action: "Toggle Select All / Clear sub-element selection",
+            },
+            ShortcutEntry {
+                keys: "Esc (Edit Mode)",
+                action: "Clear sub-element selection, or exit Edit Mode back to Object Mode",
+            },
+        ],
+    },
+    ShortcutSection {
         title: "2D Pixel Mode",
         entries: &[
             ShortcutEntry {

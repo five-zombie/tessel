@@ -427,6 +427,57 @@ fn hash_camera_2d(cam: &PixelCamera2D, ppp: f32) -> u64 {
     h
 }
 
+/// Compact deterministic hash of Low-Poly Edit Mode selection & overlay modifiers (`UX3`),
+/// ensuring `OverlayPass` refreshes immediately whenever sub-element selection or modifiers change.
+fn hash_edit_overlay_state(scene: &SceneState) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    h = fnv1a_step(h, scene.active_mode as u8);
+    h = fnv1a_step(h, scene.mesh_edit_mode as u8);
+    h = fnv1a_step(h, scene.mesh_sub_element_mode as u8);
+    h = fnv1a_step(h, u8::from(scene.lowpoly_mirror_x));
+    h = fnv1a_step(h, u8::from(scene.proportional_edit_enabled));
+    h = fnv1a_step(h, scene.proportional_edit_falloff as u8);
+    h = fnv1a_f32(h, scene.proportional_edit_radius);
+    for b in scene.selected_node.map_or(0u64, |id| id.0).to_le_bytes() {
+        h = fnv1a_step(h, b);
+    }
+    for b in scene
+        .selected_face
+        .map_or(usize::MAX, |f| f.0)
+        .to_le_bytes()
+    {
+        h = fnv1a_step(h, b);
+    }
+    for b in (scene.mesh_selection.vertices.len() as u64).to_le_bytes() {
+        h = fnv1a_step(h, b);
+    }
+    for &v in &scene.mesh_selection.vertices {
+        for b in (v.0 as u64).to_le_bytes() {
+            h = fnv1a_step(h, b);
+        }
+    }
+    for b in (scene.mesh_selection.edges.len() as u64).to_le_bytes() {
+        h = fnv1a_step(h, b);
+    }
+    for &e in &scene.mesh_selection.edges {
+        for b in (e.0 as u64).to_le_bytes() {
+            h = fnv1a_step(h, b);
+        }
+        for b in (e.1 as u64).to_le_bytes() {
+            h = fnv1a_step(h, b);
+        }
+    }
+    for b in (scene.mesh_selection.faces.len() as u64).to_le_bytes() {
+        h = fnv1a_step(h, b);
+    }
+    for &f in &scene.mesh_selection.faces {
+        for b in (f.0 as u64).to_le_bytes() {
+            h = fnv1a_step(h, b);
+        }
+    }
+    h
+}
+
 fn hash_render_settings(scene: &SceneState) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let e = &scene.environment;
@@ -717,6 +768,7 @@ pub struct ViewportRenderer {
     walkthrough_capsule: Option<WalkthroughCapsuleOverlay>,
     last_walkthrough_capsule: Option<WalkthroughCapsuleOverlay>,
     last_light_angles: (f32, f32),
+    last_edit_overlay_hash: u64,
     scene_bounds: ([f32; 3], [f32; 3]),
     cached_voxel_chunks: HashMap<(NodeId, ChunkCoord), CachedVoxelChunk>,
     cached_lowpoly_nodes: HashMap<NodeId, CachedLowPolyNode>,
@@ -846,6 +898,7 @@ impl ViewportRenderer {
             walkthrough_capsule: None,
             last_walkthrough_capsule: None,
             last_light_angles: (f32::NAN, f32::NAN),
+            last_edit_overlay_hash: 0,
             scene_bounds: ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]),
             cached_voxel_chunks: HashMap::new(),
             cached_lowpoly_nodes: HashMap::new(),
@@ -1277,12 +1330,15 @@ impl ViewportRenderer {
             let capsule_changed = self.last_walkthrough_capsule != self.walkthrough_capsule;
             let light_angles = (scene.light_azimuth, scene.light_elevation);
             let light_changed = self.last_light_angles != light_angles;
+            let edit_overlay_hash = hash_edit_overlay_state(scene);
+            let edit_overlay_changed = self.last_edit_overlay_hash != edit_overlay_hash;
             if scene_changed
                 || hover_changed
                 || gizmo_changed
                 || ghost_changed
                 || capsule_changed
                 || light_changed
+                || edit_overlay_changed
             {
                 self.overlay_pass.update_lines(
                     device,
@@ -1304,6 +1360,7 @@ impl ViewportRenderer {
                 self.last_placement_ghost = self.placement_ghost;
                 self.last_walkthrough_capsule = self.walkthrough_capsule;
                 self.last_light_angles = light_angles;
+                self.last_edit_overlay_hash = edit_overlay_hash;
                 self.overlay_generation = self.overlay_generation.saturating_add(1);
             }
         }
