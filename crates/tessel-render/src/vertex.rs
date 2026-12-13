@@ -9,6 +9,33 @@ pub(crate) fn finite_or(val: f32, default: f32) -> f32 {
     }
 }
 
+/// Converts a finite `f32` into an IEEE-754 half-precision (`f16`) bit pattern for `Rgba16Float` textures.
+pub(crate) fn f32_to_f16_bits(val: f32) -> u16 {
+    let bits = if val.is_finite() {
+        val.to_bits()
+    } else {
+        0.0f32.to_bits()
+    };
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 0xff {
+        return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let half_exp = exp - 127 + 15;
+    if half_exp >= 0x1f {
+        return sign | 0x7bff; // clamp to finite max f16 (~65504)
+    }
+    if half_exp <= 0 {
+        if half_exp < -10 {
+            return sign;
+        }
+        let shifted = (mant | 0x0080_0000) >> (14 - half_exp);
+        return sign | (shifted as u16);
+    }
+    sign | ((half_exp as u16) << 10) | ((mant >> 13) as u16)
+}
+
 /// Converts a single sRGB channel (`0.0..=1.0`) to linear radiance for HDR `Rgba16Float` passes.
 pub(crate) fn srgb_to_linear_f32(c: f32) -> f32 {
     let s = finite_or(c, 0.0).clamp(0.0, 1.0);
@@ -463,7 +490,7 @@ pub struct CameraUniform {
     pub light_dir: [f32; 4],
 }
 
-/// Per-mesh PBR, NPR, wrap/SSS, Fresnel dissolve, triplanar, billboard, & GI lightmap material uniform (176 bytes) matching `mesh_3d.wgsl` and `glass_3d.wgsl`.
+/// Per-mesh PBR, NPR, wrap/SSS, Fresnel dissolve, burn-edge VFX, triplanar, billboard, & GI lightmap material uniform (192 bytes) matching `mesh_3d.wgsl` and `glass_3d.wgsl`.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct MaterialUniform {
@@ -489,9 +516,11 @@ pub struct MaterialUniform {
     pub billboard_params: [f32; 4],
     /// Baked Single-Bounce GI lightmap `[has_lightmap (1.0/0.0), lightmap_intensity, 0.0, 0.0]` (`D2d`).
     pub lightmap_params: [f32; 4],
+    /// Emissive dissolve burn-edge `[linear_r * intensity, linear_g * intensity, linear_b * intensity, edge_width]` (`AR3.2`).
+    pub dissolve_edge_params: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<MaterialUniform>() == 176);
+const _: () = assert!(std::mem::size_of::<MaterialUniform>() == 192);
 
 impl Default for MaterialUniform {
     fn default() -> Self {
@@ -507,12 +536,14 @@ impl Default for MaterialUniform {
             triplanar_params: [0.0, 4.0, 0.0, 0.0],
             billboard_params: [0.0, 0.0, 0.0, 0.0],
             lightmap_params: [0.0, 1.0, 0.0, 0.0],
+            dissolve_edge_params: [0.0, 0.0, 0.0, 0.0],
         }
     }
 }
 
-/// Directional shadow-map light projection, NPR viewport shading, look-dev tint, dynamic lighting,
-/// sky/IBL cubemap & planar reflection, hemisphere bounce, and forward fog params (368 bytes).
+/// Directional shadow-map light projection (with optional Near/Mid cascades), NPR viewport shading,
+/// look-dev tint, dynamic lighting, sky/IBL cubemap & arbitrary planar reflection, hemisphere bounce,
+/// and forward fog params (464 bytes).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct ShadowMapUniform {
@@ -541,17 +572,23 @@ pub struct ShadowMapUniform {
     pub hemi_sky: [f32; 4],
     /// `[hemi_ground_r, hemi_ground_g, hemi_ground_b, ibl_intensity_effective]` (`C1a`)
     pub hemi_ground_ibl: [f32; 4],
-    /// `[ibl_rot_cos, ibl_rot_sin, sky_sun_glow, 0.0]` (`C1a`)
+    /// `[ibl_rot_cos, ibl_rot_sin, sky_sun_glow, ssao_ambient_active (1.0/0.0)]` (`C1a`, `AR3.2`)
     pub ibl_params: [f32; 4],
-    /// Mirrored camera view-projection matrix used during the horizontal planar reflection pass (`C2d`).
+    /// Mirrored camera view-projection matrix used during the planar reflection pass (`C2d`, `AR3.2`).
     pub planar_view_proj: [[f32; 4]; 4],
-    /// `[planar_height, planar_intensity_effective, planar_roughness_cutoff, is_planar_pass (1.0/0.0)]` (`C2d`)
+    /// `[planar_offset, planar_intensity_effective, planar_roughness_cutoff, is_planar_pass (1.0/0.0)]` (`C2d`, `AR3.2`)
     pub planar_params: [f32; 4],
     /// `[viewport_width, viewport_height, reflection_probe_active (1.0/0.0), reflection_probe_intensity]` (`C2d`)
     pub planar_viewport: [f32; 4],
+    /// Mid-range cascade (Cascade 1) light view-projection matrix (`AR3.1`).
+    pub light_view_proj_mid: [[f32; 4]; 4],
+    /// `[cascade_enabled (1.0/0.0), split_m, mid_normal_bias, mid_depth_bias]` (`AR3.1`).
+    pub cascade_params: [f32; 4],
+    /// `[plane_nx, plane_ny, plane_nz, max_planar_mip_lod]` (`AR3.2`).
+    pub planar_plane: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<ShadowMapUniform>() == 368);
+const _: () = assert!(std::mem::size_of::<ShadowMapUniform>() == 464);
 
 impl Default for ShadowMapUniform {
     fn default() -> Self {
@@ -580,6 +617,9 @@ impl Default for ShadowMapUniform {
             planar_view_proj: glam::Mat4::IDENTITY.to_cols_array_2d(),
             planar_params: [0.0, 0.0, 0.45, 0.0],
             planar_viewport: [1.0, 1.0, 0.0, 1.0],
+            light_view_proj_mid: glam::Mat4::IDENTITY.to_cols_array_2d(),
+            cascade_params: [0.0, 10.0, 0.015, 0.0015],
+            planar_plane: [0.0, 1.0, 0.0, 0.0],
         }
     }
 }

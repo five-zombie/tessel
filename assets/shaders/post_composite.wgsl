@@ -11,8 +11,12 @@ struct PostProcessUniform {
     highlight_tint: vec4<f32>,
     /// `[dof_active (1.0/0.0), focus_distance, aperture, max_blur_px]` (`C2c`)
     dof: vec4<f32>,
-    /// `[near, far, is_ortho (1.0/0.0), 0.0]` (`C2c`)
+    /// `[near, far, is_ortho (1.0/0.0), dof_half_res (1.0/0.0)]` (`C2c`, `AR3.2`)
     dof_clip: vec4<f32>,
+    /// `[domain_min_r, domain_min_g, domain_min_b, lut_blend (0.0=off, >0=active)]` (`AR3.2`)
+    lut_domain_min: vec4<f32>,
+    /// `[domain_max_r, domain_max_g, domain_max_b, lut_size]` (`AR3.2`)
+    lut_domain_max: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -32,6 +36,12 @@ var ssao_tex: texture_2d<f32>;
 
 @group(0) @binding(5)
 var depth_tex: texture_depth_2d;
+
+@group(0) @binding(6)
+var dof_half_tex: texture_2d<f32>;
+
+@group(0) @binding(7)
+var lut_3d_tex: texture_3d<f32>;
 
 const DOF_DISK: array<vec2<f32>, 12> = array<vec2<f32>, 12>(
     vec2<f32>(0.288675, 0.000000),
@@ -128,6 +138,48 @@ fn eval_dof_hdr(uv: vec2<f32>, center_rgb: vec3<f32>) -> vec3<f32> {
     return accum / max(total_w, 1e-4);
 }
 
+/// Depth-aware bilateral upsample from the half-resolution DoF buffer (`AR3.2`).
+fn eval_dof_half_bilateral_upsample(uv: vec2<f32>, center_rgb: vec3<f32>) -> vec3<f32> {
+    let full_u = max(textureDimensions(depth_tex), vec2<u32>(1u));
+    let full_f = vec2<f32>(full_u);
+    let full_max = vec2<i32>(full_u) - vec2<i32>(1, 1);
+    let center_px = clamp(vec2<i32>(uv * full_f), vec2<i32>(0, 0), full_max);
+    let center_depth = linearize_dof_depth(textureLoad(depth_tex, center_px, 0));
+    let center_coc = compute_dof_coc(center_depth);
+
+    let half_u = max(textureDimensions(dof_half_tex), vec2<u32>(1u));
+    let half_f = vec2<f32>(half_u);
+    let half_max = vec2<i32>(half_u) - vec2<i32>(1, 1);
+    let half_pos = uv * half_f - vec2<f32>(0.5);
+    let base_i = vec2<i32>(floor(half_pos));
+    let frac = clamp(half_pos - vec2<f32>(base_i), vec2<f32>(0.0), vec2<f32>(1.0));
+    let depth_sigma = max(center_depth * 0.12, 0.15);
+
+    var accum_rgb = vec3<f32>(0.0);
+    var accum_coc = 0.0;
+    var w_sum = 0.0;
+    for (var dy: i32 = 0; dy <= 1; dy = dy + 1) {
+        let wy = select(1.0 - frac.y, frac.y, dy == 1);
+        for (var dx: i32 = 0; dx <= 1; dx = dx + 1) {
+            let wx = select(1.0 - frac.x, frac.x, dx == 1);
+            let hpx = clamp(base_i + vec2<i32>(dx, dy), vec2<i32>(0, 0), half_max);
+            let tap_uv = (vec2<f32>(hpx) + vec2<f32>(0.5)) / half_f;
+            let fpx = clamp(vec2<i32>(floor(tap_uv * full_f)), vec2<i32>(0, 0), full_max);
+            let tap_depth = linearize_dof_depth(textureLoad(depth_tex, fpx, 0));
+            let tap_dof = textureLoad(dof_half_tex, hpx, 0);
+            let depth_w = exp(-abs(center_depth - tap_depth) / depth_sigma);
+            let w = wx * wy * max(depth_w, 1e-4);
+            accum_rgb = accum_rgb + max(tap_dof.rgb, vec3<f32>(0.0)) * w;
+            accum_coc = accum_coc + clamp(tap_dof.a, 0.0, 1.0) * w;
+            w_sum = w_sum + w;
+        }
+    }
+    let up_rgb = accum_rgb / max(w_sum, 1e-4);
+    let up_coc = accum_coc / max(w_sum, 1e-4);
+    let blend = smoothstep(0.02, 0.18, max(center_coc, up_coc * 0.65));
+    return mix(center_rgb, up_rgb, blend);
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let hdr_rgba = textureSampleLevel(hdr_tex, linear_sampler, in.uv, 0.0);
@@ -138,9 +190,13 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     var color = max(hdr_rgba.rgb, vec3<f32>(0.0));
 
-    // 1. Lightweight Depth-Aware Depth of Field in linear HDR space (`C2c`)
+    // 1. Lightweight Depth-Aware Depth of Field in linear HDR space (`C2c`, `AR3.2` half-res bilateral upsample)
     if (params.dof.x > 0.5) {
-        color = eval_dof_hdr(in.uv, color);
+        if (params.dof_clip.w > 0.5) {
+            color = eval_dof_half_bilateral_upsample(in.uv, color);
+        } else {
+            color = eval_dof_hdr(in.uv, color);
+        }
     }
 
     // 2. Real-Time SSAO contact-shadow modulation with emissive preservation (`C1c`)
@@ -183,6 +239,18 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let split_tint = mix(vec3<f32>(1.0), params.shadow_tint.rgb, shadow_w)
         * mix(vec3<f32>(1.0), params.highlight_tint.rgb, highlight_w);
     color = max(color * split_tint, vec3<f32>(0.0));
+
+    // 5b. Optional 3D Color Grading LUT (`.cube`, half-texel corrected trilinear sample, `AR3.2`)
+    let lut_blend = clamp(params.lut_domain_min.w, 0.0, 1.0);
+    let lut_size = params.lut_domain_max.w;
+    if (lut_blend > 1e-4 && lut_size >= 2.0) {
+        let dmin = params.lut_domain_min.xyz;
+        let dmax = max(params.lut_domain_max.xyz, dmin + vec3<f32>(1e-5));
+        let norm = clamp((color - dmin) / (dmax - dmin), vec3<f32>(0.0), vec3<f32>(1.0));
+        let uvw = (norm * (lut_size - 1.0) + vec3<f32>(0.5)) / lut_size;
+        let graded = max(textureSampleLevel(lut_3d_tex, linear_sampler, uvw, 0.0).rgb, vec3<f32>(0.0));
+        color = mix(color, graded, lut_blend);
+    }
 
     // 6. Subtle radial Vignette darkening (`C2c`)
     let vignette = clamp(params.grading.z, 0.0, 1.0);

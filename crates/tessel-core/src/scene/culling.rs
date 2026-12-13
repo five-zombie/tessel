@@ -16,6 +16,357 @@ use crate::scene::{GroupPath, OccluderRole, RenderRefEntry, StudioRenderConfig};
 /// bounded CPU cost on very dense architectural scenes.
 const MAX_ACTIVE_OCCLUDERS: usize = 64;
 
+/// Software Hi-Z occlusion pyramid base resolution (`64 × 32`, `AR3.1`).
+/// Small enough to rasterize up to 64 wall occluders in < 0.1 ms on CPU while resolving L-shaped
+/// corners and multi-slab combined occluders conservatively.
+const HIZ_WIDTH: usize = 64;
+const HIZ_HEIGHT: usize = 32;
+
+/// Hierarchical conservative software depth pyramid (`AR3.1`) for multi-wall combined occluders
+/// (L-shaped corners, adjacent slabs, room enclosures) where no single box alone hides all 8 corners
+/// of an `Occludee`, yet their union blocks it completely.
+#[derive(Debug, Clone)]
+pub struct SoftwareHiZBuffer {
+    /// Mip levels from `64×32` (level 0) down to `1×1`, storing conservative farthest depth (`z in [0, 1]`).
+    levels: Vec<(usize, usize, Vec<f32>)>,
+}
+
+impl Default for SoftwareHiZBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SoftwareHiZBuffer {
+    /// Allocates an empty Hi-Z pyramid initialized to far depth `1.0`.
+    pub fn new() -> Self {
+        let mut levels = Vec::new();
+        let mut w = HIZ_WIDTH;
+        let mut h = HIZ_HEIGHT;
+        loop {
+            levels.push((w, h, vec![1.0f32; w * h]));
+            if w == 1 && h == 1 {
+                break;
+            }
+            w = (w / 2).max(1);
+            h = (h / 2).max(1);
+        }
+        Self { levels }
+    }
+
+    /// Conservatively rasterizes a solid world-space occluder AABB `[bmin, bmax]` into mip 0.
+    ///
+    /// Every cell written is strictly **inside** the projected triangle footprint (inner
+    /// conservative rasterization) and records the **maximum (farthest)** depth across the cell
+    /// plus safety margin, guaranteeing zero false occlusion on peeking edges.
+    pub fn rasterize_occluder_aabb(&mut self, bmin: Vec3, bmax: Vec3, view_proj: Mat4, eye: Vec3) {
+        if !is_non_degenerate_aabb(bmin, bmax) || aabb_contains_point(bmin, bmax, eye, 1e-2) {
+            return;
+        }
+        let corners = [
+            Vec3::new(bmin.x, bmin.y, bmin.z),
+            Vec3::new(bmax.x, bmin.y, bmin.z),
+            Vec3::new(bmax.x, bmax.y, bmin.z),
+            Vec3::new(bmin.x, bmax.y, bmin.z),
+            Vec3::new(bmin.x, bmin.y, bmax.z),
+            Vec3::new(bmax.x, bmin.y, bmax.z),
+            Vec3::new(bmax.x, bmax.y, bmax.z),
+            Vec3::new(bmin.x, bmax.y, bmax.z),
+        ];
+        // Six outward-facing planar box faces as convex quads (rasterized as whole quads to avoid
+        // inner-conservative diagonal cracks across split triangles).
+        const BOX_QUADS: [[usize; 4]; 6] = [
+            [0, 3, 2, 1], // -Z
+            [4, 5, 6, 7], // +Z
+            [0, 4, 7, 3], // -X
+            [1, 2, 6, 5], // +X
+            [0, 1, 5, 4], // -Y
+            [3, 7, 6, 2], // +Y
+        ];
+        let mut clip_verts = [Vec4::ZERO; 8];
+        for (i, &c) in corners.iter().enumerate() {
+            clip_verts[i] = view_proj * c.extend(1.0);
+        }
+
+        let (w, h, ref mut depth_buf) = self.levels[0];
+        let wf = w as f32;
+        let hf = h as f32;
+
+        for quad in BOX_QUADS {
+            let poly = clip_polygon_near_plane(&[
+                clip_verts[quad[0]],
+                clip_verts[quad[1]],
+                clip_verts[quad[2]],
+                clip_verts[quad[3]],
+            ]);
+            if poly.len() < 3 {
+                continue;
+            }
+            let screen_poly: Vec<Vec3> = poly.iter().map(|&v| clip_to_screen(v, wf, hf)).collect();
+            rasterize_convex_poly_inner_conservative(depth_buf, w, h, &screen_poly);
+        }
+    }
+
+    /// Rebuilds the hierarchical max-depth mip pyramid (`levels[1..]`) from mip 0.
+    pub fn build_pyramid(&mut self) {
+        for lvl in 1..self.levels.len() {
+            let (pw, ph, prev) = {
+                let (w0, h0, ref data) = self.levels[lvl - 1];
+                (w0, h0, data.clone())
+            };
+            let (cw, ch, ref mut curr) = self.levels[lvl];
+            for y in 0..ch {
+                let y0 = (y * 2).min(ph - 1);
+                let y1 = (y * 2 + 1).min(ph - 1);
+                for x in 0..cw {
+                    let x0 = (x * 2).min(pw - 1);
+                    let x1 = (x * 2 + 1).min(pw - 1);
+                    let d00 = prev[y0 * pw + x0];
+                    let d10 = prev[y0 * pw + x1];
+                    let d01 = prev[y1 * pw + x0];
+                    let d11 = prev[y1 * pw + x1];
+                    curr[y * cw + x] = d00.max(d10).max(d01).max(d11);
+                }
+            }
+        }
+    }
+
+    /// Queries the Hi-Z pyramid for world-space `occludee` AABB `[bmin, bmax]`.
+    /// Returns `true` only when every covered pyramid cell is strictly closer than the occludee's
+    /// nearest projected corner (`fail-open` whenever any corner crosses near plane or screen edge).
+    pub fn is_aabb_occluded(&self, bmin: Vec3, bmax: Vec3, view_proj: Mat4, eye: Vec3) -> bool {
+        if !is_non_degenerate_aabb(bmin, bmax) || aabb_contains_point(bmin, bmax, eye, 1e-2) {
+            return false;
+        }
+        let wf = HIZ_WIDTH as f32;
+        let hf = HIZ_HEIGHT as f32;
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut min_z = f32::INFINITY;
+
+        for ix in 0..2 {
+            let x = if ix == 0 { bmin.x } else { bmax.x };
+            for iy in 0..2 {
+                let y = if iy == 0 { bmin.y } else { bmax.y };
+                for iz in 0..2 {
+                    let z = if iz == 0 { bmin.z } else { bmax.z };
+                    let clip = view_proj * Vec4::new(x, y, z, 1.0);
+                    if !clip.is_finite() || clip.w <= 1e-4 {
+                        return false;
+                    }
+                    let inv_w = 1.0 / clip.w;
+                    let ndc_x = clip.x * inv_w;
+                    let ndc_y = clip.y * inv_w;
+                    let ndc_z = clip.z * inv_w;
+                    if ndc_z <= 0.0 || ndc_z > 1.0 {
+                        return false;
+                    }
+                    let sx = (ndc_x * 0.5 + 0.5) * wf;
+                    let sy = (0.5 - ndc_y * 0.5) * hf;
+                    min_x = min_x.min(sx);
+                    max_x = max_x.max(sx);
+                    min_y = min_y.min(sy);
+                    max_y = max_y.max(sy);
+                    min_z = min_z.min(ndc_z);
+                }
+            }
+        }
+        if !min_x.is_finite() || !min_z.is_finite() {
+            return false;
+        }
+        // Fail open if occludee extends outside the Hi-Z viewport boundary.
+        if min_x < 0.0 || min_y < 0.0 || max_x > wf || max_y > hf {
+            return false;
+        }
+
+        let ix0 = (min_x.floor() as isize).clamp(0, (HIZ_WIDTH - 1) as isize) as usize;
+        let ix1 = (max_x.floor() as isize).clamp(0, (HIZ_WIDTH - 1) as isize) as usize;
+        let iy0 = (min_y.floor() as isize).clamp(0, (HIZ_HEIGHT - 1) as isize) as usize;
+        let iy1 = (max_y.floor() as isize).clamp(0, (HIZ_HEIGHT - 1) as isize) as usize;
+
+        // Pick coarsest mip where the projected footprint spans at most 2×2 cells (O(1) Hi-Z lookup).
+        let span = (ix1 - ix0 + 1).max(iy1 - iy0 + 1);
+        let mut mip = 0usize;
+        while mip + 1 < self.levels.len() && (span >> mip) > 2 {
+            mip += 1;
+        }
+        let (mw, mh, ref data) = self.levels[mip];
+        let mx0 = (ix0 >> mip).min(mw - 1);
+        let mx1 = (ix1 >> mip).min(mw - 1);
+        let my0 = (iy0 >> mip).min(mh - 1);
+        let my1 = (iy1 >> mip).min(mh - 1);
+
+        let depth_eps = 1e-4;
+        for y in my0..=my1 {
+            for x in mx0..=mx1 {
+                if data[y * mw + x] + depth_eps >= min_z {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Clips a convex clip-space polygon against one linear half-space `signed_dist(v) >= 0`.
+fn clip_polygon_halfspace(input: &[Vec4], signed_dist: impl Fn(Vec4) -> f32) -> Vec<Vec4> {
+    if input.len() < 3 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(input.len() + 1);
+    for i in 0..input.len() {
+        let a = input[i];
+        let b = input[(i + 1) % input.len()];
+        let da = signed_dist(a);
+        let db = signed_dist(b);
+        let a_in = da >= 0.0;
+        let b_in = db >= 0.0;
+        if a_in {
+            out.push(a);
+        }
+        if a_in != b_in {
+            let denom = da - db;
+            if denom.abs() > 1e-8 {
+                let t = (da / denom).clamp(0.0, 1.0);
+                out.push(a.lerp(b, t));
+            }
+        }
+    }
+    out
+}
+
+/// Clips a convex clip-space polygon against the wgpu near plane (`w >= 1e-4` and `z >= 0`).
+fn clip_polygon_near_plane(input: &[Vec4]) -> Vec<Vec4> {
+    let w_clipped = clip_polygon_halfspace(input, |v| v.w - 1e-4);
+    clip_polygon_halfspace(&w_clipped, |v| v.z)
+}
+
+#[inline]
+fn clip_to_screen(clip: Vec4, wf: f32, hf: f32) -> Vec3 {
+    let inv_w = 1.0 / clip.w.max(1e-4);
+    let ndc_x = clip.x * inv_w;
+    let ndc_y = clip.y * inv_w;
+    let ndc_z = (clip.z * inv_w).clamp(0.0, 1.0);
+    Vec3::new((ndc_x * 0.5 + 0.5) * wf, (0.5 - ndc_y * 0.5) * hf, ndc_z)
+}
+
+/// Inner-conservative convex polygon depth rasterizer: writes a cell `(x, y)` ONLY when all 4
+/// corners of `[x, x+1] × [y, y+1]` lie inside the projected polygon, storing the maximum
+/// (farthest) corner depth so the Hi-Z buffer never overestimates occluder coverage and never
+/// leaves internal quad-diagonal cracks.
+fn rasterize_convex_poly_inner_conservative(buf: &mut [f32], w: usize, h: usize, poly_in: &[Vec3]) {
+    let n = poly_in.len();
+    if n < 3 {
+        return;
+    }
+    let mut poly = poly_in.to_vec();
+    let mut signed_area2 = 0.0f32;
+    for i in 0..n {
+        let p = poly[i];
+        let q = poly[(i + 1) % n];
+        signed_area2 += p.x * q.y - q.x * p.y;
+    }
+    if signed_area2.abs() < 1e-4 {
+        return;
+    }
+    if signed_area2 < 0.0 {
+        poly.reverse();
+    }
+
+    // For a CCW polygon in screen space, directed edge `p -> q` satisfies
+    // `(p.y - q.y) * x + (q.x - p.x) * y + (p.x * q.y - q.x * p.y) >= 0` for all interior points.
+    let mut edges: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(n);
+    let mut min_xf = f32::INFINITY;
+    let mut max_xf = f32::NEG_INFINITY;
+    let mut min_yf = f32::INFINITY;
+    let mut max_yf = f32::NEG_INFINITY;
+    let mut z_min_poly = f32::INFINITY;
+    let mut z_max_poly = f32::NEG_INFINITY;
+    for i in 0..n {
+        let p = poly[i];
+        let q = poly[(i + 1) % n];
+        min_xf = min_xf.min(p.x);
+        max_xf = max_xf.max(p.x);
+        min_yf = min_yf.min(p.y);
+        max_yf = max_yf.max(p.y);
+        z_min_poly = z_min_poly.min(p.z);
+        z_max_poly = z_max_poly.max(p.z);
+        let ea = p.y - q.y;
+        let eb = q.x - p.x;
+        let ec = p.x * q.y - q.x * p.y;
+        let len_l1 = ea.abs() + eb.abs();
+        if len_l1 > 1e-6 {
+            edges.push((ea, eb, ec, -1e-5 * len_l1));
+        }
+    }
+    if edges.len() < 3 {
+        return;
+    }
+
+    // Pick the largest-area CCW triangle from the planar polygon to compute the exact perspective
+    // screen-space depth plane `z(x, y) = dz_dx * x + dz_dy * y + z_const`.
+    let mut best_area = 0.0f32;
+    let mut best_tri = (poly[0], poly[1], poly[2]);
+    let a = poly[0];
+    for i in 1..(n - 1) {
+        let b = poly[i];
+        let c = poly[i + 1];
+        let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+        if area > best_area {
+            best_area = area;
+            best_tri = (a, b, c);
+        }
+    }
+    if best_area < 1e-4 {
+        return;
+    }
+    let (ta, tb, tc) = best_tri;
+    let inv_area = 1.0 / best_area;
+    let e_bc = (tb.y - tc.y, tc.x - tb.x, tb.x * tc.y - tc.x * tb.y);
+    let e_ca = (tc.y - ta.y, ta.x - tc.x, tc.x * ta.y - ta.x * tc.y);
+    let e_ab = (ta.y - tb.y, tb.x - ta.x, ta.x * tb.y - tb.x * ta.y);
+    let dz_dx = ((ta.z * e_bc.0) + (tb.z * e_ca.0) + (tc.z * e_ab.0)) * inv_area;
+    let dz_dy = ((ta.z * e_bc.1) + (tb.z * e_ca.1) + (tc.z * e_ab.1)) * inv_area;
+    let z_const = ((ta.z * e_bc.2) + (tb.z * e_ca.2) + (tc.z * e_ab.2)) * inv_area;
+
+    let min_x = (min_xf.floor() as isize).clamp(0, w as isize) as usize;
+    let max_x = (max_xf.ceil() as isize).clamp(0, w as isize) as usize;
+    let min_y = (min_yf.floor() as isize).clamp(0, h as isize) as usize;
+    let max_y = (max_yf.ceil() as isize).clamp(0, h as isize) as usize;
+
+    for y in min_y..max_y {
+        let yf = y as f32;
+        for x in min_x..max_x {
+            let xf = x as f32;
+            // Require all 4 corners of `[xf, xf+1] × [yf, yf+1]` to satisfy every polygon edge
+            // (equivalent to testing each edge's minimum corner on the unit square).
+            let mut fully_inside = true;
+            for &(ea, eb, ec, tol) in &edges {
+                let worst_x = if ea < 0.0 { xf + 1.0 } else { xf };
+                let worst_y = if eb < 0.0 { yf + 1.0 } else { yf };
+                if ea * worst_x + eb * worst_y + ec < tol {
+                    fully_inside = false;
+                    break;
+                }
+            }
+            if !fully_inside {
+                continue;
+            }
+            let far_x = if dz_dx >= 0.0 { xf + 1.0 } else { xf };
+            let far_y = if dz_dy >= 0.0 { yf + 1.0 } else { yf };
+            let cell_far_z = (dz_dx * far_x + dz_dy * far_y + z_const)
+                .clamp(z_min_poly, z_max_poly)
+                .min(1.0);
+            let slot = &mut buf[y * w + x];
+            if cell_far_z < *slot {
+                *slot = cell_far_z;
+            }
+        }
+    }
+}
+
 /// AABB diagonal threshold (meters) below which `Occludee` non-landmark groups are treated as small
 /// props and culled in the `Far` ring (`mid_max_m < d <= far_max_m`).
 const SMALL_PROP_MAX_DIAGONAL_M: f32 = 2.0;
@@ -552,6 +903,24 @@ where
         });
         active_occluders.truncate(MAX_ACTIVE_OCCLUDERS);
 
+        // Build hierarchical software Hi-Z depth pyramid when >= 2 occluders exist (`AR3.1`)
+        // so combined multi-wall/L-shaped occluders cull occludees straddling wall seams.
+        let hiz_buffer = if active_occluders.len() >= 2 {
+            let mut hiz = SoftwareHiZBuffer::new();
+            for occ in &active_occluders {
+                hiz.rasterize_occluder_aabb(
+                    occ.bounds.0,
+                    occ.bounds.1,
+                    camera.view_proj,
+                    camera.position,
+                );
+            }
+            hiz.build_pyramid();
+            Some(hiz)
+        } else {
+            None
+        };
+
         for occludee_gp in occludee_candidates {
             let Some(&occludee_bounds) = group_bounds.get(&occludee_gp) else {
                 continue;
@@ -582,6 +951,18 @@ where
                 ) {
                     occluded = true;
                     break;
+                }
+            }
+            if !occluded {
+                if let Some(ref hiz) = hiz_buffer {
+                    if hiz.is_aabb_occluded(
+                        occludee_bounds.0,
+                        occludee_bounds.1,
+                        camera.view_proj,
+                        camera.position,
+                    ) {
+                        occluded = true;
+                    }
                 }
             }
             if occluded {
@@ -665,6 +1046,54 @@ pub fn compute_near_mid_shadow_bounds(
     } else {
         None
     }
+}
+
+/// Axis-aligned world-space bounding box `(min_xyz, max_xyz)`.
+pub type WorldAabb3 = ([f32; 3], [f32; 3]);
+
+/// Computes optional 2-cascade directional shadow frustum bounds (`AR3.1`):
+/// - **Cascade 0 (Near)**: crisp close-up range (`0..=near_split_m`, default `0–10 m`) anchored
+///   slightly ahead of `camera_pos` along `camera_forward` with texel-stable coarse quantization.
+/// - **Cascade 1 (Mid)**: broader Near+Mid range (`0..=mid_max_m`, default `0–45 m`) via
+///   [`compute_near_mid_shadow_bounds`].
+///
+/// Returns `Some((near_bounds, mid_bounds))` when at least the Mid shadow volume overlaps the scene.
+pub fn compute_cascade_shadow_bounds(
+    scene_min: [f32; 3],
+    scene_max: [f32; 3],
+    camera_pos: Vec3,
+    camera_forward: Vec3,
+    near_split_m: f32,
+    mid_max_m: f32,
+) -> Option<(WorldAabb3, WorldAabb3)> {
+    let mid_bounds = compute_near_mid_shadow_bounds(scene_min, scene_max, camera_pos, mid_max_m)?;
+    let smin = Vec3::from_array(scene_min);
+    let smax = Vec3::from_array(scene_max);
+    let split = if near_split_m.is_finite() && near_split_m > 0.0 {
+        near_split_m.clamp(2.0, 30.0)
+    } else {
+        10.0
+    };
+    if !camera_pos.is_finite() {
+        return Some((mid_bounds, mid_bounds));
+    }
+
+    let fwd = camera_forward.normalize_or_zero();
+    let half_ext = (split * 0.65).max(2.0);
+    let raw_center = camera_pos + fwd * (split * 0.45);
+    let snap = (half_ext * 0.12).clamp(0.5, 2.0);
+    let snapped_center = (raw_center / snap).round() * snap;
+    let near_focus_min = snapped_center - Vec3::splat(half_ext);
+    let near_focus_max = snapped_center + Vec3::splat(half_ext);
+    let near_min = smin.max(near_focus_min);
+    let near_max = smax.min(near_focus_max);
+    let near_bounds = if is_valid_aabb(near_min, near_max) {
+        (near_min.to_array(), near_max.to_array())
+    } else {
+        // Fallback to Mid bounds if near frustum doesn't directly intersect the scene.
+        mid_bounds
+    };
+    Some((near_bounds, mid_bounds))
 }
 
 #[cfg(test)]
@@ -976,5 +1405,92 @@ mod tests {
             45.0,
         );
         assert!(far_out.is_none());
+    }
+
+    #[test]
+    fn ar3_1_hiz_culls_occludee_behind_combined_multi_wall_seam_without_false_culling() {
+        let mut refs = BTreeMap::new();
+        // Two adjacent solid walls meeting seamlessly at X = 0 (neither wall alone covers X in [-1.5, 1.5]).
+        let (gp_left, wall_left) = make_entry(
+            "wall_left",
+            Vec3::new(-8.0, -2.0, -5.5),
+            Vec3::new(0.05, 6.0, -5.0),
+            OccluderRole::Occluder,
+        );
+        let (gp_right, wall_right) = make_entry(
+            "wall_right",
+            Vec3::new(-0.05, -2.0, -5.5),
+            Vec3::new(8.0, 6.0, -5.0),
+            OccluderRole::Occluder,
+        );
+        // Occludee straddling X = 0 behind BOTH walls -> single-box test misses it, Hi-Z catches it!
+        let (gp_straddle, straddle_prop) = make_entry(
+            "straddle_prop",
+            Vec3::new(-1.5, 0.5, -11.0),
+            Vec3::new(1.5, 2.5, -9.5),
+            OccluderRole::Occludee,
+        );
+        // Peeking prop rising well above both walls (Y up to 9.0) -> MUST stay visible!
+        let (gp_tall, tall_prop) = make_entry(
+            "tall_banner",
+            Vec3::new(-1.0, 0.5, -11.0),
+            Vec3::new(1.0, 9.0, -9.5),
+            OccluderRole::Occludee,
+        );
+        refs.insert(gp_left.clone(), wall_left);
+        refs.insert(gp_right.clone(), wall_right);
+        refs.insert(gp_straddle.clone(), straddle_prop);
+        refs.insert(gp_tall.clone(), tall_prop);
+
+        let cfg = StudioRenderConfig::studio_default();
+        let cam = make_perspective_cam(Vec3::new(0.0, 1.8, 2.0), Vec3::new(0.0, 1.8, -10.0));
+
+        // Verify neither single wall alone occludes `straddle_prop`.
+        assert!(!is_aabb_occluded_by_box(
+            cam.position,
+            cam.forward,
+            false,
+            (Vec3::new(-8.0, -2.0, -5.5), Vec3::new(0.05, 6.0, -5.0)),
+            (Vec3::new(-1.5, 0.5, -11.0), Vec3::new(1.5, 2.5, -9.5)),
+        ));
+        assert!(!is_aabb_occluded_by_box(
+            cam.position,
+            cam.forward,
+            false,
+            (Vec3::new(-0.05, -2.0, -5.5), Vec3::new(8.0, 6.0, -5.0)),
+            (Vec3::new(-1.5, 0.5, -11.0), Vec3::new(1.5, 2.5, -9.5)),
+        ));
+
+        // Unified culling with Hi-Z MUST cull `straddle_prop` and keep `tall_banner` visible!
+        let res = evaluate_unified_culling(&refs, &cfg, cam, |_, _| None);
+        assert!(
+            !res.decisions[&gp_straddle].visible,
+            "Hi-Z must cull occludee behind combined left+right wall seam"
+        );
+        assert_eq!(res.decisions[&gp_straddle].reason, CullReason::WallOccluded);
+        assert!(
+            res.decisions[&gp_tall].visible,
+            "Hi-Z must not falsely cull peeking tall banner above walls"
+        );
+        assert_eq!(res.stats.culled_by_occlusion, 1);
+    }
+
+    #[test]
+    fn ar3_1_cascade_shadow_bounds_tightens_near_cascade_within_mid_cascade() {
+        let scene_min = [-60.0, 0.0, -60.0];
+        let scene_max = [60.0, 20.0, 60.0];
+        let cam_pos = Vec3::new(0.0, 2.0, 5.0);
+        let cam_fwd = Vec3::new(0.0, 0.0, -1.0);
+        let ((near_min, near_max), (mid_min, mid_max)) =
+            compute_cascade_shadow_bounds(scene_min, scene_max, cam_pos, cam_fwd, 10.0, 45.0)
+                .unwrap();
+
+        let near_span_x = near_max[0] - near_min[0];
+        let mid_span_x = mid_max[0] - mid_min[0];
+        assert!(
+            near_span_x <= 13.5 && near_span_x < mid_span_x * 0.3,
+            "Near cascade (0-10m) must be tightly focused vs Mid cascade (near={near_span_x}, mid={mid_span_x})"
+        );
+        assert!(near_min[0] >= mid_min[0] - 1e-4 && near_max[0] <= mid_max[0] + 1e-4);
     }
 }

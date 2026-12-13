@@ -51,8 +51,15 @@ fn reconstruct_view_pos(uv: vec2<f32>, depth: f32) -> vec3<f32> {
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    let dims = vec2<i32>(max(i32(ssao.viewport.x), 1), max(i32(ssao.viewport.y), 1));
-    let px = clamp(vec2<i32>(in.clip_pos.xy), vec2<i32>(0), dims - vec2<i32>(1));
+    let out_dims = vec2<i32>(max(i32(ssao.viewport.x), 1), max(i32(ssao.viewport.y), 1));
+    let full_dims_u = max(textureDimensions(depth_tex), vec2<u32>(1u));
+    let full_dims = vec2<i32>(full_dims_u);
+    let full_dims_f = vec2<f32>(full_dims_u);
+    let full_inv_dims = vec2<f32>(1.0) / full_dims_f;
+
+    let out_px = clamp(vec2<i32>(in.clip_pos.xy), vec2<i32>(0), out_dims - vec2<i32>(1));
+    let out_uv = (vec2<f32>(out_px) + vec2<f32>(0.5)) * ssao.viewport.zw;
+    let px = clamp(vec2<i32>(floor(out_uv * full_dims_f)), vec2<i32>(0), full_dims - vec2<i32>(1));
     let normal_sample = textureLoad(normal_tex, px, 0);
     let intensity = ssao.params.z;
     if (normal_sample.w < 0.5 || intensity <= 1e-4) {
@@ -64,7 +71,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         return vec4<f32>(1.0, 0.0, 0.0, 1.0);
     }
 
-    let frag_uv = (vec2<f32>(px) + vec2<f32>(0.5)) * ssao.viewport.zw;
+    let frag_uv = (vec2<f32>(px) + vec2<f32>(0.5)) * full_inv_dims;
     let frag_pos = reconstruct_view_pos(frag_uv, depth);
     let n_len = length(normal_sample.xyz);
     let normal = select(
@@ -73,7 +80,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         n_len > 1e-5,
     );
 
-    // Tile 4x4 noise texture across screen pixels using uniformity-safe explicit LOD 0.
+    // Tile 4x4 noise texture across output pixels using uniformity-safe explicit LOD 0.
     let noise_uv = in.clip_pos.xy * 0.25;
     let random_vec = textureSampleLevel(noise_tex, noise_sampler, noise_uv, 0.0).xyz;
     var tangent_raw = random_vec - normal * dot(random_vec, normal);
@@ -109,15 +116,15 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         valid_samples = valid_samples + 1.0;
 
         let sample_px = clamp(
-            vec2<i32>(floor(sample_uv * ssao.viewport.xy)),
+            vec2<i32>(floor(sample_uv * full_dims_f)),
             vec2<i32>(0),
-            dims - vec2<i32>(1),
+            full_dims - vec2<i32>(1),
         );
         let sampled_depth = textureLoad(depth_tex, sample_px, 0);
         if (sampled_depth >= 0.99999) {
             continue;
         }
-        let sample_center_uv = (vec2<f32>(sample_px) + vec2<f32>(0.5)) * ssao.viewport.zw;
+        let sample_center_uv = (vec2<f32>(sample_px) + vec2<f32>(0.5)) * full_inv_dims;
         let occluder_pos = reconstruct_view_pos(sample_center_uv, sampled_depth);
         let dz = abs(frag_pos.z - occluder_pos.z);
         let range_check = smoothstep(0.0, 1.0, radius / max(dz, 1e-4));

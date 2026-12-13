@@ -341,6 +341,9 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 || !entry.fresnel_fade_power.is_finite()
                 || !entry.dissolve_noise_scale.is_finite()
                 || !entry.dissolve_threshold.is_finite()
+                || !entry.dissolve_edge_width.is_finite()
+                || entry.dissolve_edge_color.iter().any(|c| !c.is_finite())
+                || !entry.dissolve_edge_intensity.is_finite()
             {
                 return Err(CoreError::OutOfBounds);
             }
@@ -361,6 +364,13 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 fresnel_fade_power: entry.fresnel_fade_power.clamp(0.0, 8.0),
                 dissolve_noise_scale: entry.dissolve_noise_scale.clamp(0.5, 64.0),
                 dissolve_threshold: entry.dissolve_threshold.clamp(0.0, 1.0),
+                dissolve_edge_width: entry.dissolve_edge_width.clamp(0.0, 0.5),
+                dissolve_edge_color: [
+                    entry.dissolve_edge_color[0].clamp(0.0, 1.0),
+                    entry.dissolve_edge_color[1].clamp(0.0, 1.0),
+                    entry.dissolve_edge_color[2].clamp(0.0, 1.0),
+                ],
+                dissolve_edge_intensity: entry.dissolve_edge_intensity.clamp(0.0, 20.0),
             };
             let previous = scene.palette.set(*index, sanitized);
             UndoDelta::RestorePaletteEntry {

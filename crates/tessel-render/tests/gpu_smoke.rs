@@ -10,7 +10,9 @@ use tessel_core::{
 };
 use tessel_render::{OrbitCamera, PixelCamera2D, ViewportRenderer};
 
-fn request_test_device() -> Option<(
+fn request_test_device_with_recommended_features(
+    use_recommended: bool,
+) -> Option<(
     wgpu::Device,
     wgpu::Queue,
     wgpu::AdapterInfo,
@@ -32,10 +34,15 @@ fn request_test_device() -> Option<(
     })?;
 
     let info = adapter.get_info();
+    let required_features = if use_recommended {
+        tessel_render::recommended_device_features(adapter.features())
+    } else {
+        wgpu::Features::empty()
+    };
     let (device, queue) = pollster::block_on(adapter.request_device(
         &wgpu::DeviceDescriptor {
             label: Some("tessel-render-gpu-smoke"),
-            required_features: wgpu::Features::empty(),
+            required_features,
             required_limits: wgpu::Limits::default(),
             memory_hints: wgpu::MemoryHints::default(),
         },
@@ -43,6 +50,15 @@ fn request_test_device() -> Option<(
     ))
     .ok()?;
     Some((device, queue, info, guard))
+}
+
+fn request_test_device() -> Option<(
+    wgpu::Device,
+    wgpu::Queue,
+    wgpu::AdapterInfo,
+    MutexGuard<'static, ()>,
+)> {
+    request_test_device_with_recommended_features(false)
 }
 
 #[test]
@@ -5844,5 +5860,810 @@ fn smoke_d2d_single_bounce_gi_lightmap_and_vertex_bounce_preview() {
     assert!(
         validation_err.is_none(),
         "unexpected wgpu validation error on D2d GI lightmap GPU smoke test: {validation_err:?}"
+    );
+}
+
+fn make_smoke_cube_mesh(half: f32, pal_raw: u8) -> LowPolyMesh {
+    let pal = PaletteIndex::new(pal_raw).unwrap();
+    let mut mesh = LowPolyMesh::new();
+    mesh.vertices = vec![
+        Vec3::new(-half, 0.0, half),
+        Vec3::new(half, 0.0, half),
+        Vec3::new(half, half * 2.0, half),
+        Vec3::new(-half, half * 2.0, half),
+        Vec3::new(-half, 0.0, -half),
+        Vec3::new(half, 0.0, -half),
+        Vec3::new(half, half * 2.0, -half),
+        Vec3::new(-half, half * 2.0, -half),
+    ];
+    mesh.faces = vec![
+        Face {
+            vertices: vec![0, 1, 2, 3],
+            material: pal,
+            uvs: vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+        },
+        Face {
+            vertices: vec![5, 4, 7, 6],
+            material: pal,
+            uvs: vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+        },
+        Face {
+            vertices: vec![4, 0, 3, 7],
+            material: pal,
+            uvs: vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+        },
+        Face {
+            vertices: vec![1, 5, 6, 2],
+            material: pal,
+            uvs: vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+        },
+        Face {
+            vertices: vec![3, 2, 6, 7],
+            material: pal,
+            uvs: vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+        },
+        Face {
+            vertices: vec![4, 5, 1, 0],
+            material: pal,
+            uvs: vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+        },
+    ];
+    mesh
+}
+
+#[test]
+fn smoke_ar3_1_indirect_multidraw_slab_compaction_gpu_skinning_and_cascade_shadows() {
+    let Some((device, queue, _info, _gpu_guard)) =
+        request_test_device_with_recommended_features(true)
+    else {
+        eprintln!("skipping AR3.1 GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 128, 128);
+    viewport.set_gpu_rebuild_budget(None);
+    let mut scene = SceneState::new();
+    scene.active_mode = AppMode::LowPoly;
+    scene.environment.show_grid = false;
+    scene.environment.show_ground_shadow = false;
+    scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Solid;
+    scene.environment.background_color = [0.02, 0.02, 0.03];
+    scene.post_process.bloom_enabled = false;
+    scene.post_process.fog_enabled = false;
+    scene.post_process.ssao_enabled = false;
+
+    // 1. Unified Slab Sub-Allocation, Indirect Multi-Draw, Per-Arena Frustum Culling & Compaction
+    let add_grouped_cube = |sc: &mut SceneState, name: &str, pos: Vec3, pal_raw: u8| {
+        let gid = sc.allocate_node_id();
+        sc.nodes.insert(
+            gid,
+            SceneNode {
+                id: gid,
+                name: format!("Group_{name}"),
+                kind: NodeKind::Group,
+                visible: true,
+                parent: None,
+                transform: Transform::default(),
+            },
+        );
+        let nid = sc.allocate_node_id();
+        sc.nodes.insert(
+            nid,
+            SceneNode {
+                id: nid,
+                name: name.to_string(),
+                kind: NodeKind::LowPolyMesh,
+                visible: true,
+                parent: Some(gid),
+                transform: Transform {
+                    translation: pos,
+                    ..Transform::default()
+                },
+            },
+        );
+        sc.lowpoly_meshes.insert(
+            nid,
+            std::sync::Arc::new(make_smoke_cube_mesh(0.55, pal_raw)),
+        );
+        (gid, nid)
+    };
+
+    let (_g_near, _n_near) = add_grouped_cube(&mut scene, "Near", Vec3::new(-1.0, 0.0, 0.0), 3);
+    let (g_off, n_off) = add_grouped_cube(&mut scene, "OffFrustum", Vec3::new(140.0, 0.0, 0.0), 4);
+    let (_g_right, _n_right) = add_grouped_cube(&mut scene, "Right", Vec3::new(1.0, 0.0, 0.0), 5);
+    scene.mark_modified();
+
+    let mut cam = OrbitCamera::new();
+    cam.target = Vec3::new(0.0, 0.5, 0.0);
+    cam.distance = 5.5;
+    cam.yaw = 0.0;
+    cam.pitch = 0.25;
+    let cam_2d = PixelCamera2D::new();
+
+    let render_frame = |vp: &mut ViewportRenderer, sc: &SceneState| -> Vec<u8> {
+        vp.sync_scene(&device, &queue, sc, None, None);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("tessel-smoke-ar3-1"),
+        });
+        vp.render(&queue, &mut enc, sc, &cam, &cam_2d, 1.0, true);
+        queue.submit(Some(enc.finish()));
+        vp.capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+            .expect("AR3.1 readback must succeed")
+            .2
+    };
+
+    let before_compact_rgba = render_frame(&mut viewport, &scene);
+    assert!(
+        viewport.arena_count() >= 3,
+        "expected >= 3 sub-allocated group arenas, got {}",
+        viewport.arena_count()
+    );
+    assert!(
+        viewport.arena_frustum_culled_count() >= 1,
+        "off-frustum arena at x=140 must be culled by per-arena frustum culling"
+    );
+    if viewport.supports_multi_draw_indirect() {
+        assert!(
+            viewport.indirect_multi_draw_batch_count() >= 1 && viewport.indirect_draw_count() >= 2,
+            "multi_draw_indexed_indirect must submit visible arenas in batched indirect calls"
+        );
+    }
+
+    // Delete middle group arena and compact GPU slabs -> fragmentation returns to 0 and visual output stays identical.
+    scene.lowpoly_meshes.remove(&n_off);
+    scene.nodes.remove(&n_off);
+    scene.nodes.remove(&g_off);
+    scene.mark_modified();
+    let _ = render_frame(&mut viewport, &scene);
+    viewport.compact_arenas(&device, &queue);
+    assert!(
+        viewport.arena_compaction_count() >= 1,
+        "GPU-to-GPU slab compaction must increment compaction counter"
+    );
+    assert_eq!(viewport.arena_vertex_fragmentation(), 0.0);
+    assert_eq!(viewport.arena_index_fragmentation(), 0.0);
+    scene.dirty_viewport = true;
+    let after_compact_rgba = render_frame(&mut viewport, &scene);
+    assert_eq!(
+        before_compact_rgba, after_compact_rgba,
+        "compacting GPU slabs must preserve pixel-identical rendering for remaining arenas"
+    );
+
+    // 2. GPU Compute Skinning (Zero CPU Vertex Re-Upload across animated bone poses)
+    let rig_nid = scene.allocate_node_id();
+    scene.nodes.insert(
+        rig_nid,
+        SceneNode {
+            id: rig_nid,
+            name: "SkinnedChar".into(),
+            kind: NodeKind::LowPolyMesh,
+            visible: true,
+            parent: None,
+            transform: Transform::default(),
+        },
+    );
+    let mut char_mesh = make_smoke_cube_mesh(0.5, 2);
+    for vi in 0..char_mesh.vertices.len() {
+        char_mesh.skin_weights.insert(
+            vi,
+            tessel_core::VertexSkinWeights {
+                joints: [0, 0, 0, 0],
+                weights: [1.0, 0.0, 0.0, 0.0],
+            },
+        );
+    }
+    scene
+        .lowpoly_meshes
+        .insert(rig_nid, std::sync::Arc::new(char_mesh));
+
+    let mut rig = tessel_core::CharacterRig::biped_template();
+    let root_bone = rig.bones[0].id;
+    rig.bindings.push(tessel_core::SkinBinding {
+        bone_id: root_bone,
+        node_id: rig_nid,
+    });
+    scene.character_rig = Some(rig);
+    scene.mark_modified();
+
+    let pose0_rgba = render_frame(&mut viewport, &scene);
+    let rest_uploads_0 = viewport.gpu_skinning_rest_upload_count();
+    let lp_rebuilds_0 = viewport.lowpoly_node_rebuild_count();
+    let custom_uploads_0 = viewport.custom_mesh_upload_count();
+    let dispatches_0 = viewport.gpu_skinning_dispatch_count();
+    assert!(rest_uploads_0 >= 1, "rest-pose vertices must upload once");
+    assert!(
+        dispatches_0 >= 1,
+        "GPU compute skinning must dispatch on pose 0"
+    );
+
+    // Animate bone pose without modifying mesh geometry -> zero CPU triangulation / vertex re-upload!
+    if let Some(rig) = scene.character_rig.as_mut() {
+        rig.bones[0].pose_local.translation = Vec3::new(1.8, 0.9, 0.0);
+        rig.playback_time = 0.5;
+    }
+    scene.mark_modified();
+    let pose1_rgba = render_frame(&mut viewport, &scene);
+
+    assert!(
+        viewport.gpu_skinning_dispatch_count() > dispatches_0,
+        "GPU compute skinning must dispatch again on animated pose"
+    );
+    assert_eq!(
+        viewport.gpu_skinning_rest_upload_count(),
+        rest_uploads_0,
+        "animation frame must NOT re-upload rest-pose vertices"
+    );
+    assert_eq!(
+        viewport.lowpoly_node_rebuild_count(),
+        lp_rebuilds_0,
+        "animation frame must NOT re-triangulate low-poly mesh on CPU"
+    );
+    assert_eq!(
+        viewport.custom_mesh_upload_count(),
+        custom_uploads_0,
+        "animation frame must NOT upload new CPU vertex buffers"
+    );
+    assert_ne!(
+        pose0_rgba, pose1_rgba,
+        "GPU-skinned character must visibly deform to the new animated bone pose"
+    );
+
+    // 3. Optional 2-Cascade Directional Shadow Map (`Near 0..10m` + `Mid 0..45m`)
+    let floor_id = scene.allocate_node_id();
+    scene.nodes.insert(
+        floor_id,
+        SceneNode {
+            id: floor_id,
+            name: "CascadeFloor".into(),
+            kind: NodeKind::LowPolyMesh,
+            visible: true,
+            parent: None,
+            transform: Transform::default(),
+        },
+    );
+    let mut floor = LowPolyMesh::new();
+    floor.vertices = vec![
+        Vec3::new(-22.0, 0.0, 22.0),
+        Vec3::new(22.0, 0.0, 22.0),
+        Vec3::new(22.0, 0.0, -22.0),
+        Vec3::new(-22.0, 0.0, -22.0),
+    ];
+    floor.faces = vec![Face {
+        vertices: vec![0, 1, 2, 3],
+        material: PaletteIndex::new(1).unwrap(),
+        uvs: vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+    }];
+    scene
+        .lowpoly_meshes
+        .insert(floor_id, std::sync::Arc::new(floor));
+    scene.environment.shadow_cascade_enabled = true;
+    scene.environment.shadow_cascade_split_m = 10.0;
+    scene.mark_modified();
+    let _cascade_rgba = render_frame(&mut viewport, &scene);
+    assert!(
+        viewport.shadow_cascade_render_count() >= 1,
+        "enabling 2-cascade shadow split must execute Cascade 1 (Mid) shadow depth pass"
+    );
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on AR3.1 GPU smoke test: {validation_err:?}"
+    );
+}
+
+#[test]
+fn smoke_ar3_2_ssao_halfres_cutout_ambient_split_dissolve_shadow_burn_edge_tilted_planar_halfres_dof_and_cube_lut(
+) {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping AR3.2 GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 128, 128);
+    viewport.set_gpu_rebuild_budget(None);
+    let cam_2d = PixelCamera2D::new();
+
+    let render_128 = |vp: &mut ViewportRenderer, sc: &SceneState, cam: &OrbitCamera| -> Vec<u8> {
+        vp.sync_scene(&device, &queue, sc, None, None);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("tessel-smoke-ar3-2"),
+        });
+        vp.render(&queue, &mut enc, sc, cam, &cam_2d, 1.0, true);
+        queue.submit(Some(enc.finish()));
+        vp.capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+            .expect("AR3.2 readback must succeed")
+            .2
+    };
+
+    let region_avg_rgb = |rgba: &[u8], x0: usize, y0: usize, x1: usize, y1: usize| -> [f32; 3] {
+        let mut sum = [0.0f32; 3];
+        let mut n = 0.0f32;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = (y * 128 + x) * 4;
+                sum[0] += f32::from(rgba[i]);
+                sum[1] += f32::from(rgba[i + 1]);
+                sum[2] += f32::from(rgba[i + 2]);
+                n += 1.0;
+            }
+        }
+        [sum[0] / n, sum[1] / n, sum[2] / n]
+    };
+
+    // 1. Half-res SSAO bilateral upsample + Ambient/IBL-only split vs post-composite
+    let mut scene = SceneState::new();
+    scene.active_mode = AppMode::LowPoly;
+    scene.environment.show_grid = false;
+    scene.environment.show_ground_shadow = false;
+    scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Solid;
+    scene.environment.background_color = [0.05, 0.06, 0.08];
+    scene.environment.hemisphere_intensity = 1.2;
+    scene.environment.ibl_enabled = true;
+    scene.environment.ibl_intensity = 0.6;
+    scene.lighting.key_intensity = 1.8;
+    scene.lighting.ambient_intensity = 0.8;
+    scene.lighting.shadow_strength = 0.0;
+    scene.post_process.bloom_enabled = false;
+    scene.post_process.fog_enabled = false;
+    let white_pal = PaletteIndex::new(1).unwrap();
+    scene.palette.set(
+        white_pal,
+        tessel_core::PaletteEntry::matte("White", tessel_core::Rgba8::rgb(235, 235, 235)),
+    );
+
+    // Build concave corner (floor + back wall + left wall)
+    let corner_id = scene.allocate_node_id();
+    scene.nodes.insert(
+        corner_id,
+        SceneNode {
+            id: corner_id,
+            name: "Corner".into(),
+            kind: NodeKind::LowPolyMesh,
+            visible: true,
+            parent: None,
+            transform: Transform::default(),
+        },
+    );
+    let mut corner = LowPolyMesh::new();
+    corner.vertices = vec![
+        // Floor y=0
+        Vec3::new(-3.0, 0.0, 3.0),
+        Vec3::new(3.0, 0.0, 3.0),
+        Vec3::new(3.0, 0.0, -3.0),
+        Vec3::new(-3.0, 0.0, -3.0),
+        // Back wall z=-1.0
+        Vec3::new(-3.0, 0.0, -1.0),
+        Vec3::new(3.0, 0.0, -1.0),
+        Vec3::new(3.0, 4.0, -1.0),
+        Vec3::new(-3.0, 4.0, -1.0),
+    ];
+    corner.faces = vec![
+        Face {
+            vertices: vec![0, 1, 2, 3],
+            material: white_pal,
+            uvs: vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+        },
+        Face {
+            vertices: vec![4, 5, 6, 7],
+            material: white_pal,
+            uvs: vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+        },
+    ];
+    scene
+        .lowpoly_meshes
+        .insert(corner_id, std::sync::Arc::new(corner));
+    scene.mark_modified();
+
+    let mut cam = OrbitCamera::new();
+    cam.target = Vec3::new(0.0, 0.4, -0.8);
+    cam.distance = 3.2;
+    cam.yaw = 0.0;
+    cam.pitch = 0.45;
+
+    scene.post_process.ssao_enabled = false;
+    scene.mark_modified();
+    let no_ssao = render_128(&mut viewport, &scene, &cam);
+
+    scene.post_process.ssao_enabled = true;
+    scene.post_process.ssao_half_res = true;
+    scene.post_process.ssao_ambient_only = true;
+    scene.post_process.ssao_radius = 1.2;
+    scene.post_process.ssao_intensity = 2.5;
+    scene.mark_modified();
+    let half_amb_ssao = render_128(&mut viewport, &scene, &cam);
+    assert!(
+        viewport.ssao_half_res_render_count() >= 1,
+        "half-res SSAO bilateral upsample pass must execute"
+    );
+
+    scene.post_process.ssao_ambient_only = false;
+    scene.mark_modified();
+    let half_post_ssao = render_128(&mut viewport, &scene, &cam);
+
+    let luma = |rgb: [f32; 3]| rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722;
+    let l_none = luma(region_avg_rgb(&no_ssao, 48, 52, 80, 76));
+    let l_amb = luma(region_avg_rgb(&half_amb_ssao, 48, 52, 80, 76));
+    let l_post = luma(region_avg_rgb(&half_post_ssao, 48, 52, 80, 76));
+    assert!(
+        l_amb < l_none - 1.5,
+        "half-res ambient-only SSAO must visibly darken concave crease (amb={l_amb:.2} vs none={l_none:.2})"
+    );
+    assert!(
+        l_amb > l_post + 1.0,
+        "ambient/IBL-only SSAO must preserve more direct sun luminance than post-composite multiply (amb={l_amb:.2} vs post={l_post:.2})"
+    );
+
+    // 2. Alpha-Mask Cutout SSAO Prepass: fully transparent cutout quad must NOT cast solid box AO
+    let cutout_id = scene.allocate_node_id();
+    scene.nodes.insert(
+        cutout_id,
+        SceneNode {
+            id: cutout_id,
+            name: "TransparentCutoutCard".into(),
+            kind: NodeKind::LowPolyMesh,
+            visible: true,
+            parent: None,
+            transform: Transform::default(),
+        },
+    );
+    let mut card = LowPolyMesh::new();
+    card.vertices = vec![
+        Vec3::new(-1.5, 0.05, 0.1),
+        Vec3::new(1.5, 0.05, 0.1),
+        Vec3::new(1.5, 2.0, 0.1),
+        Vec3::new(-1.5, 2.0, 0.1),
+    ];
+    card.faces = vec![Face {
+        vertices: vec![0, 1, 2, 3],
+        material: white_pal,
+        uvs: vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+    }];
+    card.texture = Some(MeshTexture {
+        width: 2,
+        height: 2,
+        rgba: vec![0u8; 16], // alpha == 0 everywhere
+    });
+    card.material.alpha_mode = tessel_core::AlphaMode::Mask { cutoff: 0.5 };
+    card.material.double_sided = true;
+    scene
+        .lowpoly_meshes
+        .insert(cutout_id, std::sync::Arc::new(card));
+    scene.post_process.ssao_ambient_only = true;
+    scene.mark_modified();
+    let with_transparent_cutout = render_128(&mut viewport, &scene, &cam);
+    assert_eq!(
+        half_amb_ssao, with_transparent_cutout,
+        "transparent alpha-mask cutout pixels must be discarded in SSAO prepass (no rectangular box AO)"
+    );
+    scene.lowpoly_meshes.remove(&cutout_id);
+    scene.nodes.remove(&cutout_id);
+
+    // 3. Noise Dissolve Shadow Perforation + Emissive Burn-Edge VFX
+    let mut dis_scene = SceneState::new();
+    dis_scene.active_mode = AppMode::LowPoly;
+    dis_scene.environment.show_grid = false;
+    dis_scene.environment.show_ground_shadow = false;
+    dis_scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Solid;
+    dis_scene.environment.background_color = [0.02, 0.02, 0.03];
+    dis_scene.lighting.shadow_strength = 0.9;
+    dis_scene.lighting.key_intensity = 1.6;
+    dis_scene.lighting.ambient_intensity = 0.2;
+    dis_scene.light_azimuth = 0.0;
+    dis_scene.light_elevation = 1.45; // nearly overhead sun
+    dis_scene.post_process.bloom_enabled = false;
+    dis_scene.post_process.ssao_enabled = false;
+    dis_scene.palette.set(
+        white_pal,
+        tessel_core::PaletteEntry::matte("White", tessel_core::Rgba8::rgb(240, 240, 240)),
+    );
+    let dark_blocker_pal = PaletteIndex::new(2).unwrap();
+    dis_scene.palette.set(
+        dark_blocker_pal,
+        tessel_core::PaletteEntry::matte("DarkBlocker", tessel_core::Rgba8::rgb(32, 36, 44)),
+    );
+
+    let fl_id = dis_scene.allocate_node_id();
+    dis_scene.nodes.insert(
+        fl_id,
+        SceneNode {
+            id: fl_id,
+            name: "ShadowFloor".into(),
+            kind: NodeKind::LowPolyMesh,
+            visible: true,
+            parent: None,
+            transform: Transform::default(),
+        },
+    );
+    let mut fl = LowPolyMesh::new();
+    fl.vertices = vec![
+        Vec3::new(-4.0, 0.0, 4.0),
+        Vec3::new(4.0, 0.0, 4.0),
+        Vec3::new(4.0, 0.0, -4.0),
+        Vec3::new(-4.0, 0.0, -4.0),
+    ];
+    fl.faces = vec![Face {
+        vertices: vec![0, 1, 2, 3],
+        material: white_pal,
+        uvs: vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+    }];
+    dis_scene
+        .lowpoly_meshes
+        .insert(fl_id, std::sync::Arc::new(fl));
+
+    let blocker_id = dis_scene.allocate_node_id();
+    dis_scene.nodes.insert(
+        blocker_id,
+        SceneNode {
+            id: blocker_id,
+            name: "DissolveBlocker".into(),
+            kind: NodeKind::LowPolyMesh,
+            visible: true,
+            parent: None,
+            transform: Transform::default(),
+        },
+    );
+    let make_blocker = |thresh: f32, edge_intensity: f32| {
+        let mut m = LowPolyMesh::new();
+        m.vertices = vec![
+            Vec3::new(-2.0, 1.8, 2.0),
+            Vec3::new(2.0, 1.8, 2.0),
+            Vec3::new(2.0, 1.8, -2.0),
+            Vec3::new(-2.0, 1.8, -2.0),
+        ];
+        m.faces = vec![Face {
+            vertices: vec![0, 1, 2, 3],
+            material: dark_blocker_pal,
+            uvs: vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+        }];
+        m.material.double_sided = true;
+        m.material.cast_shadow = true;
+        m.material.dissolve_threshold = thresh;
+        m.material.dissolve_noise_scale = 5.0;
+        m.material.dissolve_edge_width = 0.16;
+        m.material.dissolve_edge_color = [1.0, 0.25, 0.0];
+        m.material.dissolve_edge_intensity = edge_intensity;
+        std::sync::Arc::new(m)
+    };
+    dis_scene
+        .lowpoly_meshes
+        .insert(blocker_id, make_blocker(0.0, 6.0));
+    dis_scene.mark_modified();
+
+    let mut floor_cam = OrbitCamera::new();
+    floor_cam.target = Vec3::new(0.0, 0.0, 0.0);
+    floor_cam.distance = 3.2;
+    floor_cam.yaw = 0.0;
+    floor_cam.pitch = 0.25;
+    let solid_shadow_rgba = render_128(&mut viewport, &dis_scene, &floor_cam);
+
+    dis_scene
+        .lowpoly_meshes
+        .insert(blocker_id, make_blocker(0.65, 6.0));
+    dis_scene.mark_modified();
+    let dissolved_shadow_rgba = render_128(&mut viewport, &dis_scene, &floor_cam);
+    let solid_floor_l = luma(region_avg_rgb(&solid_shadow_rgba, 36, 72, 92, 110));
+    let dissolved_floor_l = luma(region_avg_rgb(&dissolved_shadow_rgba, 36, 72, 92, 110));
+    assert!(
+        dissolved_floor_l > solid_floor_l + 4.0,
+        "noise dissolve in shadow_depth must perforate cast shadow and let light through (dissolved={dissolved_floor_l:.2} vs solid={solid_floor_l:.2})"
+    );
+
+    // Look directly down at the dark dissolving quad to verify orange HDR burn-edge emissive pixels
+    // vs baseline dissolve with `dissolve_edge_intensity = 0.0`.
+    let mut top_cam = OrbitCamera::new();
+    top_cam.target = Vec3::new(0.0, 1.8, 0.0);
+    top_cam.distance = 3.5;
+    top_cam.yaw = 0.0;
+    top_cam.pitch = 1.45;
+    let burn_edge_rgba = render_128(&mut viewport, &dis_scene, &top_cam);
+    let warm_burn_pixels = burn_edge_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > 170 && px[0] > px[2].saturating_add(70))
+        .count();
+    assert!(
+        warm_burn_pixels >= 20,
+        "emissive dissolve burn-edge must produce visible warm glowing fringe pixels (found {warm_burn_pixels})"
+    );
+    dis_scene
+        .lowpoly_meshes
+        .insert(blocker_id, make_blocker(0.65, 0.0));
+    dis_scene.mark_modified();
+    let no_burn_rgba = render_128(&mut viewport, &dis_scene, &top_cam);
+    let no_burn_warm_pixels = no_burn_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > 170 && px[0] > px[2].saturating_add(70))
+        .count();
+    assert_eq!(
+        no_burn_warm_pixels, 0,
+        "disabling dissolve_edge_intensity must eliminate warm burn-edge pixels"
+    );
+
+    // 4. Tilted Arbitrary-Plane Planar Reflection + Multi-Mip Roughness Blur
+    let mut refl_scene = SceneState::new();
+    refl_scene.active_mode = AppMode::LowPoly;
+    refl_scene.environment.show_grid = false;
+    refl_scene.environment.show_ground_shadow = false;
+    refl_scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Solid;
+    refl_scene.environment.background_color = [0.02, 0.02, 0.04];
+    refl_scene.environment.ibl_enabled = false;
+    refl_scene.lighting.shadow_strength = 0.0;
+    refl_scene.post_process.bloom_enabled = false;
+    refl_scene.post_process.ssao_enabled = false;
+    let dark_pal = PaletteIndex::new(1).unwrap();
+    let red_pal = PaletteIndex::new(2).unwrap();
+    refl_scene.palette.set(
+        dark_pal,
+        tessel_core::PaletteEntry::matte("Dark", tessel_core::Rgba8::rgb(35, 38, 44)),
+    );
+    refl_scene.palette.set(
+        red_pal,
+        tessel_core::PaletteEntry::matte("Red", tessel_core::Rgba8::rgb(255, 25, 20)),
+    );
+
+    // Tilted 45-deg mirror ramp: normal = normalize(0, 1, 1), passing through origin (offset = 0)
+    let tilt_n = Vec3::new(0.0, 1.0, 1.0).normalize();
+    let ramp_id = refl_scene.allocate_node_id();
+    refl_scene.nodes.insert(
+        ramp_id,
+        SceneNode {
+            id: ramp_id,
+            name: "TiltedMirror".into(),
+            kind: NodeKind::LowPolyMesh,
+            visible: true,
+            parent: None,
+            transform: Transform::default(),
+        },
+    );
+    let mut ramp = LowPolyMesh::new();
+    ramp.vertices = vec![
+        Vec3::new(-3.0, -2.0, 2.0),
+        Vec3::new(3.0, -2.0, 2.0),
+        Vec3::new(3.0, 2.0, -2.0),
+        Vec3::new(-3.0, 2.0, -2.0),
+    ];
+    ramp.faces = vec![Face {
+        vertices: vec![0, 1, 2, 3],
+        material: dark_pal,
+        uvs: vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+    }];
+    ramp.material.roughness = 0.12;
+    ramp.material.metallic = 0.85;
+    refl_scene
+        .lowpoly_meshes
+        .insert(ramp_id, std::sync::Arc::new(ramp));
+
+    // Bright red cube positioned directly above the 45-deg tilted mirror (+normal side, out of
+    // direct camera sight when viewing horizontally along -Z so only its reflection lands at center).
+    let red_id = refl_scene.allocate_node_id();
+    refl_scene.nodes.insert(
+        red_id,
+        SceneNode {
+            id: red_id,
+            name: "ReflectedRedCube".into(),
+            kind: NodeKind::LowPolyMesh,
+            visible: true,
+            parent: None,
+            transform: Transform {
+                translation: Vec3::new(0.0, 2.2, 0.0),
+                ..Transform::default()
+            },
+        },
+    );
+    let mut red_cube = make_smoke_cube_mesh(0.65, 2);
+    red_cube.material.unlit = true;
+    refl_scene
+        .lowpoly_meshes
+        .insert(red_id, std::sync::Arc::new(red_cube));
+    refl_scene.mark_modified();
+
+    let mut mirror_cam = OrbitCamera::new();
+    mirror_cam.target = Vec3::new(0.0, 0.0, 0.0);
+    mirror_cam.distance = 5.0;
+    mirror_cam.yaw = 0.0;
+    mirror_cam.pitch = 0.05;
+
+    refl_scene.environment.planar_reflection_enabled = false;
+    refl_scene.mark_modified();
+    let mirror_off = render_128(&mut viewport, &refl_scene, &mirror_cam);
+
+    refl_scene.environment.planar_reflection_enabled = true;
+    refl_scene.environment.planar_reflection_normal = tilt_n.to_array();
+    refl_scene.environment.planar_reflection_height = 0.0;
+    refl_scene.environment.planar_reflection_intensity = 1.6;
+    refl_scene.environment.planar_reflection_roughness_cutoff = 0.65;
+    refl_scene.environment.planar_reflection_blur = 1.0;
+    refl_scene.mark_modified();
+    let mirror_on = render_128(&mut viewport, &refl_scene, &mirror_cam);
+    assert!(
+        viewport.planar_reflection_render_count() >= 1,
+        "tilted planar reflection pass must execute"
+    );
+    assert!(
+        viewport.planar_reflection_mip_blur_count() >= 1,
+        "multi-mip roughness blur downsample chain must execute"
+    );
+    let mirror_center_off = region_avg_rgb(&mirror_off, 52, 52, 76, 76);
+    let mirror_center_on = region_avg_rgb(&mirror_on, 52, 52, 76, 76);
+    assert!(
+        mirror_center_on[0] > mirror_center_off[0] + 25.0,
+        "tilted 45-deg arbitrary-plane planar reflection must visibly reflect the overhead red cube onto the center of the angled mirror (off={mirror_center_off:?}, on={mirror_center_on:?})"
+    );
+
+    // 5. Half-Res DoF with Depth-Aware Bilateral Upsample
+    let mut dof_cam = OrbitCamera::new();
+    dof_cam.target = Vec3::new(0.0, 2.85, 0.0);
+    dof_cam.distance = 4.2;
+    dof_cam.yaw = 0.0;
+    dof_cam.pitch = 0.1;
+    refl_scene.environment.planar_reflection_enabled = false;
+    refl_scene.post_process.dof_enabled = false;
+    refl_scene.mark_modified();
+    let dof_off = render_128(&mut viewport, &refl_scene, &dof_cam);
+
+    refl_scene.post_process.dof_enabled = true;
+    refl_scene.post_process.dof_half_res = true;
+    refl_scene.post_process.dof_focus_distance = 1.2;
+    refl_scene.post_process.dof_aperture = 0.95;
+    refl_scene.mark_modified();
+    let dof_half_on = render_128(&mut viewport, &refl_scene, &dof_cam);
+    assert!(
+        viewport.dof_half_res_render_count() >= 1,
+        "half-resolution DoF gather pass must execute"
+    );
+    assert_ne!(
+        dof_off, dof_half_on,
+        "half-res DoF bilateral upsample must visibly blur out-of-focus regions"
+    );
+
+    // 6. 3D `.cube` Color Grading LUT (RB channel swap turns bright red cube distinctly blue)
+    let rb_swap_cube = "\
+TITLE \"RB Swap\"
+LUT_3D_SIZE 2
+DOMAIN_MIN 0.0 0.0 0.0
+DOMAIN_MAX 1.0 1.0 1.0
+0.0 0.0 0.0
+0.0 0.0 1.0
+0.0 1.0 0.0
+0.0 1.0 1.0
+1.0 0.0 0.0
+1.0 0.0 1.0
+1.0 1.0 0.0
+1.0 1.0 1.0
+";
+    let lut = tessel_core::ColorGradingLut3D::parse_cube(rb_swap_cube).unwrap();
+    refl_scene.post_process.dof_enabled = false;
+    refl_scene.post_process.lut_intensity = 1.0;
+    refl_scene.color_grading_lut = Some(std::sync::Arc::new(lut));
+    refl_scene.mark_modified();
+
+    let mut cube_cam = OrbitCamera::new();
+    cube_cam.target = Vec3::new(0.0, 2.85, 0.0);
+    cube_cam.distance = 2.4;
+    cube_cam.yaw = 0.0;
+    cube_cam.pitch = 0.1;
+    let lut_rgba = render_128(&mut viewport, &refl_scene, &cube_cam);
+    assert!(
+        viewport.lut_3d_upload_count() >= 1,
+        "3D .cube LUT texture must upload to GPU"
+    );
+    let center_lut = region_avg_rgb(&lut_rgba, 52, 52, 76, 76);
+    assert!(
+        center_lut[2] > center_lut[0] + 40.0,
+        "RB-swap 3D .cube LUT must turn pure red cube distinctly blue (got RGB={center_lut:?})"
+    );
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on AR3.2 GPU smoke test: {validation_err:?}"
     );
 }

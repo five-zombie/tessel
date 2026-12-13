@@ -90,6 +90,11 @@ pub(crate) fn hash_mesh_material_state(m: &MeshMaterial) -> u64 {
     h = fnv1a_f32(h, m.fresnel_fade_power);
     h = fnv1a_f32(h, m.dissolve_noise_scale);
     h = fnv1a_f32(h, m.dissolve_threshold);
+    h = fnv1a_f32(h, m.dissolve_edge_width);
+    for c in m.dissolve_edge_color {
+        h = fnv1a_f32(h, c);
+    }
+    h = fnv1a_f32(h, m.dissolve_edge_intensity);
     h = fnv1a_byte(h, u8::from(m.triplanar_mapping));
     h = fnv1a_f32(h, m.triplanar_scale);
     h = fnv1a_f32(h, m.triplanar_sharpness);
@@ -120,6 +125,11 @@ pub(crate) fn hash_node_override_full(ov: &NodeMaterialOverride) -> u64 {
         ov.fresnel_fade_power,
         ov.dissolve_noise_scale,
         ov.dissolve_threshold,
+        ov.dissolve_edge_width,
+        ov.dissolve_edge_color[0],
+        ov.dissolve_edge_color[1],
+        ov.dissolve_edge_color[2],
+        ov.dissolve_edge_intensity,
     ] {
         h = fnv1a_f32(h, v);
     }

@@ -82,3 +82,20 @@ fn eval_fresnel_soft_alpha(base_alpha: f32, ndv: f32, fresnel_fade_power: f32) -
     let falloff = pow(facing, clamp(fresnel_fade_power, 0.0, 8.0));
     return clamp(base_alpha * falloff, 0.0, 1.0);
 }
+
+/// Evaluates HDR emissive dissolve burn-edge VFX radiance along the surviving rim just above
+/// `dissolve_threshold` (`AR3.2`).
+fn eval_dissolve_burn_edge(
+    noise_val: f32,
+    threshold: f32,
+    edge_width: f32,
+    edge_hdr_rgb: vec3<f32>,
+) -> vec3<f32> {
+    let w = clamp(edge_width, 0.0, 0.5);
+    if (threshold <= 1e-4 || w <= 1e-4) {
+        return vec3<f32>(0.0);
+    }
+    let dist = max(noise_val - threshold, 0.0);
+    let rim = 1.0 - smoothstep(0.0, w, dist);
+    return max(edge_hdr_rgb, vec3<f32>(0.0)) * (rim * rim);
+}

@@ -14,6 +14,14 @@ fn default_dissolve_noise_scale() -> f32 {
     6.0
 }
 
+fn default_dissolve_edge_color() -> [f32; 3] {
+    [1.0, 0.45, 0.08]
+}
+
+fn default_dissolve_edge_intensity() -> f32 {
+    3.0
+}
+
 /// Sub-Unit: Single palette color with lightweight PBR, optical, wrap/SSS & Fresnel dissolve hints.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PaletteEntry {
@@ -43,6 +51,15 @@ pub struct PaletteEntry {
     /// Procedural noise dissolve clip threshold (`0.0..=1.0`, default `0.0` = disabled, `C2b`).
     #[serde(default)]
     pub dissolve_threshold: f32,
+    /// Emissive dissolve burn-edge band width above `dissolve_threshold` (`0.0..=0.5`, default `0.0`, `AR3.2`).
+    #[serde(default)]
+    pub dissolve_edge_width: f32,
+    /// Emissive dissolve burn-edge sRGB color (`0.0..=1.0`, default `[1.0, 0.45, 0.08]`, `AR3.2`).
+    #[serde(default = "default_dissolve_edge_color")]
+    pub dissolve_edge_color: [f32; 3],
+    /// Emissive dissolve burn-edge HDR intensity multiplier (`0.0..=20.0`, default `3.0`, `AR3.2`).
+    #[serde(default = "default_dissolve_edge_intensity")]
+    pub dissolve_edge_intensity: f32,
 }
 
 impl PaletteEntry {
@@ -60,13 +77,17 @@ impl PaletteEntry {
             fresnel_fade_power: 0.0,
             dissolve_noise_scale: default_dissolve_noise_scale(),
             dissolve_threshold: 0.0,
+            dissolve_edge_width: 0.0,
+            dissolve_edge_color: default_dissolve_edge_color(),
+            dissolve_edge_intensity: default_dissolve_edge_intensity(),
         }
     }
 
-    /// Returns `true` when wrap/SSS, Fresnel soft-edge fade, or procedural noise dissolve is active (`C2b`).
+    /// Returns `true` when wrap/SSS, Fresnel soft-edge fade, or procedural noise dissolve is active (`C2b`, `AR3.2`).
     pub fn has_c2b_shading(&self) -> bool {
         self.wrap_sss_strength > 1e-4
             || self.fresnel_fade_power > 1e-4
             || self.dissolve_threshold > 1e-4
+            || self.dissolve_edge_width > 1e-4
     }
 }

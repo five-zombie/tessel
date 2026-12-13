@@ -283,6 +283,7 @@ pub fn spawn_walkthrough_character(
 
     let (feet_y, grounded, ground_normal) = match landed {
         Some((hit_y, normal)) => (hit_y, true, normal),
+        None if scene.environment.show_grid => (0.0, true, Vec3::Y),
         None => {
             let fallback_y = if start_y.is_finite() {
                 start_y.max(0.0)
@@ -574,6 +575,21 @@ fn step_single_substep(
                 return;
             }
         }
+    }
+
+    // 5. Virtual grid floor safety net at y = 0.0 when `environment.show_grid` is enabled
+    // and no real collider caught the character above or at ground level.
+    if scene.environment.show_grid
+        && !jumped_this_step
+        && state.velocity.y <= 0.0
+        && prev_feet.y >= -0.05
+        && state.feet_position.y <= 0.05
+    {
+        state.feet_position.y = 0.0;
+        state.velocity.y = 0.0;
+        state.grounded = true;
+        state.ground_normal = Vec3::Y;
+        return;
     }
 
     state.grounded = false;
@@ -2008,5 +2024,81 @@ mod tests {
             "character penetrated voxel wall: z={}",
             ch.feet_position.z
         );
+    }
+
+    #[test]
+    fn virtual_grid_floor_grounds_walkthrough_character_on_empty_scene_when_grid_enabled() {
+        let mut scene = SceneState::new();
+        scene.environment.show_grid = true;
+        let bvh = TwoLevelBvh::build(&scene);
+
+        let mut ch = spawn_walkthrough_character(
+            &scene,
+            &bvh,
+            [1.5, -2.0],
+            1.5,
+            0.0,
+            WalkthroughCharacterConfig::default(),
+        );
+        assert!(ch.grounded);
+        assert!(ch.feet_position.y.abs() < 1e-4);
+
+        // Jump and fall back onto virtual grid floor at y = 0.0
+        step_walkthrough_character(
+            &mut ch,
+            &scene,
+            &bvh,
+            WalkthroughInput {
+                move_forward: 1.0,
+                move_right: 0.0,
+                sprint: false,
+                jump_pressed: true,
+                yaw: 0.0,
+            },
+            1.0 / 60.0,
+        );
+        assert!(!ch.grounded);
+        assert!(ch.feet_position.y > 0.0);
+
+        for _ in 0..120 {
+            step_walkthrough_character(
+                &mut ch,
+                &scene,
+                &bvh,
+                WalkthroughInput {
+                    move_forward: 0.5,
+                    move_right: 0.0,
+                    sprint: false,
+                    jump_pressed: false,
+                    yaw: 0.0,
+                },
+                1.0 / 60.0,
+            );
+        }
+        assert!(ch.grounded, "character should land on virtual grid y = 0.0");
+        assert!(ch.feet_position.y.abs() < 1e-4);
+
+        // Disabling grid removes the virtual floor safety net.
+        scene.environment.show_grid = false;
+        let mut void_ch = spawn_walkthrough_character(
+            &scene,
+            &bvh,
+            [0.0, 0.0],
+            1.0,
+            0.0,
+            WalkthroughCharacterConfig::default(),
+        );
+        assert!(!void_ch.grounded);
+        for _ in 0..60 {
+            step_walkthrough_character(
+                &mut void_ch,
+                &scene,
+                &bvh,
+                WalkthroughInput::default(),
+                1.0 / 60.0,
+            );
+        }
+        assert!(!void_ch.grounded);
+        assert!(void_ch.feet_position.y < -0.5);
     }
 }

@@ -1,17 +1,18 @@
 use std::cell::Cell;
 
 use bytemuck::{Pod, Zeroable};
-use tessel_core::{CullingFrameResult, PostProcessSettings};
+use tessel_core::{CullingFrameResult, FrustumPlanes, PostProcessSettings};
 use wgpu::util::DeviceExt;
 
 use crate::camera::OrbitCamera;
 use crate::mesh_pass::MeshPass;
 use crate::shaders;
-use crate::vertex::{finite_or, InstanceRaw, StructuralVertex};
+use crate::vertex::{finite_or, InstanceRaw, StructuralVertex, StudioVertex3D};
 use crate::viewport::DEPTH_FORMAT;
 
 const SSAO_WGSL: &str = include_str!("../../../assets/shaders/ssao.wgsl");
 const SSAO_BLUR_WGSL: &str = include_str!("../../../assets/shaders/ssao_blur.wgsl");
+const SSAO_UPSAMPLE_WGSL: &str = include_str!("../../../assets/shaders/ssao_upsample.wgsl");
 
 const SSAO_NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const SSAO_AO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
@@ -94,6 +95,7 @@ fn build_ssao_noise_texels() -> [[f32; 4]; (SSAO_NOISE_DIM * SSAO_NOISE_DIM) as 
 }
 
 struct SsaoTargets {
+    half_size: (u32, u32),
     _normal_tex: wgpu::Texture,
     normal_view: wgpu::TextureView,
     _depth_tex: wgpu::Texture,
@@ -104,14 +106,27 @@ struct SsaoTargets {
     blur_h_view: wgpu::TextureView,
     _blur_v_tex: wgpu::Texture,
     blur_v_view: wgpu::TextureView,
+    _half_raw_ao_tex: wgpu::Texture,
+    half_raw_ao_view: wgpu::TextureView,
+    _half_blur_h_tex: wgpu::Texture,
+    half_blur_h_view: wgpu::TextureView,
+    _half_blur_v_tex: wgpu::Texture,
+    half_blur_v_view: wgpu::TextureView,
 }
 
 fn create_ssao_targets(device: &wgpu::Device, width: u32, height: u32) -> SsaoTargets {
     let w = width.max(1);
     let h = height.max(1);
+    let hw = (w / 2).max(1);
+    let hh = (h / 2).max(1);
     let extent = wgpu::Extent3d {
         width: w,
         height: h,
+        depth_or_array_layers: 1,
+    };
+    let half_extent = wgpu::Extent3d {
+        width: hw,
+        height: hh,
         depth_or_array_layers: 1,
     };
 
@@ -139,10 +154,10 @@ fn create_ssao_targets(device: &wgpu::Device, width: u32, height: u32) -> SsaoTa
     });
     let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-    let make_ao_tex = |label: &str| {
+    let make_ao_tex = |label: &str, size: wgpu::Extent3d| {
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
-            size: extent,
+            size,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -154,11 +169,15 @@ fn create_ssao_targets(device: &wgpu::Device, width: u32, height: u32) -> SsaoTa
         (tex, view)
     };
 
-    let (raw_ao_tex, raw_ao_view) = make_ao_tex("tessel-ssao-raw-ao");
-    let (blur_h_tex, blur_h_view) = make_ao_tex("tessel-ssao-blur-h");
-    let (blur_v_tex, blur_v_view) = make_ao_tex("tessel-ssao-blur-v");
+    let (raw_ao_tex, raw_ao_view) = make_ao_tex("tessel-ssao-raw-ao", extent);
+    let (blur_h_tex, blur_h_view) = make_ao_tex("tessel-ssao-blur-h", extent);
+    let (blur_v_tex, blur_v_view) = make_ao_tex("tessel-ssao-blur-v", extent);
+    let (half_raw_ao_tex, half_raw_ao_view) = make_ao_tex("tessel-ssao-half-raw-ao", half_extent);
+    let (half_blur_h_tex, half_blur_h_view) = make_ao_tex("tessel-ssao-half-blur-h", half_extent);
+    let (half_blur_v_tex, half_blur_v_view) = make_ao_tex("tessel-ssao-half-blur-v", half_extent);
 
     SsaoTargets {
+        half_size: (hw, hh),
         _normal_tex: normal_tex,
         normal_view,
         _depth_tex: depth_tex,
@@ -169,6 +188,12 @@ fn create_ssao_targets(device: &wgpu::Device, width: u32, height: u32) -> SsaoTa
         blur_h_view,
         _blur_v_tex: blur_v_tex,
         blur_v_view,
+        _half_raw_ao_tex: half_raw_ao_tex,
+        half_raw_ao_view,
+        _half_blur_h_tex: half_blur_h_tex,
+        half_blur_h_view,
+        _half_blur_v_tex: half_blur_v_tex,
+        half_blur_v_view,
     }
 }
 
@@ -232,17 +257,82 @@ fn create_gbuffer_pipelines(
     )
 }
 
-/// Real-Time Screen-Space Ambient Occlusion (`C1c`):
-/// 1. Single-sample Depth + View-Space Normal prepass (`ssao_gbuffer.wgsl`)
-/// 2. 32-sample hemisphere kernel + 4×4 rotation noise pass (`ssao.wgsl`)
+fn create_gbuffer_cutout_pipelines(
+    device: &wgpu::Device,
+    cutout_shader: &wgpu::ShaderModule,
+    gbuffer_bgl: &wgpu::BindGroupLayout,
+    model_bgl: &wgpu::BindGroupLayout,
+    mesh_bgl: &wgpu::BindGroupLayout,
+) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("tessel-ssao-gbuffer-cutout-pipeline-layout"),
+        bind_group_layouts: &[gbuffer_bgl, model_bgl, mesh_bgl],
+        push_constant_ranges: &[],
+    });
+
+    let build = |label: &str, cull_mode: Option<wgpu::Face>| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: cutout_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[
+                    StudioVertex3D::vertex_layout(),
+                    InstanceRaw::vertex_layout(),
+                ],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: cutout_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: SSAO_NORMAL_FORMAT,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        })
+    };
+
+    (
+        build("tessel-ssao-gbuffer-cutout-culled", Some(wgpu::Face::Back)),
+        build("tessel-ssao-gbuffer-cutout-double-sided", None),
+    )
+}
+
+/// Real-Time Screen-Space Ambient Occlusion (`C1c`, `AR3.2`):
+/// 1. Single-sample Depth + View-Space Normal prepass (`ssao_gbuffer.wgsl` + `ssao_gbuffer_cutout.wgsl`)
+/// 2. Full- or half-resolution 32-sample hemisphere kernel + 4×4 rotation noise pass (`ssao.wgsl`)
 /// 3. Separable horizontal & vertical edge-preserving bilateral blur (`ssao_blur.wgsl`)
+/// 4. Joint depth/normal bilateral upsample when `ssao_half_res` is enabled (`ssao_upsample.wgsl`)
 pub struct SsaoPass {
     size: (u32, u32),
     kernel: [[f32; 4]; SSAO_KERNEL_LEN],
     gbuffer_shader: wgpu::ShaderModule,
+    gbuffer_cutout_shader: wgpu::ShaderModule,
     gbuffer_bgl: wgpu::BindGroupLayout,
     gbuffer_pipeline: wgpu::RenderPipeline,
     gbuffer_pipeline_double_sided: wgpu::RenderPipeline,
+    gbuffer_cutout_pipeline: wgpu::RenderPipeline,
+    gbuffer_cutout_pipeline_double_sided: wgpu::RenderPipeline,
     gbuffer_uniform_buffer: wgpu::Buffer,
     gbuffer_bg: wgpu::BindGroup,
     ssao_bgl: wgpu::BindGroupLayout,
@@ -250,8 +340,10 @@ pub struct SsaoPass {
     ssao_uniform_buffer: wgpu::Buffer,
     blur_bgl: wgpu::BindGroupLayout,
     blur_pipeline: wgpu::RenderPipeline,
+    upsample_pipeline: wgpu::RenderPipeline,
     blur_h_uniform_buffer: wgpu::Buffer,
     blur_v_uniform_buffer: wgpu::Buffer,
+    upsample_uniform_buffer: wgpu::Buffer,
     _noise_tex: wgpu::Texture,
     noise_view: wgpu::TextureView,
     noise_sampler: wgpu::Sampler,
@@ -259,11 +351,20 @@ pub struct SsaoPass {
     ssao_bg: wgpu::BindGroup,
     blur_h_bg: wgpu::BindGroup,
     blur_v_bg: wgpu::BindGroup,
+    half_blur_h_bg: wgpu::BindGroup,
+    half_blur_v_bg: wgpu::BindGroup,
+    upsample_bg: wgpu::BindGroup,
     render_count: Cell<u64>,
+    half_res_render_count: Cell<u64>,
 }
 
 impl SsaoPass {
-    pub fn new(device: &wgpu::Device, size: (u32, u32), model_bgl: &wgpu::BindGroupLayout) -> Self {
+    pub fn new(
+        device: &wgpu::Device,
+        size: (u32, u32),
+        model_bgl: &wgpu::BindGroupLayout,
+        mesh_bgl: &wgpu::BindGroupLayout,
+    ) -> Self {
         let safe_size = (size.0.max(1), size.1.max(1));
         let kernel = build_ssao_kernel();
 
@@ -272,6 +373,11 @@ impl SsaoPass {
             label: Some("tessel-ssao-gbuffer-shader"),
             source: wgpu::ShaderSource::Wgsl(gbuffer_src.into()),
         });
+        let gbuffer_cutout_src = shaders::ssao_gbuffer_cutout_wgsl();
+        let gbuffer_cutout_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("tessel-ssao-gbuffer-cutout-shader"),
+            source: wgpu::ShaderSource::Wgsl(gbuffer_cutout_src.into()),
+        });
         let ssao_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("tessel-ssao-kernel-shader"),
             source: wgpu::ShaderSource::Wgsl(SSAO_WGSL.into()),
@@ -279,6 +385,10 @@ impl SsaoPass {
         let blur_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("tessel-ssao-blur-shader"),
             source: wgpu::ShaderSource::Wgsl(SSAO_BLUR_WGSL.into()),
+        });
+        let upsample_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("tessel-ssao-upsample-shader"),
+            source: wgpu::ShaderSource::Wgsl(SSAO_UPSAMPLE_WGSL.into()),
         });
 
         let gbuffer_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -297,6 +407,14 @@ impl SsaoPass {
 
         let (gbuffer_pipeline, gbuffer_pipeline_double_sided) =
             create_gbuffer_pipelines(device, &gbuffer_shader, &gbuffer_bgl, model_bgl);
+        let (gbuffer_cutout_pipeline, gbuffer_cutout_pipeline_double_sided) =
+            create_gbuffer_cutout_pipelines(
+                device,
+                &gbuffer_cutout_shader,
+                &gbuffer_bgl,
+                model_bgl,
+                mesh_bgl,
+            );
 
         let gbuffer_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tessel-ssao-gbuffer-uniform"),
@@ -474,6 +592,31 @@ impl SsaoPass {
             multiview: None,
             cache: None,
         });
+        let upsample_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("tessel-ssao-upsample-pipeline"),
+            layout: Some(&blur_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &upsample_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &upsample_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: SSAO_AO_FORMAT,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
 
         let init_ssao_uniform = SsaoUniform {
             proj: glam::Mat4::IDENTITY.to_cols_array_2d(),
@@ -513,6 +656,12 @@ impl SsaoPass {
             contents: bytemuck::bytes_of(&init_blur_uniform),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let upsample_uniform_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("tessel-ssao-upsample-uniform"),
+                contents: bytemuck::bytes_of(&init_blur_uniform),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
 
         let noise_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("tessel-ssao-noise-4x4"),
@@ -541,13 +690,14 @@ impl SsaoPass {
         });
 
         let targets = create_ssao_targets(device, safe_size.0, safe_size.1);
-        let (ssao_bg, blur_h_bg, blur_v_bg) = build_ssao_bind_groups(
+        let bgs = build_ssao_bind_groups(
             device,
             &ssao_bgl,
             &blur_bgl,
             &ssao_uniform_buffer,
             &blur_h_uniform_buffer,
             &blur_v_uniform_buffer,
+            &upsample_uniform_buffer,
             &targets,
             &noise_view,
             &noise_sampler,
@@ -557,9 +707,12 @@ impl SsaoPass {
             size: safe_size,
             kernel,
             gbuffer_shader,
+            gbuffer_cutout_shader,
             gbuffer_bgl,
             gbuffer_pipeline,
             gbuffer_pipeline_double_sided,
+            gbuffer_cutout_pipeline,
+            gbuffer_cutout_pipeline_double_sided,
             gbuffer_uniform_buffer,
             gbuffer_bg,
             ssao_bgl,
@@ -567,16 +720,22 @@ impl SsaoPass {
             ssao_uniform_buffer,
             blur_bgl,
             blur_pipeline,
+            upsample_pipeline,
             blur_h_uniform_buffer,
             blur_v_uniform_buffer,
+            upsample_uniform_buffer,
             _noise_tex: noise_tex,
             noise_view,
             noise_sampler,
             targets,
-            ssao_bg,
-            blur_h_bg,
-            blur_v_bg,
+            ssao_bg: bgs.ssao_bg,
+            blur_h_bg: bgs.blur_h_bg,
+            blur_v_bg: bgs.blur_v_bg,
+            half_blur_h_bg: bgs.half_blur_h_bg,
+            half_blur_v_bg: bgs.half_blur_v_bg,
+            upsample_bg: bgs.upsample_bg,
             render_count: Cell::new(0),
+            half_res_render_count: Cell::new(0),
         }
     }
 
@@ -627,12 +786,31 @@ impl SsaoPass {
         self.render_count.get()
     }
 
+    /// Number of times half-resolution SSAO + depth/normal bilateral upsample executed (`AR3.2`).
+    pub fn half_res_render_count(&self) -> u64 {
+        self.half_res_render_count.get()
+    }
+
     /// Rebuilds the depth+normal prepass pipelines when `MeshPass` recreates its `GpuTransformPool`.
-    pub fn rebind_model_bgl(&mut self, device: &wgpu::Device, model_bgl: &wgpu::BindGroupLayout) {
+    pub fn rebind_model_bgl(
+        &mut self,
+        device: &wgpu::Device,
+        model_bgl: &wgpu::BindGroupLayout,
+        mesh_bgl: &wgpu::BindGroupLayout,
+    ) {
         let (culled, ds) =
             create_gbuffer_pipelines(device, &self.gbuffer_shader, &self.gbuffer_bgl, model_bgl);
         self.gbuffer_pipeline = culled;
         self.gbuffer_pipeline_double_sided = ds;
+        let (cut_culled, cut_ds) = create_gbuffer_cutout_pipelines(
+            device,
+            &self.gbuffer_cutout_shader,
+            &self.gbuffer_bgl,
+            model_bgl,
+            mesh_bgl,
+        );
+        self.gbuffer_cutout_pipeline = cut_culled;
+        self.gbuffer_cutout_pipeline_double_sided = cut_ds;
     }
 
     /// Reallocates SSAO normal/depth/AO targets and rebinds pass bind groups on viewport resize.
@@ -640,20 +818,24 @@ impl SsaoPass {
         let safe_size = (size.0.max(1), size.1.max(1));
         self.size = safe_size;
         self.targets = create_ssao_targets(device, safe_size.0, safe_size.1);
-        let (ssao_bg, blur_h_bg, blur_v_bg) = build_ssao_bind_groups(
+        let bgs = build_ssao_bind_groups(
             device,
             &self.ssao_bgl,
             &self.blur_bgl,
             &self.ssao_uniform_buffer,
             &self.blur_h_uniform_buffer,
             &self.blur_v_uniform_buffer,
+            &self.upsample_uniform_buffer,
             &self.targets,
             &self.noise_view,
             &self.noise_sampler,
         );
-        self.ssao_bg = ssao_bg;
-        self.blur_h_bg = blur_h_bg;
-        self.blur_v_bg = blur_v_bg;
+        self.ssao_bg = bgs.ssao_bg;
+        self.blur_h_bg = bgs.blur_h_bg;
+        self.blur_v_bg = bgs.blur_v_bg;
+        self.half_blur_h_bg = bgs.half_blur_h_bg;
+        self.half_blur_v_bg = bgs.half_blur_v_bg;
+        self.upsample_bg = bgs.upsample_bg;
     }
 
     /// Runs only Stage 1 (single-sample Depth + View-Space Normal prepass) so Depth of Field (`C2c`)
@@ -700,16 +882,22 @@ impl SsaoPass {
             occlusion_query_set: None,
             timestamp_writes: None,
         });
+        let frustum = FrustumPlanes::from_view_proj(view_proj);
         mesh_pass.draw_opaque_structural_prepass(
+            queue,
             &mut pass,
             &self.gbuffer_pipeline,
             &self.gbuffer_pipeline_double_sided,
+            &self.gbuffer_cutout_pipeline,
+            &self.gbuffer_cutout_pipeline_double_sided,
             &self.gbuffer_bg,
             culling,
+            Some(&frustum),
         );
     }
 
-    /// Executes the 3-stage SSAO pipeline (Depth+Normal Prepass -> 32-tap Kernel -> Separable Bilateral Blur).
+    /// Executes the SSAO pipeline (Depth+Normal Prepass -> Full/Half-Res 32-tap Kernel -> Separable
+    /// Bilateral Blur -> optional Joint Depth/Normal Bilateral Upsample, `C1c`, `AR3.2`).
     #[allow(clippy::too_many_arguments)]
     pub fn execute(
         &self,
@@ -728,11 +916,26 @@ impl SsaoPass {
         let (view, proj) = camera_3d.view_and_projection(aspect);
         let view_proj = proj * view;
         let inv_proj = proj.inverse();
+        let frustum = FrustumPlanes::from_view_proj(view_proj);
 
         let radius = finite_or(settings.ssao_radius, 0.5).clamp(0.05, 5.0);
         let intensity = finite_or(settings.ssao_intensity, 1.0).clamp(0.0, 4.0);
         let bias = finite_or(settings.ssao_bias, 0.025).clamp(0.0, 0.5);
-        let viewport = [
+        let half_res = settings.ssao_half_res;
+        let (ao_w, ao_h) = if half_res {
+            self.half_res_render_count
+                .set(self.half_res_render_count.get().saturating_add(1));
+            self.targets.half_size
+        } else {
+            self.size
+        };
+        let ao_viewport = [
+            ao_w as f32,
+            ao_h as f32,
+            1.0 / ao_w.max(1) as f32,
+            1.0 / ao_h.max(1) as f32,
+        ];
+        let full_viewport = [
             self.size.0 as f32,
             self.size.1 as f32,
             1.0 / self.size.0.max(1) as f32,
@@ -753,7 +956,7 @@ impl SsaoPass {
             proj: proj.to_cols_array_2d(),
             inv_proj: inv_proj.to_cols_array_2d(),
             params: [radius, bias, intensity, 0.0],
-            viewport,
+            viewport: ao_viewport,
             kernel: self.kernel,
         };
         queue.write_buffer(
@@ -766,12 +969,12 @@ impl SsaoPass {
         let blur_h_uniform = SsaoBlurUniform {
             inv_proj: inv_proj.to_cols_array_2d(),
             params: [1.0, 0.0, depth_sigma, 8.0],
-            viewport,
+            viewport: ao_viewport,
         };
         let blur_v_uniform = SsaoBlurUniform {
             inv_proj: inv_proj.to_cols_array_2d(),
             params: [0.0, 1.0, depth_sigma, 8.0],
-            viewport,
+            viewport: ao_viewport,
         };
         queue.write_buffer(
             &self.blur_h_uniform_buffer,
@@ -783,8 +986,20 @@ impl SsaoPass {
             0,
             bytemuck::bytes_of(&blur_v_uniform),
         );
+        if half_res {
+            let upsample_uniform = SsaoBlurUniform {
+                inv_proj: inv_proj.to_cols_array_2d(),
+                params: [ao_w as f32, ao_h as f32, depth_sigma, 8.0],
+                viewport: full_viewport,
+            };
+            queue.write_buffer(
+                &self.upsample_uniform_buffer,
+                0,
+                bytemuck::bytes_of(&upsample_uniform),
+            );
+        }
 
-        // Stage 1: Depth + View-Space Normal prepass
+        // Stage 1: Depth + View-Space Normal prepass (full-res, alpha-mask & dissolve cutout aware)
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("tessel-ssao-gbuffer-pass"),
@@ -808,20 +1023,42 @@ impl SsaoPass {
                 timestamp_writes: None,
             });
             mesh_pass.draw_opaque_structural_prepass(
+                queue,
                 &mut pass,
                 &self.gbuffer_pipeline,
                 &self.gbuffer_pipeline_double_sided,
+                &self.gbuffer_cutout_pipeline,
+                &self.gbuffer_cutout_pipeline_double_sided,
                 &self.gbuffer_bg,
                 culling,
+                Some(&frustum),
             );
         }
 
-        // Stage 2: 32-sample hemisphere SSAO kernel pass
+        let (raw_ao_target, blur_h_target, blur_v_target, blur_h_bg, blur_v_bg) = if half_res {
+            (
+                &self.targets.half_raw_ao_view,
+                &self.targets.half_blur_h_view,
+                &self.targets.half_blur_v_view,
+                &self.half_blur_h_bg,
+                &self.half_blur_v_bg,
+            )
+        } else {
+            (
+                &self.targets.raw_ao_view,
+                &self.targets.blur_h_view,
+                &self.targets.blur_v_view,
+                &self.blur_h_bg,
+                &self.blur_v_bg,
+            )
+        };
+
+        // Stage 2: 32-sample hemisphere SSAO kernel pass (full-res or half-res)
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("tessel-ssao-kernel-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.targets.raw_ao_view,
+                    view: raw_ao_target,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
@@ -842,7 +1079,7 @@ impl SsaoPass {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("tessel-ssao-blur-h-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.targets.blur_h_view,
+                    view: blur_h_target,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
@@ -854,7 +1091,7 @@ impl SsaoPass {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.blur_pipeline);
-            pass.set_bind_group(0, &self.blur_h_bg, &[]);
+            pass.set_bind_group(0, blur_h_bg, &[]);
             pass.draw(0..3, 0..1);
         }
 
@@ -862,6 +1099,27 @@ impl SsaoPass {
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("tessel-ssao-blur-v-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: blur_v_target,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.blur_pipeline);
+            pass.set_bind_group(0, blur_v_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        // Stage 4 (optional): Joint depth/normal-aware bilateral upsample back to full-res AO
+        if half_res {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("tessel-ssao-bilateral-upsample-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &self.targets.blur_v_view,
                     resolve_target: None,
@@ -874,11 +1132,20 @@ impl SsaoPass {
                 occlusion_query_set: None,
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.blur_pipeline);
-            pass.set_bind_group(0, &self.blur_v_bg, &[]);
+            pass.set_pipeline(&self.upsample_pipeline);
+            pass.set_bind_group(0, &self.upsample_bg, &[]);
             pass.draw(0..3, 0..1);
         }
     }
+}
+
+struct SsaoBindGroups {
+    ssao_bg: wgpu::BindGroup,
+    blur_h_bg: wgpu::BindGroup,
+    blur_v_bg: wgpu::BindGroup,
+    half_blur_h_bg: wgpu::BindGroup,
+    half_blur_v_bg: wgpu::BindGroup,
+    upsample_bg: wgpu::BindGroup,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -889,10 +1156,11 @@ fn build_ssao_bind_groups(
     ssao_uniform_buffer: &wgpu::Buffer,
     blur_h_uniform_buffer: &wgpu::Buffer,
     blur_v_uniform_buffer: &wgpu::Buffer,
+    upsample_uniform_buffer: &wgpu::Buffer,
     targets: &SsaoTargets,
     noise_view: &wgpu::TextureView,
     noise_sampler: &wgpu::Sampler,
-) -> (wgpu::BindGroup, wgpu::BindGroup, wgpu::BindGroup) {
+) -> SsaoBindGroups {
     let ssao_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("tessel-ssao-kernel-bg"),
         layout: ssao_bgl,
@@ -920,53 +1188,65 @@ fn build_ssao_bind_groups(
         ],
     });
 
-    let blur_h_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("tessel-ssao-blur-h-bg"),
-        layout: blur_bgl,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: blur_h_uniform_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(&targets.raw_ao_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::TextureView(&targets.normal_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: wgpu::BindingResource::TextureView(&targets.depth_view),
-            },
-        ],
-    });
+    let make_blur_bg = |label: &str, ubuf: &wgpu::Buffer, src_ao: &wgpu::TextureView| {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: blur_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: ubuf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(src_ao),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&targets.normal_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&targets.depth_view),
+                },
+            ],
+        })
+    };
 
-    let blur_v_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("tessel-ssao-blur-v-bg"),
-        layout: blur_bgl,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: blur_v_uniform_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(&targets.blur_h_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::TextureView(&targets.normal_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: wgpu::BindingResource::TextureView(&targets.depth_view),
-            },
-        ],
-    });
+    let blur_h_bg = make_blur_bg(
+        "tessel-ssao-blur-h-bg",
+        blur_h_uniform_buffer,
+        &targets.raw_ao_view,
+    );
+    let blur_v_bg = make_blur_bg(
+        "tessel-ssao-blur-v-bg",
+        blur_v_uniform_buffer,
+        &targets.blur_h_view,
+    );
+    let half_blur_h_bg = make_blur_bg(
+        "tessel-ssao-half-blur-h-bg",
+        blur_h_uniform_buffer,
+        &targets.half_raw_ao_view,
+    );
+    let half_blur_v_bg = make_blur_bg(
+        "tessel-ssao-half-blur-v-bg",
+        blur_v_uniform_buffer,
+        &targets.half_blur_h_view,
+    );
+    let upsample_bg = make_blur_bg(
+        "tessel-ssao-upsample-bg",
+        upsample_uniform_buffer,
+        &targets.half_blur_v_view,
+    );
 
-    (ssao_bg, blur_h_bg, blur_v_bg)
+    SsaoBindGroups {
+        ssao_bg,
+        blur_h_bg,
+        blur_v_bg,
+        half_blur_h_bg,
+        half_blur_v_bg,
+        upsample_bg,
+    }
 }
 
 #[cfg(test)]

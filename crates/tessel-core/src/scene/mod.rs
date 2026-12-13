@@ -3,6 +3,7 @@ pub mod character_physics;
 pub mod culling;
 mod decal;
 mod light;
+pub mod lut3d;
 mod nano;
 pub mod scatter;
 pub mod spatial;
@@ -21,9 +22,10 @@ pub use character_physics::{
     DEFAULT_WALK_SPEED_MPS,
 };
 pub use culling::{
-    compute_near_mid_shadow_bounds, evaluate_unified_culling, is_aabb_occluded_by_box,
-    point_to_aabb_distance, CullReason, CullingCameraInput, CullingFrameResult, CullingStats,
-    FrustumPlanes, GroupCullDecision, ViewRangeRing,
+    compute_cascade_shadow_bounds, compute_near_mid_shadow_bounds, evaluate_unified_culling,
+    is_aabb_occluded_by_box, point_to_aabb_distance, CullReason, CullingCameraInput,
+    CullingFrameResult, CullingStats, FrustumPlanes, GroupCullDecision, SoftwareHiZBuffer,
+    ViewRangeRing,
 };
 pub use decal::{
     decal_node_world_matrix, is_decal_node_effectively_visible, quat_from_decal_normal,
@@ -35,6 +37,7 @@ pub use light::{
     quat_from_light_direction, select_active_scene_lights, ActiveSceneLight, SceneLight,
     SceneLightKind, MAX_ACTIVE_SCENE_LIGHTS, MAX_SCENE_LIGHT_NODES,
 };
+pub use lut3d::{ColorGradingLut3D, MAX_LUT_3D_SIZE, MIN_LUT_3D_SIZE};
 pub use nano::{AppMode, NodeId, NodeKind, Transform};
 pub use scatter::{
     generate_scatter_transforms, ScatterParams, ScatterRegion, ScatterResult, MAX_SCATTER_COUNT,

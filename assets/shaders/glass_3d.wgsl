@@ -122,20 +122,30 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
     let lut0 = textureSampleLevel(palette_mat_tex, palette_lut_sampler, vec2<f32>(in.palette_uv.x, 0.125), 0.0);
     let lut1 = textureSampleLevel(palette_mat_tex, palette_lut_sampler, vec2<f32>(in.palette_uv.x, 0.375), 0.0);
     let lut2 = textureSampleLevel(palette_mat_tex, palette_lut_sampler, vec2<f32>(in.palette_uv.x, 0.625), 0.0);
+    let lut3 = textureSampleLevel(palette_mat_tex, palette_lut_sampler, vec2<f32>(in.palette_uv.x, 0.875), 0.0);
     let use_c2b_lut = use_lut && material.dissolve_params.w < 0.5;
     let wrap_sss_strength = clamp(select(material.sss_params.w, lut1.g, use_c2b_lut), 0.0, 1.0);
     let sss_tint = clamp(select(material.sss_params.rgb, lut2.rgb, use_c2b_lut), vec3<f32>(0.0), vec3<f32>(1.0));
     let fresnel_fade_power = clamp(select(material.dissolve_params.x, lut1.b, use_c2b_lut), 0.0, 8.0);
     let dissolve_noise_scale = clamp(select(material.dissolve_params.y, lut2.a, use_c2b_lut), 0.5, 64.0);
     let dissolve_threshold = clamp(select(material.dissolve_params.z, lut1.a, use_c2b_lut), 0.0, 1.0);
+    let dissolve_edge_hdr = select(material.dissolve_edge_params.rgb, lut3.rgb, use_c2b_lut);
+    let dissolve_edge_width = clamp(select(material.dissolve_edge_params.w, lut3.a, use_c2b_lut), 0.0, 0.5);
 
     var dissolve_alpha = 1.0;
+    var dissolve_burn_emissive = vec3<f32>(0.0);
     if (dissolve_threshold > 1e-4) {
         let noise_val = fbm_dissolve_noise(in.world_pos, dissolve_noise_scale);
         if (dissolve_threshold >= 0.9999 || noise_val < dissolve_threshold) {
             discard;
         }
         dissolve_alpha = smoothstep(dissolve_threshold, min(dissolve_threshold + 0.08, 1.0), noise_val);
+        dissolve_burn_emissive = eval_dissolve_burn_edge(
+            noise_val,
+            dissolve_threshold,
+            dissolve_edge_width,
+            dissolve_edge_hdr,
+        );
     }
 
     let roughness = clamp(select(material.pbr.y, lut0.r, use_lut), 0.05, 1.0);
@@ -144,7 +154,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
         material.emissive.rgb * max(material.hdr_flags.x, 0.0),
         base_color * max(lut0.b, 0.0),
         use_lut,
-    );
+    ) + dissolve_burn_emissive;
     let transmission = clamp(select(material.hdr_flags.z, lut0.a, use_lut), 0.0, 1.0);
     let ior = clamp(select(material.hdr_flags.w, lut1.r, use_lut), 1.0, 2.5);
 

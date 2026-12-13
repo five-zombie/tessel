@@ -679,6 +679,7 @@ fn h1_post_process_and_material_contracts_validate_sync_and_undo() {
         dof_enabled: true,
         dof_focus_distance: 6.5,
         dof_aperture: 0.5,
+        ..Default::default()
     };
     history
         .execute(&mut scene, Command::SetPostProcess(custom_pp))

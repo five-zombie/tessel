@@ -704,6 +704,9 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 || !material.fresnel_fade_power.is_finite()
                 || !material.dissolve_noise_scale.is_finite()
                 || !material.dissolve_threshold.is_finite()
+                || !material.dissolve_edge_width.is_finite()
+                || material.dissolve_edge_color.iter().any(|c| !c.is_finite())
+                || !material.dissolve_edge_intensity.is_finite()
                 || !material.triplanar_scale.is_finite()
                 || !material.triplanar_sharpness.is_finite()
                 || !material.lightmap_intensity.is_finite()
@@ -748,6 +751,13 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 fresnel_fade_power: material.fresnel_fade_power.clamp(0.0, 8.0),
                 dissolve_noise_scale: material.dissolve_noise_scale.clamp(0.5, 64.0),
                 dissolve_threshold: material.dissolve_threshold.clamp(0.0, 1.0),
+                dissolve_edge_width: material.dissolve_edge_width.clamp(0.0, 0.5),
+                dissolve_edge_color: [
+                    material.dissolve_edge_color[0].clamp(0.0, 1.0),
+                    material.dissolve_edge_color[1].clamp(0.0, 1.0),
+                    material.dissolve_edge_color[2].clamp(0.0, 1.0),
+                ],
+                dissolve_edge_intensity: material.dissolve_edge_intensity.clamp(0.0, 20.0),
                 triplanar_mapping: material.triplanar_mapping,
                 triplanar_scale: material.triplanar_scale.clamp(0.05, 64.0),
                 triplanar_sharpness: material.triplanar_sharpness.clamp(1.0, 16.0),

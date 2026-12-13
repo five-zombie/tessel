@@ -38,15 +38,12 @@ fn vs_main(in: VertexIn, inst: InstanceIn) -> VertexOut {
     var world_t: vec3<f32>;
     var det_neg: f32;
     if (bb_mode > 0.5) {
-        let active_cam = select(
-            camera.camera_pos.xyz,
-            vec3<f32>(
-                camera.camera_pos.x,
-                2.0 * shadow_map.planar_params.x - camera.camera_pos.y,
-                camera.camera_pos.z,
-            ),
-            is_planar_pass,
-        );
+        let raw_pn = shadow_map.planar_plane.xyz;
+        let pn_len = length(raw_pn);
+        let plane_n = select(vec3<f32>(0.0, 1.0, 0.0), raw_pn / max(pn_len, 1e-5), pn_len > 1e-5);
+        let cam_dist_plane = dot(camera.camera_pos.xyz, plane_n) - shadow_map.planar_params.x;
+        let mirrored_cam = camera.camera_pos.xyz - plane_n * (2.0 * cam_dist_plane);
+        let active_cam = select(camera.camera_pos.xyz, mirrored_cam, is_planar_pass);
         let pivot = world_mat[3].xyz;
         let sx = max(length(world_mat[0].xyz), 1e-5);
         let sy = max(length(world_mat[1].xyz), 1e-5);
@@ -110,7 +107,10 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
     let dpdy_tri_z = dpdy(tri_pos.xy);
 
     let is_planar_pass = shadow_map.planar_params.w > 0.5;
-    if (is_planar_pass && in.world_pos.y < shadow_map.planar_params.x + 0.005) {
+    let raw_pn = shadow_map.planar_plane.xyz;
+    let pn_len = length(raw_pn);
+    let plane_n = select(vec3<f32>(0.0, 1.0, 0.0), raw_pn / max(pn_len, 1e-5), pn_len > 1e-5);
+    if (is_planar_pass && (dot(in.world_pos, plane_n) - shadow_map.planar_params.x) < 0.005) {
         discard;
     }
 
@@ -146,20 +146,30 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
     let lut0 = textureSampleLevel(palette_mat_tex, palette_lut_sampler, vec2<f32>(in.palette_uv.x, 0.125), 0.0);
     let lut1 = textureSampleLevel(palette_mat_tex, palette_lut_sampler, vec2<f32>(in.palette_uv.x, 0.375), 0.0);
     let lut2 = textureSampleLevel(palette_mat_tex, palette_lut_sampler, vec2<f32>(in.palette_uv.x, 0.625), 0.0);
+    let lut3 = textureSampleLevel(palette_mat_tex, palette_lut_sampler, vec2<f32>(in.palette_uv.x, 0.875), 0.0);
     let use_c2b_lut = use_lut && material.dissolve_params.w < 0.5;
     let wrap_sss_strength = clamp(select(material.sss_params.w, lut1.g, use_c2b_lut), 0.0, 1.0);
     let sss_tint = clamp(select(material.sss_params.rgb, lut2.rgb, use_c2b_lut), vec3<f32>(0.0), vec3<f32>(1.0));
     let fresnel_fade_power = clamp(select(material.dissolve_params.x, lut1.b, use_c2b_lut), 0.0, 8.0);
     let dissolve_noise_scale = clamp(select(material.dissolve_params.y, lut2.a, use_c2b_lut), 0.5, 64.0);
     let dissolve_threshold = clamp(select(material.dissolve_params.z, lut1.a, use_c2b_lut), 0.0, 1.0);
+    let dissolve_edge_hdr = select(material.dissolve_edge_params.rgb, lut3.rgb, use_c2b_lut);
+    let dissolve_edge_width = clamp(select(material.dissolve_edge_params.w, lut3.a, use_c2b_lut), 0.0, 0.5);
 
     var dissolve_alpha = 1.0;
+    var dissolve_burn_emissive = vec3<f32>(0.0);
     if (dissolve_threshold > 1e-4) {
         let noise_val = fbm_dissolve_noise(in.world_pos, dissolve_noise_scale);
         if (dissolve_threshold >= 0.9999 || noise_val < dissolve_threshold) {
             discard;
         }
         dissolve_alpha = smoothstep(dissolve_threshold, min(dissolve_threshold + 0.08, 1.0), noise_val);
+        dissolve_burn_emissive = eval_dissolve_burn_edge(
+            noise_val,
+            dissolve_threshold,
+            dissolve_edge_width,
+            dissolve_edge_hdr,
+        );
     }
 
     let metallic = clamp(select(material.pbr.x, lut0.g, use_lut), 0.0, 1.0);
@@ -168,22 +178,16 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
         material.emissive.rgb * max(material.hdr_flags.x, 0.0),
         base_color * max(lut0.b, 0.0),
         use_lut,
-    );
+    ) + dissolve_burn_emissive;
 
     if (shading_mode == 2) {
         // Silhouette readability check mode (linear equivalent of sRGB ~#0F0E10 dark ink)
         return vec4<f32>(vec3<f32>(0.005, 0.0044, 0.0056), sampled_rgba.a);
     }
 
-    let active_cam_pos = select(
-        camera.camera_pos.xyz,
-        vec3<f32>(
-            camera.camera_pos.x,
-            2.0 * shadow_map.planar_params.x - camera.camera_pos.y,
-            camera.camera_pos.z,
-        ),
-        is_planar_pass,
-    );
+    let cam_dist_plane = dot(camera.camera_pos.xyz, plane_n) - shadow_map.planar_params.x;
+    let mirrored_cam_pos = camera.camera_pos.xyz - plane_n * (2.0 * cam_dist_plane);
+    let active_cam_pos = select(camera.camera_pos.xyz, mirrored_cam_pos, is_planar_pass);
     let view_vec = active_cam_pos - in.world_pos;
     let cam_dist = length(view_vec);
     let view_dir = view_vec / max(cam_dist, 1e-4);
@@ -318,6 +322,19 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
             let amb_scale = shadow_map.lookdev_tint.w;
             let specular = spec_color * key_tint * key_intensity * pow(max(dot(n, half_vec), 0.0), spec_pow) * spec_strength * shadow_vis;
 
+            // Physically separated ambient/IBL SSAO modulation (`AR3.2`): attenuates indirect
+            // hemisphere/fill/IBL/rim terms while leaving direct sun & specular un-darkened.
+            var screen_ssao = 1.0;
+            if (!is_planar_pass && shadow_map.ibl_params.w > 0.5) {
+                let vp_dims = max(shadow_map.planar_viewport.xy, vec2<f32>(1.0));
+                let ao_uv = clamp(in.clip_pos.xy / vp_dims, vec2<f32>(0.0), vec2<f32>(1.0));
+                screen_ssao = clamp(
+                    textureSampleLevel(ssao_ao_tex, reflection_sampler, ao_uv, 0.0).r,
+                    0.0,
+                    1.0,
+                );
+            }
+
             let ibl = eval_pbr_ibl(
                 in.world_pos,
                 n,
@@ -327,9 +344,11 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
                 metallic,
                 roughness,
                 in.clip_pos.xy,
-            ) * amb_scale;
-            let live_diffuse = base_color * (1.0 - metallic * 0.65) * ((hemi_rgb + vec3<f32>(fill)) * amb_scale + key_tint * (ndl * 0.68 * key_intensity * shadow_vis));
-            let baked_diffuse = base_color * (1.0 - metallic * 0.65) * lm_rgb;
+            ) * (amb_scale * screen_ssao);
+            let live_indirect = base_color * (1.0 - metallic * 0.65) * ((hemi_rgb + vec3<f32>(fill)) * (amb_scale * screen_ssao));
+            let live_direct = base_color * (1.0 - metallic * 0.65) * (key_tint * (ndl * 0.68 * key_intensity * shadow_vis));
+            let live_diffuse = live_indirect + live_direct;
+            let baked_diffuse = base_color * (1.0 - metallic * 0.65) * (lm_rgb * screen_ssao);
             let diffuse = select(live_diffuse, baked_diffuse, has_lightmap);
             let wrap_sss = eval_wrap_sss(
                 raw_ndl,
@@ -348,7 +367,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
                 vec3<f32>(0.0),
                 has_lightmap,
             );
-            lit = (diffuse + wrap_sss + specular + ibl + multi_light) * surface_ao + vec3<f32>(rim * amb_scale) + emissive_rgb;
+            lit = (diffuse + wrap_sss + specular + ibl + multi_light) * surface_ao + vec3<f32>(rim * amb_scale * screen_ssao) + emissive_rgb;
         }
     }
 

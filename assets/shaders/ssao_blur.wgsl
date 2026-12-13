@@ -46,15 +46,26 @@ fn reconstruct_view_z(uv: vec2<f32>, depth: f32) -> f32 {
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let dims = vec2<i32>(max(i32(blur.viewport.x), 1), max(i32(blur.viewport.y), 1));
+    let full_dims_u = max(textureDimensions(depth_tex), vec2<u32>(1u));
+    let full_dims = vec2<i32>(full_dims_u);
+    let full_dims_f = vec2<f32>(full_dims_u);
+    let full_inv_dims = vec2<f32>(1.0) / full_dims_f;
+
     let px = clamp(vec2<i32>(in.clip_pos.xy), vec2<i32>(0), dims - vec2<i32>(1));
-    let center_n_sample = textureLoad(normal_tex, px, 0);
+    let center_out_uv = (vec2<f32>(px) + vec2<f32>(0.5)) * blur.viewport.zw;
+    let center_full_px = clamp(
+        vec2<i32>(floor(center_out_uv * full_dims_f)),
+        vec2<i32>(0),
+        full_dims - vec2<i32>(1),
+    );
+    let center_n_sample = textureLoad(normal_tex, center_full_px, 0);
     if (center_n_sample.w < 0.5) {
         return vec4<f32>(1.0, 0.0, 0.0, 1.0);
     }
 
     let center_ao = textureLoad(ssao_tex, px, 0).r;
-    let center_depth = textureLoad(depth_tex, px, 0);
-    let center_uv = (vec2<f32>(px) + vec2<f32>(0.5)) * blur.viewport.zw;
+    let center_depth = textureLoad(depth_tex, center_full_px, 0);
+    let center_uv = (vec2<f32>(center_full_px) + vec2<f32>(0.5)) * full_inv_dims;
     let center_z = reconstruct_view_z(center_uv, center_depth);
     let cn_len = length(center_n_sample.xyz);
     let center_n = select(
@@ -77,7 +88,13 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             continue;
         }
         let sample_px = clamp(px + step_dir * offset, vec2<i32>(0), dims - vec2<i32>(1));
-        let sn_sample = textureLoad(normal_tex, sample_px, 0);
+        let sample_out_uv = (vec2<f32>(sample_px) + vec2<f32>(0.5)) * blur.viewport.zw;
+        let sample_full_px = clamp(
+            vec2<i32>(floor(sample_out_uv * full_dims_f)),
+            vec2<i32>(0),
+            full_dims - vec2<i32>(1),
+        );
+        let sn_sample = textureLoad(normal_tex, sample_full_px, 0);
         if (sn_sample.w < 0.5) {
             continue;
         }
@@ -89,8 +106,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         );
         let normal_w = pow(max(dot(center_n, sample_n), 0.0), normal_power);
 
-        let sample_depth = textureLoad(depth_tex, sample_px, 0);
-        let sample_uv = (vec2<f32>(sample_px) + vec2<f32>(0.5)) * blur.viewport.zw;
+        let sample_depth = textureLoad(depth_tex, sample_full_px, 0);
+        let sample_uv = (vec2<f32>(sample_full_px) + vec2<f32>(0.5)) * full_inv_dims;
         let sample_z = reconstruct_view_z(sample_uv, sample_depth);
         let depth_w = exp(-abs(center_z - sample_z) / depth_sigma);
 

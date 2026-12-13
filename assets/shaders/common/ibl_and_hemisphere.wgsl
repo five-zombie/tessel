@@ -70,7 +70,8 @@ fn sample_reflection_probe(dir: vec3<f32>, roughness: f32, sun_dir: vec3<f32>) -
     return sample_ibl_env(dir, roughness, sun_dir);
 }
 
-/// Evaluates real-time planar reflections (`C2d`) for upward-facing smooth surfaces near `planar_height`.
+/// Evaluates real-time planar reflections (`C2d`, `AR3.2`) for smooth surfaces aligned with the
+/// configured arbitrary reflection plane (`dot(plane_n, P) = plane_h`) with multi-mip roughness blur.
 /// Returns `vec4(reflected_rgb, blend_weight)` where `blend_weight == 0.0` when inactive or outside plane bounds.
 fn eval_planar_reflection(
     world_pos: vec3<f32>,
@@ -80,14 +81,18 @@ fn eval_planar_reflection(
 ) -> vec4<f32> {
     let is_planar_pass = shadow_map.planar_params.w > 0.5;
     let planar_intensity = max(shadow_map.planar_params.y, 0.0);
-    if (is_planar_pass || planar_intensity <= 1e-4 || n.y <= 0.5) {
+    let raw_pn = shadow_map.planar_plane.xyz;
+    let pn_len = length(raw_pn);
+    let plane_n = select(vec3<f32>(0.0, 1.0, 0.0), raw_pn / max(pn_len, 1e-5), pn_len > 1e-5);
+    let align = dot(n, plane_n);
+    if (is_planar_pass || planar_intensity <= 1e-4 || align <= 0.5) {
         return vec4<f32>(0.0);
     }
-    let plane_y = shadow_map.planar_params.x;
+    let plane_h = shadow_map.planar_params.x;
     let rough_cut = max(shadow_map.planar_params.z, 0.05);
-    let dist_from_plane = abs(world_pos.y - plane_y);
+    let dist_from_plane = abs(dot(world_pos, plane_n) - plane_h);
     let height_mask = 1.0 - smoothstep(0.15, 0.75, dist_from_plane);
-    let up_mask = smoothstep(0.5, 0.85, n.y);
+    let up_mask = smoothstep(0.5, 0.85, align);
     let rough_mask = 1.0 - smoothstep(rough_cut * 0.45, rough_cut, roughness);
     let planar_mask = height_mask * up_mask * rough_mask;
     if (planar_mask <= 1e-4) {
@@ -96,9 +101,13 @@ fn eval_planar_reflection(
 
     let vp_dims = max(shadow_map.planar_viewport.xy, vec2<f32>(1.0));
     let screen_uv = clip_xy / vp_dims;
-    let ripple = vec2<f32>(n.x, -n.z) * 0.02;
+    let tangent_n = n - plane_n * align;
+    let ripple = vec2<f32>(tangent_n.x, -(tangent_n.z + tangent_n.y * 0.5)) * 0.02;
     let refl_uv = clamp(screen_uv + ripple, vec2<f32>(0.002), vec2<f32>(0.998));
-    let sampled = textureSampleLevel(planar_refl_tex, reflection_sampler, refl_uv, 0.0);
+    // Multi-mip roughness blur (`AR3.2`): smooth mirrors sample mip 0, rougher surfaces sample blurred mips.
+    let rough_norm = clamp((roughness - 0.05) / max(rough_cut - 0.05, 0.05), 0.0, 1.0);
+    let mip_lod = clamp(rough_norm * max(shadow_map.planar_plane.w, 0.0), 0.0, 4.0);
+    let sampled = textureSampleLevel(planar_refl_tex, reflection_sampler, refl_uv, mip_lod);
     let blend = clamp(sampled.a * planar_mask * planar_intensity, 0.0, 1.0);
     return vec4<f32>(max(sampled.rgb, vec3<f32>(0.0)), blend);
 }

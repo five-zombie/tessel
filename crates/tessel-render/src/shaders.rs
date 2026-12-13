@@ -8,6 +8,8 @@ const CAMERA_UNIFORM_WGSL: &str =
     include_str!("../../../assets/shaders/common/camera_uniform.wgsl");
 const SHADOW_MAP_UNIFORM_WGSL: &str =
     include_str!("../../../assets/shaders/common/shadow_map_uniform.wgsl");
+const MATERIAL_UNIFORM_WGSL: &str =
+    include_str!("../../../assets/shaders/common/material_uniform.wgsl");
 const MESH_BINDINGS_AND_SHADOW_WGSL: &str =
     include_str!("../../../assets/shaders/common/mesh_bindings_and_shadow.wgsl");
 const IBL_AND_HEMISPHERE_WGSL: &str =
@@ -22,9 +24,13 @@ const MESH_3D_BODY_WGSL: &str = include_str!("../../../assets/shaders/mesh_3d.wg
 const GLASS_3D_BODY_WGSL: &str = include_str!("../../../assets/shaders/glass_3d.wgsl");
 const OUTLINE_HULL_BODY_WGSL: &str = include_str!("../../../assets/shaders/outline_hull.wgsl");
 const SHADOW_DEPTH_BODY_WGSL: &str = include_str!("../../../assets/shaders/shadow_depth.wgsl");
+const SHADOW_DEPTH_DISSOLVE_BODY_WGSL: &str =
+    include_str!("../../../assets/shaders/shadow_depth_dissolve.wgsl");
 const STRUCTURAL_CLAY_BODY_WGSL: &str =
     include_str!("../../../assets/shaders/structural_clay.wgsl");
 const SSAO_GBUFFER_BODY_WGSL: &str = include_str!("../../../assets/shaders/ssao_gbuffer.wgsl");
+const SSAO_GBUFFER_CUTOUT_BODY_WGSL: &str =
+    include_str!("../../../assets/shaders/ssao_gbuffer_cutout.wgsl");
 const DECAL_3D_WGSL: &str = include_str!("../../../assets/shaders/decal_3d.wgsl");
 const GROUND_SHADOW_BODY_WGSL: &str = include_str!("../../../assets/shaders/ground_shadow.wgsl");
 const GRID_BODY_WGSL: &str = include_str!("../../../assets/shaders/grid.wgsl");
@@ -52,6 +58,7 @@ pub(crate) fn mesh_3d_wgsl() -> String {
     compose_wgsl(&[
         CAMERA_UNIFORM_WGSL,
         SHADOW_MAP_UNIFORM_WGSL,
+        MATERIAL_UNIFORM_WGSL,
         MESH_BINDINGS_AND_SHADOW_WGSL,
         IBL_AND_HEMISPHERE_WGSL,
         MULTI_LIGHT_WGSL,
@@ -65,6 +72,7 @@ pub(crate) fn glass_3d_wgsl() -> String {
     compose_wgsl(&[
         CAMERA_UNIFORM_WGSL,
         SHADOW_MAP_UNIFORM_WGSL,
+        MATERIAL_UNIFORM_WGSL,
         MESH_BINDINGS_AND_SHADOW_WGSL,
         IBL_AND_HEMISPHERE_WGSL,
         MULTI_LIGHT_WGSL,
@@ -91,6 +99,16 @@ pub(crate) fn shadow_depth_wgsl() -> String {
     ])
 }
 
+pub(crate) fn shadow_depth_dissolve_wgsl() -> String {
+    compose_wgsl(&[
+        SHADOW_MAP_UNIFORM_WGSL,
+        MATERIAL_UNIFORM_WGSL,
+        WRAP_SSS_AND_DISSOLVE_WGSL,
+        MODEL_TRANSFORM_WGSL,
+        SHADOW_DEPTH_DISSOLVE_BODY_WGSL,
+    ])
+}
+
 pub(crate) fn structural_clay_wgsl() -> String {
     compose_wgsl(&[
         CAMERA_UNIFORM_WGSL,
@@ -101,6 +119,15 @@ pub(crate) fn structural_clay_wgsl() -> String {
 
 pub(crate) fn ssao_gbuffer_wgsl() -> String {
     compose_wgsl(&[MODEL_TRANSFORM_WGSL, SSAO_GBUFFER_BODY_WGSL])
+}
+
+pub(crate) fn ssao_gbuffer_cutout_wgsl() -> String {
+    compose_wgsl(&[
+        MATERIAL_UNIFORM_WGSL,
+        WRAP_SSS_AND_DISSOLVE_WGSL,
+        MODEL_TRANSFORM_WGSL,
+        SSAO_GBUFFER_CUTOUT_BODY_WGSL,
+    ])
 }
 
 pub(crate) fn decal_3d_wgsl() -> String {
@@ -132,6 +159,10 @@ mod tests {
     const REFLECTION_CUBE_WGSL: &str = include_str!("../../../assets/shaders/reflection_cube.wgsl");
     const SSAO_WGSL: &str = include_str!("../../../assets/shaders/ssao.wgsl");
     const SSAO_BLUR_WGSL: &str = include_str!("../../../assets/shaders/ssao_blur.wgsl");
+    const SSAO_UPSAMPLE_WGSL: &str = include_str!("../../../assets/shaders/ssao_upsample.wgsl");
+    const GPU_SKINNING_WGSL: &str = include_str!("../../../assets/shaders/gpu_skinning.wgsl");
+    const PLANAR_MIP_BLUR_WGSL: &str = include_str!("../../../assets/shaders/planar_mip_blur.wgsl");
+    const DOF_HALF_WGSL: &str = include_str!("../../../assets/shaders/dof_half.wgsl");
 
     #[test]
     fn all_workspace_wgsl_shaders_parse_and_validate_headlessly_with_naga() {
@@ -140,8 +171,10 @@ mod tests {
             ("glass_3d.wgsl", glass_3d_wgsl()),
             ("outline_hull.wgsl", outline_hull_wgsl()),
             ("shadow_depth.wgsl", shadow_depth_wgsl()),
+            ("shadow_depth_dissolve.wgsl", shadow_depth_dissolve_wgsl()),
             ("structural_clay.wgsl", structural_clay_wgsl()),
             ("ssao_gbuffer.wgsl", ssao_gbuffer_wgsl()),
+            ("ssao_gbuffer_cutout.wgsl", ssao_gbuffer_cutout_wgsl()),
             ("decal_3d.wgsl", decal_3d_wgsl()),
             ("ground_shadow.wgsl", ground_shadow_wgsl()),
             ("grid.wgsl", grid_wgsl()),
@@ -154,6 +187,10 @@ mod tests {
             ("reflection_cube.wgsl", REFLECTION_CUBE_WGSL.to_string()),
             ("ssao.wgsl", SSAO_WGSL.to_string()),
             ("ssao_blur.wgsl", SSAO_BLUR_WGSL.to_string()),
+            ("ssao_upsample.wgsl", SSAO_UPSAMPLE_WGSL.to_string()),
+            ("gpu_skinning.wgsl", GPU_SKINNING_WGSL.to_string()),
+            ("planar_mip_blur.wgsl", PLANAR_MIP_BLUR_WGSL.to_string()),
+            ("dof_half.wgsl", DOF_HALF_WGSL.to_string()),
         ];
 
         let mut validator = naga::valid::Validator::new(
@@ -358,8 +395,8 @@ mod tests {
     fn shadow_map_uniform_layout_matches_wgsl_size_and_alignment() {
         let size = std::mem::size_of::<crate::vertex::ShadowMapUniform>();
         assert_eq!(
-            size, 368,
-            "ShadowMapUniform must match 368-byte WGSL layout"
+            size, 464,
+            "ShadowMapUniform must match 464-byte WGSL layout"
         );
         assert_eq!(
             size % 16,
@@ -409,7 +446,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<crate::vertex::GpuModelMatrix>(), 64);
         assert_eq!(std::mem::size_of::<crate::vertex::InstanceRaw>(), 84);
         assert_eq!(std::mem::size_of::<crate::vertex::ClayUniform>(), 80);
-        assert_eq!(std::mem::size_of::<crate::vertex::MaterialUniform>(), 176);
+        assert_eq!(std::mem::size_of::<crate::vertex::MaterialUniform>(), 192);
         assert_eq!(std::mem::size_of::<crate::vertex::StudioVertex3D>(), 44);
         assert_eq!(std::mem::size_of::<crate::vertex::StructuralVertex>(), 24);
         assert_eq!(

@@ -14,11 +14,13 @@ pub mod post_process_pass;
 pub mod reflection_pass;
 pub(crate) mod shaders;
 pub mod shadow_pass;
+pub(crate) mod skinning;
 pub mod ssao_pass;
 pub(crate) mod static_batch;
 pub mod vertex;
 pub mod viewport;
 
+pub use arena::{recommended_device_features, DrawIndexedIndirectArgs};
 pub use camera::{
     closest_point_on_axis, gizmo_world_axis_len, intersect_ray_plane, pick_move_gizmo,
     CameraFramingReport, CameraPreset, GizmoAxis, OrbitCamera, PanAxisLock, PanBounds,
@@ -34,6 +36,9 @@ pub use overlay_pass::{
     gizmo_world_origin_for_node, PlacementGhost, WalkthroughCapsuleOverlay, GIZMO_AXIS_LEN,
 };
 pub use pixel_pass::PixelCamera2D;
+pub use reflection_pass::{
+    compute_arbitrary_planar_reflection_matrix, compute_planar_reflection_matrix,
+};
 pub use vertex::{
     CameraUniform, ClayUniform, GpuModelMatrix, InstanceRaw, StructuralVertex, StudioVertex3D,
 };

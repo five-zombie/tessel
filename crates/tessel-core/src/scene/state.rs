@@ -119,6 +119,9 @@ fn default_dof_focus_distance() -> f32 {
 fn default_dof_aperture() -> f32 {
     0.35
 }
+fn default_lut_intensity() -> f32 {
+    1.0
+}
 
 /// Cinematic HDR post-processing, real-time SSAO (`C1c`), color grading / vignette / DoF (`C2c`),
 /// & forward atmospheric fog settings (`H1`, extended in `S3`).
@@ -180,6 +183,19 @@ pub struct PostProcessSettings {
     /// Depth of Field normalized aperture / blur strength (`0.0..=1.0`, default `0.35`, `C2c`).
     #[serde(default = "default_dof_aperture")]
     pub dof_aperture: f32,
+    /// Run SSAO kernel & separable blur at half resolution with depth/normal bilateral upsample (`AR3.2`).
+    #[serde(default)]
+    pub ssao_half_res: bool,
+    /// Apply SSAO physically to ambient/hemisphere/IBL indirect light inside `mesh_3d.wgsl` rather than
+    /// multiplying direct sunlight in post-composite (`AR3.2`, default `true`).
+    #[serde(default = "default_pp_true")]
+    pub ssao_ambient_only: bool,
+    /// Run Depth of Field bokeh gather at half resolution with depth-aware bilateral upsample (`AR3.2`).
+    #[serde(default)]
+    pub dof_half_res: bool,
+    /// Blend intensity for an active 3D `.cube` color grading LUT (`0.0..=1.0`, default `1.0`, `AR3.2`).
+    #[serde(default = "default_lut_intensity")]
+    pub lut_intensity: f32,
 }
 
 impl Default for PostProcessSettings {
@@ -209,6 +225,10 @@ impl Default for PostProcessSettings {
             dof_enabled: false,
             dof_focus_distance: default_dof_focus_distance(),
             dof_aperture: default_dof_aperture(),
+            ssao_half_res: false,
+            ssao_ambient_only: true,
+            dof_half_res: false,
+            lut_intensity: default_lut_intensity(),
         }
     }
 }
@@ -234,6 +254,7 @@ impl PostProcessSettings {
             || !self.vignette_strength.is_finite()
             || !self.dof_focus_distance.is_finite()
             || !self.dof_aperture.is_finite()
+            || !self.lut_intensity.is_finite()
         {
             return Err(crate::error::CoreError::OutOfBounds);
         }
@@ -269,6 +290,10 @@ impl PostProcessSettings {
             dof_enabled: self.dof_enabled,
             dof_focus_distance: self.dof_focus_distance.clamp(0.1, 500.0),
             dof_aperture: self.dof_aperture.clamp(0.0, 1.0),
+            ssao_half_res: self.ssao_half_res,
+            ssao_ambient_only: self.ssao_ambient_only,
+            dof_half_res: self.dof_half_res,
+            lut_intensity: self.lut_intensity.clamp(0.0, 1.0),
         })
     }
 }
@@ -441,6 +466,15 @@ fn default_env_planar_reflection_intensity() -> f32 {
 fn default_env_planar_reflection_roughness_cutoff() -> f32 {
     0.45
 }
+fn default_env_shadow_cascade_split_m() -> f32 {
+    10.0
+}
+fn default_env_planar_reflection_normal() -> [f32; 3] {
+    [0.0, 1.0, 0.0]
+}
+fn default_env_planar_reflection_blur() -> f32 {
+    1.0
+}
 
 /// Viewport background rendering mode (`B1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -557,6 +591,18 @@ pub struct EnvironmentSettings {
     /// Maximum surface roughness receiving planar reflections (`0.05..=1.0`, default `0.45`, `C2d`).
     #[serde(default = "default_env_planar_reflection_roughness_cutoff")]
     pub planar_reflection_roughness_cutoff: f32,
+    /// Enable optional 2-cascade directional shadow map split (Near `0..shadow_cascade_split_m` + Mid `0..45m`, `AR3.1`).
+    #[serde(default)]
+    pub shadow_cascade_enabled: bool,
+    /// Near directional shadow cascade split distance in world meters (`2.0..=30.0`, default `10.0`, `AR3.1`).
+    #[serde(default = "default_env_shadow_cascade_split_m")]
+    pub shadow_cascade_split_m: f32,
+    /// Unit normal `[nx, ny, nz]` of the planar reflection plane (default `[0, 1, 0]` horizontal; supports tilted/vertical mirrors, `AR3.2`).
+    #[serde(default = "default_env_planar_reflection_normal")]
+    pub planar_reflection_normal: [f32; 3],
+    /// Multi-mip roughness blur multiplier for planar reflections (`0.0..=2.0`, default `1.0`, `AR3.2`).
+    #[serde(default = "default_env_planar_reflection_blur")]
+    pub planar_reflection_blur: f32,
 }
 
 impl Default for EnvironmentSettings {
@@ -598,6 +644,10 @@ impl EnvironmentSettings {
             planar_reflection_height: 0.0,
             planar_reflection_intensity: default_env_planar_reflection_intensity(),
             planar_reflection_roughness_cutoff: default_env_planar_reflection_roughness_cutoff(),
+            shadow_cascade_enabled: false,
+            shadow_cascade_split_m: default_env_shadow_cascade_split_m(),
+            planar_reflection_normal: default_env_planar_reflection_normal(),
+            planar_reflection_blur: default_env_planar_reflection_blur(),
         }
     }
 
@@ -633,6 +683,10 @@ impl EnvironmentSettings {
             planar_reflection_height: 0.0,
             planar_reflection_intensity: default_env_planar_reflection_intensity(),
             planar_reflection_roughness_cutoff: default_env_planar_reflection_roughness_cutoff(),
+            shadow_cascade_enabled: false,
+            shadow_cascade_split_m: default_env_shadow_cascade_split_m(),
+            planar_reflection_normal: default_env_planar_reflection_normal(),
+            planar_reflection_blur: default_env_planar_reflection_blur(),
         }
     }
 
@@ -668,6 +722,10 @@ impl EnvironmentSettings {
             planar_reflection_height: 0.0,
             planar_reflection_intensity: default_env_planar_reflection_intensity(),
             planar_reflection_roughness_cutoff: default_env_planar_reflection_roughness_cutoff(),
+            shadow_cascade_enabled: false,
+            shadow_cascade_split_m: default_env_shadow_cascade_split_m(),
+            planar_reflection_normal: default_env_planar_reflection_normal(),
+            planar_reflection_blur: default_env_planar_reflection_blur(),
         }
     }
 
@@ -762,9 +820,18 @@ impl EnvironmentSettings {
             || !self.planar_reflection_height.is_finite()
             || !self.planar_reflection_intensity.is_finite()
             || !self.planar_reflection_roughness_cutoff.is_finite()
+            || !self.shadow_cascade_split_m.is_finite()
+            || self.planar_reflection_normal.iter().any(|c| !c.is_finite())
+            || !self.planar_reflection_blur.is_finite()
         {
             return Err(crate::error::CoreError::OutOfBounds);
         }
+        let planar_n_raw = glam::Vec3::from_array(self.planar_reflection_normal);
+        let planar_n = if planar_n_raw.length_squared() > 1e-6 {
+            planar_n_raw.normalize().to_array()
+        } else {
+            default_env_planar_reflection_normal()
+        };
         let clamp_rgb = |c: [f32; 3]| {
             [
                 c[0].clamp(0.0, 1.0),
@@ -804,6 +871,10 @@ impl EnvironmentSettings {
             planar_reflection_roughness_cutoff: self
                 .planar_reflection_roughness_cutoff
                 .clamp(0.05, 1.0),
+            shadow_cascade_enabled: self.shadow_cascade_enabled,
+            shadow_cascade_split_m: self.shadow_cascade_split_m.clamp(2.0, 30.0),
+            planar_reflection_normal: planar_n,
+            planar_reflection_blur: self.planar_reflection_blur.clamp(0.0, 2.0),
         })
     }
 }
@@ -911,6 +982,14 @@ fn default_node_dissolve_noise_scale() -> f32 {
     6.0
 }
 
+fn default_node_dissolve_edge_color() -> [f32; 3] {
+    [1.0, 0.45, 0.08]
+}
+
+fn default_node_dissolve_edge_intensity() -> f32 {
+    3.0
+}
+
 /// Per-node visual tint, roughness offset, wrap/SSS, and Fresnel/noise dissolve override
 /// applied at render time without duplicating palette slots (`C3b`, extended in `C2b`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -936,6 +1015,15 @@ pub struct NodeMaterialOverride {
     /// Procedural noise dissolve clip threshold (`0.0..=1.0`, default `0.0`, `C2b`).
     #[serde(default)]
     pub dissolve_threshold: f32,
+    /// Emissive dissolve burn-edge band width above `dissolve_threshold` (`0.0..=0.5`, default `0.0`, `AR3.2`).
+    #[serde(default)]
+    pub dissolve_edge_width: f32,
+    /// Emissive dissolve burn-edge sRGB color (`0.0..=1.0`, default `[1.0, 0.45, 0.08]`, `AR3.2`).
+    #[serde(default = "default_node_dissolve_edge_color")]
+    pub dissolve_edge_color: [f32; 3],
+    /// Emissive dissolve burn-edge HDR intensity multiplier (`0.0..=20.0`, default `3.0`, `AR3.2`).
+    #[serde(default = "default_node_dissolve_edge_intensity")]
+    pub dissolve_edge_intensity: f32,
 }
 
 impl Default for NodeMaterialOverride {
@@ -948,6 +1036,9 @@ impl Default for NodeMaterialOverride {
             fresnel_fade_power: 0.0,
             dissolve_noise_scale: default_node_dissolve_noise_scale(),
             dissolve_threshold: 0.0,
+            dissolve_edge_width: 0.0,
+            dissolve_edge_color: default_node_dissolve_edge_color(),
+            dissolve_edge_intensity: default_node_dissolve_edge_intensity(),
         }
     }
 }
@@ -962,6 +1053,9 @@ impl NodeMaterialOverride {
             || !self.fresnel_fade_power.is_finite()
             || !self.dissolve_noise_scale.is_finite()
             || !self.dissolve_threshold.is_finite()
+            || !self.dissolve_edge_width.is_finite()
+            || self.dissolve_edge_color.iter().any(|c| !c.is_finite())
+            || !self.dissolve_edge_intensity.is_finite()
         {
             return Err(crate::error::CoreError::OutOfBounds);
         }
@@ -981,14 +1075,22 @@ impl NodeMaterialOverride {
             fresnel_fade_power: self.fresnel_fade_power.clamp(0.0, 8.0),
             dissolve_noise_scale: self.dissolve_noise_scale.clamp(0.5, 64.0),
             dissolve_threshold: self.dissolve_threshold.clamp(0.0, 1.0),
+            dissolve_edge_width: self.dissolve_edge_width.clamp(0.0, 0.5),
+            dissolve_edge_color: [
+                self.dissolve_edge_color[0].clamp(0.0, 1.0),
+                self.dissolve_edge_color[1].clamp(0.0, 1.0),
+                self.dissolve_edge_color[2].clamp(0.0, 1.0),
+            ],
+            dissolve_edge_intensity: self.dissolve_edge_intensity.clamp(0.0, 20.0),
         })
     }
 
-    /// Returns `true` when wrap/SSS, Fresnel soft-edge fade, or procedural noise dissolve is active (`C2b`).
+    /// Returns `true` when wrap/SSS, Fresnel soft-edge fade, or procedural noise dissolve is active (`C2b`, `AR3.2`).
     pub fn has_c2b_shading(&self) -> bool {
         self.wrap_sss_strength > 1e-4
             || self.fresnel_fade_power > 1e-4
             || self.dissolve_threshold > 1e-4
+            || self.dissolve_edge_width > 1e-4
     }
 
     /// Returns `true` when this override has no visual effect.
@@ -1198,6 +1300,9 @@ pub struct SceneState {
     pub npr_look: NprLookParams,
     #[serde(default)]
     pub post_process: PostProcessSettings,
+    /// Optional 3D `.cube` color grading LUT applied during HDR post-composite (`AR3.2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_grading_lut: Option<Arc<super::lut3d::ColorGradingLut3D>>,
     #[serde(default)]
     pub sumie: SumieSettings,
     #[serde(default)]
@@ -1405,6 +1510,7 @@ impl SceneState {
             node_material_overrides: BTreeMap::new(),
             npr_look: NprLookParams::default(),
             post_process: PostProcessSettings::default(),
+            color_grading_lut: None,
             sumie: SumieSettings::default(),
             environment: EnvironmentSettings::default(),
             lighting: LightingSettings::default(),
