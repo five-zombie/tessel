@@ -710,6 +710,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 || !material.triplanar_scale.is_finite()
                 || !material.triplanar_sharpness.is_finite()
                 || !material.lightmap_intensity.is_finite()
+                || !material.lightmap_hdr_range.is_finite()
             {
                 return Err(CoreError::OutOfBounds);
             }
@@ -761,8 +762,10 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 triplanar_mapping: material.triplanar_mapping,
                 triplanar_scale: material.triplanar_scale.clamp(0.05, 64.0),
                 triplanar_sharpness: material.triplanar_sharpness.clamp(1.0, 16.0),
+                triplanar_local_space: material.triplanar_local_space,
                 billboard_mode: material.billboard_mode,
                 lightmap_intensity: material.lightmap_intensity.clamp(0.0, 4.0),
+                lightmap_hdr_range: material.lightmap_hdr_range.clamp(0.0, 64.0),
             };
             let mesh = LowPolyMesh::cow_mut(
                 scene
@@ -1271,6 +1274,36 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             let previous = mesh.ao_map.as_ref().map(MeshTexture::share);
             mesh.ao_map = ao_map.clone();
             UndoDelta::RestoreMeshAoMap {
+                node_id: *node_id,
+                previous,
+            }
+        }
+        Command::SetMeshRoughnessMap {
+            node_id,
+            roughness_map,
+        } => {
+            if let Some(tex) = roughness_map {
+                let expected = (tex.width as usize)
+                    .checked_mul(tex.height as usize)
+                    .and_then(|px| px.checked_mul(4));
+                if tex.width == 0
+                    || tex.height == 0
+                    || tex.width > crate::mesh::MAX_MESH_TEX_SIZE
+                    || tex.height > crate::mesh::MAX_MESH_TEX_SIZE
+                    || expected != Some(tex.rgba.len())
+                {
+                    return Err(CoreError::OutOfBounds);
+                }
+            }
+            let mesh = LowPolyMesh::cow_mut(
+                scene
+                    .lowpoly_meshes
+                    .get_mut(node_id)
+                    .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?,
+            );
+            let previous = mesh.roughness_map.as_ref().map(MeshTexture::share);
+            mesh.roughness_map = roughness_map.clone();
+            UndoDelta::RestoreMeshRoughnessMap {
                 node_id: *node_id,
                 previous,
             }
@@ -1889,9 +1922,9 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 return Err(CoreError::OutOfBounds);
             }
             let previous = Arc::clone(mesh_arc);
-            LowPolyMesh::cow_mut(mesh_arc)
-                .modifiers
-                .push(modifier.clone());
+            let mesh_mut = LowPolyMesh::cow_mut(mesh_arc);
+            mesh_mut.modifiers.push(modifier.clone());
+            mesh_mut.mark_dirty();
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: previous,
@@ -1906,7 +1939,9 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 return Err(CoreError::OutOfBounds);
             }
             let previous = Arc::clone(mesh_arc);
-            LowPolyMesh::cow_mut(mesh_arc).modifiers.remove(*index);
+            let mesh_mut = LowPolyMesh::cow_mut(mesh_arc);
+            mesh_mut.modifiers.remove(*index);
+            mesh_mut.mark_dirty();
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: previous,

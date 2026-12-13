@@ -402,6 +402,13 @@ impl UndoDelta {
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
                 LowPolyMesh::cow_mut(mesh_arc).ao_map = previous.as_deref().cloned();
             }
+            Self::RestoreMeshRoughnessMap { node_id, previous } => {
+                let mesh_arc = scene
+                    .lowpoly_meshes
+                    .get_mut(node_id)
+                    .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+                LowPolyMesh::cow_mut(mesh_arc).roughness_map = previous.as_deref().cloned();
+            }
             Self::RestoreMeshLightmap { node_id, previous } => {
                 let mesh_arc = scene
                     .lowpoly_meshes
@@ -796,6 +803,14 @@ impl UndoDelta {
                     scene.mesh_instances.remove(node_id);
                 }
             },
+            Self::RestoreMeshInstanceTints { node_id, previous } => match previous {
+                Some(t) => {
+                    scene.mesh_instance_tints.insert(*node_id, t.clone());
+                }
+                None => {
+                    scene.mesh_instance_tints.remove(node_id);
+                }
+            },
             Self::RestoreLookDevPreset(prev) => {
                 scene.lookdev_preset = *prev;
             }
@@ -839,6 +854,30 @@ impl UndoDelta {
                     return Err(CoreError::DecalNotFound(*node_id));
                 }
                 scene.decals.insert(*node_id, previous.clone());
+            }
+            Self::RestoreDecalTexture {
+                texture_id,
+                previous_texture,
+                previous_normal_map,
+            } => {
+                match previous_texture {
+                    Some(tex) => {
+                        scene.decal_textures.insert(texture_id.clone(), tex.clone());
+                    }
+                    None => {
+                        scene.decal_textures.remove(texture_id);
+                    }
+                }
+                match previous_normal_map {
+                    Some(nm) => {
+                        scene
+                            .decal_normal_maps
+                            .insert(texture_id.clone(), nm.clone());
+                    }
+                    None => {
+                        scene.decal_normal_maps.remove(texture_id);
+                    }
+                }
             }
             Self::RestoreNodeMaterialOverride { node_id, previous } => match previous {
                 Some(ov) => {

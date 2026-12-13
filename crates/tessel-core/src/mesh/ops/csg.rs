@@ -1742,12 +1742,13 @@ fn run_csg_pass(
         return Err(CoreError::OutOfBounds);
     }
 
-    Ok(LowPolyMesh {
+    let mut out_mesh = LowPolyMesh {
         vertices: out_vertices,
         faces: out_faces,
         texture: mesh_a.texture.clone(),
         normal_map: mesh_a.normal_map.clone(),
         ao_map: mesh_a.ao_map.clone(),
+        roughness_map: mesh_a.roughness_map.clone(),
         lightmap: None,
         matcap_map: mesh_a.matcap_map.clone(),
         face_sdf_map: mesh_a.face_sdf_map.clone(),
@@ -1767,7 +1768,189 @@ fn run_csg_pass(
         material: mesh_a.material,
         skin_weights: BTreeMap::new(),
         morphs: Default::default(),
-    })
+    };
+    let _ = remerge_coplanar_quads(&mut out_mesh);
+    Ok(out_mesh)
+}
+
+/// Dissolves unnecessary interior triangulation diagonals shared by coplanar, same-material
+/// triangle pairs into strictly convex manifold quads (`AR4.2`, `au-024`), producing cleaner
+/// architectural CSG topology ready for `mesh_loop_cut`. Returns the number of merged quads.
+pub fn remerge_coplanar_quads(mesh: &mut LowPolyMesh) -> usize {
+    const COPLANAR_MIN_DOT: f32 = 0.9995;
+    const MIN_CORNER_SIN: f32 = 0.08;
+
+    let face_count = mesh.faces.len();
+    if face_count < 2 {
+        return 0;
+    }
+
+    // Precompute unit normals for triangle faces and index undirected edges.
+    type EdgeTriIncidence = Vec<(usize, usize, usize)>;
+    let mut tri_normals: Vec<Option<Vec3>> = vec![None; face_count];
+    let mut edge_adj: BTreeMap<(usize, usize), EdgeTriIncidence> = BTreeMap::new();
+    for (fi, face) in mesh.faces.iter().enumerate() {
+        if face.vertices.len() != 3 {
+            continue;
+        }
+        let (a, b, c) = (face.vertices[0], face.vertices[1], face.vertices[2]);
+        let (Some(&pa), Some(&pb), Some(&pc)) = (
+            mesh.vertices.get(a),
+            mesh.vertices.get(b),
+            mesh.vertices.get(c),
+        ) else {
+            continue;
+        };
+        let n = (pb - pa).cross(pc - pa);
+        let len_sq = n.length_squared();
+        if len_sq <= 1e-12 {
+            continue;
+        }
+        tri_normals[fi] = Some(n / len_sq.sqrt());
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            let key = if u < v { (u, v) } else { (v, u) };
+            edge_adj.entry(key).or_default().push((fi, u, v));
+        }
+    }
+
+    struct QuadCandidate {
+        score: f32,
+        t0: usize,
+        t1: usize,
+        quad: [usize; 4],
+        mat: PaletteIndex,
+    }
+
+    let mut candidates: Vec<QuadCandidate> = Vec::new();
+    for incident in edge_adj.values() {
+        if incident.len() != 2 {
+            continue;
+        }
+        let (t0, u0, v0) = incident[0];
+        let (t1, u1, v1) = incident[1];
+        if t0 == t1 {
+            continue;
+        }
+        // Require opposite directed half-edges (manifold consistent CCW orientation).
+        if !(u0 == v1 && v0 == u1) {
+            continue;
+        }
+        let mat0 = mesh.faces[t0].material;
+        if mat0 != mesh.faces[t1].material {
+            continue;
+        }
+        let (Some(n0), Some(n1)) = (tri_normals[t0], tri_normals[t1]) else {
+            continue;
+        };
+        if n0.dot(n1) < COPLANAR_MIN_DOT {
+            continue;
+        }
+        let Some(&opp0) = mesh.faces[t0]
+            .vertices
+            .iter()
+            .find(|&&vi| vi != u0 && vi != v0)
+        else {
+            continue;
+        };
+        let Some(&opp1) = mesh.faces[t1]
+            .vertices
+            .iter()
+            .find(|&&vi| vi != u1 && vi != v1)
+        else {
+            continue;
+        };
+        if opp0 == opp1 || opp0 == u0 || opp0 == v0 || opp1 == u0 || opp1 == v0 {
+            continue;
+        }
+        // Winding: t0 has directed edge u0 -> v0 -> opp0, t1 has v0 -> u0 -> opp1,
+        // so the merged CCW boundary around the dissolved diagonal (u0, v0) is [u0, opp1, v0, opp0].
+        let quad = [u0, opp1, v0, opp0];
+        let (Some(&p0), Some(&p1), Some(&p2), Some(&p3)) = (
+            mesh.vertices.get(quad[0]),
+            mesh.vertices.get(quad[1]),
+            mesh.vertices.get(quad[2]),
+            mesh.vertices.get(quad[3]),
+        ) else {
+            continue;
+        };
+        let pts = [p0, p1, p2, p3];
+        let mut min_sin = f32::INFINITY;
+        let mut min_edge = f32::INFINITY;
+        let mut max_edge = 0.0f32;
+        let mut convex = true;
+        for k in 0..4 {
+            let prev = pts[(k + 3) % 4];
+            let curr = pts[k];
+            let next = pts[(k + 1) % 4];
+            let e_in = curr - prev;
+            let e_out = next - curr;
+            let len_in = e_in.length();
+            let len_out = e_out.length();
+            if len_in <= 1e-6 || len_out <= 1e-6 {
+                convex = false;
+                break;
+            }
+            min_edge = min_edge.min(len_out);
+            max_edge = max_edge.max(len_out);
+            let cross = e_in.cross(e_out);
+            let sin_angle = cross.dot(n0) / (len_in * len_out);
+            if !sin_angle.is_finite() || sin_angle < MIN_CORNER_SIN {
+                convex = false;
+                break;
+            }
+            min_sin = min_sin.min(sin_angle);
+        }
+        if !convex {
+            continue;
+        }
+        let aspect = (min_edge / max_edge.max(1e-6)).clamp(0.0, 1.0);
+        let score = min_sin * 0.75 + aspect * 0.25;
+        let (lo_t, hi_t) = if t0 < t1 { (t0, t1) } else { (t1, t0) };
+        candidates.push(QuadCandidate {
+            score,
+            t0: lo_t,
+            t1: hi_t,
+            quad,
+            mat: mat0,
+        });
+    }
+
+    if candidates.is_empty() {
+        return 0;
+    }
+
+    candidates.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.t0.cmp(&b.t0))
+            .then_with(|| a.t1.cmp(&b.t1))
+    });
+
+    let mut consumed = vec![false; face_count];
+    let mut merged_faces: Vec<Face> = Vec::with_capacity(face_count);
+    let mut merged_count = 0usize;
+    for cand in candidates {
+        if consumed[cand.t0] || consumed[cand.t1] {
+            continue;
+        }
+        consumed[cand.t0] = true;
+        consumed[cand.t1] = true;
+        merged_faces.push(Face::new(cand.quad.to_vec(), cand.mat));
+        merged_count += 1;
+    }
+
+    if merged_count == 0 {
+        return 0;
+    }
+
+    for (fi, face) in mesh.faces.iter().enumerate() {
+        if !consumed[fi] {
+            merged_faces.push(face.clone());
+        }
+    }
+    mesh.faces = merged_faces;
+    mesh.mark_dirty();
+    merged_count
 }
 
 /// Performs a manifold-safe CSG Boolean (`Union`, `Difference`, or `Intersection`) between
@@ -1985,5 +2168,28 @@ mod tests {
         let b = create_primitive(PrimitiveKind::Cube, 1.0, mat);
         let far = Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0));
         assert!(boolean_meshes(&a, Mat4::IDENTITY, &b, far, CsgOperation::Intersection).is_err());
+    }
+
+    #[test]
+    fn ar4_2_csg_boolean_remerges_coplanar_quads_for_clean_topology() {
+        let mat = PaletteIndex::new(1).unwrap();
+        let a = create_primitive(PrimitiveKind::Cube, 2.0, mat);
+        let b = create_primitive(PrimitiveKind::Cube, 1.0, mat);
+        let offset = Mat4::from_translation(Vec3::new(1.0, 0.0, 0.0));
+        let res = boolean_meshes(&a, Mat4::IDENTITY, &b, offset, CsgOperation::Difference).unwrap();
+        assert!(
+            res.is_watertight,
+            "quad-remerged CSG mesh must stay watertight"
+        );
+        let quad_count = res
+            .mesh
+            .faces
+            .iter()
+            .filter(|f| f.vertices.len() == 4)
+            .count();
+        assert!(
+            quad_count >= 4,
+            "coplanar quad re-merging must dissolve flat CSG diagonals into clean quads (got {quad_count} quads)"
+        );
     }
 }

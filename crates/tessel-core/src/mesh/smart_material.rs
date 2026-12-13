@@ -157,6 +157,8 @@ pub struct SmartMaterialOutput {
     pub ao_map: Option<MeshTexture>,
     /// Auto-generated tangent-space normal/bump map when `bump_strength > 0.0` (`C3a`).
     pub normal_map: Option<MeshTexture>,
+    /// Auto-generated per-texel roughness map when `roughness_variation > 0.0` (`AR4.1`, glTF ORM green channel).
+    pub roughness_map: Option<MeshTexture>,
     /// Deterministic micro-roughness offset suggestion (`-0.25..=0.25`) derived from surface noise (`C3a`).
     pub suggested_roughness_offset: f32,
     pub covered_texels: usize,
@@ -215,55 +217,59 @@ pub fn generate_smart_material_texture(
 
     let use_noise = params.noise_kind != SmartMaterialNoiseKind::None;
     let want_bump = bump_strength > 1e-4;
+    let want_roughness_map = roughness_var > 1e-4;
 
     // Evaluate optional procedural surface noise & heightfield (either triplanar 3D or UV 2D).
-    let (height_field, noise_rgb_shift, covered_mask) = if use_noise || want_bump {
-        let (covered, pos_buf, norm_buf) = rasterize_mesh_pos_normal(mesh, w);
-        let mut heights = vec![0.5f32; pixel_count];
-        let mut shifts = vec![[0.0f32; 3]; pixel_count];
-        let wf = w as f32;
-        let hf = h as f32;
-        for py in 0..h {
-            let tv = (py as f32 + 0.5) / hf;
-            for px in 0..w {
-                let idx = (py as usize) * (w as usize) + (px as usize);
-                if params.triplanar && !covered[idx] {
-                    continue;
-                }
-                let (h_val, rgb_shift) = if use_noise {
-                    if params.triplanar {
-                        eval_triplanar_noise(
-                            params.noise_kind,
-                            pos_buf[idx],
-                            norm_buf[idx],
-                            noise_scale,
-                            tri_sharpness,
-                            params.seed,
-                        )
-                    } else {
-                        eval_smart_noise_2d(
-                            params.noise_kind,
-                            [((px as f32 + 0.5) / wf) * noise_scale, tv * noise_scale],
-                            params.seed,
-                        )
+    let (height_field, noise_rgb_shift, covered_mask) =
+        if use_noise || want_bump || want_roughness_map {
+            let (covered, pos_buf, norm_buf) = rasterize_mesh_pos_normal(mesh, w);
+            let mut heights = vec![0.5f32; pixel_count];
+            let mut shifts = vec![[0.0f32; 3]; pixel_count];
+            let wf = w as f32;
+            let hf = h as f32;
+            for py in 0..h {
+                let tv = (py as f32 + 0.5) / hf;
+                for px in 0..w {
+                    let idx = (py as usize) * (w as usize) + (px as usize);
+                    if params.triplanar && !covered[idx] {
+                        continue;
                     }
-                } else {
-                    (0.5, [0.0, 0.0, 0.0])
-                };
-                heights[idx] = h_val;
-                shifts[idx] = rgb_shift;
+                    let (h_val, rgb_shift) = if use_noise {
+                        if params.triplanar {
+                            eval_triplanar_noise(
+                                params.noise_kind,
+                                pos_buf[idx],
+                                norm_buf[idx],
+                                noise_scale,
+                                tri_sharpness,
+                                params.seed,
+                            )
+                        } else {
+                            eval_smart_noise_2d(
+                                params.noise_kind,
+                                [((px as f32 + 0.5) / wf) * noise_scale, tv * noise_scale],
+                                params.seed,
+                            )
+                        }
+                    } else {
+                        (0.5, [0.0, 0.0, 0.0])
+                    };
+                    heights[idx] = h_val;
+                    shifts[idx] = rgb_shift;
+                }
             }
-        }
-        if params.triplanar && dilation_px > 0 {
-            dilate_f32_field(&mut heights, &covered, w, dilation_px);
-            dilate_rgb_f32_field(&mut shifts, &covered, w, dilation_px);
-        }
-        (Some(heights), Some(shifts), Some(covered))
-    } else {
-        (None, None, None)
-    };
+            if params.triplanar && dilation_px > 0 {
+                dilate_f32_field(&mut heights, &covered, w, dilation_px);
+                dilate_rgb_f32_field(&mut shifts, &covered, w, dilation_px);
+            }
+            (Some(heights), Some(shifts), Some(covered))
+        } else {
+            (None, None, None)
+        };
 
     let mut composite_heights = want_bump.then(|| vec![0.5f32; pixel_count]);
+    let base_roughness = finite_clamp(mesh.material.roughness, 0.05, 1.0, 0.85);
+    let mut roughness_field = want_roughness_map.then(|| vec![base_roughness; pixel_count]);
     let mut height_dev_accum = 0.0f64;
     let mut height_dev_count = 0u64;
 
@@ -319,6 +325,13 @@ pub fn generate_smart_material_texture(
             let combined = (micro_h - dirt_mask * 0.14 + edge_mask * 0.08).clamp(0.0, 1.0);
             ch[i] = combined;
         }
+        if let Some(rf) = roughness_field.as_mut() {
+            // Per-texel micro-roughness map (`AR4.1`): micro-height variation + rougher cavity dirt
+            // + slightly polished convex edge wear.
+            let delta = (micro_h - 0.5) * roughness_var * 2.0 + dirt_mask * (roughness_var * 0.4)
+                - edge_mask * (roughness_var * 0.35);
+            rf[i] = (base_roughness + delta).clamp(0.05, 1.0);
+        }
     }
 
     let normal_map = composite_heights.map(|mut ch| {
@@ -328,6 +341,24 @@ pub fn generate_smart_material_texture(
             }
         }
         heightfield_to_normal_map(&ch, w, bump_strength, false)
+    });
+
+    let roughness_map = roughness_field.map(|mut rf| {
+        if let Some(covered) = covered_mask.as_ref() {
+            if dilation_px > 0 {
+                dilate_f32_field(&mut rf, covered, w, dilation_px);
+            }
+        }
+        let mut r_rgba = Vec::with_capacity(pixel_count * 4);
+        for v in rf {
+            let b = float_to_u8(v);
+            r_rgba.extend_from_slice(&[b, b, b, 255]);
+        }
+        MeshTexture {
+            width: w,
+            height: h,
+            rgba: r_rgba,
+        }
     });
 
     let suggested_roughness_offset = if roughness_var > 1e-4 && height_dev_count > 0 {
@@ -345,6 +376,7 @@ pub fn generate_smart_material_texture(
         },
         ao_map: Some(ao_tex),
         normal_map,
+        roughness_map,
         suggested_roughness_offset,
         covered_texels: baked.covered_texels,
     })
@@ -1049,5 +1081,37 @@ mod tests {
             }
             prev_albedos.push(out.albedo.rgba);
         }
+    }
+
+    #[test]
+    fn ar4_1_roughness_variation_generates_per_texel_roughness_map() {
+        let mat = PaletteIndex::new(1).unwrap();
+        let mesh = create_primitive(PrimitiveKind::Cube, 1.0, mat);
+        let mut params = SmartMaterialParams::from_base(Rgba8::rgb(130, 125, 118));
+        params.resolution = 32;
+        params.samples = 8;
+        params.noise_kind = SmartMaterialNoiseKind::StoneGrain;
+        params.roughness_variation = 0.0;
+        let without = generate_smart_material_texture(&mesh, &params).unwrap();
+        assert!(without.roughness_map.is_none());
+
+        params.roughness_variation = 0.35;
+        let with = generate_smart_material_texture(&mesh, &params).unwrap();
+        let rm = with
+            .roughness_map
+            .as_ref()
+            .expect("roughness_variation > 0 must generate per-texel roughness_map");
+        assert_eq!((rm.width, rm.height), (32, 32));
+        let mut min_g = 255u8;
+        let mut max_g = 0u8;
+        for px in rm.rgba.as_chunks::<4>().0 {
+            min_g = min_g.min(px[1]);
+            max_g = max_g.max(px[1]);
+            assert_eq!(px[3], 255);
+        }
+        assert!(
+            max_g > min_g + 10,
+            "roughness_map green channel must vary across texels (min={min_g}, max={max_g})"
+        );
     }
 }

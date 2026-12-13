@@ -428,6 +428,11 @@ pub enum Command {
         node_id: NodeId,
         ao_map: Option<MeshTexture>,
     },
+    /// Sets or clears a per-texel roughness map for glTF 2.0 ORM export (`AR4.1`).
+    SetMeshRoughnessMap {
+        node_id: NodeId,
+        roughness_map: Option<MeshTexture>,
+    },
     SetMeshLightmap {
         node_id: NodeId,
         lightmap: Option<MeshTexture>,
@@ -832,6 +837,11 @@ pub enum Command {
         node_id: NodeId,
         transforms: Vec<Transform>,
     },
+    /// Sets or clears per-instance RGBA color tints aligned with `SceneState::mesh_instances` (`AR4.2`).
+    SetMeshInstanceTints {
+        node_id: NodeId,
+        tints: Vec<[f32; 4]>,
+    },
     SetLookDevPreset {
         preset: crate::scene::LookDevPreset,
     },
@@ -874,6 +884,13 @@ pub enum Command {
     UpdateDecalNode {
         node_id: NodeId,
         decal: crate::scene::DecalNode,
+    },
+    /// Uploads or clears named custom RGBA albedo and/or tangent-space normal map textures
+    /// referenced by `DecalNode::texture_id` (`AR3.3`).
+    SetDecalTexture {
+        texture_id: String,
+        texture: Option<crate::mesh::MeshTexture>,
+        normal_map: Option<crate::mesh::MeshTexture>,
     },
     /// Paints a directional/vertical vertex-color gradient across a `LowPolyMesh` (`C3b`).
     PaintMeshGradient {
@@ -1077,6 +1094,10 @@ pub enum UndoDelta {
         node_id: NodeId,
         previous: Option<Arc<MeshTexture>>,
     },
+    RestoreMeshRoughnessMap {
+        node_id: NodeId,
+        previous: Option<Arc<MeshTexture>>,
+    },
     RestoreMeshLightmap {
         node_id: NodeId,
         previous: Option<Arc<MeshTexture>>,
@@ -1228,6 +1249,10 @@ pub enum UndoDelta {
         node_id: NodeId,
         previous: Option<Vec<Transform>>,
     },
+    RestoreMeshInstanceTints {
+        node_id: NodeId,
+        previous: Option<Vec<[f32; 4]>>,
+    },
     RestoreLookDevPreset(crate::scene::LookDevPreset),
     RestoreCameraBookmarks(Vec<crate::scene::CameraBookmark>),
     RestoreReferencePlanes(Vec<crate::scene::ReferenceImagePlane>),
@@ -1249,6 +1274,11 @@ pub enum UndoDelta {
     RestoreDecalNode {
         node_id: NodeId,
         previous: crate::scene::DecalNode,
+    },
+    RestoreDecalTexture {
+        texture_id: String,
+        previous_texture: Option<crate::mesh::MeshTexture>,
+        previous_normal_map: Option<crate::mesh::MeshTexture>,
     },
     RestoreNodeMaterialOverride {
         node_id: NodeId,
@@ -1403,6 +1433,7 @@ impl Command {
             | Self::SetNodeExtras { .. }
             | Self::SetCollisionHull { .. }
             | Self::SetMeshInstances { .. }
+            | Self::SetMeshInstanceTints { .. }
             | Self::SetLookDevPreset { .. }
             | Self::SaveCameraBookmark { .. }
             | Self::DeleteCameraBookmark { .. }
@@ -1416,6 +1447,7 @@ impl Command {
             | Self::UpdateLightNode { .. }
             | Self::AddDecalNode { .. }
             | Self::UpdateDecalNode { .. }
+            | Self::SetDecalTexture { .. }
             | Self::SetNodeMaterialOverride { .. }
             | Self::RemapPaletteIndex { .. }
             | Self::PruneUnusedPalette
@@ -1494,6 +1526,7 @@ impl Command {
             | Self::SetMeshTexture { .. }
             | Self::SetMeshNormalMap { .. }
             | Self::SetMeshAoMap { .. }
+            | Self::SetMeshRoughnessMap { .. }
             | Self::SetMeshLightmap { .. }
             | Self::SetMeshNprSlot { .. }
             | Self::SetMeshUvSeams { .. }
@@ -1606,6 +1639,7 @@ pub(super) fn bump_mesh_versions_for_delta(delta: &UndoDelta, scene: &mut SceneS
         | UndoDelta::RestoreMeshTextureFull { node_id, .. }
         | UndoDelta::RestoreMeshNormalMap { node_id, .. }
         | UndoDelta::RestoreMeshAoMap { node_id, .. }
+        | UndoDelta::RestoreMeshRoughnessMap { node_id, .. }
         | UndoDelta::RestoreMeshLightmap { node_id, .. }
         | UndoDelta::RestoreMeshNprSlot { node_id, .. }
         | UndoDelta::RestoreMeshVertexPositions { node_id, .. }
@@ -1664,6 +1698,7 @@ pub(super) fn bump_generation_counters_for_delta(delta: &UndoDelta, scene: &mut 
         }
         UndoDelta::RestoreLightNode { .. }
         | UndoDelta::RestoreDecalNode { .. }
+        | UndoDelta::RestoreDecalTexture { .. }
         | UndoDelta::RestoreNodeVisibility { .. }
         | UndoDelta::RestoreAnimationPlayback { .. } => {
             scene.bump_lighting_gen();
@@ -1709,6 +1744,7 @@ pub(super) fn bump_generation_counters_for_delta(delta: &UndoDelta, scene: &mut 
         | UndoDelta::RestoreMeshTextureFull { .. }
         | UndoDelta::RestoreMeshNormalMap { .. }
         | UndoDelta::RestoreMeshAoMap { .. }
+        | UndoDelta::RestoreMeshRoughnessMap { .. }
         | UndoDelta::RestoreMeshLightmap { .. }
         | UndoDelta::RestoreMeshNprSlot { .. }
         | UndoDelta::RestoreMeshVertexPositions { .. }
@@ -1743,6 +1779,7 @@ pub(super) fn bump_generation_counters_for_delta(delta: &UndoDelta, scene: &mut 
         | UndoDelta::RestoreNodeExtras { .. }
         | UndoDelta::RestoreCollisionHull { .. }
         | UndoDelta::RestoreMeshInstances { .. }
+        | UndoDelta::RestoreMeshInstanceTints { .. }
         | UndoDelta::RestoreNodeMaterialOverride { .. }
         | UndoDelta::RestorePaletteRemap { .. }
         | UndoDelta::RestorePrunedPalette(..) => {

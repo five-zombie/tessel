@@ -2,6 +2,7 @@ use glam::{Mat3, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
+use crate::mesh::{MeshTexture, MAX_MESH_TEX_SIZE};
 
 use super::nano::NodeId;
 use super::state::{SceneState, MAX_NODE_HIERARCHY_DEPTH};
@@ -170,6 +171,36 @@ pub struct DecalNode {
     /// Independent decal enable switch (in addition to `SceneNode::visible`, default `true`).
     #[serde(default = "default_decal_enabled")]
     pub enabled: bool,
+    /// Optional embedded custom RGBA albedo image texture (`AR3.3`). When `None`, `SceneState::decal_textures`
+    /// is checked using `texture_id` before falling back to the procedural preset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_texture: Option<MeshTexture>,
+    /// Optional tangent-space normal map blended onto underlying surfaces in `DecalPass` (`AR3.3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_map: Option<MeshTexture>,
+    /// Tangent-space normal-map blending strength (`0.0..=2.0`, default `0.0`, `AR3.3`).
+    #[serde(default)]
+    pub normal_strength: f32,
+}
+
+fn validate_optional_decal_texture(
+    tex: Option<MeshTexture>,
+) -> Result<Option<MeshTexture>, CoreError> {
+    let Some(t) = tex else {
+        return Ok(None);
+    };
+    if t.width == 0 || t.height == 0 || t.width > MAX_MESH_TEX_SIZE || t.height > MAX_MESH_TEX_SIZE
+    {
+        return Err(CoreError::OutOfBounds);
+    }
+    let expected = (t.width as usize)
+        .checked_mul(t.height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(CoreError::OutOfBounds)?;
+    if t.rgba.len() != expected {
+        return Err(CoreError::OutOfBounds);
+    }
+    Ok(Some(t))
 }
 
 impl Default for DecalNode {
@@ -192,6 +223,9 @@ impl DecalNode {
                 normal_fade: default_decal_normal_fade(),
                 seed: 0,
                 enabled: true,
+                custom_texture: None,
+                normal_map: None,
+                normal_strength: 0.0,
             },
             DecalPreset::Moss => Self {
                 box_extents: [0.65, 0.65, 0.3],
@@ -203,6 +237,9 @@ impl DecalNode {
                 normal_fade: default_decal_normal_fade(),
                 seed: 0,
                 enabled: true,
+                custom_texture: None,
+                normal_map: None,
+                normal_strength: 0.0,
             },
             DecalPreset::Stain => Self {
                 box_extents: [0.55, 0.8, 0.28],
@@ -214,6 +251,9 @@ impl DecalNode {
                 normal_fade: default_decal_normal_fade(),
                 seed: 0,
                 enabled: true,
+                custom_texture: None,
+                normal_map: None,
+                normal_strength: 0.0,
             },
             DecalPreset::Custom => Self {
                 box_extents: default_decal_box_extents(),
@@ -225,6 +265,9 @@ impl DecalNode {
                 normal_fade: default_decal_normal_fade(),
                 seed: 0,
                 enabled: true,
+                custom_texture: None,
+                normal_map: None,
+                normal_strength: 0.0,
             },
         }
     }
@@ -235,9 +278,12 @@ impl DecalNode {
             || self.color.iter().any(|c| !c.is_finite())
             || !self.opacity.is_finite()
             || !self.normal_fade.is_finite()
+            || !self.normal_strength.is_finite()
         {
             return Err(CoreError::OutOfBounds);
         }
+        let custom_texture = validate_optional_decal_texture(self.custom_texture)?;
+        let normal_map = validate_optional_decal_texture(self.normal_map)?;
         let texture_id = match self.texture_id {
             Some(raw) => {
                 let trimmed = raw.trim();
@@ -271,6 +317,9 @@ impl DecalNode {
             normal_fade: self.normal_fade.clamp(0.0, 0.99),
             seed: self.seed,
             enabled: self.enabled,
+            custom_texture,
+            normal_map,
+            normal_strength: self.normal_strength.clamp(0.0, 2.0),
         })
     }
 
@@ -460,6 +509,9 @@ mod tests {
             normal_fade: 1.5,
             seed: 42,
             enabled: true,
+            custom_texture: None,
+            normal_map: None,
+            normal_strength: 1.25,
         }
         .validated()
         .expect("finite values clamp cleanly");

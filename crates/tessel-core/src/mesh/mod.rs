@@ -22,7 +22,10 @@ pub mod uv_seam;
 pub mod vat;
 
 pub use bake::{bake_mesh_maps, bake_mesh_maps_in_scene, BakeMapKind, BakeParams, BakedMaps};
-pub use bake_gi::{GiBakeParams, MAX_GI_SCENE_BVH_TRIANGLES};
+pub use bake_gi::{
+    decode_rgbm_hdr, encode_rgbm_hdr, GiBakeParams, DEFAULT_HDR_LIGHTMAP_RANGE,
+    MAX_GI_SCENE_BVH_TRIANGLES, PARALLEL_GI_LIGHTMAP_MIN_RES,
+};
 pub use bvh::{MeshBvh, MeshBvhTriangle};
 pub use cage::ProxyCage;
 pub use face::Face;
@@ -48,23 +51,25 @@ pub use ops::{
     inset_faces_with_mirror_x, loop_cut_mesh, mesh_uvs_in_unit_square, mirror_x_quat, mirror_x_vec,
     move_mesh_vertices_proportional, move_mesh_vertices_symmetric, normalize_imported_mesh,
     normalize_lod_ratios, pack_companion_atlas, pack_texture_atlas, parse_facing_direction,
-    perlin_noise_3d, remap_mesh_uvs_to_atlas, select_faces_by_filter, select_vertices_by_filter,
-    simplex_noise_3d, symmetry_tolerance, symmetry_tolerance_from_vertices,
-    transform_mesh_vertices_symmetric, voxel_to_lowpoly_with_params, AtlasOptions, AtlasUvRect,
-    AutoUnwrapParams, AutoUnwrapReport, BillboardMode, BillboardParams, BillboardStyle,
-    BillboardTexturePreset, CsgBooleanResult, CsgOperation, DisplaceDirection, DisplaceNoiseKind,
-    DisplaceNoiseParams, LinearArrayParams, LoopCutParams, LoopCutResult, LoopCutTarget,
-    MeshBridgeMode, MeshBridgeParams, MeshBridgeResult, MeshImportNormalizeOptions,
-    MeshNormalizeReport, MeshSpatialFilter, PackedAtlas, ProportionalFalloff, RadialArrayParams,
-    TerrainParams, VoxelRemeshMode, VoxelRemeshParams, DEFAULT_ATLAS_MAX_SIZE,
-    DEFAULT_ATLAS_PADDING_PX, DEFAULT_AUTO_UNWRAP_ANGLE_DEG, DEFAULT_AUTO_UNWRAP_MARGIN,
-    DEFAULT_BILLBOARD_TEX_SIZE, DEFAULT_SPATIAL_NORMAL_MIN_DOT, MAX_ARRAY_COUNT,
+    perlin_noise_3d, rebake_lod_tangent_normal_map, remap_mesh_uvs_to_atlas,
+    remerge_coplanar_quads, select_faces_by_filter, select_vertices_by_filter, simplex_noise_3d,
+    symmetry_tolerance, symmetry_tolerance_from_vertices, transform_mesh_vertices_symmetric,
+    voxel_to_lowpoly_with_params, AtlasOptions, AtlasUvRect, AutoUnwrapParams, AutoUnwrapReport,
+    BillboardMode, BillboardParams, BillboardStyle, BillboardTexturePreset, CsgBooleanResult,
+    CsgOperation, DisplaceDirection, DisplaceNoiseKind, DisplaceNoiseParams, LinearArrayParams,
+    LoopCutParams, LoopCutResult, LoopCutTarget, MeshBridgeMode, MeshBridgeParams,
+    MeshBridgeResult, MeshImportNormalizeOptions, MeshNormalizeReport, MeshSpatialFilter,
+    PackedAtlas, ProportionalFalloff, RadialArrayParams, TerrainParams, VoxelRemeshMode,
+    VoxelRemeshParams, DEFAULT_ATLAS_MAX_SIZE, DEFAULT_ATLAS_PADDING_PX,
+    DEFAULT_AUTO_UNWRAP_ANGLE_DEG, DEFAULT_AUTO_UNWRAP_MARGIN, DEFAULT_BILLBOARD_TEX_SIZE,
+    DEFAULT_MARGIN_TARGET_TEXTURE_SIZE, DEFAULT_SPATIAL_NORMAL_MIN_DOT, MAX_ARRAY_COUNT,
     MAX_ATLAS_PADDING_PX, MAX_ATLAS_SIZE, MAX_AUTO_UNWRAP_ANGLE_DEG, MAX_AUTO_UNWRAP_MARGIN,
     MAX_BILLBOARD_TEX_SIZE, MAX_BRIDGE_REMESH_RESOLUTION, MAX_BRIDGE_SEGMENTS,
     MAX_BRIDGE_SMOOTH_ITERATIONS, MAX_CSG_INPUT_TRIANGLES, MAX_CSG_OUTPUT_TRIANGLES,
     MAX_LOD_LEVELS, MAX_LOOP_CUTS, MAX_ORGANIC_REMESH_GRID_CELLS,
     MAX_VOXEL_REMESH_SMOOTH_ITERATIONS, MIN_ATLAS_SIZE, MIN_AUTO_UNWRAP_ANGLE_DEG,
     MIN_BILLBOARD_TEX_SIZE, MIN_BRIDGE_REMESH_RESOLUTION, MIN_LOD_RATIO,
+    PARALLEL_LSCM_TRIANGLE_THRESHOLD,
 };
 pub use paint::{
     blend_rgba_over, evaluate_paint_falloff, paint_mesh_gradient, paint_mesh_spot_3d,
@@ -75,9 +80,9 @@ pub use pattern::{
 };
 pub use pipeline::{
     cleanup_mesh, evaluate_modifier_stack, extract_rgba_silhouette_and_palette, pack_orm_texture,
-    preflight_check_scene, preflight_check_scene_with_top_n, CollisionHull, ImageSilhouettePalette,
-    MeshModifier, PreflightHeavyNode, PreflightIssue, PreflightReport, PreflightSeverity,
-    SceneBudgetReport,
+    preflight_check_scene, preflight_check_scene_with_options, preflight_check_scene_with_top_n,
+    CollisionHull, ImageSilhouettePalette, MeshModifier, PreflightHeavyNode, PreflightIssue,
+    PreflightReport, PreflightSeverity, PreflightVramPreset, SceneBudgetReport,
 };
 pub use polyguard::{
     check_generated_triangle_limit, estimate_smooth_subdivide_counts, estimate_voxel_remesh_counts,

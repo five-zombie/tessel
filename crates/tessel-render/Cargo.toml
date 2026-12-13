@@ -9,7 +9,7 @@ bytemuck.workspace = true
 glam.workspace = true
 image.workspace = true
 rayon.workspace = true
-tessel-core = { path = "../tessel-core" }
+tessel-core = { path = "../tessel-core", features = ["parallel"] }
 thiserror.workspace = true
 tracing.workspace = true
 wgpu.workspace = true

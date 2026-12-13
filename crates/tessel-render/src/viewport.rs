@@ -702,8 +702,75 @@ fn hash_render_settings(scene: &SceneState) -> u64 {
             entry.decal.color[2],
             entry.decal.opacity,
             entry.decal.normal_fade,
+            entry.decal.normal_strength,
         ] {
             h = fnv1a_f32(h, v);
+        }
+        if let Some(tid) = entry.decal.texture_id.as_deref() {
+            h = fnv1a_step(h, 1);
+            for &b in tid.as_bytes() {
+                h = fnv1a_step(h, b);
+            }
+        } else {
+            h = fnv1a_step(h, 0);
+        }
+        let (opt_albedo, opt_normal) = scene.resolve_decal_textures(&entry.decal);
+        for opt_t in [opt_albedo, opt_normal] {
+            if let Some(t) = opt_t {
+                h = fnv1a_step(h, 1);
+                h = fnv1a_u64(h, u64::from(t.width));
+                h = fnv1a_u64(h, u64::from(t.height));
+                h = fnv1a_u64(h, t.rgba.len() as u64);
+                if let Some(first) = t.rgba.first() {
+                    h = fnv1a_step(h, *first);
+                }
+                if let Some(mid) = t.rgba.get(t.rgba.len() / 2) {
+                    h = fnv1a_step(h, *mid);
+                }
+                if let Some(last) = t.rgba.last() {
+                    h = fnv1a_step(h, *last);
+                }
+            } else {
+                h = fnv1a_step(h, 0);
+            }
+        }
+    }
+    h
+}
+
+fn has_active_modifiers(mesh: &tessel_core::LowPolyMesh) -> bool {
+    mesh.modifiers.iter().any(|m| match *m {
+        tessel_core::MeshModifier::Mirror { enabled, .. }
+        | tessel_core::MeshModifier::Bevel { enabled, .. }
+        | tessel_core::MeshModifier::Solidify { enabled, .. }
+        | tessel_core::MeshModifier::Decimate { enabled, .. } => enabled,
+    })
+}
+
+fn hash_mesh_modifiers(mut h: u64, modifiers: &[tessel_core::MeshModifier]) -> u64 {
+    h = fnv1a_u64(h, modifiers.len() as u64);
+    for m in modifiers {
+        match *m {
+            tessel_core::MeshModifier::Mirror { axis, enabled } => {
+                h = fnv1a_step(h, 1);
+                h = fnv1a_step(h, axis);
+                h = fnv1a_step(h, u8::from(enabled));
+            }
+            tessel_core::MeshModifier::Bevel { width, enabled } => {
+                h = fnv1a_step(h, 2);
+                h = fnv1a_f32(h, width);
+                h = fnv1a_step(h, u8::from(enabled));
+            }
+            tessel_core::MeshModifier::Solidify { thickness, enabled } => {
+                h = fnv1a_step(h, 3);
+                h = fnv1a_f32(h, thickness);
+                h = fnv1a_step(h, u8::from(enabled));
+            }
+            tessel_core::MeshModifier::Decimate { ratio, enabled } => {
+                h = fnv1a_step(h, 4);
+                h = fnv1a_f32(h, ratio);
+                h = fnv1a_step(h, u8::from(enabled));
+            }
         }
     }
     h
@@ -1447,6 +1514,10 @@ impl ViewportRenderer {
                 self.ssao_pass.depth_view(),
             );
             self.last_lut_fingerprint = next_lut_fp;
+            self.last_rendered_frame_key.set(None);
+        }
+        // Synchronize custom decal albedo & tangent-space normal-map textures (`AR3.3`).
+        if self.decal_pass.sync_scene_textures(device, queue, scene) {
             self.last_rendered_frame_key.set(None);
         }
 
@@ -2765,6 +2836,7 @@ impl ViewportRenderer {
                 None => fnv1a_step(local_geo_fp, 0),
             };
             local_geo_fp = fnv1a_u64(local_geo_fp, leader.morph_fp);
+            local_geo_fp = hash_mesh_modifiers(local_geo_fp, &mesh.modifiers);
             local_geo_fp = fnv1a_step(local_geo_fp, u8::from(leader.has_custom));
             local_geo_fp = fnv1a_step(local_geo_fp, u8::from(need_outline_normals));
             local_geo_fp = fnv1a_step(local_geo_fp, u8::from(leader.is_skinned));
@@ -2827,7 +2899,8 @@ impl ViewportRenderer {
                     ));
                 if !member.is_skinned {
                     if let Some(extra_instances) = scene.mesh_instances.get(&member.node_id) {
-                        for tr in extra_instances {
+                        let extra_tints = scene.mesh_instance_tints.get(&member.node_id);
+                        for (inst_idx, tr) in extra_instances.iter().enumerate() {
                             let inst_mat = glam::Mat4::from_scale_rotation_translation(
                                 tr.scale,
                                 tessel_core::safe_quat_normalize(tr.rotation),
@@ -2836,10 +2909,14 @@ impl ViewportRenderer {
                             if (gpu_base_mat * inst_mat).determinant() < 0.0 {
                                 any_flipped_winding = true;
                             }
+                            let tint = extra_tints
+                                .and_then(|t| t.get(inst_idx))
+                                .copied()
+                                .unwrap_or([1.0, 1.0, 1.0, 1.0]);
                             self.scratch_instances.push(InstanceRaw::from_matrix(
                                 inst_mat,
                                 model_index,
-                                [1.0, 1.0, 1.0, 1.0],
+                                tint,
                             ));
                         }
                     }
@@ -2985,7 +3062,22 @@ impl ViewportRenderer {
                     Some(deformed)
                 }
             };
-            let active_mesh = morphed_mesh.as_ref().unwrap_or(mesh);
+            let morphed_or_base = morphed_mesh.as_ref().unwrap_or(mesh);
+            // Live non-destructive modifier stack preview before `mesh_apply_modifiers` (`AR3.3`).
+            let modified_mesh = if has_active_modifiers(mesh) {
+                Some(tessel_core::evaluate_modifier_stack(
+                    morphed_or_base,
+                    &mesh.modifiers,
+                ))
+            } else {
+                None
+            };
+            let active_mesh = modified_mesh.as_ref().unwrap_or(morphed_or_base);
+            let skin_base_mesh = if modified_mesh.is_some() {
+                active_mesh
+            } else {
+                mesh
+            };
             let tri = active_mesh.to_triangulated_flat();
 
             let (verts, rest_skin_verts, used_bones, raw_bounds, local_centroid) =
@@ -2993,7 +3085,7 @@ impl ViewportRenderer {
                     let rest_out = build_lowpoly_rest_skin_vertices(
                         &tri,
                         active_mesh,
-                        mesh,
+                        skin_base_mesh,
                         leader_id,
                         &leader.rest_node_mat,
                         skin_solver.as_ref(),
@@ -3011,7 +3103,7 @@ impl ViewportRenderer {
                     let v = build_lowpoly_studio_vertices(&LowPolyVertexBuildParams {
                         tri: &tri,
                         active_mesh,
-                        base_mesh: mesh,
+                        base_mesh: skin_base_mesh,
                         node_id: leader_id,
                         node_mat: &glam::Mat4::IDENTITY,
                         normal_mat: &glam::Mat4::IDENTITY,
@@ -3087,10 +3179,13 @@ impl ViewportRenderer {
             let leader_id = prep.leader_id;
             let mesh = leader.mesh;
             let is_billboard = mesh.material.billboard_mode != tessel_core::BillboardMode::None;
+            let is_local_triplanar =
+                mesh.material.triplanar_mapping && mesh.material.triplanar_local_space;
             let is_static_opaque_custom =
                 leader.has_custom && !leader.is_translucent && !leader.is_skinned;
             let can_custom_static_batch = is_static_opaque_custom
                 && !is_billboard
+                && !is_local_triplanar
                 && !leader.has_anim_override
                 && prep.inst_count == 1
                 && prep.members.len() == 1;

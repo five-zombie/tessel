@@ -2155,14 +2155,25 @@ impl MeshPass {
                 item.ao_map,
                 Some(MipmapFilter::LinearData),
             );
-            let (gpu_lightmap_tex, custom_lightmap_view) = upload_optional_rgba_texture(
-                device,
-                queue,
-                "tessel-lowpoly-lightmap-tex",
-                wgpu::TextureFormat::Rgba8UnormSrgb,
-                item.lightmap,
-                Some(MipmapFilter::SrgbColor),
-            );
+            let hdr_lm_range = finite_or(mat.lightmap_hdr_range, 0.0).clamp(0.0, 64.0);
+            let (gpu_lightmap_tex, custom_lightmap_view) = if hdr_lm_range > 0.0 {
+                upload_optional_hdr_rgbm_lightmap_texture(
+                    device,
+                    queue,
+                    "tessel-lowpoly-hdr-lightmap-tex",
+                    item.lightmap,
+                    hdr_lm_range,
+                )
+            } else {
+                upload_optional_rgba_texture(
+                    device,
+                    queue,
+                    "tessel-lowpoly-lightmap-tex",
+                    wgpu::TextureFormat::Rgba8UnormSrgb,
+                    item.lightmap,
+                    Some(MipmapFilter::SrgbColor),
+                )
+            };
 
             let tri_scale = if mat.triplanar_mapping {
                 finite_or(mat.triplanar_scale, 1.0).clamp(0.05, 64.0)
@@ -2231,7 +2242,16 @@ impl MeshPass {
                     if custom_view.is_some() { 1.0 } else { 0.0 },
                     if custom_norm_view.is_some() { 1.0 } else { 0.0 },
                 ],
-                billboard_params: [mat.billboard_mode.shader_code(), 0.0, 0.0, 0.0],
+                billboard_params: [
+                    mat.billboard_mode.shader_code(),
+                    if mat.triplanar_mapping && mat.triplanar_local_space {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                    0.0,
+                    0.0,
+                ],
                 lightmap_params: [
                     if custom_lightmap_view.is_some() {
                         1.0
@@ -2239,8 +2259,12 @@ impl MeshPass {
                         0.0
                     },
                     finite_or(mat.lightmap_intensity, 1.0).clamp(0.0, 4.0),
-                    0.0,
-                    0.0,
+                    if custom_lightmap_view.is_some() && hdr_lm_range > 0.0 {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                    hdr_lm_range,
                 ],
                 dissolve_edge_params: [
                     dissolve_edge_col[0] * dissolve_edge_int,
@@ -4186,6 +4210,103 @@ pub(crate) fn sort_back_to_front_indices(
         db.total_cmp(&da).then_with(|| a.cmp(&b))
     });
     order
+}
+
+fn upload_optional_hdr_rgbm_lightmap_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    opt_tex: Option<&MeshTexture>,
+    hdr_max_range: f32,
+) -> (Option<wgpu::Texture>, Option<wgpu::TextureView>) {
+    let Some(tex) = opt_tex else {
+        return (None, None);
+    };
+    let expected = (tex.width as usize)
+        .saturating_mul(tex.height as usize)
+        .saturating_mul(4);
+    if tex.width == 0 || tex.height == 0 || tex.rgba.len() < expected {
+        return (None, None);
+    }
+    let mip_level_count = compute_mip_level_count(tex.width, tex.height);
+    let t = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: tex.width,
+            height: tex.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+
+    let mut cur_w = tex.width as usize;
+    let mut cur_h = tex.height as usize;
+    let mut cur_linear: Vec<[f32; 3]> = Vec::with_capacity(cur_w * cur_h);
+    for &px in tex.rgba[..expected].as_chunks::<4>().0 {
+        let lin = tessel_core::decode_rgbm_hdr(px, hdr_max_range);
+        cur_linear.push([lin.x, lin.y, lin.z]);
+    }
+    let one_f16 = f32_to_f16_bits(1.0);
+    for level in 0..mip_level_count {
+        let mut f16_pixels: Vec<u16> = Vec::with_capacity(cur_w * cur_h * 4);
+        for rgb in &cur_linear {
+            f16_pixels.push(f32_to_f16_bits(rgb[0]));
+            f16_pixels.push(f32_to_f16_bits(rgb[1]));
+            f16_pixels.push(f32_to_f16_bits(rgb[2]));
+            f16_pixels.push(one_f16);
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &t,
+                mip_level: level,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(&f16_pixels),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some((cur_w as u32) * 8),
+                rows_per_image: Some(cur_h as u32),
+            },
+            wgpu::Extent3d {
+                width: cur_w as u32,
+                height: cur_h as u32,
+                depth_or_array_layers: 1,
+            },
+        );
+        if level + 1 < mip_level_count {
+            let next_w = (cur_w / 2).max(1);
+            let next_h = (cur_h / 2).max(1);
+            let mut next_linear = vec![[0.0f32; 3]; next_w * next_h];
+            for ny in 0..next_h {
+                let sy0 = (ny * 2).min(cur_h - 1);
+                let sy1 = (sy0 + 1).min(cur_h - 1);
+                for nx in 0..next_w {
+                    let sx0 = (nx * 2).min(cur_w - 1);
+                    let sx1 = (sx0 + 1).min(cur_w - 1);
+                    let c00 = cur_linear[sy0 * cur_w + sx0];
+                    let c10 = cur_linear[sy0 * cur_w + sx1];
+                    let c01 = cur_linear[sy1 * cur_w + sx0];
+                    let c11 = cur_linear[sy1 * cur_w + sx1];
+                    next_linear[ny * next_w + nx] = [
+                        (c00[0] + c10[0] + c01[0] + c11[0]) * 0.25,
+                        (c00[1] + c10[1] + c01[1] + c11[1]) * 0.25,
+                        (c00[2] + c10[2] + c01[2] + c11[2]) * 0.25,
+                    ];
+                }
+            }
+            cur_w = next_w;
+            cur_h = next_h;
+            cur_linear = next_linear;
+        }
+    }
+    let view = t.create_view(&wgpu::TextureViewDescriptor::default());
+    (Some(t), Some(view))
 }
 
 fn upload_optional_rgba_texture(

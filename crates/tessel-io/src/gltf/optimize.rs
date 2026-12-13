@@ -5,8 +5,8 @@ use glam::Vec3;
 use tessel_core::voxel::greedy_mesh_volume;
 use tessel_core::{
     decimate_mesh_for_lod, mesh_uvs_in_unit_square, pack_companion_atlas, pack_texture_atlas,
-    remap_mesh_uvs_to_atlas, AlphaMode, AtlasOptions, Face, LowPolyMesh, NodeId, PaletteEntry,
-    PaletteIndex, SceneState,
+    rebake_lod_tangent_normal_map, remap_mesh_uvs_to_atlas, AlphaMode, AtlasOptions, Face,
+    LowPolyMesh, NodeId, PaletteEntry, PaletteIndex, SceneState,
 };
 
 use crate::error::IoError;
@@ -264,6 +264,33 @@ pub(crate) fn apply_texture_atlas_merging(
             None
         };
 
+        let any_roughness = meshes.iter().any(|m| m.roughness_map.is_some());
+        let roughness_atlas = if any_roughness {
+            let r_refs: Vec<Option<&tessel_core::MeshTexture>> =
+                meshes.iter().map(|m| m.roughness_map.as_ref()).collect();
+            let def_r = (meshes
+                .first()
+                .map_or(0.85, |m| m.material.roughness)
+                .clamp(0.05, 1.0)
+                * 255.0)
+                .round() as u8;
+            Some(
+                pack_companion_atlas(
+                    &r_refs,
+                    &packed.placements,
+                    packed.texture.width,
+                    packed.texture.height,
+                    opts.padding_px,
+                    [def_r, def_r, def_r, 255],
+                )
+                .map_err(|e| {
+                    IoError::InvalidFormat(format!("roughness atlas packing failed: {e}"))
+                })?,
+            )
+        } else {
+            None
+        };
+
         let any_lightmap = meshes.iter().any(|m| m.lightmap.is_some());
         let lightmap_atlas = if any_lightmap {
             let lm_refs: Vec<Option<&tessel_core::MeshTexture>> =
@@ -297,6 +324,9 @@ pub(crate) fn apply_texture_atlas_merging(
             }
             if let Some(ref aa) = ao_atlas {
                 updated.ao_map = Some(aa.clone());
+            }
+            if let Some(ref ra) = roughness_atlas {
+                updated.roughness_map = Some(ra.clone());
             }
             if let Some(ref la) = lightmap_atlas {
                 updated.lightmap = Some(la.clone());
@@ -376,11 +406,24 @@ fn voxel_volume_to_temp_lowpoly(
 
 /// Builds a decimated clone of `scene` at triangle `ratio` (`0.05..=1.0`), preserving shared
 /// `Arc<LowPolyMesh>` links and converting visible `VoxelVolume`s for LOD simplification (`D3b`).
+#[allow(dead_code)]
 pub(crate) fn build_lod_scene(scene: &SceneState, ratio: f32) -> Result<SceneState, IoError> {
+    build_lod_scene_with_options(scene, ratio, false, 256)
+}
+
+/// Builds a decimated clone of `scene` at triangle `ratio` (`0.05..=1.0`) with optional tangent-space
+/// normal-map re-baking from the LOD0 high-poly surface onto the decimated LOD mesh (`AR4.1`, `au-028`).
+pub(crate) fn build_lod_scene_with_options(
+    scene: &SceneState,
+    ratio: f32,
+    rebake_normals: bool,
+    normal_resolution: u32,
+) -> Result<SceneState, IoError> {
     if ratio >= 0.999 {
         return Ok(scene.clone());
     }
     let mut lod = scene.clone();
+    let norm_res = normal_resolution.clamp(32, 1024);
 
     // Decimate each unique visible Arc<LowPolyMesh> once so shared instances remain linked.
     let mut decimated_cache: BTreeMap<usize, Arc<LowPolyMesh>> = BTreeMap::new();
@@ -396,8 +439,14 @@ pub(crate) fn build_lod_scene(scene: &SceneState, ratio: f32) -> Result<SceneSta
         let dec_arc = if let Some(cached) = decimated_cache.get(&ptr) {
             Arc::clone(cached)
         } else {
-            let dec = decimate_mesh_for_lod(&orig_arc, ratio)
+            let mut dec = decimate_mesh_for_lod(&orig_arc, ratio)
                 .map_err(|e| IoError::InvalidFormat(format!("LOD decimation failed: {e}")))?;
+            if rebake_normals {
+                if let Ok(baked_norm) = rebake_lod_tangent_normal_map(&orig_arc, &dec, norm_res, 4)
+                {
+                    dec.normal_map = Some(baked_norm);
+                }
+            }
             let arc = Arc::new(dec);
             decimated_cache.insert(ptr, Arc::clone(&arc));
             arc
@@ -415,8 +464,13 @@ pub(crate) fn build_lod_scene(scene: &SceneState, ratio: f32) -> Result<SceneSta
             continue;
         }
         if let Some(temp_lp) = voxel_volume_to_temp_lowpoly(vol, lod.unit_scale) {
-            let dec = decimate_mesh_for_lod(&temp_lp, ratio)
+            let mut dec = decimate_mesh_for_lod(&temp_lp, ratio)
                 .map_err(|e| IoError::InvalidFormat(format!("voxel LOD decimation failed: {e}")))?;
+            if rebake_normals {
+                if let Ok(baked_norm) = rebake_lod_tangent_normal_map(&temp_lp, &dec, norm_res, 4) {
+                    dec.normal_map = Some(baked_norm);
+                }
+            }
             lod.voxel_volumes.remove(&nid);
             lod.lowpoly_meshes.insert(nid, Arc::new(dec));
         }

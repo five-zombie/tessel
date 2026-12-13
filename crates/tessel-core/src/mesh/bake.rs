@@ -71,6 +71,8 @@ pub struct BakedMaps {
     pub thickness: Option<MeshTexture>,
     pub normal: Option<MeshTexture>,
     pub lightmap: Option<MeshTexture>,
+    /// Linear HDR RGBM range (`> 0.0` when `GiBakeParams::hdr_lightmap` was enabled, `0.0` for LDR sRGB, `AR3.3`).
+    pub lightmap_hdr_range: f32,
     pub vertex_gi: Option<BTreeMap<usize, [f32; 4]>>,
     pub covered_texels: usize,
     pub gi_scene_triangles: usize,
@@ -358,6 +360,7 @@ pub fn bake_mesh_maps(mesh: &LowPolyMesh, params: &BakeParams) -> Result<BakedMa
     if want_gi {
         let gi_out = bake_single_bounce_gi_standalone(mesh, params, &GiBakeParams::default())?;
         baked.lightmap = gi_out.lightmap;
+        baked.lightmap_hdr_range = gi_out.lightmap_hdr_range;
         baked.vertex_gi = gi_out.vertex_gi;
         baked.covered_texels = baked.covered_texels.max(gi_out.covered_texels);
         baked.gi_scene_triangles = gi_out.scene_triangles;
@@ -385,6 +388,7 @@ pub fn bake_mesh_maps_in_scene(
     if want_gi {
         let gi_out = bake_single_bounce_gi_in_scene(scene, node_id, params, gi_params)?;
         baked.lightmap = gi_out.lightmap;
+        baked.lightmap_hdr_range = gi_out.lightmap_hdr_range;
         baked.vertex_gi = gi_out.vertex_gi;
         baked.covered_texels = baked.covered_texels.max(gi_out.covered_texels);
         baked.gi_scene_triangles = gi_out.scene_triangles;
@@ -447,6 +451,7 @@ fn bake_classic_mesh_maps(mesh: &LowPolyMesh, params: &BakeParams) -> Result<Bak
             thickness: None,
             normal: None,
             lightmap: None,
+            lightmap_hdr_range: 0.0,
             vertex_gi: None,
             covered_texels: 0,
             gi_scene_triangles: 0,
@@ -697,6 +702,7 @@ fn bake_classic_mesh_maps(mesh: &LowPolyMesh, params: &BakeParams) -> Result<Bak
         thickness,
         normal,
         lightmap: None,
+        lightmap_hdr_range: 0.0,
         vertex_gi: None,
         covered_texels,
         gi_scene_triangles: 0,
@@ -745,7 +751,7 @@ pub(super) fn collect_initial_frontier(covered: &[bool], res: u32) -> (Vec<bool>
 
 /// Multi-source BFS frontier dilation for tangent-space normal maps with vector re-normalization
 /// so UV island border padding texels remain unit-length normals.
-fn dilate_normal_rgb(buf: &mut [[u8; 3]], covered: &[bool], res: u32, iterations: u32) {
+pub(super) fn dilate_normal_rgb(buf: &mut [[u8; 3]], covered: &[bool], res: u32, iterations: u32) {
     if iterations == 0 || res == 0 {
         return;
     }

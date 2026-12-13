@@ -1,10 +1,12 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
-use glam::{DVec3, Vec3};
+use glam::{DVec3, Vec2, Vec3};
 
 use crate::character::VertexSkinWeights;
 use crate::error::CoreError;
+use crate::mesh::bake::{dilate_normal_rgb, edge_fn, float_to_u8, rgb_to_texture};
+use crate::mesh::texture::{MeshTexture, MAX_MESH_TEX_SIZE};
 use crate::palette::PaletteIndex;
 
 use super::super::face::Face;
@@ -723,6 +725,7 @@ pub fn decimate_mesh_for_lod(
         texture: mesh.texture.clone(),
         normal_map: mesh.normal_map.clone(),
         ao_map: mesh.ao_map.clone(),
+        roughness_map: mesh.roughness_map.clone(),
         lightmap: mesh.lightmap.clone(),
         matcap_map: mesh.matcap_map.clone(),
         face_sdf_map: mesh.face_sdf_map.clone(),
@@ -757,6 +760,235 @@ pub fn generate_mesh_lods(
         out.push((ratio, lod_mesh));
     }
     Ok(out)
+}
+
+/// Re-bakes a tangent-space normal map transferring high-poly (`high_poly`) surface detail onto
+/// a decimated low-poly (`low_poly`) LOD mesh in `low_poly`'s UV space (`AR4.1`, `au-028`).
+pub fn rebake_lod_tangent_normal_map(
+    high_poly: &LowPolyMesh,
+    low_poly: &LowPolyMesh,
+    resolution: u32,
+    dilation_px: u32,
+) -> Result<MeshTexture, CoreError> {
+    if high_poly.faces.is_empty() || low_poly.faces.is_empty() {
+        return Err(CoreError::OutOfBounds);
+    }
+    let res = resolution.clamp(16, MAX_MESH_TEX_SIZE);
+    let dilate = dilation_px.clamp(0, 16);
+    let low_tri = low_poly.to_triangulated_flat();
+    let low_tri_count = low_tri.indices.len() / 3;
+    if low_tri_count == 0 {
+        return Err(CoreError::OutOfBounds);
+    }
+
+    let bvh = high_poly.bvh();
+    if bvh.is_empty() {
+        return Err(CoreError::OutOfBounds);
+    }
+    let (bmin, bmax) = high_poly.bounds();
+    let diag = (bmax - bmin).length().max(1e-2);
+    let cage_dist = (diag * 0.12).clamp(0.02, 5.0);
+    let smooth_high = if high_poly.smooth_shading {
+        Some(super::compute_smooth_vertex_normals(high_poly))
+    } else {
+        None
+    };
+
+    let pixel_count = (res as usize).saturating_mul(res as usize);
+    let mut covered = vec![false; pixel_count];
+    let mut buf = vec![[128u8, 128u8, 255u8]; pixel_count];
+    let res_f = res as f32;
+    let max_coord = (res - 1) as i32;
+
+    for t in 0..low_tri_count {
+        let i0 = low_tri.indices[t * 3] as usize;
+        let i1 = low_tri.indices[t * 3 + 1] as usize;
+        let i2 = low_tri.indices[t * 3 + 2] as usize;
+        let v0 = low_tri.vertices[i0];
+        let v1 = low_tri.vertices[i1];
+        let v2 = low_tri.vertices[i2];
+
+        let uv0 = Vec2::from_array(v0.uv);
+        let uv1 = Vec2::from_array(v1.uv);
+        let uv2 = Vec2::from_array(v2.uv);
+        if !uv0.is_finite() || !uv1.is_finite() || !uv2.is_finite() {
+            continue;
+        }
+        let uv0 = uv0.clamp(Vec2::ZERO, Vec2::ONE);
+        let uv1 = uv1.clamp(Vec2::ZERO, Vec2::ONE);
+        let uv2 = uv2.clamp(Vec2::ZERO, Vec2::ONE);
+        let area = edge_fn(uv0, uv1, uv2);
+        if !area.is_finite() || area.abs() < 1e-10 {
+            continue;
+        }
+        let inv_area = 1.0 / area;
+
+        let min_px = ((uv0.x.min(uv1.x).min(uv2.x) * res_f).floor() as i32).clamp(0, max_coord);
+        let max_px = ((uv0.x.max(uv1.x).max(uv2.x) * res_f).ceil() as i32).clamp(0, max_coord);
+        let min_py = ((uv0.y.min(uv1.y).min(uv2.y) * res_f).floor() as i32).clamp(0, max_coord);
+        let max_py = ((uv0.y.max(uv1.y).max(uv2.y) * res_f).ceil() as i32).clamp(0, max_coord);
+
+        let p0 = Vec3::from_array(v0.position);
+        let p1 = Vec3::from_array(v1.position);
+        let p2 = Vec3::from_array(v2.position);
+        let n0 = Vec3::from_array(v0.normal);
+        let n1 = Vec3::from_array(v1.normal);
+        let n2 = Vec3::from_array(v2.normal);
+        let t0 = Vec3::new(v0.tangent[0], v0.tangent[1], v0.tangent[2]);
+        let t1 = Vec3::new(v1.tangent[0], v1.tangent[1], v1.tangent[2]);
+        let t2 = Vec3::new(v2.tangent[0], v2.tangent[1], v2.tangent[2]);
+        let handedness = if v0.tangent[3] < 0.0 { -1.0 } else { 1.0 };
+
+        for py in min_py..=max_py {
+            let tv = (py as f32 + 0.5) / res_f;
+            for px in min_px..=max_px {
+                let tu = (px as f32 + 0.5) / res_f;
+                let p_uv = Vec2::new(tu, tv);
+                let w0 = edge_fn(uv1, uv2, p_uv) * inv_area;
+                let w1 = edge_fn(uv2, uv0, p_uv) * inv_area;
+                let w2 = 1.0 - w0 - w1;
+                if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                    continue;
+                }
+
+                let idx = (py as usize) * (res as usize) + (px as usize);
+                covered[idx] = true;
+
+                let pos = p0 * w0 + p1 * w1 + p2 * w2;
+                let n_low = (n0 * w0 + n1 * w1 + n2 * w2).normalize_or_zero();
+                if n_low.length_squared() < 1e-6 {
+                    continue;
+                }
+                let t_raw = t0 * w0 + t1 * w1 + t2 * w2;
+                let t_ortho = t_raw - n_low * n_low.dot(t_raw);
+                let t_dir = if t_ortho.length_squared() > 1e-6 {
+                    t_ortho.normalize()
+                } else {
+                    let up = if n_low.y.abs() > 0.95 {
+                        Vec3::X
+                    } else {
+                        Vec3::Y
+                    };
+                    up.cross(n_low).normalize_or_zero()
+                };
+                let b_dir = (n_low.cross(t_dir).normalize_or_zero()) * handedness;
+
+                // Cast bi-directional cage rays (inward from +cage_dist and outward from -cage_dist).
+                let hit_in = bvh.raycast_max_t(pos + n_low * cage_dist, -n_low, cage_dist * 2.0);
+                let hit_out = bvh.raycast_max_t(pos - n_low * cage_dist, n_low, cage_dist * 2.0);
+                let chosen = match (hit_in, hit_out) {
+                    (Some(a), Some(b)) => {
+                        if a.point.distance_squared(pos) <= b.point.distance_squared(pos) {
+                            Some(a)
+                        } else {
+                            Some(b)
+                        }
+                    }
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+
+                let mut n_high = if let Some(hit) = chosen {
+                    if let Some(sh) = smooth_high.as_ref() {
+                        sample_high_poly_smooth_normal(high_poly, sh, hit.face_id.0, hit.point)
+                            .unwrap_or(hit.normal)
+                    } else {
+                        hit.normal
+                    }
+                } else {
+                    n_low
+                };
+                if n_high.dot(n_low) < 0.0 {
+                    n_high = -n_high;
+                }
+
+                let ts = Vec3::new(
+                    n_high.dot(t_dir),
+                    n_high.dot(b_dir),
+                    n_high.dot(n_low).max(0.05),
+                )
+                .normalize_or_zero();
+                let encoded = if ts.length_squared() > 1e-6 {
+                    [
+                        float_to_u8(ts.x * 0.5 + 0.5),
+                        float_to_u8(ts.y * 0.5 + 0.5),
+                        float_to_u8(ts.z * 0.5 + 0.5),
+                    ]
+                } else {
+                    [128, 128, 255]
+                };
+                buf[idx] = encoded;
+            }
+        }
+    }
+
+    dilate_normal_rgb(&mut buf, &covered, res, dilate);
+    Ok(rgb_to_texture(res, &buf))
+}
+
+fn sample_high_poly_smooth_normal(
+    high_poly: &LowPolyMesh,
+    smooth_normals: &[Vec3],
+    face_idx: usize,
+    hit_point: Vec3,
+) -> Option<Vec3> {
+    let face = high_poly.faces.get(face_idx)?;
+    if face.vertices.len() < 3 {
+        return None;
+    }
+    let i0 = *face.vertices.first()?;
+    let v0 = *high_poly.vertices.get(i0)?;
+    let n0 = high_poly
+        .proxy_normals
+        .get(&i0)
+        .copied()
+        .or_else(|| smooth_normals.get(i0).copied())?;
+    let mut best_n = None;
+    let mut best_err = f32::INFINITY;
+    for k in 1..(face.vertices.len() - 1) {
+        let i1 = *face.vertices.get(k)?;
+        let i2 = *face.vertices.get(k + 1)?;
+        let v1 = *high_poly.vertices.get(i1)?;
+        let v2 = *high_poly.vertices.get(i2)?;
+        let e0 = v1 - v0;
+        let e1 = v2 - v0;
+        let ep = hit_point - v0;
+        let d00 = e0.dot(e0);
+        let d01 = e0.dot(e1);
+        let d11 = e1.dot(e1);
+        let d20 = ep.dot(e0);
+        let d21 = ep.dot(e1);
+        let denom = d00 * d11 - d01 * d01;
+        if denom.abs() <= 1e-12 {
+            continue;
+        }
+        let v = (d11 * d20 - d01 * d21) / denom;
+        let w = (d00 * d21 - d01 * d20) / denom;
+        let u = 1.0 - v - w;
+        let err = (-u).max(0.0) + (-v).max(0.0) + (-w).max(0.0);
+        if err < best_err {
+            best_err = err;
+            let n1 = high_poly
+                .proxy_normals
+                .get(&i1)
+                .copied()
+                .or_else(|| smooth_normals.get(i1).copied())
+                .unwrap_or(n0);
+            let n2 = high_poly
+                .proxy_normals
+                .get(&i2)
+                .copied()
+                .or_else(|| smooth_normals.get(i2).copied())
+                .unwrap_or(n0);
+            let interp = (n0 * u.clamp(0.0, 1.0) + n1 * v.clamp(0.0, 1.0) + n2 * w.clamp(0.0, 1.0))
+                .normalize_or_zero();
+            if interp.length_squared() > 1e-6 {
+                best_n = Some(interp);
+            }
+        }
+    }
+    best_n
 }
 
 #[cfg(test)]
@@ -830,5 +1062,30 @@ mod tests {
         let lods_b = generate_mesh_lods(&dense, &[1.0, 0.5, 0.25]).unwrap();
         assert_eq!(lods[1].1.vertices, lods_b[1].1.vertices);
         assert_eq!(lods[2].1.faces, lods_b[2].1.faces);
+    }
+
+    #[test]
+    fn ar4_1_rebake_lod_tangent_normal_map_transfers_highpoly_normals() {
+        let mat = PaletteIndex::new(1).unwrap();
+        let mut high = create_primitive(PrimitiveKind::Sphere, 1.0, mat);
+        high = smooth_subdivide_mesh(&high).unwrap();
+        high.smooth_shading = true;
+        let low = decimate_mesh_for_lod(&high, 0.25).unwrap();
+        assert!(low.triangle_count() < high.triangle_count());
+
+        let normal_tex = rebake_lod_tangent_normal_map(&high, &low, 64, 2).unwrap();
+        assert_eq!((normal_tex.width, normal_tex.height), (64, 64));
+        let mut varied = 0usize;
+        for px in normal_tex.rgba.as_chunks::<4>().0 {
+            assert!(px[2] >= 128, "tangent normal Z must point outward");
+            assert_eq!(px[3], 255);
+            if px[0].abs_diff(128) > 4 || px[1].abs_diff(128) > 4 {
+                varied += 1;
+            }
+        }
+        assert!(
+            varied > 32,
+            "re-baked LOD normal map should encode non-flat high-poly surface detail (varied={varied})"
+        );
     }
 }

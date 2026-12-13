@@ -59,13 +59,17 @@ fn default_true() -> bool {
     true
 }
 
-/// Parameters controlling voxel-to-lowpoly conversion & organic smooth remesh (`D2b`).
+fn default_qef_threshold() -> f32 {
+    0.1
+}
+
+/// Parameters controlling voxel-to-lowpoly conversion & organic smooth remesh (`D2b`, `AR4.2`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct VoxelRemeshParams {
     #[serde(default)]
     pub mode: VoxelRemeshMode,
     /// Number of Taubin / Laplacian smoothing iterations (`0..=32`).
-    /// When `None`, defaults to `0` (`Greedy`), `2` (`DualContouring`), or `3` (`Laplacian`).
+    /// When `None`, defaults to `0` (`Greedy` or `sharp_features`), `2` (`DualContouring`), or `3` (`Laplacian`).
     #[serde(default)]
     pub smooth_iterations: Option<u32>,
     /// Smoothing step factor `lambda` (`0.05..=1.0`, default `0.5`).
@@ -74,7 +78,7 @@ pub struct VoxelRemeshParams {
     /// When `true` (default), uses volume-preserving Taubin smoothing (`lambda`, `mu`) instead of pure Laplacian shrinkage.
     #[serde(default = "default_true")]
     pub preserve_volume: bool,
-    /// Optional explicit smooth shading flag (`None` -> `false` for `Greedy`, `true` for organic modes).
+    /// Optional explicit smooth shading flag (`None` -> `false` for `Greedy`/`sharp_features`, `true` for organic modes).
     #[serde(default)]
     pub smooth_shading: Option<bool>,
     /// Optional auto-smooth dihedral angle threshold in degrees (`0.0..=180.0`).
@@ -83,6 +87,13 @@ pub struct VoxelRemeshParams {
     /// Optional Polycount Guard triangle limit override (`D2c`).
     #[serde(default)]
     pub max_triangles: Option<usize>,
+    /// When `true` with `VoxelRemeshMode::DualContouring`, solves per-cell 3x3 Quadric Error Functions (QEF)
+    /// from Hermite edge crossings to preserve crisp hard-surface edges and 90-degree corners (`AR4.2`, `au-025`).
+    #[serde(default)]
+    pub sharp_features: bool,
+    /// Relative singular-value cutoff (`1e-4..=1.0`, default `0.1`) for QEF pseudo-inverse regularization (`AR4.2`).
+    #[serde(default = "default_qef_threshold")]
+    pub qef_threshold: f32,
 }
 
 impl Default for VoxelRemeshParams {
@@ -95,6 +106,8 @@ impl Default for VoxelRemeshParams {
             smooth_shading: None,
             auto_smooth_angle_deg: None,
             max_triangles: None,
+            sharp_features: false,
+            qef_threshold: default_qef_threshold(),
         }
     }
 }
@@ -104,6 +117,7 @@ impl VoxelRemeshParams {
         self.smooth_iterations
             .unwrap_or(match self.mode {
                 VoxelRemeshMode::Greedy => 0,
+                VoxelRemeshMode::DualContouring if self.sharp_features => 0,
                 VoxelRemeshMode::DualContouring => 2,
                 VoxelRemeshMode::Laplacian => 3,
             })
@@ -112,7 +126,7 @@ impl VoxelRemeshParams {
 
     pub fn effective_smooth_shading(&self) -> bool {
         self.smooth_shading
-            .unwrap_or(self.mode != VoxelRemeshMode::Greedy)
+            .unwrap_or(self.mode != VoxelRemeshMode::Greedy && !self.sharp_features)
     }
 }
 
@@ -128,6 +142,8 @@ pub fn voxel_to_lowpoly_with_params(
         || !params.smooth_strength.is_finite()
         || params.smooth_strength < 0.0
         || params.smooth_strength > 1.0
+        || !params.qef_threshold.is_finite()
+        || !(1e-4..=1.0).contains(&params.qef_threshold)
         || params
             .auto_smooth_angle_deg
             .is_some_and(|deg| !deg.is_finite() || !(0.0..=180.0).contains(&deg))
@@ -209,8 +225,11 @@ fn dual_contouring_voxel_remesh(
     }
 
     // Separable 3D field blur with strict sign-clamping so 1-voxel thin features never vanish
-    // while diagonal staircases shift smoothly toward organic slopes.
-    let blur_passes = if params.smooth_strength >= 0.75 {
+    // while diagonal staircases shift smoothly toward organic slopes. Skipped in QEF sharp-feature
+    // mode (`AR4.2`) so crisp 90-degree hard-surface creases and corners are preserved.
+    let blur_passes = if params.sharp_features {
+        0
+    } else if params.smooth_strength >= 0.75 {
         2
     } else if params.smooth_strength >= 0.1 {
         1
@@ -311,6 +330,7 @@ fn dual_contouring_voxel_remesh(
 
                 let mut sum = Vec3::ZERO;
                 let mut count = 0u32;
+                let mut hermite_samples: [(Vec3, Vec3); 12] = [(Vec3::ZERO, Vec3::ZERO); 12];
                 for [ea, eb] in CUBE_EDGES {
                     let va = vals[ea];
                     let vb = vals[eb];
@@ -333,13 +353,32 @@ fn dual_contouring_voxel_remesh(
                         CORNER_OFFSETS[eb][1] as f32,
                         CORNER_OFFSETS[eb][2] as f32,
                     );
-                    sum += pa.lerp(pb, t);
+                    let p_cross = pa.lerp(pb, t);
+                    if params.sharp_features {
+                        // Exact outward Hermite edge normal pointing from inside (< 0) to outside (> 0).
+                        let edge_dir = pb - pa;
+                        let n_raw = if va < 0.0 { edge_dir } else { -edge_dir };
+                        let n = n_raw.normalize_or_zero();
+                        if (count as usize) < hermite_samples.len() {
+                            hermite_samples[count as usize] = (p_cross, n);
+                        }
+                    }
+                    sum += p_cross;
                     count += 1;
                 }
                 if count == 0 {
                     continue;
                 }
-                let local = sum / (count as f32);
+                let mass_point = sum / (count as f32);
+                let local = if params.sharp_features {
+                    solve_qef_sharp_feature(
+                        &hermite_samples[..(count as usize).min(12)],
+                        mass_point,
+                        params.qef_threshold,
+                    )
+                } else {
+                    mass_point
+                };
                 // Primal node `(x, y, z)` sits at voxel center `(origin + x + 0.5) * unit_scale`.
                 let world = Vec3::new(
                     ((ox + cx as i32) as f32 + 0.5 + local.x) * unit_scale,
@@ -452,6 +491,115 @@ fn dual_contouring_voxel_remesh(
         );
     }
     Ok(mesh)
+}
+
+/// Solves the 3x3 symmetric Quadric Error Function (QEF) `min_x sum_k (n_k · (x - p_k))^2`
+/// centered at `mass_point` using 3x3 Jacobi eigendecomposition with truncated pseudo-inverse
+/// regularization (`qef_threshold`), clamping to `[0, 1]^3` to guarantee manifold dual cells (`AR4.2`).
+fn solve_qef_sharp_feature(samples: &[(Vec3, Vec3)], mass_point: Vec3, qef_threshold: f32) -> Vec3 {
+    if samples.is_empty() {
+        return mass_point;
+    }
+    let mp = mass_point.as_dvec3();
+    let mut a = [[0.0f64; 3]; 3];
+    let mut rhs = [0.0f64; 3];
+
+    for &(p, n) in samples {
+        if n.length_squared() <= 1e-8 {
+            continue;
+        }
+        let nd = n.normalize().as_dvec3();
+        let d = p.as_dvec3() - mp;
+        let proj = nd.dot(d);
+        let nv = [nd.x, nd.y, nd.z];
+        for r in 0..3 {
+            rhs[r] += nv[r] * proj;
+            for c in 0..3 {
+                a[r][c] += nv[r] * nv[c];
+            }
+        }
+    }
+
+    // Jacobi symmetric 3x3 eigendecomposition: A = V * diag(lambda) * V^T.
+    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for _ in 0..16 {
+        let mut p_idx = 0usize;
+        let mut q_idx = 1usize;
+        let mut max_off = a[0][1].abs();
+        if a[0][2].abs() > max_off {
+            max_off = a[0][2].abs();
+            p_idx = 0;
+            q_idx = 2;
+        }
+        if a[1][2].abs() > max_off {
+            max_off = a[1][2].abs();
+            p_idx = 1;
+            q_idx = 2;
+        }
+        if max_off <= 1e-12 {
+            break;
+        }
+        let app = a[p_idx][p_idx];
+        let aqq = a[q_idx][q_idx];
+        let apq = a[p_idx][q_idx];
+        let tau = (aqq - app) / (2.0 * apq);
+        let t = if tau >= 0.0 {
+            1.0 / (tau + (1.0 + tau * tau).sqrt())
+        } else {
+            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+        };
+        let c = 1.0 / (1.0 + t * t).sqrt();
+        let s = t * c;
+
+        a[p_idx][p_idx] = app - t * apq;
+        a[q_idx][q_idx] = aqq + t * apq;
+        a[p_idx][q_idx] = 0.0;
+        a[q_idx][p_idx] = 0.0;
+        for r in 0..3 {
+            if r != p_idx && r != q_idx {
+                let arp = a[r][p_idx];
+                let arq = a[r][q_idx];
+                a[r][p_idx] = c * arp - s * arq;
+                a[p_idx][r] = a[r][p_idx];
+                a[r][q_idx] = s * arp + c * arq;
+                a[q_idx][r] = a[r][q_idx];
+            }
+        }
+        for row in &mut v {
+            let vrp = row[p_idx];
+            let vrq = row[q_idx];
+            row[p_idx] = c * vrp - s * vrq;
+            row[q_idx] = s * vrp + c * vrq;
+        }
+    }
+
+    let eig = [a[0][0], a[1][1], a[2][2]];
+    let max_eig = eig[0].abs().max(eig[1].abs()).max(eig[2].abs());
+    if !max_eig.is_finite() || max_eig <= 1e-10 {
+        return mass_point;
+    }
+    let cutoff = max_eig * f64::from(qef_threshold.clamp(1e-4, 1.0));
+
+    let mut delta = [0.0f64; 3];
+    for k in 0..3 {
+        if eig[k] > cutoff {
+            let dot_vr = v[0][k] * rhs[0] + v[1][k] * rhs[1] + v[2][k] * rhs[2];
+            let coeff = dot_vr / eig[k];
+            for r in 0..3 {
+                delta[r] += v[r][k] * coeff;
+            }
+        }
+    }
+
+    let solved = Vec3::new(
+        (mp.x + delta[0]) as f32,
+        (mp.y + delta[1]) as f32,
+        (mp.z + delta[2]) as f32,
+    );
+    if !solved.is_finite() {
+        return mass_point;
+    }
+    solved.clamp(Vec3::ZERO, Vec3::ONE)
 }
 
 fn laplacian_voxel_remesh(
@@ -682,6 +830,7 @@ mod tests {
                 smooth_shading: None,
                 auto_smooth_angle_deg: Some(45.0),
                 max_triangles: None,
+                ..VoxelRemeshParams::default()
             },
         )
         .unwrap();
@@ -730,6 +879,7 @@ mod tests {
                 smooth_shading: None,
                 auto_smooth_angle_deg: None,
                 max_triangles: None,
+                ..VoxelRemeshParams::default()
             },
         )
         .unwrap();
@@ -764,6 +914,7 @@ mod tests {
                 smooth_shading: None,
                 auto_smooth_angle_deg: None,
                 max_triangles: None,
+                ..VoxelRemeshParams::default()
             },
         )
         .unwrap();
@@ -790,6 +941,61 @@ mod tests {
         assert!(
             max_r_smooth < max_r_blocky - 0.05,
             "Laplacian remesh must round sharp cube corners (blocky={max_r_blocky}, smooth={max_r_smooth})"
+        );
+    }
+
+    #[test]
+    fn ar4_2_qef_sharp_feature_dual_contouring_preserves_crisp_cube_corners() {
+        let m1 = PaletteIndex::new(3).unwrap();
+        let mut vol = VoxelVolume::new();
+        for z in 0..4 {
+            for y in 0..4 {
+                for x in 0..4 {
+                    vol.set(VoxelCoord::new(x, y, z), Some(m1));
+                }
+            }
+        }
+        let organic = voxel_to_lowpoly_with_params(
+            &vol,
+            0.5,
+            &VoxelRemeshParams {
+                mode: VoxelRemeshMode::DualContouring,
+                sharp_features: false,
+                ..VoxelRemeshParams::default()
+            },
+        )
+        .unwrap();
+        let sharp = voxel_to_lowpoly_with_params(
+            &vol,
+            0.5,
+            &VoxelRemeshParams {
+                mode: VoxelRemeshMode::DualContouring,
+                sharp_features: true,
+                qef_threshold: 0.1,
+                ..VoxelRemeshParams::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(count_boundary_edges(&sharp), 0, "QEF DC must be watertight");
+        assert!(
+            signed_mesh_volume(&sharp) > 0.0,
+            "QEF DC must have outward CCW winding"
+        );
+        let center = Vec3::splat(1.0);
+        let max_r_organic = organic
+            .vertices
+            .iter()
+            .map(|v| v.distance(center))
+            .fold(0.0_f32, f32::max);
+        let max_r_sharp = sharp
+            .vertices
+            .iter()
+            .map(|v| v.distance(center))
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_r_sharp > max_r_organic + 0.05,
+            "QEF sharp-feature DC must keep cube corners crisper than organic DC (organic={max_r_organic}, sharp={max_r_sharp})"
         );
     }
 }

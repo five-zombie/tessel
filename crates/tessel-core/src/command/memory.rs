@@ -34,6 +34,7 @@ pub fn estimate_mesh_bytes(mesh: &LowPolyMesh) -> usize {
         &mesh.texture,
         &mesh.normal_map,
         &mesh.ao_map,
+        &mesh.roughness_map,
         &mesh.lightmap,
         &mesh.matcap_map,
         &mesh.face_sdf_map,
@@ -140,6 +141,20 @@ pub fn estimate_scene_state_bytes(scene: &SceneState) -> usize {
         .saturating_add(scene.render_refs.len().saturating_mul(192))
         .saturating_add(scene.scene_lights.len().saturating_mul(64))
         .saturating_add(scene.decals.len().saturating_mul(96));
+    for decal in scene.decals.values() {
+        if let Some(tex) = &decal.custom_texture {
+            bytes = bytes.saturating_add(estimate_texture_bytes(tex));
+        }
+        if let Some(nm) = &decal.normal_map {
+            bytes = bytes.saturating_add(estimate_texture_bytes(nm));
+        }
+    }
+    for tex in scene.decal_textures.values() {
+        bytes = bytes.saturating_add(estimate_texture_bytes(tex));
+    }
+    for nm in scene.decal_normal_maps.values() {
+        bytes = bytes.saturating_add(estimate_texture_bytes(nm));
+    }
     for mesh in scene.lowpoly_meshes.values() {
         bytes = bytes.saturating_add(estimate_mesh_bytes(mesh));
     }
@@ -216,6 +231,7 @@ pub fn estimate_undo_delta_bytes(delta: &UndoDelta) -> usize {
         UndoDelta::RestoreMeshTextureFull { previous, .. }
         | UndoDelta::RestoreMeshNormalMap { previous, .. }
         | UndoDelta::RestoreMeshAoMap { previous, .. }
+        | UndoDelta::RestoreMeshRoughnessMap { previous, .. }
         | UndoDelta::RestoreMeshLightmap { previous, .. }
         | UndoDelta::RestoreMeshNprSlot { previous, .. } => {
             previous.as_deref().map_or(0, estimate_texture_bytes)
@@ -315,12 +331,24 @@ pub fn estimate_command_bytes(cmd: &Command) -> usize {
         | Command::SetMeshAoMap {
             ao_map: texture, ..
         }
+        | Command::SetMeshRoughnessMap {
+            roughness_map: texture,
+            ..
+        }
         | Command::SetMeshLightmap {
             lightmap: texture, ..
         }
         | Command::SetMeshNprSlot { texture, .. } => {
             texture.as_ref().map_or(0, estimate_texture_bytes)
         }
+        Command::SetDecalTexture {
+            texture,
+            normal_map,
+            ..
+        } => texture
+            .as_ref()
+            .map_or(0, estimate_texture_bytes)
+            .saturating_add(normal_map.as_ref().map_or(0, estimate_texture_bytes)),
         Command::SetCharacterRig { rig } => rig.as_ref().map_or(0, estimate_character_rig_bytes),
         Command::UpsertAnimationClip { clip, .. } | Command::ReplaceAnimationClip { clip, .. } => {
             estimate_animation_clip_bytes(clip)

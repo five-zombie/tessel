@@ -98,6 +98,7 @@ pub(crate) fn hash_mesh_material_state(m: &MeshMaterial) -> u64 {
     h = fnv1a_byte(h, u8::from(m.triplanar_mapping));
     h = fnv1a_f32(h, m.triplanar_scale);
     h = fnv1a_f32(h, m.triplanar_sharpness);
+    h = fnv1a_byte(h, u8::from(m.triplanar_local_space));
     h = fnv1a_byte(
         h,
         match m.billboard_mode {
@@ -107,6 +108,7 @@ pub(crate) fn hash_mesh_material_state(m: &MeshMaterial) -> u64 {
         },
     );
     h = fnv1a_f32(h, m.lightmap_intensity);
+    h = fnv1a_f32(h, m.lightmap_hdr_range);
     h
 }
 

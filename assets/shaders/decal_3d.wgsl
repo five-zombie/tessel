@@ -1,8 +1,9 @@
-// Screen-space depth-reconstructed Projected Decal shader (`C2e`).
+// Screen-space depth-reconstructed Projected Decal shader (`C2e`, `AR3.3`).
 // Renders back-faces of each decal's oriented bounding box (`[-1, 1]^3`) with depth test off,
 // reconstructs exact world-space surface position from the 1x `Depth32Float` prepass texture,
-// clips against the decal volume, fades grazing angles via view-space normal, and evaluates
-// procedural weathering presets (`0=Crack, 1=Moss, 2=Stain, 3=Custom`) with zero z-fighting.
+// clips against the decal volume, fades grazing angles via view-space normal, supports both
+// procedural weathering presets (`0=Crack, 1=Moss, 2=Stain, 3=Custom`) and custom uploaded
+// RGBA image textures + tangent-space normal-map blending (`AR3.3`) with zero z-fighting.
 
 struct DecalCameraUniform {
     view_proj: mat4x4<f32>,
@@ -25,6 +26,8 @@ struct GpuDecalEntry {
     proj_axis_fade: vec4<f32>,
     /// `[preset_id (0..=3), blend_id (0..=2), seed, 0]`
     params: vec4<u32>,
+    /// `[has_custom_albedo (1/0), has_custom_normal (1/0), normal_strength (0..2), 0.0]` (`AR3.3`)
+    normal_params: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -38,6 +41,15 @@ var depth_tex: texture_depth_2d;
 
 @group(0) @binding(3)
 var normal_tex: texture_2d<f32>;
+
+@group(1) @binding(0)
+var decal_albedo_tex: texture_2d<f32>;
+
+@group(1) @binding(1)
+var decal_normal_tex: texture_2d<f32>;
+
+@group(1) @binding(2)
+var decal_sampler: sampler;
 
 struct VertexIn {
     @location(0) local_pos: vec3<f32>,
@@ -222,24 +234,85 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let preset_id = entry.params.x;
     let blend_id = entry.params.y;
     let seed = f32(entry.params.z % 4096u);
+    let has_custom_albedo = entry.normal_params.x > 0.5;
+    let has_custom_normal = entry.normal_params.y > 0.5;
+    let normal_strength = clamp(entry.normal_params.z, 0.0, 2.0);
 
-    var pat = vec2<f32>(0.0, 1.0);
-    if (preset_id == 0u) {
-        pat = eval_crack_pattern(uv, seed);
-    } else if (preset_id == 1u) {
-        pat = eval_moss_pattern(uv, seed);
-    } else if (preset_id == 2u) {
-        pat = eval_stain_pattern(uv, seed);
+    var mask_val = 0.0;
+    var base_col = entry.color_opacity.xyz;
+    if (has_custom_albedo) {
+        let tex_col = textureSampleLevel(decal_albedo_tex, decal_sampler, uv, 0.0);
+        mask_val = clamp(tex_col.a, 0.0, 1.0);
+        base_col = clamp(entry.color_opacity.xyz * tex_col.rgb, vec3<f32>(0.0), vec3<f32>(4.0));
     } else {
-        pat = eval_custom_pattern(uv, seed);
+        var pat = vec2<f32>(0.0, 1.0);
+        if (preset_id == 0u) {
+            pat = eval_crack_pattern(uv, seed);
+        } else if (preset_id == 1u) {
+            pat = eval_moss_pattern(uv, seed);
+        } else if (preset_id == 2u) {
+            pat = eval_stain_pattern(uv, seed);
+        } else {
+            pat = eval_custom_pattern(uv, seed);
+        }
+        mask_val = pat.x;
+        base_col = clamp(entry.color_opacity.xyz * pat.y, vec3<f32>(0.0), vec3<f32>(4.0));
     }
 
-    let alpha = clamp(pat.x * entry.color_opacity.w * z_fade * angle_fade, 0.0, 1.0);
+    let alpha = clamp(mask_val * entry.color_opacity.w * z_fade * angle_fade, 0.0, 1.0);
     if (alpha <= 1e-3) {
         discard;
     }
 
-    let base_col = clamp(entry.color_opacity.xyz * pat.y, vec3<f32>(0.0), vec3<f32>(4.0));
+    // Tangent-space normal-map blending onto the reconstructed surface normal (`AR3.3`).
+    var shade_n = world_n;
+    if (normal_strength > 1e-4) {
+        let raw_t = (entry.box_world * vec4<f32>(1.0, 0.0, 0.0, 0.0)).xyz;
+        let ortho_t = raw_t - world_n * dot(world_n, raw_t);
+        let fallback_up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(world_n.y) > 0.95);
+        let fallback_t = cross(fallback_up, world_n);
+        let t_len = length(ortho_t);
+        let t_dir = select(
+            normalize(fallback_t),
+            ortho_t / max(t_len, 1e-5),
+            t_len > 1e-4,
+        );
+        let b_dir = normalize(cross(world_n, t_dir));
+
+        if (has_custom_normal) {
+            let ts_raw = textureSampleLevel(decal_normal_tex, decal_sampler, uv, 0.0).xyz * 2.0 - vec3<f32>(1.0);
+            let perturbed = t_dir * (ts_raw.x * normal_strength)
+                + b_dir * (ts_raw.y * normal_strength)
+                + world_n * max(ts_raw.z, 0.05);
+            let p_len = length(perturbed);
+            shade_n = select(world_n, perturbed / max(p_len, 1e-5), p_len > 1e-5);
+        } else {
+            // Procedural finite-difference height bump along decal UV axes.
+            let eps = 0.012;
+            let uv_u = clamp(uv + vec2<f32>(eps, 0.0), vec2<f32>(0.0), vec2<f32>(1.0));
+            let uv_v = clamp(uv + vec2<f32>(0.0, eps), vec2<f32>(0.0), vec2<f32>(1.0));
+            var hu = mask_val;
+            var hv = mask_val;
+            if (preset_id == 0u) {
+                hu = eval_crack_pattern(uv_u, seed).x;
+                hv = eval_crack_pattern(uv_v, seed).x;
+            } else if (preset_id == 1u) {
+                hu = eval_moss_pattern(uv_u, seed).x;
+                hv = eval_moss_pattern(uv_v, seed).x;
+            } else if (preset_id == 2u) {
+                hu = eval_stain_pattern(uv_u, seed).x;
+                hv = eval_stain_pattern(uv_v, seed).x;
+            } else {
+                hu = eval_custom_pattern(uv_u, seed).x;
+                hv = eval_custom_pattern(uv_v, seed).x;
+            }
+            let dhu = clamp((mask_val - hu) * 2.2 * normal_strength, -1.5, 1.5);
+            let dhv = clamp((mask_val - hv) * 2.2 * normal_strength, -1.5, 1.5);
+            let perturbed = world_n + t_dir * dhu + b_dir * dhv;
+            let p_len = length(perturbed);
+            shade_n = select(world_n, perturbed / max(p_len, 1e-5), p_len > 1e-5);
+        }
+    }
 
     // Blend mode 1 (`Multiply`) uses hardware Dst*Src blend: return `mix(1.0, albedo, alpha)`.
     if (blend_id == 1u) {
@@ -252,10 +325,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         return vec4<f32>(base_col, alpha);
     }
 
-    // Blend mode 0 (`Alpha`): shade decal softly with scene key light + ambient so it sits
-    // naturally in lit and shadowed regions of the underlying surface.
+    // Blend mode 0 (`Alpha`): shade decal softly with scene key light + ambient using the
+    // normal-blended surface normal so decal relief responds naturally to directional lighting.
     let light_dir = normalize(decal_cam.light_dir.xyz);
-    let ndl = max(dot(world_n, light_dir), 0.0);
+    let ndl = max(dot(shade_n, light_dir), 0.0);
     let ambient = max(decal_cam.lighting_params.x, 0.18);
     let key = max(decal_cam.lighting_params.y, 0.55);
     let lit = base_col * (ambient + key * ndl);

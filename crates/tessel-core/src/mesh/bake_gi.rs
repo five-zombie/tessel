@@ -23,6 +23,12 @@ use super::texture::{MeshTexture, MAX_MESH_TEX_SIZE};
 /// Maximum total world-space triangles indexed into a single CPU GI scene BVH (`D2d`).
 pub const MAX_GI_SCENE_BVH_TRIANGLES: usize = ABSOLUTE_POLYGUARD_MAX_TRIANGLES * 2;
 
+/// Default maximum linear irradiance range encoded by HDR RGBM lightmaps (`AR3.3`).
+pub const DEFAULT_HDR_LIGHTMAP_RANGE: f32 = 8.0;
+
+/// Minimum UV lightmap resolution (`>= 512px`) at which row-parallel Rayon GI raytracing activates (`AR4.3`, `au-027`).
+pub const PARALLEL_GI_LIGHTMAP_MIN_RES: u32 = 512;
+
 fn default_gi_one() -> f32 {
     1.0
 }
@@ -31,7 +37,71 @@ fn default_gi_true() -> bool {
     true
 }
 
-/// Configuration for deterministic CPU Single-Bounce GI Lightmap & Vertex Bounce baking (`D2d`).
+fn default_gi_bounces() -> u8 {
+    1
+}
+
+fn default_hdr_lightmap_range() -> f32 {
+    DEFAULT_HDR_LIGHTMAP_RANGE
+}
+
+/// Encodes linear HDR irradiance (`>= 0.0`, exceeding `1.0` without clamping) into 8-bit RGBM RGBA
+/// using perceptual sqrt compression (`rgb = sqrt(clamp(linear / max_range, 0, 1))`, `m = max(rgb)`),
+/// preserving shadow precision and roundtripping cleanly into `Rgba16Float` on GPU (`AR3.3`).
+pub fn encode_rgbm_hdr(linear_rgb: Vec3, max_range: f32) -> [u8; 4] {
+    let range = if max_range.is_finite() {
+        max_range.clamp(1.0, 64.0)
+    } else {
+        DEFAULT_HDR_LIGHTMAP_RANGE
+    };
+    let inv_range = 1.0 / range;
+    let r_lin = if linear_rgb.x.is_finite() {
+        linear_rgb.x.max(0.0)
+    } else {
+        0.0
+    };
+    let g_lin = if linear_rgb.y.is_finite() {
+        linear_rgb.y.max(0.0)
+    } else {
+        0.0
+    };
+    let b_lin = if linear_rgb.z.is_finite() {
+        linear_rgb.z.max(0.0)
+    } else {
+        0.0
+    };
+    let sr = (r_lin * inv_range).clamp(0.0, 1.0).sqrt();
+    let sg = (g_lin * inv_range).clamp(0.0, 1.0).sqrt();
+    let sb = (b_lin * inv_range).clamp(0.0, 1.0).sqrt();
+    let max_c = sr.max(sg).max(sb);
+    if max_c <= 1e-6 {
+        return [0, 0, 0, 0];
+    }
+    let m = (max_c * 255.0).ceil().clamp(1.0, 255.0) / 255.0;
+    let inv_m = 1.0 / m;
+    [
+        float_to_u8(sr * inv_m),
+        float_to_u8(sg * inv_m),
+        float_to_u8(sb * inv_m),
+        float_to_u8(m),
+    ]
+}
+
+/// Decodes an 8-bit RGBM RGBA texel back into linear HDR irradiance (`[0.0 ..= max_range]`, `AR3.3`).
+pub fn decode_rgbm_hdr(rgba: [u8; 4], max_range: f32) -> Vec3 {
+    let range = if max_range.is_finite() {
+        max_range.clamp(1.0, 64.0)
+    } else {
+        DEFAULT_HDR_LIGHTMAP_RANGE
+    };
+    let m = f32::from(rgba[3]) / 255.0;
+    let r = (f32::from(rgba[0]) / 255.0) * m;
+    let g = (f32::from(rgba[1]) / 255.0) * m;
+    let b = (f32::from(rgba[2]) / 255.0) * m;
+    Vec3::new(r * r * range, g * g * range, b * b * range)
+}
+
+/// Configuration for deterministic CPU Single-Bounce GI Lightmap & Vertex Bounce baking (`D2d`, `AR3.3`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GiBakeParams {
     /// Multiplier on direct illumination (key directional sun + active point/spot lights) (`0.0..=4.0`, default `1.0`).
@@ -46,6 +116,15 @@ pub struct GiBakeParams {
     /// Include all visible scene meshes and voxel volumes as world-space occluders and bounce reflectors (`true` default).
     #[serde(default = "default_gi_true")]
     pub include_scene_occluders: bool,
+    /// When `true`, encodes the baked lightmap using HDR RGBM (`0.0..=hdr_max_range`) instead of clamping to LDR `[0..1]` (`AR3.3`).
+    #[serde(default)]
+    pub hdr_lightmap: bool,
+    /// Maximum linear HDR radiance represented when `hdr_lightmap` is enabled (`1.0..=64.0`, default `8.0`, `AR3.3`).
+    #[serde(default = "default_hdr_lightmap_range")]
+    pub hdr_max_range: f32,
+    /// Number of diffuse GI bounces (`1` = single bounce default, `2` = optional 2nd-bounce color bleed, `AR4.3`, `au-027`).
+    #[serde(default = "default_gi_bounces")]
+    pub bounces: u8,
 }
 
 impl Default for GiBakeParams {
@@ -55,6 +134,9 @@ impl Default for GiBakeParams {
             bounce_intensity: 1.0,
             sky_intensity: 1.0,
             include_scene_occluders: true,
+            hdr_lightmap: false,
+            hdr_max_range: DEFAULT_HDR_LIGHTMAP_RANGE,
+            bounces: 1,
         }
     }
 }
@@ -65,6 +147,7 @@ impl GiBakeParams {
         if !self.direct_intensity.is_finite()
             || !self.bounce_intensity.is_finite()
             || !self.sky_intensity.is_finite()
+            || !self.hdr_max_range.is_finite()
         {
             return Err(CoreError::OutOfBounds);
         }
@@ -73,14 +156,18 @@ impl GiBakeParams {
             bounce_intensity: self.bounce_intensity.clamp(0.0, 4.0),
             sky_intensity: self.sky_intensity.clamp(0.0, 4.0),
             include_scene_occluders: self.include_scene_occluders,
+            hdr_lightmap: self.hdr_lightmap,
+            hdr_max_range: self.hdr_max_range.clamp(1.0, 64.0),
+            bounces: self.bounces.clamp(1, 2),
         })
     }
 }
 
-/// Output of the single-bounce GI bake pass (`D2d`).
+/// Output of the single-bounce GI bake pass (`D2d`, `AR3.3`).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct GiBakeOutput {
     pub lightmap: Option<MeshTexture>,
+    pub lightmap_hdr_range: f32,
     pub vertex_gi: Option<BTreeMap<usize, [f32; 4]>>,
     pub covered_texels: usize,
     pub scene_triangles: usize,
@@ -607,6 +694,7 @@ struct GiLightingContext<'a> {
     direct_intensity: f32,
     bounce_intensity: f32,
     sky_intensity: f32,
+    bounces: u8,
     shadow_max_dist: f32,
     bounce_max_dist: f32,
     bias: f32,
@@ -703,6 +791,7 @@ impl<'a> GiLightingContext<'a> {
             direct_intensity: gi_params.direct_intensity,
             bounce_intensity: gi_params.bounce_intensity,
             sky_intensity: gi_params.sky_intensity,
+            bounces: gi_params.bounces.clamp(1, 2),
             shadow_max_dist,
             bounce_max_dist,
             bias,
@@ -849,20 +938,29 @@ impl<'a> GiLightingContext<'a> {
                 let hit_direct =
                     self.eval_direct_irradiance(hit_origin, hit_n, bvh, Some(tri.tri_uid), None);
 
-                let hit_albedo = if let Some(t_idx) = tri.tex_idx {
-                    if let Some(tex) = self.textures.get(t_idx) {
-                        let hit_uv = tri.uv0 * hit.w0 + tri.uv1 * hit.w1 + tri.uv2 * hit.w2;
-                        sample_texture_linear(tex, hit_uv) * tri.albedo_linear
-                    } else {
-                        tri.albedo_linear
-                    }
+                let hit_albedo = self.sample_tri_albedo(tri, hit.w0, hit.w1, hit.w2);
+
+                // Optional 2nd-bounce indirect illumination (`AR4.3`, `au-027`): traces a compact
+                // deterministic cosine-hemisphere subset from the 1st-bounce hit point so light
+                // bouncing twice (e.g. Sun -> Wall A -> Wall B -> Target) propagates accurately.
+                let hit_second_bounce = if self.bounces >= 2 && !hemi_dirs.is_empty() {
+                    let h2 = hash_u32_2d(tri.tri_uid as u32, (hit.t * 4096.0) as u32);
+                    let rot2 = (h2 as f32 / (u32::MAX as f32)) * TAU;
+                    self.eval_second_bounce_irradiance(
+                        hit_origin,
+                        hit_n,
+                        hemi_dirs,
+                        bvh,
+                        tri.tri_uid,
+                        rot2,
+                    )
                 } else {
-                    tri.albedo_linear
+                    Vec3::ZERO
                 };
 
                 // Cosine-weighted hemisphere estimator cancels Lambertian 1/pi: reflected bounce
-                // irradiance contribution equals `albedo * direct_irradiance_at_hit + emissive`.
-                let bounced = hit_albedo * hit_direct + tri.emissive_linear;
+                // irradiance contribution equals `albedo * (direct + second_bounce) + emissive`.
+                let bounced = hit_albedo * (hit_direct + hit_second_bounce) + tri.emissive_linear;
                 indirect_accum += bounced * self.bounce_intensity;
             } else if self.sky_intensity > 1e-5 {
                 indirect_accum += self.eval_sky_radiance(dir);
@@ -870,6 +968,78 @@ impl<'a> GiLightingContext<'a> {
         }
 
         direct + indirect_accum / (hemi_dirs.len() as f32)
+    }
+
+    #[inline]
+    fn sample_tri_albedo(&self, tri: &GiTri, w0: f32, w1: f32, w2: f32) -> Vec3 {
+        if let Some(t_idx) = tri.tex_idx {
+            if let Some(tex) = self.textures.get(t_idx) {
+                let hit_uv = tri.uv0 * w0 + tri.uv1 * w1 + tri.uv2 * w2;
+                return sample_texture_linear(tex, hit_uv) * tri.albedo_linear;
+            }
+        }
+        tri.albedo_linear
+    }
+
+    fn eval_second_bounce_irradiance(
+        &self,
+        origin: Vec3,
+        shading_n: Vec3,
+        hemi_dirs: &[Vec3],
+        bvh: &GiBvh,
+        skip_tri_uid: usize,
+        rot_angle: f32,
+    ) -> Vec3 {
+        let step = (hemi_dirs.len() / 8).max(1);
+        let (t_base, b_base) = tangent_basis(shading_n);
+        let (sa, ca) = rot_angle.sin_cos();
+        let t_axis = t_base * ca + b_base * sa;
+        let b_axis = -t_base * sa + b_base * ca;
+
+        let mut accum = Vec3::ZERO;
+        let mut count = 0usize;
+        for &local in hemi_dirs.iter().step_by(step).take(8) {
+            let dir =
+                (t_axis * local.x + b_axis * local.y + shading_n * local.z).normalize_or_zero();
+            if dir.length_squared() < 1e-6 {
+                continue;
+            }
+            count += 1;
+            if let Some(hit) =
+                bvh.ray_closest_hit(origin, dir, Some(skip_tri_uid), None, self.bounce_max_dist)
+            {
+                let Some(tri) = bvh.tris.get(hit.tri_index) else {
+                    continue;
+                };
+                let mut hit_n =
+                    (tri.n0 * hit.w0 + tri.n1 * hit.w1 + tri.n2 * hit.w2).normalize_or_zero();
+                if hit_n.length_squared() < 1e-6 {
+                    hit_n = tri.geo_normal;
+                }
+                let mut hit_geo_n = tri.geo_normal;
+                if hit_n.dot(-dir) <= 0.0 {
+                    if tri.double_sided {
+                        hit_n = -hit_n;
+                        hit_geo_n = -hit_geo_n;
+                    } else {
+                        continue;
+                    }
+                }
+                let hit_pos = origin + dir * hit.t;
+                let hit_origin = hit_pos + hit_geo_n * self.bias;
+                let hit_direct =
+                    self.eval_direct_irradiance(hit_origin, hit_n, bvh, Some(tri.tri_uid), None);
+                let hit_albedo = self.sample_tri_albedo(tri, hit.w0, hit.w1, hit.w2);
+                accum += (hit_albedo * hit_direct + tri.emissive_linear) * self.bounce_intensity;
+            } else if self.sky_intensity > 1e-5 {
+                accum += self.eval_sky_radiance(dir);
+            }
+        }
+        if count > 0 {
+            accum / (count as f32)
+        } else {
+            Vec3::ZERO
+        }
     }
 }
 
@@ -1136,6 +1306,56 @@ fn dilate_rgb(buf: &mut [[u8; 3]], covered: &[bool], res: u32, passes: u32) {
     }
 }
 
+/// Multi-source BFS frontier dilation in linear HDR space for RGBM lightmaps (`AR3.3`),
+/// averaging decoded linear HDR irradiance across covered neighbors before re-encoding RGBM.
+fn dilate_hdr_linear(buf: &mut [Vec3], covered: &[bool], res: u32, passes: u32) {
+    if passes == 0 || res == 0 {
+        return;
+    }
+    let w = res as usize;
+    let size = res as i32;
+    let mut mask = covered.to_vec();
+    let (mut queued, mut frontier) = collect_initial_frontier(covered, res);
+    let mut next_frontier = Vec::new();
+    let mut updates: Vec<(usize, Vec3)> = Vec::new();
+
+    for _ in 0..passes {
+        if frontier.is_empty() {
+            break;
+        }
+        updates.clear();
+        next_frontier.clear();
+        for &idx in &frontier {
+            let x = (idx % w) as i32;
+            let y = (idx / w) as i32;
+            let mut sum = Vec3::ZERO;
+            let mut cnt = 0u32;
+            for (dx, dy) in DILATION_OFFSETS {
+                let nx = x + dx;
+                let ny = y + dy;
+                if nx >= 0 && nx < size && ny >= 0 && ny < size {
+                    let n_idx = (ny as usize) * w + (nx as usize);
+                    if mask[n_idx] {
+                        sum += buf[n_idx];
+                        cnt += 1;
+                    } else if !queued[n_idx] {
+                        queued[n_idx] = true;
+                        next_frontier.push(n_idx);
+                    }
+                }
+            }
+            if cnt > 0 {
+                updates.push((idx, sum / (cnt as f32)));
+            }
+        }
+        for &(idx, hdr) in &updates {
+            buf[idx] = hdr;
+            mask[idx] = true;
+        }
+        std::mem::swap(&mut frontier, &mut next_frontier);
+    }
+}
+
 /// Evaluates Single-Bounce GI Lightmap and/or Vertex Bounce GI for `mesh` in standalone mode
 /// (self-shadowing + self-bounce using default studio lighting & palette).
 pub(crate) fn bake_single_bounce_gi_standalone(
@@ -1326,6 +1546,7 @@ fn bake_gi_core<'a>(
     if !want_lightmap && !want_vertex_gi {
         return Ok(GiBakeOutput {
             lightmap: None,
+            lightmap_hdr_range: 0.0,
             vertex_gi: None,
             covered_texels: 0,
             scene_triangles: 0,
@@ -1387,15 +1608,30 @@ fn bake_gi_core<'a>(
     let hemi_dirs = fibonacci_cosine_hemisphere(samples as usize);
     let det_neg = target_world_mat.determinant() < 0.0;
 
-    // 1. Optional UV-Space Lightmap Texture Bake (`BakeMapKind::Lightmap`).
+    // 1. Optional UV-Space Lightmap Texture Bake (`BakeMapKind::Lightmap`, LDR sRGB or HDR RGBM `AR3.3`,
+    //    row-parallelized via Rayon for `res >= 512` under `#[cfg(feature = "parallel")]` in `AR4.3`).
     let mut covered_texels = 0usize;
+    let lightmap_hdr_range = if want_lightmap && gi_params.hdr_lightmap {
+        gi_params.hdr_max_range.clamp(1.0, 64.0)
+    } else {
+        0.0
+    };
     let lightmap = if want_lightmap {
+        #[derive(Clone, Copy)]
+        struct LightmapTexelSample {
+            world_pos: Vec3,
+            shading_n: Vec3,
+            offset_n: Vec3,
+            tri_uid: usize,
+            rot_angle: f32,
+        }
+
         let pixel_count = (res as usize).saturating_mul(res as usize);
-        let mut covered = vec![false; pixel_count];
-        let mut lm_buf = vec![[0u8; 3]; pixel_count];
+        let mut texel_samples: Vec<Option<LightmapTexelSample>> = vec![None; pixel_count];
         let res_f = res as f32;
         let max_coord = (res - 1) as i32;
 
+        // Stage 1: Deterministic UV-space triangle rasterization into per-texel surface descriptors.
         let mut target_uid_cursor = target_start_uid;
         for t in 0..target_tri_count {
             let i0 = tri_mesh.indices[t * 3] as usize;
@@ -1456,8 +1692,6 @@ fn bake_gi_core<'a>(
                     }
 
                     let idx = (py as usize) * (res as usize) + (px as usize);
-                    covered[idx] = true;
-
                     let world_pos = wp0 * w0 + wp1 * w1 + wp2 * w2;
                     let interp_n = (wn0 * w0 + wn1 * w1 + wn2 * w2).normalize_or_zero();
                     let shading_n = if interp_n.length_squared() > 1e-6 {
@@ -1472,29 +1706,107 @@ fn bake_gi_core<'a>(
                     };
                     let h = hash_u32_2d(px as u32, py as u32);
                     let rot_angle = (h as f32 / (u32::MAX as f32)) * TAU;
-
-                    let irradiance = ctx.eval_sample_point(
+                    texel_samples[idx] = Some(LightmapTexelSample {
                         world_pos,
                         shading_n,
                         offset_n,
-                        &hemi_dirs,
-                        &bvh,
-                        Some(tri_uid),
-                        None,
+                        tri_uid,
                         rot_angle,
-                    );
-                    lm_buf[idx] = [
-                        float_to_u8(linear_to_srgb_channel(irradiance.x)),
-                        float_to_u8(linear_to_srgb_channel(irradiance.y)),
-                        float_to_u8(linear_to_srgb_channel(irradiance.z)),
-                    ];
+                    });
                 }
             }
         }
 
+        let covered: Vec<bool> = texel_samples.iter().map(Option::is_some).collect();
         covered_texels = covered.iter().filter(|&&c| c).count();
-        dilate_rgb(&mut lm_buf, &covered, res, dilation_px);
-        Some(rgb_to_texture(res, &lm_buf))
+
+        // Stage 2: Evaluate GI irradiance per covered texel (row-parallel via Rayon when `res >= 512`).
+        let mut raw_irradiance = vec![Vec3::ZERO; pixel_count];
+        let eval_row = |row_samples: &[Option<LightmapTexelSample>], row_out: &mut [Vec3]| {
+            for (sample_opt, out_irr) in row_samples.iter().zip(row_out.iter_mut()) {
+                if let Some(s) = sample_opt {
+                    let irr = ctx.eval_sample_point(
+                        s.world_pos,
+                        s.shading_n,
+                        s.offset_n,
+                        &hemi_dirs,
+                        &bvh,
+                        Some(s.tri_uid),
+                        None,
+                        s.rot_angle,
+                    );
+                    *out_irr = Vec3::new(
+                        if irr.x.is_finite() {
+                            irr.x.max(0.0)
+                        } else {
+                            0.0
+                        },
+                        if irr.y.is_finite() {
+                            irr.y.max(0.0)
+                        } else {
+                            0.0
+                        },
+                        if irr.z.is_finite() {
+                            irr.z.max(0.0)
+                        } else {
+                            0.0
+                        },
+                    );
+                }
+            }
+        };
+
+        #[cfg(feature = "parallel")]
+        let used_parallel = if res >= PARALLEL_GI_LIGHTMAP_MIN_RES {
+            use rayon::prelude::*;
+            let row_len = res as usize;
+            raw_irradiance
+                .par_chunks_mut(row_len)
+                .enumerate()
+                .for_each(|(row_idx, row_out)| {
+                    let start = row_idx * row_len;
+                    eval_row(&texel_samples[start..start + row_len], row_out);
+                });
+            true
+        } else {
+            false
+        };
+        #[cfg(not(feature = "parallel"))]
+        let used_parallel = false;
+
+        if !used_parallel {
+            let row_len = res as usize;
+            for (row_idx, row_out) in raw_irradiance.chunks_mut(row_len).enumerate() {
+                let start = row_idx * row_len;
+                eval_row(&texel_samples[start..start + row_len], row_out);
+            }
+        }
+
+        if gi_params.hdr_lightmap {
+            dilate_hdr_linear(&mut raw_irradiance, &covered, res, dilation_px);
+            let mut rgba = Vec::with_capacity(pixel_count * 4);
+            for hdr in raw_irradiance {
+                rgba.extend_from_slice(&encode_rgbm_hdr(hdr, lightmap_hdr_range));
+            }
+            Some(MeshTexture {
+                width: res,
+                height: res,
+                rgba,
+            })
+        } else {
+            let mut lm_buf: Vec<[u8; 3]> = raw_irradiance
+                .iter()
+                .map(|irr| {
+                    [
+                        float_to_u8(linear_to_srgb_channel(irr.x)),
+                        float_to_u8(linear_to_srgb_channel(irr.y)),
+                        float_to_u8(linear_to_srgb_channel(irr.z)),
+                    ]
+                })
+                .collect();
+            dilate_rgb(&mut lm_buf, &covered, res, dilation_px);
+            Some(rgb_to_texture(res, &lm_buf))
+        }
     } else {
         None
     };
@@ -1560,6 +1872,7 @@ fn bake_gi_core<'a>(
 
     Ok(GiBakeOutput {
         lightmap,
+        lightmap_hdr_range,
         vertex_gi,
         covered_texels,
         scene_triangles,
@@ -1664,12 +1977,14 @@ mod tests {
             bounce_intensity: 0.0,
             sky_intensity: 0.0,
             include_scene_occluders: true,
+            ..GiBakeParams::default()
         };
         let gi_with_bounce = GiBakeParams {
             direct_intensity: 1.0,
             bounce_intensity: 2.0,
             sky_intensity: 0.0,
             include_scene_occluders: true,
+            ..GiBakeParams::default()
         };
 
         let baked_direct_only =
@@ -1764,6 +2079,7 @@ mod tests {
             bounce_intensity: 0.0,
             sky_intensity: 0.0,
             include_scene_occluders: true,
+            ..GiBakeParams::default()
         };
 
         let shadowed = bake_mesh_maps_in_scene(&scene, floor_id, &params, &gi_no_sky).unwrap();
@@ -1835,5 +2151,216 @@ mod tests {
         assert!(baked.ao.is_some());
         assert!(baked.lightmap.is_some());
         assert_eq!(baked.vertex_gi.as_ref().map(BTreeMap::len), Some(8));
+    }
+
+    #[test]
+    fn ar3_3_hdr_rgbm_lightmap_codec_and_bake_preserve_irradiance_above_one() {
+        let range = DEFAULT_HDR_LIGHTMAP_RANGE;
+        for sample in [
+            Vec3::ZERO,
+            Vec3::new(0.12, 0.25, 0.5),
+            Vec3::new(1.0, 1.0, 1.0),
+            Vec3::new(3.2, 1.75, 0.4),
+            Vec3::new(6.8, 4.2, 2.1),
+        ] {
+            let encoded = encode_rgbm_hdr(sample, range);
+            let decoded = decode_rgbm_hdr(encoded, range);
+            assert!(
+                (decoded - sample).length() < 0.08,
+                "RGBM roundtrip drift too high for {sample:?}: got {decoded:?} (encoded={encoded:?})"
+            );
+        }
+
+        // Bake a scene with bright direct sun (`direct_intensity = 3.5`) + strong key intensity
+        // so HDR RGBM lightmap captures irradiance > 1.0 without LDR clamping.
+        let mut scene = SceneState::new();
+        scene.lighting.key_intensity = 2.0;
+        let mat = PaletteIndex::new(1).unwrap();
+        let floor = create_primitive(PrimitiveKind::Cube, 1.0, mat);
+        let floor_id = scene.allocate_node_id();
+        scene.nodes.insert(
+            floor_id,
+            crate::scene::SceneNode {
+                id: floor_id,
+                name: "Floor".into(),
+                kind: crate::scene::NodeKind::LowPolyMesh,
+                visible: true,
+                parent: None,
+                transform: crate::scene::Transform::default(),
+            },
+        );
+        scene.lowpoly_meshes.insert(floor_id, floor.share());
+
+        let params = BakeParams {
+            resolution: 32,
+            samples: 8,
+            max_distance: 2.0,
+            bias: 1e-3,
+            dilation_px: 1,
+            maps: vec![BakeMapKind::Lightmap],
+            max_triangles: None,
+        };
+        let gi = GiBakeParams {
+            direct_intensity: 3.5,
+            bounce_intensity: 0.0,
+            sky_intensity: 0.5,
+            include_scene_occluders: true,
+            hdr_lightmap: true,
+            hdr_max_range: 8.0,
+            bounces: 1,
+        };
+        let baked = bake_mesh_maps_in_scene(&scene, floor_id, &params, &gi).unwrap();
+        assert_eq!(baked.lightmap_hdr_range, 8.0);
+        let lm = baked.lightmap.as_ref().expect("HDR lightmap");
+        let max_hdr = lm
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&px| decode_rgbm_hdr(px, baked.lightmap_hdr_range))
+            .map(|v| v.x.max(v.y).max(v.z))
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_hdr > 1.5,
+            "HDR RGBM lightmap must preserve linear irradiance > 1.0 without clamping (max={max_hdr})"
+        );
+    }
+
+    #[test]
+    fn ar4_3_second_bounce_gi_propagates_indirect_energy_deterministically() {
+        // 3-panel Cornell-style relay: emissive red wall (`x = -1`) -> white reflector wall (`x = +1`)
+        // -> floor (`y = 0`) facing +Y, with an overhead blocker preventing direct visibility from
+        // emissive wall to floor so 2nd bounce (`bounces: 2`) adds distinct indirect bounce energy.
+        let mut scene = SceneState::new();
+        scene.lighting.key_intensity = 0.0;
+        let white_mat = PaletteIndex::new(1).unwrap();
+        let red_mat = PaletteIndex::new(2).unwrap();
+        scene.palette.set(
+            white_mat,
+            crate::palette::PaletteEntry::matte("White", crate::palette::Rgba8::rgb(240, 240, 240)),
+        );
+        scene.palette.set(
+            red_mat,
+            crate::palette::PaletteEntry::matte("Red", crate::palette::Rgba8::rgb(240, 40, 40)),
+        );
+
+        let add_lp = |sc: &mut SceneState, name: &str, mesh: LowPolyMesh, pos: Vec3| -> NodeId {
+            let id = sc.allocate_node_id();
+            sc.nodes.insert(
+                id,
+                crate::scene::SceneNode {
+                    id,
+                    name: name.into(),
+                    kind: crate::scene::NodeKind::LowPolyMesh,
+                    visible: true,
+                    parent: None,
+                    transform: crate::scene::Transform {
+                        translation: pos,
+                        ..crate::scene::Transform::default()
+                    },
+                },
+            );
+            sc.lowpoly_meshes.insert(id, mesh.share());
+            id
+        };
+
+        let floor = create_primitive(PrimitiveKind::Plane, 2.0, white_mat);
+        let floor_id = add_lp(&mut scene, "Floor", floor, Vec3::ZERO);
+
+        // Tall white bounce wall at z = -0.8 facing +Z (visible from floor and from emissive wall).
+        let mut back_wall = create_primitive(PrimitiveKind::Cube, 2.0, white_mat);
+        for v in &mut back_wall.vertices {
+            v.z *= 0.1;
+        }
+        add_lp(&mut scene, "BackWall", back_wall, Vec3::new(0.0, 1.0, -0.9));
+
+        // Emissive red ceiling/side radiator placed behind a baffle so it illuminates BackWall directly.
+        let mut emitter = create_primitive(PrimitiveKind::Cube, 2.0, red_mat);
+        emitter.material.emissive = [1.0, 0.1, 0.05];
+        emitter.material.emissive_intensity = 6.0;
+        add_lp(&mut scene, "RedEmitter", emitter, Vec3::new(0.0, 1.0, 2.2));
+
+        // Baffle right in front of emitter bottom half so floor sees mostly BackWall.
+        let mut baffle = create_primitive(PrimitiveKind::Cube, 2.0, white_mat);
+        for v in &mut baffle.vertices {
+            v.z *= 0.05;
+            v.y *= 0.5;
+        }
+        add_lp(&mut scene, "Baffle", baffle, Vec3::new(0.0, 0.5, 1.1));
+
+        let params = BakeParams {
+            resolution: 32,
+            samples: 16,
+            max_distance: 8.0,
+            bias: 1e-3,
+            dilation_px: 1,
+            maps: vec![BakeMapKind::Lightmap],
+            max_triangles: None,
+        };
+        let b1 = bake_mesh_maps_in_scene(
+            &scene,
+            floor_id,
+            &params,
+            &GiBakeParams {
+                direct_intensity: 0.0,
+                bounce_intensity: 1.5,
+                sky_intensity: 0.0,
+                include_scene_occluders: true,
+                hdr_lightmap: true,
+                hdr_max_range: 8.0,
+                bounces: 1,
+            },
+        )
+        .unwrap();
+        let b2 = bake_mesh_maps_in_scene(
+            &scene,
+            floor_id,
+            &params,
+            &GiBakeParams {
+                direct_intensity: 0.0,
+                bounce_intensity: 1.5,
+                sky_intensity: 0.0,
+                include_scene_occluders: true,
+                hdr_lightmap: true,
+                hdr_max_range: 8.0,
+                bounces: 2,
+            },
+        )
+        .unwrap();
+        let b2_repeat = bake_mesh_maps_in_scene(
+            &scene,
+            floor_id,
+            &params,
+            &GiBakeParams {
+                direct_intensity: 0.0,
+                bounce_intensity: 1.5,
+                sky_intensity: 0.0,
+                include_scene_occluders: true,
+                hdr_lightmap: true,
+                hdr_max_range: 8.0,
+                bounces: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            b2.lightmap, b2_repeat.lightmap,
+            "2nd-bounce GI bake must be deterministic"
+        );
+
+        let mean_hdr_r = |tex: &MeshTexture| -> f32 {
+            let mut sum = 0.0f32;
+            let mut cnt = 0.0f32;
+            for &px in tex.rgba.as_chunks::<4>().0 {
+                sum += decode_rgbm_hdr(px, 8.0).x;
+                cnt += 1.0;
+            }
+            sum / cnt.max(1.0)
+        };
+        let r1 = mean_hdr_r(b1.lightmap.as_ref().unwrap());
+        let r2 = mean_hdr_r(b2.lightmap.as_ref().unwrap());
+        assert!(
+            r2 > r1 + 0.015,
+            "2nd-bounce GI must add indirect bounced radiance via BackWall (1-bounce={r1}, 2-bounce={r2})"
+        );
     }
 }

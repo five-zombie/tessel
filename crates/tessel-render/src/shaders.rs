@@ -453,6 +453,6 @@ mod tests {
             std::mem::size_of::<crate::decal_pass::DecalCameraUniform>(),
             240
         );
-        assert_eq!(std::mem::size_of::<crate::decal_pass::GpuDecalEntry>(), 176);
+        assert_eq!(std::mem::size_of::<crate::decal_pass::GpuDecalEntry>(), 192);
     }
 }

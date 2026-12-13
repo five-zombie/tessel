@@ -639,6 +639,38 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 previous,
             }
         }
+        Command::SetMeshInstanceTints { node_id, tints } => {
+            if !scene.nodes.contains_key(node_id) {
+                return Err(CoreError::NodeNotFound(*node_id));
+            }
+            if tints.len() > 4096
+                || tints
+                    .iter()
+                    .any(|c| c.iter().any(|v| !v.is_finite() || *v < 0.0 || *v > 4.0))
+            {
+                return Err(CoreError::OutOfBounds);
+            }
+            let sanitized: Vec<[f32; 4]> = tints
+                .iter()
+                .map(|c| {
+                    [
+                        c[0].clamp(0.0, 2.0),
+                        c[1].clamp(0.0, 2.0),
+                        c[2].clamp(0.0, 2.0),
+                        c[3].clamp(0.0, 1.0),
+                    ]
+                })
+                .collect();
+            let previous = if sanitized.is_empty() {
+                scene.mesh_instance_tints.remove(node_id)
+            } else {
+                scene.mesh_instance_tints.insert(*node_id, sanitized)
+            };
+            UndoDelta::RestoreMeshInstanceTints {
+                node_id: *node_id,
+                previous,
+            }
+        }
         Command::SetLookDevPreset { preset } => {
             let prev = scene.lookdev_preset;
             scene.lookdev_preset = *preset;
@@ -836,6 +868,52 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             UndoDelta::RestoreDecalNode {
                 node_id: *node_id,
                 previous,
+            }
+        }
+        Command::SetDecalTexture {
+            texture_id,
+            texture,
+            normal_map,
+        } => {
+            let trimmed = texture_id.trim();
+            if trimmed.is_empty()
+                || trimmed.chars().count() > crate::scene::MAX_DECAL_TEXTURE_ID_LEN
+                || trimmed.chars().any(char::is_control)
+            {
+                return Err(CoreError::OutOfBounds);
+            }
+            for opt_tex in [texture.as_ref(), normal_map.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                if opt_tex.width == 0
+                    || opt_tex.height == 0
+                    || opt_tex.width > crate::mesh::MAX_MESH_TEX_SIZE
+                    || opt_tex.height > crate::mesh::MAX_MESH_TEX_SIZE
+                {
+                    return Err(CoreError::OutOfBounds);
+                }
+                let expected = (opt_tex.width as usize)
+                    .checked_mul(opt_tex.height as usize)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or(CoreError::OutOfBounds)?;
+                if opt_tex.rgba.len() != expected {
+                    return Err(CoreError::OutOfBounds);
+                }
+            }
+            let key = trimmed.to_string();
+            let previous_texture = match texture {
+                Some(tex) => scene.decal_textures.insert(key.clone(), tex.clone()),
+                None => scene.decal_textures.remove(&key),
+            };
+            let previous_normal_map = match normal_map {
+                Some(nm) => scene.decal_normal_maps.insert(key.clone(), nm.clone()),
+                None => scene.decal_normal_maps.remove(&key),
+            };
+            UndoDelta::RestoreDecalTexture {
+                texture_id: key,
+                previous_texture,
+                previous_normal_map,
             }
         }
         Command::SetNodeMaterialOverride {

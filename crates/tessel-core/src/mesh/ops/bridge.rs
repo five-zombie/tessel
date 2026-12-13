@@ -1682,6 +1682,7 @@ fn bridge_voxel_remesh_internal(
         texture: mesh_a.texture.clone(),
         normal_map: mesh_a.normal_map.clone(),
         ao_map: mesh_a.ao_map.clone(),
+        roughness_map: mesh_a.roughness_map.clone(),
         lightmap: None,
         matcap_map: mesh_a.matcap_map.clone(),
         face_sdf_map: mesh_a.face_sdf_map.clone(),

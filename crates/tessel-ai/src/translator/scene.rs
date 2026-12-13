@@ -2961,6 +2961,8 @@ pub(super) fn execute(
                 ));
             }
 
+            let color_tint_jitter =
+                read_opt_bounded_f32(args, "color_tint_jitter", 0.0, 1.0)?.unwrap_or(0.0);
             let params = tessel_core::ScatterParams {
                 region,
                 count,
@@ -2972,6 +2974,7 @@ pub(super) fn execute(
                 snap_to_surface,
                 surface_node_id,
                 align_to_normal,
+                color_tint_jitter,
             };
             let scatter = tessel_core::generate_scatter_transforms(scene, node_id, &params)?;
             if scatter.transforms.is_empty() {
@@ -3029,19 +3032,23 @@ pub(super) fn execute(
                     &local_transforms[1..],
                 )?;
                 let extra = rel_instances.len();
-                history.execute(
-                    scene,
-                    Command::Transaction(vec![
-                        Command::SetNodeTransform {
-                            node_id,
-                            transform: base_tr,
-                        },
-                        Command::SetMeshInstances {
-                            node_id,
-                            transforms: rel_instances,
-                        },
-                    ]),
-                )?;
+                let mut tx_cmds = vec![
+                    Command::SetNodeTransform {
+                        node_id,
+                        transform: base_tr,
+                    },
+                    Command::SetMeshInstances {
+                        node_id,
+                        transforms: rel_instances,
+                    },
+                ];
+                if color_tint_jitter > 1e-4 && scatter.color_tints.len() > 1 {
+                    tx_cmds.push(Command::SetMeshInstanceTints {
+                        node_id,
+                        tints: scatter.color_tints[1..].to_vec(),
+                    });
+                }
+                history.execute(scene, Command::Transaction(tx_cmds))?;
                 Ok(json!({
                     "ok": true,
                     "node_id": node_id.0,

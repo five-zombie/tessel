@@ -260,6 +260,7 @@ pub(super) fn is_custom_export_mesh(
     mesh.texture.is_some()
         || mesh.normal_map.is_some()
         || mesh.ao_map.is_some()
+        || mesh.roughness_map.is_some()
         || mesh.lightmap.is_some()
         || !mesh.vertex_colors.is_empty()
         || mesh.material != MeshMaterial::default()

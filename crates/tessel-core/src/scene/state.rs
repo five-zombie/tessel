@@ -1294,6 +1294,9 @@ pub struct SceneState {
     pub collision_hulls: BTreeMap<NodeId, crate::mesh::CollisionHull>,
     #[serde(default)]
     pub mesh_instances: BTreeMap<NodeId, Vec<Transform>>,
+    /// Optional per-instance RGBA color tints aligned with `mesh_instances` (`AR4.2`, forwarded to `InstanceRaw::inst_color_tint`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mesh_instance_tints: BTreeMap<NodeId, Vec<[f32; 4]>>,
     #[serde(default)]
     pub node_material_overrides: BTreeMap<NodeId, NodeMaterialOverride>,
     #[serde(default)]
@@ -1338,6 +1341,12 @@ pub struct SceneState {
     pub scene_lights: BTreeMap<NodeId, super::light::SceneLight>,
     #[serde(default)]
     pub decals: BTreeMap<NodeId, super::decal::DecalNode>,
+    /// Reusable named custom RGBA albedo textures for projected decals keyed by `DecalNode::texture_id` (`AR3.3`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub decal_textures: BTreeMap<String, crate::mesh::MeshTexture>,
+    /// Reusable named custom tangent-space normal maps for projected decals keyed by `DecalNode::texture_id` (`AR3.3`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub decal_normal_maps: BTreeMap<String, crate::mesh::MeshTexture>,
     pub character_rig: Option<CharacterRig>,
     pub selected_node: Option<NodeId>,
     pub selected_face: Option<FaceId>,
@@ -1507,6 +1516,7 @@ impl SceneState {
             node_extras: BTreeMap::new(),
             collision_hulls: BTreeMap::new(),
             mesh_instances: BTreeMap::new(),
+            mesh_instance_tints: BTreeMap::new(),
             node_material_overrides: BTreeMap::new(),
             npr_look: NprLookParams::default(),
             post_process: PostProcessSettings::default(),
@@ -1526,6 +1536,8 @@ impl SceneState {
             lowpoly_meshes: BTreeMap::new(),
             scene_lights: BTreeMap::new(),
             decals: BTreeMap::new(),
+            decal_textures: BTreeMap::new(),
+            decal_normal_maps: BTreeMap::new(),
             character_rig: None,
             selected_node: None,
             selected_face: None,
@@ -1542,6 +1554,31 @@ impl SceneState {
     /// Process-unique monotonic identifier distinguishing independent `SceneState` instances.
     pub const fn scene_uid(&self) -> u64 {
         self.scene_uid.0
+    }
+
+    /// Resolves `(custom_albedo, normal_map)` textures for a projected decal (`AR3.3`), preferring
+    /// inline `DecalNode::{custom_texture, normal_map}` over shared `SceneState::{decal_textures, decal_normal_maps}`
+    /// entries keyed by `DecalNode::texture_id`.
+    pub fn resolve_decal_textures<'a>(
+        &'a self,
+        decal: &'a super::decal::DecalNode,
+    ) -> (
+        Option<&'a crate::mesh::MeshTexture>,
+        Option<&'a crate::mesh::MeshTexture>,
+    ) {
+        let albedo = decal.custom_texture.as_ref().or_else(|| {
+            decal
+                .texture_id
+                .as_deref()
+                .and_then(|id| self.decal_textures.get(id))
+        });
+        let normal = decal.normal_map.as_ref().or_else(|| {
+            decal
+                .texture_id
+                .as_deref()
+                .and_then(|id| self.decal_normal_maps.get(id))
+        });
+        (albedo, normal)
     }
 
     /// Monotonic generation counter for environment, lighting, post-process, Sumi-e, look-dev,

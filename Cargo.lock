@@ -3513,6 +3513,7 @@ name = "tessel-core"
 version = "0.1.0"
 dependencies = [
  "glam",
+ "rayon",
  "serde",
  "thiserror 2.0.21",
 ]

@@ -15,11 +15,11 @@ struct MaterialUniform {
     sss_params: vec4<f32>,
     /// Fresnel soft-edge & dissolve [fresnel_fade_power, dissolve_noise_scale, dissolve_threshold, has_c2b_override] (`C2b`)
     dissolve_params: vec4<f32>,
-    /// World-space triplanar mapping [triplanar_scale (0=off), triplanar_sharpness, has_custom_albedo, has_custom_normal] (`C3a`)
+    /// Triplanar mapping [triplanar_scale (0=off), triplanar_sharpness, has_custom_albedo, has_custom_normal] (`C3a`, `AR3.3`)
     triplanar_params: vec4<f32>,
-    /// Camera-facing billboard mode [billboard_mode (0=none, 1=cylindrical, 2=spherical), 0, 0, 0] (`D2b`)
+    /// Camera-facing billboard mode & triplanar space [billboard_mode (0=none, 1=cylindrical, 2=spherical), triplanar_local_space (0=world, 1=local), 0, 0] (`D2b`, `AR3.3`)
     billboard_params: vec4<f32>,
-    /// Baked Single-Bounce GI lightmap [has_lightmap (1/0), lightmap_intensity, 0, 0] (`D2d`)
+    /// Baked GI lightmap [has_lightmap (1/0), lightmap_intensity, is_hdr_lightmap (1/0), lightmap_hdr_range] (`D2d`, `AR3.3`)
     lightmap_params: vec4<f32>,
     /// Emissive dissolve burn-edge [linear_r * intensity, linear_g * intensity, linear_b * intensity, edge_width] (`AR3.2`)
     dissolve_edge_params: vec4<f32>,

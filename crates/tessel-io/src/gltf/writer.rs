@@ -12,7 +12,7 @@ use crate::{prepare_scene_for_export, ExportOptions, ExportPreset};
 use super::cache::{with_global_png_cache, GlbPngCache};
 use super::collect::{CollectedMesh, PaletteMaterialGroup};
 use super::optimize::{
-    apply_texture_atlas_merging, build_lod_scene, collect_instanced_lowpoly_nodes,
+    apply_texture_atlas_merging, build_lod_scene_with_options, collect_instanced_lowpoly_nodes,
     format_palette_material_name, AtlasMergeSummary,
 };
 use super::quantize::{
@@ -22,6 +22,10 @@ use super::quantize::{
 
 fn default_true() -> bool {
     true
+}
+
+fn default_lod_normal_resolution() -> u32 {
+    256
 }
 
 /// Extended glTF 2.0 Binary (`.glb`) export options controlling vertex welding,
@@ -57,6 +61,13 @@ pub struct GlbExportOptions {
     /// `D3b`, default `true`).
     #[serde(default = "default_true")]
     pub split_palette_materials: bool,
+    /// Re-bake tangent-space normal maps transferring LOD0 surface detail onto decimated lower LOD
+    /// meshes during export (`AR4.1`, `au-028`, default `false`).
+    #[serde(default)]
+    pub rebake_lod_normals: bool,
+    /// Resolution (`32..=1024`, default `256`) of re-baked LOD tangent-space normal maps (`AR4.1`).
+    #[serde(default = "default_lod_normal_resolution")]
+    pub lod_normal_resolution: u32,
 }
 
 impl Default for GlbExportOptions {
@@ -70,6 +81,8 @@ impl Default for GlbExportOptions {
             atlas_options: tessel_core::AtlasOptions::default(),
             preserve_instances: true,
             split_palette_materials: true,
+            rebake_lod_normals: false,
+            lod_normal_resolution: default_lod_normal_resolution(),
         }
     }
 }
@@ -524,7 +537,12 @@ fn export_glb_bytes_inner(
         .as_ref()
         .unwrap_or_else(|| prepared.scene.as_ref());
     let owned_lod0_scene: Option<SceneState> = if lod_ratios.first().is_some_and(|&r| r < 0.999) {
-        Some(build_lod_scene(lod_source_scene, lod_ratios[0])?)
+        Some(build_lod_scene_with_options(
+            lod_source_scene,
+            lod_ratios[0],
+            glb_opts.rebake_lod_normals,
+            glb_opts.lod_normal_resolution,
+        )?)
     } else {
         None
     };
@@ -610,6 +628,7 @@ fn export_glb_bytes_inner(
                 let has_custom_material = lp_mesh.texture.is_some()
                     || lp_mesh.normal_map.is_some()
                     || lp_mesh.ao_map.is_some()
+                    || lp_mesh.roughness_map.is_some()
                     || lp_mesh.lightmap.is_some()
                     || !lp_mesh.vertex_colors.is_empty()
                     || lp_mesh.material != tessel_core::MeshMaterial::default();
@@ -2152,38 +2171,40 @@ fn export_glb_bytes_inner(
     // morph targets as dedicated primitives (morphs need per-mesh targets,
     // which the merged palette mesh cannot carry).
     // Deduplicate identical PBR materials across nodes so multi-part assets avoid redundant draw calls.
-    #[allow(clippy::type_complexity)]
-    type MaterialKey = (
-        usize,
-        Option<usize>,
-        Option<(usize, u32)>,
-        u32,
-        u32,
-        [u32; 3],
-        u32,
-        u32,
-        u32,
-        bool,
-        (u8, u32),
-        bool,
-    );
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    struct MaterialKey {
+        tex_idx: usize,
+        norm_tex_idx: Option<usize>,
+        ao_tex_info: Option<(usize, u32)>,
+        mr_tex_info: Option<(usize, u32)>,
+        metallic_bits: u32,
+        roughness_bits: u32,
+        emissive_bits: [u32; 3],
+        emissive_intensity_bits: u32,
+        transmission_bits: u32,
+        ior_bits: u32,
+        double_sided: bool,
+        alpha_key: (u8, u32),
+        unlit: bool,
+    }
     let mut material_cache: BTreeMap<MaterialKey, usize> = BTreeMap::new();
     if let (Some(ptex), Some(pmat)) = (palette_tex_index, palette_mat_index) {
         material_cache.insert(
-            (
-                ptex,
-                None,
-                None,
-                0.0_f32.to_bits(),
-                0.85_f32.to_bits(),
-                [0.0_f32.to_bits(); 3],
-                1.0_f32.to_bits(),
-                0.0_f32.to_bits(),
-                1.5_f32.to_bits(),
-                false,
-                (0, 0),
-                false,
-            ),
+            MaterialKey {
+                tex_idx: ptex,
+                norm_tex_idx: None,
+                ao_tex_info: None,
+                mr_tex_info: None,
+                metallic_bits: 0.0_f32.to_bits(),
+                roughness_bits: 0.85_f32.to_bits(),
+                emissive_bits: [0.0_f32.to_bits(); 3],
+                emissive_intensity_bits: 1.0_f32.to_bits(),
+                transmission_bits: 0.0_f32.to_bits(),
+                ior_bits: 1.5_f32.to_bits(),
+                double_sided: false,
+                alpha_key: (0, 0),
+                unlit: false,
+            },
             pmat,
         );
     }
@@ -2209,6 +2230,7 @@ fn export_glb_bytes_inner(
         let has_custom_material = lp_mesh.texture.is_some()
             || lp_mesh.normal_map.is_some()
             || lp_mesh.ao_map.is_some()
+            || lp_mesh.roughness_map.is_some()
             || lp_mesh.lightmap.is_some()
             || !lp_mesh.vertex_colors.is_empty()
             || lp_mesh.material != tessel_core::MeshMaterial::default();
@@ -2374,6 +2396,7 @@ fn export_glb_bytes_inner(
         let mut t_norm = Vec::with_capacity(tri.vertices.len());
         let mut t_uv = Vec::with_capacity(tri.vertices.len());
         let need_uv1 = (lp_mesh.ao_map.is_some()
+            || lp_mesh.roughness_map.is_some()
             || lp_mesh.normal_map.is_some()
             || lp_mesh.lightmap.is_some())
             && lp_mesh.texture.is_none();
@@ -2582,7 +2605,48 @@ fn export_glb_bytes_inner(
                 glb_opts.quantize_mesh,
             )
         });
-        let ao_tex_info = if let Some(ao_map) = &lp_mesh.ao_map {
+        // Pack ORM (R=Occlusion, G=Roughness, B=Metallic) glTF 2.0 texture when per-texel
+        // roughness_map is present (`AR4.1`, `au-021`). Reuses the same texture for `occlusionTexture`
+        // whenever `ao_map` matches dimensions so zero redundant PNGs are embedded.
+        let orm_packed = if let Some(r_map) = &lp_mesh.roughness_map {
+            let matching_ao = lp_mesh
+                .ao_map
+                .as_ref()
+                .filter(|a| a.width == r_map.width && a.height == r_map.height);
+            tessel_core::pack_orm_texture(
+                matching_ao,
+                Some(r_map),
+                None,
+                lp_mesh.material.roughness,
+                lp_mesh.material.metallic,
+            )
+            .map(|tex| (tex, matching_ao.is_some()))
+        } else {
+            None
+        };
+        let orm_tex_info = if let Some((ref orm_tex, ao_embedded)) = orm_packed {
+            let orm_png =
+                png_cache.get_or_encode_rgba(orm_tex.width, orm_tex.height, &orm_tex.rgba)?;
+            let o_tex_idx = if let Some(&existing) = png_bytes_to_tex_index.get(orm_png.as_ref()) {
+                existing
+            } else {
+                let o_img_bv = push_view(&mut bin, &mut buffer_views, &orm_png, None);
+                let o_img_idx = images.len();
+                images.push(json!({ "bufferView": o_img_bv, "mimeType": "image/png" }));
+                let idx = textures.len();
+                textures.push(json!({ "sampler": 0, "source": o_img_idx }));
+                png_bytes_to_tex_index.insert(orm_png.to_vec(), idx);
+                idx
+            };
+            let tex_coord = if need_uv1 { 1u32 } else { 0u32 };
+            Some((o_tex_idx, tex_coord, ao_embedded))
+        } else {
+            None
+        };
+        let mr_tex_info = orm_tex_info.map(|(idx, tc, _)| (idx, tc));
+        let ao_tex_info = if let Some((o_idx, tc, true)) = orm_tex_info {
+            Some((o_idx, tc))
+        } else if let Some(ao_map) = &lp_mesh.ao_map {
             let ao_png = png_cache.get_or_encode_rgba(ao_map.width, ao_map.height, &ao_map.rgba)?;
             let a_tex_idx = if let Some(&existing) = png_bytes_to_tex_index.get(ao_png.as_ref()) {
                 existing
@@ -2623,24 +2687,25 @@ fn export_glb_bytes_inner(
             tessel_core::AlphaMode::Mask { cutoff } => (1u8, cutoff.to_bits()),
             tessel_core::AlphaMode::Blend => (2u8, 0u32),
         };
-        let mat_key: MaterialKey = (
+        let mat_key = MaterialKey {
             tex_idx,
             norm_tex_idx,
             ao_tex_info,
-            lp_mesh.material.metallic.to_bits(),
-            lp_mesh.material.roughness.to_bits(),
-            [
+            mr_tex_info,
+            metallic_bits: lp_mesh.material.metallic.to_bits(),
+            roughness_bits: lp_mesh.material.roughness.to_bits(),
+            emissive_bits: [
                 lp_mesh.material.emissive[0].to_bits(),
                 lp_mesh.material.emissive[1].to_bits(),
                 lp_mesh.material.emissive[2].to_bits(),
             ],
-            lp_mesh.material.emissive_intensity.to_bits(),
-            lp_mesh.material.transmission.to_bits(),
-            lp_mesh.material.ior.to_bits(),
-            lp_mesh.material.double_sided,
+            emissive_intensity_bits: lp_mesh.material.emissive_intensity.to_bits(),
+            transmission_bits: lp_mesh.material.transmission.to_bits(),
+            ior_bits: lp_mesh.material.ior.to_bits(),
+            double_sided: lp_mesh.material.double_sided,
             alpha_key,
-            lp_mesh.material.unlit,
-        );
+            unlit: lp_mesh.material.unlit,
+        };
         let has_npr_extras = lp_mesh.matcap_map.is_some()
             || lp_mesh.face_sdf_map.is_some()
             || lp_mesh.hatching_ramp_map.is_some()
@@ -2663,13 +2728,29 @@ fn export_glb_bytes_inner(
             existing
         } else {
             let idx = materials.len();
+            let mut pbr_mr = json!({
+                "baseColorTexture": { "index": tex_idx },
+                "metallicFactor": if mr_tex_info.is_some() && lp_mesh.material.metallic > 0.0 {
+                    1.0
+                } else {
+                    lp_mesh.material.metallic
+                },
+                "roughnessFactor": if mr_tex_info.is_some() {
+                    1.0
+                } else {
+                    lp_mesh.material.roughness
+                }
+            });
+            if let Some((mr_idx, mr_tc)) = mr_tex_info {
+                pbr_mr["metallicRoughnessTexture"] = if mr_tc > 0 {
+                    json!({ "index": mr_idx, "texCoord": mr_tc })
+                } else {
+                    json!({ "index": mr_idx })
+                };
+            }
             let mut mat_json = json!({
                 "name": format!("TesselMeshMaterial_{}", idx),
-                "pbrMetallicRoughness": {
-                    "baseColorTexture": { "index": tex_idx },
-                    "metallicFactor": lp_mesh.material.metallic,
-                    "roughnessFactor": lp_mesh.material.roughness
-                }
+                "pbrMetallicRoughness": pbr_mr
             });
             let has_emissive = lp_mesh.material.emissive.iter().any(|&c| c > 0.0);
             if has_emissive {
@@ -3224,7 +3305,12 @@ fn export_glb_bytes_inner(
         let mut lod_node_ids: Vec<usize> = Vec::new();
         let mut lod_meta_entries: Vec<Value> = Vec::new();
         for (lod_level, &ratio) in lod_ratios.iter().enumerate().skip(1) {
-            let lod_scene = build_lod_scene(lod_source_scene, ratio)?;
+            let lod_scene = build_lod_scene_with_options(
+                lod_source_scene,
+                ratio,
+                glb_opts.rebake_lod_normals,
+                glb_opts.lod_normal_resolution,
+            )?;
             let mut lod_prims: Vec<Value> = Vec::new();
             let mut lod_tris = 0usize;
 
@@ -3454,22 +3540,63 @@ fn export_glb_bytes_inner(
                         &mut textures,
                     )
                 };
-                let mat_idx = material_cache
-                    .iter()
-                    .find_map(|(k, &idx)| (k.0 == tex_idx).then_some(idx))
-                    .or(palette_mat_index)
-                    .unwrap_or_else(|| {
-                        let idx = materials.len();
-                        materials.push(json!({
-                            "name": format!("TesselLodMaterial_{idx}"),
-                            "pbrMetallicRoughness": {
-                                "baseColorTexture": { "index": tex_idx },
-                                "metallicFactor": lp_mesh.material.metallic,
-                                "roughnessFactor": lp_mesh.material.roughness
-                            }
-                        }));
-                        idx
-                    });
+                let lod_norm_tex_idx = if glb_opts.rebake_lod_normals {
+                    if let Some(norm_map) = &lp_mesh.normal_map {
+                        let norm_png = png_cache.get_or_encode_rgba(
+                            norm_map.width,
+                            norm_map.height,
+                            &norm_map.rgba,
+                        )?;
+                        let idx = if let Some(&existing) =
+                            png_bytes_to_tex_index.get(norm_png.as_ref())
+                        {
+                            existing
+                        } else {
+                            let n_img_bv = push_view(&mut bin, &mut buffer_views, &norm_png, None);
+                            let n_img_idx = images.len();
+                            images.push(json!({ "bufferView": n_img_bv, "mimeType": "image/png" }));
+                            let tidx = textures.len();
+                            textures.push(json!({ "sampler": 0, "source": n_img_idx }));
+                            png_bytes_to_tex_index.insert(norm_png.to_vec(), tidx);
+                            tidx
+                        };
+                        Some(idx)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let mat_idx = if let Some(n_idx) = lod_norm_tex_idx {
+                    let idx = materials.len();
+                    materials.push(json!({
+                        "name": format!("TesselLodMaterial_{idx}"),
+                        "pbrMetallicRoughness": {
+                            "baseColorTexture": { "index": tex_idx },
+                            "metallicFactor": lp_mesh.material.metallic,
+                            "roughnessFactor": lp_mesh.material.roughness
+                        },
+                        "normalTexture": { "index": n_idx }
+                    }));
+                    idx
+                } else {
+                    material_cache
+                        .iter()
+                        .find_map(|(k, &idx)| (k.tex_idx == tex_idx).then_some(idx))
+                        .or(palette_mat_index)
+                        .unwrap_or_else(|| {
+                            let idx = materials.len();
+                            materials.push(json!({
+                                "name": format!("TesselLodMaterial_{idx}"),
+                                "pbrMetallicRoughness": {
+                                    "baseColorTexture": { "index": tex_idx },
+                                    "metallicFactor": lp_mesh.material.metallic,
+                                    "roughnessFactor": lp_mesh.material.roughness
+                                }
+                            }));
+                            idx
+                        })
+                };
                 lod_prims.push(json!({
                     "attributes": {
                         "POSITION": p_acc,

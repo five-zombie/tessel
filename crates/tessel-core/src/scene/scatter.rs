@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::f32::consts::TAU;
 
 use glam::{EulerRot, Quat, Vec3};
@@ -9,8 +9,8 @@ use crate::error::CoreError;
 use crate::scene::spatial::raycast_scene;
 use crate::scene::{NodeId, SceneState, Transform};
 
-/// Maximum requested item count per `scene_scatter` call (`D1b`).
-pub const MAX_SCATTER_COUNT: usize = 512;
+/// Maximum requested item count per `scene_scatter` call (`D1b`, raised to `4096` with spatial-grid Poisson-disc in `AR4.2`).
+pub const MAX_SCATTER_COUNT: usize = 4096;
 
 /// Spatial region over which `scene_scatter` distributes copies (`D1b`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -45,6 +45,9 @@ pub struct ScatterParams {
     pub surface_node_id: Option<NodeId>,
     /// When `true` alongside `snap_to_surface`, tilts each copy's `+Y` axis onto the hit normal.
     pub align_to_normal: bool,
+    /// Per-instance RGB color tint jitter fraction in `0.0..=1.0` (`AR4.2`, forwarded to `InstanceRaw::inst_color_tint`).
+    #[serde(default)]
+    pub color_tint_jitter: f32,
 }
 
 impl ScatterParams {
@@ -58,6 +61,8 @@ impl ScatterParams {
             || self.rotation_jitter_deg.z < 0.0
             || !self.scale_jitter.is_finite()
             || !(0.0..=0.95).contains(&self.scale_jitter)
+            || !self.color_tint_jitter.is_finite()
+            || !(0.0..=1.0).contains(&self.color_tint_jitter)
         {
             return Err(CoreError::OutOfBounds);
         }
@@ -96,8 +101,58 @@ impl ScatterParams {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScatterResult {
     pub transforms: Vec<Transform>,
+    /// Deterministic per-instance RGBA color tints aligned with `transforms` (`AR4.2`).
+    pub color_tints: Vec<[f32; 4]>,
     pub requested_count: usize,
     pub attempts: usize,
+}
+
+/// Deterministic 3D spatial hash grid accelerating Poisson-disc minimum-spacing checks to O(1)
+/// amortized per candidate even for `> 512` scattered instances (`AR4.2`).
+struct PoissonSpatialGrid {
+    inv_cell: f32,
+    cells: HashMap<(i32, i32, i32), Vec<usize>>,
+}
+
+impl PoissonSpatialGrid {
+    fn new(min_spacing: f32, expected: usize) -> Self {
+        Self {
+            inv_cell: 1.0 / min_spacing.max(1e-5),
+            cells: HashMap::with_capacity(expected),
+        }
+    }
+
+    #[inline]
+    fn cell_key(&self, p: Vec3) -> (i32, i32, i32) {
+        (
+            (p.x * self.inv_cell).floor() as i32,
+            (p.y * self.inv_cell).floor() as i32,
+            (p.z * self.inv_cell).floor() as i32,
+        )
+    }
+
+    fn has_conflict(&self, p: Vec3, min_spacing_sq: f32, placed: &[Vec3]) -> bool {
+        let (cx, cy, cz) = self.cell_key(p);
+        for dz in -1..=1 {
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    if let Some(bucket) = self.cells.get(&(cx + dx, cy + dy, cz + dz)) {
+                        for &idx in bucket {
+                            if placed[idx].distance_squared(p) < min_spacing_sq {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn insert(&mut self, p: Vec3, idx: usize) {
+        let key = self.cell_key(p);
+        self.cells.entry(key).or_default().push(idx);
+    }
 }
 
 /// Deterministic SplitMix64 PRNG (headless, zero external dependencies).
@@ -216,14 +271,17 @@ pub fn generate_scatter_transforms(
 
     let min_spacing_sq = params.min_spacing * params.min_spacing;
     let max_attempts = if params.min_spacing > 0.0 || params.snap_to_surface {
-        params.count.saturating_mul(32).clamp(256, 32_768)
+        params.count.saturating_mul(32).clamp(256, 131_072)
     } else {
         params.count
     };
 
     let mut rng = SplitMix64::new(params.seed);
     let mut placed_positions: Vec<Vec3> = Vec::with_capacity(params.count);
+    let mut spatial_grid = (params.min_spacing > 0.0)
+        .then(|| PoissonSpatialGrid::new(params.min_spacing, params.count));
     let mut transforms: Vec<Transform> = Vec::with_capacity(params.count);
+    let mut color_tints: Vec<[f32; 4]> = Vec::with_capacity(params.count);
     let mut attempts = 0usize;
 
     while transforms.len() < params.count && attempts < max_attempts {
@@ -290,12 +348,10 @@ pub fn generate_scatter_transforms(
             hit_normal = Some(hit.normal);
         }
 
-        if params.min_spacing > 0.0
-            && placed_positions
-                .iter()
-                .any(|p| p.distance_squared(pos) < min_spacing_sq)
-        {
-            continue;
+        if let Some(grid) = spatial_grid.as_ref() {
+            if grid.has_conflict(pos, min_spacing_sq, &placed_positions) {
+                continue;
+            }
         }
 
         let yaw_rot = if params.random_rotation {
@@ -333,16 +389,33 @@ pub fn generate_scatter_transforms(
         };
 
         let rotation = safe_quat_normalize(surface_rot * yaw_rot * jitter_rot * base_rot);
+        let tint = if params.color_tint_jitter > 1e-4 {
+            let j = params.color_tint_jitter.clamp(0.0, 1.0);
+            [
+                (1.0 + rng.next_signed() * j).clamp(0.05, 2.0),
+                (1.0 + rng.next_signed() * j).clamp(0.05, 2.0),
+                (1.0 + rng.next_signed() * j).clamp(0.05, 2.0),
+                1.0,
+            ]
+        } else {
+            [1.0, 1.0, 1.0, 1.0]
+        };
+        let placed_idx = placed_positions.len();
         placed_positions.push(pos);
+        if let Some(grid) = spatial_grid.as_mut() {
+            grid.insert(pos, placed_idx);
+        }
         transforms.push(Transform {
             translation: pos,
             rotation,
             scale,
         });
+        color_tints.push(tint);
     }
 
     Ok(ScatterResult {
         transforms,
+        color_tints,
         requested_count: params.count,
         attempts,
     })
@@ -383,6 +456,7 @@ mod tests {
             snap_to_surface: false,
             surface_node_id: None,
             align_to_normal: false,
+            color_tint_jitter: 0.0,
         };
         let r1 = generate_scatter_transforms(&scene, rock_id, &params).unwrap();
         let r2 = generate_scatter_transforms(&scene, rock_id, &params).unwrap();
@@ -450,6 +524,7 @@ mod tests {
             snap_to_surface: true,
             surface_node_id: Some(ground_id),
             align_to_normal: true,
+            color_tint_jitter: 0.0,
         };
         let res = generate_scatter_transforms(&scene, post_id, &params).unwrap();
         assert_eq!(res.transforms.len(), 8);
@@ -461,6 +536,69 @@ mod tests {
                 "expected grounded Y=2.0, got {}",
                 t.translation.y
             );
+        }
+    }
+
+    #[test]
+    fn ar4_2_spatial_grid_poisson_disc_scales_above_512_with_color_tint_jitter() {
+        let mut scene = SceneState::new();
+        let mat = PaletteIndex::new(1).unwrap();
+        Command::CreatePrimitiveMesh {
+            name: "GrassTuft".into(),
+            kind: PrimitiveKind::Cube,
+            size: 0.2,
+            material: mat,
+        }
+        .apply(&mut scene)
+        .unwrap();
+        let grass_id = scene.selected_node.unwrap();
+
+        let params = ScatterParams {
+            region: ScatterRegion::Disc {
+                center: Vec3::ZERO,
+                radius: 40.0,
+            },
+            count: 800,
+            min_spacing: 1.0,
+            random_rotation: true,
+            rotation_jitter_deg: Vec3::ZERO,
+            scale_jitter: 0.2,
+            seed: 4242,
+            snap_to_surface: false,
+            surface_node_id: None,
+            align_to_normal: false,
+            color_tint_jitter: 0.35,
+        };
+        let res = generate_scatter_transforms(&scene, grass_id, &params).unwrap();
+        let res2 = generate_scatter_transforms(&scene, grass_id, &params).unwrap();
+        assert_eq!(res, res2, "spatial-grid scatter must remain deterministic");
+        assert_eq!(res.transforms.len(), 800);
+        assert_eq!(res.color_tints.len(), 800);
+
+        let mut min_r = f32::INFINITY;
+        let mut max_r = 0.0f32;
+        for c in &res.color_tints {
+            min_r = min_r.min(c[0]);
+            max_r = max_r.max(c[0]);
+            assert!((0.64..=1.36).contains(&c[0]));
+            assert_eq!(c[3], 1.0);
+        }
+        assert!(
+            max_r - min_r > 0.4,
+            "color_tint_jitter must diversify instance tints"
+        );
+
+        // Spot-check pairwise spacing on first 120 points to verify spatial grid enforces min_spacing.
+        for i in 0..120 {
+            for j in (i + 1)..res.transforms.len() {
+                assert!(
+                    res.transforms[i]
+                        .translation
+                        .distance(res.transforms[j].translation)
+                        >= 1.0 - 1e-4,
+                    "spatial-grid Poisson-disc violated min_spacing"
+                );
+            }
         }
     }
 }

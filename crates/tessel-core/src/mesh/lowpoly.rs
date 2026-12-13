@@ -176,12 +176,20 @@ pub struct MeshMaterial {
     /// Triplanar axis blend sharpness exponent (`1.0..=16.0`, default `4.0`, `C3a`).
     #[serde(default = "default_triplanar_sharpness")]
     pub triplanar_sharpness: f32,
+    /// When `true` alongside `triplanar_mapping`, projects triplanar textures & normals in object local space
+    /// instead of world space so moving/animated meshes avoid texture swimming (`AR3.3`).
+    #[serde(default)]
+    pub triplanar_local_space: bool,
     /// GPU camera-facing billboard orientation mode (`None`, `Cylindrical`, `Spherical`, `D2b`).
     #[serde(default)]
     pub billboard_mode: super::ops::BillboardMode,
     /// Intensity multiplier for baked single-bounce GI lightmap preview (`0.0..=4.0`, default `1.0`, `D2d`).
     #[serde(default = "default_one")]
     pub lightmap_intensity: f32,
+    /// When `> 0.0`, `LowPolyMesh::lightmap` stores RGBM-encoded linear HDR irradiance with max range
+    /// `lightmap_hdr_range` (`1.0..=64.0`) and uploads to GPU as `Rgba16Float` without `[0..1]` clamping (`AR3.3`).
+    #[serde(default)]
+    pub lightmap_hdr_range: f32,
 }
 
 fn default_sss_tint() -> [f32; 3] {
@@ -242,8 +250,10 @@ impl Default for MeshMaterial {
             triplanar_mapping: false,
             triplanar_scale: 1.0,
             triplanar_sharpness: default_triplanar_sharpness(),
+            triplanar_local_space: false,
             billboard_mode: super::ops::BillboardMode::None,
             lightmap_intensity: 1.0,
+            lightmap_hdr_range: 0.0,
         }
     }
 }
@@ -276,6 +286,9 @@ pub struct LowPolyMesh {
     pub normal_map: Option<MeshTexture>,
     #[serde(default)]
     pub ao_map: Option<MeshTexture>,
+    /// Optional per-texel roughness map (grayscale RGBA; packed into glTF 2.0 ORM green channel, `AR4.1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roughness_map: Option<MeshTexture>,
     /// Optional baked single-bounce GI lightmap RGBA texture (`D2d`).
     #[serde(default)]
     pub lightmap: Option<MeshTexture>,

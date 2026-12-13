@@ -55,6 +55,53 @@ fn default_true() -> bool {
     true
 }
 
+/// Target engine texture VRAM budget preset for `mesh_preflight` (`AR4.1`, `au-028`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreflightVramPreset {
+    /// Mobile / WebGL budget (`64 MiB`).
+    Mobile,
+    /// Godot 4 mid-tier desktop budget (`256 MiB`).
+    Godot,
+    /// Unity mid-tier desktop budget (`256 MiB`).
+    Unity,
+    /// Unreal Engine 5 desktop budget (`512 MiB`).
+    Unreal,
+    /// High-end desktop budget (`512 MiB`).
+    Desktop,
+}
+
+impl PreflightVramPreset {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "mobile" | "web" | "webgl" => Some(Self::Mobile),
+            "godot" | "godot4" => Some(Self::Godot),
+            "unity" => Some(Self::Unity),
+            "unreal" | "ue5" => Some(Self::Unreal),
+            "desktop" | "pc" => Some(Self::Desktop),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Mobile => "mobile",
+            Self::Godot => "godot",
+            Self::Unity => "unity",
+            Self::Unreal => "unreal",
+            Self::Desktop => "desktop",
+        }
+    }
+
+    pub const fn max_texture_vram_bytes(self) -> usize {
+        match self {
+            Self::Mobile => 64 * 1024 * 1024,
+            Self::Godot | Self::Unity => 256 * 1024 * 1024,
+            Self::Unreal | Self::Desktop => 512 * 1024 * 1024,
+        }
+    }
+}
+
 /// Severity level for `preflight_check_scene` (`v5.9`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -96,6 +143,9 @@ pub struct SceneBudgetReport {
     pub unique_materials: usize,
     pub unique_textures: usize,
     pub texture_memory_bytes: usize,
+    /// Optional target texture VRAM budget in bytes checked by `mesh_preflight` (`AR4.1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_budget_bytes: Option<usize>,
     pub top_heavy_nodes: Vec<PreflightHeavyNode>,
 }
 
@@ -297,6 +347,17 @@ pub fn preflight_check_scene_with_top_n(
     max_triangles: usize,
     top_n: usize,
 ) -> PreflightReport {
+    preflight_check_scene_with_options(scene, max_triangles, top_n, None)
+}
+
+/// Runs unified pre-export QA checks with an optional engine texture VRAM ceiling in bytes (`AR4.1`).
+/// Emits a `TEXTURE_VRAM_BUDGET` warning whenever `budget.texture_memory_bytes` exceeds `max_vram_bytes`.
+pub fn preflight_check_scene_with_options(
+    scene: &SceneState,
+    max_triangles: usize,
+    top_n: usize,
+    max_vram_bytes: Option<usize>,
+) -> PreflightReport {
     let mut issues = Vec::new();
     let mut lowpoly_triangles = 0usize;
     let mut voxel_triangles = 0usize;
@@ -358,6 +419,7 @@ pub fn preflight_check_scene_with_top_n(
                 mesh.texture.as_ref(),
                 mesh.normal_map.as_ref(),
                 mesh.ao_map.as_ref(),
+                mesh.roughness_map.as_ref(),
                 mesh.lightmap.as_ref(),
                 mesh.matcap_map.as_ref(),
                 mesh.face_sdf_map.as_ref(),
@@ -473,6 +535,7 @@ pub fn preflight_check_scene_with_top_n(
             ("albedo", mesh.texture.as_ref()),
             ("normal_map", mesh.normal_map.as_ref()),
             ("ao_map", mesh.ao_map.as_ref()),
+            ("roughness_map", mesh.roughness_map.as_ref()),
             ("lightmap", mesh.lightmap.as_ref()),
         ] {
             if let Some(tex) = opt_tex {
@@ -551,6 +614,20 @@ pub fn preflight_check_scene_with_top_n(
         .values()
         .copied()
         .fold(palette_lut_bytes, usize::saturating_add);
+    if let Some(vram_limit) = max_vram_bytes {
+        if texture_memory_bytes > vram_limit {
+            issues.push(PreflightIssue {
+                severity: PreflightSeverity::Warn,
+                code: "TEXTURE_VRAM_BUDGET".into(),
+                node_id: None,
+                message: format!(
+                    "estimated texture memory ({:.2} MiB) exceeds target VRAM budget ({:.2} MiB)",
+                    texture_memory_bytes as f64 / (1024.0 * 1024.0),
+                    vram_limit as f64 / (1024.0 * 1024.0),
+                ),
+            });
+        }
+    }
     let unique_materials = unique_palette_slots
         .len()
         .saturating_add(unique_custom_material_keys.len());
@@ -582,6 +659,7 @@ pub fn preflight_check_scene_with_top_n(
             unique_materials,
             unique_textures,
             texture_memory_bytes,
+            vram_budget_bytes: max_vram_bytes,
             top_heavy_nodes: heavy_nodes,
         },
     }
@@ -766,5 +844,46 @@ mod tests {
             report.budget.top_heavy_nodes[0].texture_memory_bytes,
             64 * 64 * 4
         );
+    }
+
+    #[test]
+    fn ar4_1_preflight_warns_when_texture_memory_exceeds_vram_preset() {
+        use crate::Command;
+        let mut scene = SceneState::new();
+        let mat = PaletteIndex::new(1).unwrap();
+        Command::CreatePrimitiveMesh {
+            name: "BigTexCube".into(),
+            kind: PrimitiveKind::Cube,
+            size: 1.0,
+            material: mat,
+        }
+        .apply(&mut scene)
+        .unwrap();
+        let id = scene.selected_node.unwrap();
+        Command::SetMeshTexture {
+            node_id: id,
+            texture: Some(MeshTexture::solid(256, 256, Rgba8::rgb(200, 180, 160))),
+        }
+        .apply(&mut scene)
+        .unwrap();
+
+        // 256x256x4 = 262_144 bytes -> exceeds 100_000 byte budget -> TEXTURE_VRAM_BUDGET warning.
+        let over = preflight_check_scene_with_options(&scene, 100_000, 10, Some(100_000));
+        assert_eq!(over.status, PreflightSeverity::Warn);
+        assert_eq!(over.budget.vram_budget_bytes, Some(100_000));
+        assert!(
+            over.issues.iter().any(|i| i.code == "TEXTURE_VRAM_BUDGET"),
+            "expected TEXTURE_VRAM_BUDGET issue, got {:?}",
+            over.issues
+        );
+
+        // Within Godot preset (256 MiB) -> no VRAM warning.
+        let ok = preflight_check_scene_with_options(
+            &scene,
+            100_000,
+            10,
+            Some(PreflightVramPreset::Godot.max_texture_vram_bytes()),
+        );
+        assert!(!ok.issues.iter().any(|i| i.code == "TEXTURE_VRAM_BUDGET"));
     }
 }

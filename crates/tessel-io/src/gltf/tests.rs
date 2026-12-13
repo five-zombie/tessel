@@ -2231,3 +2231,92 @@ fn d3b_glb_export_preserves_palette_material_names_shared_mesh_instancing_lods_a
     assert_eq!(parsed_merged.materials().count(), 1);
     assert_eq!(parsed_merged.images().count(), 2); // 1 Albedo Atlas + 1 Normal Atlas!
 }
+
+#[test]
+fn ar4_1_glb_exports_orm_roughness_map_and_rebaked_lod_normals() {
+    use super::{export_glb_with_metadata, GlbExportOptions};
+    use tessel_core::mesh::ops::{create_primitive, smooth_subdivide_mesh};
+    use tessel_core::{
+        generate_smart_material_texture, NodeKind, PaletteIndex, PrimitiveKind, Rgba8, SceneNode,
+        SceneState, SmartMaterialNoiseKind, SmartMaterialParams, Transform,
+    };
+
+    let mut scene = SceneState::new();
+    let mat = PaletteIndex::new(1).unwrap();
+    let mut mesh = create_primitive(PrimitiveKind::Sphere, 1.0, mat);
+    mesh = smooth_subdivide_mesh(&mesh).unwrap();
+    mesh.smooth_shading = true;
+    let mut sm_params = SmartMaterialParams::from_base(Rgba8::rgb(160, 150, 140));
+    sm_params.resolution = 32;
+    sm_params.samples = 8;
+    sm_params.noise_kind = SmartMaterialNoiseKind::StoneGrain;
+    sm_params.roughness_variation = 0.35;
+    let sm = generate_smart_material_texture(&mesh, &sm_params).unwrap();
+    mesh.texture = Some(sm.albedo);
+    mesh.ao_map = sm.ao_map;
+    mesh.roughness_map = sm.roughness_map;
+    assert!(mesh.roughness_map.is_some());
+
+    let nid = scene.allocate_node_id();
+    scene.nodes.insert(
+        nid,
+        SceneNode {
+            id: nid,
+            name: "SmartStone".into(),
+            kind: NodeKind::LowPolyMesh,
+            visible: true,
+            parent: None,
+            transform: Transform::default(),
+        },
+    );
+    scene.lowpoly_meshes.insert(nid, mesh.share());
+
+    let opts = GlbExportOptions {
+        generate_lods: vec![1.0, 0.3],
+        rebake_lod_normals: true,
+        lod_normal_resolution: 64,
+        ..GlbExportOptions::default()
+    };
+    let (glb, meta) = export_glb_with_metadata(&scene, opts, None).unwrap();
+    assert_eq!(meta.embedded_lod_count, 1);
+
+    let parsed = gltf::Gltf::from_slice(&glb).unwrap();
+    let lod0_mat = parsed
+        .materials()
+        .find(|m| {
+            m.pbr_metallic_roughness()
+                .metallic_roughness_texture()
+                .is_some()
+        })
+        .expect(
+            "LOD0 material must export ORM metallicRoughnessTexture when roughness_map is present",
+        );
+    let mr_info = lod0_mat
+        .pbr_metallic_roughness()
+        .metallic_roughness_texture()
+        .unwrap();
+    let occ_info = lod0_mat
+        .occlusion_texture()
+        .expect("matching ao_map must share packed ORM texture for occlusionTexture");
+    assert_eq!(
+        mr_info.texture().index(),
+        occ_info.texture().index(),
+        "AO and Roughness must share one packed ORM texture without duplication"
+    );
+    assert!(
+        (lod0_mat.pbr_metallic_roughness().roughness_factor() - 1.0).abs() < 1e-5,
+        "roughnessFactor must be 1.0 when ORM metallicRoughnessTexture carries per-texel roughness"
+    );
+
+    let lod1_mat = parsed
+        .materials()
+        .find(|m| {
+            m.name()
+                .is_some_and(|n| n.starts_with("TesselLodMaterial_"))
+        })
+        .expect("LOD1 material must be emitted when rebake_lod_normals is enabled");
+    assert!(
+        lod1_mat.normal_texture().is_some(),
+        "re-baked LOD1 tangent-space normal map must be bound as normalTexture"
+    );
+}

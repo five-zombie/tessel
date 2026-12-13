@@ -4403,6 +4403,7 @@ fn show_array_and_scatter_section(
                 snap_to_surface: st.scatter_snap,
                 surface_node_id: None,
                 align_to_normal: false,
+                color_tint_jitter: 0.0,
             };
             match tessel_core::generate_scatter_transforms(scene, node_id, &params) {
                 Ok(res) if !res.transforms.is_empty() => {

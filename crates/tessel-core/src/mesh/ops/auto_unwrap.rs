@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 use crate::mesh::lowpoly::LowPolyMesh;
 use crate::mesh::polyguard::ABSOLUTE_POLYGUARD_MAX_TRIANGLES;
+use crate::mesh::texture::MAX_MESH_TEX_SIZE;
 use crate::mesh::uv_seam::canonical_edge;
 
 /// Default dihedral angle limit in degrees for `mesh_unwrap_auto` (matches Blender Smart UV Project) (`D2c`).
@@ -18,6 +19,10 @@ pub const MAX_AUTO_UNWRAP_ANGLE_DEG: f32 = 175.0;
 pub const DEFAULT_AUTO_UNWRAP_MARGIN: f32 = 0.01;
 /// Maximum UV margin between packed islands (`D2c`).
 pub const MAX_AUTO_UNWRAP_MARGIN: f32 = 0.05;
+/// Triangle count threshold above which LSCM chart flattening fans out across islands via Rayon (`AR4.3`, `au-026`).
+pub const PARALLEL_LSCM_TRIANGLE_THRESHOLD: usize = 30_000;
+/// Default target texture size in pixels when `AutoUnwrapParams::margin_px` is supplied without `target_texture_size` (`AR4.3`).
+pub const DEFAULT_MARGIN_TARGET_TEXTURE_SIZE: u32 = 1024;
 
 const MAX_CHART_FACES: usize = 4_096;
 const MAX_CHART_CONE_DEG: f32 = 82.0;
@@ -58,6 +63,13 @@ pub struct AutoUnwrapParams {
     /// When `true` (default `false`), writes the detected chart boundary edges into `mesh.uv_seams`.
     #[serde(default)]
     pub write_seams: bool,
+    /// Optional target pixel margin between packed UV islands (`0.0..=128.0`, `AR4.3`, `au-026`).
+    /// When `Some(px)`, computes normalized margin `px / target_texture_size` (clamped to `0.0..=MAX_AUTO_UNWRAP_MARGIN`).
+    #[serde(default)]
+    pub margin_px: Option<f32>,
+    /// Target texture resolution in pixels (`16..=4096`, default `1024`) paired with `margin_px` (`AR4.3`).
+    #[serde(default)]
+    pub target_texture_size: Option<u32>,
 }
 
 impl Default for AutoUnwrapParams {
@@ -69,6 +81,34 @@ impl Default for AutoUnwrapParams {
             normalize_texel_density: true,
             respect_manual_seams: true,
             write_seams: false,
+            margin_px: None,
+            target_texture_size: None,
+        }
+    }
+}
+
+impl AutoUnwrapParams {
+    /// Resolves the effective normalized `[0, 1]` UV island margin, honoring `margin_px` against
+    /// `target_texture_size` when provided (`AR4.3`).
+    pub fn effective_island_margin(&self) -> Result<f32, CoreError> {
+        if let Some(px) = self.margin_px {
+            if !px.is_finite() || !(0.0..=128.0).contains(&px) {
+                return Err(CoreError::OutOfBounds);
+            }
+            let tex_size = self
+                .target_texture_size
+                .unwrap_or(DEFAULT_MARGIN_TARGET_TEXTURE_SIZE);
+            if !(16..=MAX_MESH_TEX_SIZE).contains(&tex_size) {
+                return Err(CoreError::OutOfBounds);
+            }
+            Ok((px / tex_size as f32).clamp(0.0, MAX_AUTO_UNWRAP_MARGIN))
+        } else {
+            if !self.island_margin.is_finite()
+                || !(0.0..=MAX_AUTO_UNWRAP_MARGIN).contains(&self.island_margin)
+            {
+                return Err(CoreError::OutOfBounds);
+            }
+            Ok(self.island_margin)
         }
     }
 }
@@ -151,11 +191,10 @@ pub fn auto_unwrap_mesh(
     if !params.angle_limit_deg.is_finite()
         || !(MIN_AUTO_UNWRAP_ANGLE_DEG..=MAX_AUTO_UNWRAP_ANGLE_DEG)
             .contains(&params.angle_limit_deg)
-        || !params.island_margin.is_finite()
-        || !(0.0..=MAX_AUTO_UNWRAP_MARGIN).contains(&params.island_margin)
     {
         return Err(CoreError::OutOfBounds);
     }
+    let effective_margin = params.effective_island_margin()?;
 
     let tri_count = mesh.triangle_count();
     if tri_count > ABSOLUTE_POLYGUARD_MAX_TRIANGLES {
@@ -188,17 +227,15 @@ pub fn auto_unwrap_mesh(
     let mut flattened: Vec<FlattenedChart> = Vec::with_capacity(raw_charts.len());
     let mut split_overlap_islands = 0usize;
 
-    for chart_faces in raw_charts {
-        flatten_chart_recursive(
-            mesh,
-            &face_geoms,
-            &chart_faces,
-            params.conformal,
-            0,
-            &mut flattened,
-            &mut split_overlap_islands,
-        );
-    }
+    flatten_charts_maybe_parallel(
+        mesh,
+        &face_geoms,
+        &raw_charts,
+        tri_count,
+        params.conformal,
+        &mut flattened,
+        &mut split_overlap_islands,
+    );
 
     // Orient each island to its minimum-area 2D bounding box and equalize texel density if requested.
     let mut used_conformal_islands = 0usize;
@@ -215,7 +252,7 @@ pub fn auto_unwrap_mesh(
     }
 
     // Pack all islands with strict inter-island margin into [0, 1] x [0, 1].
-    pack_charts_skyline(&mut flattened, params.island_margin);
+    pack_charts_skyline(&mut flattened, effective_margin);
 
     // Write final per-corner UVs onto the mesh faces.
     let mut face_to_chart = vec![usize::MAX; mesh.faces.len()];
@@ -251,6 +288,58 @@ pub fn auto_unwrap_mesh(
         used_conformal_islands,
         split_overlap_islands,
     })
+}
+
+/// Flattens all segmented UV charts deterministically, fanning out across islands via Rayon when
+/// the optional `parallel` feature is enabled and `tri_count > PARALLEL_LSCM_TRIANGLE_THRESHOLD` (`AR4.3`).
+fn flatten_charts_maybe_parallel(
+    mesh: &LowPolyMesh,
+    face_geoms: &[FaceGeom],
+    raw_charts: &[Vec<usize>],
+    tri_count: usize,
+    conformal: bool,
+    out: &mut Vec<FlattenedChart>,
+    split_count: &mut usize,
+) {
+    #[cfg(feature = "parallel")]
+    if tri_count > PARALLEL_LSCM_TRIANGLE_THRESHOLD && raw_charts.len() >= 2 {
+        use rayon::prelude::*;
+        let per_chart: Vec<(Vec<FlattenedChart>, usize)> = raw_charts
+            .par_iter()
+            .map(|chart_faces| {
+                let mut local_out = Vec::new();
+                let mut local_splits = 0usize;
+                flatten_chart_recursive(
+                    mesh,
+                    face_geoms,
+                    chart_faces,
+                    conformal,
+                    0,
+                    &mut local_out,
+                    &mut local_splits,
+                );
+                (local_out, local_splits)
+            })
+            .collect();
+        for (mut local_out, local_splits) in per_chart {
+            *split_count += local_splits;
+            out.append(&mut local_out);
+        }
+        return;
+    }
+
+    let _ = tri_count;
+    for chart_faces in raw_charts {
+        flatten_chart_recursive(
+            mesh,
+            face_geoms,
+            chart_faces,
+            conformal,
+            0,
+            out,
+            split_count,
+        );
+    }
 }
 
 /// Audits the current UV layout of `mesh` (UV island count, boundary seam count, `[0, 1]` coverage,
@@ -1703,6 +1792,7 @@ mod tests {
                 normalize_texel_density: true,
                 respect_manual_seams: true,
                 write_seams: true,
+                ..AutoUnwrapParams::default()
             };
             let report = auto_unwrap_mesh(&mut mesh, &params).unwrap();
             assert!(
@@ -1840,6 +1930,38 @@ mod tests {
                 ..AutoUnwrapParams::default()
             }
         )
+        .is_err());
+    }
+
+    #[test]
+    fn ar4_3_margin_px_and_target_texture_size_resolve_exact_margin_without_overlap() {
+        let mut sphere = create_primitive(PrimitiveKind::Sphere, 1.2, PaletteIndex::DEFAULT_ACTIVE);
+        let params = AutoUnwrapParams {
+            margin_px: Some(8.0),
+            target_texture_size: Some(512),
+            ..AutoUnwrapParams::default()
+        };
+        let resolved = params.effective_island_margin().unwrap();
+        assert!((resolved - (8.0 / 512.0)).abs() < 1e-6);
+
+        let rep_a = auto_unwrap_mesh(&mut sphere, &params).unwrap();
+        assert_eq!(rep_a.overlapping_triangles, 0);
+        assert!(rep_a.island_count >= 2);
+        let uvs_a: Vec<_> = sphere.faces.iter().map(|f| f.uvs.clone()).collect();
+
+        let mut sphere_b =
+            create_primitive(PrimitiveKind::Sphere, 1.2, PaletteIndex::DEFAULT_ACTIVE);
+        let rep_b = auto_unwrap_mesh(&mut sphere_b, &params).unwrap();
+        let uvs_b: Vec<_> = sphere_b.faces.iter().map(|f| f.uvs.clone()).collect();
+        assert_eq!(rep_a, rep_b);
+        assert_eq!(uvs_a, uvs_b);
+
+        // Invalid margin_px rejected cleanly.
+        assert!(AutoUnwrapParams {
+            margin_px: Some(-1.0),
+            ..AutoUnwrapParams::default()
+        }
+        .effective_island_margin()
         .is_err());
     }
 }

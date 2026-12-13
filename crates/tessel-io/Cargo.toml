@@ -14,7 +14,7 @@ rayon.workspace = true
 rmp-serde.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tessel-core = { path = "../tessel-core" }
+tessel-core = { path = "../tessel-core", features = ["parallel"] }
 thiserror.workspace = true
 tracing.workspace = true
 zip.workspace = true

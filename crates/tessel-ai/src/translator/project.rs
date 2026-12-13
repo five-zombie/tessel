@@ -436,6 +436,24 @@ pub(super) fn execute(
                 parse_opt_bool_default(args, "split_palette_materials", true)?;
             let deduplicate_vertices = parse_opt_bool_default(args, "deduplicate_vertices", true)?;
             let quantize_mesh = parse_opt_bool_default(args, "quantize_mesh", false)?;
+            let rebake_lod_normals = parse_opt_bool_default(args, "rebake_lod_normals", false)?;
+            let lod_normal_resolution =
+                match args.get("lod_normal_resolution").filter(|v| !v.is_null()) {
+                    None => 256u32,
+                    Some(v) => {
+                        let res = v.as_u64().ok_or_else(|| {
+                            AiError::InvalidArguments(
+                                "'lod_normal_resolution' must be an integer".into(),
+                            )
+                        })?;
+                        if !(32..=1024).contains(&res) {
+                            return Err(AiError::InvalidArguments(
+                                "'lod_normal_resolution' must be in 32..=1024".into(),
+                            ));
+                        }
+                        res as u32
+                    }
+                };
 
             let opts = tessel_io::ExportOptions {
                 preset,
@@ -461,6 +479,8 @@ pub(super) fn execute(
                 },
                 preserve_instances,
                 split_palette_materials,
+                rebake_lod_normals,
+                lod_normal_resolution,
             };
             let mut report = export_scene_to_dir_in_sandbox_with_glb_options(
                 scene,

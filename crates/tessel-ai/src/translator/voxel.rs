@@ -361,6 +361,11 @@ pub(super) fn execute(
                 }
             };
             let max_triangles = super::mesh_d2::parse_opt_max_triangles(args)?;
+            let sharp_features =
+                super::helpers::parse_opt_bool_default(args, "sharp_features", false)?;
+            let qef_threshold =
+                super::scene::read_opt_bounded_f32(args, "qef_threshold", 1e-4, 1.0)?
+                    .unwrap_or(0.1);
             let remesh = tessel_core::VoxelRemeshParams {
                 mode,
                 smooth_iterations,
@@ -369,6 +374,8 @@ pub(super) fn execute(
                 smooth_shading,
                 auto_smooth_angle_deg,
                 max_triangles,
+                sharp_features,
+                qef_threshold,
             };
             let guard_report = {
                 let vol = scene.voxel_volumes.get(&voxel_node_id).ok_or_else(|| {

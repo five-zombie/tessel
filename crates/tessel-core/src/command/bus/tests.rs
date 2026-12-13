@@ -2495,6 +2495,7 @@ fn c2e_add_update_duplicate_delete_decal_node_undo_redo_and_cap() {
         normal_fade: 0.2,
         seed: 13,
         enabled: true,
+        ..crate::DecalNode::default()
     };
     let g_before = scene.render_settings_gen();
     history
@@ -2819,4 +2820,75 @@ fn so1_import_module_group_enforces_strict_main_child_object_hierarchy_and_undo_
         NodeKind::LowPolyMesh
     );
     assert_eq!(standalone.nodes.values().next().unwrap().parent, None);
+}
+
+#[test]
+fn ar3_3_decal_texture_command_resolve_and_undo_roundtrip() {
+    let mut scene = SceneState::new();
+    let mut history = crate::HistoryStack::new();
+    let albedo = crate::MeshTexture {
+        width: 2,
+        height: 2,
+        rgba: vec![
+            255, 64, 32, 255, 255, 64, 32, 255, 255, 64, 32, 255, 255, 64, 32, 255,
+        ],
+    };
+    let normal = crate::MeshTexture {
+        width: 2,
+        height: 2,
+        rgba: vec![
+            200, 128, 220, 255, 200, 128, 220, 255, 200, 128, 220, 255, 200, 128, 220, 255,
+        ],
+    };
+    history
+        .execute(
+            &mut scene,
+            Command::SetDecalTexture {
+                texture_id: "brick_graffiti".into(),
+                texture: Some(albedo.clone()),
+                normal_map: Some(normal.clone()),
+            },
+        )
+        .unwrap();
+    let decal = crate::DecalNode {
+        preset: crate::DecalPreset::Custom,
+        texture_id: Some("brick_graffiti".into()),
+        normal_strength: 1.4,
+        ..crate::DecalNode::default()
+    };
+    let (res_a, res_n) = scene.resolve_decal_textures(&decal);
+    assert_eq!(res_a, Some(&albedo));
+    assert_eq!(res_n, Some(&normal));
+
+    // Inline override wins over shared registry.
+    let inline_albedo = crate::MeshTexture {
+        width: 1,
+        height: 1,
+        rgba: vec![10, 240, 20, 255],
+    };
+    let inline_decal = crate::DecalNode {
+        custom_texture: Some(inline_albedo.clone()),
+        ..decal.clone()
+    };
+    let (res_a2, res_n2) = scene.resolve_decal_textures(&inline_decal);
+    assert_eq!(res_a2, Some(&inline_albedo));
+    assert_eq!(res_n2, Some(&normal));
+
+    // Undo clears registered decal texture; redo restores it.
+    history.undo(&mut scene).unwrap();
+    assert!(scene.resolve_decal_textures(&decal).0.is_none());
+    history.redo(&mut scene).unwrap();
+    assert_eq!(scene.resolve_decal_textures(&decal).0, Some(&albedo));
+
+    // Invalid empty / control-char texture_id rejected.
+    assert!(history
+        .execute(
+            &mut scene,
+            Command::SetDecalTexture {
+                texture_id: "   ".into(),
+                texture: None,
+                normal_map: None,
+            },
+        )
+        .is_err());
 }

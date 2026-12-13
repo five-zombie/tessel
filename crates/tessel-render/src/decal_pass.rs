@@ -6,9 +6,12 @@
 //! 4x MSAA HDR render passes.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
-use tessel_core::{ActiveSceneDecal, DecalBlendMode, SceneState, MAX_ACTIVE_SCENE_DECALS};
+use tessel_core::{
+    ActiveSceneDecal, DecalBlendMode, MeshTexture, NodeId, SceneState, MAX_ACTIVE_SCENE_DECALS,
+};
 use wgpu::util::DeviceExt;
 
 use crate::camera::OrbitCamera;
@@ -30,7 +33,7 @@ pub struct DecalCameraUniform {
     pub lighting_params: [f32; 4],
 }
 
-/// GPU storage record for one active projected decal (176 bytes, 16-byte aligned).
+/// GPU storage record for one active projected decal (192 bytes, 16-byte aligned, `C2e`/`AR3.3`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct GpuDecalEntry {
@@ -42,6 +45,8 @@ pub struct GpuDecalEntry {
     pub proj_axis_fade: [f32; 4],
     /// `[preset_id, blend_id, seed, 0]`
     pub params: [u32; 4],
+    /// `[has_custom_albedo (1/0), has_custom_normal (1/0), normal_strength (0..2), 0.0]` (`AR3.3`)
+    pub normal_params: [f32; 4],
 }
 
 impl Default for GpuDecalEntry {
@@ -52,15 +57,21 @@ impl Default for GpuDecalEntry {
             color_opacity: [0.0; 4],
             proj_axis_fade: [0.0, 0.0, 1.0, 0.25],
             params: [0; 4],
+            normal_params: [0.0; 4],
         }
     }
 }
 
 impl GpuDecalEntry {
-    pub fn from_active(active: &ActiveSceneDecal) -> Self {
+    pub fn from_active(
+        active: &ActiveSceneDecal,
+        has_custom_albedo: bool,
+        has_custom_normal: bool,
+    ) -> Self {
         let lin = srgb_rgb_to_linear(active.decal.color, [0.15, 0.15, 0.15]);
         let opacity = finite_or(active.decal.opacity, 0.85).clamp(0.0, 1.0);
         let normal_fade = finite_or(active.decal.normal_fade, 0.25).clamp(0.0, 0.99);
+        let normal_strength = finite_or(active.decal.normal_strength, 0.0).clamp(0.0, 2.0);
         Self {
             box_world: active.box_world_matrix.to_cols_array_2d(),
             inv_box_world: active.inv_box_world_matrix.to_cols_array_2d(),
@@ -77,8 +88,114 @@ impl GpuDecalEntry {
                 active.decal.seed,
                 0,
             ],
+            normal_params: [
+                if has_custom_albedo { 1.0 } else { 0.0 },
+                if has_custom_normal { 1.0 } else { 0.0 },
+                normal_strength,
+                0.0,
+            ],
         }
     }
+}
+
+fn hash_decal_texture(tex: &MeshTexture) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mix = |acc: &mut u64, v: u64| {
+        for b in v.to_le_bytes() {
+            *acc ^= u64::from(b);
+            *acc = acc.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    mix(&mut h, u64::from(tex.width));
+    mix(&mut h, u64::from(tex.height));
+    mix(&mut h, tex.rgba.len() as u64);
+    for chunk in tex.rgba.chunks(8) {
+        let mut word = 0u64;
+        for (i, &b) in chunk.iter().enumerate() {
+            word |= u64::from(b) << (i * 8);
+        }
+        mix(&mut h, word);
+    }
+    h.max(1)
+}
+
+fn upload_decal_rgba_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
+fn create_decal_tex_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    albedo_view: &wgpu::TextureView,
+    normal_view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("tessel-decal-tex-bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(albedo_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(normal_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
+struct CachedDecalTexEntry {
+    _albedo_tex: Option<wgpu::Texture>,
+    _normal_tex: Option<wgpu::Texture>,
+    bind_group: wgpu::BindGroup,
 }
 
 /// Unit cube `[-1, 1]^3` vertices with CCW outward winding (drawn with `Face::Front` culled so
@@ -270,12 +387,13 @@ fn create_decal_bind_group(
     })
 }
 
-/// Deferred screen-space depth-reconstructed Projected Decal render pass (`C2e`).
+/// Deferred screen-space depth-reconstructed Projected Decal render pass (`C2e`, `AR3.3`).
 pub struct DecalPass {
     size: (u32, u32),
     color_format: wgpu::TextureFormat,
     shader: wgpu::ShaderModule,
     bgl: wgpu::BindGroupLayout,
+    tex_bgl: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     alpha_pipeline: wgpu::RenderPipeline,
     multiply_pipeline: wgpu::RenderPipeline,
@@ -283,6 +401,15 @@ pub struct DecalPass {
     camera_buffer: wgpu::Buffer,
     decal_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    default_white_tex: wgpu::Texture,
+    default_white_view: wgpu::TextureView,
+    default_normal_tex: wgpu::Texture,
+    default_normal_view: wgpu::TextureView,
+    default_textures_uploaded: Cell<bool>,
+    decal_sampler: wgpu::Sampler,
+    default_tex_bg: wgpu::BindGroup,
+    custom_tex_cache: HashMap<(u64, u64), CachedDecalTexEntry>,
+    prepared_node_keys: HashMap<NodeId, (u64, u64)>,
     cube_vb: wgpu::Buffer,
     cube_ib: wgpu::Buffer,
     render_count: Cell<u64>,
@@ -353,9 +480,41 @@ impl DecalPass {
             ],
         });
 
+        let tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("tessel-decal-tex-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("tessel-decal-pipeline-layout"),
-            bind_group_layouts: &[&bgl],
+            bind_group_layouts: &[&bgl, &tex_bgl],
             push_constant_ranges: &[],
         });
 
@@ -402,6 +561,56 @@ impl DecalPass {
             normal_view,
         );
 
+        let default_white_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("tessel-decal-default-white"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let default_white_view =
+            default_white_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let default_normal_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("tessel-decal-default-normal"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let default_normal_view =
+            default_normal_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let decal_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("tessel-decal-tex-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let default_tex_bg = create_decal_tex_bind_group(
+            device,
+            &tex_bgl,
+            &default_white_view,
+            &default_normal_view,
+            &decal_sampler,
+        );
+
         let cube_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tessel-decal-cube-vb"),
             contents: bytemuck::cast_slice(&UNIT_CUBE_VERTS),
@@ -418,6 +627,7 @@ impl DecalPass {
             color_format,
             shader,
             bgl,
+            tex_bgl,
             pipeline_layout,
             alpha_pipeline,
             multiply_pipeline,
@@ -425,6 +635,15 @@ impl DecalPass {
             camera_buffer,
             decal_buffer,
             bind_group,
+            default_white_tex,
+            default_white_view,
+            default_normal_tex,
+            default_normal_view,
+            default_textures_uploaded: Cell::new(false),
+            decal_sampler,
+            default_tex_bg,
+            custom_tex_cache: HashMap::new(),
+            prepared_node_keys: HashMap::new(),
             cube_vb,
             cube_ib,
             render_count: Cell::new(0),
@@ -473,8 +692,102 @@ impl DecalPass {
         );
     }
 
+    /// Uploads/caches custom decal albedo & tangent-space normal-map textures for all scene
+    /// decals (`AR3.3`) during scene sync. Returns `true` when any decal texture binding changed.
+    pub fn sync_scene_textures(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &SceneState,
+    ) -> bool {
+        if scene.decals.is_empty() {
+            let changed = !self.prepared_node_keys.is_empty();
+            self.prepared_node_keys.clear();
+            return changed;
+        }
+        let mut next_node_keys: HashMap<NodeId, (u64, u64)> =
+            HashMap::with_capacity(scene.decals.len());
+        let mut live_keys = std::collections::HashSet::with_capacity(scene.decals.len());
+        for (&node_id, decal) in &scene.decals {
+            let (opt_albedo, opt_normal) = scene.resolve_decal_textures(decal);
+            let valid_albedo = opt_albedo.filter(|t| {
+                t.width > 0
+                    && t.height > 0
+                    && t.rgba.len() == (t.width as usize) * (t.height as usize) * 4
+            });
+            let valid_normal = opt_normal.filter(|t| {
+                t.width > 0
+                    && t.height > 0
+                    && t.rgba.len() == (t.width as usize) * (t.height as usize) * 4
+            });
+            let key = (
+                valid_albedo.map_or(0, hash_decal_texture),
+                valid_normal.map_or(0, hash_decal_texture),
+            );
+            next_node_keys.insert(node_id, key);
+            if key == (0, 0) {
+                continue;
+            }
+            live_keys.insert(key);
+            if !self.custom_tex_cache.contains_key(&key) {
+                let (albedo_tex, albedo_view) = match valid_albedo {
+                    Some(t) => {
+                        let (tex, view) = upload_decal_rgba_texture(
+                            device,
+                            queue,
+                            "tessel-decal-custom-albedo",
+                            wgpu::TextureFormat::Rgba8UnormSrgb,
+                            t.width,
+                            t.height,
+                            &t.rgba,
+                        );
+                        (Some(tex), Some(view))
+                    }
+                    None => (None, None),
+                };
+                let (normal_tex, normal_view) = match valid_normal {
+                    Some(t) => {
+                        let (tex, view) = upload_decal_rgba_texture(
+                            device,
+                            queue,
+                            "tessel-decal-custom-normal",
+                            wgpu::TextureFormat::Rgba8Unorm,
+                            t.width,
+                            t.height,
+                            &t.rgba,
+                        );
+                        (Some(tex), Some(view))
+                    }
+                    None => (None, None),
+                };
+                let bind_group = create_decal_tex_bind_group(
+                    device,
+                    &self.tex_bgl,
+                    albedo_view.as_ref().unwrap_or(&self.default_white_view),
+                    normal_view.as_ref().unwrap_or(&self.default_normal_view),
+                    &self.decal_sampler,
+                );
+                self.custom_tex_cache.insert(
+                    key,
+                    CachedDecalTexEntry {
+                        _albedo_tex: albedo_tex,
+                        _normal_tex: normal_tex,
+                        bind_group,
+                    },
+                );
+            }
+        }
+        if self.custom_tex_cache.len() > 64 {
+            self.custom_tex_cache.retain(|k, _| live_keys.contains(k));
+        }
+        let changed = self.prepared_node_keys != next_node_keys;
+        self.prepared_node_keys = next_node_keys;
+        changed
+    }
+
     /// Uploads active decal transforms & camera matrices and draws all active decals onto the
-    /// live HDR target in deterministic `NodeId` order, coalescing adjacent decals sharing a blend mode.
+    /// live HDR target in deterministic `NodeId` order, coalescing adjacent decals sharing a blend
+    /// mode and texture binding (`C2e`, `AR3.3`).
     #[allow(clippy::too_many_arguments)]
     pub fn execute<'a>(
         &'a self,
@@ -485,6 +798,41 @@ impl DecalPass {
         scene: &SceneState,
         active_decals: &[ActiveSceneDecal],
     ) {
+        if !self.default_textures_uploaded.get() {
+            let layout = wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            };
+            let size = wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            };
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.default_white_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &[255, 255, 255, 255],
+                layout,
+                size,
+            );
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.default_normal_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &[128, 128, 255, 255],
+                layout,
+                size,
+            );
+            self.default_textures_uploaded.set(true);
+        }
         let count = active_decals.len().min(MAX_ACTIVE_SCENE_DECALS);
         self.last_decal_count.set(count as u32);
         if count == 0 {
@@ -525,7 +873,17 @@ impl DecalPass {
 
         let mut gpu_entries = Vec::with_capacity(count);
         for d in &active_decals[..count] {
-            gpu_entries.push(GpuDecalEntry::from_active(d));
+            let key = self
+                .prepared_node_keys
+                .get(&d.node_id)
+                .copied()
+                .unwrap_or((0, 0));
+            let has_tex = key != (0, 0) && self.custom_tex_cache.contains_key(&key);
+            gpu_entries.push(GpuDecalEntry::from_active(
+                d,
+                has_tex && key.0 != 0,
+                has_tex && key.1 != 0,
+            ));
         }
         queue.write_buffer(&self.decal_buffer, 0, bytemuck::cast_slice(&gpu_entries));
 
@@ -536,8 +894,21 @@ impl DecalPass {
         let mut i = 0usize;
         while i < count {
             let mode = active_decals[i].decal.blend_mode;
+            let tex_key = self
+                .prepared_node_keys
+                .get(&active_decals[i].node_id)
+                .copied()
+                .unwrap_or((0, 0));
             let mut j = i + 1;
-            while j < count && active_decals[j].decal.blend_mode == mode {
+            while j < count
+                && active_decals[j].decal.blend_mode == mode
+                && self
+                    .prepared_node_keys
+                    .get(&active_decals[j].node_id)
+                    .copied()
+                    .unwrap_or((0, 0))
+                    == tex_key
+            {
                 j += 1;
             }
             let pipeline = match mode {
@@ -545,7 +916,15 @@ impl DecalPass {
                 DecalBlendMode::Multiply => &self.multiply_pipeline,
                 DecalBlendMode::Additive => &self.additive_pipeline,
             };
+            let tex_bg = if tex_key == (0, 0) {
+                &self.default_tex_bg
+            } else {
+                self.custom_tex_cache
+                    .get(&tex_key)
+                    .map_or(&self.default_tex_bg, |entry| &entry.bind_group)
+            };
             pass.set_pipeline(pipeline);
+            pass.set_bind_group(1, tex_bg, &[]);
             pass.draw_indexed(0..UNIT_CUBE_INDICES.len() as u32, 0, (i as u32)..(j as u32));
             i = j;
         }
@@ -560,7 +939,7 @@ mod tests {
     fn decal_uniform_and_storage_layouts_are_16_byte_aligned() {
         assert_eq!(std::mem::size_of::<DecalCameraUniform>(), 240);
         assert_eq!(std::mem::size_of::<DecalCameraUniform>() % 16, 0);
-        assert_eq!(std::mem::size_of::<GpuDecalEntry>(), 176);
+        assert_eq!(std::mem::size_of::<GpuDecalEntry>(), 192);
         assert_eq!(std::mem::size_of::<GpuDecalEntry>() % 16, 0);
     }
 }

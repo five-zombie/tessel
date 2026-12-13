@@ -743,6 +743,34 @@ pub(super) fn execute_unwrap_auto(
     let normalize_texel_density = parse_opt_bool_default(args, "normalize_texel_density", true)?;
     let respect_manual_seams = parse_opt_bool_default(args, "respect_manual_seams", true)?;
     let write_seams = parse_opt_bool_default(args, "write_seams", false)?;
+    let margin_px = match args.get("margin_px").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => {
+            let px = v.as_f64().ok_or_else(|| {
+                AiError::InvalidArguments("'margin_px' must be a finite number".into())
+            })? as f32;
+            if !px.is_finite() || !(0.0..=128.0).contains(&px) {
+                return Err(AiError::InvalidArguments(
+                    "'margin_px' must be in 0.0..=128.0".into(),
+                ));
+            }
+            Some(px)
+        }
+    };
+    let target_texture_size = match args.get("target_texture_size").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => {
+            let sz = v.as_u64().ok_or_else(|| {
+                AiError::InvalidArguments("'target_texture_size' must be an integer".into())
+            })?;
+            if !(16..=u64::from(tessel_core::MAX_MESH_TEX_SIZE)).contains(&sz) {
+                return Err(AiError::InvalidArguments(
+                    "'target_texture_size' must be in 16..=4096".into(),
+                ));
+            }
+            Some(sz as u32)
+        }
+    };
 
     let params = AutoUnwrapParams {
         angle_limit_deg,
@@ -751,6 +779,8 @@ pub(super) fn execute_unwrap_auto(
         normalize_texel_density,
         respect_manual_seams,
         write_seams,
+        margin_px,
+        target_texture_size,
     };
 
     history.execute(scene, Command::AutoUnwrapMesh { node_id, params })?;

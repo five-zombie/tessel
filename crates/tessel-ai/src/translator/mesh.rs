@@ -1468,6 +1468,12 @@ pub(super) fn execute(
                     normal_attached = true;
                 }
             }
+            if let Some(rough_tex) = out.roughness_map {
+                cmds.push(Command::SetMeshRoughnessMap {
+                    node_id,
+                    roughness_map: Some(rough_tex),
+                });
+            }
             if preset.is_some() || enable_gpu_triplanar {
                 let mut mat = mesh.material;
                 if let Some(p) = preset {
@@ -2362,11 +2368,31 @@ pub(super) fn execute(
             )?;
             let lightmap_intensity_override =
                 super::scene::read_opt_bounded_f32(args, "lightmap_intensity", 0.0, 4.0)?;
+            let hdr_lightmap =
+                parse_opt_bool_default(args, "hdr_lightmap", gi_defaults.hdr_lightmap)?;
+            let hdr_max_range =
+                super::scene::read_opt_bounded_f32(args, "hdr_max_range", 1.0, 64.0)?
+                    .unwrap_or(gi_defaults.hdr_max_range);
+            let bounces = match args.get("bounces") {
+                None | Some(Value::Null) => gi_defaults.bounces,
+                Some(v) => {
+                    let b = v.as_u64().ok_or_else(|| {
+                        AiError::InvalidArguments("'bounces' must be an integer (1 or 2)".into())
+                    })?;
+                    if !(1..=2).contains(&b) {
+                        return Err(AiError::InvalidArguments("'bounces' must be 1 or 2".into()));
+                    }
+                    b as u8
+                }
+            };
             let gi_params = GiBakeParams {
                 direct_intensity,
                 bounce_intensity,
                 sky_intensity,
                 include_scene_occluders,
+                hdr_lightmap,
+                hdr_max_range,
+                bounces,
             };
             let output_prefix = match args.get("output_prefix") {
                 None | Some(Value::Null) => None,
@@ -2474,11 +2500,17 @@ pub(super) fn execute(
                         lightmap: Some(lm_tex),
                     });
                     lightmap_attached = true;
-                    if let Some(lm_int) = lightmap_intensity_override {
-                        if let Some(mut mat) =
-                            scene.lowpoly_meshes.get(&node_id).map(|m| m.material)
-                        {
+                    if let Some(mut mat) = scene.lowpoly_meshes.get(&node_id).map(|m| m.material) {
+                        let mut mat_changed = false;
+                        if let Some(lm_int) = lightmap_intensity_override {
                             mat.lightmap_intensity = lm_int;
+                            mat_changed = true;
+                        }
+                        if (mat.lightmap_hdr_range - baked.lightmap_hdr_range).abs() > 1e-5 {
+                            mat.lightmap_hdr_range = baked.lightmap_hdr_range;
+                            mat_changed = true;
+                        }
+                        if mat_changed {
                             attach_cmds.push(Command::SetMeshMaterial {
                                 node_id,
                                 material: mat,
@@ -4274,6 +4306,15 @@ pub(super) fn execute(
                     ));
                 }
             }
+            match args.get("triplanar_local_space") {
+                None | Some(Value::Null) => {}
+                Some(Value::Bool(tls)) => mat.triplanar_local_space = *tls,
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'triplanar_local_space' must be a boolean".into(),
+                    ));
+                }
+            }
             if let Some(v) =
                 super::scene::read_opt_bounded_f32(args, "triplanar_scale", 0.05, 64.0)?
             {
@@ -5118,7 +5159,37 @@ pub(super) fn execute(
                     "'top_n' must be in 1..=50".into(),
                 ));
             }
-            let report = tessel_core::preflight_check_scene_with_top_n(scene, max_tris, top_n);
+            let max_vram_bytes = match (args.get("max_vram_mb"), args.get("vram_preset")) {
+                (Some(v), _) if !v.is_null() => {
+                    let mb = v.as_f64().ok_or_else(|| {
+                        AiError::InvalidArguments("'max_vram_mb' must be a number".into())
+                    })?;
+                    if !mb.is_finite() || mb <= 0.0 || mb > 65_536.0 {
+                        return Err(AiError::InvalidArguments(
+                            "'max_vram_mb' must be in (0, 65536]".into(),
+                        ));
+                    }
+                    Some((mb * 1024.0 * 1024.0).round() as usize)
+                }
+                (_, Some(v)) if !v.is_null() => {
+                    let raw = v.as_str().ok_or_else(|| {
+                        AiError::InvalidArguments("'vram_preset' must be a string".into())
+                    })?;
+                    let preset = tessel_core::PreflightVramPreset::parse(raw).ok_or_else(|| {
+                        AiError::InvalidArguments(format!(
+                            "unsupported 'vram_preset' '{raw}'; expected mobile|godot|unity|unreal|desktop"
+                        ))
+                    })?;
+                    Some(preset.max_texture_vram_bytes())
+                }
+                _ => None,
+            };
+            let report = tessel_core::preflight_check_scene_with_options(
+                scene,
+                max_tris,
+                top_n,
+                max_vram_bytes,
+            );
             Ok(serde_json::to_value(report)?)
         }
         "mesh_array_linear" => super::mesh_d1::execute_array_linear(args, scene, history),

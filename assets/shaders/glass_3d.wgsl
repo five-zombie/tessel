@@ -28,6 +28,11 @@ struct VertexOut {
     @location(4) tangent: vec4<f32>,
     @location(5) surface_uv: vec2<f32>,
     @location(6) det_negative: f32,
+    @location(7) local_pos: vec3<f32>,
+    @location(8) local_normal: vec3<f32>,
+    @location(9) @interpolate(flat) local_axis_x: vec3<f32>,
+    @location(10) @interpolate(flat) local_axis_y: vec3<f32>,
+    @location(11) @interpolate(flat) local_axis_z: vec3<f32>,
 };
 
 @vertex
@@ -40,6 +45,9 @@ fn vs_main(in: VertexIn, inst: InstanceIn) -> VertexOut {
     var world_n: vec3<f32>;
     var world_t: vec3<f32>;
     var det_neg: f32;
+    var local_axis_x: vec3<f32>;
+    var local_axis_y: vec3<f32>;
+    var local_axis_z: vec3<f32>;
     if (bb_mode > 0.5) {
         let pivot = world_mat[3].xyz;
         let sx = max(length(world_mat[0].xyz), 1e-5);
@@ -55,11 +63,17 @@ fn vs_main(in: VertexIn, inst: InstanceIn) -> VertexOut {
         let t_len = length(t_raw);
         world_t = select(basis[0], t_raw / max(t_len, 1e-5), t_len > 1e-5);
         det_neg = 0.0;
+        local_axis_x = basis[0];
+        local_axis_y = basis[1];
+        local_axis_z = basis[2];
     } else {
         world_pos = (world_mat * vec4<f32>(in.position, 1.0)).xyz;
         world_n = transform_world_normal(world_mat, in.normal_ao.xyz);
         det_neg = world_matrix_det_negative(world_mat);
         world_t = transform_world_tangent(world_mat, in.tangent.xyz);
+        local_axis_x = transform_world_normal(world_mat, vec3<f32>(1.0, 0.0, 0.0));
+        local_axis_y = transform_world_normal(world_mat, vec3<f32>(0.0, 1.0, 0.0));
+        local_axis_z = transform_world_normal(world_mat, vec3<f32>(0.0, 0.0, 1.0));
     }
     let handedness = in.tangent.w * select(1.0, -1.0, det_neg > 0.5);
 
@@ -72,6 +86,11 @@ fn vs_main(in: VertexIn, inst: InstanceIn) -> VertexOut {
     out.tangent = vec4<f32>(world_t, handedness);
     out.surface_uv = in.surface_uv;
     out.det_negative = det_neg;
+    out.local_pos = in.position;
+    out.local_normal = in.normal_ao.xyz;
+    out.local_axis_x = local_axis_x;
+    out.local_axis_y = local_axis_y;
+    out.local_axis_z = local_axis_z;
     return out;
 }
 
@@ -83,7 +102,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
     let dpdx_surf = dpdx(in.surface_uv);
     let dpdy_surf = dpdy(in.surface_uv);
     let tri_scale = material.triplanar_params.x;
-    let tri_pos = in.world_pos * max(tri_scale, 0.001);
+    let use_local_tri = material.billboard_params.y > 0.5;
+    let tri_source_pos = select(in.world_pos, in.local_pos, use_local_tri);
+    let tri_pos = tri_source_pos * max(tri_scale, 0.001);
     let dpdx_tri_x = dpdx(tri_pos.zy);
     let dpdy_tri_x = dpdy(tri_pos.zy);
     let dpdx_tri_y = dpdx(tri_pos.xz);
@@ -95,7 +116,11 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
     let raw_n = select(vec3<f32>(0.0, 1.0, 0.0), in.normal / max(raw_n_len, 1e-5), raw_n_len > 1e-5);
     let eff_front = select(front_facing, !front_facing, in.det_negative > 0.5);
     let geom_n = select(-raw_n, raw_n, eff_front);
-    let tri_w = eval_triplanar_weights(geom_n, material.triplanar_params.y);
+    let raw_ln_len = length(in.local_normal);
+    let raw_ln = select(vec3<f32>(0.0, 1.0, 0.0), in.local_normal / max(raw_ln_len, 1e-5), raw_ln_len > 1e-5);
+    let local_geom_n = select(-raw_ln, raw_ln, eff_front);
+    let tri_basis_n = select(geom_n, local_geom_n, use_local_tri);
+    let tri_w = eval_triplanar_weights(tri_basis_n, material.triplanar_params.y);
 
     var sampled_rgba: vec4<f32>;
     if (tri_scale > 0.0 && material.triplanar_params.z > 0.5) {
@@ -174,9 +199,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
     } else {
         var n = geom_n;
         if (tri_scale > 0.0 && material.triplanar_params.w > 0.5) {
-            n = sample_triplanar_normal_whiteout(
+            let tri_n = sample_triplanar_normal_whiteout(
                 tri_pos,
-                geom_n,
+                tri_basis_n,
                 tri_w,
                 dpdx_tri_x,
                 dpdy_tri_x,
@@ -185,6 +210,13 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
                 dpdx_tri_z,
                 dpdy_tri_z,
             );
+            if (use_local_tri) {
+                let wn_raw = in.local_axis_x * tri_n.x + in.local_axis_y * tri_n.y + in.local_axis_z * tri_n.z;
+                let wn_len = length(wn_raw);
+                n = select(geom_n, wn_raw / max(wn_len, 1e-5), wn_len > 1e-5);
+            } else {
+                n = tri_n;
+            }
         } else {
             let t_raw = in.tangent.xyz - geom_n * dot(geom_n, in.tangent.xyz);
             let t_len = length(t_raw);

@@ -5733,6 +5733,7 @@ fn smoke_d2d_single_bounce_gi_lightmap_and_vertex_bounce_preview() {
             bounce_intensity: 2.5,
             sky_intensity: 0.0,
             include_scene_occluders: true,
+            ..tessel_core::GiBakeParams::default()
         },
     )
     .unwrap();
@@ -6665,5 +6666,461 @@ DOMAIN_MAX 1.0 1.0 1.0
     assert!(
         validation_err.is_none(),
         "unexpected wgpu validation error on AR3.2 GPU smoke test: {validation_err:?}"
+    );
+}
+
+#[test]
+fn smoke_ar3_3_decal_custom_tex_normal_blend_local_triplanar_live_modifiers_and_hdr_lightmap() {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping AR3.3 GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 128, 128);
+    viewport.set_gpu_rebuild_budget(None);
+    let cam_2d = PixelCamera2D::new();
+    let render_128 = |vp: &mut ViewportRenderer, sc: &SceneState, cam: &OrbitCamera| -> Vec<u8> {
+        vp.sync_scene(&device, &queue, sc, None, None);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("tessel-smoke-ar3-3"),
+        });
+        vp.render(&queue, &mut enc, sc, cam, &cam_2d, 1.0, true);
+        queue.submit(Some(enc.finish()));
+        vp.capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+            .expect("AR3.3 readback must succeed")
+            .2
+    };
+    let region_avg_rgb = |rgba: &[u8], x0: usize, y0: usize, x1: usize, y1: usize| -> [f32; 3] {
+        let mut sum = [0.0f32; 3];
+        let mut n = 0.0f32;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = (y * 128 + x) * 4;
+                sum[0] += f32::from(rgba[i]);
+                sum[1] += f32::from(rgba[i + 1]);
+                sum[2] += f32::from(rgba[i + 2]);
+                n += 1.0;
+            }
+        }
+        [sum[0] / n, sum[1] / n, sum[2] / n]
+    };
+
+    // 1. Custom Decal Texture Upload (`Command::SetDecalTexture`) + Normal-Map Blending (`DecalPass`).
+    let mut decal_scene = SceneState::new();
+    decal_scene.active_mode = AppMode::LowPoly;
+    decal_scene.environment.show_grid = false;
+    decal_scene.environment.show_ground_shadow = false;
+    decal_scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Solid;
+    decal_scene.environment.background_color = [0.05, 0.05, 0.07];
+    decal_scene.lighting.ambient_intensity = 0.2;
+    decal_scene.lighting.key_intensity = 1.4;
+    decal_scene.light_azimuth = 0.55;
+    decal_scene.light_elevation = 0.65;
+    decal_scene.post_process.bloom_enabled = false;
+    decal_scene.post_process.ssao_enabled = false;
+    let mut history = tessel_core::HistoryStack::new();
+    let white_slot = PaletteIndex::new(1).unwrap();
+    decal_scene.palette.set(
+        white_slot,
+        tessel_core::PaletteEntry::matte("Wall", tessel_core::Rgba8::rgb(200, 200, 200)),
+    );
+
+    let mut wall =
+        tessel_core::mesh::ops::create_primitive(tessel_core::PrimitiveKind::Cube, 1.0, white_slot);
+    for v in &mut wall.vertices {
+        v.x *= 3.0;
+        v.y *= 3.0;
+        v.z *= 0.2;
+    }
+    let wall_id = decal_scene.allocate_node_id();
+    decal_scene.nodes.insert(
+        wall_id,
+        SceneNode {
+            id: wall_id,
+            name: "Wall".into(),
+            kind: NodeKind::LowPolyMesh,
+            visible: true,
+            parent: None,
+            transform: Transform::default(),
+        },
+    );
+    decal_scene.lowpoly_meshes.insert(wall_id, wall.share());
+
+    // Bright cyan custom decal image with opaque center & transparent border.
+    let mut custom_albedo_rgba = vec![0u8; 16 * 16 * 4];
+    let mut normal_towards_light = vec![0u8; 16 * 16 * 4];
+    let mut normal_away_light = vec![0u8; 16 * 16 * 4];
+    for y in 0..16 {
+        for x in 0..16 {
+            let idx = (y * 16 + x) * 4;
+            let inside = (2..14).contains(&x) && (2..14).contains(&y);
+            custom_albedo_rgba[idx..idx + 4].copy_from_slice(if inside {
+                &[30, 230, 240, 255]
+            } else {
+                &[0, 0, 0, 0]
+            });
+            normal_towards_light[idx..idx + 4].copy_from_slice(&[245, 245, 165, 255]);
+            normal_away_light[idx..idx + 4].copy_from_slice(&[10, 10, 165, 255]);
+        }
+    }
+    history
+        .execute(
+            &mut decal_scene,
+            tessel_core::Command::SetDecalTexture {
+                texture_id: "cyan_sign".into(),
+                texture: Some(MeshTexture {
+                    width: 16,
+                    height: 16,
+                    rgba: custom_albedo_rgba,
+                }),
+                normal_map: Some(MeshTexture {
+                    width: 16,
+                    height: 16,
+                    rgba: normal_towards_light,
+                }),
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut decal_scene,
+            tessel_core::Command::AddDecalNode {
+                name: "CustomSignDecal".into(),
+                decal: tessel_core::DecalNode {
+                    box_extents: [0.9, 0.9, 0.35],
+                    preset: tessel_core::DecalPreset::Custom,
+                    texture_id: Some("cyan_sign".into()),
+                    color: [1.0, 1.0, 1.0],
+                    opacity: 1.0,
+                    blend_mode: tessel_core::DecalBlendMode::Alpha,
+                    normal_fade: 0.1,
+                    normal_strength: 1.8,
+                    ..tessel_core::DecalNode::default()
+                },
+                transform: Transform {
+                    translation: Vec3::new(0.0, 0.0, 0.12),
+                    ..Transform::default()
+                },
+                parent: None,
+            },
+        )
+        .unwrap();
+
+    let mut cam = OrbitCamera::new();
+    cam.target = Vec3::ZERO;
+    cam.distance = 3.2;
+    cam.yaw = 0.0;
+    cam.pitch = 0.0;
+    let decal_lit_pos = render_128(&mut viewport, &decal_scene, &cam);
+    let center_pos = region_avg_rgb(&decal_lit_pos, 52, 52, 76, 76);
+    assert!(
+        center_pos[2] > center_pos[0] + 40.0 && center_pos[1] > center_pos[0] + 35.0,
+        "custom uploaded decal texture must render distinct cyan color at center (got {center_pos:?})"
+    );
+
+    // Swap decal normal map to tilt away from the directional key light -> center luminance must shift.
+    let existing_cyan = decal_scene.decal_textures.get("cyan_sign").cloned();
+    history
+        .execute(
+            &mut decal_scene,
+            tessel_core::Command::SetDecalTexture {
+                texture_id: "cyan_sign".into(),
+                texture: existing_cyan,
+                normal_map: Some(MeshTexture {
+                    width: 16,
+                    height: 16,
+                    rgba: normal_away_light,
+                }),
+            },
+        )
+        .unwrap();
+    let decal_lit_neg = render_128(&mut viewport, &decal_scene, &cam);
+    let center_neg = region_avg_rgb(&decal_lit_neg, 52, 52, 76, 76);
+    let luma_pos = center_pos[0] + center_pos[1] + center_pos[2];
+    let luma_neg = center_neg[0] + center_neg[1] + center_neg[2];
+    assert!(
+        (luma_pos - luma_neg).abs() > 15.0,
+        "decal tangent-space normal-map blending must shift directional lighting response (pos={center_pos:?}, neg={center_neg:?})"
+    );
+
+    // 2. Local-Space Triplanar Mapping (`triplanar_local_space = true`): translating mesh + camera
+    // identically must produce zero texture swimming (pixel-identical surface pattern).
+    let mut tri_scene = SceneState::new();
+    tri_scene.active_mode = AppMode::LowPoly;
+    tri_scene.environment.show_grid = false;
+    tri_scene.environment.show_ground_shadow = false;
+    tri_scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Solid;
+    tri_scene.environment.background_color = [0.04, 0.04, 0.06];
+    tri_scene.post_process.bloom_enabled = false;
+    tri_scene.post_process.ssao_enabled = false;
+    let mut stripe_rgba = vec![0u8; 16 * 16 * 4];
+    for y in 0..16 {
+        for x in 0..16 {
+            let idx = (y * 16 + x) * 4;
+            let stripe = (x / 4) % 2 == 0;
+            stripe_rgba[idx..idx + 4].copy_from_slice(if stripe {
+                &[240, 40, 40, 255]
+            } else {
+                &[40, 40, 240, 255]
+            });
+        }
+    }
+    let mut tri_cube =
+        tessel_core::mesh::ops::create_primitive(tessel_core::PrimitiveKind::Cube, 1.0, white_slot);
+    tri_cube.texture = Some(MeshTexture {
+        width: 16,
+        height: 16,
+        rgba: stripe_rgba,
+    });
+    tri_cube.material.triplanar_mapping = true;
+    tri_cube.material.triplanar_scale = 1.0;
+    tri_cube.material.triplanar_sharpness = 6.0;
+    tri_cube.material.triplanar_local_space = true;
+    tri_cube.material.unlit = true;
+    let tri_id = tri_scene.allocate_node_id();
+    tri_scene.nodes.insert(
+        tri_id,
+        SceneNode {
+            id: tri_id,
+            name: "TriCube".into(),
+            kind: NodeKind::LowPolyMesh,
+            visible: true,
+            parent: None,
+            transform: Transform::default(),
+        },
+    );
+    tri_scene.lowpoly_meshes.insert(tri_id, tri_cube.share());
+
+    let mut tri_cam_a = OrbitCamera::new();
+    tri_cam_a.target = Vec3::ZERO;
+    tri_cam_a.distance = 2.6;
+    tri_cam_a.yaw = 0.0;
+    tri_cam_a.pitch = 0.0;
+    let tri_frame_a = render_128(&mut viewport, &tri_scene, &tri_cam_a);
+
+    tri_scene
+        .nodes
+        .get_mut(&tri_id)
+        .unwrap()
+        .transform
+        .translation
+        .x = 1.37;
+    tri_scene.mark_modified();
+    let mut tri_cam_b = tri_cam_a;
+    tri_cam_b.target.x = 1.37;
+    let tri_frame_b = render_128(&mut viewport, &tri_scene, &tri_cam_b);
+
+    let max_diff_local = tri_frame_a
+        .iter()
+        .zip(tri_frame_b.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(255);
+    assert!(
+        max_diff_local <= 3,
+        "local-space triplanar mapping must stay locked to object coordinates with zero texture swimming (max_diff={max_diff_local})"
+    );
+
+    // 3. Live Non-Destructive Modifier Stack Preview (`MeshModifier::Mirror` before `ApplyMeshModifiers`).
+    let mut mod_scene = SceneState::new();
+    mod_scene.active_mode = AppMode::LowPoly;
+    mod_scene.environment.show_grid = false;
+    mod_scene.environment.show_ground_shadow = false;
+    mod_scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Solid;
+    mod_scene.environment.background_color = [0.02, 0.02, 0.03];
+    mod_scene.post_process.bloom_enabled = false;
+    mod_scene.post_process.ssao_enabled = false;
+    mod_scene.palette.set(
+        white_slot,
+        tessel_core::PaletteEntry::matte("White", tessel_core::Rgba8::rgb(235, 235, 235)),
+    );
+    let mut mod_history = tessel_core::HistoryStack::new();
+    let mut right_cube =
+        tessel_core::mesh::ops::create_primitive(tessel_core::PrimitiveKind::Cube, 0.6, white_slot);
+    for v in &mut right_cube.vertices {
+        v.x += 1.0;
+    }
+    right_cube.material.unlit = true;
+    let base_face_count = right_cube.faces.len();
+    let mod_id = mod_scene.allocate_node_id();
+    mod_scene.nodes.insert(
+        mod_id,
+        SceneNode {
+            id: mod_id,
+            name: "HalfModel".into(),
+            kind: NodeKind::LowPolyMesh,
+            visible: true,
+            parent: None,
+            transform: Transform::default(),
+        },
+    );
+    mod_scene.lowpoly_meshes.insert(mod_id, right_cube.share());
+
+    let mut mod_cam = OrbitCamera::new();
+    mod_cam.target = Vec3::ZERO;
+    mod_cam.distance = 4.2;
+    mod_cam.yaw = 0.0;
+    mod_cam.pitch = 0.0;
+    let before_mod = render_128(&mut viewport, &mod_scene, &mod_cam);
+    let left_before = region_avg_rgb(&before_mod, 18, 52, 46, 76);
+
+    mod_history
+        .execute(
+            &mut mod_scene,
+            tessel_core::Command::AddMeshModifier {
+                node_id: mod_id,
+                modifier: tessel_core::MeshModifier::Mirror {
+                    axis: 0,
+                    enabled: true,
+                },
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        mod_scene.lowpoly_meshes[&mod_id].faces.len(),
+        base_face_count
+    );
+    let after_mod = render_128(&mut viewport, &mod_scene, &mod_cam);
+    let left_after = region_avg_rgb(&after_mod, 18, 52, 46, 76);
+    assert!(
+        left_after[0] > left_before[0] + 40.0,
+        "live non-destructive Mirror modifier must render mirrored left-half geometry before ApplyMeshModifiers (before={left_before:?}, after={left_after:?})"
+    );
+
+    // 4. HDR RGBM -> `Rgba16Float` Lightmap preserving irradiance > 1.0 without LDR clamping.
+    let mut lm_scene = SceneState::new();
+    lm_scene.active_mode = AppMode::LowPoly;
+    lm_scene.environment.show_grid = false;
+    lm_scene.environment.show_ground_shadow = false;
+    lm_scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Solid;
+    lm_scene.environment.background_color = [0.02, 0.02, 0.03];
+    lm_scene.post_process.bloom_enabled = false;
+    lm_scene.post_process.ssao_enabled = false;
+    let mid_grey = PaletteIndex::new(2).unwrap();
+    lm_scene.palette.set(
+        mid_grey,
+        tessel_core::PaletteEntry::matte("MidGrey", tessel_core::Rgba8::rgb(110, 110, 110)),
+    );
+
+    let mut lm_cube =
+        tessel_core::mesh::ops::create_primitive(tessel_core::PrimitiveKind::Cube, 1.2, mid_grey);
+    lm_cube.material.unlit = true;
+    lm_cube.material.lightmap_intensity = 1.0;
+    lm_cube.lightmap = Some(MeshTexture {
+        width: 4,
+        height: 4,
+        rgba: vec![255u8; 4 * 4 * 4],
+    });
+    lm_cube.material.lightmap_hdr_range = 0.0;
+    let lm_id = lm_scene.allocate_node_id();
+    lm_scene.nodes.insert(
+        lm_id,
+        SceneNode {
+            id: lm_id,
+            name: "LightmapCube".into(),
+            kind: NodeKind::LowPolyMesh,
+            visible: true,
+            parent: None,
+            transform: Transform::default(),
+        },
+    );
+    lm_scene.lowpoly_meshes.insert(lm_id, lm_cube.share());
+
+    let mut lm_cam = OrbitCamera::new();
+    lm_cam.target = Vec3::ZERO;
+    lm_cam.distance = 2.8;
+    lm_cam.yaw = 0.0;
+    lm_cam.pitch = 0.0;
+    let ldr_lm_frame = render_128(&mut viewport, &lm_scene, &lm_cam);
+    let ldr_center = region_avg_rgb(&ldr_lm_frame, 52, 52, 76, 76);
+
+    let hdr_px = tessel_core::encode_rgbm_hdr(Vec3::splat(4.5), 8.0);
+    let mut hdr_rgba = Vec::with_capacity(4 * 4 * 4);
+    for _ in 0..16 {
+        hdr_rgba.extend_from_slice(&hdr_px);
+    }
+    let lm_mut = LowPolyMesh::cow_mut(lm_scene.lowpoly_meshes.get_mut(&lm_id).unwrap());
+    lm_mut.lightmap = Some(MeshTexture {
+        width: 4,
+        height: 4,
+        rgba: hdr_rgba,
+    });
+    lm_mut.material.lightmap_hdr_range = 8.0;
+    lm_mut.mark_dirty();
+    lm_scene.mark_modified();
+    let hdr_lm_frame = render_128(&mut viewport, &lm_scene, &lm_cam);
+    let hdr_center = region_avg_rgb(&hdr_lm_frame, 52, 52, 76, 76);
+    assert!(
+        hdr_center[0] > ldr_center[0] + 40.0,
+        "HDR RGBM Rgba16Float lightmap (4.5x radiance) must render significantly brighter than 1.0-clamped LDR lightmap (ldr={ldr_center:?}, hdr={hdr_center:?})"
+    );
+
+    // 5. AR4.2 Per-instance GPU `InstanceRaw::inst_color_tint` via `SceneState::mesh_instance_tints`.
+    let mut tint_scene = SceneState::new();
+    tint_scene.active_mode = AppMode::LowPoly;
+    tint_scene.environment.show_grid = false;
+    tint_scene.environment.show_ground_shadow = false;
+    tint_scene.environment.background_mode = tessel_core::ViewportBackgroundMode::Solid;
+    tint_scene.environment.background_color = [0.02, 0.02, 0.03];
+    tint_scene.post_process.bloom_enabled = false;
+    tint_scene.post_process.ssao_enabled = false;
+    tint_scene.palette.set(
+        white_slot,
+        tessel_core::PaletteEntry::matte("White", tessel_core::Rgba8::rgb(235, 235, 235)),
+    );
+    let mut inst_cube =
+        tessel_core::mesh::ops::create_primitive(tessel_core::PrimitiveKind::Cube, 0.7, white_slot);
+    inst_cube.material.unlit = true;
+    let inst_id = tint_scene.allocate_node_id();
+    tint_scene.nodes.insert(
+        inst_id,
+        SceneNode {
+            id: inst_id,
+            name: "MasterCube".into(),
+            kind: NodeKind::LowPolyMesh,
+            visible: true,
+            parent: None,
+            transform: Transform {
+                translation: Vec3::new(-1.1, 0.0, 0.0),
+                ..Transform::default()
+            },
+        },
+    );
+    tint_scene.lowpoly_meshes.insert(inst_id, inst_cube.share());
+    tint_scene.mesh_instances.insert(
+        inst_id,
+        vec![Transform {
+            translation: Vec3::new(2.2, 0.0, 0.0),
+            ..Transform::default()
+        }],
+    );
+    tint_scene
+        .mesh_instance_tints
+        .insert(inst_id, vec![[0.15, 0.95, 0.2, 1.0]]);
+    tint_scene.mark_modified();
+
+    let mut tint_cam = OrbitCamera::new();
+    tint_cam.target = Vec3::ZERO;
+    tint_cam.distance = 4.2;
+    tint_cam.yaw = 0.0;
+    tint_cam.pitch = 0.0;
+    let tint_frame = render_128(&mut viewport, &tint_scene, &tint_cam);
+    let left_master = region_avg_rgb(&tint_frame, 28, 56, 46, 72);
+    let right_inst = region_avg_rgb(&tint_frame, 82, 56, 100, 72);
+    assert!(
+        (left_master[0] - left_master[1]).abs() < 12.0
+            && (left_master[1] - left_master[2]).abs() < 12.0,
+        "master cube should remain neutral grey without tint (got {left_master:?})"
+    );
+    assert!(
+        right_inst[1] > right_inst[0] + 30.0 && right_inst[1] > right_inst[2] + 25.0,
+        "per-instance inst_color_tint must render green-tinted scattered instance in 1 GPU draw call (got {right_inst:?})"
+    );
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on AR3.3/AR4.2 GPU smoke test: {validation_err:?}"
     );
 }
