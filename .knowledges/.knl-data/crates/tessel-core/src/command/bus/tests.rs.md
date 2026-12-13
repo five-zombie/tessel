@@ -23,5 +23,6 @@
 - `c1b_scene_light_commands_lifecycle_undo_redo_and_limits` (function, line 2199) calls 6 linked, 29 skipped (local-receiver 28, external-callee 1)
 - `c2c_post_process_grading_vignette_dof_validation_serde_and_undo` (function, line 2353) calls 2 linked, 16 skipped (local-receiver 16)
 - `c2d_environment_reflection_probe_and_planar_validation_and_undo` (function, line 2427) calls 2 linked, 13 skipped (local-receiver 13)
-- `c2e_add_update_duplicate_delete_decal_node_undo_redo_and_cap` (function, line 2483) calls 5 linked, 34 skipped (external-callee 2, local-receiver 32)
-- `so1_import_module_group_enforces_strict_main_child_object_hierarchy_and_undo_redo` (function, line 2590) calls 13 linked, 54 skipped (local-receiver 48, external-callee 6)
+- `c2e_add_update_duplicate_delete_decal_node_undo_redo_and_cap` (function, line 2483) calls 6 linked, 34 skipped (external-callee 2, local-receiver 32)
+- `so1_import_module_group_enforces_strict_main_child_object_hierarchy_and_undo_redo` (function, line 2591) calls 13 linked, 54 skipped (local-receiver 48, external-callee 6)
+- `ar3_3_decal_texture_command_resolve_and_undo_roundtrip` (function, line 2826) calls 3 linked, 18 skipped (local-receiver 14, external-callee 4)

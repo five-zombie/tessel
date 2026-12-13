@@ -1,6 +1,6 @@
 # crates/tessel-io/src/gltf/tests.rs
 
-- imports: 0 exact, 0 lazy (19 specifiers unresolved)
+- imports: 0 exact, 0 lazy (33 specifiers unresolved)
 - `glb_export_embeds_painted_mesh_rgba_texture` (function, line 9) calls 12 linked, 47 skipped (local-receiver 45, external-callee 2)
 - `glb_export_passes_gltf_parser_validation_with_animations` (function, line 119) calls 5 linked, 38 skipped (local-receiver 36, external-callee 2)
 - `glb_export_writes_translation_and_scale_channels_for_trs_keyframes` (function, line 166) calls 6 linked, 58 skipped (local-receiver 55, external-callee 3)
@@ -26,3 +26,4 @@
 - `d2b_billboard_glb_export_and_roundtrip_preserves_alpha_and_mode` (function, line 1827) calls 7 linked, 8 skipped (local-receiver 8)
 - `d2d_gi_lightmap_and_vertex_gi_glb_export_roundtrip` (function, line 1867) calls 8 linked, 43 skipped (local-receiver 42, external-callee 1)
 - `d3b_glb_export_preserves_palette_material_names_shared_mesh_instancing_lods_and_atlas` (function, line 2004) calls 19 linked, 86 skipped (local-receiver 82, external-callee 4)
+- `ar4_1_glb_exports_orm_roughness_map_and_rebaked_lod_normals` (function, line 2236) calls 10 linked, 29 skipped (local-receiver 28, external-callee 1)

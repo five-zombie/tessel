@@ -11,4 +11,4 @@
 - `execute_extrude_face` (function, line 396) calls 3 linked, 30 skipped (local-receiver 25, external-callee 5)
 - `execute_inset_face` (function, line 462) calls 3 linked, 30 skipped (local-receiver 25, external-callee 5)
 - `execute_create_billboard` (function, line 526) calls 29 linked, 72 skipped (local-receiver 51, external-callee 21)
-- `execute_unwrap_auto` (function, line 711) calls 10 linked, 19 skipped (local-receiver 14, external-callee 5)
+- `execute_unwrap_auto` (function, line 711) calls 12 linked, 43 skipped (local-receiver 32, external-callee 11)

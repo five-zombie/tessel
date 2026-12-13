@@ -130,6 +130,7 @@
       "order": 6,
       "meta": "Laporan audit, gap analysis, dan evaluasi arsitektur",
       "docs": {
+        "phase-ar3-3-ar4-audit_v1.md": { "title": "Phase AR3.3 & AR4.1–AR4.3 Audit: Decals, Local Triplanar, Live Modifiers, HDR Lightmap, ORM/LOD Normals, Scatter/CSG/QEF & Rayon v1", "order": 0 },
         "studio-strict-group-invariant-leaks_v1.md": { "title": "Studio Strict Group Invariant Leaks & Outliner Expand Glyph v1", "order": 0 },
         "phase-ar3-1-2-audit_v1.md": { "title": "Phase AR3.1–AR3.2 Audit: GPU Culling, Skinning, Cascades & SSAO/Dissolve/Planar/DoF/LUT v1", "order": 0 },
         "phase-ar2-audit_v1.md": { "title": "Phase AR2 Audit: Legacy Converter Hardening & Batch/Interop QA v1", "order": 0 },

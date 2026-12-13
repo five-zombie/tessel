@@ -49,33 +49,34 @@
 - `MeshPass.update_human_clay_instance` (method, line 1959) calls 3 linked, 3 skipped (local-receiver 3)
 - `MeshPass.draw_human_clay` (method, line 1976) calls 0 linked, 17 skipped (local-receiver 17)
 - `MeshPass.has_custom_mesh` (method, line 1997) calls 0 linked, 2 skipped (local-receiver 2)
-- `MeshPass.upload_custom_meshes` (method, line 2007) calls 35 linked, 117 skipped (local-receiver 105, external-callee 12)
-- `MeshPass.rebind_opaque_copy` (method, line 2414) calls 1 linked, 0 skipped
-- `MeshPass.rebind_reflections_and_ssao` (method, line 2429) calls 2 linked, 0 skipped
-- `MeshPass.rebind_reflections` (method, line 2466) calls 1 linked, 1 skipped (local-receiver 1)
-- `MeshPass.has_translucent_draws` (method, line 2483) calls 1 linked, 0 skipped
-- `MeshPass.has_translucent_draws_culled` (method, line 2487) calls 1 linked, 2 skipped (local-receiver 2)
-- `MeshPass.update_camera` (method, line 2495) calls 0 linked, 2 skipped (local-receiver 2)
-- `MeshPass.render_shadow_map` (method, line 2503) calls 1 linked, 0 skipped
-- `MeshPass.render_shadow_map_with_options` (method, line 2536) calls 1 linked, 1 skipped (external-callee 1)
-- `MeshPass.render_shadow_map_with_culling` (method, line 2571) calls 2 linked, 0 skipped
-- `MeshPass.render_shadow_map_with_culling_and_reflections` (method, line 2606) calls 55 linked, 104 skipped (local-receiver 94, external-callee 10)
-- `MeshPass.draw_shadow_cascade_pass` (method, line 3002) calls 16 linked, 134 skipped (local-receiver 134)
-- `MeshPass.update_scene_lights` (method, line 3286) calls 1 linked, 2 skipped (local-receiver 2)
-- `MeshPass.model_bgl` (method, line 3292) calls 0 linked, 1 skipped (local-receiver 1)
-- `MeshPass.draw_opaque_structural_prepass` (method, line 3300) calls 16 linked, 134 skipped (local-receiver 134)
-- `MeshPass.draw_structural_clay` (method, line 3577) calls 1 linked, 0 skipped
-- `MeshPass.draw_structural_clay_culled` (method, line 3587) calls 8 linked, 70 skipped (local-receiver 70)
-- `MeshPass.draw_opaque` (method, line 3733) calls 1 linked, 0 skipped
-- `MeshPass.draw_opaque_culled` (method, line 3744) calls 12 linked, 100 skipped (local-receiver 100)
-- `MeshPass.draw_planar_reflection_culled` (method, line 3954) calls 4 linked, 29 skipped (local-receiver 29)
-- `MeshPass.draw_translucent` (method, line 4020) calls 1 linked, 0 skipped
-- `MeshPass.draw_translucent_with_draft` (method, line 4031) calls 1 linked, 0 skipped
-- `MeshPass.draw_translucent_culled` (method, line 4042) calls 1 linked, 36 skipped (local-receiver 36)
-- `create_shadow_sample_bind_group` (function, line 4102) calls 0 linked, 10 skipped (local-receiver 9, external-callee 1)
-- `create_glass_opaque_bind_group` (function, line 4155) calls 0 linked, 4 skipped (local-receiver 3, external-callee 1)
-- `sort_back_to_front_indices` (function, line 4178) calls 0 linked, 10 skipped (local-receiver 10)
-- `upload_optional_rgba_texture` (function, line 4191) calls 2 linked, 18 skipped (local-receiver 11, external-callee 7)
-- `f32_to_f16_bits_encodes_material_values_accurately` (function, line 4279)
-- `sort_back_to_front_orders_farthest_centroid_first` (function, line 4289) calls 0 linked, 1 skipped (local-receiver 1)
-- `compute_light_view_proj_frames_scene_bounds_in_clip_space` (function, line 4300) calls 2 linked, 6 skipped (local-receiver 6)
+- `MeshPass.upload_custom_meshes` (method, line 2007) calls 37 linked, 119 skipped (local-receiver 107, external-callee 12)
+- `MeshPass.rebind_opaque_copy` (method, line 2438) calls 1 linked, 0 skipped
+- `MeshPass.rebind_reflections_and_ssao` (method, line 2453) calls 2 linked, 0 skipped
+- `MeshPass.rebind_reflections` (method, line 2490) calls 1 linked, 1 skipped (local-receiver 1)
+- `MeshPass.has_translucent_draws` (method, line 2507) calls 1 linked, 0 skipped
+- `MeshPass.has_translucent_draws_culled` (method, line 2511) calls 1 linked, 2 skipped (local-receiver 2)
+- `MeshPass.update_camera` (method, line 2519) calls 0 linked, 2 skipped (local-receiver 2)
+- `MeshPass.render_shadow_map` (method, line 2527) calls 1 linked, 0 skipped
+- `MeshPass.render_shadow_map_with_options` (method, line 2560) calls 1 linked, 1 skipped (external-callee 1)
+- `MeshPass.render_shadow_map_with_culling` (method, line 2595) calls 2 linked, 0 skipped
+- `MeshPass.render_shadow_map_with_culling_and_reflections` (method, line 2630) calls 55 linked, 104 skipped (local-receiver 94, external-callee 10)
+- `MeshPass.draw_shadow_cascade_pass` (method, line 3026) calls 16 linked, 134 skipped (local-receiver 134)
+- `MeshPass.update_scene_lights` (method, line 3310) calls 1 linked, 2 skipped (local-receiver 2)
+- `MeshPass.model_bgl` (method, line 3316) calls 0 linked, 1 skipped (local-receiver 1)
+- `MeshPass.draw_opaque_structural_prepass` (method, line 3324) calls 16 linked, 134 skipped (local-receiver 134)
+- `MeshPass.draw_structural_clay` (method, line 3601) calls 1 linked, 0 skipped
+- `MeshPass.draw_structural_clay_culled` (method, line 3611) calls 8 linked, 70 skipped (local-receiver 70)
+- `MeshPass.draw_opaque` (method, line 3757) calls 1 linked, 0 skipped
+- `MeshPass.draw_opaque_culled` (method, line 3768) calls 12 linked, 100 skipped (local-receiver 100)
+- `MeshPass.draw_planar_reflection_culled` (method, line 3978) calls 4 linked, 29 skipped (local-receiver 29)
+- `MeshPass.draw_translucent` (method, line 4044) calls 1 linked, 0 skipped
+- `MeshPass.draw_translucent_with_draft` (method, line 4055) calls 1 linked, 0 skipped
+- `MeshPass.draw_translucent_culled` (method, line 4066) calls 1 linked, 36 skipped (local-receiver 36)
+- `create_shadow_sample_bind_group` (function, line 4126) calls 0 linked, 10 skipped (local-receiver 9, external-callee 1)
+- `create_glass_opaque_bind_group` (function, line 4179) calls 0 linked, 4 skipped (local-receiver 3, external-callee 1)
+- `sort_back_to_front_indices` (function, line 4202) calls 0 linked, 10 skipped (local-receiver 10)
+- `upload_optional_hdr_rgbm_lightmap_texture` (function, line 4215) calls 5 linked, 27 skipped (local-receiver 22, external-callee 5)
+- `upload_optional_rgba_texture` (function, line 4312) calls 2 linked, 18 skipped (local-receiver 11, external-callee 7)
+- `f32_to_f16_bits_encodes_material_values_accurately` (function, line 4400)
+- `sort_back_to_front_orders_farthest_centroid_first` (function, line 4410) calls 0 linked, 1 skipped (local-receiver 1)
+- `compute_light_view_proj_frames_scene_bounds_in_clip_space` (function, line 4421) calls 2 linked, 6 skipped (local-receiver 6)
