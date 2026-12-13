@@ -52,7 +52,7 @@ fn vs_main(in: VertexIn, inst: InstanceIn) -> VertexOut {
     out.world_pos = world_pos;
     out.normal = world_n;
     out.ao = max(in.normal_ao.w, 0.0);
-    out.clay_tint = in.clay_tint;
+    out.clay_tint = in.clay_tint * inst.inst_color_tint;
     out.det_negative = world_matrix_det_negative(world_mat);
     out.structural_flags = in.structural_flags;
     return out;

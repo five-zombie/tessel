@@ -3534,6 +3534,9 @@ fn smoke_mf5c_view_renderer_renders_poly_voxel_pixel_and_capsule_overlay() {
         yaw: 0.4,
         grounded: true,
         blocked_by_wall: false,
+        visual: tessel_render::WalkthroughHelperVisual::HumanClay,
+        walk_phase: std::f32::consts::FRAC_PI_2,
+        walk_blend: 1.0,
     }));
 
     viewport.sync_scene_with_draft(&device, &queue, &scene, None, None, false);
@@ -3575,6 +3578,42 @@ fn smoke_mf5c_view_renderer_renders_poly_voxel_pixel_and_capsule_overlay() {
             .any(|px| px.as_slice() != first_px),
         "View Renderer unified 3D render must contain visible scene content"
     );
+    assert!(
+        viewport.structural_clay_draw_count() > 0,
+        "HumanClay Spawn Character Helper must issue a structural_clay.wgsl draw in View Renderer"
+    );
+
+    // Also smoke-test WireframeCapsule debug toggle with wall-blocked status.
+    viewport.set_walkthrough_capsule(Some(tessel_render::WalkthroughCapsuleOverlay {
+        feet_position: [0.0, 0.0, 1.5],
+        height: 1.75,
+        radius: 0.30,
+        yaw: 0.4,
+        grounded: false,
+        blocked_by_wall: true,
+        visual: tessel_render::WalkthroughHelperVisual::WireframeCapsule,
+        walk_phase: 0.0,
+        walk_blend: 0.0,
+    }));
+    viewport.sync_scene_with_draft(&device, &queue, &scene, None, None, false);
+    let mut enc2 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("tessel-smoke-hc4-wireframe-capsule"),
+    });
+    viewport.render_with_options(
+        &queue,
+        &mut enc2,
+        &scene,
+        &cam,
+        &cam_2d,
+        1.0,
+        tessel_render::ViewportRenderOptions {
+            render_preview: true,
+            draft_mode: false,
+        },
+        scene.light_azimuth,
+        scene.light_elevation,
+    );
+    queue.submit(Some(enc2.finish()));
 
     let validation_err = pollster::block_on(device.pop_error_scope());
     assert!(

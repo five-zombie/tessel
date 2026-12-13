@@ -9,7 +9,12 @@ use tessel_core::{
 use wgpu::util::DeviceExt;
 
 use crate::arena::{ArenaSubDraw, GpuTransformPool, GroupArenaKey, GroupArenaPool};
+use crate::human_clay::{
+    build_unit_human_clay_mesh, human_clay_part_world_matrices, human_clay_status_tint,
+    HUMAN_CLAY_PART_COUNT,
+};
 use crate::mipmap::{compute_mip_level_count, generate_rgba_mip_chain, MipmapFilter};
+use crate::overlay_pass::WalkthroughCapsuleOverlay;
 use crate::shaders;
 use crate::vertex::{
     finite_or, srgb_rgb_to_linear, CameraUniform, ClayUniform, GpuModelMatrix, InstanceRaw,
@@ -250,6 +255,12 @@ pub struct MeshPass {
     shadow_sample_bg: wgpu::BindGroup,
     shadow_sample_refl_pass_bg: wgpu::BindGroup,
     transform_pool: GpuTransformPool,
+    human_clay_vb: wgpu::Buffer,
+    human_clay_ib: wgpu::Buffer,
+    human_clay_part_ranges: [std::ops::Range<u32>; HUMAN_CLAY_PART_COUNT],
+    human_clay_instance_buffer: wgpu::Buffer,
+    _human_clay_model_buffer: wgpu::Buffer,
+    human_clay_model_bg: wgpu::BindGroup,
     group_arenas: GroupArenaPool,
     textured_draws: Vec<TexturedMeshDraw>,
     geometry_generation: u64,
@@ -1275,6 +1286,40 @@ impl MeshPass {
                 cache: None,
             });
 
+        let human_clay_mesh = build_unit_human_clay_mesh();
+        let human_clay_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("tessel-human-clay-vb"),
+            contents: bytemuck::cast_slice(&human_clay_mesh.vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let human_clay_ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("tessel-human-clay-ib"),
+            contents: bytemuck::cast_slice(&human_clay_mesh.indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let human_clay_part_ranges = human_clay_mesh.part_ranges;
+        let default_clay_instances = [InstanceRaw::default(); HUMAN_CLAY_PART_COUNT];
+        let human_clay_instance_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("tessel-human-clay-instance-vb"),
+                contents: bytemuck::cast_slice(&default_clay_instances),
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            });
+        let human_clay_model_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("tessel-human-clay-model-ssbo"),
+                contents: bytemuck::bytes_of(&GpuModelMatrix::default()),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let human_clay_model_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tessel-human-clay-model-bg"),
+            layout: transform_pool.model_bgl(),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: human_clay_model_buffer.as_entire_binding(),
+            }],
+        });
+
         Self {
             pipeline,
             pipeline_double_sided,
@@ -1318,6 +1363,12 @@ impl MeshPass {
             shadow_sample_bg,
             shadow_sample_refl_pass_bg,
             transform_pool,
+            human_clay_vb,
+            human_clay_ib,
+            human_clay_part_ranges,
+            human_clay_instance_buffer,
+            _human_clay_model_buffer: human_clay_model_buffer,
+            human_clay_model_bg,
             group_arenas: GroupArenaPool::new(),
             textured_draws: Vec::new(),
             geometry_generation: 1,
@@ -1608,6 +1659,45 @@ impl MeshPass {
     pub fn update_clay_uniform(&self, queue: &wgpu::Queue, studio_cfg: &StudioRenderConfig) {
         let uniform = ClayUniform::from_studio_config(studio_cfg);
         queue.write_buffer(&self.clay_uniform_buffer, 0, bytemuck::bytes_of(&uniform));
+    }
+
+    /// Uploads the per-frame articulated world transforms & physical status tint for all
+    /// [`HUMAN_CLAY_PART_COUNT`] body segments of the `Spawn Character Helper` Human Clay proxy (`HC2`).
+    pub fn update_human_clay_instance(
+        &self,
+        queue: &wgpu::Queue,
+        capsule: &WalkthroughCapsuleOverlay,
+    ) {
+        let part_mats = human_clay_part_world_matrices(capsule);
+        let tint = human_clay_status_tint(capsule);
+        let instances: [InstanceRaw; HUMAN_CLAY_PART_COUNT] =
+            std::array::from_fn(|i| InstanceRaw::from_matrix(part_mats[i], 0, tint));
+        queue.write_buffer(
+            &self.human_clay_instance_buffer,
+            0,
+            bytemuck::cast_slice(&instances),
+        );
+    }
+
+    /// Draws the articulated 3D Human Clay proxy mannequin inside the main HDR/Structural Clay pass (`HC2`).
+    pub fn draw_human_clay<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
+        pass.set_pipeline(&self.clay_pipeline);
+        pass.set_bind_group(0, &self.clay_bg, &[]);
+        pass.set_bind_group(1, &self.human_clay_model_bg, &[]);
+        pass.set_vertex_buffer(0, self.human_clay_vb.slice(..));
+        pass.set_vertex_buffer(1, self.human_clay_instance_buffer.slice(..));
+        pass.set_index_buffer(self.human_clay_ib.slice(..), wgpu::IndexFormat::Uint32);
+        let mut drawn = 0u64;
+        for (i, range) in self.human_clay_part_ranges.iter().enumerate() {
+            if range.is_empty() {
+                continue;
+            }
+            let inst = i as u32;
+            pass.draw_indexed(range.clone(), 0, inst..(inst + 1));
+            drawn += 1;
+        }
+        self.structural_clay_draw_count
+            .set(self.structural_clay_draw_count.get().saturating_add(drawn));
     }
 
     /// Returns `true` when `textured_draws` already holds an up-to-date GPU draw for `(cache_id, cache_fingerprint)`.

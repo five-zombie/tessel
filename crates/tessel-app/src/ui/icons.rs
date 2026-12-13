@@ -74,7 +74,6 @@ pub enum ToolIcon {
     Stop,
     NewProject,
     Hand,
-    Pan,
     PanHorizontal,
     PanVertical,
     Walk,
@@ -84,6 +83,7 @@ pub enum ToolIcon {
     CameraGizmo,
     Keyboard,
     LoopCut,
+    Orbit,
 }
 
 impl ToolIcon {
@@ -117,7 +117,7 @@ impl ToolIcon {
             Self::Smooth => r::WAVE_SINE,
             Self::Decimate => r::SCISSORS,
             Self::ShadeSmooth => r::CIRCLE_HALF,
-            Self::ToVoxel => r::EXPORT,
+            Self::ToVoxel => r::GRID_FOUR,
             Self::ToMesh => r::ARROW_SQUARE_OUT,
             Self::BipedRig => r::PERSON_SIMPLE,
             Self::AxisX => "X",
@@ -157,8 +157,7 @@ impl ToolIcon {
             Self::Reset => r::ARROW_COUNTER_CLOCKWISE,
             Self::Stop => r::STOP,
             Self::NewProject => r::FILE_PLUS,
-            Self::Hand => r::HAND,
-            Self::Pan => r::ARROWS_OUT_CARDINAL,
+            Self::Hand => r::ARROWS_OUT_CARDINAL,
             Self::PanHorizontal => r::ARROWS_LEFT_RIGHT,
             Self::PanVertical => r::ARROWS_DOWN_UP,
             Self::Walk => r::PERSON_SIMPLE_WALK,
@@ -168,6 +167,7 @@ impl ToolIcon {
             Self::CameraGizmo => r::APERTURE,
             Self::Keyboard => r::KEYBOARD,
             Self::LoopCut => r::INTERSECT,
+            Self::Orbit => r::GLOBE,
         }
     }
 }
@@ -241,7 +241,6 @@ pub const ALL: [ToolIcon; 76] = [
     ToolIcon::Stop,
     ToolIcon::NewProject,
     ToolIcon::Hand,
-    ToolIcon::Pan,
     ToolIcon::PanHorizontal,
     ToolIcon::PanVertical,
     ToolIcon::Walk,
@@ -251,6 +250,7 @@ pub const ALL: [ToolIcon; 76] = [
     ToolIcon::CameraGizmo,
     ToolIcon::Keyboard,
     ToolIcon::LoopCut,
+    ToolIcon::Orbit,
 ];
 
 /// One clickable toolbar cell. To add a button, push one of these into a

@@ -221,7 +221,7 @@ pub fn show_toolbar(
                         let select_group = [IconItem {
                             icon: icons::ToolIcon::Select,
                             tip: "Select / Transform Object (no voxel edit)",
-                            active: *interaction_tool == ViewportInteractionTool::Select,
+                            active: !*free_view && *interaction_tool == ViewportInteractionTool::Select,
                             action: ToolbarAction::SelectObject,
                         }];
                         if let Some(action) =
@@ -537,7 +537,8 @@ pub fn show_toolbar(
                         let select_group = [IconItem {
                             icon: icons::ToolIcon::Select,
                             tip: "Select / Transform Object",
-                            active: *interaction_tool == ViewportInteractionTool::Select
+                            active: !*free_view
+                                && *interaction_tool == ViewportInteractionTool::Select
                                 && !edit_active
                                 && !scene.lowpoly_paint_mode
                                 && !scene.sculpt_mode,

@@ -4,6 +4,7 @@ pub mod camera;
 pub mod decal_pass;
 pub mod error;
 pub mod grid_pass;
+pub mod human_clay;
 pub mod image_encode;
 pub mod mesh_pass;
 pub(crate) mod mipmap;
@@ -19,15 +20,19 @@ pub mod vertex;
 pub mod viewport;
 
 pub use camera::{
-    closest_point_on_axis, intersect_ray_plane, pick_move_gizmo, CameraFramingReport, CameraPreset,
-    GizmoAxis, OrbitCamera, PanAxisLock, PanBounds, TransformGizmoMode, DEFAULT_PAN_BOUND_EXTENT,
-    GIZMO_PLANE_MAX, GIZMO_PLANE_MIN, MAX_CAMERA_DISTANCE, MIN_CAMERA_DISTANCE,
+    closest_point_on_axis, gizmo_world_axis_len, intersect_ray_plane, pick_move_gizmo,
+    CameraFramingReport, CameraPreset, GizmoAxis, OrbitCamera, PanAxisLock, PanBounds,
+    TransformGizmoMode, DEFAULT_PAN_BOUND_EXTENT, GIZMO_PLANE_MAX, GIZMO_PLANE_MIN,
+    MAX_CAMERA_DISTANCE, MIN_CAMERA_DISTANCE,
 };
 pub use error::RenderError;
+pub use human_clay::WalkthroughHelperVisual;
 pub use image_encode::{
     compose_rgba_grid_2x2, encode_rgba_image, resize_rgba_image, ImageOutputFormat,
 };
-pub use overlay_pass::{PlacementGhost, WalkthroughCapsuleOverlay, GIZMO_AXIS_LEN};
+pub use overlay_pass::{
+    gizmo_world_origin_for_node, PlacementGhost, WalkthroughCapsuleOverlay, GIZMO_AXIS_LEN,
+};
 pub use pixel_pass::PixelCamera2D;
 pub use vertex::{
     CameraUniform, ClayUniform, GpuModelMatrix, InstanceRaw, StructuralVertex, StudioVertex3D,

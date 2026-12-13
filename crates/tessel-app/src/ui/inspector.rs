@@ -181,8 +181,16 @@ impl DirectAiUiState {
     }
 }
 
-/// Per-project inline rename and tree collapse state for the Scene Outliner (owned by `StudioState`
-/// so it clears cleanly on project switch/load and requests keyboard focus automatically on open).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingOutlinerDelete {
+    title: String,
+    message: String,
+    node_ids: Vec<NodeId>,
+    clear_checked_groups: bool,
+}
+
+/// Per-project inline rename, tree collapse, and delete-confirmation state for the Scene Outliner
+/// (owned by `StudioState` so it clears cleanly on project switch/load).
 #[derive(Debug, Default)]
 pub struct OutlinerRenameState {
     pub active: Option<(NodeId, String)>,
@@ -190,6 +198,7 @@ pub struct OutlinerRenameState {
     pub collapsed_nodes: BTreeSet<NodeId>,
     pub checked_groups: BTreeSet<NodeId>,
     pub group_move_delta: [f32; 3],
+    pending_delete: Option<PendingOutlinerDelete>,
     row_cache: OutlinerRowCache,
 }
 
@@ -199,6 +208,7 @@ impl OutlinerRenameState {
         self.collapsed_nodes.clear();
         self.checked_groups.clear();
         self.group_move_delta = [0.0, 0.0, 0.0];
+        self.pending_delete = None;
         self.row_cache.clear();
     }
 
@@ -2042,8 +2052,9 @@ fn rename_node_if_changed(
 }
 
 const MAX_OUTLINER_DEPTH: usize = 16;
-const OUTLINER_INDENT_PX: f32 = 12.0;
-const MAX_OUTLINER_INDENT_PX: f32 = 72.0;
+const OUTLINER_SLOT_PX: f32 = 20.0;
+const MAX_OUTLINER_INDENT_PX: f32 = 120.0;
+const OUTLINER_SCROLL_RIGHT_PAD_PX: f32 = 14.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OutlinerRow {
@@ -2535,17 +2546,18 @@ fn show_checked_groups_bulk_bar(
                     ui,
                     "Delete",
                     "Delete checked groups and all their children",
-                ) {
-                    let cmds: Vec<Command> = subtree_ids
-                        .iter()
-                        .rev()
-                        .copied()
-                        .map(Command::DeleteNode)
-                        .collect();
-                    if !cmds.is_empty() {
-                        super::exec_history(ui.ctx(), history, scene, Command::Transaction(cmds));
-                        outliner_rename.checked_groups.clear();
-                    }
+                ) && !subtree_ids.is_empty()
+                {
+                    outliner_rename.pending_delete = Some(PendingOutlinerDelete {
+                        title: "Confirm Delete".to_string(),
+                        message: format!(
+                            "Are you sure you want to delete {} checked group(s) ({} total item(s))?",
+                            checked_ids.len(),
+                            subtree_ids.len()
+                        ),
+                        node_ids: subtree_ids.clone(),
+                        clear_checked_groups: true,
+                    });
                 }
                 if outliner_text_button(ui, "Clear", "Clear group checkboxes") {
                     outliner_rename.checked_groups.clear();
@@ -2619,13 +2631,20 @@ fn show_outliner_section(
             .is_some_and(|n| n.kind == tessel_core::NodeKind::Group)
     });
 
-    // Drop stale rename state immediately if the target node was deleted externally.
+    // Drop stale rename or delete-confirmation state if target nodes were deleted externally.
     if outliner_rename
         .active
         .as_ref()
         .is_some_and(|(rid, _)| !scene.nodes.contains_key(rid))
     {
         outliner_rename.clear_rename();
+    }
+    if outliner_rename
+        .pending_delete
+        .as_ref()
+        .is_some_and(|pd| !pd.node_ids.iter().any(|nid| scene.nodes.contains_key(nid)))
+    {
+        outliner_rename.pending_delete = None;
     }
 
     let header_width = ui.available_width().max(96.0);
@@ -2824,11 +2843,12 @@ fn show_outliner_section(
     let rows = outliner_rename
         .row_cache
         .get_or_build(scene, &outliner_rename.collapsed_nodes);
+    let has_any_expandable = rows.iter().any(|r| r.has_children);
     egui::ScrollArea::vertical()
         .id_salt("outliner_tree_scroll")
         .max_height(280.0)
         .auto_shrink([false, true])
-        .show_rows(ui, 24.0, rows.len(), |ui, row_range| {
+        .show_rows(ui, 28.0, rows.len(), |ui, row_range| {
             for row in &rows[row_range] {
                 let id = row.id;
                 let selected = scene.selected_node == Some(id);
@@ -2836,14 +2856,95 @@ fn show_outliner_section(
                     .active
                     .as_ref()
                     .is_some_and(|(rid, _)| *rid == id);
-                let row_width = ui.available_width().max(96.0);
+                // Reserve right clearance so the vertical scrollbar never overlaps action icons or Save.
+                let row_width = (ui.available_width() - OUTLINER_SCROLL_RIGHT_PAD_PX).max(96.0);
                 ui.push_id(id, |ui| {
+                    if is_renaming {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(row_width, 28.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                Frame::NONE
+                                    .fill(tokens::SURFACE)
+                                    .stroke(Stroke::new(1.0_f32, tokens::PRIMARY))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .inner_margin(Margin {
+                                        left: 6,
+                                        right: 4,
+                                        top: 3,
+                                        bottom: 3,
+                                    })
+                                    .show(ui, |ui| {
+                                        let inner_w = (row_width - 12.0).max(48.0);
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(inner_w, 18.0),
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                ui.spacing_mut().button_padding =
+                                                    egui::vec2(3.0, 1.0);
+                                                let mut commit_rename = false;
+                                                let save_btn = egui::Button::new(
+                                                    RichText::new(ToolIcon::Save.glyph())
+                                                        .size(11.5)
+                                                        .color(tokens::ON_PRIMARY),
+                                                )
+                                                .min_size(egui::vec2(18.0, 16.0))
+                                                .fill(tokens::PRIMARY_CONTAINER)
+                                                .corner_radius(CornerRadius::same(3));
+                                                if ui
+                                                    .add(save_btn)
+                                                    .on_hover_text(
+                                                        "Save node name (Enter) · Esc to cancel",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    commit_rename = true;
+                                                }
+                                                if let Some((_, ref mut draft)) =
+                                                    outliner_rename.active
+                                                {
+                                                    let edit_width = ui.available_width().max(24.0);
+                                                    let resp = ui.add(
+                                                        egui::TextEdit::singleline(draft)
+                                                            .frame(false)
+                                                            .desired_width(edit_width)
+                                                            .hint_text("Node name"),
+                                                    );
+                                                    if outliner_rename.request_focus {
+                                                        resp.request_focus();
+                                                        outliner_rename.request_focus = false;
+                                                    }
+                                                    let enter = ui.input(|i| {
+                                                        i.key_pressed(egui::Key::Enter)
+                                                    }) && (resp.has_focus()
+                                                        || resp.lost_focus());
+                                                    let escape = ui.input(|i| {
+                                                        i.key_pressed(egui::Key::Escape)
+                                                    });
+                                                    if escape {
+                                                        outliner_rename.clear_rename();
+                                                    } else if commit_rename || enter {
+                                                        let committed = draft.clone();
+                                                        rename_node_if_changed(
+                                                            scene, history, id, &committed,
+                                                        );
+                                                        outliner_rename.clear_rename();
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    });
+                            },
+                        );
+                        return;
+                    }
                     ui.allocate_ui_with_layout(
-                        egui::vec2(row_width, 24.0),
+                        egui::vec2(row_width, 28.0),
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
-                            // Allocate compact right-aligned action buttons first inside a fixed 24px row
+                            // Allocate compact right-aligned action buttons first inside a fixed 28px row
                             // so long node names never overlap icons and vertical padding stays tight.
                             let is_studio_group_anchor = is_studio_workspace
                                 && (tessel_core::is_node_studio_main_group_root(scene, id)
@@ -2852,80 +2953,26 @@ fn show_outliner_section(
                                         .is_some());
                             if outliner_icon_button(ui, ToolIcon::Close, "Delete node", false, true)
                             {
-                                if outliner_rename
-                                    .active
-                                    .as_ref()
-                                    .is_some_and(|(rid, _)| *rid == id)
-                                {
-                                    outliner_rename.clear_rename();
-                                }
-                                let del_cmd = if is_studio_group_anchor {
-                                    let subtree = collect_group_subtree_ids(scene, &[id]);
-                                    if subtree.len() > 1 {
-                                        Command::Transaction(
-                                            subtree
-                                                .into_iter()
-                                                .rev()
-                                                .map(Command::DeleteNode)
-                                                .collect(),
-                                        )
-                                    } else {
-                                        Command::DeleteNode(id)
-                                    }
+                                let subtree = if is_studio_group_anchor {
+                                    collect_group_subtree_ids(scene, &[id])
                                 } else {
-                                    Command::DeleteNode(id)
+                                    vec![id]
                                 };
-                                super::exec_history(ui.ctx(), history, scene, del_cmd);
-                            }
-                            ui.add_enabled_ui(!is_studio_group_anchor, |ui| {
-                                let dup_tip = if is_studio_group_anchor {
-                                    "Studio Main/Child Groups use + Main / + Child instead of Duplicate"
+                                let child_count = subtree.len().saturating_sub(1);
+                                let message = if child_count > 0 {
+                                    format!(
+                                        "Are you sure you want to delete '{}' and its {} child item(s)?",
+                                        row.name, child_count
+                                    )
                                 } else {
-                                    "Duplicate node (Ctrl+D)"
+                                    format!("Are you sure you want to delete '{}'?", row.name)
                                 };
-                                if outliner_text_button(ui, "Dup", dup_tip) {
-                                    let dup_name = next_outliner_node_name(
-                                        scene,
-                                        &format!("{} Copy", row.name),
-                                    );
-                                    super::exec_history(
-                                        ui.ctx(),
-                                        history,
-                                        scene,
-                                        Command::DuplicateNode {
-                                            node_id: id,
-                                            name: Some(dup_name),
-                                        },
-                                    );
-                                }
-                            });
-                            if outliner_icon_button(
-                                ui,
-                                ToolIcon::Pencil,
-                                "Rename node",
-                                is_renaming,
-                                false,
-                            ) {
-                                if is_renaming {
-                                    if let Some((prev_id, draft)) = outliner_rename.active.take() {
-                                        rename_node_if_changed(scene, history, prev_id, &draft);
-                                    }
-                                    outliner_rename.request_focus = false;
-                                } else {
-                                    // Commit any in-progress rename on another row before switching.
-                                    if let Some((prev_id, prev_draft)) =
-                                        outliner_rename.active.take()
-                                    {
-                                        rename_node_if_changed(
-                                            scene,
-                                            history,
-                                            prev_id,
-                                            &prev_draft,
-                                        );
-                                    }
-                                    outliner_rename.active = Some((id, row.name.clone()));
-                                    outliner_rename.request_focus = true;
-                                }
+                                outliner_rename.pending_delete = Some(PendingOutlinerDelete {
+                                    title: "Confirm Delete".to_string(),
+                                    message,
+                                    node_ids: subtree,
+                                    clear_checked_groups: false,
+                                });
                             }
                             let (vis_icon, vis_tip) = if row.visible {
                                 (ToolIcon::EyeOpen, "Hide node")
@@ -2951,38 +2998,82 @@ fn show_outliner_section(
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     ui.set_max_width(text_width);
-                                    let indent = (row.depth as f32 * OUTLINER_INDENT_PX)
-                                        .min(MAX_OUTLINER_INDENT_PX);
+                                    // Zero inter-slot spacing + compact label padding keeps every
+                                    // toggle, checkbox, and text column snapped to an exact 20px grid:
+                                    // MainGroup:  [-] [ ] Text
+                                    // ChildGroup:     [-] [ ] Text
+                                    // Object:             |   Text
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    ui.spacing_mut().button_padding = egui::vec2(4.0, 2.0);
+                                    let strip_rect = ui.max_rect();
+                                    let guide_steps = (row.depth)
+                                        .min((MAX_OUTLINER_INDENT_PX / OUTLINER_SLOT_PX) as usize);
+                                    let indent = guide_steps as f32 * OUTLINER_SLOT_PX;
                                     if indent > 0.0 {
-                                        ui.add_space(indent);
+                                        let _ = ui.allocate_exact_size(
+                                            egui::vec2(indent, 20.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        if has_any_expandable {
+                                            let guide_color =
+                                                tokens::OUTLINE_VARIANT.gamma_multiply(0.55);
+                                            for d in 0..guide_steps {
+                                                let gx = strip_rect.min.x
+                                                    + d as f32 * OUTLINER_SLOT_PX
+                                                    + OUTLINER_SLOT_PX * 0.5;
+                                                ui.painter().line_segment(
+                                                    [
+                                                        egui::pos2(gx, strip_rect.min.y - 1.0),
+                                                        egui::pos2(gx, strip_rect.max.y + 1.0),
+                                                    ],
+                                                    egui::Stroke::new(1.0_f32, guide_color),
+                                                );
+                                            }
+                                        }
                                     }
-                                    if row.has_children {
-                                        let (icon, tip) = if row.collapsed {
-                                            (ToolIcon::Add, "Expand children")
-                                        } else {
-                                            (ToolIcon::Remove, "Collapse children")
-                                        };
-                                        let toggle_btn = egui::Button::new(
-                                            RichText::new(icon.glyph())
-                                                .size(11.0)
-                                                .color(tokens::ON_SURFACE_VARIANT),
-                                        )
-                                        .min_size(egui::vec2(16.0, 18.0))
-                                        .fill(Color32::TRANSPARENT)
-                                        .corner_radius(CornerRadius::same(2));
-                                        if ui.add(toggle_btn).on_hover_text(tip).clicked() {
-                                            if row.collapsed {
-                                                outliner_rename.collapsed_nodes.remove(&id);
+                                    if has_any_expandable {
+                                        let (toggle_rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(OUTLINER_SLOT_PX, 20.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        if row.has_children {
+                                            let (icon, tip) = if row.collapsed {
+                                                (ToolIcon::Add, "Expand children")
                                             } else {
-                                                outliner_rename.collapsed_nodes.insert(id);
+                                                (ToolIcon::Remove, "Collapse children")
+                                            };
+                                            let toggle_btn = egui::Button::new(
+                                                RichText::new(icon.glyph())
+                                                    .size(11.0)
+                                                    .color(tokens::ON_SURFACE_VARIANT),
+                                            )
+                                            .frame(false)
+                                            .min_size(egui::vec2(OUTLINER_SLOT_PX, 18.0));
+                                            if ui
+                                                .put(toggle_rect, toggle_btn)
+                                                .on_hover_text(tip)
+                                                .clicked()
+                                            {
+                                                if row.collapsed {
+                                                    outliner_rename.collapsed_nodes.remove(&id);
+                                                } else {
+                                                    outliner_rename.collapsed_nodes.insert(id);
+                                                }
                                             }
                                         }
                                     }
                                     if row.kind == tessel_core::NodeKind::Group {
+                                        let (cb_rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(OUTLINER_SLOT_PX, 20.0),
+                                            egui::Sense::hover(),
+                                        );
                                         let mut is_checked =
                                             outliner_rename.checked_groups.contains(&id);
                                         if ui
-                                            .add(egui::Checkbox::without_text(&mut is_checked))
+                                            .put(
+                                                cb_rect,
+                                                egui::Checkbox::without_text(&mut is_checked),
+                                            )
                                             .on_hover_text(
                                                 "Check group for bulk Select / Move / Hide / Delete",
                                             )
@@ -2995,58 +3086,44 @@ fn show_outliner_section(
                                             }
                                         }
                                     }
-                                    if is_renaming {
-                                        if let Some((_, ref mut draft)) = outliner_rename.active {
-                                            let edit_width = ui.available_width().max(24.0);
-                                            let resp = ui.add(
-                                                egui::TextEdit::singleline(draft)
-                                                    .desired_width(edit_width)
-                                                    .hint_text("Node name"),
-                                            );
-                                            if outliner_rename.request_focus {
-                                                resp.request_focus();
-                                                outliner_rename.request_focus = false;
-                                            }
-                                            let enter = resp.lost_focus()
-                                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                            let escape =
-                                                ui.input(|i| i.key_pressed(egui::Key::Escape));
-                                            if escape {
-                                                outliner_rename.clear_rename();
-                                            } else if enter || resp.lost_focus() {
-                                                let committed = draft.clone();
-                                                rename_node_if_changed(
-                                                    scene, history, id, &committed,
-                                                );
-                                                outliner_rename.clear_rename();
-                                            }
-                                        }
+                                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                    let (label_text, tooltip_text) = outliner_row_label_and_tooltip(
+                                        scene,
+                                        row,
+                                        is_studio_workspace,
+                                    );
+                                    let text = if row.visible {
+                                        RichText::new(&label_text)
                                     } else {
-                                        ui.style_mut().wrap_mode =
-                                            Some(egui::TextWrapMode::Truncate);
-                                        let (label_text, tooltip_text) =
-                                            outliner_row_label_and_tooltip(
+                                        RichText::new(&label_text)
+                                            .color(tokens::ON_SURFACE_VARIANT)
+                                    };
+                                    let resp = ui
+                                        .selectable_label(selected, text)
+                                        .on_hover_text(format!(
+                                            "{tooltip_text}
+Double-click to rename"
+                                        ));
+                                    if resp.double_clicked() {
+                                        if let Some((prev_id, prev_draft)) =
+                                            outliner_rename.active.take()
+                                        {
+                                            rename_node_if_changed(
                                                 scene,
-                                                row,
-                                                is_studio_workspace,
-                                            );
-                                        let text = if row.visible {
-                                            RichText::new(&label_text)
-                                        } else {
-                                            RichText::new(&label_text)
-                                                .color(tokens::ON_SURFACE_VARIANT)
-                                        };
-                                        let resp = ui
-                                            .selectable_label(selected, text)
-                                            .on_hover_text(&tooltip_text);
-                                        if resp.clicked() && !selected {
-                                            super::exec_history(
-                                                ui.ctx(),
                                                 history,
-                                                scene,
-                                                Command::SelectNode(Some(id)),
+                                                prev_id,
+                                                &prev_draft,
                                             );
                                         }
+                                        outliner_rename.active = Some((id, row.name.clone()));
+                                        outliner_rename.request_focus = true;
+                                    } else if resp.clicked() && !selected {
+                                        super::exec_history(
+                                            ui.ctx(),
+                                            history,
+                                            scene,
+                                            Command::SelectNode(Some(id)),
+                                        );
                                     }
                                 },
                             );
@@ -3055,6 +3132,111 @@ fn show_outliner_section(
                 });
             }
         });
+
+    show_outliner_delete_confirm_modal(ui.ctx(), scene, history, outliner_rename);
+}
+
+fn show_outliner_delete_confirm_modal(
+    ctx: &egui::Context,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+    outliner_rename: &mut OutlinerRenameState,
+) {
+    let Some(pending) = outliner_rename.pending_delete.clone() else {
+        return;
+    };
+
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        outliner_rename.pending_delete = None;
+        return;
+    }
+
+    let mut confirm = false;
+    let mut cancel = false;
+    let mut open = true;
+
+    egui::Window::new(&pending.title)
+        .id(egui::Id::new("outliner_delete_confirm_modal"))
+        .open(&mut open)
+        .collapsible(false)
+        .auto_sized()
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            ui.set_width(320.0);
+            ui.label(
+                RichText::new(&pending.message)
+                    .size(12.0)
+                    .color(tokens::ON_SURFACE),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("This action can be undone with Ctrl+Z.")
+                    .size(10.5)
+                    .color(tokens::ON_SURFACE_VARIANT),
+            );
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(320.0, 26.0),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    let del_btn = egui::Button::new(
+                        RichText::new("Confirm Delete")
+                            .strong()
+                            .size(11.5)
+                            .color(tokens::SURFACE),
+                    )
+                    .fill(tokens::ERROR)
+                    .corner_radius(CornerRadius::same(4));
+                    if ui.add(del_btn).clicked() {
+                        confirm = true;
+                    }
+                    let cancel_btn = egui::Button::new(
+                        RichText::new("Cancel").size(11.5).color(tokens::ON_SURFACE),
+                    )
+                    .fill(tokens::SURFACE_HIGH)
+                    .corner_radius(CornerRadius::same(4));
+                    if ui.add(cancel_btn).clicked() {
+                        cancel = true;
+                    }
+                },
+            );
+        });
+
+    if confirm {
+        let live_ids: Vec<NodeId> = pending
+            .node_ids
+            .into_iter()
+            .filter(|nid| scene.nodes.contains_key(nid))
+            .collect();
+        if let Some((rid, _)) = &outliner_rename.active {
+            if live_ids.contains(rid) {
+                outliner_rename.clear_rename();
+            }
+        }
+        if !live_ids.is_empty() {
+            let cmd = if live_ids.len() == 1 {
+                Command::DeleteNode(live_ids[0])
+            } else {
+                Command::Transaction(
+                    live_ids
+                        .into_iter()
+                        .rev()
+                        .map(Command::DeleteNode)
+                        .collect(),
+                )
+            };
+            super::exec_history(ctx, history, scene, cmd);
+        }
+        if pending.clear_checked_groups {
+            outliner_rename.checked_groups.clear();
+        }
+        outliner_rename.pending_delete = None;
+    } else if cancel || !open {
+        outliner_rename.pending_delete = None;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8054,7 +8236,8 @@ mod tests {
                 &mut ui_vis,
             );
         });
-        assert!(find_label_center(&out.shapes, "Dup").is_some());
+        assert!(find_label_center(&out.shapes, "Scene Outliner").is_some());
+        assert!(find_label_center(&out.shapes, "Dup").is_none());
         ui_vis.active_inspector_tab = crate::settings::InspectorTab::Properties;
         let out_props = ctx.run(base_input, |c| {
             show_inspector(
@@ -8724,16 +8907,32 @@ mod tests {
         assert!(!scene.nodes[&main_id].visible);
         assert!(!scene.nodes[&child_id].visible);
 
-        // Trigger bulk Delete (removes whole subtree atomically, undoable).
-        let out3 = ctx.run(base_input, |c| {
+        // Trigger bulk Delete -> opens confirmation modal first (does NOT delete immediately).
+        let out3 = ctx.run(base_input.clone(), |c| {
             render_outliner(c, &mut scene, &mut history, &mut rename_state)
         });
         let del_pos = find_label_center(&out3.shapes, "Delete").expect("Delete button");
         click_at(&ctx, del_pos, |c| {
             render_outliner(c, &mut scene, &mut history, &mut rename_state)
         });
+        assert!(
+            !scene.nodes.is_empty(),
+            "Delete must wait for confirmation modal"
+        );
+        assert!(rename_state.pending_delete.is_some());
+
+        // Render modal & click Confirm Delete -> removes whole subtree atomically, undoable.
+        let out_modal = ctx.run(base_input, |c| {
+            render_outliner(c, &mut scene, &mut history, &mut rename_state)
+        });
+        let confirm_pos =
+            find_label_center(&out_modal.shapes, "Confirm Delete").expect("Confirm Delete button");
+        click_at(&ctx, confirm_pos, |c| {
+            render_outliner(c, &mut scene, &mut history, &mut rename_state)
+        });
         assert!(scene.nodes.is_empty());
         assert!(rename_state.checked_groups.is_empty());
+        assert!(rename_state.pending_delete.is_none());
 
         history.undo(&mut scene).unwrap();
         assert!(scene.nodes.contains_key(&main_id));
@@ -8750,6 +8949,7 @@ mod tests {
             .unwrap();
 
         let ctx = egui::Context::default();
+        crate::ui::theme::apply_tactile_precision_theme(&ctx);
         let mut fonts = egui::FontDefinitions::default();
         egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
         ctx.set_fonts(fonts);
@@ -8759,7 +8959,7 @@ mod tests {
         let base_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::pos2(0.0, 0.0),
-                egui::vec2(480.0, 640.0),
+                egui::vec2(1280.0, 640.0),
             )),
             ..Default::default()
         };
@@ -8836,6 +9036,185 @@ mod tests {
         assert!(find_label_center(&out3.shapes, "▾").is_none());
         assert!(find_label_center(&out3.shapes, "▸").is_none());
         assert!(find_label_center(&out3.shapes, ToolIcon::Remove.glyph()).is_some());
+        // Idle outliner row shows ONLY Eye and Delete (no Dup, no Pencil, no Save).
+        assert!(find_label_center(&out3.shapes, "Dup").is_none());
+        assert!(find_label_center(&out3.shapes, ToolIcon::Pencil.glyph()).is_none());
+        assert!(find_label_center(&out3.shapes, "Save").is_none());
+        assert!(find_label_center(&out3.shapes, ToolIcon::EyeOpen.glyph()).is_some());
+        assert!(find_label_center(&out3.shapes, ToolIcon::Close.glyph()).is_some());
+
+        // Strict 20px column grid alignment:
+        // MainGroup:  [-] [ ] Text (col 2)
+        // ChildGroup:     [-] [ ] Text (col 3 = MainGroup + 20px)
+        // Object:             Text (col 3 = aligned directly under ChildGroup text, zero dead checkbox gap)
+        let main_x = find_label_left_x(&out3.shapes, "[Main Group]").expect("main label");
+        let child1_x = find_label_left_x(&out3.shapes, "child [Child Group]").expect("child");
+        let child2_x = find_label_left_x(&out3.shapes, "child_2 [Child Group]").expect("child_2");
+        let mesh_x = find_label_left_x(&out3.shapes, "Mesh (LowPolyMesh)").expect("mesh label");
+        assert!(
+            (child1_x - child2_x).abs() < 0.5,
+            "Sibling ChildGroups must align identically (empty={child1_x}, non-empty={child2_x})"
+        );
+        assert!(
+            ((child1_x - main_x) - OUTLINER_SLOT_PX).abs() < 0.5,
+            "ChildGroup ({child1_x}) must indent by exactly {OUTLINER_SLOT_PX}px from MainGroup ({main_x})"
+        );
+        assert!(
+            (mesh_x - child2_x).abs() < 0.5,
+            "Object leaf ({mesh_x}) must align directly under its ChildGroup text ({child2_x})"
+        );
+
+        // Verify right scrollbar padding on normal rows: Delete icon stays >= 14px inside panel right edge (1280px).
+        let del_pos = find_label_center(&out3.shapes, ToolIcon::Close.glyph()).expect("Delete");
+        assert!(
+            del_pos.x <= 1280.0 - OUTLINER_SCROLL_RIGHT_PAD_PX,
+            "Delete icon ({}) must stay clear of right scrollbar padding",
+            del_pos.x
+        );
+
+        // Enter rename mode on the mesh row: full-width input + floating Save icon (no "Save" text),
+        // while Eye & Delete hide on that row.
+        let mesh_id = scene.nodes.values().find(|n| n.name == "Mesh").unwrap().id;
+        rename_state.active = Some((mesh_id, "RenamedMesh".into()));
+        rename_state.request_focus = true;
+        let out_edit = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1280.0, 640.0),
+                )),
+                ..Default::default()
+            },
+            |c| render_outliner(c, &mut scene, &mut history, &mut rename_state),
+        );
+        assert!(find_label_center(&out_edit.shapes, "Save").is_none());
+        let save_pos =
+            find_label_center(&out_edit.shapes, ToolIcon::Save.glyph()).expect("Save icon button");
+        let edit_text_x =
+            find_label_left_x(&out_edit.shapes, "RenamedMesh").expect("full-width rename input");
+        // Full-width input starts near panel left edge (well left of indented mesh text).
+        assert!(
+            edit_text_x < main_x,
+            "Full-width rename input ({edit_text_x}) should span from left edge, left of MainGroup text ({main_x})"
+        );
+        assert!(
+            save_pos.x <= 1280.0 - OUTLINER_SCROLL_RIGHT_PAD_PX,
+            "Floating Save icon ({}) must leave clearance from right edge/scrollbar",
+            save_pos.x
+        );
+        let row_y = save_pos.y;
+        // On the renaming row (same y), Eye and Delete must be hidden.
+        let eye_on_edit_row =
+            find_label_on_same_row(&out_edit.shapes, ToolIcon::EyeOpen.glyph(), row_y);
+        let del_on_edit_row =
+            find_label_on_same_row(&out_edit.shapes, ToolIcon::Close.glyph(), row_y);
+        assert!(
+            eye_on_edit_row.is_none(),
+            "Eye must be hidden while renaming"
+        );
+        assert!(
+            del_on_edit_row.is_none(),
+            "Delete must be hidden while renaming"
+        );
+
+        // Clicking floating Save icon commits the rename and exits rename mode.
+        click_at(&ctx, save_pos, |c| {
+            render_outliner(c, &mut scene, &mut history, &mut rename_state)
+        });
+        assert_eq!(scene.nodes[&mesh_id].name, "RenamedMesh");
+        assert!(rename_state.active.is_none());
+
+        // Clicking single-row Delete '×' opens confirmation modal; Cancel preserves node, Confirm deletes it.
+        let base_in = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 640.0),
+            )),
+            ..Default::default()
+        };
+        let out_idle = ctx.run(base_in.clone(), |c| {
+            render_outliner(c, &mut scene, &mut history, &mut rename_state)
+        });
+        let renamed_y = find_label_center(&out_idle.shapes, "RenamedMesh (LowPolyMesh)")
+            .expect("RenamedMesh row")
+            .y;
+        let mesh_del_pos =
+            find_label_on_same_row(&out_idle.shapes, ToolIcon::Close.glyph(), renamed_y)
+                .expect("Delete icon on mesh row");
+        click_at(&ctx, mesh_del_pos, |c| {
+            render_outliner(c, &mut scene, &mut history, &mut rename_state)
+        });
+        assert!(
+            scene.nodes.contains_key(&mesh_id),
+            "Clicking × must NOT delete node immediately without confirmation"
+        );
+        assert!(rename_state.pending_delete.is_some());
+
+        // Cancel keeps the node intact.
+        let out_confirm1 = ctx.run(base_in.clone(), |c| {
+            render_outliner(c, &mut scene, &mut history, &mut rename_state)
+        });
+        let msg_pos = find_label_center(
+            &out_confirm1.shapes,
+            "Are you sure you want to delete 'RenamedMesh'?",
+        )
+        .expect("Confirm modal message");
+        let cancel_pos = find_label_center(&out_confirm1.shapes, "Cancel").expect("Cancel button");
+        assert!(
+            cancel_pos.y > msg_pos.y && (cancel_pos.y - msg_pos.y) < 90.0,
+            "Confirm Delete modal must stay vertically compact (msg_y={}, cancel_y={})",
+            msg_pos.y,
+            cancel_pos.y
+        );
+        click_at(&ctx, cancel_pos, |c| {
+            render_outliner(c, &mut scene, &mut history, &mut rename_state)
+        });
+        assert!(scene.nodes.contains_key(&mesh_id));
+        assert!(rename_state.pending_delete.is_none());
+
+        // Click × again and Confirm Delete -> deletes the node cleanly.
+        click_at(&ctx, mesh_del_pos, |c| {
+            render_outliner(c, &mut scene, &mut history, &mut rename_state)
+        });
+        let out_confirm2 = ctx.run(base_in, |c| {
+            render_outliner(c, &mut scene, &mut history, &mut rename_state)
+        });
+        let confirm_pos = find_label_center(&out_confirm2.shapes, "Confirm Delete")
+            .expect("Confirm Delete button");
+        click_at(&ctx, confirm_pos, |c| {
+            render_outliner(c, &mut scene, &mut history, &mut rename_state)
+        });
+        assert!(!scene.nodes.contains_key(&mesh_id));
+        assert!(rename_state.pending_delete.is_none());
+    }
+
+    fn find_label_left_x(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<f32> {
+        for clipped in shapes {
+            if let egui::epaint::Shape::Text(text) = &clipped.shape {
+                if text.galley.text().contains(needle) {
+                    return Some(text.pos.x);
+                }
+            }
+        }
+        None
+    }
+
+    fn find_label_on_same_row(
+        shapes: &[egui::epaint::ClippedShape],
+        needle: &str,
+        target_y: f32,
+    ) -> Option<egui::Pos2> {
+        for clipped in shapes {
+            if let egui::epaint::Shape::Text(text) = &clipped.shape {
+                if text.galley.text().contains(needle) {
+                    let center = text.visual_bounding_rect().center();
+                    if (center.y - target_y).abs() < 10.0 {
+                        return Some(center);
+                    }
+                }
+            }
+        }
+        None
     }
 
     #[test]

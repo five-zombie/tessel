@@ -3,7 +3,7 @@ use glam::Vec3;
 use tessel_core::{
     ViewRendererHelper, ViewRendererState, WalkthroughCharacterConfig, WalkthroughCharacterState,
 };
-use tessel_render::{OrbitCamera, MIN_CAMERA_DISTANCE};
+use tessel_render::{OrbitCamera, WalkthroughHelperVisual, MIN_CAMERA_DISTANCE};
 
 use super::theme::tokens;
 
@@ -117,6 +117,7 @@ pub enum ViewRendererBarAction {
     SetHelper(ViewRendererHelper),
     RespawnCharacter,
     SetCameraView(WalkthroughCameraView),
+    SetHelperVisual(WalkthroughHelperVisual),
     SetCharacterPreset(WalkthroughCharacterPreset),
     UpdateCharacterConfig(WalkthroughCharacterConfig),
     ExitViewRenderer,
@@ -129,6 +130,7 @@ pub fn show_view_renderer_bar(
     view_state: ViewRendererState,
     character: Option<&WalkthroughCharacterState>,
     camera_view: WalkthroughCameraView,
+    helper_visual: WalkthroughHelperVisual,
     char_preset: WalkthroughCharacterPreset,
     char_config: WalkthroughCharacterConfig,
 ) -> ViewRendererBarAction {
@@ -228,6 +230,33 @@ pub fn show_view_renderer_bar(
                         .clicked()
                     {
                         action = ViewRendererBarAction::SetCameraView(camera_view.toggled());
+                    }
+
+                    let is_clay = helper_visual == WalkthroughHelperVisual::HumanClay;
+                    let vis_btn = egui::Button::new(
+                        RichText::new(helper_visual.label())
+                            .strong()
+                            .size(10.5)
+                            .color(if is_clay {
+                                tokens::ON_PRIMARY
+                            } else {
+                                tokens::ON_SURFACE
+                            }),
+                    )
+                    .fill(if is_clay {
+                        tokens::PRIMARY_CONTAINER
+                    } else {
+                        tokens::SURFACE_LOW
+                    })
+                    .corner_radius(CornerRadius::same(4));
+                    if ui
+                        .add(vis_btn)
+                        .on_hover_text(
+                            "Toggle Solid 3D Human Clay proxy vs Wireframe Collision Capsule",
+                        )
+                        .clicked()
+                    {
+                        action = ViewRendererBarAction::SetHelperVisual(helper_visual.toggled());
                     }
 
                     let mut selected_preset = char_preset;
@@ -376,19 +405,25 @@ mod tests {
         };
         let cfg = WalkthroughCharacterConfig::default();
         let ch = WalkthroughCharacterState::new(Vec3::new(1.0, 0.0, -2.0), 0.0, cfg);
-        let mut act = ViewRendererBarAction::None;
-        let out = ctx.run(raw, |ctx| {
-            act = show_view_renderer_bar(
-                ctx,
-                state,
-                Some(&ch),
-                WalkthroughCameraView::FirstPersonEye,
-                WalkthroughCharacterPreset::HumanStandard,
-                cfg,
-            );
-        });
-        assert_eq!(act, ViewRendererBarAction::None);
-        assert!(!out.shapes.is_empty());
+        for visual in [
+            WalkthroughHelperVisual::HumanClay,
+            WalkthroughHelperVisual::WireframeCapsule,
+        ] {
+            let mut act = ViewRendererBarAction::None;
+            let out = ctx.run(raw.clone(), |ctx| {
+                act = show_view_renderer_bar(
+                    ctx,
+                    state,
+                    Some(&ch),
+                    WalkthroughCameraView::FirstPersonEye,
+                    visual,
+                    WalkthroughCharacterPreset::HumanStandard,
+                    cfg,
+                );
+            });
+            assert_eq!(act, ViewRendererBarAction::None);
+            assert!(!out.shapes.is_empty());
+        }
     }
 
     #[test]

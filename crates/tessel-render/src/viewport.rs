@@ -20,6 +20,7 @@ use crate::camera::{GizmoAxis, OrbitCamera, TransformGizmoMode};
 use crate::decal_pass::DecalPass;
 use crate::error::RenderError;
 use crate::grid_pass::GridPass;
+use crate::human_clay::WalkthroughHelperVisual;
 use crate::mesh_pass::{MeshPass, ReflectionFrameParams};
 use crate::overlay_pass::{OverlayPass, PlacementGhost, WalkthroughCapsuleOverlay};
 use crate::pixel_pass::{PixelCamera2D, PixelPass};
@@ -763,6 +764,8 @@ pub struct ViewportRenderer {
     last_show_gizmo: bool,
     gizmo_origin_override: Option<[f32; 3]>,
     last_gizmo_origin_override: Option<[f32; 3]>,
+    overlay_camera: OrbitCamera,
+    last_overlay_camera_hash: u64,
     placement_ghost: Option<PlacementGhost>,
     last_placement_ghost: Option<PlacementGhost>,
     walkthrough_capsule: Option<WalkthroughCapsuleOverlay>,
@@ -893,6 +896,8 @@ impl ViewportRenderer {
             last_show_gizmo: true,
             gizmo_origin_override: None,
             last_gizmo_origin_override: None,
+            overlay_camera: OrbitCamera::new(),
+            last_overlay_camera_hash: 0,
             placement_ghost: None,
             last_placement_ghost: None,
             walkthrough_capsule: None,
@@ -1219,9 +1224,14 @@ impl ViewportRenderer {
         self.show_gizmo = show;
     }
 
-    /// Overrides the 3D Move gizmo world origin (e.g. when the Showcase Camera or its Target is selected).
+    /// Overrides the 3D Move gizmo world origin (e.g. when the Showcase Camera, Sun, or Light Target is selected).
     pub fn set_gizmo_origin_override(&mut self, origin: Option<[f32; 3]>) {
         self.gizmo_origin_override = origin;
+    }
+
+    /// Updates the 3D camera used to compute screen-space constant gizmo scaling (`G2`).
+    pub fn set_overlay_camera(&mut self, camera: OrbitCamera) {
+        self.overlay_camera = camera;
     }
 
     /// Sets or clears the 3D wireframe ghost box shown during interactive object placement.
@@ -1332,6 +1342,9 @@ impl ViewportRenderer {
             let light_changed = self.last_light_angles != light_angles;
             let edit_overlay_hash = hash_edit_overlay_state(scene);
             let edit_overlay_changed = self.last_edit_overlay_hash != edit_overlay_hash;
+            let overlay_camera_hash = hash_camera_3d(&self.overlay_camera);
+            let overlay_camera_changed =
+                self.show_gizmo && self.last_overlay_camera_hash != overlay_camera_hash;
             if scene_changed
                 || hover_changed
                 || gizmo_changed
@@ -1339,11 +1352,13 @@ impl ViewportRenderer {
                 || capsule_changed
                 || light_changed
                 || edit_overlay_changed
+                || overlay_camera_changed
             {
                 self.overlay_pass.update_lines(
                     device,
                     queue,
                     scene,
+                    &self.overlay_camera,
                     hover_voxel,
                     active_gizmo_axis,
                     self.gizmo_mode,
@@ -1361,6 +1376,7 @@ impl ViewportRenderer {
                 self.last_walkthrough_capsule = self.walkthrough_capsule;
                 self.last_light_angles = light_angles;
                 self.last_edit_overlay_hash = edit_overlay_hash;
+                self.last_overlay_camera_hash = overlay_camera_hash;
                 self.overlay_generation = self.overlay_generation.saturating_add(1);
             }
         }
@@ -4016,10 +4032,18 @@ impl ViewportRenderer {
                 }
             };
 
+            let active_human_clay = self.walkthrough_capsule.filter(|c| {
+                scene.view_renderer.active && c.visual == WalkthroughHelperVisual::HumanClay
+            });
+
             if structural_clay_only {
                 self.mesh_pass
                     .update_clay_uniform(queue, &scene.studio_render_config);
             } else {
+                if active_human_clay.is_some() {
+                    self.mesh_pass
+                        .update_clay_uniform(queue, &tessel_core::StudioRenderConfig::default());
+                }
                 let light_dir = glam::Vec3::new(
                     uniform.light_dir[0],
                     uniform.light_dir[1],
@@ -4143,6 +4167,10 @@ impl ViewportRenderer {
                 );
             }
 
+            if let Some(capsule) = active_human_clay {
+                self.mesh_pass.update_human_clay_instance(queue, &capsule);
+            }
+
             // Pass 2: Main 3D HDR Opaque Pass (or Structural Clay Pass when `structural_clay_only == true`)
             let (hdr_target, resolve_target) =
                 if let Some(msaa_view) = self.msaa_hdr_color_view.as_ref() {
@@ -4194,6 +4222,9 @@ impl ViewportRenderer {
                         scene.shading_mode,
                         culling.as_ref(),
                     );
+                }
+                if active_human_clay.is_some() {
+                    self.mesh_pass.draw_human_clay(&mut pass);
                 }
             }
 

@@ -8,9 +8,10 @@ use tessel_core::{
 };
 use tessel_render::overlay_pass::GIZMO_AXIS_LEN;
 use tessel_render::{
-    closest_point_on_axis, intersect_ray_plane, pick_move_gizmo, CameraPreset, GizmoAxis,
-    OrbitCamera, PanAxisLock, PanBounds, PixelCamera2D, PlacementGhost, TransformGizmoMode,
-    GIZMO_PLANE_MAX, GIZMO_PLANE_MIN, MAX_CAMERA_DISTANCE, MIN_CAMERA_DISTANCE,
+    closest_point_on_axis, gizmo_world_axis_len, gizmo_world_origin_for_node, intersect_ray_plane,
+    pick_move_gizmo, CameraPreset, GizmoAxis, OrbitCamera, PanAxisLock, PanBounds, PixelCamera2D,
+    PlacementGhost, TransformGizmoMode, GIZMO_PLANE_MAX, GIZMO_PLANE_MIN, MAX_CAMERA_DISTANCE,
+    MIN_CAMERA_DISTANCE,
 };
 
 use super::icons::{self, ToolIcon};
@@ -208,6 +209,130 @@ pub enum ShowcaseCameraHandle {
     Target,
 }
 
+/// Selected Move gizmo anchor when the viewport Sun / Key Light gadget is selected (`G5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SunGizmoHandle {
+    /// Gizmo anchored at the Sun's world position — updates `(azimuth, elevation)` from `Origin - Target`.
+    Origin,
+    /// Gizmo anchored at the Sun's aim target — updates `(azimuth, elevation)` from `Origin - Target`.
+    Target,
+}
+
+/// Active selection state for 3D light Origin/Target Move Gizmos (`G5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LightGizmoSelection {
+    /// Selected Sun / Key Light 3D Move Gizmo handle (`Origin` or `Target`).
+    pub sun_handle: Option<SunGizmoHandle>,
+    /// When `Some(light_id)`, the 3D Move Gizmo is anchored at the aim target of a selected Spot/Rim `SceneLight`.
+    pub spot_rim_target: Option<NodeId>,
+}
+
+/// Returns `true` for directional `SceneLight` kinds (`Spot`, `Rim`) that support a 3D Target handle (`G5`).
+pub const fn scene_light_supports_target(kind: tessel_core::SceneLightKind) -> bool {
+    matches!(
+        kind,
+        tessel_core::SceneLightKind::Spot | tessel_core::SceneLightKind::Rim
+    )
+}
+
+/// Computes `(azimuth, elevation)` radians for the directional Sun from world `origin - target` (`G5`).
+pub fn sun_angles_from_origin_target(origin: glam::Vec3, target: glam::Vec3) -> Option<(f32, f32)> {
+    if !origin.is_finite() || !target.is_finite() {
+        return None;
+    }
+    let v = origin - target;
+    let len = v.length();
+    if !len.is_finite() || len <= 1e-4 {
+        return None;
+    }
+    let dir = v / len;
+    let az = dir.x.atan2(dir.z).rem_euclid(std::f32::consts::TAU);
+    let el = dir
+        .y
+        .clamp(-1.0, 1.0)
+        .asin()
+        .clamp(MIN_SUN_ELEVATION, MAX_SUN_ELEVATION);
+    (az.is_finite() && el.is_finite()).then_some((az, el))
+}
+
+/// Returns the world-space anchor position for the selected [`SunGizmoHandle`] (`G5`).
+pub fn sun_handle_world_pos(
+    camera_3d: &OrbitCamera,
+    display_light: (f32, f32),
+    scene_bounds: Option<(glam::Vec3, glam::Vec3)>,
+    handle: SunGizmoHandle,
+) -> glam::Vec3 {
+    match handle {
+        SunGizmoHandle::Origin => light_world_position(
+            camera_3d.target,
+            display_light.0,
+            display_light.1,
+            sun_gizmo_radius(camera_3d, scene_bounds),
+        ),
+        SunGizmoHandle::Target => camera_3d.target,
+    }
+}
+
+/// Applies a 3D Move Gizmo `world_delta` to the Sun's `Origin` or `Target` handle and returns
+/// the updated `(azimuth, elevation)` radians (`G5`).
+pub fn apply_sun_gizmo_world_delta(
+    start_origin: glam::Vec3,
+    start_target: glam::Vec3,
+    handle: SunGizmoHandle,
+    world_delta: glam::Vec3,
+) -> Option<(f32, f32)> {
+    if !world_delta.is_finite() {
+        return None;
+    }
+    let clamped = world_delta.clamp_length_max(500.0);
+    match handle {
+        SunGizmoHandle::Origin => {
+            sun_angles_from_origin_target(start_origin + clamped, start_target)
+        }
+        SunGizmoHandle::Target => {
+            sun_angles_from_origin_target(start_origin, start_target + clamped)
+        }
+    }
+}
+
+/// Computes the world-space aim target handle position for a Spot or Rim `SceneLight` node (`G5`).
+pub fn scene_light_target_world_pos(scene: &SceneState, node_id: NodeId) -> Option<glam::Vec3> {
+    let light = scene.scene_lights.get(&node_id)?;
+    if !scene_light_supports_target(light.kind)
+        || !tessel_core::is_light_node_effectively_visible(scene, node_id)
+    {
+        return None;
+    }
+    let world_mat = tessel_core::light_node_world_matrix(scene, node_id);
+    let origin = world_mat.transform_point3(glam::Vec3::ZERO);
+    let dir = tessel_core::light_direction_from_world_matrix(world_mat);
+    let dist = (light.range * 0.45).clamp(1.2, 12.0);
+    let target = origin + dir * dist;
+    target.is_finite().then_some(target)
+}
+
+/// Computes the updated local [`Transform`] for a Spot/Rim `SceneLight` node aimed from
+/// `light_world_origin` toward `next_target_world` (`G5`).
+pub fn compute_light_target_transform(
+    start_transform: Transform,
+    parent_world_rot: glam::Quat,
+    light_world_origin: glam::Vec3,
+    next_target_world: glam::Vec3,
+) -> Option<Transform> {
+    if !light_world_origin.is_finite() || !next_target_world.is_finite() {
+        return None;
+    }
+    let aim = next_target_world - light_world_origin;
+    let world_rot = tessel_core::quat_from_light_direction(aim).ok()?;
+    let local_rot = (parent_world_rot.inverse() * world_rot).normalize();
+    if !local_rot.is_finite() {
+        return None;
+    }
+    let mut out = start_transform;
+    out.rotation = local_rot;
+    Some(out)
+}
+
 /// Returns the world-space anchor position for the selected [`ShowcaseCameraHandle`].
 pub fn showcase_camera_handle_world_pos(
     showcase_camera: &OrbitCamera,
@@ -377,6 +502,27 @@ pub enum SceneGadgetDrag {
         start_azimuth: f32,
         start_elevation: f32,
     },
+    SunGizmo {
+        handle: SunGizmoHandle,
+        axis: GizmoAxis,
+        start_azimuth: f32,
+        start_elevation: f32,
+        start_origin: glam::Vec3,
+        start_target: glam::Vec3,
+        start_world_pos: glam::Vec3,
+        start_axis_t: f32,
+        start_plane_hit: glam::Vec3,
+    },
+    LightTargetGizmo {
+        node_id: NodeId,
+        axis: GizmoAxis,
+        start_transform: Transform,
+        parent_world_rot: glam::Quat,
+        light_world_origin: glam::Vec3,
+        start_target_world: glam::Vec3,
+        start_axis_t: f32,
+        start_plane_hit: glam::Vec3,
+    },
     Camera {
         start_camera: OrbitCamera,
     },
@@ -400,7 +546,9 @@ pub enum SceneGadgetDrag {
 impl SceneGadgetDrag {
     pub fn active_camera_gizmo_axis(self) -> Option<GizmoAxis> {
         match self {
-            Self::CameraGizmo { axis, .. } => Some(axis),
+            Self::CameraGizmo { axis, .. }
+            | Self::SunGizmo { axis, .. }
+            | Self::LightTargetGizmo { axis, .. } => Some(axis),
             Self::Sun { .. } | Self::Camera { .. } | Self::DecalHandle { .. } => None,
         }
     }
@@ -704,25 +852,16 @@ pub fn activate_transform_gizmo(
     scene.weight_paint_mode = false;
 }
 
-/// Resolves the authoritative 3D Transform Gizmo world anchor:
+/// Resolves the authoritative 3D Transform Gizmo world anchor (`G4`):
 /// - In Low-Poly Edit Mode (`UX3`): centroid of selected sub-elements (`None` if 0 selected).
-/// - In Object Mode: world origin of the visible `selected_node`.
+/// - For a `Group` node with visible children: center of the aggregated child world bounds.
+/// - Otherwise: world origin of the visible `selected_node`.
 pub fn active_gizmo_world_origin(scene: &SceneState) -> Option<glam::Vec3> {
     let node_id = scene.selected_node?;
-    if !node_is_effectively_visible(scene, node_id) {
-        return None;
-    }
-    if scene.is_mesh_edit_active() {
-        scene.active_edit_gizmo_origin()
-    } else {
-        let pos = scene
-            .node_world_matrix(node_id)
-            .transform_point3(glam::Vec3::ZERO);
-        pos.is_finite().then_some(pos)
-    }
+    gizmo_world_origin_for_node(scene, node_id)
 }
 
-/// Cancels an in-progress scene gadget drag (Sun light or Showcase Camera) and restores its pre-drag state.
+/// Cancels an in-progress scene gadget drag (Sun light, Spot/Rim target, or Showcase Camera) and restores its pre-drag state.
 pub fn cancel_scene_gadget_drag(
     scene: &mut SceneState,
     showcase_camera: &mut OrbitCamera,
@@ -732,8 +871,20 @@ pub fn cancel_scene_gadget_drag(
         Some(SceneGadgetDrag::Sun {
             start_azimuth,
             start_elevation,
+        })
+        | Some(SceneGadgetDrag::SunGizmo {
+            start_azimuth,
+            start_elevation,
+            ..
         }) => {
             scene.preview_lighting(start_azimuth, start_elevation);
+        }
+        Some(SceneGadgetDrag::LightTargetGizmo {
+            node_id,
+            start_transform,
+            ..
+        }) => {
+            scene.preview_node_transform(node_id, start_transform);
         }
         Some(SceneGadgetDrag::Camera { start_camera })
         | Some(SceneGadgetDrag::CameraGizmo { start_camera, .. }) => {
@@ -777,6 +928,7 @@ pub fn show_viewport(
     show_viewport_gizmo: &mut bool,
     scene_gadget_drag: &mut Option<SceneGadgetDrag>,
     selected_showcase_camera: &mut Option<ShowcaseCameraHandle>,
+    light_gizmo_selection: &mut LightGizmoSelection,
     gadget_visibility: &mut ViewportGadgetVisibility,
     interaction_tool: &mut ViewportInteractionTool,
     free_view: &mut bool,
@@ -886,6 +1038,19 @@ pub fn show_viewport(
             if !eff_gadget_vis.camera {
                 *selected_showcase_camera = None;
             }
+            if !eff_gadget_vis.sun {
+                light_gizmo_selection.sun_handle = None;
+            }
+            if *render_preview
+                || selected_showcase_camera.is_some()
+                || light_gizmo_selection.sun_handle.is_some()
+                || light_gizmo_selection.spot_rim_target.is_some_and(|lid| {
+                    scene.selected_node != Some(lid)
+                        || scene_light_target_world_pos(scene, lid).is_none()
+                })
+            {
+                light_gizmo_selection.spot_rim_target = None;
+            }
             let scene_bounds = cached_scene_world_bounds(ui.ctx(), scene, gizmo_drag.is_some());
             let cam_gizmo_consumed = if !eff_gadget_vis.camera || selected_showcase_camera.is_none()
             {
@@ -907,9 +1072,64 @@ pub fn show_viewport(
             } else {
                 false
             };
-            let decal_gizmo_consumed = if cam_gizmo_consumed
+            let sun_gizmo_consumed = if cam_gizmo_consumed
+                || !eff_gadget_vis.sun
+                || light_gizmo_selection.sun_handle.is_none()
+            {
+                if matches!(scene_gadget_drag, Some(SceneGadgetDrag::SunGizmo { .. })) {
+                    cancel_scene_gadget_drag(scene, showcase_camera, scene_gadget_drag);
+                }
+                false
+            } else if let Some(handle) = light_gizmo_selection.sun_handle {
+                handle_sun_gizmo_input(
+                    ui,
+                    rect,
+                    &response,
+                    scene,
+                    history,
+                    camera_3d,
+                    display_light,
+                    scene_bounds,
+                    handle,
+                    scene_gadget_drag,
+                    &mut active_gizmo_axis,
+                )
+            } else {
+                false
+            };
+            let light_target_consumed = if cam_gizmo_consumed
+                || sun_gizmo_consumed
                 || *render_preview
                 || selected_showcase_camera.is_some()
+                || light_gizmo_selection.sun_handle.is_some()
+            {
+                if matches!(
+                    scene_gadget_drag,
+                    Some(SceneGadgetDrag::LightTargetGizmo { .. })
+                ) {
+                    cancel_scene_gadget_drag(scene, showcase_camera, scene_gadget_drag);
+                }
+                false
+            } else {
+                handle_scene_light_target_gizmo_input(
+                    ui,
+                    rect,
+                    &response,
+                    scene,
+                    history,
+                    camera_3d,
+                    light_gizmo_selection,
+                    scene_gadget_drag,
+                    &mut active_gizmo_axis,
+                )
+            };
+            let decal_gizmo_consumed = if cam_gizmo_consumed
+                || sun_gizmo_consumed
+                || light_target_consumed
+                || *render_preview
+                || selected_showcase_camera.is_some()
+                || light_gizmo_selection.sun_handle.is_some()
+                || light_gizmo_selection.spot_rim_target.is_some()
             {
                 if matches!(scene_gadget_drag, Some(SceneGadgetDrag::DecalHandle { .. })) {
                     cancel_scene_gadget_drag(scene, showcase_camera, scene_gadget_drag);
@@ -926,7 +1146,11 @@ pub fn show_viewport(
                     scene_gadget_drag,
                 )
             };
-            let gadget_consumed = if cam_gizmo_consumed || decal_gizmo_consumed {
+            let gadget_consumed = if cam_gizmo_consumed
+                || sun_gizmo_consumed
+                || light_target_consumed
+                || decal_gizmo_consumed
+            {
                 true
             } else if !is_scene_gadget_interaction_enabled(
                 *free_view,
@@ -950,13 +1174,17 @@ pub fn show_viewport(
                     scene_bounds,
                     scene_gadget_drag,
                     selected_showcase_camera,
+                    light_gizmo_selection,
                     eff_gadget_vis,
                 )
             };
+            let custom_gadget_selected = selected_showcase_camera.is_some()
+                || light_gizmo_selection.sun_handle.is_some()
+                || light_gizmo_selection.spot_rim_target.is_some();
             let prop_ring_consumed = if !gadget_consumed
                 && !*free_view
                 && !*render_preview
-                && selected_showcase_camera.is_none()
+                && !custom_gadget_selected
                 && scene.is_mesh_edit_active()
                 && scene.proportional_edit_enabled
                 && !matches!(*interaction_tool, ViewportInteractionTool::PolyTool(_))
@@ -967,7 +1195,7 @@ pub fn show_viewport(
                     .data_mut(|d| d.remove_temp::<bool>(egui::Id::new(PROP_RING_DRAG_ID)));
                 false
             };
-            let gizmo_enabled = selected_showcase_camera.is_none()
+            let gizmo_enabled = !custom_gadget_selected
                 && !prop_ring_consumed
                 && is_transform_gizmo_enabled(
                     scene,
@@ -978,7 +1206,7 @@ pub fn show_viewport(
                 );
             let gizmo_consumed = if !gizmo_enabled || gadget_consumed {
                 cancel_gizmo_drag(scene, gizmo_drag);
-                if selected_showcase_camera.is_none() {
+                if !custom_gadget_selected {
                     active_gizmo_axis = None;
                 }
                 false
@@ -1033,6 +1261,7 @@ pub fn show_viewport(
                 && response.clicked_by(egui::PointerButton::Primary)
             {
                 *selected_showcase_camera = None;
+                *light_gizmo_selection = LightGizmoSelection::default();
                 if let Some(pointer) = response.interact_pointer_pos() {
                     let additive = ui.ctx().input(|i| i.modifiers.shift);
                     if scene.is_mesh_edit_active() {
@@ -1086,6 +1315,7 @@ pub fn show_viewport(
             if !any_gadget_consumed && !*free_view {
                 if response.clicked_by(egui::PointerButton::Primary) {
                     *selected_showcase_camera = None;
+                    *light_gizmo_selection = LightGizmoSelection::default();
                 }
                 if let ViewportInteractionTool::PlacePrimitive(kind) = *interaction_tool {
                     if let Some(pointer) = response
@@ -1584,6 +1814,8 @@ pub fn show_viewport(
 
         let gizmo_world_origin = active_gizmo_world_origin(scene);
         let gizmo_visible = selected_showcase_camera.is_none()
+            && light_gizmo_selection.sun_handle.is_none()
+            && light_gizmo_selection.spot_rim_target.is_none()
             && is_transform_gizmo_enabled(
                 scene,
                 *interaction_tool,
@@ -1659,40 +1891,62 @@ pub fn show_viewport(
                         active_gizmo_axis,
                     );
                 }
-            } else if let Some(world_origin) = gizmo_world_origin {
-                if show_move_ui {
+            } else if let Some(light_id) = light_gizmo_selection.spot_rim_target {
+                if let Some(target_origin) = scene_light_target_world_pos(scene, light_id) {
                     draw_move_planar_handles_overlay(
                         ui,
                         rect,
-                        world_origin,
+                        target_origin,
                         camera_3d,
                         active_gizmo_axis,
-                    );
-                } else if show_rotate_ui {
-                    draw_floating_rotate_disc(
-                        ui,
-                        rect,
-                        &response,
-                        world_origin,
-                        camera_3d,
-                        gizmo_drag.as_ref().and_then(GizmoDragState::rotate_overlay),
-                        *rotate_axis_mode,
-                    );
-                } else if show_scale_ui {
-                    draw_scale_gizmo_overlay(
-                        ui,
-                        rect,
-                        scene,
-                        world_origin,
-                        camera_3d,
-                        active_gizmo_axis,
-                        gizmo_drag.as_ref(),
-                        selected_bounds,
                     );
                 }
+            } else if light_gizmo_selection.sun_handle.is_none() {
+                if let Some(world_origin) = gizmo_world_origin {
+                    if show_move_ui {
+                        draw_move_planar_handles_overlay(
+                            ui,
+                            rect,
+                            world_origin,
+                            camera_3d,
+                            active_gizmo_axis,
+                        );
+                    } else if show_rotate_ui {
+                        draw_floating_rotate_disc(
+                            ui,
+                            rect,
+                            &response,
+                            world_origin,
+                            camera_3d,
+                            gizmo_drag.as_ref().and_then(GizmoDragState::rotate_overlay),
+                            *rotate_axis_mode,
+                        );
+                    } else if show_scale_ui {
+                        draw_scale_gizmo_overlay(
+                            ui,
+                            rect,
+                            scene,
+                            world_origin,
+                            camera_3d,
+                            active_gizmo_axis,
+                            gizmo_drag.as_ref(),
+                            selected_bounds,
+                        );
+                    }
+                }
             }
-            draw_scene_light_and_decal_badges(ui, rect, &response, scene, camera_3d);
-            if selected_showcase_camera.is_none() {
+            draw_scene_light_and_decal_badges(
+                ui,
+                rect,
+                &response,
+                scene,
+                camera_3d,
+                light_gizmo_selection.spot_rim_target,
+            );
+            if selected_showcase_camera.is_none()
+                && light_gizmo_selection.sun_handle.is_none()
+                && light_gizmo_selection.spot_rim_target.is_none()
+            {
                 draw_selected_decal_handles(
                     ui,
                     rect,
@@ -1722,6 +1976,19 @@ pub fn show_viewport(
         if !is_pixel_2d && !view_locked {
             let eff_gadget_vis = effective_gadget_visibility(*gadget_visibility, *render_preview);
             let scene_bounds = cached_scene_world_bounds(ui.ctx(), scene, gizmo_drag.is_some());
+            if let Some(sun_handle) = light_gizmo_selection.sun_handle {
+                if eff_gadget_vis.sun {
+                    let sun_gizmo_origin =
+                        sun_handle_world_pos(camera_3d, display_light, scene_bounds, sun_handle);
+                    draw_move_planar_handles_overlay(
+                        ui,
+                        rect,
+                        sun_gizmo_origin,
+                        camera_3d,
+                        active_gizmo_axis,
+                    );
+                }
+            }
             draw_scene_gadgets(
                 ui,
                 rect,
@@ -1732,6 +1999,7 @@ pub fn show_viewport(
                 scene_bounds,
                 *scene_gadget_drag,
                 *selected_showcase_camera,
+                light_gizmo_selection.sun_handle,
                 eff_gadget_vis,
             );
         }
@@ -1751,7 +2019,6 @@ pub fn show_viewport(
                 show_viewport_gizmo,
                 free_view,
                 pan_view,
-                pan_axis_lock,
                 walk_view,
                 render_preview,
                 gadget_visibility,
@@ -2171,9 +2438,10 @@ fn pick_scale_handle_screen(
     camera: &OrbitCamera,
     rect: egui::Rect,
 ) -> Option<GizmoAxis> {
+    let axis_len = gizmo_world_axis_len(camera, world_origin);
     let mut best: Option<(GizmoAxis, f32)> = None;
     for axis in GizmoAxis::ALL {
-        let tip_world = world_origin + (world_rot * axis.dir()) * GIZMO_AXIS_LEN;
+        let tip_world = world_origin + (world_rot * axis.dir()) * axis_len;
         if let Some(tip_px) = project_world_point(tip_world, camera, rect) {
             let d = pos.distance(tip_px);
             if d <= SCALE_HANDLE_HIT_RADIUS_PX && best.is_none_or(|(_, bd)| d < bd) {
@@ -2189,13 +2457,15 @@ fn pick_oriented_scale_shaft(
     ray_dir: glam::Vec3,
     world_origin: glam::Vec3,
     world_rot: glam::Quat,
+    axis_len: f32,
     hit_tolerance: f32,
 ) -> Option<GizmoAxis> {
+    let scale = (axis_len / GIZMO_AXIS_LEN).max(0.05);
     let mut best: Option<(GizmoAxis, f32)> = None;
     for axis in GizmoAxis::ALL {
         let dir = (world_rot * axis.dir()).normalize_or_zero();
         if let Some((t, dist)) = closest_point_on_axis(ray_origin, ray_dir, world_origin, dir) {
-            if (0.08..=GIZMO_AXIS_LEN + 0.14).contains(&t)
+            if (0.08 * scale..=axis_len + 0.14 * scale).contains(&t)
                 && dist <= hit_tolerance
                 && best.is_none_or(|(_, bd)| dist < bd)
             {
@@ -2214,9 +2484,10 @@ fn scale_screen_drag_basis(
     camera: &OrbitCamera,
     rect: egui::Rect,
 ) -> (egui::Vec2, f32) {
+    let axis_len = gizmo_world_axis_len(camera, world_origin);
     if let (Some(o_px), Some(t_px)) = (
         project_world_point(world_origin, camera, rect),
-        project_world_point(world_origin + world_axis_dir * GIZMO_AXIS_LEN, camera, rect),
+        project_world_point(world_origin + world_axis_dir * axis_len, camera, rect),
     ) {
         let diff = t_px - o_px;
         let len = diff.length();
@@ -2256,13 +2527,14 @@ fn draw_scale_gizmo_overlay(
     let painter = ui.painter().with_clip_rect(rect);
     let highlight = egui::Color32::from_rgb(255, 235, 102);
 
+    let axis_len = gizmo_world_axis_len(camera, world_origin);
     let axes = [
         (GizmoAxis::X, "X", egui::Color32::from_rgb(240, 82, 82)),
         (GizmoAxis::Y, "Y", egui::Color32::from_rgb(92, 220, 112)),
         (GizmoAxis::Z, "Z", egui::Color32::from_rgb(86, 152, 245)),
     ];
     for (axis, label, base_col) in axes {
-        let tip_world = world_origin + (world_rot * axis.dir()) * GIZMO_AXIS_LEN;
+        let tip_world = world_origin + (world_rot * axis.dir()) * axis_len;
         if let Some(tip_px) = project_world_point(tip_world, camera, rect) {
             let is_active = active_axis == Some(axis);
             let fill = if is_active { highlight } else { base_col };
@@ -2393,12 +2665,16 @@ fn draw_move_planar_handles_overlay(
         ),
     ];
 
+    let axis_len = gizmo_world_axis_len(camera, world_origin);
+    let scale = (axis_len / GIZMO_AXIS_LEN).max(0.05);
+    let p_min = GIZMO_PLANE_MIN * scale;
+    let p_max = GIZMO_PLANE_MAX * scale;
     for (plane, u, v, base_col) in planes {
         let corners_3d = [
-            world_origin + u * GIZMO_PLANE_MIN + v * GIZMO_PLANE_MIN,
-            world_origin + u * GIZMO_PLANE_MAX + v * GIZMO_PLANE_MIN,
-            world_origin + u * GIZMO_PLANE_MAX + v * GIZMO_PLANE_MAX,
-            world_origin + u * GIZMO_PLANE_MIN + v * GIZMO_PLANE_MAX,
+            world_origin + u * p_min + v * p_min,
+            world_origin + u * p_max + v * p_min,
+            world_origin + u * p_max + v * p_max,
+            world_origin + u * p_min + v * p_max,
         ];
         let Some(p0) = project_world_point(corners_3d[0], camera, rect) else {
             continue;
@@ -2545,17 +2821,33 @@ fn handle_gizmo_drag_input(
         camera.screen_ray(uv, aspect)
     };
 
+    let gizmo_axis_len = gizmo_world_axis_len(camera, world_origin);
+    let gizmo_hit_scale = (gizmo_axis_len / GIZMO_AXIS_LEN).max(0.05);
+
     if gizmo_drag.is_none() {
         *active_axis = match gizmo_mode {
             TransformGizmoMode::Move => response.hover_pos().and_then(|hover| {
                 let (orig, dir) = pointer_ray(hover);
-                pick_move_gizmo(orig, dir, world_origin, GIZMO_AXIS_LEN, 0.14)
+                pick_move_gizmo(
+                    orig,
+                    dir,
+                    world_origin,
+                    gizmo_axis_len,
+                    0.14 * gizmo_hit_scale,
+                )
             }),
             TransformGizmoMode::Scale => response.hover_pos().and_then(|hover| {
                 pick_scale_handle_screen(hover, world_origin, node_world_rot, camera, rect).or_else(
                     || {
                         let (orig, dir) = pointer_ray(hover);
-                        pick_oriented_scale_shaft(orig, dir, world_origin, node_world_rot, 0.14)
+                        pick_oriented_scale_shaft(
+                            orig,
+                            dir,
+                            world_origin,
+                            node_world_rot,
+                            gizmo_axis_len,
+                            0.14 * gizmo_hit_scale,
+                        )
                     },
                 )
             }),
@@ -2577,13 +2869,27 @@ fn handle_gizmo_drag_input(
                         .is_some()
                         || {
                             let (orig, dir) = pointer_ray(pos);
-                            pick_oriented_scale_shaft(orig, dir, world_origin, node_world_rot, 0.16)
-                                .is_some()
+                            pick_oriented_scale_shaft(
+                                orig,
+                                dir,
+                                world_origin,
+                                node_world_rot,
+                                gizmo_axis_len,
+                                0.16 * gizmo_hit_scale,
+                            )
+                            .is_some()
                         }
                 }
                 TransformGizmoMode::Move => {
                     let (orig, dir) = pointer_ray(pos);
-                    pick_move_gizmo(orig, dir, world_origin, GIZMO_AXIS_LEN, 0.16).is_some()
+                    pick_move_gizmo(
+                        orig,
+                        dir,
+                        world_origin,
+                        gizmo_axis_len,
+                        0.16 * gizmo_hit_scale,
+                    )
+                    .is_some()
                 }
             };
             if hit {
@@ -2647,9 +2953,13 @@ fn handle_gizmo_drag_input(
                     match gizmo_mode {
                         TransformGizmoMode::Move => {
                             let (orig, dir) = pointer_ray(pos);
-                            if let Some(axis) =
-                                pick_move_gizmo(orig, dir, world_origin, GIZMO_AXIS_LEN, 0.16)
-                            {
+                            if let Some(axis) = pick_move_gizmo(
+                                orig,
+                                dir,
+                                world_origin,
+                                gizmo_axis_len,
+                                0.16 * gizmo_hit_scale,
+                            ) {
                                 let det = node_world_mat.determinant();
                                 let node_world_inv = if det.is_finite() && det.abs() > 1e-8 {
                                     node_world_mat.inverse()
@@ -2732,7 +3042,8 @@ fn handle_gizmo_drag_input(
                                     dir,
                                     world_origin,
                                     node_world_rot,
-                                    0.16,
+                                    gizmo_axis_len,
+                                    0.16 * gizmo_hit_scale,
                                 )
                             }) {
                                 let axis_dir = (node_world_rot * axis.dir()).normalize_or_zero();
@@ -2763,9 +3074,13 @@ fn handle_gizmo_drag_input(
                 match gizmo_mode {
                     TransformGizmoMode::Move => {
                         let (orig, dir) = pointer_ray(pos);
-                        if let Some(axis) =
-                            pick_move_gizmo(orig, dir, world_origin, GIZMO_AXIS_LEN, 0.16)
-                        {
+                        if let Some(axis) = pick_move_gizmo(
+                            orig,
+                            dir,
+                            world_origin,
+                            gizmo_axis_len,
+                            0.16 * gizmo_hit_scale,
+                        ) {
                             let parent_mat = parent_id
                                 .map(|pid| scene.node_world_matrix(pid))
                                 .unwrap_or(glam::Mat4::IDENTITY);
@@ -2831,7 +3146,14 @@ fn handle_gizmo_drag_input(
                             rect,
                         )
                         .or_else(|| {
-                            pick_oriented_scale_shaft(orig, dir, world_origin, node_world_rot, 0.16)
+                            pick_oriented_scale_shaft(
+                                orig,
+                                dir,
+                                world_origin,
+                                node_world_rot,
+                                gizmo_axis_len,
+                                0.16 * gizmo_hit_scale,
+                            )
                         }) {
                             let axis_dir = (node_world_rot * axis.dir()).normalize_or_zero();
                             let (drag_dir_2d, drag_norm_px) =
@@ -4517,7 +4839,6 @@ fn show_viewport_hud(
     show_viewport_gizmo: &mut bool,
     free_view: &mut bool,
     pan_view: &mut bool,
-    pan_axis_lock: &mut PanAxisLock,
     walk_view: &mut bool,
     render_preview: &mut bool,
     gadget_visibility: &mut ViewportGadgetVisibility,
@@ -4576,9 +4897,8 @@ fn show_viewport_hud(
                         if !view_locked {
                             ui.separator();
                             let bg_btn = ui.menu_button(
-                                egui::RichText::new("BG")
-                                    .strong()
-                                    .size(10.5)
+                                egui::RichText::new(ToolIcon::Picture.glyph())
+                                    .size(15.0)
                                     .color(tokens::ON_SURFACE),
                                 |ui| {
                                     ui.set_min_width(240.0);
@@ -4612,13 +4932,15 @@ fn show_viewport_hud(
                                     ui,
                                     ToolIcon::Select,
                                     "Move Gizmo (W): drag X/Y/Z arrows or XY/XZ/YZ planes",
-                                    is_transform_gizmo_enabled(
-                                        scene,
-                                        *interaction_tool,
-                                        *free_view,
-                                        *render_preview,
-                                        *show_viewport_gizmo,
-                                    ) && *gizmo_mode == TransformGizmoMode::Move,
+                                    !*free_view
+                                        && is_transform_gizmo_enabled(
+                                            scene,
+                                            *interaction_tool,
+                                            *free_view,
+                                            *render_preview,
+                                            *show_viewport_gizmo,
+                                        )
+                                        && *gizmo_mode == TransformGizmoMode::Move,
                                 ) {
                                     activate_transform_gizmo(
                                         scene,
@@ -4635,13 +4957,15 @@ fn show_viewport_hud(
                                     ui,
                                     ToolIcon::RotateButton,
                                     "Rotate Gizmo (E): drag floating disc (Free / X / Y / Z, Shift snap 15°)",
-                                    is_transform_gizmo_enabled(
-                                        scene,
-                                        *interaction_tool,
-                                        *free_view,
-                                        *render_preview,
-                                        *show_viewport_gizmo,
-                                    ) && *gizmo_mode == TransformGizmoMode::Rotate,
+                                    !*free_view
+                                        && is_transform_gizmo_enabled(
+                                            scene,
+                                            *interaction_tool,
+                                            *free_view,
+                                            *render_preview,
+                                            *show_viewport_gizmo,
+                                        )
+                                        && *gizmo_mode == TransformGizmoMode::Rotate,
                                 ) {
                                     activate_transform_gizmo(
                                         scene,
@@ -4658,13 +4982,15 @@ fn show_viewport_hud(
                                     ui,
                                     ToolIcon::ScaleButton,
                                     "Scale Gizmo (R): drag X/Y/Z handles to resize object (Shift for uniform)",
-                                    is_transform_gizmo_enabled(
-                                        scene,
-                                        *interaction_tool,
-                                        *free_view,
-                                        *render_preview,
-                                        *show_viewport_gizmo,
-                                    ) && *gizmo_mode == TransformGizmoMode::Scale,
+                                    !*free_view
+                                        && is_transform_gizmo_enabled(
+                                            scene,
+                                            *interaction_tool,
+                                            *free_view,
+                                            *render_preview,
+                                            *show_viewport_gizmo,
+                                        )
+                                        && *gizmo_mode == TransformGizmoMode::Scale,
                                 ) {
                                     activate_transform_gizmo(
                                         scene,
@@ -4697,50 +5023,6 @@ fn show_viewport_hud(
                                         *interaction_tool = ViewportInteractionTool::Select;
                                     }
                                 }
-                                let hand_active = *free_view && !*pan_view && !*walk_view;
-                                if icons::hud_icon_button(
-                                    ui,
-                                    ToolIcon::Hand,
-                                    "Orbit Mode (toggle): drag LMB to orbit (RMB always orbits; click again or Esc to exit)",
-                                    hand_active,
-                                ) {
-                                    if hand_active {
-                                        *free_view = false;
-                                        *pan_view = false;
-                                        *walk_view = false;
-                                    } else {
-                                        *free_view = true;
-                                        *pan_view = false;
-                                        *walk_view = false;
-                                        *interaction_tool = ViewportInteractionTool::Select;
-                                        scene.lowpoly_paint_mode = false;
-                                        scene.sculpt_mode = false;
-                                        scene.weight_paint_mode = false;
-                                    }
-                                }
-                                let pan_active = *free_view && *pan_view && !*walk_view;
-                                if icons::hud_icon_button(
-                                    ui,
-                                    ToolIcon::Pan,
-                                    "Pan Mode (toggle): drag LMB to pan, H/V locks axis (MMB or Shift+RMB anytime; Esc to exit)",
-                                    pan_active,
-                                ) {
-                                    if pan_active {
-                                        *free_view = false;
-                                        *pan_view = false;
-                                        *pan_axis_lock = PanAxisLock::Free;
-                                    } else {
-                                        apply_camera_helper_mode(
-                                            scene,
-                                            interaction_tool,
-                                            free_view,
-                                            pan_view,
-                                            pan_axis_lock,
-                                            walk_view,
-                                            CameraHelperMode::FreePan,
-                                        );
-                                    }
-                                }
                                 if icons::hud_icon_button(
                                     ui,
                                     ToolIcon::Walk,
@@ -4770,9 +5052,9 @@ fn show_viewport_hud(
                             } else {
                                 ui.separator();
                             }
-                            ui.menu_button(
-                                egui::RichText::new("Views ▾")
-                                    .size(11.0)
+                            let views_btn = ui.menu_button(
+                                egui::RichText::new(ToolIcon::SceneCamera.glyph())
+                                    .size(15.0)
                                     .color(tokens::ON_SURFACE),
                                 |ui| {
                                     ui.set_min_width(175.0);
@@ -4818,6 +5100,7 @@ fn show_viewport_hud(
                                     }
                                 },
                             );
+                            views_btn.response.on_hover_text("Camera Views & Gizmos");
                         }
                     });
                 });
@@ -5208,28 +5491,6 @@ fn show_camera_helper_dock(
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            if *free_view
-                                && ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new("Select")
-                                                .strong()
-                                                .size(10.0)
-                                                .color(tokens::ON_PRIMARY),
-                                        )
-                                        .fill(tokens::PRIMARY_CONTAINER)
-                                        .corner_radius(CornerRadius::same(4)),
-                                    )
-                                    .on_hover_text(
-                                        "Return to Select mode (Esc) — RMB still orbits & MMB still pans",
-                                    )
-                                    .clicked()
-                            {
-                                *free_view = false;
-                                *pan_view = false;
-                                *walk_view = false;
-                                *pan_axis_lock = PanAxisLock::Free;
-                            }
                             if icons::hud_icon_button(
                                 ui,
                                 ToolIcon::Hand,
@@ -5298,7 +5559,7 @@ fn show_camera_helper_dock(
                             }
                             if icons::hud_icon_button(
                                 ui,
-                                ToolIcon::RotateButton,
+                                ToolIcon::Orbit,
                                 "Camera Orbit (toggle): drag LMB to orbit (RMB always orbits)",
                                 orbit_active,
                             ) {
@@ -6350,6 +6611,8 @@ fn handle_showcase_camera_gizmo_input(
     active_axis: &mut Option<GizmoAxis>,
 ) -> bool {
     let world_origin = showcase_camera_handle_world_pos(showcase_camera, handle);
+    let gizmo_axis_len = gizmo_world_axis_len(view_camera, world_origin);
+    let gizmo_hit_scale = (gizmo_axis_len / GIZMO_AXIS_LEN).max(0.05);
     let pointer_ray = |pos: egui::Pos2| -> (glam::Vec3, glam::Vec3) {
         let uv = [
             (pos.x - rect.min.x) / rect.width().max(1.0),
@@ -6362,7 +6625,13 @@ fn handle_showcase_camera_gizmo_input(
     if gadget_drag.is_none() {
         *active_axis = response.hover_pos().and_then(|hover| {
             let (orig, dir) = pointer_ray(hover);
-            pick_move_gizmo(orig, dir, world_origin, GIZMO_AXIS_LEN, 0.14)
+            pick_move_gizmo(
+                orig,
+                dir,
+                world_origin,
+                gizmo_axis_len,
+                0.14 * gizmo_hit_scale,
+            )
         });
     }
 
@@ -6370,7 +6639,15 @@ fn handle_showcase_camera_gizmo_input(
     if gadget_drag.is_none() && !alt_down && response.clicked_by(egui::PointerButton::Primary) {
         if let Some(pos) = response.interact_pointer_pos() {
             let (orig, dir) = pointer_ray(pos);
-            if pick_move_gizmo(orig, dir, world_origin, GIZMO_AXIS_LEN, 0.16).is_some() {
+            if pick_move_gizmo(
+                orig,
+                dir,
+                world_origin,
+                gizmo_axis_len,
+                0.16 * gizmo_hit_scale,
+            )
+            .is_some()
+            {
                 return true;
             }
         }
@@ -6384,7 +6661,13 @@ fn handle_showcase_camera_gizmo_input(
             .or_else(|| response.interact_pointer_pos());
         if let Some(pos) = start_pos {
             let (orig, dir) = pointer_ray(pos);
-            if let Some(axis) = pick_move_gizmo(orig, dir, world_origin, GIZMO_AXIS_LEN, 0.16) {
+            if let Some(axis) = pick_move_gizmo(
+                orig,
+                dir,
+                world_origin,
+                gizmo_axis_len,
+                0.16 * gizmo_hit_scale,
+            ) {
                 let start_anchor = if let Some((normal, _, _)) = axis.plane_basis() {
                     intersect_ray_plane(orig, dir, world_origin, normal).map(|hit| (0.0_f32, hit))
                 } else {
@@ -6459,6 +6742,383 @@ fn handle_showcase_camera_gizmo_input(
     false
 }
 
+/// Handles 3D Move Gizmo (axis arrows + planar squares) picking and dragging when the
+/// viewport Sun / Key Light gadget (`Origin` or `Target`) is selected (`G5`).
+#[allow(clippy::too_many_arguments)]
+fn handle_sun_gizmo_input(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    response: &egui::Response,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+    view_camera: &OrbitCamera,
+    display_light: (f32, f32),
+    scene_bounds: Option<(glam::Vec3, glam::Vec3)>,
+    handle: SunGizmoHandle,
+    gadget_drag: &mut Option<SceneGadgetDrag>,
+    active_axis: &mut Option<GizmoAxis>,
+) -> bool {
+    let world_origin = sun_handle_world_pos(view_camera, display_light, scene_bounds, handle);
+    let gizmo_axis_len = gizmo_world_axis_len(view_camera, world_origin);
+    let gizmo_hit_scale = (gizmo_axis_len / GIZMO_AXIS_LEN).max(0.05);
+    let pointer_ray = |pos: egui::Pos2| -> (glam::Vec3, glam::Vec3) {
+        let uv = [
+            (pos.x - rect.min.x) / rect.width().max(1.0),
+            (pos.y - rect.min.y) / rect.height().max(1.0),
+        ];
+        let aspect = rect.width() / rect.height().max(1.0);
+        view_camera.screen_ray(uv, aspect)
+    };
+
+    if gadget_drag.is_none() {
+        *active_axis = response.hover_pos().and_then(|hover| {
+            let (orig, dir) = pointer_ray(hover);
+            pick_move_gizmo(
+                orig,
+                dir,
+                world_origin,
+                gizmo_axis_len,
+                0.14 * gizmo_hit_scale,
+            )
+        });
+    }
+
+    let alt_down = response.ctx.input(|i| i.modifiers.alt);
+    if gadget_drag.is_none() && !alt_down && response.clicked_by(egui::PointerButton::Primary) {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let (orig, dir) = pointer_ray(pos);
+            if pick_move_gizmo(
+                orig,
+                dir,
+                world_origin,
+                gizmo_axis_len,
+                0.16 * gizmo_hit_scale,
+            )
+            .is_some()
+            {
+                return true;
+            }
+        }
+    }
+
+    if gadget_drag.is_none() && !alt_down && response.drag_started_by(egui::PointerButton::Primary)
+    {
+        let start_pos = response
+            .ctx
+            .input(|i| i.pointer.press_origin())
+            .or_else(|| response.interact_pointer_pos());
+        if let Some(pos) = start_pos {
+            let (orig, dir) = pointer_ray(pos);
+            if let Some(axis) = pick_move_gizmo(
+                orig,
+                dir,
+                world_origin,
+                gizmo_axis_len,
+                0.16 * gizmo_hit_scale,
+            ) {
+                let start_anchor = if let Some((normal, _, _)) = axis.plane_basis() {
+                    intersect_ray_plane(orig, dir, world_origin, normal).map(|hit| (0.0_f32, hit))
+                } else {
+                    closest_point_on_axis(orig, dir, world_origin, axis.dir())
+                        .map(|(t, _)| (t, world_origin))
+                };
+                if let Some((start_axis_t, start_plane_hit)) = start_anchor {
+                    let start_origin = sun_handle_world_pos(
+                        view_camera,
+                        display_light,
+                        scene_bounds,
+                        SunGizmoHandle::Origin,
+                    );
+                    let start_target = view_camera.target;
+                    *gadget_drag = Some(SceneGadgetDrag::SunGizmo {
+                        handle,
+                        axis,
+                        start_azimuth: scene.light_azimuth,
+                        start_elevation: scene.light_elevation,
+                        start_origin,
+                        start_target,
+                        start_world_pos: world_origin,
+                        start_axis_t,
+                        start_plane_hit,
+                    });
+                    *active_axis = Some(axis);
+                    return true;
+                }
+            }
+        }
+    }
+
+    if let Some(SceneGadgetDrag::SunGizmo {
+        handle: drag_handle,
+        axis,
+        start_azimuth,
+        start_elevation,
+        start_origin,
+        start_target,
+        start_world_pos,
+        start_axis_t,
+        start_plane_hit,
+    }) = *gadget_drag
+    {
+        if response.ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            scene.preview_lighting(start_azimuth, start_elevation);
+            *gadget_drag = None;
+            *active_axis = None;
+            return true;
+        }
+        if response.dragged_by(egui::PointerButton::Primary) {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let (orig, dir) = pointer_ray(pos);
+                if let Some(world_delta) = compute_move_gizmo_world_delta(
+                    axis,
+                    orig,
+                    dir,
+                    start_world_pos,
+                    start_axis_t,
+                    start_plane_hit,
+                ) {
+                    if let Some((az, el)) = apply_sun_gizmo_world_delta(
+                        start_origin,
+                        start_target,
+                        drag_handle,
+                        world_delta,
+                    ) {
+                        scene.preview_lighting(az, el);
+                    }
+                }
+            }
+            *active_axis = Some(axis);
+            return true;
+        }
+        if response.drag_stopped_by(egui::PointerButton::Primary) {
+            let final_az = scene.light_azimuth;
+            let final_el = scene.light_elevation;
+            scene.light_azimuth = start_azimuth;
+            scene.light_elevation = start_elevation;
+            super::exec_history(
+                ui.ctx(),
+                history,
+                scene,
+                Command::SetLightDirection {
+                    azimuth: final_az,
+                    elevation: final_el,
+                },
+            );
+            *gadget_drag = None;
+            *active_axis = None;
+            return true;
+        }
+        scene.preview_lighting(start_azimuth, start_elevation);
+        *gadget_drag = None;
+        *active_axis = None;
+    }
+
+    false
+}
+
+/// Handles Target handle selection and 3D Move Gizmo dragging for a selected Spot/Rim `SceneLight` (`G5`).
+#[allow(clippy::too_many_arguments)]
+fn handle_scene_light_target_gizmo_input(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    response: &egui::Response,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+    camera: &OrbitCamera,
+    light_gizmo_selection: &mut LightGizmoSelection,
+    gadget_drag: &mut Option<SceneGadgetDrag>,
+    active_axis: &mut Option<GizmoAxis>,
+) -> bool {
+    let Some(light_id) = scene.selected_node else {
+        light_gizmo_selection.spot_rim_target = None;
+        return false;
+    };
+    let Some(target_world) = scene_light_target_world_pos(scene, light_id) else {
+        light_gizmo_selection.spot_rim_target = None;
+        return false;
+    };
+    let origin_world =
+        tessel_core::light_node_world_matrix(scene, light_id).transform_point3(glam::Vec3::ZERO);
+
+    let alt_down = response.ctx.input(|i| i.modifiers.alt);
+    if gadget_drag.is_none() && !alt_down && response.clicked_by(egui::PointerButton::Primary) {
+        if let Some(pos) = response.interact_pointer_pos() {
+            if let Some(tp) = project_world_point(target_world, camera, rect) {
+                if pos.distance(tp) <= GADGET_HIT_RADIUS_PX {
+                    light_gizmo_selection.spot_rim_target = Some(light_id);
+                    return true;
+                }
+            }
+            if light_gizmo_selection.spot_rim_target == Some(light_id) {
+                if let Some(op) = project_world_point(origin_world, camera, rect) {
+                    if pos.distance(op) <= VIEWPORT_BADGE_HIT_RADIUS_PX {
+                        light_gizmo_selection.spot_rim_target = None;
+                        *active_axis = None;
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    if light_gizmo_selection.spot_rim_target != Some(light_id) {
+        return false;
+    }
+
+    let gizmo_axis_len = gizmo_world_axis_len(camera, target_world);
+    let gizmo_hit_scale = (gizmo_axis_len / GIZMO_AXIS_LEN).max(0.05);
+    let pointer_ray = |pos: egui::Pos2| -> (glam::Vec3, glam::Vec3) {
+        let uv = [
+            (pos.x - rect.min.x) / rect.width().max(1.0),
+            (pos.y - rect.min.y) / rect.height().max(1.0),
+        ];
+        let aspect = rect.width() / rect.height().max(1.0);
+        camera.screen_ray(uv, aspect)
+    };
+
+    if gadget_drag.is_none() {
+        *active_axis = response.hover_pos().and_then(|hover| {
+            let (orig, dir) = pointer_ray(hover);
+            pick_move_gizmo(
+                orig,
+                dir,
+                target_world,
+                gizmo_axis_len,
+                0.14 * gizmo_hit_scale,
+            )
+        });
+    }
+
+    if gadget_drag.is_none() && !alt_down && response.clicked_by(egui::PointerButton::Primary) {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let (orig, dir) = pointer_ray(pos);
+            if pick_move_gizmo(
+                orig,
+                dir,
+                target_world,
+                gizmo_axis_len,
+                0.16 * gizmo_hit_scale,
+            )
+            .is_some()
+            {
+                return true;
+            }
+        }
+    }
+
+    if gadget_drag.is_none() && !alt_down && response.drag_started_by(egui::PointerButton::Primary)
+    {
+        let start_pos = response
+            .ctx
+            .input(|i| i.pointer.press_origin())
+            .or_else(|| response.interact_pointer_pos());
+        if let Some(pos) = start_pos {
+            let (orig, dir) = pointer_ray(pos);
+            if let Some(axis) = pick_move_gizmo(
+                orig,
+                dir,
+                target_world,
+                gizmo_axis_len,
+                0.16 * gizmo_hit_scale,
+            ) {
+                let start_anchor = if let Some((normal, _, _)) = axis.plane_basis() {
+                    intersect_ray_plane(orig, dir, target_world, normal).map(|hit| (0.0_f32, hit))
+                } else {
+                    closest_point_on_axis(orig, dir, target_world, axis.dir())
+                        .map(|(t, _)| (t, target_world))
+                };
+                if let (Some((start_axis_t, start_plane_hit)), Some(node)) =
+                    (start_anchor, scene.nodes.get(&light_id))
+                {
+                    let parent_world_rot = parent_world_rotation(scene, node.parent);
+                    *gadget_drag = Some(SceneGadgetDrag::LightTargetGizmo {
+                        node_id: light_id,
+                        axis,
+                        start_transform: node.transform,
+                        parent_world_rot,
+                        light_world_origin: origin_world,
+                        start_target_world: target_world,
+                        start_axis_t,
+                        start_plane_hit,
+                    });
+                    *active_axis = Some(axis);
+                    return true;
+                }
+            }
+        }
+    }
+
+    if let Some(SceneGadgetDrag::LightTargetGizmo {
+        node_id,
+        axis,
+        start_transform,
+        parent_world_rot,
+        light_world_origin,
+        start_target_world,
+        start_axis_t,
+        start_plane_hit,
+    }) = *gadget_drag
+    {
+        if response.ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            scene.preview_node_transform(node_id, start_transform);
+            *gadget_drag = None;
+            *active_axis = None;
+            return true;
+        }
+        if response.dragged_by(egui::PointerButton::Primary) {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let (orig, dir) = pointer_ray(pos);
+                if let Some(world_delta) = compute_move_gizmo_world_delta(
+                    axis,
+                    orig,
+                    dir,
+                    start_target_world,
+                    start_axis_t,
+                    start_plane_hit,
+                ) {
+                    if let Some(next_tx) = compute_light_target_transform(
+                        start_transform,
+                        parent_world_rot,
+                        light_world_origin,
+                        start_target_world + world_delta,
+                    ) {
+                        scene.preview_node_transform(node_id, next_tx);
+                    }
+                }
+            }
+            *active_axis = Some(axis);
+            return true;
+        }
+        if response.drag_stopped_by(egui::PointerButton::Primary) {
+            let final_tx = scene
+                .nodes
+                .get(&node_id)
+                .map(|n| n.transform)
+                .unwrap_or(start_transform);
+            scene.preview_node_transform(node_id, start_transform);
+            if transform_differs(start_transform, final_tx) {
+                super::exec_history(
+                    ui.ctx(),
+                    history,
+                    scene,
+                    Command::SetNodeTransform {
+                        node_id,
+                        transform: final_tx,
+                    },
+                );
+            }
+            *gadget_drag = None;
+            *active_axis = None;
+            return true;
+        }
+        scene.preview_node_transform(node_id, start_transform);
+        *gadget_drag = None;
+        *active_axis = None;
+    }
+
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_scene_gadget_input(
     ui: &egui::Ui,
@@ -6474,6 +7134,7 @@ fn handle_scene_gadget_input(
     scene_bounds: Option<(glam::Vec3, glam::Vec3)>,
     gadget_drag: &mut Option<SceneGadgetDrag>,
     selected_showcase_camera: &mut Option<ShowcaseCameraHandle>,
+    light_gizmo_selection: &mut LightGizmoSelection,
     visibility: ViewportGadgetVisibility,
 ) -> bool {
     cancel_hidden_scene_gadget_drag(scene, showcase_camera, gadget_drag, visibility);
@@ -6486,6 +7147,11 @@ fn handle_scene_gadget_input(
             sun_gizmo_radius(camera_3d, scene_bounds),
         );
         project_world_point(sun_world, camera_3d, rect)
+    } else {
+        None
+    };
+    let sun_target_screen = if visibility.sun && light_gizmo_selection.sun_handle.is_some() {
+        project_world_point(camera_3d.target, camera_3d, rect)
     } else {
         None
     };
@@ -6512,14 +7178,32 @@ fn handle_scene_gadget_input(
 
     if gadget_drag.is_none() && !alt_down && response.clicked_by(egui::PointerButton::Primary) {
         if let Some(pos) = response.interact_pointer_pos() {
+            if let Some(sts) = sun_target_screen {
+                if pos.distance(sts) <= GADGET_HIT_RADIUS_PX {
+                    *selected_showcase_camera = None;
+                    light_gizmo_selection.spot_rim_target = None;
+                    light_gizmo_selection.sun_handle = Some(SunGizmoHandle::Target);
+                    return true;
+                }
+            }
+            if let Some(ss) = sun_screen {
+                if pos.distance(ss) <= GADGET_HIT_RADIUS_PX {
+                    *selected_showcase_camera = None;
+                    light_gizmo_selection.spot_rim_target = None;
+                    light_gizmo_selection.sun_handle = Some(SunGizmoHandle::Origin);
+                    return true;
+                }
+            }
             if let Some(ts) = cam_target_screen {
                 if pos.distance(ts) <= GADGET_HIT_RADIUS_PX {
+                    *light_gizmo_selection = LightGizmoSelection::default();
                     *selected_showcase_camera = Some(ShowcaseCameraHandle::Target);
                     return true;
                 }
             }
             if let Some(cs) = cam_screen {
                 if pos.distance(cs) <= GADGET_HIT_RADIUS_PX {
+                    *light_gizmo_selection = LightGizmoSelection::default();
                     *selected_showcase_camera = Some(ShowcaseCameraHandle::Position);
                     return true;
                 }
@@ -6532,6 +7216,9 @@ fn handle_scene_gadget_input(
         if let Some(pos) = response.interact_pointer_pos() {
             if let Some(ss) = sun_screen {
                 if pos.distance(ss) <= GADGET_HIT_RADIUS_PX {
+                    *selected_showcase_camera = None;
+                    light_gizmo_selection.spot_rim_target = None;
+                    light_gizmo_selection.sun_handle = Some(SunGizmoHandle::Origin);
                     *gadget_drag = Some(SceneGadgetDrag::Sun {
                         start_azimuth: scene.light_azimuth,
                         start_elevation: scene.light_elevation,
@@ -6542,6 +7229,7 @@ fn handle_scene_gadget_input(
             if let Some(cs) = cam_screen {
                 if pos.distance(cs) <= GADGET_HIT_RADIUS_PX {
                     *showcase_camera_target = None;
+                    *light_gizmo_selection = LightGizmoSelection::default();
                     *selected_showcase_camera = Some(ShowcaseCameraHandle::Position);
                     *gadget_drag = Some(SceneGadgetDrag::Camera {
                         start_camera: *showcase_camera,
@@ -6617,7 +7305,10 @@ fn handle_scene_gadget_input(
                 }
                 *gadget_drag = None;
             }
-            SceneGadgetDrag::CameraGizmo { .. } | SceneGadgetDrag::DecalHandle { .. } => {}
+            SceneGadgetDrag::CameraGizmo { .. }
+            | SceneGadgetDrag::SunGizmo { .. }
+            | SceneGadgetDrag::LightTargetGizmo { .. }
+            | SceneGadgetDrag::DecalHandle { .. } => {}
         }
     }
 
@@ -6645,7 +7336,7 @@ fn cancel_hidden_scene_gadget_drag(
     visibility: ViewportGadgetVisibility,
 ) {
     match *gadget_drag {
-        Some(SceneGadgetDrag::Sun { .. }) if !visibility.sun => {
+        Some(SceneGadgetDrag::Sun { .. } | SceneGadgetDrag::SunGizmo { .. }) if !visibility.sun => {
             cancel_scene_gadget_drag(scene, showcase_camera, gadget_drag);
         }
         Some(SceneGadgetDrag::Camera { .. } | SceneGadgetDrag::CameraGizmo { .. })
@@ -6668,6 +7359,7 @@ fn draw_scene_gadgets(
     scene_bounds: Option<(glam::Vec3, glam::Vec3)>,
     active_drag: Option<SceneGadgetDrag>,
     selected_showcase_camera: Option<ShowcaseCameraHandle>,
+    selected_sun_handle: Option<SunGizmoHandle>,
     visibility: ViewportGadgetVisibility,
 ) {
     if !visibility.sun && !visibility.camera {
@@ -6676,7 +7368,7 @@ fn draw_scene_gadgets(
     let painter = ui.painter_at(viewport_rect);
     let hover = response.hover_pos();
 
-    // 1. Draggable Sun / Key Light gizmo
+    // 1. Draggable & Selectable Sun / Key Light gizmo (Origin + Target 3D Move Gizmo handles, `G5`)
     if visibility.sun {
         let sun_world = light_world_position(
             camera_3d.target,
@@ -6684,21 +7376,33 @@ fn draw_scene_gadgets(
             display_light.1,
             sun_gizmo_radius(camera_3d, scene_bounds),
         );
+        let sun_selected = selected_sun_handle.is_some();
+        let sun_gold = egui::Color32::from_rgb(255, 206, 84);
+        let sun_target_amber = egui::Color32::from_rgb(255, 232, 128);
         if let Some(sun_pos) = project_world_point(sun_world, camera_3d, viewport_rect) {
-            let sun_active = matches!(active_drag, Some(SceneGadgetDrag::Sun { .. }))
+            let sun_active = sun_selected
+                || matches!(
+                    active_drag,
+                    Some(SceneGadgetDrag::Sun { .. } | SceneGadgetDrag::SunGizmo { .. })
+                )
                 || hover.is_some_and(|h| h.distance(sun_pos) <= GADGET_HIT_RADIUS_PX);
-            let sun_gold = egui::Color32::from_rgb(255, 206, 84);
             let sun_ray_col = egui::Color32::from_rgba_unmultiplied(
                 255,
                 206,
                 84,
-                if sun_active { 170 } else { 95 },
+                if sun_active { 185 } else { 95 },
             );
             if let Some(target_pos) =
                 project_world_point(camera_3d.target, camera_3d, viewport_rect)
             {
                 painter.line_segment([sun_pos, target_pos], Stroke::new(1.4_f32, sun_ray_col));
             }
+            let origin_selected = selected_sun_handle == Some(SunGizmoHandle::Origin);
+            let ring_col = if origin_selected {
+                sun_target_amber
+            } else {
+                sun_gold
+            };
             let fill = if sun_active {
                 egui::Color32::from_rgba_unmultiplied(68, 52, 18, 235)
             } else {
@@ -6708,26 +7412,81 @@ fn draw_scene_gadgets(
             painter.circle_stroke(
                 sun_pos,
                 14.5,
-                Stroke::new(if sun_active { 2.2_f32 } else { 1.5_f32 }, sun_gold),
+                Stroke::new(if sun_active { 2.2_f32 } else { 1.5_f32 }, ring_col),
             );
             painter.text(
                 sun_pos,
                 egui::Align2::CENTER_CENTER,
                 ToolIcon::Sun.glyph(),
                 egui::FontId::proportional(16.0),
-                sun_gold,
+                ring_col,
             );
             if sun_active {
-                painter.text(
-                    sun_pos + egui::vec2(0.0, 21.0),
-                    egui::Align2::CENTER_TOP,
-                    format!(
-                        "SUN {:.0}° / {:.0}°",
+                let caption = match selected_sun_handle {
+                    Some(SunGizmoHandle::Origin) => format!(
+                        "SUN ORIGIN {:.0}° / {:.0}° · drag gizmo / click Target",
                         display_light.0.to_degrees(),
                         display_light.1.to_degrees()
                     ),
+                    Some(SunGizmoHandle::Target) => format!(
+                        "SUN {:.0}° / {:.0}° · click Sun to move Origin",
+                        display_light.0.to_degrees(),
+                        display_light.1.to_degrees()
+                    ),
+                    None => format!(
+                        "SUN {:.0}° / {:.0}° (click:gizmo / drag:orbit)",
+                        display_light.0.to_degrees(),
+                        display_light.1.to_degrees()
+                    ),
+                };
+                painter.text(
+                    sun_pos + egui::vec2(0.0, 21.0),
+                    egui::Align2::CENTER_TOP,
+                    caption,
                     egui::FontId::monospace(10.0),
-                    sun_gold,
+                    ring_col,
+                );
+            }
+        }
+        if sun_selected {
+            if let Some(target_pos) =
+                project_world_point(camera_3d.target, camera_3d, viewport_rect)
+            {
+                let target_selected = selected_sun_handle == Some(SunGizmoHandle::Target);
+                let target_hover =
+                    hover.is_some_and(|h| h.distance(target_pos) <= GADGET_HIT_RADIUS_PX);
+                let col = if target_selected || target_hover {
+                    sun_target_amber
+                } else {
+                    sun_gold
+                };
+                let r = if target_selected { 9.5 } else { 7.5 };
+                let diamond = vec![
+                    target_pos + egui::vec2(0.0, -r),
+                    target_pos + egui::vec2(r, 0.0),
+                    target_pos + egui::vec2(0.0, r),
+                    target_pos + egui::vec2(-r, 0.0),
+                ];
+                painter.add(egui::Shape::convex_polygon(
+                    diamond,
+                    egui::Color32::from_rgba_unmultiplied(
+                        col.r(),
+                        col.g(),
+                        col.b(),
+                        if target_selected { 95 } else { 42 },
+                    ),
+                    Stroke::new(if target_selected { 2.0_f32 } else { 1.4_f32 }, col),
+                ));
+                painter.text(
+                    target_pos + egui::vec2(0.0, r + 9.0),
+                    egui::Align2::CENTER_TOP,
+                    if target_selected {
+                        "SUN TARGET (drag gizmo)"
+                    } else {
+                        "SUN TARGET (click)"
+                    },
+                    egui::FontId::monospace(9.5),
+                    col,
                 );
             }
         }
@@ -7103,6 +7862,7 @@ fn draw_scene_light_and_decal_badges(
     response: &egui::Response,
     scene: &SceneState,
     camera: &OrbitCamera,
+    selected_light_target: Option<NodeId>,
 ) {
     if scene.scene_lights.is_empty() && scene.decals.is_empty() {
         return;
@@ -7178,6 +7938,60 @@ fn draw_scene_light_and_decal_badges(
                 egui::FontId::monospace(9.5),
                 ring,
             );
+        }
+        if is_selected && scene_light_supports_target(light.kind) {
+            if let Some(target_world) = scene_light_target_world_pos(scene, light_id) {
+                if let Some(tp) = project_world_point(target_world, camera, viewport_rect) {
+                    let target_active = selected_light_target == Some(light_id);
+                    let target_hover =
+                        hover.is_some_and(|h| h.distance(tp) <= GADGET_HIT_RADIUS_PX);
+                    let target_col = if target_active || target_hover {
+                        egui::Color32::from_rgb(255, 224, 102)
+                    } else {
+                        tint
+                    };
+                    painter.line_segment(
+                        [sp, tp],
+                        Stroke::new(
+                            if target_active { 1.6_f32 } else { 1.1_f32 },
+                            egui::Color32::from_rgba_unmultiplied(
+                                target_col.r(),
+                                target_col.g(),
+                                target_col.b(),
+                                if target_active { 205 } else { 125 },
+                            ),
+                        ),
+                    );
+                    let dr = if target_active { 9.0 } else { 7.0 };
+                    let diamond = vec![
+                        tp + egui::vec2(0.0, -dr),
+                        tp + egui::vec2(dr, 0.0),
+                        tp + egui::vec2(0.0, dr),
+                        tp + egui::vec2(-dr, 0.0),
+                    ];
+                    painter.add(egui::Shape::convex_polygon(
+                        diamond,
+                        egui::Color32::from_rgba_unmultiplied(
+                            target_col.r(),
+                            target_col.g(),
+                            target_col.b(),
+                            if target_active { 95 } else { 42 },
+                        ),
+                        Stroke::new(if target_active { 2.0_f32 } else { 1.4_f32 }, target_col),
+                    ));
+                    painter.text(
+                        tp + egui::vec2(0.0, dr + 8.0),
+                        egui::Align2::CENTER_TOP,
+                        if target_active {
+                            "LIGHT TARGET (drag gizmo)"
+                        } else {
+                            "TARGET (click)"
+                        },
+                        egui::FontId::monospace(9.5),
+                        target_col,
+                    );
+                }
+            }
         }
     }
 
@@ -8848,5 +9662,197 @@ mod tests {
             },
         );
         assert!(scene.proportional_edit_radius > 0.75);
+    }
+
+    #[test]
+    fn group_gizmo_origin_anchors_at_child_bounds_center_and_empty_group_falls_back() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        history
+            .execute(
+                &mut scene,
+                Command::CreateGroupNode {
+                    name: "PropsGroup".to_string(),
+                    transform: Transform::default(),
+                    parent: None,
+                },
+            )
+            .expect("create group");
+        let group_id = scene.selected_node.expect("group id");
+
+        // Empty group falls back to its own local origin [0, 0, 0].
+        scene.selected_node = Some(group_id);
+        let empty_origin = active_gizmo_world_origin(&scene).expect("empty group origin");
+        assert!(empty_origin.abs_diff_eq(glam::Vec3::ZERO, 1e-4));
+
+        // Add a child mesh located far away at [50, 0, 50] under the Group at [0, 0, 0].
+        history
+            .execute(
+                &mut scene,
+                Command::CreatePrimitiveMesh {
+                    name: "FarCube".to_string(),
+                    kind: tessel_core::PrimitiveKind::Cube,
+                    size: 2.0,
+                    material: tessel_core::PaletteIndex::DEFAULT_ACTIVE,
+                },
+            )
+            .expect("create cube");
+        let child_id = scene.selected_node.expect("child id");
+        history
+            .execute(
+                &mut scene,
+                Command::SetNodeParent {
+                    node_id: child_id,
+                    parent: Some(group_id),
+                },
+            )
+            .expect("parent child");
+        history
+            .execute(
+                &mut scene,
+                Command::SetNodeTransform {
+                    node_id: child_id,
+                    transform: Transform {
+                        translation: glam::Vec3::new(50.0, 0.0, 50.0),
+                        rotation: glam::Quat::IDENTITY,
+                        scale: glam::Vec3::ONE,
+                    },
+                },
+            )
+            .expect("move child");
+
+        scene.selected_node = Some(group_id);
+        let (bmin, bmax) = selected_node_world_bounds(&scene, group_id).expect("group bounds");
+        let expected_center = (bmin + bmax) * 0.5;
+        let group_origin = active_gizmo_world_origin(&scene).expect("group gizmo origin");
+        assert!(
+            group_origin.abs_diff_eq(expected_center, 1e-4),
+            "expected group gizmo at child bounds center {expected_center:?}, got {group_origin:?}"
+        );
+        assert!(
+            group_origin.x > 48.0 && group_origin.z > 48.0,
+            "group gizmo should be near [50, _, 50], got {group_origin:?}"
+        );
+    }
+
+    #[test]
+    fn sun_origin_and_target_gizmo_drag_updates_azimuth_and_elevation() {
+        let mut cam = OrbitCamera::new();
+        cam.target = glam::Vec3::new(2.0, 1.0, -3.0);
+        let init_az = 0.8_f32;
+        let init_el = 0.7_f32;
+        let start_origin =
+            sun_handle_world_pos(&cam, (init_az, init_el), None, SunGizmoHandle::Origin);
+        let start_target =
+            sun_handle_world_pos(&cam, (init_az, init_el), None, SunGizmoHandle::Target);
+        assert!(start_target.abs_diff_eq(cam.target, 1e-5));
+
+        // Round-trip at zero delta preserves azimuth & elevation.
+        let (rt_az, rt_el) = apply_sun_gizmo_world_delta(
+            start_origin,
+            start_target,
+            SunGizmoHandle::Origin,
+            glam::Vec3::ZERO,
+        )
+        .expect("zero delta");
+        assert!((rt_az - init_az).abs() < 1e-4);
+        assert!((rt_el - init_el).abs() < 1e-4);
+
+        // Moving Origin upward (+Y) increases elevation.
+        let (_, higher_el) = apply_sun_gizmo_world_delta(
+            start_origin,
+            start_target,
+            SunGizmoHandle::Origin,
+            glam::Vec3::new(0.0, 3.0, 0.0),
+        )
+        .expect("origin +Y");
+        assert!(higher_el > init_el && higher_el <= MAX_SUN_ELEVATION);
+
+        // Moving Target upward (+Y) lowers Origin-Target vector, decreasing elevation.
+        let (_, lower_el) = apply_sun_gizmo_world_delta(
+            start_origin,
+            start_target,
+            SunGizmoHandle::Target,
+            glam::Vec3::new(0.0, 2.0, 0.0),
+        )
+        .expect("target +Y");
+        assert!(lower_el < init_el && lower_el >= MIN_SUN_ELEVATION);
+    }
+
+    #[test]
+    fn spot_and_rim_light_target_gizmo_drag_updates_light_rotation() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        let down_rot = tessel_core::quat_from_light_direction(glam::Vec3::NEG_Y).expect("down rot");
+        history
+            .execute(
+                &mut scene,
+                Command::AddLightNode {
+                    name: "KeySpot".to_string(),
+                    light: tessel_core::SceneLight {
+                        kind: tessel_core::SceneLightKind::Spot,
+                        range: 10.0,
+                        ..tessel_core::SceneLight::default()
+                    },
+                    transform: Transform {
+                        translation: glam::Vec3::new(0.0, 4.0, 0.0),
+                        rotation: down_rot,
+                        scale: glam::Vec3::ONE,
+                    },
+                    parent: None,
+                },
+            )
+            .expect("create spot");
+        let spot_id = scene.selected_node.expect("spot id");
+        history
+            .execute(
+                &mut scene,
+                Command::AddLightNode {
+                    name: "FillPoint".to_string(),
+                    light: tessel_core::SceneLight {
+                        kind: tessel_core::SceneLightKind::Point,
+                        ..tessel_core::SceneLight::default()
+                    },
+                    transform: Transform {
+                        translation: glam::Vec3::new(2.0, 2.0, 0.0),
+                        ..Transform::default()
+                    },
+                    parent: None,
+                },
+            )
+            .expect("create point");
+        let point_id = scene.selected_node.expect("point id");
+
+        assert!(scene_light_target_world_pos(&scene, point_id).is_none());
+        let initial_target =
+            scene_light_target_world_pos(&scene, spot_id).expect("spot target world pos");
+        assert!(initial_target.y < 4.0);
+
+        // Drag the Spot light target to [+6, 0, +4] and verify its world emission direction aims there.
+        let start_tx = scene.nodes.get(&spot_id).expect("spot node").transform;
+        let origin = tessel_core::light_node_world_matrix(&scene, spot_id)
+            .transform_point3(glam::Vec3::ZERO);
+        let desired_target = glam::Vec3::new(6.0, 0.0, 4.0);
+        let next_tx =
+            compute_light_target_transform(start_tx, glam::Quat::IDENTITY, origin, desired_target)
+                .expect("updated light transform");
+        history
+            .execute(
+                &mut scene,
+                Command::SetNodeTransform {
+                    node_id: spot_id,
+                    transform: next_tx,
+                },
+            )
+            .expect("commit light transform");
+
+        let updated_dir = tessel_core::light_direction_from_world_matrix(
+            tessel_core::light_node_world_matrix(&scene, spot_id),
+        );
+        let expected_dir = (desired_target - origin).normalize();
+        assert!(
+            updated_dir.dot(expected_dir) > 0.999,
+            "spot light should aim at {desired_target:?}: got {updated_dir:?} vs {expected_dir:?}"
+        );
     }
 }

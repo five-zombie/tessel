@@ -5,7 +5,11 @@ use glam::Vec3;
 use tessel_core::{AppMode, EdgeId, NodeId, SceneState, SubElementMode, VoxelCoord};
 use wgpu::util::DeviceExt;
 
-use crate::camera::{GizmoAxis, TransformGizmoMode, GIZMO_PLANE_MAX, GIZMO_PLANE_MIN};
+use crate::camera::{
+    gizmo_world_axis_len, GizmoAxis, OrbitCamera, TransformGizmoMode, GIZMO_PLANE_MAX,
+    GIZMO_PLANE_MIN,
+};
+use crate::human_clay::WalkthroughHelperVisual;
 use crate::shaders;
 use crate::vertex::CameraUniform;
 
@@ -42,7 +46,7 @@ pub struct PlacementGhost {
     pub half_extents: [f32; 3],
 }
 
-/// 3D capsule visual representation for `Spawn Character Helper` during `View Renderer` walkthroughs (`§5.1`).
+/// 3D helper visual representation for `Spawn Character Helper` during `View Renderer` walkthroughs (`§5.1`, `HC1–HC2`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WalkthroughCapsuleOverlay {
     pub feet_position: [f32; 3],
@@ -51,6 +55,11 @@ pub struct WalkthroughCapsuleOverlay {
     pub yaw: f32,
     pub grounded: bool,
     pub blocked_by_wall: bool,
+    pub visual: WalkthroughHelperVisual,
+    /// Procedural walk-cycle phase in radians (`[0, TAU)`), advanced by horizontal travel distance.
+    pub walk_phase: f32,
+    /// Smoothed walk-cycle amplitude blend (`0.0` idle, `1.0` full stride).
+    pub walk_blend: f32,
 }
 
 impl OverlayPass {
@@ -164,6 +173,7 @@ impl OverlayPass {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         scene: &SceneState,
+        camera: &OrbitCamera,
         hover_voxel: Option<VoxelCoord>,
         active_gizmo_axis: Option<GizmoAxis>,
         gizmo_mode: TransformGizmoMode,
@@ -178,9 +188,19 @@ impl OverlayPass {
 
         if scene.view_renderer.active {
             // Read-only View Renderer walkthrough: suppress authoring overlays (wireframes, bones,
-            // gizmos, placement ghosts) and draw only the spawned test character capsule when active.
+            // gizmos, placement ghosts). Draw full wireframe capsule when `WireframeCapsule` is
+            // selected, or a subtle ground contact warning ring when `HumanClay` hits a wall.
             if let Some(capsule) = walkthrough_capsule {
-                push_walkthrough_capsule(&mut lines, capsule);
+                match capsule.visual {
+                    WalkthroughHelperVisual::WireframeCapsule => {
+                        push_walkthrough_capsule(&mut lines, capsule);
+                    }
+                    WalkthroughHelperVisual::HumanClay => {
+                        if capsule.blocked_by_wall {
+                            push_walkthrough_wall_ring(&mut lines, capsule);
+                        }
+                    }
+                }
             }
         } else {
             match scene.active_mode {
@@ -322,45 +342,34 @@ impl OverlayPass {
                     if let Some(override_origin) = gizmo_origin_override {
                         let world_origin = Vec3::from_array(override_origin);
                         if world_origin.is_finite() {
-                            push_move_gizmo(&mut lines, world_origin, active_gizmo_axis);
+                            let axis_len = gizmo_world_axis_len(camera, world_origin);
+                            push_move_gizmo(&mut lines, world_origin, active_gizmo_axis, axis_len);
                         }
                     } else if let Some(selected_id) = scene.selected_node {
-                        let rig_visible = scene
-                            .character_rig
-                            .as_ref()
-                            .and_then(|r| r.node_visibility.get(&selected_id).copied())
-                            .unwrap_or(true);
-                        if rig_visible && scene.nodes.get(&selected_id).is_some_and(|n| n.visible) {
-                            let maybe_origin = if scene.is_mesh_edit_active() {
-                                scene.active_edit_gizmo_origin()
-                            } else {
-                                Some(
-                                    scene
-                                        .node_world_matrix(selected_id)
-                                        .transform_point3(Vec3::ZERO),
-                                )
-                            };
-                            if let Some(world_origin) = maybe_origin.filter(|o| o.is_finite()) {
-                                match gizmo_mode {
-                                    TransformGizmoMode::Move => {
-                                        push_move_gizmo(
-                                            &mut lines,
-                                            world_origin,
-                                            active_gizmo_axis,
-                                        );
-                                    }
-                                    TransformGizmoMode::Rotate => {
-                                        // Rendered in screen-space as a floating circular trackball disc in tessel-app.
-                                    }
-                                    TransformGizmoMode::Scale => {
-                                        let world_rot = node_world_rotation(scene, selected_id);
-                                        push_scale_gizmo(
-                                            &mut lines,
-                                            world_origin,
-                                            world_rot,
-                                            active_gizmo_axis,
-                                        );
-                                    }
+                        if let Some(world_origin) = gizmo_world_origin_for_node(scene, selected_id)
+                        {
+                            let axis_len = gizmo_world_axis_len(camera, world_origin);
+                            match gizmo_mode {
+                                TransformGizmoMode::Move => {
+                                    push_move_gizmo(
+                                        &mut lines,
+                                        world_origin,
+                                        active_gizmo_axis,
+                                        axis_len,
+                                    );
+                                }
+                                TransformGizmoMode::Rotate => {
+                                    // Rendered in screen-space as a floating circular trackball disc in tessel-app.
+                                }
+                                TransformGizmoMode::Scale => {
+                                    let world_rot = node_world_rotation(scene, selected_id);
+                                    push_scale_gizmo(
+                                        &mut lines,
+                                        world_origin,
+                                        world_rot,
+                                        active_gizmo_axis,
+                                        axis_len,
+                                    );
                                 }
                             }
                         }
@@ -463,6 +472,23 @@ fn push_line(out: &mut Vec<OverlayVertex>, a: Vec3, b: Vec3, color: [f32; 4]) {
         position: b.to_array(),
         color,
     });
+}
+
+fn push_walkthrough_wall_ring(out: &mut Vec<OverlayVertex>, capsule: WalkthroughCapsuleOverlay) {
+    let feet = Vec3::from_array(capsule.feet_position);
+    if !feet.is_finite() || !capsule.radius.is_finite() {
+        return;
+    }
+    let r = capsule.radius.clamp(0.10, 1.50);
+    let warn_color = [0.98, 0.34, 0.34, 0.95];
+    const SEGS: usize = 20;
+    for i in 0..SEGS {
+        let a0 = (i as f32 / SEGS as f32) * std::f32::consts::TAU;
+        let a1 = ((i + 1) as f32 / SEGS as f32) * std::f32::consts::TAU;
+        let p0 = feet + Vec3::new(a0.cos() * r, 0.03, a0.sin() * r);
+        let p1 = feet + Vec3::new(a1.cos() * r, 0.03, a1.sin() * r);
+        push_line(out, p0, p1, warn_color);
+    }
 }
 
 fn push_walkthrough_capsule(out: &mut Vec<OverlayVertex>, capsule: WalkthroughCapsuleOverlay) {
@@ -583,7 +609,116 @@ fn push_wire_box(out: &mut Vec<OverlayVertex>, min: Vec3, max: Vec3, color: [f32
     }
 }
 
-fn push_move_gizmo(out: &mut Vec<OverlayVertex>, origin: Vec3, active: Option<GizmoAxis>) {
+fn transform_aabb_world(mat: glam::Mat4, min: Vec3, max: Vec3) -> (Vec3, Vec3) {
+    let mut wmin = Vec3::splat(f32::INFINITY);
+    let mut wmax = Vec3::splat(f32::NEG_INFINITY);
+    for dx in [min.x, max.x] {
+        for dy in [min.y, max.y] {
+            for dz in [min.z, max.z] {
+                let p = mat.transform_point3(Vec3::new(dx, dy, dz));
+                wmin = wmin.min(p);
+                wmax = wmax.max(p);
+            }
+        }
+    }
+    (wmin, wmax)
+}
+
+fn node_subtree_world_bounds(
+    scene: &SceneState,
+    node_id: NodeId,
+    depth: usize,
+) -> Option<(Vec3, Vec3)> {
+    if depth >= 16 || !is_lowpoly_node_effectively_visible(scene, node_id) {
+        return None;
+    }
+    let node = scene.nodes.get(&node_id)?;
+    if node.kind == tessel_core::NodeKind::Group {
+        let mut wmin = Vec3::splat(f32::INFINITY);
+        let mut wmax = Vec3::splat(f32::NEG_INFINITY);
+        let mut any = false;
+        for (&cid, cnode) in &scene.nodes {
+            if cnode.parent == Some(node_id) {
+                if let Some((cmin, cmax)) = node_subtree_world_bounds(scene, cid, depth + 1) {
+                    wmin = wmin.min(cmin);
+                    wmax = wmax.max(cmax);
+                    any = true;
+                }
+            }
+        }
+        return (any && wmin.is_finite() && wmax.is_finite()).then_some((wmin, wmax));
+    }
+    if let Some(mesh) = scene.lowpoly_meshes.get(&node_id) {
+        if !mesh.vertices.is_empty() {
+            let (lmin, lmax) = mesh.bounds();
+            let (wmin, wmax) = transform_aabb_world(scene.node_world_matrix(node_id), lmin, lmax);
+            return (wmin.is_finite() && wmax.is_finite()).then_some((wmin, wmax));
+        }
+    }
+    if let Some(vol) = scene.voxel_volumes.get(&node_id) {
+        if !vol.is_empty() {
+            let s = scene.unit_scale;
+            let mut min_c = glam::IVec3::splat(i32::MAX);
+            let mut max_c = glam::IVec3::splat(i32::MIN);
+            for (coord, _) in vol.iter_voxels() {
+                min_c = min_c.min(glam::IVec3::new(coord.x, coord.y, coord.z));
+                max_c = max_c.max(glam::IVec3::new(coord.x, coord.y, coord.z));
+            }
+            let lmin = min_c.as_vec3() * s;
+            let lmax = (max_c + glam::IVec3::ONE).as_vec3() * s;
+            let (wmin, wmax) = transform_aabb_world(scene.node_world_matrix(node_id), lmin, lmax);
+            return (wmin.is_finite() && wmax.is_finite()).then_some((wmin, wmax));
+        }
+    }
+    if let Some(decal) = scene.decals.get(&node_id) {
+        let ext = Vec3::from_array(decal.box_extents).max(Vec3::splat(0.01));
+        let (wmin, wmax) = transform_aabb_world(
+            tessel_core::decal_node_world_matrix(scene, node_id),
+            -ext,
+            ext,
+        );
+        return (wmin.is_finite() && wmax.is_finite()).then_some((wmin, wmax));
+    }
+    if scene.scene_lights.contains_key(&node_id) {
+        let p = tessel_core::light_node_world_matrix(scene, node_id).transform_point3(Vec3::ZERO);
+        return p.is_finite().then_some((p, p));
+    }
+    None
+}
+
+/// Resolves the authoritative 3D gizmo world-space anchor for `node_id` (`G4`):
+/// - In Low-Poly Edit Mode: selected sub-element centroid.
+/// - For `NodeKind::Group` with visible children: center of the aggregated child world bounds.
+/// - Otherwise: node world origin.
+pub fn gizmo_world_origin_for_node(scene: &SceneState, node_id: NodeId) -> Option<Vec3> {
+    if !is_lowpoly_node_effectively_visible(scene, node_id) {
+        return None;
+    }
+    let node = scene.nodes.get(&node_id)?;
+    if scene.is_mesh_edit_active() {
+        return scene.active_edit_gizmo_origin().filter(|o| o.is_finite());
+    }
+    if node.kind == tessel_core::NodeKind::Group {
+        if let Some((wmin, wmax)) = node_subtree_world_bounds(scene, node_id, 0) {
+            let center = (wmin + wmax) * 0.5;
+            if center.is_finite() {
+                return Some(center);
+            }
+        }
+    }
+    let pos = scene
+        .node_world_matrix(node_id)
+        .transform_point3(Vec3::ZERO);
+    pos.is_finite().then_some(pos)
+}
+
+fn push_move_gizmo(
+    out: &mut Vec<OverlayVertex>,
+    origin: Vec3,
+    active: Option<GizmoAxis>,
+    axis_len: f32,
+) {
+    let scale = (axis_len / GIZMO_AXIS_LEN).max(0.05);
     let axes = [
         (GizmoAxis::X, Vec3::X, [0.95, 0.30, 0.30, 1.0]),
         (GizmoAxis::Y, Vec3::Y, [0.35, 0.88, 0.42, 1.0]),
@@ -604,7 +739,7 @@ fn push_move_gizmo(out: &mut Vec<OverlayVertex>, origin: Vec3, active: Option<Gi
         } else {
             base_color
         };
-        let tip = origin + dir * GIZMO_AXIS_LEN;
+        let tip = origin + dir * axis_len;
         push_line(out, origin, tip, color);
 
         // Simple 3D arrowhead fins
@@ -614,8 +749,8 @@ fn push_move_gizmo(out: &mut Vec<OverlayVertex>, origin: Vec3, active: Option<Gi
             dir.cross(Vec3::X).normalize()
         };
         let ortho_b = dir.cross(ortho_a).normalize();
-        let back = tip - dir * 0.12;
-        let spread = 0.045;
+        let back = tip - dir * (0.12 * scale);
+        let spread = 0.045 * scale;
         push_line(out, tip, back + ortho_a * spread, color);
         push_line(out, tip, back - ortho_a * spread, color);
         push_line(out, tip, back + ortho_b * spread, color);
@@ -623,6 +758,8 @@ fn push_move_gizmo(out: &mut Vec<OverlayVertex>, origin: Vec3, active: Option<Gi
     }
 
     // Planar move square handles (XY = blue normal Z, XZ = green normal Y, YZ = red normal X).
+    let p_min = GIZMO_PLANE_MIN * scale;
+    let p_max = GIZMO_PLANE_MAX * scale;
     let planes = [
         (GizmoAxis::XY, Vec3::X, Vec3::Y, [0.32, 0.58, 0.96, 0.95]),
         (GizmoAxis::XZ, Vec3::X, Vec3::Z, [0.35, 0.88, 0.42, 0.95]),
@@ -634,10 +771,10 @@ fn push_move_gizmo(out: &mut Vec<OverlayVertex>, origin: Vec3, active: Option<Gi
         } else {
             base_color
         };
-        let p00 = origin + u * GIZMO_PLANE_MIN + v * GIZMO_PLANE_MIN;
-        let p10 = origin + u * GIZMO_PLANE_MAX + v * GIZMO_PLANE_MIN;
-        let p11 = origin + u * GIZMO_PLANE_MAX + v * GIZMO_PLANE_MAX;
-        let p01 = origin + u * GIZMO_PLANE_MIN + v * GIZMO_PLANE_MAX;
+        let p00 = origin + u * p_min + v * p_min;
+        let p10 = origin + u * p_max + v * p_min;
+        let p11 = origin + u * p_max + v * p_max;
+        let p01 = origin + u * p_min + v * p_max;
         push_line(out, p00, p10, color);
         push_line(out, p10, p11, color);
         push_line(out, p11, p01, color);
@@ -679,14 +816,16 @@ fn push_scale_gizmo(
     origin: Vec3,
     world_rot: glam::Quat,
     active: Option<GizmoAxis>,
+    axis_len: f32,
 ) {
+    let scale = (axis_len / GIZMO_AXIS_LEN).max(0.05);
     let axes = [
         (GizmoAxis::X, world_rot * Vec3::X, [0.95, 0.30, 0.30, 1.0]),
         (GizmoAxis::Y, world_rot * Vec3::Y, [0.35, 0.88, 0.42, 1.0]),
         (GizmoAxis::Z, world_rot * Vec3::Z, [0.32, 0.58, 0.96, 1.0]),
     ];
     let highlight = [1.0, 0.92, 0.40, 1.0];
-    let half = Vec3::splat(0.055);
+    let half = Vec3::splat(0.055 * scale);
 
     for (axis, dir, base_color) in axes {
         let color = if active == Some(axis) {
@@ -694,7 +833,7 @@ fn push_scale_gizmo(
         } else {
             base_color
         };
-        let tip = origin + dir * GIZMO_AXIS_LEN;
+        let tip = origin + dir * axis_len;
         push_line(out, origin, tip, color);
         push_wire_box(out, tip - half, tip + half, color);
     }
@@ -1596,7 +1735,7 @@ mod tests {
     #[test]
     fn ux1_push_move_gizmo_emits_axis_arrows_and_planar_squares() {
         let mut lines = Vec::new();
-        push_move_gizmo(&mut lines, Vec3::ZERO, Some(GizmoAxis::XZ));
+        push_move_gizmo(&mut lines, Vec3::ZERO, Some(GizmoAxis::XZ), GIZMO_AXIS_LEN);
         // 3 axes * (1 shaft + 4 arrowhead fins) = 15 segments (30 verts)
         // 3 planes * (4 border + 2 diagonal hatch) = 18 segments (36 verts)
         assert_eq!(lines.len(), 66);

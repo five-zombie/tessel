@@ -56,6 +56,9 @@
         "post-v5-9-human-friendly-gui-ergonomics-plan.md": { "title": "Human-Friendly GUI Editing, Viewport Gizmos & Poly Edit Mode", "order": 31 },
         "post-v5-9-studio-ui-layout-and-view-menu-plan.md": { "title": "Studio UI Layout, View Menu Checkboxes & Panel Ergonomics", "order": 32 },
         "post-v5-9-audit-remaining-closure-and-enhancements-plan.md": { "title": "Audit Remaining Closure & Enhancements", "order": 33 },
+        "post-v5-9-screen-space-move-scale-gizmo-plan.md": { "title": "Screen-Space Constant Move & Scale Gizmo", "order": 34 },
+        "post-v5-9-human-clay-spawn-helper-plan.md": { "title": "Spawn Character Helper Solid 3D Human Clay Proxy", "order": 35 },
+        "post-v5-9-internal-math-engine-plan.md": { "title": "Internal Math, Spatial, Terrain & Physics Engine", "order": 36 },
         "post-v5-9-tesselstudio-modular-format-plan.md": { "title": "[URGENT P0] Modular .tessel & .tesselstudio, type_file, Two-Tier tessel_change, View Renderer & Perf", "order": 0 }
       }
     },

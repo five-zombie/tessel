@@ -116,6 +116,51 @@ impl PanBounds {
 pub const GIZMO_PLANE_MIN: f32 = 0.20;
 /// Outer offset (meters, normalized to default `GIZMO_AXIS_LEN = 0.85`) of Move gizmo planar handles.
 pub const GIZMO_PLANE_MAX: f32 = 0.44;
+/// Target fraction of visible viewport height occupied by a single gizmo axis (`~0.85m` at `d = 9m`, `fov = 45°`).
+pub const GIZMO_SCREEN_HEIGHT_FRACTION: f32 = 0.114;
+/// Minimum world-space gizmo axis length (meters) so gizmos never collapse when zoomed very close.
+pub const MIN_GIZMO_WORLD_AXIS_LEN: f32 = 0.08;
+/// Maximum world-space gizmo axis length (meters) for large-scale scenes (`MAX_CAMERA_DISTANCE = 1000m`).
+pub const MAX_GIZMO_WORLD_AXIS_LEN: f32 = 250.0;
+
+/// Computes a world-space gizmo axis length at `world_origin` so Move & Scale gizmos maintain
+/// a constant visual size on screen across both Perspective and Orthographic cameras (`G1`).
+pub fn gizmo_world_axis_len(camera: &OrbitCamera, world_origin: Vec3) -> f32 {
+    let safe_fov = if camera.fov_y_radians.is_finite() {
+        camera.fov_y_radians.clamp(0.05, 2.8)
+    } else {
+        OrbitCamera::DEFAULT_FOV_Y_RADIANS
+    };
+    let tan_half_fov = (safe_fov * 0.5).tan();
+    let world_height = if camera.orthographic {
+        2.0 * (camera.safe_distance() * tan_half_fov).max(0.05)
+    } else {
+        let eff_dist = if world_origin.is_finite() {
+            let cam_pos = camera.position();
+            let forward = (camera.target - cam_pos).normalize_or_zero();
+            let depth = (world_origin - cam_pos).dot(forward);
+            if depth.is_finite() && depth > 0.05 {
+                depth
+            } else {
+                let euclid = (world_origin - cam_pos).length();
+                if euclid.is_finite() && euclid > 0.05 {
+                    euclid
+                } else {
+                    camera.safe_distance()
+                }
+            }
+        } else {
+            camera.safe_distance()
+        };
+        2.0 * eff_dist * tan_half_fov
+    };
+    let len = world_height * GIZMO_SCREEN_HEIGHT_FRACTION;
+    if len.is_finite() {
+        len.clamp(MIN_GIZMO_WORLD_AXIS_LEN, MAX_GIZMO_WORLD_AXIS_LEN)
+    } else {
+        0.85
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GizmoAxis {
@@ -781,8 +826,8 @@ pub fn pick_move_gizmo(
         else {
             continue;
         };
-        if s >= 0.05
-            && s <= axis_len + 0.12
+        if s >= 0.05 * scale
+            && s <= axis_len + 0.12 * scale
             && dist <= hit_radius
             && best.is_none_or(|(_, best_d)| dist < best_d)
         {
@@ -1116,5 +1161,77 @@ mod tests {
         let pt = intersect_ray_plane(Vec3::new(2.0, 5.0, -3.0), Vec3::NEG_Y, Vec3::ZERO, Vec3::Y)
             .unwrap();
         assert!((pt - Vec3::new(2.0, 0.0, -3.0)).length() < 1e-5);
+    }
+
+    #[test]
+    fn gizmo_world_axis_len_scales_proportionally_1x_vs_100x_perspective_and_ortho() {
+        let mut cam_1x = OrbitCamera::new();
+        cam_1x.target = Vec3::ZERO;
+        cam_1x.set_distance(9.0);
+        let len_1x_persp = gizmo_world_axis_len(&cam_1x, Vec3::ZERO);
+        assert!(
+            (len_1x_persp - 0.85).abs() < 0.05,
+            "default distance should match ~0.85m, got {len_1x_persp}"
+        );
+
+        let mut cam_100x = cam_1x;
+        cam_100x.set_distance(900.0);
+        let len_100x_persp = gizmo_world_axis_len(&cam_100x, Vec3::ZERO);
+        let ratio_persp = len_100x_persp / len_1x_persp;
+        assert!(
+            (ratio_persp - 100.0).abs() < 0.5,
+            "100x camera distance should scale perspective gizmo ~100x, got ratio={ratio_persp}"
+        );
+
+        cam_1x.set_orthographic(true);
+        cam_100x.set_orthographic(true);
+        let len_1x_ortho = gizmo_world_axis_len(&cam_1x, Vec3::ZERO);
+        let len_100x_ortho = gizmo_world_axis_len(&cam_100x, Vec3::ZERO);
+        let ratio_ortho = len_100x_ortho / len_1x_ortho;
+        assert!(
+            (ratio_ortho - 100.0).abs() < 0.5,
+            "100x camera distance should scale orthographic gizmo ~100x, got ratio={ratio_ortho}"
+        );
+
+        // Clamping & non-finite safety
+        let mut cam_close = OrbitCamera::new();
+        cam_close.set_distance(MIN_CAMERA_DISTANCE);
+        assert!(gizmo_world_axis_len(&cam_close, cam_close.position()) >= MIN_GIZMO_WORLD_AXIS_LEN);
+        assert!(gizmo_world_axis_len(&cam_1x, Vec3::splat(f32::NAN)).is_finite());
+    }
+
+    #[test]
+    fn pick_move_gizmo_succeeds_at_100m_scale_with_screen_space_axis_len() {
+        let mut cam = OrbitCamera::new();
+        cam.target = Vec3::new(100.0, 20.0, -50.0);
+        cam.set_distance(180.0);
+        let origin = cam.target;
+        let axis_len = gizmo_world_axis_len(&cam, origin);
+        let scale = (axis_len / 0.85).max(0.05);
+        assert!(
+            axis_len > 10.0,
+            "180m camera should produce >10m world axis, got {axis_len}"
+        );
+
+        // Pick near the X axis arrowhead tip at 100m+ scale.
+        let hit_x = pick_move_gizmo(
+            origin + Vec3::new(axis_len * 0.92, 0.0, 60.0),
+            Vec3::NEG_Z,
+            origin,
+            axis_len,
+            0.16 * scale,
+        );
+        assert_eq!(hit_x, Some(GizmoAxis::X));
+
+        // Pick center of scaled XY planar square at 100m+ scale.
+        let mid_plane = (GIZMO_PLANE_MIN + GIZMO_PLANE_MAX) * 0.5 * scale;
+        let hit_xy = pick_move_gizmo(
+            origin + Vec3::new(mid_plane, mid_plane, 60.0),
+            Vec3::NEG_Z,
+            origin,
+            axis_len,
+            0.16 * scale,
+        );
+        assert_eq!(hit_xy, Some(GizmoAxis::XY));
     }
 }
