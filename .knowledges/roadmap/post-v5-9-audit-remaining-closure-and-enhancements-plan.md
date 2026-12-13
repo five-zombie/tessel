@@ -1,6 +1,6 @@
 # Post-v5.9 Audit Remaining Closure & Enhancements Plan
 
-**Status:** `IN_PROGRESS` (`AR1–AR2: DONE`; `AR3–AR5: PENDING`)
+**Status:** `IN_PROGRESS` (`AR1–AR2: DONE`; `AR3.1–AR3.2: DONE`; `AR3.3, AR4–AR5: PENDING`)
 
 ## Model Routing
 
@@ -38,7 +38,7 @@ Dokumen ini mengangkat seluruh item belum tuntas (`rules <root>/audit.md: 0`, `r
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **AR1** | Audit Formal (`au-001`–`au-003`, `au-005`–`au-028`: `rules audit.md` + `raw audit`) & `knl-view sources sync` | 0 (docs) | `false` | `low` | `low` | **`hydrogen`** | **`medium`** | `DONE` |
 | **AR2** | Security Hardening Converter v1/v2 (`au-003`), `tessel batch --format`, Interop `.glb` & Clean-Machine QA (`au-018`) | 2 (`io`, `app`) | `true` | `medium` | `high` | **`neon`** | **`medium`** | `DONE` |
-| **AR3** | Rendering, Shader & GPU Pipeline Enhancements (`au-007`, `au-008`, `au-014`–`au-016`, `au-020`, `au-021`, `au-023`, `au-027`) | 2 (`render`, `core`) | `false` | `high` | `high` | **`neon`** | **`xhigh`** | `PENDING` |
+| **AR3** | Rendering, Shader & GPU Pipeline Enhancements (`au-007`, `au-008`, `au-014`–`au-016`, `au-020`, `au-021`, `au-023`, `au-027`) | 2 (`render`, `core`) | `false` | `high` | `high` | **`neon`** | **`xhigh`** | `PARTIAL` (`AR3.1–AR3.2: DONE`, `AR3.3: PENDING`) |
 | **AR4** | Geometry, Baking & glTF I/O Enhancements (`au-021`, `au-022`, `au-024`–`au-028`) | 2 (`core`, `io`) | `true` | `high` | `medium` | **`neon`** | **`xhigh`** | `PENDING` |
 | **AR5** | MCP Server Session Token, History Inspect/Undo, Lossy WebP & Export SSE (`au-013`, `au-019`) | 2 (`ai`, `app`) | `true` | `medium` | `medium` | **`neon`** | **`medium`** | `PENDING` |
 
@@ -57,15 +57,15 @@ Dokumen ini mengangkat seluruh item belum tuntas (`rules <root>/audit.md: 0`, `r
    - Tambah flag eksplisit `--format asset|studio` pada `tessel batch --save` untuk membuat bundel direktori v3 `.tessel` tanpa mengandalkan ekstensi (`verify_t3.py` 13/13).
    - Integrasikan uji interop `.glb` *headless* (Godot 4.7.2 headless import `PASS` via `verify_glb_interop.py`) dan *smoke test clean-machine* Windows/macOS di pipeline rilis `.github/workflows/cd.yml` (recorded in `.knowledges/roasted/phase-ar2-audit_v1.md`).
 
-### Fase AR3 — Rendering, Shader & GPU Pipeline Enhancements (`PENDING`)
-1. **GPU Culling, Arena & Skinning (`au-007`, `au-008`, `au-020`)**:
-   - *Indirect multi-draw* (`multi_draw_indexed_indirect`) + per-arena *frustum* & *hierarchical* software/GPU Hi-Z occlusion culling untuk *occluder* gabungan multi-dinding.
-   - GPU *skinning* untuk karakter *rigged* agar animasi bebas *re-upload* vertex CPU, *sub-allocation*/*compaction* `GroupArenaPool`, serta opsi *cascade shadow map split* Near/Mid (`0–10m`).
-2. **SSAO, Dissolve, Reflections, DoF & Post-Process (`au-014`–`au-016`)**:
-   - Opsi *half-resolution* SSAO dengan *bilateral upsample*, dukungan *alpha-mask cutout* pada *prepass* SSAO, dan pemisahan modulasi ambient/IBL pada `mesh_3d.wgsl`.
-   - Evaluasi *noise dissolve* di `shadow_depth.wgsl` serta opsi *emissive dissolve burn-edge* untuk VFX.
-   - Dukungan *planar reflection* pada bidang miring/arbitrer + kontrol *blur roughness* multi-mip, *half-res* DoF dengan *depth-aware bilateral upsample*, dan LUT *color grading* 3D (`.cube`).
-3. **Decals, Triplanar, Live Modifiers & HDR Lightmap (`au-020`, `au-021`, `au-023`, `au-027`)**:
+### Fase AR3 — Rendering, Shader & GPU Pipeline Enhancements (`PARTIAL` — `AR3.1–AR3.2: DONE`, `AR3.3: PENDING`)
+1. **GPU Culling, Arena & Skinning (`AR3.1`, `au-007`, `au-008`, `au-020` — `DONE`)**:
+   - `IndirectDrawPool` (`multi_draw_indexed_indirect` dengan fallback `draw_indexed_indirect`/`draw_indexed`), per-arena frustum culling (`FrustumPlanes::intersects_aabb`), dan `SoftwareHiZBuffer` (`64×32` 6-mip max-depth pyramid dengan `rasterize_convex_poly_inner_conservative`) untuk multi-wall combined occlusion culling (`>= 2` occluders).
+   - Compute-shader LBS `GpuSkinningPool` (`gpu_skinning.wgsl`) tanpa *re-upload* vertex CPU, `SlabAllocator` sub-allocation + GPU-to-GPU `compact()` pada `GroupArenaPool`, serta 2-layer `Depth32Float` `D2Array` directional cascade shadow map Near (`0–10m`) / Mid (`0–45m`) dengan `LightingSettings::{shadow_cascade_enabled, shadow_cascade_split_m}` (terverifikasi via `smoke_ar3_1_indirect_multidraw_slab_compaction_gpu_skinning_and_cascade_shadows`, dicatat di [`.knowledges/roasted/phase-ar3-1-2-audit_v1.md`](../roasted/phase-ar3-1-2-audit_v1.md)).
+2. **SSAO, Dissolve, Reflections, DoF & Post-Process (`AR3.2`, `au-014`–`au-016` — `DONE`)**:
+   - Half-resolution SSAO (`ssao_half_res`) dengan joint depth/normal bilateral upsample (`ssao_upsample.wgsl`), alpha-mask cutout & 3D noise dissolve discard pada prepass SSAO (`ssao_gbuffer_cutout.wgsl`), serta pemisahan modulasi ambient/IBL-only di `mesh_3d.wgsl`.
+   - Evaluasi alpha cutout & noise dissolve di `shadow_depth_dissolve.wgsl` serta HDR emissive dissolve burn-edge VFX (`eval_dissolve_burn_edge`, `MaterialUniform` 192B, Palette Material LUT Row 3).
+   - Arbitrary/tilted-plane Householder reflection (`compute_arbitrary_planar_reflection_matrix`) + multi-mip (`PLANAR_REFL_MAX_MIPS = 5`) roughness blur (`planar_mip_blur.wgsl`), half-res bokeh DoF (`dof_half.wgsl`) dengan depth-aware bilateral upsample (`post_composite.wgsl`), serta undoable `ColorGradingLut3D` (`.cube` parser/validator `2..=65` & `texture_3d<f32>` `lut_intensity`) dengan parity bypass Draft/Clay/NPR (terverifikasi via `smoke_ar3_2_ssao_halfres_cutout_ambient_split_dissolve_shadow_burn_edge_tilted_planar_halfres_dof_and_cube_lut`, dicatat di [`.knowledges/roasted/phase-ar3-1-2-audit_v1.md`](../roasted/phase-ar3-1-2-audit_v1.md)).
+3. **Decals, Triplanar, Live Modifiers & HDR Lightmap (`AR3.3`, `au-020`, `au-021`, `au-023`, `au-027` — `PENDING`)**:
    - Upload *custom image texture* pada `DecalNode::texture_id` dan *normal-map blending* pada `DecalPass`.
    - Opsi *local-space triplanar mapping* untuk mesh bergerak/beranimasi, *live non-destructive modifier stack preview* sebelum `mesh_apply_modifiers`, serta dukungan HDR RGBM/`Rgba16Float` *lightmap* untuk intensitas GI `> 1.0`.
 

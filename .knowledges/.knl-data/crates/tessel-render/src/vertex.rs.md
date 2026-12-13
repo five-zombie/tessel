@@ -2,42 +2,43 @@
 
 - imports: 0 exact, 0 lazy (2 specifiers unresolved)
 - `finite_or` (function, line 4) calls 0 linked, 1 skipped (local-receiver 1)
-- `srgb_to_linear_f32` (function, line 13) calls 1 linked, 2 skipped (local-receiver 2)
-- `srgb_rgb_to_linear` (function, line 23) calls 6 linked, 3 skipped (local-receiver 3)
-- `pack_snorm8` (function, line 33) calls 1 linked, 3 skipped (local-receiver 3)
-- `unpack_snorm8` (function, line 40) calls 0 linked, 2 skipped (local-receiver 2)
-- `pack_unorm8` (function, line 46) calls 1 linked, 3 skipped (local-receiver 3)
-- `pack_vec3_scalar_snorm8` (function, line 53) calls 4 linked, 0 skipped
-- `pack_rgba_unorm8` (function, line 64) calls 4 linked, 0 skipped
-- `StudioVertex3D` (struct, line 102)
-- `StudioVertex3D.new` (method, line 159) calls 6 linked, 1 skipped (local-receiver 1)
-- `StudioVertex3D.unpack_normal` (method, line 188) calls 3 linked, 0 skipped
-- `StudioVertex3D.set_outline_normal` (method, line 198) calls 1 linked, 0 skipped
-- `StudioVertex3D.vertex_layout` (method, line 203)
-- `StructuralVertex` (struct, line 216)
-- `StructuralVertex.from_studio` (method, line 251) calls 0 linked, 3 skipped (local-receiver 3)
-- `StructuralVertex.position` (method, line 266) calls 0 linked, 3 skipped (local-receiver 3)
-- `StructuralVertex.vertex_layout` (method, line 275)
-- `GpuModelMatrix` (struct, line 287)
-- `GpuModelMatrix.default` (method, line 294) calls 0 linked, 1 skipped (local-receiver 1)
-- `GpuModelMatrix.from_mat4` (method, line 301) calls 0 linked, 1 skipped (local-receiver 1)
-- `InstanceRaw` (struct, line 312)
-- `InstanceRaw.default` (method, line 326) calls 0 linked, 1 skipped (local-receiver 1)
-- `InstanceRaw.identity_with_model` (method, line 367) calls 0 linked, 1 skipped (local-receiver 1)
-- `InstanceRaw.from_matrix` (method, line 373) calls 4 linked, 5 skipped (local-receiver 5)
-- `InstanceRaw.vertex_layout` (method, line 391)
-- `ClayUniform` (struct, line 404)
-- `ClayUniform.default` (method, line 420) calls 4 linked, 0 skipped
-- `ClayUniform.from_studio_config` (method, line 437) calls 4 linked, 4 skipped (local-receiver 4)
-- `CameraUniform` (struct, line 459)
-- `MaterialUniform` (struct, line 469)
-- `MaterialUniform.default` (method, line 497)
-- `ShadowMapUniform` (struct, line 518)
-- `ShadowMapUniform.default` (method, line 557) calls 2 linked, 2 skipped (local-receiver 2)
-- `GpuSceneLight` (struct, line 590)
-- `SceneLightsUniform` (struct, line 604)
-- `SceneLightsUniform.default` (method, line 611) calls 0 linked, 1 skipped (local-receiver 1)
-- `SceneLightsUniform.from_scene` (method, line 618) calls 3 linked, 15 skipped (local-receiver 15)
-- `mf4b_packed_vertex_and_gpu_transform_sizes_match_specs` (function, line 663)
-- `mf4b_snorm8_and_unorm8_packing_is_exact_on_cardinal_normals_and_nan_safe` (function, line 673) calls 2 linked, 0 skipped
-- `mf4b_clay_uniform_syncs_studio_render_config_fog` (function, line 711) calls 2 linked, 0 skipped
+- `f32_to_f16_bits` (function, line 13) calls 0 linked, 3 skipped (local-receiver 3)
+- `srgb_to_linear_f32` (function, line 40) calls 1 linked, 2 skipped (local-receiver 2)
+- `srgb_rgb_to_linear` (function, line 50) calls 6 linked, 3 skipped (local-receiver 3)
+- `pack_snorm8` (function, line 60) calls 1 linked, 3 skipped (local-receiver 3)
+- `unpack_snorm8` (function, line 67) calls 0 linked, 2 skipped (local-receiver 2)
+- `pack_unorm8` (function, line 73) calls 1 linked, 3 skipped (local-receiver 3)
+- `pack_vec3_scalar_snorm8` (function, line 80) calls 4 linked, 0 skipped
+- `pack_rgba_unorm8` (function, line 91) calls 4 linked, 0 skipped
+- `StudioVertex3D` (struct, line 129)
+- `StudioVertex3D.new` (method, line 186) calls 6 linked, 1 skipped (local-receiver 1)
+- `StudioVertex3D.unpack_normal` (method, line 215) calls 3 linked, 0 skipped
+- `StudioVertex3D.set_outline_normal` (method, line 225) calls 1 linked, 0 skipped
+- `StudioVertex3D.vertex_layout` (method, line 230)
+- `StructuralVertex` (struct, line 243)
+- `StructuralVertex.from_studio` (method, line 278) calls 0 linked, 3 skipped (local-receiver 3)
+- `StructuralVertex.position` (method, line 293) calls 0 linked, 3 skipped (local-receiver 3)
+- `StructuralVertex.vertex_layout` (method, line 302)
+- `GpuModelMatrix` (struct, line 314)
+- `GpuModelMatrix.default` (method, line 321) calls 0 linked, 1 skipped (local-receiver 1)
+- `GpuModelMatrix.from_mat4` (method, line 328) calls 0 linked, 1 skipped (local-receiver 1)
+- `InstanceRaw` (struct, line 339)
+- `InstanceRaw.default` (method, line 353) calls 0 linked, 1 skipped (local-receiver 1)
+- `InstanceRaw.identity_with_model` (method, line 394) calls 0 linked, 1 skipped (local-receiver 1)
+- `InstanceRaw.from_matrix` (method, line 400) calls 4 linked, 5 skipped (local-receiver 5)
+- `InstanceRaw.vertex_layout` (method, line 418)
+- `ClayUniform` (struct, line 431)
+- `ClayUniform.default` (method, line 447) calls 4 linked, 0 skipped
+- `ClayUniform.from_studio_config` (method, line 464) calls 4 linked, 4 skipped (local-receiver 4)
+- `CameraUniform` (struct, line 486)
+- `MaterialUniform` (struct, line 496)
+- `MaterialUniform.default` (method, line 526)
+- `ShadowMapUniform` (struct, line 549)
+- `ShadowMapUniform.default` (method, line 594) calls 2 linked, 3 skipped (local-receiver 3)
+- `GpuSceneLight` (struct, line 630)
+- `SceneLightsUniform` (struct, line 644)
+- `SceneLightsUniform.default` (method, line 651) calls 0 linked, 1 skipped (local-receiver 1)
+- `SceneLightsUniform.from_scene` (method, line 658) calls 3 linked, 15 skipped (local-receiver 15)
+- `mf4b_packed_vertex_and_gpu_transform_sizes_match_specs` (function, line 703)
+- `mf4b_snorm8_and_unorm8_packing_is_exact_on_cardinal_normals_and_nan_safe` (function, line 713) calls 2 linked, 0 skipped
+- `mf4b_clay_uniform_syncs_studio_render_config_fog` (function, line 751) calls 2 linked, 0 skipped

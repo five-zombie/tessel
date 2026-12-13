@@ -1,0 +1,21 @@
+# crates/tessel-render/src/skinning.rs
+
+- imports: 1 exact, 0 lazy (7 specifiers unresolved)
+- `GpuRestSkinVertex` (struct, line 21)
+- `GpuRestSkinVertex.new` (method, line 36) calls 19 linked, 10 skipped (local-receiver 10)
+- `GpuSkinMeshUniform` (struct, line 95)
+- `compute_skinned_world_aabb` (function, line 106) calls 0 linked, 13 skipped (local-receiver 11, external-callee 2)
+- `GpuSkinnedMeshEntry` (struct, line 143)
+- `GpuSkinningPool` (struct, line 158)
+- `GpuSkinningPool.new` (method, line 177) calls 1 linked, 26 skipped (local-receiver 15, external-callee 11)
+- `GpuSkinningPool.pose_generation` (method, line 287)
+- `GpuSkinningPool.dispatch_count` (method, line 291) calls 0 linked, 1 skipped (local-receiver 1)
+- `GpuSkinningPool.rest_upload_count` (method, line 295)
+- `GpuSkinningPool.has_mesh_with_fingerprint` (method, line 299) calls 0 linked, 2 skipped (local-receiver 2)
+- `GpuSkinningPool.upload_bone_matrices` (method, line 306) calls 2 linked, 17 skipped (local-receiver 14, external-callee 3)
+- `GpuSkinningPool.upsert_mesh` (method, line 347) calls 2 linked, 43 skipped (local-receiver 36, external-callee 7)
+- `GpuSkinningPool.retain_ids` (method, line 469) calls 0 linked, 2 skipped (local-receiver 2)
+- `GpuSkinningPool.dispatch_if_needed` (method, line 475) calls 0 linked, 14 skipped (local-receiver 13, external-callee 1)
+- `create_bone_bg` (function, line 499) calls 0 linked, 3 skipped (local-receiver 2, external-callee 1)
+- `hash_bytes` (function, line 514) calls 0 linked, 2 skipped (local-receiver 2)
+- `ar3_1_gpu_skinning_struct_layouts_and_bounds_computation` (function, line 528) calls 1 linked, 0 skipped

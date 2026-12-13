@@ -1,0 +1,16 @@
+# crates/tessel-core/src/scene/lut3d.rs
+
+- imports: 1 exact, 0 lazy (2 specifiers unresolved)
+- `ColorGradingLut3D` (struct, line 19)
+- `default_domain_min` (function, line 31)
+- `default_domain_max` (function, line 35)
+- `ColorGradingLut3D.identity` (method, line 41) calls 3 linked, 5 skipped (local-receiver 4, external-callee 1)
+- `ColorGradingLut3D.parse_cube` (method, line 68) calls 10 linked, 59 skipped (local-receiver 58, external-callee 1)
+- `ColorGradingLut3D.to_cube_string` (method, line 169) calls 2 linked, 7 skipped (local-receiver 7)
+- `ColorGradingLut3D.validate` (method, line 194) calls 4 linked, 12 skipped (local-receiver 11, external-callee 1)
+- `ColorGradingLut3D.validated` (method, line 222) calls 1 linked, 4 skipped (local-receiver 3, external-callee 1)
+- `ColorGradingLut3D.sample_trilinear` (method, line 233) calls 0 linked, 27 skipped (local-receiver 12, external-callee 15)
+- `ColorGradingLut3D.fingerprint` (method, line 282) calls 0 linked, 16 skipped (local-receiver 12, external-callee 4)
+- `parse_rgb_triple` (function, line 304) calls 1 linked, 18 skipped (local-receiver 17, external-callee 1)
+- `ar3_2_cube_lut_identity_roundtrip_and_trilinear_sampling` (function, line 331) calls 2 linked, 4 skipped (local-receiver 4)
+- `ar3_2_cube_lut_parses_custom_warm_grade_and_rejects_malformed` (function, line 345) calls 1 linked, 2 skipped (local-receiver 2)
