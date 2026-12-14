@@ -1,6 +1,6 @@
 # Post-v5.9 Dedicated 2D Pixel Preview & Voxel-Native View Renderer Plan
 
-**Status:** `IN_PROGRESS` (`PV1–PV2: DONE`, `PV3–PV4: PENDING`)
+**Status:** `IN_PROGRESS` (`PV1–PV3: DONE`, `PV4: PENDING`)
 
 ## Model Routing
 
@@ -38,7 +38,7 @@ required_model: neon
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **PV1** | **2D Pixel Preview** khusus `AppMode::Pixel` standalone (`1:1`/`2x`/`4x`/`Fit`, animasi loop, `3×3` tile wrap, background swatch) | 1 (`app`) | `false` | `medium` | `low` | **`hydrogen`** | Medium | `DONE` |
 | **PV2** | **Voxel Character Proxy** (`WalkthroughHelperVisual::VoxelCharacter`) berbasis blok kubus voxel di `tessel-render` & `tessel-app` | 2 (`render`, `app`) | `false` | `medium` | `low` | **`neon`** | Medium | `DONE` |
-| **PV3** | **Voxel View Renderer Mode** (`view_renderer_bar.rs`, `top_bar.rs`, `app.rs`): auto-pilih `VoxelCharacter` di `AppMode::Voxel` & opsi look-dev voxel | 1 (`app`) | `false` | `low` | `low` | **`hydrogen`** | Low | `PENDING` |
+| **PV3** | **Voxel View Renderer Mode** (`view_renderer_bar.rs`, `top_bar.rs`, `app.rs`): auto-pilih `VoxelCharacter` di `AppMode::Voxel` & opsi look-dev voxel | 1 (`app`) | `false` | `low` | `low` | **`hydrogen`** | Low | `DONE` |
 | **PV4** | Unit tests (`pixel_preview`, `voxel_character` bounds/faces, mode gating) & `gpu_smoke` headless | 2 (`render`, `app`) | `false` | `low` | `low` | **`neon`** | Low | `PENDING` |
 
 ---
@@ -67,7 +67,8 @@ required_model: neon
 2. **`crates/tessel-render/src/mesh_pass.rs`, `overlay_pass.rs`, `viewport.rs`, `lib.rs`**:
    - Upload & render buffer `VoxelCharacterMesh` ketika `WalkthroughCapsuleOverlay.visual == WalkthroughHelperVisual::VoxelCharacter`.
 
-### Fase PV3 — Voxel View Renderer Mode (`hydrogen`, `PENDING`)
+### Fase PV3 — Voxel View Renderer Mode (DONE)
+- *Implemented in:* `crates/tessel-app/src/app.rs`, `crates/tessel-app/src/ui/view_renderer_bar.rs`.
 1. **`crates/tessel-app/src/app.rs` & `ui/view_renderer_bar.rs`**:
    - Saat masuk `View Renderer` dari `AppMode::Voxel` (standalone), otomatis set `walkthrough_helper_visual = WalkthroughHelperVisual::VoxelCharacter` (toggle yang tersedia di bar: **`Voxel Char`** ↔ **`Capsule Wire`**, tanpa menampilkan `Human Clay`).
    - Di `AppMode::LowPoly` / `Character` / `TesselStudio`, default tetap `HumanClay` (opsi `Human Clay` / `Voxel Char` / `Capsule Wire` dapat dipilih di `TesselStudio`).

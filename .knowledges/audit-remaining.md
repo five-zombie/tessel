@@ -421,3 +421,12 @@
 - raw audit & no knl-view: 0
 - notes: `PV2` (`Voxel Character Proxy` in `tessel-render` & `tessel-app`): implemented `WalkthroughHelperVisual::VoxelCharacter` (`"Voxel Char"` + `is_solid()`), unit-height (`y in [0.0, 1.0]`, facing `-Z`) crisp flat-shaded voxel-block humanoid generator & 7-part articulated walk/jump transforms (`crates/tessel-render/src/voxel_character.rs`), `MeshPass` GPU buffers & `draw_voxel_character` (`structural_clay.wgsl`), `OverlayPass` wall-ring parity, `ViewportRenderer` dispatch, and `view_renderer_bar.rs` solid-proxy highlight parity. All workspace gates pass (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace -- --test-threads=1` 741/741 passed [tessel-core: 260, tessel-app: 163, tessel-ai: 138, tessel-render: 99 incl. 35/35 `gpu_smoke`, tessel-io: 81], `cargo tree -p tessel-core --depth 1` headless invariant, `knl-view sources sync` 81946 files / 5163 symbols / 13321 edges). Formal two-track audit (`rules <root>/audit.md` & raw audit) and `PV4` dedicated `gpu_smoke` render verification for `VoxelCharacter` remain unaudited.
 - potensi: Tambahkan uji `gpu_smoke` khusus untuk `WalkthroughHelperVisual::VoxelCharacter` di `PV4` dan lengkapi auto-selection + look-dev bar `AppMode::Voxel` di `PV3`, lalu tutup audit formal dua jalur untuk `PV1–PV4`.
+-------------
+- audit code: au-042
+- audit wave version: v5.9-pv3
+- audit plan ref: .knowledges/roadmap/post-v5-9-pixel-2d-preview-and-voxel-view-renderer-plan.md
+- phase/wave: PV3 (tessel-app)
+- rules <root>/audit.md : 0
+- raw audit & no knl-view: 0
+- notes: **Fase PV3 — Voxel View Renderer Mode** (`crates/tessel-app/src/app.rs`, `crates/tessel-app/src/ui/view_renderer_bar.rs`): implemented and passed `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test -p tessel-app` (163 passed), but has **not yet been audited** (pending PV4 tests & full code/UX audit).
+- potensi: Lengkapi unit test & `gpu_smoke` di `PV4`, lalu tutup audit kode & UX penuh dua jalur (`rules <root>/audit.md` dan `raw audit & no knl-view`).

@@ -80,6 +80,7 @@ struct StudioState {
     walkthrough_camera_view: ui::view_renderer_bar::WalkthroughCameraView,
     walkthrough_pointer_lock: bool,
     walkthrough_helper_visual: WalkthroughHelperVisual,
+    view_renderer_look_dev: ui::view_renderer_bar::ViewRendererLookDev,
     walkthrough_walk_phase: f32,
     walkthrough_walk_blend: f32,
     walkthrough_third_person_distance: f32,
@@ -1675,6 +1676,19 @@ impl StudioState {
         }
     }
 
+    fn active_view_renderer_workspace_kind(
+        &self,
+    ) -> ui::view_renderer_bar::ViewRendererWorkspaceKind {
+        let tab = self.tabs.active();
+        if tab.is_studio_workspace() {
+            ui::view_renderer_bar::ViewRendererWorkspaceKind::Studio
+        } else if tab.scene.active_mode == tessel_core::AppMode::Voxel {
+            ui::view_renderer_bar::ViewRendererWorkspaceKind::VoxelStandalone
+        } else {
+            ui::view_renderer_bar::ViewRendererWorkspaceKind::Standard3D
+        }
+    }
+
     fn set_view_renderer_mode(
         &mut self,
         active: bool,
@@ -1683,6 +1697,7 @@ impl StudioState {
     ) {
         self.finalize_active_tab_interactions(ctx);
         let tab = self.tabs.active_mut();
+        let was_active = tab.scene.view_renderer.active;
         let next_helper = helper.unwrap_or(tab.scene.view_renderer.active_helper);
         if let Err(err) = tab.history.execute(
             &mut tab.scene,
@@ -1695,6 +1710,21 @@ impl StudioState {
             return;
         }
         if active {
+            let ws_kind = self.active_view_renderer_workspace_kind();
+            if !was_active {
+                self.walkthrough_helper_visual = ws_kind.default_helper_visual();
+                let tab_ref = self.tabs.active();
+                self.view_renderer_look_dev = ui::view_renderer_bar::ViewRendererLookDev {
+                    sun_azimuth: tab_ref.scene.light_azimuth,
+                    sun_elevation: tab_ref.scene.light_elevation,
+                    shadow_preview: !tab_ref.scene.draft_mode,
+                };
+            } else if ws_kind == ui::view_renderer_bar::ViewRendererWorkspaceKind::VoxelStandalone
+                && self.walkthrough_helper_visual == WalkthroughHelperVisual::HumanClay
+            {
+                self.walkthrough_helper_visual = WalkthroughHelperVisual::VoxelCharacter;
+            }
+            let tab = self.tabs.active_mut();
             self.free_view = true;
             self.pan_view = false;
             self.walk_view = false;
@@ -1996,6 +2026,7 @@ impl Default for StudioState {
             walkthrough_camera_view: ui::view_renderer_bar::WalkthroughCameraView::ThirdPerson,
             walkthrough_pointer_lock: false,
             walkthrough_helper_visual: WalkthroughHelperVisual::HumanClay,
+            view_renderer_look_dev: ui::view_renderer_bar::ViewRendererLookDev::default(),
             walkthrough_walk_phase: 0.0,
             walkthrough_walk_blend: 0.0,
             walkthrough_third_person_distance: 4.5,
@@ -2325,17 +2356,33 @@ impl GpuState {
                         tab.showcase_camera_target = None;
                     }
                 }
-                if matches!(
-                    studio.scene_gadget_drag,
-                    Some(ui::viewport::SceneGadgetDrag::Sun { .. })
-                ) {
-                    tab.display_light_azimuth = tab.scene.light_azimuth;
-                    tab.display_light_elevation = tab.scene.light_elevation;
+                let (target_az, target_el, snap_light) = if tab.scene.view_renderer.active
+                    && !tab.is_studio_workspace()
+                    && tab.scene.active_mode == tessel_core::AppMode::Voxel
+                {
+                    (
+                        studio.view_renderer_look_dev.sun_azimuth,
+                        studio.view_renderer_look_dev.sun_elevation,
+                        true,
+                    )
+                } else {
+                    (
+                        tab.scene.light_azimuth,
+                        tab.scene.light_elevation,
+                        matches!(
+                            studio.scene_gadget_drag,
+                            Some(ui::viewport::SceneGadgetDrag::Sun { .. })
+                        ),
+                    )
+                };
+                if snap_light {
+                    tab.display_light_azimuth = target_az;
+                    tab.display_light_elevation = target_el;
                 } else if smooth_step_light(
                     &mut tab.display_light_azimuth,
                     &mut tab.display_light_elevation,
-                    tab.scene.light_azimuth,
-                    tab.scene.light_elevation,
+                    target_az,
+                    target_el,
                     dt,
                 ) {
                     ctx.request_repaint();
@@ -2754,9 +2801,12 @@ impl GpuState {
                 );
             }
             if studio.tabs.active().scene.view_renderer.active {
+                let ws_kind = studio.active_view_renderer_workspace_kind();
                 let bar_act = ui::view_renderer_bar::show_view_renderer_bar(
                     ctx,
                     studio.tabs.active().scene.view_renderer,
+                    ws_kind,
+                    studio.view_renderer_look_dev,
                     studio.walkthrough_character.as_ref(),
                     studio.walkthrough_camera_view,
                     studio.walkthrough_pointer_lock,
@@ -4277,6 +4327,13 @@ impl GpuState {
                 }
                 ui_dirty_post_ui = true;
             }
+            ui::view_renderer_bar::ViewRendererBarAction::SetLookDev(look_dev) => {
+                studio.view_renderer_look_dev = look_dev;
+                let tab = studio.tabs.active_mut();
+                tab.display_light_azimuth = look_dev.sun_azimuth;
+                tab.display_light_elevation = look_dev.sun_elevation;
+                ui_dirty_post_ui = true;
+            }
             ui::view_renderer_bar::ViewRendererBarAction::ExitViewRenderer => {
                 studio.set_view_renderer_mode(false, None, Some(&self.egui_ctx));
                 ui_dirty_post_ui = true;
@@ -4897,6 +4954,14 @@ impl GpuState {
             } else {
                 tab.last_fitted_pixel_canvas = None;
             }
+            let is_voxel_vr = tab.scene.view_renderer.active
+                && !tab.is_studio_workspace()
+                && tab.scene.active_mode == tessel_core::AppMode::Voxel;
+            let effective_draft_mode = if is_voxel_vr {
+                !studio.view_renderer_look_dev.shadow_preview
+            } else {
+                tab.scene.draft_mode
+            };
             self.viewport_renderer.render_with_options(
                 &self.queue,
                 &mut encoder,
@@ -4906,7 +4971,7 @@ impl GpuState {
                 pixels_per_point,
                 tessel_render::ViewportRenderOptions {
                     render_preview: tab.render_preview,
-                    draft_mode: tab.scene.draft_mode,
+                    draft_mode: effective_draft_mode,
                 },
                 tab.display_light_azimuth,
                 tab.display_light_elevation,

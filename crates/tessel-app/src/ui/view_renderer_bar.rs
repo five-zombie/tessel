@@ -135,7 +135,76 @@ pub fn apply_first_person_relative_mouse_look(
     true
 }
 
-/// Actions emitted by the `View Renderer` read-only walkthrough top bar (`MF5c`, `UX1`, `ARP3`).
+/// Active workspace context for `View Renderer` (`PV3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewRendererWorkspaceKind {
+    /// Unified `TesselStudio` workspace: supports `Human Clay`, `Voxel Char`, and `Capsule Wire`.
+    Studio,
+    /// Standalone `AppMode::Voxel`: Voxel-native look-dev + `Voxel Char` / `Capsule Wire` (no `Human Clay`).
+    VoxelStandalone,
+    /// Standalone `LowPoly` / `Character` (or other 3D): `Human Clay` / `Capsule Wire`.
+    #[default]
+    Standard3D,
+}
+
+impl ViewRendererWorkspaceKind {
+    /// Returns the default solid character proxy visual when entering `View Renderer` in this workspace.
+    pub const fn default_helper_visual(self) -> WalkthroughHelperVisual {
+        match self {
+            Self::VoxelStandalone => WalkthroughHelperVisual::VoxelCharacter,
+            Self::Studio | Self::Standard3D => WalkthroughHelperVisual::HumanClay,
+        }
+    }
+
+    /// Toggles `current` to the next allowed helper visual for this workspace.
+    pub const fn toggled_helper_visual(
+        self,
+        current: WalkthroughHelperVisual,
+    ) -> WalkthroughHelperVisual {
+        match self {
+            Self::VoxelStandalone => match current {
+                WalkthroughHelperVisual::VoxelCharacter => {
+                    WalkthroughHelperVisual::WireframeCapsule
+                }
+                WalkthroughHelperVisual::WireframeCapsule | WalkthroughHelperVisual::HumanClay => {
+                    WalkthroughHelperVisual::VoxelCharacter
+                }
+            },
+            Self::Standard3D => match current {
+                WalkthroughHelperVisual::HumanClay => WalkthroughHelperVisual::WireframeCapsule,
+                WalkthroughHelperVisual::WireframeCapsule
+                | WalkthroughHelperVisual::VoxelCharacter => WalkthroughHelperVisual::HumanClay,
+            },
+            Self::Studio => match current {
+                WalkthroughHelperVisual::HumanClay => WalkthroughHelperVisual::VoxelCharacter,
+                WalkthroughHelperVisual::VoxelCharacter => {
+                    WalkthroughHelperVisual::WireframeCapsule
+                }
+                WalkthroughHelperVisual::WireframeCapsule => WalkthroughHelperVisual::HumanClay,
+            },
+        }
+    }
+}
+
+/// Read-only look-dev / lighting preview overrides used in Voxel View Renderer (`PV3`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewRendererLookDev {
+    pub sun_azimuth: f32,
+    pub sun_elevation: f32,
+    pub shadow_preview: bool,
+}
+
+impl Default for ViewRendererLookDev {
+    fn default() -> Self {
+        Self {
+            sun_azimuth: 0.65,
+            sun_elevation: 0.78,
+            shadow_preview: true,
+        }
+    }
+}
+
+/// Actions emitted by the `View Renderer` read-only walkthrough top bar (`MF5c`, `UX1`, `ARP3`, `PV3`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ViewRendererBarAction {
     None,
@@ -146,6 +215,7 @@ pub enum ViewRendererBarAction {
     SetHelperVisual(WalkthroughHelperVisual),
     SetCharacterPreset(WalkthroughCharacterPreset),
     UpdateCharacterConfig(WalkthroughCharacterConfig),
+    SetLookDev(ViewRendererLookDev),
     ExitViewRenderer,
 }
 
@@ -155,6 +225,8 @@ pub enum ViewRendererBarAction {
 pub fn show_view_renderer_bar(
     ctx: &egui::Context,
     view_state: ViewRendererState,
+    workspace_kind: ViewRendererWorkspaceKind,
+    look_dev: ViewRendererLookDev,
     character: Option<&WalkthroughCharacterState>,
     camera_view: WalkthroughCameraView,
     pointer_lock: bool,
@@ -182,8 +254,14 @@ pub fn show_view_renderer_bar(
                     .corner_radius(CornerRadius::same(4))
                     .inner_margin(Margin::symmetric(6, 2))
                     .show(ui, |ui| {
+                        let badge_label =
+                            if workspace_kind == ViewRendererWorkspaceKind::VoxelStandalone {
+                                "VOXEL VIEW RENDERER · READ-ONLY"
+                            } else {
+                                "VIEW RENDERER · READ-ONLY"
+                            };
                         ui.label(
-                            RichText::new("VIEW RENDERER · READ-ONLY")
+                            RichText::new(badge_label)
                                 .strong()
                                 .monospace()
                                 .size(10.5)
@@ -191,12 +269,88 @@ pub fn show_view_renderer_bar(
                         );
                     });
 
+                let subtitle = if workspace_kind == ViewRendererWorkspaceKind::VoxelStandalone {
+                    "Voxel Look-Dev + Scale"
+                } else {
+                    "Poly + Voxel + Pixel"
+                };
                 ui.label(
-                    RichText::new("Poly + Voxel + Pixel")
+                    RichText::new(subtitle)
                         .size(11.0)
                         .color(tokens::ON_SURFACE_VARIANT),
                 );
                 ui.separator();
+
+                if workspace_kind == ViewRendererWorkspaceKind::VoxelStandalone {
+                    let mut next_look_dev = look_dev;
+                    let mut look_dev_changed = false;
+                    let mut az_deg = look_dev.sun_azimuth.to_degrees().rem_euclid(360.0);
+                    let mut el_deg = look_dev.sun_elevation.to_degrees().clamp(5.0, 88.0);
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut az_deg)
+                                .speed(1.0)
+                                .range(0.0..=360.0)
+                                .fixed_decimals(0)
+                                .prefix("Az ")
+                                .suffix("°"),
+                        )
+                        .on_hover_text("Voxel Look-Dev sun azimuth angle (read-only preview)")
+                        .changed()
+                    {
+                        next_look_dev.sun_azimuth = az_deg.to_radians();
+                        look_dev_changed = true;
+                    }
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut el_deg)
+                                .speed(0.5)
+                                .range(5.0..=88.0)
+                                .fixed_decimals(0)
+                                .prefix("El ")
+                                .suffix("°"),
+                        )
+                        .on_hover_text("Voxel Look-Dev sun elevation angle (read-only preview)")
+                        .changed()
+                    {
+                        next_look_dev.sun_elevation = el_deg.to_radians();
+                        look_dev_changed = true;
+                    }
+                    let shadow_btn = egui::Button::new(
+                        RichText::new(if look_dev.shadow_preview {
+                            "Shadows: ON"
+                        } else {
+                            "Shadows: OFF"
+                        })
+                        .strong()
+                        .size(10.5)
+                        .color(if look_dev.shadow_preview {
+                            tokens::ON_PRIMARY
+                        } else {
+                            tokens::ON_SURFACE
+                        }),
+                    )
+                    .fill(if look_dev.shadow_preview {
+                        tokens::PRIMARY_CONTAINER
+                    } else {
+                        tokens::SURFACE_LOW
+                    })
+                    .corner_radius(CornerRadius::same(4));
+                    if ui
+                        .add(shadow_btn)
+                        .on_hover_text(
+                            "Toggle real-time shadow map & look-dev pass preview (read-only)",
+                        )
+                        .clicked()
+                    {
+                        next_look_dev.shadow_preview = !look_dev.shadow_preview;
+                        look_dev_changed = true;
+                    }
+                    if look_dev_changed {
+                        action = ViewRendererBarAction::SetLookDev(next_look_dev);
+                    }
+                    ui.separator();
+                }
 
                 for (helper, label, tip) in [
                     (
@@ -292,31 +446,57 @@ pub fn show_view_renderer_bar(
                         }
                     }
 
-                    let is_solid = helper_visual.is_solid();
-                    let vis_btn = egui::Button::new(
-                        RichText::new(helper_visual.label())
-                            .strong()
-                            .size(10.5)
-                            .color(if is_solid {
-                                tokens::ON_PRIMARY
-                            } else {
-                                tokens::ON_SURFACE
-                            }),
-                    )
-                    .fill(if is_solid {
-                        tokens::PRIMARY_CONTAINER
+                    if workspace_kind == ViewRendererWorkspaceKind::Studio {
+                        let mut selected_visual = helper_visual;
+                        egui::ComboBox::from_id_salt("tessel_vr_helper_visual")
+                            .width(106.0)
+                            .selected_text(selected_visual.label())
+                            .show_ui(ui, |ui| {
+                                for visual in [
+                                    WalkthroughHelperVisual::HumanClay,
+                                    WalkthroughHelperVisual::VoxelCharacter,
+                                    WalkthroughHelperVisual::WireframeCapsule,
+                                ] {
+                                    if ui
+                                        .selectable_label(selected_visual == visual, visual.label())
+                                        .clicked()
+                                    {
+                                        selected_visual = visual;
+                                    }
+                                }
+                            });
+                        if selected_visual != helper_visual {
+                            action = ViewRendererBarAction::SetHelperVisual(selected_visual);
+                        }
                     } else {
-                        tokens::SURFACE_LOW
-                    })
-                    .corner_radius(CornerRadius::same(4));
-                    if ui
-                        .add(vis_btn)
-                        .on_hover_text(
-                            "Toggle Solid 3D character proxy (Human Clay / Voxel Char) vs Wireframe Collision Capsule",
+                        let is_solid = helper_visual.is_solid();
+                        let vis_btn = egui::Button::new(
+                            RichText::new(helper_visual.label())
+                                .strong()
+                                .size(10.5)
+                                .color(if is_solid {
+                                    tokens::ON_PRIMARY
+                                } else {
+                                    tokens::ON_SURFACE
+                                }),
                         )
-                        .clicked()
-                    {
-                        action = ViewRendererBarAction::SetHelperVisual(helper_visual.toggled());
+                        .fill(if is_solid {
+                            tokens::PRIMARY_CONTAINER
+                        } else {
+                            tokens::SURFACE_LOW
+                        })
+                        .corner_radius(CornerRadius::same(4));
+                        let vis_tip =
+                            if workspace_kind == ViewRendererWorkspaceKind::VoxelStandalone {
+                                "Toggle Voxel Char proxy vs Wireframe Collision Capsule"
+                            } else {
+                                "Toggle Human Clay proxy vs Wireframe Collision Capsule"
+                            };
+                        if ui.add(vis_btn).on_hover_text(vis_tip).clicked() {
+                            action = ViewRendererBarAction::SetHelperVisual(
+                                workspace_kind.toggled_helper_visual(helper_visual),
+                            );
+                        }
                     }
 
                     let mut selected_preset = char_preset;
@@ -475,6 +655,8 @@ mod tests {
                 act = show_view_renderer_bar(
                     ctx,
                     state,
+                    ViewRendererWorkspaceKind::Studio,
+                    ViewRendererLookDev::default(),
                     Some(&ch),
                     WalkthroughCameraView::FirstPersonEye,
                     true,
