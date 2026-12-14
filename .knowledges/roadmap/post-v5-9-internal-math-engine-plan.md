@@ -1,6 +1,6 @@
 # Roadmap Plan — Internal Math, Spatial, Terrain, Causal Graph, Ray Casting & Physics Engine
 
-**Status:** `PENDING` (`M1–M6: PENDING`)
+**Status:** `IN_PROGRESS` (`M1: DONE; M2–M6: PENDING`)
 
 ## Model Routing
 
@@ -36,7 +36,7 @@ required_model: neon
 
 | Fase | Ruang Lingkup (`§` Futures) | Crates | `contract_change` | `complexity` | `risk` | `required_model` | Status |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **M1** | Core Math, 2D/3D Spatial Metrics, Terrain Sampling & Ray Primitives (`§2.1` dasar, `§2.2`, `§2.3`, `§2.5`) | 1 (`core`) | `false` | `medium` | `low` | **`hydrogen`** | `PENDING` |
+| **M1** | Core Math, 2D/3D Spatial Metrics, Terrain Sampling & Ray Primitives (`§2.1` dasar, `§2.2`, `§2.3`, `§2.5`) | 1 (`core`) | `false` | `medium` | `low` | **`hydrogen`** | `DONE` |
 | **M2** | Surface Deformation, SDF Cutouts, Knife-Cut Ribbon, Raised Relief/Roots & Blade (`§2.1` lanjutan) | 2 (`core`, `ai`) | `true` | `high` | `medium` | **`neon`** | `PENDING` |
 | **M3** | File-Scoped Causal Graph, Multi-Hop Blast Radius & Dirty Propagation (`§2.4`) | 2 (`core`, `ai`) | `true` | `high` | `medium` | **`neon`** | `PENDING` |
 | **M4** | Deformers (`Bend`/`Twist`/`Taper`/`FFD`), Shell, Curves, Curvature, UV Texel & 3-Point Light (`§2.6`) | 2 (`core`, `ai`) | `true` | `high` | `medium` | **`neon`** | `PENDING` |
@@ -47,7 +47,7 @@ required_model: neon
 
 ## 3. Rincian Eksekusi per Fase
 
-### Fase M1 — Core Math, Spatial Metrics, Terrain Sampling & Ray Primitives (`hydrogen`, `PENDING`)
+### Fase M1 — Core Math, Spatial Metrics, Terrain Sampling & Ray Primitives (`hydrogen`, `DONE` — `crates/tessel-core/src/math/`, diaudit di [`roasted/phase-m1-internal-math-engine-audit_v1.md`](../roasted/phase-m1-internal-math-engine-audit_v1.md))
 1. **Core & Transform Math (`§2.1` dasar):** `quat_from_direction` / `look_at` bebas-roll, `Local ↔ World ↔ Parent`, *normal matrix* aman non-uniform scale, re-centering pivot (`center`, `bottom-center`, `min-corner`), spline Bezier/Catmull-Rom, PRNG/noise (`Value`/`Simplex`/`Worley`/`fBM`), dan *numeric guards*.
 2. **2D/3D Spatial & Density (`§2.2`):** 2D AABB/Circle/Polygon, *Poisson-disk* 2D, OBB/AABB *clearance* & *penetration depth*, $\rho_{2D}/\rho_{3D}$, *Nearest-Neighbor Index*, *Signed Mesh Volume*, dan proyeksi coverage layar untuk Auto-LOD.
 3. **Terrain & Ray Primitives (`§2.3`, `§2.5`):** `sample_height`/`sample_normal`, *terrace quantization*, 2D/3D DDA, Möller–Trumbore, Ray-OBB/Capsule/Sphere, dan *nearest/any/multi-hit*.

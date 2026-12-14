@@ -58,7 +58,7 @@
         "post-v5-9-audit-remaining-closure-and-enhancements-plan.md": { "title": "Audit Remaining Closure & Enhancements", "order": 33 },
         "post-v5-9-screen-space-move-scale-gizmo-plan.md": { "title": "Screen-Space Constant Move & Scale Gizmo", "order": 34 },
         "post-v5-9-human-clay-spawn-helper-plan.md": { "title": "Spawn Character Helper Solid 3D Human Clay Proxy", "order": 35 },
-        "post-v5-9-internal-math-engine-plan.md": { "title": "Internal Math, Spatial, Terrain & Physics Engine", "order": 36 },
+        "post-v5-9-internal-math-engine-plan.md": { "title": "Internal Math, Spatial, Terrain & Physics Engine (M1 Done; M2–M6 Pending)", "order": 36 },
         "post-v5-9-tesselstudio-modular-format-plan.md": { "title": "[URGENT P0] Modular .tessel & .tesselstudio, type_file, Two-Tier tessel_change, View Renderer & Perf", "order": 0 }
       }
     },
@@ -122,7 +122,7 @@
         "pixel-4k-zoom-rle-perf-plan.md": { "title": "Pixel 4K Zoom-Out, RLE Serialization & Compositing Optimization (Done)", "order": 53 },
         "multi-agent-premium-plan.md": { "title": "Multi-Agent MCP Collaboration (Premium / Pending)", "order": 54 },
         "remote-web-adapter-premium-plan.md": { "title": "Remote Web Adapter (SSE & WebSocket/CBOR) (Premium / Pending)", "order": 55 },
-        "internal-math-spatial-terrain-causal-graph-and-raycasting-plan.md": { "title": "Internal Math, 2D/3D Spatial, Terrain Math, Causal Graph & Ray Casting (Pending / Unknown)", "order": 56 }
+        "internal-math-spatial-terrain-causal-graph-and-raycasting-plan.md": { "title": "Internal Math, 2D/3D Spatial, Terrain Math, Causal Graph & Ray Casting (M1 Done; M2–M6 Pending)", "order": 56 }
       }
     },
     "roasted": {
@@ -130,6 +130,7 @@
       "order": 6,
       "meta": "Laporan audit, gap analysis, dan evaluasi arsitektur",
       "docs": {
+        "phase-m1-internal-math-engine-audit_v1.md": { "title": "Phase M1 Audit: Core Math, Spatial Metrics, Terrain Sampling & Ray Primitives v1", "order": 0 },
         "phase-ar5-audit_v1.md": { "title": "Phase AR5 Audit: Scalable tessel_change Session Token, Per-Group TesselChangeHistory MCP, Lossy WebP & SSE Export Progress v1", "order": 0 },
         "phase-ar3-3-ar4-audit_v1.md": { "title": "Phase AR3.3 & AR4.1–AR4.3 Audit: Decals, Local Triplanar, Live Modifiers, HDR Lightmap, ORM/LOD Normals, Scatter/CSG/QEF & Rayon v1", "order": 0 },
         "studio-strict-group-invariant-leaks_v1.md": { "title": "Studio Strict Group Invariant Leaks & Outliner Expand Glyph v1", "order": 0 },
