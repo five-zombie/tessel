@@ -1,6 +1,6 @@
 # Post-v5.9 Audit Remaining Closure & Enhancements Plan
 
-**Status:** `IN_PROGRESS` (`AR1–AR4: DONE`; `AR5: PENDING`)
+**Status:** `DONE` (`AR1–AR5: DONE`)
 
 ## Model Routing
 
@@ -40,7 +40,7 @@ Dokumen ini mengangkat seluruh item belum tuntas (`rules <root>/audit.md: 0`, `r
 | **AR2** | Security Hardening Converter v1/v2 (`au-003`), `tessel batch --format`, Interop `.glb` & Clean-Machine QA (`au-018`) | 2 (`io`, `app`) | `true` | `medium` | `high` | **`neon`** | **`medium`** | `DONE` |
 | **AR3** | Rendering, Shader & GPU Pipeline Enhancements (`au-007`, `au-008`, `au-014`–`au-016`, `au-020`, `au-021`, `au-023`, `au-027`) | 2 (`render`, `core`) | `true` | `high` | `high` | **`neon`** | **`xhigh`** | `DONE` |
 | **AR4** | Geometry, Baking & glTF I/O Enhancements (`au-021`, `au-022`, `au-024`–`au-028`) | 2 (`core`, `io`) | `true` | `high` | `medium` | **`neon`** | **`xhigh`** | `DONE` |
-| **AR5** | MCP Server Session Token, History Inspect/Undo, Lossy WebP & Export SSE (`au-013`, `au-019`) | 2 (`ai`, `app`) | `true` | `medium` | `medium` | **`neon`** | **`medium`** | `PENDING` |
+| **AR5** | MCP Server Session Token, History Inspect/Undo, Lossy WebP & Export SSE (`au-013`, `au-019`) | 4 (`core`, `render`, `ai`, `app`) | `true` | `medium` | `medium` | **`neon`** | **`medium`** | `DONE` |
 
 ---
 
@@ -80,12 +80,14 @@ Dokumen ini mengangkat seluruh item belum tuntas (`rules <root>/audit.md: 0`, `r
    - Fitur opsional `parallel = ["dep:rayon"]` (`default = []`) di `tessel-core` dengan menjaga *headless invariant* (`glam`, `serde`, `thiserror`), paralelisasi LSCM *chart flattening* (`PARALLEL_LSCM_TRIANGLE_THRESHOLD = 30_000`) + `AutoUnwrapParams::{margin_px, target_texture_size, effective_island_margin}` (`ar4_3_margin_px_and_target_texture_size_resolve_exact_margin_without_overlap`).
    - Paralelisasi rasterisasi & *raytrace texel* `bake_gi.rs` (`>= 512px`) serta opsi GI *2nd bounce* (`GiBakeParams::bounces` `1..=2`, `eval_second_bounce_irradiance`, `ar4_3_second_bounce_gi_propagates_indirect_energy_deterministically`; seluruh AR4.1–AR4.3 dicatat di [`.knowledges/roasted/phase-ar3-3-ar4-audit_v1.md`](../roasted/phase-ar3-3-ar4-audit_v1.md)).
 
-### Fase AR5 — MCP Server & Streaming Enhancements (`PENDING`)
-1. **Scalable `tessel_change` & History (`au-013`, `tessel-ai`)**:
-   - *Server-side paginated session token* untuk `tessel_change` berkapasitas ribuan target agar klien tidak perlu mengirim ulang array `targets` di tiap halaman.
-   - Ekspos inspeksi/undo per-grup `TesselChangeHistory` via MCP.
-2. **Payload Compression & Export Progress (`au-019`, `tessel-ai`, `tessel-app`)**:
-   - Dukungan *lossy WebP* (`quality 1..=100`) di `encode_rgba_image` dan *streaming progress* SSE opsional untuk ekspor bundel besar (`project_export` / `project_convert_legacy`).
+### Fase AR5 — MCP Server & Streaming Enhancements (`DONE`)
+1. **Scalable `tessel_change` Session Token & Per-Group `TesselChangeHistory` MCP (`au-013`, `tessel-core`, `tessel-ai`, `tessel-app` — `DONE`)**:
+   - `TesselChangeSessionStore` (`crates/tessel-ai/src/change_session_store.rs`) dengan TTL `300s`, batas `16_384` target, `16` sesi global / `4` per owner, `8 MiB` / `32 MiB` byte cap, token `getrandom` `tchg_<seq>_<16hex>`, serta isolasi workspace `constant_time_eq` dengan pesan not-found identik (`ar5_change_session_store_creates_resumes_advances_retires_and_isolates_owners`).
+   - Parameter `session_token` (zero-clone `Arc<Vec<Value>>`, auto-tracking `next_cursor`, auto-retire saat selesai) dan `persist_session` pada `tessel_change`, terhubung lewat `McpServer::change_sessions`, `McpDispatchOptions::change_sessions`, dan `TabSession::mcp_change_sessions` (`ar5_tessel_change_session_token_paginates_without_resending_targets_and_isolates_workspaces`).
+   - `TurnSummary`, `GroupChangeSummary`, dan `TesselChangeHistory::{clear, record_committed_turn, inspect_groups, undo_group, redo_group}` tertanam di `HistoryStack` (`tessel-core`) dengan global `undo()` melompati blok `SceneBurst` kosong, serta tool MCP baru `tessel_change_history` (`inspect` diizinkan di `View Renderer`, `undo`/`redo` diblokir `VIEW_RENDERER_READ_ONLY`, total **233 MCP tools** / **228 Direct AI** via `tool_definitions_has_233_unique_tools`, `ar5_per_group_undo_redo_and_inspect_isolate_groups_cleanly`, `ar5_tessel_change_history_mcp_inspect_undo_redo_per_group_and_view_renderer_guard`).
+2. **Lossy WebP & Optional SSE Export Progress Streaming (`au-019`, `tessel-render`, `tessel-ai`, `tessel-app` — `DONE`)**:
+   - `webp = { version = "0.3", default-features = false }` khusus di `tessel-render` (`tessel-core` tetap strictly headless `glam`/`serde`/`thiserror`); `encode_rgba_image` menghasilkan lossy VP8 WebP untuk `quality 1..=99` dan lossless VP8L untuk `quality == 100` (`ar5_lossy_webp_respects_quality_and_compresses_smaller_than_lossless`).
+   - Propagasi `McpDispatchOptions::progress_tx` (`Option<&mpsc::SyncSender<McpProgressUpdate>>`) ke `TranslatorRuntime` dan `project::execute`, memancarkan milestone SSE `notifications/progress` monotonik untuk `project_export` (`0..=3`) dan `project_convert_legacy` (`0..=3` atau `0..=4` dengan `open_after`, `ar5_project_export_and_convert_legacy_stream_sse_progress_notifications`; dicatat di [`.knowledges/roasted/phase-ar5-audit_v1.md`](../roasted/phase-ar5-audit_v1.md)).
 
 ---
 
