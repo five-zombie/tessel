@@ -66,6 +66,10 @@ const SECTIONS: &[ShortcutSection] = &[
                 action: "Toggle First-Person Eye-Cam vs Third-Person orbit view",
             },
             ShortcutEntry {
+                keys: "L (1st Person Eye-Cam)",
+                action: "Toggle relative mouse pointer lock for 360° look (Esc unlocks first)",
+            },
+            ShortcutEntry {
                 keys: "Shift",
                 action: "Sprint faster while inspecting in View Renderer",
             },
@@ -165,6 +169,18 @@ const SECTIONS: &[ShortcutSection] = &[
             ShortcutEntry {
                 keys: "Click / Shift + Click",
                 action: "Single-select or multi-select toggle vertices, edges, or faces",
+            },
+            ShortcutEntry {
+                keys: "B (Edit Mode)",
+                action: "Cycle Marquee Box / Lasso selection (Shift adds, Ctrl/Cmd subtracts)",
+            },
+            ShortcutEntry {
+                keys: "Alt + Click (Edit Mode)",
+                action: "Select connected quad Edge-Loop or Face-Loop (Alt+Shift toggles)",
+            },
+            ShortcutEntry {
+                keys: "Scroll Wheel (Prop Drag / Loop Cut)",
+                action: "Adjust Proportional Editing radius during drag, or Loop Cut cuts on hover",
             },
             ShortcutEntry {
                 keys: "W / E / R (Edit Mode)",

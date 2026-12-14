@@ -110,13 +110,39 @@ pub fn apply_walkthrough_camera_pose(
     }
 }
 
-/// Actions emitted by the `View Renderer` read-only walkthrough top bar (`MF5c`, `UX1`).
+/// Applies raw relative mouse motion `(dx, dy)` in `FirstPersonEye` pointer-lock mode (`ARP3`, `au-031`),
+/// guarding against non-finite values and large OS warp spikes, then re-aligning the eye pose.
+pub fn apply_first_person_relative_mouse_look(
+    camera: &mut OrbitCamera,
+    ch: Option<&WalkthroughCharacterState>,
+    dx: f64,
+    dy: f64,
+) -> bool {
+    if !dx.is_finite() || !dy.is_finite() {
+        return false;
+    }
+    const MAX_REL_DELTA: f64 = 500.0;
+    const SENSITIVITY_SCALE: f32 = 0.45;
+    let clamped_dx = (dx.clamp(-MAX_REL_DELTA, MAX_REL_DELTA) as f32) * SENSITIVITY_SCALE;
+    let clamped_dy = (dy.clamp(-MAX_REL_DELTA, MAX_REL_DELTA) as f32) * SENSITIVITY_SCALE;
+    if clamped_dx.abs() < 1e-6 && clamped_dy.abs() < 1e-6 {
+        return false;
+    }
+    camera.orbit(clamped_dx, clamped_dy);
+    if let Some(character) = ch {
+        apply_walkthrough_camera_pose(camera, character, WalkthroughCameraView::FirstPersonEye);
+    }
+    true
+}
+
+/// Actions emitted by the `View Renderer` read-only walkthrough top bar (`MF5c`, `UX1`, `ARP3`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ViewRendererBarAction {
     None,
     SetHelper(ViewRendererHelper),
     RespawnCharacter,
     SetCameraView(WalkthroughCameraView),
+    SetPointerLock(bool),
     SetHelperVisual(WalkthroughHelperVisual),
     SetCharacterPreset(WalkthroughCharacterPreset),
     UpdateCharacterConfig(WalkthroughCharacterConfig),
@@ -125,11 +151,13 @@ pub enum ViewRendererBarAction {
 
 /// Top inspection bar shown while `View Renderer` (`Rendered`, Poly + Voxel + Pixel,
 /// 100% read-only lock) is active.
+#[allow(clippy::too_many_arguments)]
 pub fn show_view_renderer_bar(
     ctx: &egui::Context,
     view_state: ViewRendererState,
     character: Option<&WalkthroughCharacterState>,
     camera_view: WalkthroughCameraView,
+    pointer_lock: bool,
     helper_visual: WalkthroughHelperVisual,
     char_preset: WalkthroughCharacterPreset,
     char_config: WalkthroughCharacterConfig,
@@ -230,6 +258,38 @@ pub fn show_view_renderer_bar(
                         .clicked()
                     {
                         action = ViewRendererBarAction::SetCameraView(camera_view.toggled());
+                    }
+
+                    if is_fp {
+                        let lock_btn = egui::Button::new(
+                            RichText::new(if pointer_lock {
+                                "Mouse Lock: ON (L)"
+                            } else {
+                                "Mouse Lock (L)"
+                            })
+                            .strong()
+                            .size(10.5)
+                            .color(if pointer_lock {
+                                tokens::ON_PRIMARY
+                            } else {
+                                tokens::ON_SURFACE
+                            }),
+                        )
+                        .fill(if pointer_lock {
+                            tokens::PRIMARY_CONTAINER
+                        } else {
+                            tokens::SURFACE_LOW
+                        })
+                        .corner_radius(CornerRadius::same(4));
+                        if ui
+                            .add(lock_btn)
+                            .on_hover_text(
+                                "Toggle relative mouse pointer lock for 360° first-person look (shortcut: L · Esc unlocks)",
+                            )
+                            .clicked()
+                        {
+                            action = ViewRendererBarAction::SetPointerLock(!pointer_lock);
+                        }
                     }
 
                     let is_clay = helper_visual == WalkthroughHelperVisual::HumanClay;
@@ -416,6 +476,7 @@ mod tests {
                     state,
                     Some(&ch),
                     WalkthroughCameraView::FirstPersonEye,
+                    true,
                     visual,
                     WalkthroughCharacterPreset::HumanStandard,
                     cfg,
@@ -463,5 +524,45 @@ mod tests {
         apply_walkthrough_camera_pose(&mut cam, &ch, WalkthroughCameraView::ThirdPerson);
         let expected_tp = ch.feet_position + Vec3::Y * (ch.config.height * 0.78);
         assert!((cam.target - expected_tp).length() < 1e-4);
+    }
+
+    #[test]
+    fn arp3_first_person_relative_mouse_look_updates_yaw_pitch_and_guards_non_finite() {
+        let cfg = WalkthroughCharacterConfig::default();
+        let ch = WalkthroughCharacterState::new(Vec3::new(1.0, 0.0, 2.0), 0.0, cfg);
+        let expected_eye =
+            ch.feet_position + Vec3::Y * (ch.config.height * ch.config.eye_height_ratio);
+
+        let mut cam = OrbitCamera::new();
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+        apply_walkthrough_camera_pose(&mut cam, &ch, WalkthroughCameraView::FirstPersonEye);
+
+        // Non-finite deltas must be ignored cleanly.
+        assert!(!apply_first_person_relative_mouse_look(
+            &mut cam,
+            Some(&ch),
+            f64::NAN,
+            10.0
+        ));
+        assert!(!apply_first_person_relative_mouse_look(
+            &mut cam,
+            Some(&ch),
+            10.0,
+            f64::INFINITY
+        ));
+        assert!((cam.yaw - 0.0).abs() < 1e-6);
+
+        // Moving mouse right (+dx) and up (-dy) turns right (-yaw) and pitches up (-pitch),
+        // keeping camera eye position pinned to the character eye.
+        assert!(apply_first_person_relative_mouse_look(
+            &mut cam,
+            Some(&ch),
+            40.0,
+            -25.0
+        ));
+        assert!(cam.yaw < 0.0, "positive dx must turn right (decrease yaw)");
+        assert!(cam.pitch < 0.0, "negative dy must look up (decrease pitch)");
+        assert!((cam.position() - expected_eye).length() < 1e-4);
     }
 }

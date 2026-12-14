@@ -22,7 +22,9 @@ use crate::error::RenderError;
 use crate::grid_pass::GridPass;
 use crate::human_clay::WalkthroughHelperVisual;
 use crate::mesh_pass::{MeshPass, ReflectionFrameParams};
-use crate::overlay_pass::{OverlayPass, PlacementGhost, WalkthroughCapsuleOverlay};
+use crate::overlay_pass::{
+    OverlayPass, PlacementGhost, PolyFaceHandleOverlay, WalkthroughCapsuleOverlay,
+};
 use crate::pixel_pass::{PixelCamera2D, PixelPass};
 use crate::post_process_pass::PostProcessPass;
 use crate::reflection_pass::{compute_arbitrary_planar_reflection_matrix, ReflectionPass};
@@ -847,12 +849,16 @@ pub struct ViewportRenderer {
     last_gizmo_mode: TransformGizmoMode,
     show_gizmo: bool,
     last_show_gizmo: bool,
+    show_light_gizmos: bool,
+    last_show_light_gizmos: bool,
     gizmo_origin_override: Option<[f32; 3]>,
     last_gizmo_origin_override: Option<[f32; 3]>,
     overlay_camera: OrbitCamera,
     last_overlay_camera_hash: u64,
     placement_ghost: Option<PlacementGhost>,
     last_placement_ghost: Option<PlacementGhost>,
+    poly_face_handle: Option<PolyFaceHandleOverlay>,
+    last_poly_face_handle: Option<PolyFaceHandleOverlay>,
     walkthrough_capsule: Option<WalkthroughCapsuleOverlay>,
     last_walkthrough_capsule: Option<WalkthroughCapsuleOverlay>,
     last_light_angles: (f32, f32),
@@ -994,12 +1000,16 @@ impl ViewportRenderer {
             last_gizmo_mode: TransformGizmoMode::Move,
             show_gizmo: true,
             last_show_gizmo: true,
+            show_light_gizmos: true,
+            last_show_light_gizmos: true,
             gizmo_origin_override: None,
             last_gizmo_origin_override: None,
             overlay_camera: OrbitCamera::new(),
             last_overlay_camera_hash: 0,
             placement_ghost: None,
             last_placement_ghost: None,
+            poly_face_handle: None,
+            last_poly_face_handle: None,
             walkthrough_capsule: None,
             last_walkthrough_capsule: None,
             last_light_angles: (f32::NAN, f32::NAN),
@@ -1430,6 +1440,11 @@ impl ViewportRenderer {
         self.show_gizmo = show;
     }
 
+    /// Shows or hides 3D wireframe `SceneLight` gizmos (`Point`/`Spot`/`Rim`) (`ARP3`, `au-035`).
+    pub fn set_show_light_gizmos(&mut self, show: bool) {
+        self.show_light_gizmos = show;
+    }
+
     /// Overrides the 3D Move gizmo world origin (e.g. when the Showcase Camera, Sun, or Light Target is selected).
     pub fn set_gizmo_origin_override(&mut self, origin: Option<[f32; 3]>) {
         self.gizmo_origin_override = origin;
@@ -1443,6 +1458,11 @@ impl ViewportRenderer {
     /// Sets or clears the 3D wireframe ghost box shown during interactive object placement.
     pub fn set_placement_ghost(&mut self, ghost: Option<PlacementGhost>) {
         self.placement_ghost = ghost;
+    }
+
+    /// Sets or clears the 3D normal drag handle shown during Low-Poly `Extrude`/`Inset` (`ARP3`, `au-034`).
+    pub fn set_poly_face_handle(&mut self, handle: Option<PolyFaceHandleOverlay>) {
+        self.poly_face_handle = handle;
     }
 
     /// Sets or clears the 3D test character capsule overlay rendered during `View Renderer`
@@ -1563,7 +1583,9 @@ impl ViewportRenderer {
             let gizmo_changed = self.last_gizmo_axis != active_gizmo_axis
                 || self.last_gizmo_mode != self.gizmo_mode
                 || self.last_show_gizmo != self.show_gizmo
-                || self.last_gizmo_origin_override != self.gizmo_origin_override;
+                || self.last_show_light_gizmos != self.show_light_gizmos
+                || self.last_gizmo_origin_override != self.gizmo_origin_override
+                || self.last_poly_face_handle != self.poly_face_handle;
             let ghost_changed = self.last_placement_ghost != self.placement_ghost;
             let capsule_changed = self.last_walkthrough_capsule != self.walkthrough_capsule;
             let light_angles = (scene.light_azimuth, scene.light_elevation);
@@ -1571,8 +1593,8 @@ impl ViewportRenderer {
             let edit_overlay_hash = hash_edit_overlay_state(scene);
             let edit_overlay_changed = self.last_edit_overlay_hash != edit_overlay_hash;
             let overlay_camera_hash = hash_camera_3d(&self.overlay_camera);
-            let overlay_camera_changed =
-                self.show_gizmo && self.last_overlay_camera_hash != overlay_camera_hash;
+            let overlay_camera_changed = (self.show_gizmo || self.poly_face_handle.is_some())
+                && self.last_overlay_camera_hash != overlay_camera_hash;
             if scene_changed
                 || hover_changed
                 || gizmo_changed
@@ -1591,16 +1613,20 @@ impl ViewportRenderer {
                     active_gizmo_axis,
                     self.gizmo_mode,
                     self.show_gizmo,
+                    self.show_light_gizmos,
                     self.gizmo_origin_override,
                     self.placement_ghost,
+                    self.poly_face_handle,
                     self.walkthrough_capsule,
                 );
                 self.last_hover_voxel = hover_voxel;
                 self.last_gizmo_axis = active_gizmo_axis;
                 self.last_gizmo_mode = self.gizmo_mode;
                 self.last_show_gizmo = self.show_gizmo;
+                self.last_show_light_gizmos = self.show_light_gizmos;
                 self.last_gizmo_origin_override = self.gizmo_origin_override;
                 self.last_placement_ghost = self.placement_ghost;
+                self.last_poly_face_handle = self.poly_face_handle;
                 self.last_walkthrough_capsule = self.walkthrough_capsule;
                 self.last_light_angles = light_angles;
                 self.last_edit_overlay_hash = edit_overlay_hash;

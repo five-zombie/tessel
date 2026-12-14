@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::WindowEvent;
+use winit::event::{DeviceEvent, DeviceId, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorGrabMode, Window, WindowId};
 
 use tessel_ai::LiveMcpServerHandle;
 use tessel_core::{
@@ -77,6 +77,7 @@ struct StudioState {
     walkthrough_bvh: TwoLevelBvh,
     walkthrough_character: Option<WalkthroughCharacterState>,
     walkthrough_camera_view: ui::view_renderer_bar::WalkthroughCameraView,
+    walkthrough_pointer_lock: bool,
     walkthrough_helper_visual: WalkthroughHelperVisual,
     walkthrough_walk_phase: f32,
     walkthrough_walk_blend: f32,
@@ -1638,6 +1639,7 @@ impl StudioState {
         self.pending_close_tab = None;
         self.walkthrough_character = None;
         self.walkthrough_camera_view = ui::view_renderer_bar::WalkthroughCameraView::ThirdPerson;
+        self.walkthrough_pointer_lock = false;
     }
 
     fn open_loaded_bundle_in_gui(
@@ -1730,6 +1732,7 @@ impl StudioState {
                         .set_distance(self.walkthrough_third_person_distance.max(2.0));
                 }
                 self.walkthrough_character = None;
+                self.walkthrough_pointer_lock = false;
             }
         } else {
             if self.walkthrough_camera_view
@@ -1739,6 +1742,7 @@ impl StudioState {
                     .set_distance(self.walkthrough_third_person_distance.max(2.0));
             }
             self.walkthrough_character = None;
+            self.walkthrough_pointer_lock = false;
             self.free_view = false;
         }
     }
@@ -1758,6 +1762,7 @@ impl StudioState {
                 }
             }
             ui::view_renderer_bar::WalkthroughCameraView::ThirdPerson => {
+                self.walkthrough_pointer_lock = false;
                 tab.camera_3d
                     .set_distance(self.walkthrough_third_person_distance.max(2.5));
             }
@@ -1987,6 +1992,7 @@ impl Default for StudioState {
             walkthrough_bvh: TwoLevelBvh::new(),
             walkthrough_character: None,
             walkthrough_camera_view: ui::view_renderer_bar::WalkthroughCameraView::ThirdPerson,
+            walkthrough_pointer_lock: false,
             walkthrough_helper_visual: WalkthroughHelperVisual::HumanClay,
             walkthrough_walk_phase: 0.0,
             walkthrough_walk_blend: 0.0,
@@ -2031,6 +2037,39 @@ struct GpuState {
     mcp_render_worker: McpRenderWorker,
     viewport_texture_id: egui::TextureId,
     last_window_title: String,
+    cursor_locked: bool,
+    window_focused: bool,
+}
+
+/// Returns `true` when relative OS mouse pointer lock should be engaged for `FirstPersonEye` (`ARP3`, `au-031`).
+pub fn should_engage_first_person_pointer_lock(
+    view_renderer_active: bool,
+    active_helper: ViewRendererHelper,
+    camera_view: ui::view_renderer_bar::WalkthroughCameraView,
+    pointer_lock_requested: bool,
+    window_focused: bool,
+    modal_open: bool,
+) -> bool {
+    view_renderer_active
+        && active_helper == ViewRendererHelper::SpawnCharacterHelper
+        && camera_view == ui::view_renderer_bar::WalkthroughCameraView::FirstPersonEye
+        && pointer_lock_requested
+        && window_focused
+        && !modal_open
+}
+
+/// Returns `false` for OS pointer/wheel events that must not leak into `egui` widgets while
+/// relative `FirstPersonEye` pointer lock is active (`ARP3`, Audit 2 `A2-2`).
+pub fn should_forward_window_event_to_egui(cursor_locked: bool, event: &WindowEvent) -> bool {
+    !(cursor_locked
+        && matches!(
+            event,
+            WindowEvent::CursorMoved { .. }
+                | WindowEvent::CursorEntered { .. }
+                | WindowEvent::CursorLeft { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. }
+        ))
 }
 
 /// Formats the OS window title showing active `.tessel` filename and unsaved `*` indicator.
@@ -2160,7 +2199,54 @@ impl GpuState {
             mcp_render_worker,
             viewport_texture_id,
             last_window_title: "Tessel".into(),
+            cursor_locked: false,
+            window_focused: true,
         })
+    }
+
+    fn sync_cursor_lock(&mut self, studio: &mut StudioState) {
+        let vr = studio.tabs.active().scene.view_renderer;
+        let desired = should_engage_first_person_pointer_lock(
+            vr.active,
+            vr.active_helper,
+            studio.walkthrough_camera_view,
+            studio.walkthrough_pointer_lock,
+            self.window_focused,
+            studio.any_blocking_modal_open(),
+        );
+        if !desired && studio.walkthrough_pointer_lock {
+            // Fail closed: clear request whenever view/tab/modal/focus invalidates pointer lock
+            // so closing a modal or switching tabs never unexpectedly re-grabs the OS cursor.
+            studio.walkthrough_pointer_lock = false;
+        }
+        if desired == self.cursor_locked {
+            return;
+        }
+        if desired {
+            let grabbed = self
+                .window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| self.window.set_cursor_grab(CursorGrabMode::Confined));
+            match grabbed {
+                Ok(()) => {
+                    self.window.set_cursor_visible(false);
+                    self.cursor_locked = true;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "OS window refused cursor grab for FirstPersonEye pointer lock"
+                    );
+                    studio.walkthrough_pointer_lock = false;
+                    self.window.set_cursor_visible(true);
+                    self.cursor_locked = false;
+                }
+            }
+        } else {
+            let _ = self.window.set_cursor_grab(CursorGrabMode::None);
+            self.window.set_cursor_visible(true);
+            self.cursor_locked = false;
+        }
     }
 
     fn resize_surface(&mut self, width: u32, height: u32) {
@@ -2191,6 +2277,7 @@ impl GpuState {
         let mut hover_voxel = None;
         let mut active_gizmo_axis = None;
         let mut placement_ghost = None;
+        let mut poly_face_handle = None;
         let mut quick_action = ui::quick_start::QuickStartAction::None;
         let mut top_actions = ui::top_bar::TopBarActions::default();
         let mut toggle_mcp_server = false;
@@ -2289,7 +2376,13 @@ impl GpuState {
                 studio.walk_view = false;
                 if !ctx.wants_keyboard_input() && !modal_blocking_shortcuts {
                     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                        vr_bar_action = ui::view_renderer_bar::ViewRendererBarAction::ExitViewRenderer;
+                        if studio.walkthrough_pointer_lock {
+                            studio.walkthrough_pointer_lock = false;
+                            ctx.request_repaint();
+                        } else {
+                            vr_bar_action =
+                                ui::view_renderer_bar::ViewRendererBarAction::ExitViewRenderer;
+                        }
                     } else {
                         let helper = studio.tabs.active().scene.view_renderer.active_helper;
                         let (forward, right, up, sprint, jump_pressed, step_dt) = ctx.input(|i| {
@@ -2339,17 +2432,27 @@ impl GpuState {
                                 }
                             }
                             ViewRendererHelper::SpawnCharacterHelper => {
-                                let toggle_eye_cam = ctx.input(|i| {
-                                    !i.modifiers.command
+                                let (toggle_eye_cam, toggle_pointer_lock) = ctx.input(|i| {
+                                    let plain = !i.modifiers.command
                                         && !i.modifiers.ctrl
                                         && !i.modifiers.alt
-                                        && !i.modifiers.shift
-                                        && i.key_pressed(egui::Key::C)
+                                        && !i.modifiers.shift;
+                                    (
+                                        plain && i.key_pressed(egui::Key::C),
+                                        plain && i.key_pressed(egui::Key::L),
+                                    )
                                 });
                                 if toggle_eye_cam {
                                     studio.set_walkthrough_camera_view(
                                         studio.walkthrough_camera_view.toggled(),
                                     );
+                                    ctx.request_repaint();
+                                } else if toggle_pointer_lock
+                                    && studio.walkthrough_camera_view
+                                        == ui::view_renderer_bar::WalkthroughCameraView::FirstPersonEye
+                                {
+                                    studio.walkthrough_pointer_lock =
+                                        !studio.walkthrough_pointer_lock;
                                     ctx.request_repaint();
                                 }
                                 let tab = studio.tabs.active_mut();
@@ -2588,6 +2691,9 @@ impl GpuState {
                 let sg = studio.settings.ui_visibility.sun_camera_gadgets;
                 studio.gadget_visibility.camera = sg;
                 studio.gadget_visibility.sun = sg;
+                if !studio.settings.ui_visibility.light_gizmos {
+                    studio.light_gizmo_selection.spot_rim_target = None;
+                }
                 if let Some(show_grid) = ui_vis_grid_toggled {
                     let tab = studio.tabs.active_mut();
                     tab.camera_2d.show_grid = show_grid;
@@ -2650,6 +2756,7 @@ impl GpuState {
                     studio.tabs.active().scene.view_renderer,
                     studio.walkthrough_character.as_ref(),
                     studio.walkthrough_camera_view,
+                    studio.walkthrough_pointer_lock,
                     studio.walkthrough_helper_visual,
                     studio.walkthrough_character_preset,
                     studio.walkthrough_character_config,
@@ -2769,7 +2876,18 @@ impl GpuState {
                 tab.finish_open(opened_path, rev);
             }
             ui::set_converter_dialog_open(ctx, studio.converter_dialog.open);
-            let (vp_size, hv, g_axis, p_ghost) = {
+            let pointer_lock_active = {
+                let vr = studio.tabs.active().scene.view_renderer;
+                should_engage_first_person_pointer_lock(
+                    vr.active,
+                    vr.active_helper,
+                    studio.walkthrough_camera_view,
+                    studio.walkthrough_pointer_lock,
+                    self.window_focused,
+                    modal_blocking_shortcuts,
+                )
+            };
+            let vp_out = {
                 let tab = studio.tabs.active_mut();
                 let out = ui::viewport::show_viewport(
                     ctx,
@@ -2798,6 +2916,7 @@ impl GpuState {
                     &mut studio.walk_view,
                     &mut tab.render_preview,
                     &studio.settings.ui_visibility,
+                    pointer_lock_active,
                 );
                 if tab.scene.view_renderer.active
                     && tab.scene.view_renderer.active_helper
@@ -2815,10 +2934,11 @@ impl GpuState {
                 }
                 out
             };
-            desired_viewport = vp_size;
-            hover_voxel = hv;
-            active_gizmo_axis = g_axis;
-            placement_ghost = p_ghost;
+            desired_viewport = vp_out.desired_size;
+            hover_voxel = vp_out.hover_voxel;
+            active_gizmo_axis = vp_out.active_gizmo_axis;
+            placement_ghost = vp_out.placement_ghost;
+            poly_face_handle = vp_out.poly_face_handle;
             export_action = ui::export_dialog::show_export_dialog(
                 ctx,
                 &studio.tabs.active().scene,
@@ -4104,6 +4224,12 @@ impl GpuState {
                 studio.set_walkthrough_camera_view(view);
                 ui_dirty_post_ui = true;
             }
+            ui::view_renderer_bar::ViewRendererBarAction::SetPointerLock(enabled) => {
+                studio.walkthrough_pointer_lock = enabled
+                    && studio.walkthrough_camera_view
+                        == ui::view_renderer_bar::WalkthroughCameraView::FirstPersonEye;
+                ui_dirty_post_ui = true;
+            }
             ui::view_renderer_bar::ViewRendererBarAction::SetHelperVisual(visual) => {
                 studio.walkthrough_helper_visual = visual;
                 ui_dirty_post_ui = true;
@@ -4614,12 +4740,13 @@ impl GpuState {
                     )
                     .to_array()
                 });
-            let light_target_override = (can_show_3d && !tab.render_preview)
-                .then_some(studio.light_gizmo_selection.spot_rim_target)
-                .flatten()
-                .filter(|&lid| tab.scene.selected_node == Some(lid))
-                .and_then(|lid| ui::viewport::scene_light_target_world_pos(&tab.scene, lid))
-                .map(|p| p.to_array());
+            let light_target_override =
+                (can_show_3d && !tab.render_preview && studio.settings.ui_visibility.light_gizmos)
+                    .then_some(studio.light_gizmo_selection.spot_rim_target)
+                    .flatten()
+                    .filter(|&lid| tab.scene.selected_node == Some(lid))
+                    .and_then(|lid| ui::viewport::scene_light_target_world_pos(&tab.scene, lid))
+                    .map(|p| p.to_array());
             cam_override.or(sun_override).or(light_target_override)
         };
         let walkthrough_capsule = {
@@ -4651,11 +4778,17 @@ impl GpuState {
         self.viewport_renderer.set_gizmo_mode(studio.gizmo_mode);
         self.viewport_renderer
             .set_show_gizmo(show_3d_gizmo || gizmo_origin_override.is_some());
+        self.viewport_renderer.set_show_light_gizmos(
+            studio.settings.ui_visibility.light_gizmos && !studio.tabs.active().render_preview,
+        );
         self.viewport_renderer
             .set_gizmo_origin_override(gizmo_origin_override);
         self.viewport_renderer.set_placement_ghost(placement_ghost);
         self.viewport_renderer
+            .set_poly_face_handle(poly_face_handle);
+        self.viewport_renderer
             .set_walkthrough_capsule(walkthrough_capsule);
+        self.sync_cursor_lock(studio);
         studio.mcp_debouncer.flush();
         {
             let tab = studio.tabs.active_mut();
@@ -4965,9 +5098,11 @@ impl ApplicationHandler for TesselApp {
             return;
         };
 
-        let response = gpu.egui_state.on_window_event(&gpu.window, &event);
-        if response.repaint {
-            gpu.window.request_redraw();
+        if should_forward_window_event_to_egui(gpu.cursor_locked, &event) {
+            let response = gpu.egui_state.on_window_event(&gpu.window, &event);
+            if response.repaint {
+                gpu.window.request_redraw();
+            }
         }
 
         match event {
@@ -4979,8 +5114,15 @@ impl ApplicationHandler for TesselApp {
                     event_loop.exit();
                 }
             }
+            WindowEvent::Focused(true) => {
+                gpu.window_focused = true;
+                gpu.sync_cursor_lock(&mut self.studio);
+            }
             WindowEvent::Focused(false) => {
-                let had_drag =
+                gpu.window_focused = false;
+                self.studio.walkthrough_pointer_lock = false;
+                gpu.sync_cursor_lock(&mut self.studio);
+                let mut had_drag =
                     self.studio.gizmo_drag.is_some() || self.studio.scene_gadget_drag.is_some();
                 let tab = self.studio.tabs.active_mut();
                 ui::viewport::cancel_gizmo_drag(&mut tab.scene, &mut self.studio.gizmo_drag);
@@ -4989,6 +5131,8 @@ impl ApplicationHandler for TesselApp {
                     &mut tab.showcase_camera,
                     &mut self.studio.scene_gadget_drag,
                 );
+                had_drag |= ui::viewport::cancel_edit_marquee(&gpu.egui_ctx);
+                had_drag |= ui::viewport::cancel_poly_tool_drag(&gpu.egui_ctx, &mut tab.scene);
                 ui::flush_debounced_commands(&gpu.egui_ctx, &mut tab.history, &mut tab.scene);
                 if had_drag {
                     gpu.window.request_redraw();
@@ -5048,6 +5192,41 @@ impl ApplicationHandler for TesselApp {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        let Some(gpu) = self.gpu.as_mut() else {
+            return;
+        };
+        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
+            let vr = self.studio.tabs.active().scene.view_renderer;
+            if gpu.cursor_locked
+                && should_engage_first_person_pointer_lock(
+                    vr.active,
+                    vr.active_helper,
+                    self.studio.walkthrough_camera_view,
+                    self.studio.walkthrough_pointer_lock,
+                    gpu.window_focused,
+                    self.studio.any_blocking_modal_open(),
+                )
+            {
+                let tab = self.studio.tabs.active_mut();
+                tab.camera_3d_target = None;
+                if ui::view_renderer_bar::apply_first_person_relative_mouse_look(
+                    &mut tab.camera_3d,
+                    self.studio.walkthrough_character.as_ref(),
+                    dx,
+                    dy,
+                ) {
+                    gpu.window.request_redraw();
+                }
+            }
         }
     }
 
@@ -6611,5 +6790,79 @@ mod tests {
         assert_eq!(m_air, tessel_core::math::GaitMode::Idle);
         assert!((p_air - 1.2).abs() < 1e-6);
         assert!(b_air < 0.8);
+    }
+
+    #[test]
+    fn arp3_first_person_pointer_lock_guards_mode_helper_focus_and_modals() {
+        use ui::view_renderer_bar::WalkthroughCameraView;
+
+        assert!(should_engage_first_person_pointer_lock(
+            true,
+            ViewRendererHelper::SpawnCharacterHelper,
+            WalkthroughCameraView::FirstPersonEye,
+            true,
+            true,
+            false,
+        ));
+        // Any missing precondition fails closed (unlocks cursor).
+        assert!(!should_engage_first_person_pointer_lock(
+            false,
+            ViewRendererHelper::SpawnCharacterHelper,
+            WalkthroughCameraView::FirstPersonEye,
+            true,
+            true,
+            false,
+        ));
+        assert!(!should_engage_first_person_pointer_lock(
+            true,
+            ViewRendererHelper::CameraWalkNoclip,
+            WalkthroughCameraView::FirstPersonEye,
+            true,
+            true,
+            false,
+        ));
+        assert!(!should_engage_first_person_pointer_lock(
+            true,
+            ViewRendererHelper::SpawnCharacterHelper,
+            WalkthroughCameraView::ThirdPerson,
+            true,
+            true,
+            false,
+        ));
+        assert!(!should_engage_first_person_pointer_lock(
+            true,
+            ViewRendererHelper::SpawnCharacterHelper,
+            WalkthroughCameraView::FirstPersonEye,
+            false,
+            true,
+            false,
+        ));
+        assert!(!should_engage_first_person_pointer_lock(
+            true,
+            ViewRendererHelper::SpawnCharacterHelper,
+            WalkthroughCameraView::FirstPersonEye,
+            true,
+            false,
+            false,
+        ));
+        assert!(!should_engage_first_person_pointer_lock(
+            true,
+            ViewRendererHelper::SpawnCharacterHelper,
+            WalkthroughCameraView::FirstPersonEye,
+            true,
+            true,
+            true,
+        ));
+
+        // While pointer lock is active, OS cursor/mouse events must not leak into egui widgets.
+        let focus_ev = WindowEvent::Focused(false);
+        assert!(should_forward_window_event_to_egui(true, &focus_ev));
+        let wheel_ev = WindowEvent::MouseWheel {
+            device_id: winit::event::DeviceId::dummy(),
+            delta: winit::event::MouseScrollDelta::LineDelta(0.0, 1.0),
+            phase: winit::event::TouchPhase::Moved,
+        };
+        assert!(!should_forward_window_event_to_egui(true, &wheel_ev));
+        assert!(should_forward_window_event_to_egui(false, &wheel_ev));
     }
 }

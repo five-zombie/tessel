@@ -46,6 +46,15 @@ pub struct PlacementGhost {
     pub half_extents: [f32; 3],
 }
 
+/// 3D visual normal drag handle overlay for interactive Low-Poly `Extrude` / `Inset` (`ARP3`, `au-034`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PolyFaceHandleOverlay {
+    pub origin: [f32; 3],
+    pub normal: [f32; 3],
+    pub is_inset: bool,
+    pub active: bool,
+}
+
 /// 3D helper visual representation for `Spawn Character Helper` during `View Renderer` walkthroughs (`§5.1`, `HC1–HC2`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WalkthroughCapsuleOverlay {
@@ -178,8 +187,10 @@ impl OverlayPass {
         active_gizmo_axis: Option<GizmoAxis>,
         gizmo_mode: TransformGizmoMode,
         show_gizmo: bool,
+        show_light_gizmos: bool,
         gizmo_origin_override: Option<[f32; 3]>,
         placement_ghost: Option<PlacementGhost>,
+        poly_face_handle: Option<PolyFaceHandleOverlay>,
         walkthrough_capsule: Option<WalkthroughCapsuleOverlay>,
     ) {
         let mut lines = Vec::new();
@@ -301,14 +312,7 @@ impl OverlayPass {
             }
 
             if scene.active_mode != AppMode::Pixel {
-                for (&light_id, light) in &scene.scene_lights {
-                    if !tessel_core::is_light_node_effectively_visible(scene, light_id) {
-                        continue;
-                    }
-                    let world_mat = tessel_core::light_node_world_matrix(scene, light_id);
-                    let is_selected = scene.selected_node == Some(light_id);
-                    push_scene_light_gizmo(&mut lines, world_mat, light, is_selected);
-                }
+                append_scene_light_gizmos(scene, show_light_gizmos, &mut lines);
                 for (&decal_id, decal) in &scene.decals {
                     if !tessel_core::is_decal_node_effectively_visible(scene, decal_id) {
                         continue;
@@ -316,6 +320,13 @@ impl OverlayPass {
                     let world_mat = tessel_core::decal_node_world_matrix(scene, decal_id);
                     let is_selected = scene.selected_node == Some(decal_id);
                     push_decal_gizmo(&mut lines, world_mat, decal, is_selected);
+                }
+                if let Some(handle) = poly_face_handle {
+                    let origin = Vec3::from_array(handle.origin);
+                    if origin.is_finite() {
+                        let axis_len = gizmo_world_axis_len(camera, origin);
+                        push_poly_face_normal_handle(&mut lines, handle, axis_len);
+                    }
                 }
                 if let Some(ghost) = placement_ghost {
                     let p = Vec3::from_array(ghost.position);
@@ -414,6 +425,96 @@ impl OverlayPass {
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.set_vertex_buffer(0, vb.slice(..));
         pass.draw(0..self.vertex_count, 0..1);
+    }
+}
+
+fn append_scene_light_gizmos(
+    scene: &SceneState,
+    show_light_gizmos: bool,
+    out: &mut Vec<OverlayVertex>,
+) {
+    if !show_light_gizmos {
+        return;
+    }
+    for (&light_id, light) in &scene.scene_lights {
+        if !tessel_core::is_light_node_effectively_visible(scene, light_id) {
+            continue;
+        }
+        let world_mat = tessel_core::light_node_world_matrix(scene, light_id);
+        let is_selected = scene.selected_node == Some(light_id);
+        push_scene_light_gizmo(out, world_mat, light, is_selected);
+    }
+}
+
+fn push_poly_face_normal_handle(
+    out: &mut Vec<OverlayVertex>,
+    handle: PolyFaceHandleOverlay,
+    axis_len: f32,
+) {
+    let origin = Vec3::from_array(handle.origin);
+    let normal = Vec3::from_array(handle.normal).normalize_or_zero();
+    if !origin.is_finite() || !normal.is_finite() || normal.length_squared() < 1e-6 {
+        return;
+    }
+    let scale = (axis_len / GIZMO_AXIS_LEN).max(0.05);
+    let ref_up = if normal.y.abs() < 0.9 {
+        Vec3::Y
+    } else {
+        Vec3::X
+    };
+    let u = normal.cross(ref_up).normalize_or_zero();
+    let v = normal.cross(u).normalize_or_zero();
+
+    let color = if handle.active {
+        [1.0, 0.92, 0.40, 1.0]
+    } else if handle.is_inset {
+        [0.34, 0.88, 0.96, 0.98]
+    } else {
+        [0.95, 0.62, 0.24, 0.98]
+    };
+    let accent = [1.0, 0.96, 0.82, 0.95];
+
+    // Base centroid cross on the face.
+    let base_r = 0.06 * scale;
+    push_line(out, origin - u * base_r, origin + u * base_r, accent);
+    push_line(out, origin - v * base_r, origin + v * base_r, accent);
+
+    if handle.is_inset {
+        // Inset handle: shorter normal stem + tangent diamond ring + 4 inward ticks.
+        let stem_len = axis_len * 0.52;
+        let tip = origin + normal * stem_len;
+        push_line(out, origin, tip, color);
+        let ring_r = 0.14 * scale;
+        let inner_r = 0.065 * scale;
+        let corners = [
+            tip + u * ring_r,
+            tip + v * ring_r,
+            tip - u * ring_r,
+            tip - v * ring_r,
+        ];
+        for i in 0..4 {
+            push_line(out, corners[i], corners[(i + 1) % 4], color);
+        }
+        for dir in [u, v, -u, -v] {
+            push_line(out, tip + dir * ring_r, tip + dir * inner_r, accent);
+        }
+    } else {
+        // Extrude handle: full normal shaft + 4-fin 3D arrowhead + diamond tip collar.
+        let stem_len = axis_len * 0.88;
+        let tip = origin + normal * stem_len;
+        push_line(out, origin, tip, color);
+        let back = tip - normal * (0.14 * scale);
+        let spread = 0.06 * scale;
+        let fins = [
+            back + u * spread,
+            back + v * spread,
+            back - u * spread,
+            back - v * spread,
+        ];
+        for i in 0..4 {
+            push_line(out, tip, fins[i], color);
+            push_line(out, fins[i], fins[(i + 1) % 4], accent);
+        }
     }
 }
 
@@ -1849,5 +1950,85 @@ mod tests {
             face_lines.len() > 24,
             "inset + normal + proportional rings expand segment count"
         );
+    }
+
+    #[test]
+    fn arp3_light_gizmos_toggle_gates_scene_light_wireframes() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        history
+            .execute(
+                &mut scene,
+                Command::AddLightNode {
+                    name: "KeyPoint".into(),
+                    light: tessel_core::SceneLight::default_for_kind(
+                        tessel_core::SceneLightKind::Point,
+                    ),
+                    transform: tessel_core::Transform::default(),
+                    parent: None,
+                },
+            )
+            .unwrap();
+        let mut enabled_lines = Vec::new();
+        append_scene_light_gizmos(&scene, true, &mut enabled_lines);
+        assert!(
+            !enabled_lines.is_empty(),
+            "light gizmos must emit wireframe vertices when show_light_gizmos is true"
+        );
+
+        let mut disabled_lines = Vec::new();
+        append_scene_light_gizmos(&scene, false, &mut disabled_lines);
+        assert!(
+            disabled_lines.is_empty(),
+            "light gizmos must emit 0 wireframe vertices when show_light_gizmos is false"
+        );
+    }
+
+    #[test]
+    fn arp3_poly_face_normal_handle_emits_extrude_and_inset_wireframes() {
+        let mut extrude_lines = Vec::new();
+        push_poly_face_normal_handle(
+            &mut extrude_lines,
+            PolyFaceHandleOverlay {
+                origin: [0.0, 1.0, 0.0],
+                normal: [0.0, 1.0, 0.0],
+                is_inset: false,
+                active: false,
+            },
+            GIZMO_AXIS_LEN,
+        );
+        // 2 base cross + 1 shaft + 4 arrowhead fins + 4 collar edges = 11 segments = 22 verts
+        assert_eq!(extrude_lines.len(), 22);
+
+        let mut inset_lines = Vec::new();
+        push_poly_face_normal_handle(
+            &mut inset_lines,
+            PolyFaceHandleOverlay {
+                origin: [0.0, 1.0, 0.0],
+                normal: [0.0, 1.0, 0.0],
+                is_inset: true,
+                active: true,
+            },
+            GIZMO_AXIS_LEN,
+        );
+        // 2 base cross + 1 stem + 4 diamond edges + 4 inward ticks = 11 segments = 22 verts
+        assert_eq!(inset_lines.len(), 22);
+        assert!(inset_lines
+            .iter()
+            .any(|v| v.color == [1.0, 0.92, 0.40, 1.0]));
+
+        // Degenerate zero normal is safely ignored without NaN.
+        let mut zero_lines = Vec::new();
+        push_poly_face_normal_handle(
+            &mut zero_lines,
+            PolyFaceHandleOverlay {
+                origin: [0.0, 0.0, 0.0],
+                normal: [0.0, 0.0, 0.0],
+                is_inset: false,
+                active: false,
+            },
+            GIZMO_AXIS_LEN,
+        );
+        assert!(zero_lines.is_empty());
     }
 }
