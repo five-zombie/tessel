@@ -1,6 +1,7 @@
 pub mod character;
 pub mod command;
 pub mod error;
+pub mod math;
 pub mod mesh;
 pub mod palette;
 pub mod pixel;
