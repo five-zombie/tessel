@@ -38,7 +38,7 @@ pub(super) fn execute(
             let mode = match normalized.as_str() {
                 "pixel" => AppMode::Pixel,
                 "voxel" => AppMode::Voxel,
-                "lowpoly" => AppMode::LowPoly,
+                "poly" | "lowpoly" => AppMode::LowPoly,
                 "character" => AppMode::Character,
                 _ => {
                     return Err(AiError::InvalidArguments(format!(
@@ -3092,6 +3092,162 @@ pub(super) fn execute(
                     "seed": seed
                 }))
             }
+        }
+        "scene_create_studio_group" => {
+            if !scene.is_studio_workspace() {
+                return Err(tessel_core::CoreError::StudioHierarchyViolation(
+                    "scene_create_studio_group is only allowed in a TesselStudio workspace; initialize with project_new(workspace_kind='tesselstudio') first".into(),
+                )
+                .into());
+            }
+            let main_group_name = parse_opt_str(args, "main_group_name")?
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    AiError::InvalidArguments("missing non-empty 'main_group_name'".into())
+                })?;
+            let child_group_name = parse_opt_str(args, "child_group_name")?
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    AiError::InvalidArguments("missing non-empty 'child_group_name'".into())
+                })?;
+            let raw_tf = parse_opt_str(args, "type_file")?
+                .ok_or_else(|| AiError::InvalidArguments("missing 'type_file'".into()))?;
+            let type_file = tessel_core::GroupTypeFile::parse(raw_tf)?;
+
+            let zone_id = parse_opt_str(args, "zone_id")?.map(|s| s.trim().to_string());
+            let occluder_role = match parse_opt_str(args, "occluder_role")? {
+                None => None,
+                Some(raw) => Some(match raw.trim().to_ascii_lowercase().as_str() {
+                    "occluder" => tessel_core::OccluderRole::Occluder,
+                    "transparent_divider" => tessel_core::OccluderRole::TransparentDivider,
+                    "occludee" => tessel_core::OccluderRole::Occludee,
+                    "ignore_occlusion" => tessel_core::OccluderRole::IgnoreOcclusion,
+                    other => {
+                        return Err(AiError::InvalidArguments(format!(
+                            "unknown occluder_role '{other}'; expected occluder|transparent_divider|occludee|ignore_occlusion"
+                        )));
+                    }
+                }),
+            };
+            let collision_profile = match parse_opt_str(args, "collision_profile")? {
+                None => None,
+                Some(raw) => Some(match raw.trim().to_ascii_lowercase().as_str() {
+                    "none" => tessel_core::CollisionProfile::None,
+                    "static_trimesh" => tessel_core::CollisionProfile::StaticTrimesh,
+                    "convex_or_box" => tessel_core::CollisionProfile::ConvexOrBox,
+                    other => {
+                        return Err(AiError::InvalidArguments(format!(
+                            "unknown collision_profile '{other}'; expected none|static_trimesh|convex_or_box"
+                        )));
+                    }
+                }),
+            };
+
+            let main_gp = tessel_core::GroupPath::studio_group(main_group_name)?;
+            let child_gp = main_gp.join(child_group_name)?;
+            if scene.render_refs.contains_key(&child_gp) {
+                return Err(tessel_core::CoreError::StudioHierarchyViolation(format!(
+                    "studio child group '{}' already exists",
+                    child_gp.as_str()
+                ))
+                .into());
+            }
+
+            let created_main_group = !scene.render_refs.contains_key(&main_gp);
+            let cmds = if created_main_group {
+                tessel_core::build_studio_group_init_commands(
+                    main_group_name,
+                    Some(child_group_name),
+                    type_file,
+                )?
+            } else {
+                vec![Command::CreateStudioGroup {
+                    group_path: child_gp.clone(),
+                    name: child_group_name.to_string(),
+                    type_file,
+                    transform: tessel_core::Transform::default(),
+                }]
+            };
+            history.execute(scene, Command::Transaction(cmds))?;
+
+            if zone_id.is_some() || occluder_role.is_some() || collision_profile.is_some() {
+                if let Some(mut entry) = scene.render_refs.get(&child_gp).cloned() {
+                    if let Some(z) = zone_id {
+                        entry.zone_id = z;
+                    }
+                    if let Some(r) = occluder_role {
+                        entry.occluder_role = r;
+                    }
+                    if let Some(c) = collision_profile {
+                        entry.collision_profile = c;
+                    }
+                    entry.dirty = true;
+                    history.execute(scene, Command::UpsertRenderRef(entry))?;
+                }
+            }
+
+            let main_root_id = scene
+                .render_refs
+                .get(&main_gp)
+                .and_then(|e| e.root_node_id)
+                .map(|id| id.0);
+            let child_root_id = scene
+                .render_refs
+                .get(&child_gp)
+                .and_then(|e| e.root_node_id)
+                .map(|id| id.0);
+            Ok(json!({
+                "ok": true,
+                "created_main_group": created_main_group,
+                "main_group_path": main_gp.as_str(),
+                "child_group_path": child_gp.as_str(),
+                "main_group_node_id": main_root_id,
+                "child_group_node_id": child_root_id,
+                "type_file": type_file.as_str(),
+                "max_triangles_per_mesh": type_file.max_triangles_per_mesh()
+            }))
+        }
+        "scene_set_group_type_file" => {
+            let raw_tf = parse_opt_str(args, "type_file")?
+                .ok_or_else(|| AiError::InvalidArguments("missing 'type_file'".into()))?;
+            let target_type_file = tessel_core::GroupTypeFile::parse(raw_tf)?;
+
+            let group_path = match parse_opt_str(args, "group_path")? {
+                Some(raw) => tessel_core::GroupPath::new(raw.trim())?,
+                None if scene.is_studio_workspace() => scene
+                    .selected_node
+                    .and_then(|nid| {
+                        tessel_core::resolve_studio_child_group_for_node(scene, nid)
+                            .or_else(|| scene.group_path_for_node(nid).cloned())
+                    })
+                    .ok_or_else(|| {
+                        AiError::InvalidArguments(
+                            "'group_path' is required in TesselStudio when no studio group or member node is selected".into(),
+                        )
+                    })?,
+                None => tessel_core::GroupPath::single_asset_root(),
+            };
+
+            tessel_core::validate_group_type_file_transition(scene, &group_path, target_type_file)?;
+
+            let mut entry =
+                scene.render_refs.get(&group_path).cloned().ok_or_else(|| {
+                    tessel_core::CoreError::RenderRefNotFound(group_path.to_string())
+                })?;
+            let previous_type_file = entry.type_file;
+            entry.type_file = target_type_file;
+            entry.dirty = true;
+            history.execute(scene, Command::UpsertRenderRef(entry))?;
+
+            Ok(json!({
+                "ok": true,
+                "group_path": group_path.as_str(),
+                "previous_type_file": previous_type_file.as_str(),
+                "type_file": target_type_file.as_str(),
+                "max_triangles_per_mesh": target_type_file.max_triangles_per_mesh()
+            }))
         }
         other => Err(AiError::UnknownTool(other.to_string())),
     }

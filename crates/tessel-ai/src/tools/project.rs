@@ -57,11 +57,33 @@ pub(super) fn project_tools() -> Vec<Value> {
         }),
         json!({
             "name": "project_new",
-            "description": "Reset the active scene and undo history to a fresh empty project (optionally setting the starting mode).",
+            "description": "Reset the active scene and undo history to a fresh empty standalone '.tessel' asset or modular '.tesselstudio' assembly workspace (optionally setting starting mode, medium/polygon-tier type_file lock, and initial studio MainGroup/ChildGroup).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "mode": { "type": "string", "enum": ["pixel", "voxel", "lowpoly", "character"] }
+                    "mode": {
+                        "type": "string",
+                        "enum": ["pixel", "voxel", "poly", "character"],
+                        "description": "Starting workspace mode (defaults from type_file if given, 'poly' for tesselstudio, or 'voxel' for standalone tessel)"
+                    },
+                    "workspace_kind": {
+                        "type": "string",
+                        "enum": ["tessel", "tesselstudio"],
+                        "description": "Project workspace container: 'tessel' standalone asset (default) or 'tesselstudio' modular assembly"
+                    },
+                    "type_file": {
+                        "type": "string",
+                        "enum": ["pixel", "voxel", "low-poly", "low-mid-poly", "mid-poly", "mid-high-poly"],
+                        "description": "Medium and polygon-tier lock (rejects high-poly; defaults from mode, e.g. poly -> low-poly)"
+                    },
+                    "group_name": {
+                        "type": "string",
+                        "description": "Optional initial Main Group name when workspace_kind is 'tesselstudio' (creates 'group-scenes/<group_name>')"
+                    },
+                    "child_group_name": {
+                        "type": "string",
+                        "description": "Optional initial Child Group name under group_name when workspace_kind is 'tesselstudio' (creates 'group-scenes/<group_name>/<child_group_name>')"
+                    }
                 }
             }
         }),

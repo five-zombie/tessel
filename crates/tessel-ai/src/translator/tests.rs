@@ -9002,3 +9002,268 @@ fn phase_d3b_instancing_palette_names_lods_atlas_and_budget_preflight_roundtrip(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pt2_pt3_standalone_tessel_mid_poly_project_new_and_tier_upgrade_guard() {
+    let dir = std::env::temp_dir();
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // 1. project_new in standalone `tessel` mode with explicit `mid-poly` tier.
+    let init = execute_tool_call(
+        "project_new",
+        &json!({ "workspace_kind": "tessel", "mode": "poly", "type_file": "mid-poly" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("project_new mid-poly");
+    assert_eq!(init["ok"], true);
+    assert_eq!(init["workspace_kind"], "tessel");
+    assert_eq!(init["type_file"], "mid-poly");
+    assert_eq!(init["group_path"], "group-scene");
+    assert_eq!(init["max_triangles_per_mesh"], 100_000);
+    assert!(!scene.is_studio_workspace());
+    assert_eq!(
+        scene.standalone_asset_type_file_lock(),
+        Some(tessel_core::GroupTypeFile::MidPoly)
+    );
+
+    // 2. Rejects creating studio groups inside standalone `.tessel`.
+    let studio_err = execute_tool_call(
+        "scene_create_studio_group",
+        &json!({ "main_group_name": "arch", "child_group_name": "walls", "type_file": "low-poly" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(studio_err.structured_code(), "STUDIO_HIERARCHY_VIOLATION");
+
+    // 3. Create a 32x32 quad terrain (2048 tris) and subdivide above 10k triangles (permitted in mid-poly, blocked in low-poly).
+    let created = execute_tool_call(
+        "mesh_create_terrain",
+        &json!({ "name": "HeroTerrain", "width": 4.0, "depth": 4.0, "subdiv_x": 32, "subdiv_z": 32 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("create terrain");
+    let mesh_id = created["node_id"].as_u64().unwrap();
+
+    // 2 levels on 1024-quad terrain -> 32,768 tris (> 10k low-poly ceiling, <= 100k mid-poly ceiling).
+    let sub1 = execute_tool_call(
+        "mesh_smooth_subdivide",
+        &json!({ "node_id": mesh_id, "levels": 2 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("mid-poly allows smooth_subdivide past 10k");
+    assert_eq!(sub1["ok"], true);
+    let tri_count = scene.lowpoly_meshes[&NodeId(mesh_id)].triangle_count();
+    assert!(
+        tri_count > 10_000 && tri_count <= 100_000,
+        "expected tri_count in (10_000, 100_000], got {tri_count}"
+    );
+
+    // Sculpting is allowed in mid-poly.
+    assert!(execute_tool_call(
+        "mesh_sculpt_stroke",
+        &json!({ "node_id": mesh_id, "brush": "inflate", "center": [0.0, 0.5, 0.0], "radius": 0.5, "strength": 0.2 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_ok());
+
+    // Another 2-level smooth_subdivide would exceed 100k ceiling -> rejected by tier guard.
+    let exceed_err = execute_tool_call(
+        "mesh_smooth_subdivide",
+        &json!({ "node_id": mesh_id, "levels": 2 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(exceed_err.structured_code(), "GROUP_TYPE_MISMATCH");
+
+    // 4. Downgrading to `low-poly` (10k ceiling) while mesh has >10k tris is rejected.
+    let down_err = execute_tool_call(
+        "scene_set_group_type_file",
+        &json!({ "type_file": "low-poly" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(down_err.structured_code(), "POLYCOUNT_LIMIT_EXCEEDED");
+
+    // 5. Upgrading to `mid-high-poly` (250k ceiling) succeeds and supports Undo.
+    let up = execute_tool_call(
+        "scene_set_group_type_file",
+        &json!({ "type_file": "mid-high-poly" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("upgrade to mid-high-poly");
+    assert_eq!(up["previous_type_file"], "mid-poly");
+    assert_eq!(up["type_file"], "mid-high-poly");
+    assert_eq!(up["max_triangles_per_mesh"], 250_000);
+    assert_eq!(
+        scene.standalone_asset_type_file_lock(),
+        Some(tessel_core::GroupTypeFile::MidHighPoly)
+    );
+
+    history.undo(&mut scene).expect("undo tier upgrade");
+    assert_eq!(
+        scene.standalone_asset_type_file_lock(),
+        Some(tessel_core::GroupTypeFile::MidPoly)
+    );
+}
+
+#[test]
+fn pt2_pt3_tesselstudio_project_new_and_multi_tier_group_isolation() {
+    let dir = std::env::temp_dir();
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // 1. project_new `tesselstudio` with initial `low-poly` group.
+    let init = execute_tool_call(
+        "project_new",
+        &json!({
+            "workspace_kind": "tesselstudio",
+            "group_name": "arch",
+            "child_group_name": "walls",
+            "type_file": "low-poly"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("project_new tesselstudio");
+    assert_eq!(init["ok"], true);
+    assert_eq!(init["workspace_kind"], "tesselstudio");
+    assert_eq!(init["main_group_path"], "group-scenes/arch");
+    assert_eq!(init["child_group_path"], "group-scenes/arch/walls");
+    assert_eq!(init["type_file"], "low-poly");
+    assert!(scene.is_studio_workspace());
+    assert!(scene.studio_render_config.structural_clay_only);
+    assert!(tessel_core::validate_studio_hierarchy(&scene).is_ok());
+
+    // 2. Add a sibling `mid-poly` ChildGroup under the same MainGroup + a `voxel` group under a second MainGroup.
+    let g_mid = execute_tool_call(
+        "scene_create_studio_group",
+        &json!({
+            "main_group_name": "arch",
+            "child_group_name": "hero",
+            "type_file": "mid-poly",
+            "zone_id": "atrium",
+            "occluder_role": "occludee",
+            "collision_profile": "convex_or_box"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("create mid-poly studio group");
+    assert_eq!(g_mid["created_main_group"], false);
+    assert_eq!(g_mid["child_group_path"], "group-scenes/arch/hero");
+    assert_eq!(g_mid["type_file"], "mid-poly");
+    assert_eq!(g_mid["max_triangles_per_mesh"], 100_000);
+    let hero_gp = tessel_core::GroupPath::new("group-scenes/arch/hero").unwrap();
+    assert_eq!(scene.render_refs[&hero_gp].zone_id, "atrium");
+    assert_eq!(
+        scene.render_refs[&hero_gp].collision_profile,
+        tessel_core::CollisionProfile::ConvexOrBox
+    );
+
+    let g_vox = execute_tool_call(
+        "scene_create_studio_group",
+        &json!({
+            "main_group_name": "props",
+            "child_group_name": "crates",
+            "type_file": "voxel"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("create voxel studio group");
+    assert_eq!(g_vox["created_main_group"], true);
+    assert_eq!(g_vox["child_group_path"], "group-scenes/props/crates");
+    assert!(tessel_core::validate_studio_hierarchy(&scene).is_ok());
+
+    // 3. Populate each group via `tessel_change` and verify tier & medium isolation.
+    let batch = execute_tool_call(
+        "tessel_change",
+        &json!({
+            "targets": [
+                { "group_path": "group-scenes/arch/walls", "name": "mesh_create_primitive", "arguments": { "name": "LowWall", "kind": "cube", "size": 1.0 } },
+                { "group_path": "group-scenes/arch/hero", "name": "mesh_create_primitive", "arguments": { "name": "MidHero", "kind": "cube", "size": 1.0 } },
+                { "group_path": "group-scenes/props/crates", "name": "voxel_create_volume", "arguments": { "name": "VoxCrate" } }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("populate studio groups");
+    let low_id = batch["results"][0]["node_id"].as_u64().unwrap();
+    let mid_id = batch["results"][1]["node_id"].as_u64().unwrap();
+    let vox_id = batch["results"][2]["node_id"].as_u64().unwrap();
+
+    // `low-poly` group blocks dense sculpt, while `mid-poly` group allows it.
+    let low_sculpt_err = execute_tool_call(
+        "mesh_sculpt_stroke",
+        &json!({ "node_id": low_id, "brush": "inflate", "center": [0.0, 0.5, 0.0], "radius": 0.5, "strength": 0.2 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(low_sculpt_err.structured_code(), "GROUP_TYPE_MISMATCH");
+
+    assert!(execute_tool_call(
+        "mesh_sculpt_stroke",
+        &json!({ "node_id": mid_id, "brush": "inflate", "center": [0.0, 0.5, 0.0], "radius": 0.5, "strength": 0.2 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_ok());
+
+    // Cross-medium reparenting (`voxel` -> `low-poly` group) is blocked.
+    let mix_err = execute_tool_call(
+        "scene_set_parent",
+        &json!({ "node_id": vox_id, "parent_node_id": low_id }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(mix_err.structured_code(), "GROUP_TYPE_MISMATCH");
+
+    // 4. Upgrading `group-scenes/arch/walls` from `low-poly` to `low-mid-poly` unlocks sculpting on `low_id`.
+    let up = execute_tool_call(
+        "scene_set_group_type_file",
+        &json!({ "group_path": "group-scenes/arch/walls", "type_file": "low-mid-poly" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("upgrade walls to low-mid-poly");
+    assert_eq!(up["type_file"], "low-mid-poly");
+    assert_eq!(up["max_triangles_per_mesh"], 30_000);
+
+    assert!(execute_tool_call(
+        "mesh_sculpt_stroke",
+        &json!({ "node_id": low_id, "brush": "inflate", "center": [0.0, 0.5, 0.0], "radius": 0.5, "strength": 0.2 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_ok());
+    assert!(tessel_core::validate_studio_hierarchy(&scene).is_ok());
+}

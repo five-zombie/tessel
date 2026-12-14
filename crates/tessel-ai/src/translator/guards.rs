@@ -300,6 +300,7 @@ pub(super) fn enforce_type_file_guard(
                 | "project_new"
                 | "project_open"
                 | "project_convert_legacy"
+                | "scene_create_studio_group"
                 | "viewport_set_view_renderer"
                 | "scene_inspect"
                 | "scene_list_nodes"

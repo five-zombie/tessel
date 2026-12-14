@@ -64,36 +64,139 @@ pub(super) fn execute(
     let is_ws = active_workspace.is_some();
     match name {
         "project_new" => {
+            let workspace_kind = match parse_opt_str(args, "workspace_kind")? {
+                None => "tessel",
+                Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                    "tessel" => "tessel",
+                    "tesselstudio" => "tesselstudio",
+                    other => {
+                        return Err(AiError::InvalidArguments(format!(
+                            "unknown workspace_kind '{other}'; expected tessel|tesselstudio"
+                        )));
+                    }
+                },
+            };
+            let explicit_type_file = match parse_opt_str(args, "type_file")? {
+                None => None,
+                Some(raw) => Some(GroupTypeFile::parse(raw)?),
+            };
             let mode = match args.get("mode") {
-                None | Some(Value::Null) => AppMode::Voxel,
+                None | Some(Value::Null) => match explicit_type_file {
+                    Some(GroupTypeFile::Pixel) => AppMode::Pixel,
+                    Some(GroupTypeFile::Voxel) => AppMode::Voxel,
+                    Some(tf) if tf.is_poly() => AppMode::LowPoly,
+                    _ if workspace_kind == "tesselstudio" => AppMode::LowPoly,
+                    _ => AppMode::Voxel,
+                },
                 Some(Value::String(s)) => match s.as_str() {
                     "pixel" => AppMode::Pixel,
                     "voxel" => AppMode::Voxel,
-                    "lowpoly" => AppMode::LowPoly,
+                    "poly" | "lowpoly" => AppMode::LowPoly,
                     "character" => AppMode::Character,
                     other => {
                         return Err(AiError::InvalidArguments(format!(
-                            "unknown mode '{other}'; expected pixel|voxel|lowpoly|character"
+                            "unknown mode '{other}'; expected pixel|voxel|poly|character"
                         )));
                     }
                 },
                 Some(_) => {
                     return Err(AiError::InvalidArguments(
-                        "'mode' must be a string (pixel|voxel|lowpoly|character)".into(),
+                        "'mode' must be a string (pixel|voxel|poly|character)".into(),
                     ));
                 }
             };
+            let group_name = parse_opt_str(args, "group_name")?
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let child_group_name = parse_opt_str(args, "child_group_name")?
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            if workspace_kind == "tessel" && (group_name.is_some() || child_group_name.is_some()) {
+                return Err(AiError::InvalidArguments(
+                    "'group_name' and 'child_group_name' are only valid when workspace_kind is 'tesselstudio'".into(),
+                ));
+            }
+            if child_group_name.is_some() && group_name.is_none() {
+                return Err(AiError::InvalidArguments(
+                    "'group_name' is required when 'child_group_name' is provided".into(),
+                ));
+            }
+
             let mut fresh = SceneState::new();
-            fresh.active_mode = mode;
-            fresh.mark_modified();
-            *scene = fresh;
-            *history = HistoryStack::new();
-            history.record_diff_snapshot(scene);
-            Ok(json!({
-                "ok": true,
-                "active_mode": scene.active_mode.label(),
-                "node_count": scene.nodes.len()
-            }))
+            let mut init_history = HistoryStack::new();
+            if workspace_kind == "tessel" {
+                let resolved_type_file = explicit_type_file
+                    .unwrap_or_else(|| tessel_core::default_type_file_for_mode(mode));
+                let init_cmd = tessel_core::build_standalone_project_init_command(
+                    mode,
+                    Some(resolved_type_file),
+                )?;
+                init_history.execute(&mut fresh, init_cmd)?;
+                fresh.mark_modified();
+                *scene = fresh;
+                *history = HistoryStack::new();
+                history.record_diff_snapshot(scene);
+                Ok(json!({
+                    "ok": true,
+                    "workspace_kind": "tessel",
+                    "active_mode": scene.active_mode.label(),
+                    "type_file": resolved_type_file.as_str(),
+                    "group_path": tessel_core::SINGLE_ASSET_GROUP_PATH,
+                    "max_triangles_per_mesh": resolved_type_file.max_triangles_per_mesh(),
+                    "node_count": scene.nodes.len()
+                }))
+            } else {
+                let init_cmd = tessel_core::build_studio_project_init_command(mode);
+                init_history.execute(&mut fresh, init_cmd)?;
+
+                let (created_type_file, main_group_path, child_group_path) =
+                    if let Some(main_name) = group_name {
+                        let resolved_tf = explicit_type_file
+                            .unwrap_or_else(|| tessel_core::default_type_file_for_mode(mode));
+                        let group_cmds = tessel_core::build_studio_group_init_commands(
+                            main_name,
+                            child_group_name,
+                            resolved_tf,
+                        )?;
+                        init_history.execute(&mut fresh, Command::Transaction(group_cmds))?;
+                        let main_gp = GroupPath::studio_group(main_name)?;
+                        let child_gp = child_group_name.map(|c| main_gp.join(c)).transpose()?;
+                        (Some(resolved_tf), Some(main_gp), child_gp)
+                    } else if let Some(tf) = explicit_type_file {
+                        let group_cmds = tessel_core::build_studio_group_init_commands(
+                            "main",
+                            Some("default"),
+                            tf,
+                        )?;
+                        init_history.execute(&mut fresh, Command::Transaction(group_cmds))?;
+                        let main_gp = GroupPath::studio_group("main")?;
+                        let child_gp = main_gp.join("default")?;
+                        (Some(tf), Some(main_gp), Some(child_gp))
+                    } else {
+                        (None, None, None)
+                    };
+
+                fresh.mark_modified();
+                *scene = fresh;
+                *history = HistoryStack::new();
+                history.record_diff_snapshot(scene);
+                let primary_group_path = child_group_path
+                    .as_ref()
+                    .or(main_group_path.as_ref())
+                    .map(|g| g.as_str());
+                Ok(json!({
+                    "ok": true,
+                    "workspace_kind": "tesselstudio",
+                    "active_mode": scene.active_mode.label(),
+                    "type_file": created_type_file.map(|t| t.as_str()),
+                    "group_path": primary_group_path,
+                    "main_group_path": main_group_path.as_ref().map(|g| g.as_str()),
+                    "child_group_path": child_group_path.as_ref().map(|g| g.as_str()),
+                    "max_triangles_per_mesh": created_type_file.map(|t| t.max_triangles_per_mesh()),
+                    "node_count": scene.nodes.len()
+                }))
+            }
         }
         "project_save" => {
             let filename = parse_required_filename(args)?;

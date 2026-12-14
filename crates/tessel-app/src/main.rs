@@ -33,7 +33,7 @@ fn main() {
                  \n\
                  Options:\n\
                    --export-dir <dir>        Sandbox directory for exports (default: ./exports)\n\
-                   --modes <list>            Comma-separated mode-scoped toolsets (all|scene|pixel|voxel|lowpoly|character|camera|viewport|project)\n\
+                   --modes <list>            Comma-separated mode-scoped toolsets (all|scene|pixel|voxel|poly|character|camera|viewport|project)\n\
                    --toolsets <list>         Alias for --modes\n\
                    -h, --help                Show this help"
             );
@@ -390,19 +390,16 @@ mod batch_cli_tests {
 
     #[test]
     fn parse_mcp_args_parses_modes_and_export_dir_and_rejects_unknown() {
-        let raw: Vec<String> = vec![
-            "--export-dir=/tmp/tessel_out",
-            "--modes=lowpoly,scene,camera",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect();
+        let raw: Vec<String> = vec!["--export-dir=/tmp/tessel_out", "--modes=poly,scene,camera"]
+            .into_iter()
+            .map(String::from)
+            .collect();
         let parsed = parse_mcp_args(&raw).unwrap();
         assert_eq!(parsed.export_dir, PathBuf::from("/tmp/tessel_out"));
         assert_eq!(
             parsed.tool_modes,
             vec![
-                tessel_ai::ToolMode::LowPoly,
+                tessel_ai::ToolMode::Poly,
                 tessel_ai::ToolMode::Scene,
                 tessel_ai::ToolMode::Camera,
             ]

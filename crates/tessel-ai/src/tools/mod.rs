@@ -15,7 +15,7 @@ pub enum ToolMode {
     Scene,
     Pixel,
     Voxel,
-    LowPoly,
+    Poly,
     Character,
     Camera,
     Viewport,
@@ -27,7 +27,7 @@ impl ToolMode {
         Self::Scene,
         Self::Pixel,
         Self::Voxel,
-        Self::LowPoly,
+        Self::Poly,
         Self::Character,
         Self::Camera,
         Self::Viewport,
@@ -40,7 +40,7 @@ impl ToolMode {
             "scene" | "palette" | "history" => Some(vec![Self::Scene]),
             "pixel" | "2d" => Some(vec![Self::Pixel]),
             "voxel" => Some(vec![Self::Voxel]),
-            "lowpoly" | "low_poly" | "mesh" => Some(vec![Self::LowPoly]),
+            "poly" | "lowpoly" | "low-poly" | "low_poly" | "mesh" => Some(vec![Self::Poly]),
             "character" | "rig" | "anim" | "animation" => Some(vec![Self::Character]),
             "camera" => Some(vec![Self::Camera]),
             "viewport" | "render" => Some(vec![Self::Viewport]),
@@ -54,7 +54,7 @@ impl ToolMode {
             Self::Scene => "scene",
             Self::Pixel => "pixel",
             Self::Voxel => "voxel",
-            Self::LowPoly => "lowpoly",
+            Self::Poly => "poly",
             Self::Character => "character",
             Self::Camera => "camera",
             Self::Viewport => "viewport",
@@ -98,7 +98,7 @@ pub fn tool_mode_for_name(name: &str) -> ToolMode {
     } else if name.starts_with("voxel_") {
         ToolMode::Voxel
     } else if name.starts_with("mesh_") {
-        ToolMode::LowPoly
+        ToolMode::Poly
     } else if name.starts_with("character_") || name == "scene_create_clip" {
         ToolMode::Character
     } else if name.starts_with("camera_") {
@@ -191,7 +191,7 @@ fn enrich_workspace_id_schemas(tools: &mut [Value]) {
 
 /// Single source of truth for tool schemas shared by both Direct AI and MCP `tools/list`.
 pub fn tool_definitions() -> Vec<Value> {
-    let mut tools = Vec::with_capacity(255);
+    let mut tools = Vec::with_capacity(257);
     tools.extend(scene::scene_tools());
     tools.extend(voxel::voxel_tools());
     tools.extend(pixel::pixel_tools());
@@ -231,9 +231,9 @@ mod tests {
     use crate::translator::execute_tool_call;
 
     #[test]
-    fn tool_definitions_has_255_unique_tools() {
+    fn tool_definitions_has_257_unique_tools() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 255);
+        assert_eq!(defs.len(), 257);
         let names: HashSet<&str> = defs
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))

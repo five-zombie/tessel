@@ -4,11 +4,11 @@ pub(super) fn scene_tools() -> Vec<Value> {
     vec![
         json!({
             "name": "scene_set_mode",
-            "description": "Switch the active Tessel workspace mode (pixel, voxel, lowpoly, character).",
+            "description": "Switch the active Tessel workspace mode (pixel, voxel, poly, character).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "mode": { "type": "string", "enum": ["pixel", "voxel", "lowpoly", "character"] }
+                    "mode": { "type": "string", "enum": ["pixel", "voxel", "poly", "character"] }
                 },
                 "required": ["mode"]
             }
@@ -1026,6 +1026,64 @@ pub(super) fn scene_tools() -> Vec<Value> {
                     "viseme_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
                     "seed": { "type": "integer", "minimum": 0 }
                 }
+            }
+        }),
+        json!({
+            "name": "scene_create_studio_group",
+            "description": "Create a modular TesselStudio MainGroup ('group-scenes/<main>') and ChildGroup ('group-scenes/<main>/<child>') with an explicit medium/poly-tier type_file lock (reuses an existing MainGroup if already present; rejects standalone .tessel projects; undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "main_group_name": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Top-level studio Main Group name segment (creates or reuses 'group-scenes/<main_group_name>')"
+                    },
+                    "child_group_name": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Child Group name segment under the Main Group (creates 'group-scenes/<main_group_name>/<child_group_name>')"
+                    },
+                    "type_file": {
+                        "type": "string",
+                        "enum": ["pixel", "voxel", "low-poly", "low-mid-poly", "mid-poly", "mid-high-poly"],
+                        "description": "Medium and polygon-tier lock for the created Child Group (rejects high-poly)"
+                    },
+                    "zone_id": {
+                        "type": "string",
+                        "description": "Optional block rendering zone/floor identifier (e.g. 'floor_1_atrium')"
+                    },
+                    "occluder_role": {
+                        "type": "string",
+                        "enum": ["occluder", "transparent_divider", "occludee", "ignore_occlusion"],
+                        "description": "Optional wall occlusion role for the Child Group (default 'occludee')"
+                    },
+                    "collision_profile": {
+                        "type": "string",
+                        "enum": ["none", "static_trimesh", "convex_or_box"],
+                        "description": "Optional physics collider profile for the Child Group (default 'none')"
+                    }
+                },
+                "required": ["main_group_name", "child_group_name", "type_file"]
+            }
+        }),
+        json!({
+            "name": "scene_set_group_type_file",
+            "description": "Update the medium/polygon-tier type_file of a TesselStudio group ('group-scenes/<main>/<child>') or standalone '.tessel' root ('group-scene') after validating all member node kinds and mesh triangle ceilings (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "type_file": {
+                        "type": "string",
+                        "enum": ["pixel", "voxel", "low-poly", "low-mid-poly", "mid-poly", "mid-high-poly"],
+                        "description": "Target medium/polygon tier (rejects high-poly; fails if existing nodes/meshes violate kind or max_triangles_per_mesh)"
+                    },
+                    "group_path": {
+                        "type": "string",
+                        "description": "Target group path (defaults to 'group-scene' for standalone .tessel projects; inferred from selected node if omitted in TesselStudio)"
+                    }
+                },
+                "required": ["type_file"]
             }
         }),
     ]

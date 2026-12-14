@@ -63,7 +63,7 @@ pub struct PixelPreviewState {
     last_step_time: Option<f64>,
     texture: Option<TextureHandle>,
     rgba_scratch: Vec<u8>,
-    last_upload_key: Option<(u64, usize, u32, u32)>,
+    last_upload_key: Option<(u64, u64, Option<tessel_core::NodeId>, usize, u32, u32)>,
 }
 
 impl Default for PixelPreviewState {
@@ -138,7 +138,14 @@ impl PixelPreviewState {
         let canvas = active_pixel_canvas(scene)?;
         let w = canvas.width.max(1);
         let h = canvas.height.max(1);
-        let key = (scene.scene_uid(), frame_idx, w, h);
+        let key = (
+            scene.scene_uid(),
+            scene.revision,
+            scene.active_pixel_node(),
+            frame_idx,
+            w,
+            h,
+        );
         if self.last_upload_key != Some(key) || self.texture.is_none() {
             canvas.composite_frame_rgba_into(frame_idx, &scene.palette, &mut self.rgba_scratch);
             let expected_len = (w as usize).saturating_mul(h as usize).saturating_mul(4);
@@ -196,22 +203,28 @@ fn paint_backdrop(painter: &egui::Painter, rect: Rect, backdrop: PixelPreviewBac
             painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(232, 234, 238));
         }
         PixelPreviewBackdrop::Checkerboard => {
-            let clipped = painter.with_clip_rect(rect);
+            let visible = rect.intersect(painter.clip_rect());
+            if !visible.is_positive() {
+                return;
+            }
+            let clipped = painter.with_clip_rect(visible);
             let cell = 10.0_f32;
             let c0 = Color32::from_rgb(56, 58, 64);
             let c1 = Color32::from_rgb(42, 44, 49);
-            clipped.rect_filled(rect, CornerRadius::ZERO, c0);
-            let cols = (rect.width() / cell).ceil() as i32;
-            let rows = (rect.height() / cell).ceil() as i32;
-            for r in 0..rows {
-                for c in 0..cols {
+            clipped.rect_filled(visible, CornerRadius::ZERO, c0);
+            let c_start = ((visible.min.x - rect.min.x) / cell).floor().max(0.0) as i32;
+            let c_end = ((visible.max.x - rect.min.x) / cell).ceil().max(0.0) as i32;
+            let r_start = ((visible.min.y - rect.min.y) / cell).floor().max(0.0) as i32;
+            let r_end = ((visible.max.y - rect.min.y) / cell).ceil().max(0.0) as i32;
+            for r in r_start..r_end {
+                for c in c_start..c_end {
                     if (r + c) % 2 == 0 {
                         continue;
                     }
                     let min = pos2(rect.min.x + c as f32 * cell, rect.min.y + r as f32 * cell);
                     let max = pos2(
-                        (min.x + cell).min(rect.max.x),
-                        (min.y + cell).min(rect.max.y),
+                        (min.x + cell).min(visible.max.x),
+                        (min.y + cell).min(visible.max.y),
                     );
                     clipped.rect_filled(Rect::from_min_max(min, max), CornerRadius::ZERO, c1);
                 }
@@ -470,5 +483,50 @@ mod tests {
             compute_tile_display_size(0, 0, PixelPreviewZoom::Fit, true, Vec2::new(10.0, 10.0));
         assert!(safe_fit.x >= 1.0 && safe_fit.x.is_finite());
         assert!(safe_fit.y >= 1.0 && safe_fit.y.is_finite());
+    }
+
+    #[test]
+    fn pv4_pixel_preview_invalidates_texture_on_revision_change() {
+        let (mut scene, mut history) = create_project_scene(NewProjectKind::Pixel).unwrap();
+        let node_id = scene.active_pixel_node().unwrap();
+        let layer_id = scene.pixel_canvases.get(&node_id).unwrap().frames[0]
+            .active_layer_id()
+            .unwrap();
+        let mut state = PixelPreviewState {
+            open: true,
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            show_pixel_preview(ctx, &scene, false, &mut state);
+        });
+        let first_key = state.last_upload_key.unwrap();
+        assert_eq!(first_key.1, scene.revision);
+        assert_eq!(first_key.2, Some(node_id));
+
+        // Mutate a pixel via CommandHistory so scene.revision increments.
+        let color_idx = tessel_core::PaletteIndex::new(2).unwrap();
+        history
+            .execute(
+                &mut scene,
+                tessel_core::Command::DrawPixels {
+                    node_id,
+                    frame: tessel_core::FrameIndex(0),
+                    layer_id,
+                    edits: vec![tessel_core::PixelEdit {
+                        coord: tessel_core::PixelCoord::new(0, 0),
+                        color: Some(color_idx),
+                    }],
+                },
+            )
+            .unwrap();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            show_pixel_preview(ctx, &scene, false, &mut state);
+        });
+        let second_key = state.last_upload_key.unwrap();
+        assert_ne!(second_key, first_key);
+        assert_eq!(second_key.1, scene.revision);
+        let c = scene.palette.get(color_idx).unwrap().color;
+        assert_eq!(&state.rgba_scratch[0..4], &[c.r, c.g, c.b, c.a]);
     }
 }

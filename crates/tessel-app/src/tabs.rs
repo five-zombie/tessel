@@ -2,8 +2,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use tessel_core::{
-    Command, GroupPath, GroupTypeFile, HistoryStack, RenderRefEntry, SceneState,
-    StudioRenderConfig, VirtualStudioExtraction, VirtualStudioOrigin, VirtualStudioStage,
+    build_standalone_project_init_command, build_studio_project_init_command, Command, GroupPath,
+    GroupTypeFile, HistoryStack, SceneState, VirtualStudioExtraction, VirtualStudioOrigin,
+    VirtualStudioStage,
 };
 use tessel_io::{BundleKind, WorkspaceEntry};
 use tessel_render::{OrbitCamera, PixelCamera2D};
@@ -79,14 +80,22 @@ pub enum NewProjectKind {
     #[default]
     Voxel,
     LowPoly,
+    LowMidPoly,
     MidPoly,
+    MidHighPoly,
     TesselStudio,
 }
 
 impl NewProjectKind {
-    /// Standalone `.tessel` asset creation kinds (`MF5d`).
-    pub const TESSEL_ASSET_KINDS: [Self; 4] =
-        [Self::Pixel, Self::Voxel, Self::LowPoly, Self::MidPoly];
+    /// Standalone `.tessel` asset creation kinds (`MF5d` / `PT4`).
+    pub const TESSEL_ASSET_KINDS: [Self; 6] = [
+        Self::Pixel,
+        Self::Voxel,
+        Self::LowPoly,
+        Self::LowMidPoly,
+        Self::MidPoly,
+        Self::MidHighPoly,
+    ];
 
     pub fn from_app_mode(mode: tessel_core::AppMode) -> Option<Self> {
         match mode {
@@ -99,7 +108,9 @@ impl NewProjectKind {
 
     pub fn from_poly_entry_tier(tier: GroupTypeFile) -> Self {
         match tier {
-            GroupTypeFile::MidPoly | GroupTypeFile::MidHighPoly => Self::MidPoly,
+            GroupTypeFile::LowMidPoly => Self::LowMidPoly,
+            GroupTypeFile::MidPoly => Self::MidPoly,
+            GroupTypeFile::MidHighPoly => Self::MidHighPoly,
             _ => Self::LowPoly,
         }
     }
@@ -121,7 +132,9 @@ impl NewProjectKind {
             Self::Pixel => "Pixel",
             Self::Voxel => "Voxel",
             Self::LowPoly => "Low-Poly",
+            Self::LowMidPoly => "Low-Mid-Poly",
             Self::MidPoly => "Mid-Poly",
+            Self::MidHighPoly => "Mid-High-Poly",
             Self::TesselStudio => "Tessel Studio",
         }
     }
@@ -148,7 +161,6 @@ pub fn infer_canvas_origin(scene: &SceneState) -> NewProjectKind {
 pub fn create_project_scene(kind: NewProjectKind) -> Result<(SceneState, HistoryStack), String> {
     let mut scene = SceneState::new();
     let mut history = HistoryStack::new();
-    let root = GroupPath::single_asset_root();
     let cmd = match kind {
         NewProjectKind::Pixel => Command::Transaction(vec![
             Command::CreatePixelCanvas {
@@ -156,29 +168,45 @@ pub fn create_project_scene(kind: NewProjectKind) -> Result<(SceneState, History
                 width: 32,
                 height: 32,
             },
-            Command::SetMode(tessel_core::AppMode::Pixel),
-            Command::UpsertRenderRef(RenderRefEntry::new(root, GroupTypeFile::Pixel)),
+            build_standalone_project_init_command(
+                tessel_core::AppMode::Pixel,
+                Some(GroupTypeFile::Pixel),
+            )
+            .map_err(|e| format!("Failed to initialize {} project: {e}", kind.label()))?,
         ]),
         NewProjectKind::Voxel => Command::Transaction(vec![
             Command::CreateVoxelVolume {
                 name: "Voxel Volume".into(),
             },
-            Command::SetMode(tessel_core::AppMode::Voxel),
-            Command::UpsertRenderRef(RenderRefEntry::new(root, GroupTypeFile::Voxel)),
+            build_standalone_project_init_command(
+                tessel_core::AppMode::Voxel,
+                Some(GroupTypeFile::Voxel),
+            )
+            .map_err(|e| format!("Failed to initialize {} project: {e}", kind.label()))?,
         ]),
-        NewProjectKind::LowPoly => Command::Transaction(vec![
-            Command::SetMode(tessel_core::AppMode::LowPoly),
-            Command::UpsertRenderRef(RenderRefEntry::new(root, GroupTypeFile::LowPoly)),
-        ]),
-        NewProjectKind::MidPoly => Command::Transaction(vec![
-            Command::SetMode(tessel_core::AppMode::LowPoly),
-            Command::UpsertRenderRef(RenderRefEntry::new(root, GroupTypeFile::MidPoly)),
-        ]),
-        NewProjectKind::TesselStudio => Command::Transaction(vec![
-            Command::SetMode(tessel_core::AppMode::LowPoly),
-            Command::SetStudioWorkspace(true),
-            Command::SetStudioRenderConfig(StudioRenderConfig::studio_default()),
-        ]),
+        NewProjectKind::LowPoly => build_standalone_project_init_command(
+            tessel_core::AppMode::LowPoly,
+            Some(GroupTypeFile::LowPoly),
+        )
+        .map_err(|e| format!("Failed to initialize {} project: {e}", kind.label()))?,
+        NewProjectKind::LowMidPoly => build_standalone_project_init_command(
+            tessel_core::AppMode::LowPoly,
+            Some(GroupTypeFile::LowMidPoly),
+        )
+        .map_err(|e| format!("Failed to initialize {} project: {e}", kind.label()))?,
+        NewProjectKind::MidPoly => build_standalone_project_init_command(
+            tessel_core::AppMode::LowPoly,
+            Some(GroupTypeFile::MidPoly),
+        )
+        .map_err(|e| format!("Failed to initialize {} project: {e}", kind.label()))?,
+        NewProjectKind::MidHighPoly => build_standalone_project_init_command(
+            tessel_core::AppMode::LowPoly,
+            Some(GroupTypeFile::MidHighPoly),
+        )
+        .map_err(|e| format!("Failed to initialize {} project: {e}", kind.label()))?,
+        NewProjectKind::TesselStudio => {
+            build_studio_project_init_command(tessel_core::AppMode::LowPoly)
+        }
     };
     history
         .execute(&mut scene, cmd)
@@ -1024,10 +1052,26 @@ mod tests {
         assert_eq!(infer_bundle_kind(&lp_scene, None), BundleKind::Asset);
         assert!(!lp_scene.studio_render_config.structural_clay_only);
 
+        let (lmp_scene, _) = create_project_scene(NewProjectKind::LowMidPoly).unwrap();
+        assert_eq!(
+            lmp_scene.single_asset_type_file(),
+            GroupTypeFile::LowMidPoly
+        );
+        assert_eq!(infer_bundle_kind(&lmp_scene, None), BundleKind::Asset);
+        assert_eq!(infer_canvas_origin(&lmp_scene), NewProjectKind::LowMidPoly);
+
         let (mp_scene, _) = create_project_scene(NewProjectKind::MidPoly).unwrap();
         assert_eq!(mp_scene.single_asset_type_file(), GroupTypeFile::MidPoly);
         assert_eq!(infer_bundle_kind(&mp_scene, None), BundleKind::Asset);
         assert!(!mp_scene.studio_render_config.structural_clay_only);
+
+        let (mhp_scene, _) = create_project_scene(NewProjectKind::MidHighPoly).unwrap();
+        assert_eq!(
+            mhp_scene.single_asset_type_file(),
+            GroupTypeFile::MidHighPoly
+        );
+        assert_eq!(infer_bundle_kind(&mhp_scene, None), BundleKind::Asset);
+        assert_eq!(infer_canvas_origin(&mhp_scene), NewProjectKind::MidHighPoly);
 
         let (studio_scene, _) = create_project_scene(NewProjectKind::TesselStudio).unwrap();
         assert!(studio_scene.studio_render_config.structural_clay_only);

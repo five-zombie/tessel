@@ -197,6 +197,8 @@ pub(crate) fn execute_tool_call_with_runtime(
                 | "project_new"
                 | "project_open"
                 | "project_convert_legacy"
+                | "scene_create_studio_group"
+                | "scene_set_group_type_file"
                 | "tessel_change"
                 | "scene_batch"
         );
