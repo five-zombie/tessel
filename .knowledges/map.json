@@ -59,7 +59,7 @@
         "post-v5-9-screen-space-move-scale-gizmo-plan.md": { "title": "Screen-Space Constant Move & Scale Gizmo", "order": 34 },
         "post-v5-9-human-clay-spawn-helper-plan.md": { "title": "Spawn Character Helper Solid 3D Human Clay Proxy", "order": 35 },
         "post-v5-9-internal-math-engine-plan.md": { "title": "Internal Math, Spatial, Terrain & Physics Engine (M1–M6 Done)", "order": 36 },
-        "post-v5-9-audit-remaining-phase2-plan.md": { "title": "Audit Remaining Phase 2 — Formal Audit Closure & Residual Enhancements (ARP1–ARP2: DONE; ARP3–ARP4: PENDING)", "order": 37 },
+        "post-v5-9-audit-remaining-phase2-plan.md": { "title": "Audit Remaining Phase 2 — Formal Audit Closure & Residual Enhancements (ARP1–ARP3: DONE; ARP4: PENDING)", "order": 37 },
         "post-v5-9-tesselstudio-modular-format-plan.md": { "title": "[URGENT P0] Modular .tessel & .tesselstudio, type_file, Two-Tier tessel_change, View Renderer & Perf", "order": 0 }
       }
     },
@@ -131,6 +131,7 @@
       "order": 6,
       "meta": "Laporan audit, gap analysis, dan evaluasi arsitektur",
       "docs": {
+        "phase-arp3-audit_v1.md": { "title": "Phase ARP3 Audit: FirstPersonEye Pointer Lock, Edit Mode Marquee/Edge-Loop/Scroll, Extrude/Inset Normal Handle, LoopCut Scroll & Light Gizmos Wiring v1", "order": 0 },
         "phase-arp1-arp2-audit_v1.md": { "title": "Phase ARP1–ARP2 Audit: Formal Closure (au-004, au-029–au-035), Drag-Drop Hover, Shift-Click Range & Layout Shortcuts v1", "order": 0 },
         "phases-m4-m5-m6-internal-math-engine-audit_v1.md": { "title": "Phases M4–M6 (plus M3 Verification) Audit: Deformers, Curves/Look-Dev, Anatomical Rig & Gait, Dynamics, Fracture & Modular Snap v1", "order": 0 },
         "phases-m2-m3-internal-math-engine-audit_v1.md": { "title": "Phases M2–M3 Audit: Surface Deformation, SDF Cutouts, Knife-Cut, Relief, Blade & Causal Graph v1", "order": 0 },

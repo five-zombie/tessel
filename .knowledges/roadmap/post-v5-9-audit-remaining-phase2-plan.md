@@ -1,6 +1,6 @@
 # Post-v5.9 Audit Remaining Phase 2 — Formal Audit Closure & Residual Enhancements Plan
 
-**Status:** `IN_PROGRESS` (`ARP1–ARP2: DONE; ARP3–ARP4: PENDING`)
+**Status:** `IN_PROGRESS` (`ARP1–ARP3: DONE; ARP4: PENDING`)
 
 ## Model Routing
 
@@ -36,7 +36,7 @@ Seluruh item pada rencana ini diekstrak dari [`.knowledges/audit-remaining.md`](
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **ARP1** | Audit formal (`rules <root>/audit.md` + `raw audit & no knl-view`) untuk `MF3–MF6`, `SO1–SO3`, `UX1–UX4`, `UL1–UL4` + update `0 -> 1` | `au-004`, `au-029`–`au-035` | 0 (docs/audit) | `false` | `medium` | `low` | **`hydrogen`** | Medium | `DONE` |
 | **ARP2** | Drag-and-drop hover highlight, shift-click range checkbox grup, & shortcut `Left Toolbar` / `Right Sidebar` / `Clean Viewport` | `au-030`, `au-035` | 1 (`app`) | `false` | `low` | `low` | **`hydrogen`** | Low | `DONE` |
-| **ARP3** | `FirstPersonEye` pointer lock, Edit Mode marquee/edge-loop/scroll-wheel, normal handle `Extrude`/`Inset`, & `light_gizmos` render toggle | `au-031`, `au-033`, `au-034`, `au-035` | 2 (`app`, `render`) | `false` | `medium` | `medium` | **`neon`** | High | `PENDING` |
+| **ARP3** | `FirstPersonEye` pointer lock, Edit Mode marquee/edge-loop/scroll-wheel, normal handle `Extrude`/`Inset`, & `light_gizmos` render toggle | `au-031`, `au-033`, `au-034`, `au-035` | 2 (`app`, `render`) | `false` | `medium` | `medium` | **`neon`** | High | `DONE` |
 | **ARP4** | Varian native `Command::MoveMeshModifier` + `UndoDelta` untuk reorder modifier stack satu-delta | `au-034` | 2 (`core`, `app`) | `true` | `medium` | `medium` | **`neon`** | Medium | `PENDING` |
 
 ---
@@ -52,11 +52,11 @@ Seluruh item pada rencana ini diekstrak dari [`.knowledges/audit-remaining.md`](
 2. **`crates/tessel-app/src/ui/inspector.rs` (`au-030`)**: Tambah dukungan *shift-click range* untuk multi-seleksi checkbox grup di outliner sidebar kanan (`OutlinerRenameState::last_checked_group`, `apply_group_checkbox_toggle`).
 3. **`crates/tessel-app/src/input.rs`, `app.rs`, `ui/top_bar.rs` & `ui/shortcuts_dialog.rs` (`au-035`)**: Tambah keyboard shortcut langsung untuk toggle `Left Toolbar` (`T`), `Right Sidebar` (`N`), dan preset `Clean Viewport` (`Ctrl/Cmd + \`) — diaudit di [`.knowledges/roasted/phase-arp1-arp2-audit_v1.md`](../roasted/phase-arp1-arp2-audit_v1.md).
 
-### Fase ARP3 — Viewport Ergonomics, Edit Mode & Light Gizmos Wiring (`neon`, `PENDING`)
-1. **`crates/tessel-app/src/ui/viewport.rs` (`au-031`)**: Tambah opsi *relative mouse pointer lock* saat `FirstPersonEye` aktif di `View Renderer`.
-2. **`crates/tessel-app/src/ui/viewport.rs` (`au-033`)**: Tambah seleksi marquee box/lasso (`B`), *edge-loop* (`Alt+Click`) di Edit Mode, serta penyesuaian radius *proportional falloff* via scroll wheel saat drag aktif.
-3. **`crates/tessel-app/src/ui/viewport.rs` & `tessel-render` (`au-034`)**: Tambah handle gizmo drag visual langsung pada normal face saat `Extrude`/`Inset` aktif, serta penyesuaian jumlah `Cuts` via scroll wheel saat hover `Loop Cut`.
-4. **`crates/tessel-app` & `crates/tessel-render/src/overlay_pass.rs` (`au-035`)**: Hubungkan toggle `light_gizmos` di `UiVisibilitySettings` ke pass wireframe light gizmo di `tessel-render`.
+### Fase ARP3 — Viewport Ergonomics, Edit Mode & Light Gizmos Wiring (`neon`, `DONE`)
+1. **`crates/tessel-app/src/{app.rs, ui/view_renderer_bar.rs, ui/viewport.rs}` (`au-031`, commit `d76893d`)**: Tambah opsi *relative mouse pointer lock* saat `FirstPersonEye` aktif di `View Renderer` (`should_engage_first_person_pointer_lock`, `should_forward_window_event_to_egui`, `sync_cursor_lock`, `DeviceEvent::MouseMotion` -> `apply_first_person_relative_mouse_look`, tombol `"Mouse Lock (L)"`, two-stage `Esc`, dan reticle HUD `draw_first_person_pointer_lock_overlay`).
+2. **`crates/tessel-app/src/ui/viewport.rs` (`au-033`, commit `d76893d`)**: Tambah seleksi marquee box/lasso (`B`, `EditMarqueeMode::{Box, Lasso}`, `apply_edit_mode_marquee_selection`, `Shift` add / `Ctrl/Cmd` subtract), *edge-loop* / *face-loop* (`Alt+Click`, `compute_mesh_edge_loop`, `compute_mesh_face_loop`) di Edit Mode, serta penyesuaian radius *proportional falloff* via scroll wheel saat drag sub-elemen aktif (`adjust_proportional_radius_from_scroll`).
+3. **`crates/tessel-app/src/ui/viewport.rs` & `crates/tessel-render/src/{overlay_pass.rs, viewport.rs, lib.rs}` (`au-034`, commit `d76893d`)**: Tambah handle gizmo drag visual 3D+2D langsung pada normal face saat `Extrude`/`Inset` aktif (`PolyFaceHandleOverlay`, `push_poly_face_normal_handle`, `compute_active_poly_face_handle`, click-to-reanchor face, & kompensasi world-scale), serta penyesuaian jumlah `Cuts` via scroll wheel saat hover/drag `Loop Cut` (`step_loop_cut_scroll_accum` dengan raw scroll + trackpad accumulator & supresi zoom kamera).
+4. **`crates/tessel-app/src/{app.rs, ui/viewport.rs}` & `crates/tessel-render/src/{overlay_pass.rs, viewport.rs}` (`au-035`, commit `d76893d`)**: Hubungkan toggle `light_gizmos` di `UiVisibilitySettings` ke pass wireframe light gizmo di `tessel-render` (`set_show_light_gizmos`, `append_scene_light_gizmos`), badge 2D, target gizmo, serta raycast picking 3D (`pick_scene_node`) — diaudit 2 jalur di [`.knowledges/roasted/phase-arp3-audit_v1.md`](../roasted/phase-arp3-audit_v1.md) (**734/734** tests PASS).
 
 ### Fase ARP4 — Native `Command::MoveMeshModifier` (`neon`, `PENDING`)
 1. **`crates/tessel-core/src/command/` (`au-034`)**: Tambah varian `Command::MoveMeshModifier { node_id, from_index, to_index }` dan `UndoDelta` terkait agar reorder modifier stack menjadi satu-delta atomik tanpa `Command::Transaction`.
