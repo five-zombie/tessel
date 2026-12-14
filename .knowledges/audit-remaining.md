@@ -410,5 +410,14 @@
 - phase/wave: PV1–PV4 (tessel-app, tessel-render)
 - rules <root>/audit.md : 0
 - raw audit & no knl-view: 0
-- notes: `PV1` (`2D Pixel Preview` in `tessel-app`): implemented and unit-tested (`cargo fmt --check`, `cargo clippy -p tessel-app --all-targets -- -D warnings`, `cargo test -p tessel-app` 163 passed), but interactive GUI/visual smoke check and workspace-wide `cargo test --workspace` remain to be audited in `PV4`. `PV2` (`Voxel Character Proxy` in `tessel-render` & `tessel-app`), `PV3` (`Voxel View Renderer Mode` in `tessel-app`), and `PV4` (`Unit Test, GPU Smoke & Quality Gates`) remain `PENDING` / unaudited.
-- potensi: Selesaikan implementasi `PV2` (`Voxel Character Proxy`), `PV3` (`Voxel View Renderer Mode`), dan `PV4` (`Unit Test, GPU Smoke & Quality Gates`) beserta interactive GUI/visual smoke check untuk `PV1` serta `cargo test --workspace` penuh.
+- notes: `PV1` (`2D Pixel Preview` in `tessel-app`): implemented and unit-tested (`cargo test -p tessel-app` 163 passed). `PV2` (`Voxel Character Proxy` in `tessel-render` & `tessel-app`) is now implemented and tracked separately in `au-041`, while `PV3–PV4` remain `PENDING` / unaudited.
+- potensi: Selesaikan implementasi `PV3` (`Voxel View Renderer Mode`) dan `PV4` (`Unit Test, GPU Smoke & Quality Gates`), lalu tutup audit formal dua jalur untuk `PV1–PV4`.
+-------------
+- audit code: au-041
+- audit wave version: v5.9-pv2
+- audit plan ref: .knowledges/roadmap/post-v5-9-pixel-2d-preview-and-voxel-view-renderer-plan.md
+- phase/wave: PV2 (tessel-render, tessel-app)
+- rules <root>/audit.md : 0
+- raw audit & no knl-view: 0
+- notes: `PV2` (`Voxel Character Proxy` in `tessel-render` & `tessel-app`): implemented `WalkthroughHelperVisual::VoxelCharacter` (`"Voxel Char"` + `is_solid()`), unit-height (`y in [0.0, 1.0]`, facing `-Z`) crisp flat-shaded voxel-block humanoid generator & 7-part articulated walk/jump transforms (`crates/tessel-render/src/voxel_character.rs`), `MeshPass` GPU buffers & `draw_voxel_character` (`structural_clay.wgsl`), `OverlayPass` wall-ring parity, `ViewportRenderer` dispatch, and `view_renderer_bar.rs` solid-proxy highlight parity. All workspace gates pass (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace -- --test-threads=1` 741/741 passed [tessel-core: 260, tessel-app: 163, tessel-ai: 138, tessel-render: 99 incl. 35/35 `gpu_smoke`, tessel-io: 81], `cargo tree -p tessel-core --depth 1` headless invariant, `knl-view sources sync` 81946 files / 5163 symbols / 13321 edges). Formal two-track audit (`rules <root>/audit.md` & raw audit) and `PV4` dedicated `gpu_smoke` render verification for `VoxelCharacter` remain unaudited.
+- potensi: Tambahkan uji `gpu_smoke` khusus untuk `WalkthroughHelperVisual::VoxelCharacter` di `PV4` dan lengkapi auto-selection + look-dev bar `AppMode::Voxel` di `PV3`, lalu tutup audit formal dua jalur untuk `PV1–PV4`.

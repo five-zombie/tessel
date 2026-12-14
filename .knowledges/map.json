@@ -60,6 +60,7 @@
         "post-v5-9-human-clay-spawn-helper-plan.md": { "title": "Spawn Character Helper Solid 3D Human Clay Proxy", "order": 35 },
         "post-v5-9-internal-math-engine-plan.md": { "title": "Internal Math, Spatial, Terrain & Physics Engine (M1–M6 Done)", "order": 36 },
         "post-v5-9-audit-remaining-phase2-plan.md": { "title": "Audit Remaining Phase 2 — Formal Audit Closure & Residual Enhancements (ARP1–ARP4: DONE)", "order": 37 },
+        "post-v5-9-pixel-2d-preview-and-voxel-view-renderer-plan.md": { "title": "Dedicated 2D Pixel Preview & Voxel-Native View Renderer (PV1–PV2: DONE, PV3–PV4: PENDING)", "order": 38 },
         "post-v5-9-tesselstudio-modular-format-plan.md": { "title": "[URGENT P0] Modular .tessel & .tesselstudio, type_file, Two-Tier tessel_change, View Renderer & Perf", "order": 0 }
       }
     },

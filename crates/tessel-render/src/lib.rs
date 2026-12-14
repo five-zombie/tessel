@@ -20,6 +20,7 @@ pub mod ssao_pass;
 pub(crate) mod static_batch;
 pub mod vertex;
 pub mod viewport;
+pub mod voxel_character;
 
 pub use arena::{recommended_device_features, DrawIndexedIndirectArgs};
 pub use camera::{

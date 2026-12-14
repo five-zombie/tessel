@@ -4640,15 +4640,15 @@ impl ViewportRenderer {
                 Vec::new()
             };
 
-            let active_human_clay = self.walkthrough_capsule.filter(|c| {
-                scene.view_renderer.active && c.visual == WalkthroughHelperVisual::HumanClay
-            });
+            let active_solid_helper = self
+                .walkthrough_capsule
+                .filter(|c| scene.view_renderer.active && c.visual.is_solid());
 
             if structural_clay_only {
                 self.mesh_pass
                     .update_clay_uniform(queue, &scene.studio_render_config);
             } else {
-                if active_human_clay.is_some() {
+                if active_solid_helper.is_some() {
                     self.mesh_pass
                         .update_clay_uniform(queue, &tessel_core::StudioRenderConfig::default());
                 }
@@ -4799,8 +4799,17 @@ impl ViewportRenderer {
                 );
             }
 
-            if let Some(capsule) = active_human_clay {
-                self.mesh_pass.update_human_clay_instance(queue, &capsule);
+            if let Some(capsule) = active_solid_helper {
+                match capsule.visual {
+                    WalkthroughHelperVisual::HumanClay => {
+                        self.mesh_pass.update_human_clay_instance(queue, &capsule);
+                    }
+                    WalkthroughHelperVisual::VoxelCharacter => {
+                        self.mesh_pass
+                            .update_voxel_character_instance(queue, &capsule);
+                    }
+                    WalkthroughHelperVisual::WireframeCapsule => {}
+                }
             }
 
             // Pass 2: Main 3D HDR Opaque Pass (or Structural Clay Pass when `structural_clay_only == true`)
@@ -4861,8 +4870,16 @@ impl ViewportRenderer {
                         Some(&camera_frustum),
                     );
                 }
-                if active_human_clay.is_some() {
-                    self.mesh_pass.draw_human_clay(&mut pass);
+                if let Some(capsule) = active_solid_helper {
+                    match capsule.visual {
+                        WalkthroughHelperVisual::HumanClay => {
+                            self.mesh_pass.draw_human_clay(&mut pass);
+                        }
+                        WalkthroughHelperVisual::VoxelCharacter => {
+                            self.mesh_pass.draw_voxel_character(&mut pass);
+                        }
+                        WalkthroughHelperVisual::WireframeCapsule => {}
+                    }
                 }
             }
 

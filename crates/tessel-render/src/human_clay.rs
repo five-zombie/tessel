@@ -18,12 +18,14 @@ const PIVOT_KNEE_L: Vec3 = Vec3::new(-0.052, 0.278, -0.008);
 const PIVOT_HIP_R: Vec3 = Vec3::new(0.052, 0.502, 0.0);
 const PIVOT_KNEE_R: Vec3 = Vec3::new(0.052, 0.278, -0.008);
 
-/// Visual display mode for `Spawn Character Helper` during `View Renderer` walkthroughs (`HC1–HC3`).
+/// Visual display mode for `Spawn Character Helper` during `View Renderer` walkthroughs (`HC1–HC3`, `PV2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WalkthroughHelperVisual {
     /// Solid 3D matte clay humanoid mannequin rendered via `structural_clay.wgsl`.
     #[default]
     HumanClay,
+    /// Solid 3D flat-shaded voxel-block humanoid proxy rendered via `structural_clay.wgsl` (`PV2`).
+    VoxelCharacter,
     /// Legacy wireframe collision capsule & spine/arrow overlay for clearance debugging.
     WireframeCapsule,
 }
@@ -32,13 +34,18 @@ impl WalkthroughHelperVisual {
     pub fn label(self) -> &'static str {
         match self {
             Self::HumanClay => "Human Clay",
+            Self::VoxelCharacter => "Voxel Char",
             Self::WireframeCapsule => "Capsule Wire",
         }
     }
 
+    pub fn is_solid(self) -> bool {
+        matches!(self, Self::HumanClay | Self::VoxelCharacter)
+    }
+
     pub fn toggled(self) -> Self {
         match self {
-            Self::HumanClay => Self::WireframeCapsule,
+            Self::HumanClay | Self::VoxelCharacter => Self::WireframeCapsule,
             Self::WireframeCapsule => Self::HumanClay,
         }
     }

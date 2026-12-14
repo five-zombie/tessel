@@ -200,13 +200,14 @@ impl OverlayPass {
         if scene.view_renderer.active {
             // Read-only View Renderer walkthrough: suppress authoring overlays (wireframes, bones,
             // gizmos, placement ghosts). Draw full wireframe capsule when `WireframeCapsule` is
-            // selected, or a subtle ground contact warning ring when `HumanClay` hits a wall.
+            // selected, or a subtle ground contact warning ring when a solid proxy hits a wall.
             if let Some(capsule) = walkthrough_capsule {
                 match capsule.visual {
                     WalkthroughHelperVisual::WireframeCapsule => {
                         push_walkthrough_capsule(&mut lines, capsule);
                     }
-                    WalkthroughHelperVisual::HumanClay => {
+                    WalkthroughHelperVisual::HumanClay
+                    | WalkthroughHelperVisual::VoxelCharacter => {
                         if capsule.blocked_by_wall {
                             push_walkthrough_wall_ring(&mut lines, capsule);
                         }

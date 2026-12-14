@@ -1,6 +1,6 @@
 # Post-v5.9 Dedicated 2D Pixel Preview & Voxel-Native View Renderer Plan
 
-**Status:** `IN_PROGRESS` (`PV1: DONE`, `PV2–PV4: PENDING`)
+**Status:** `IN_PROGRESS` (`PV1–PV2: DONE`, `PV3–PV4: PENDING`)
 
 ## Model Routing
 
@@ -37,7 +37,7 @@ required_model: neon
 | Fase | Ruang Lingkup Utama | Crates | `contract_change` | `complexity` | `risk` | `required_model` | Effort | Status |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **PV1** | **2D Pixel Preview** khusus `AppMode::Pixel` standalone (`1:1`/`2x`/`4x`/`Fit`, animasi loop, `3×3` tile wrap, background swatch) | 1 (`app`) | `false` | `medium` | `low` | **`hydrogen`** | Medium | `DONE` |
-| **PV2** | **Voxel Character Proxy** (`WalkthroughHelperVisual::VoxelCharacter`) berbasis blok kubus voxel di `tessel-render` & `tessel-app` | 2 (`render`, `app`) | `false` | `medium` | `low` | **`neon`** | Medium | `PENDING` |
+| **PV2** | **Voxel Character Proxy** (`WalkthroughHelperVisual::VoxelCharacter`) berbasis blok kubus voxel di `tessel-render` & `tessel-app` | 2 (`render`, `app`) | `false` | `medium` | `low` | **`neon`** | Medium | `DONE` |
 | **PV3** | **Voxel View Renderer Mode** (`view_renderer_bar.rs`, `top_bar.rs`, `app.rs`): auto-pilih `VoxelCharacter` di `AppMode::Voxel` & opsi look-dev voxel | 1 (`app`) | `false` | `low` | `low` | **`hydrogen`** | Low | `PENDING` |
 | **PV4** | Unit tests (`pixel_preview`, `voxel_character` bounds/faces, mode gating) & `gpu_smoke` headless | 2 (`render`, `app`) | `false` | `low` | `low` | **`neon`** | Low | `PENDING` |
 
@@ -58,7 +58,8 @@ required_model: neon
    - Saat `!scene.is_studio_workspace() && scene.active_mode == AppMode::Pixel`, tombol di top bar menampilkan **`2D Preview`** dan membuka/menutup `PixelPreviewState` (tidak masuk ke 3D `ViewRendererState`).
    - Di `TesselStudio`, tombol tetap **`View Renderer`** (unified 3D walkthrough).
 
-### Fase PV2 — Voxel Character Proxy (`neon`, `PENDING`)
+### Fase PV2 — Voxel Character Proxy (DONE)
+- *Implemented in:* `crates/tessel-render/src/voxel_character.rs`, `crates/tessel-render/src/human_clay.rs`, `crates/tessel-render/src/mesh_pass.rs`, `crates/tessel-render/src/overlay_pass.rs`, `crates/tessel-render/src/viewport.rs`, `crates/tessel-render/src/lib.rs`, `crates/tessel-app/src/ui/view_renderer_bar.rs`.
 1. **`crates/tessel-render/src/voxel_character.rs` (baru, SRP) & `human_clay.rs`**:
    - Tambah varian `WalkthroughHelperVisual::VoxelCharacter` (label `"Voxel Char"`).
    - Buat generator statis *unit-height* (`y in [0.0, 1.0]`, menghadap `-Z`) yang membangun karakter humanoid dari **blok-blok kubus voxel** (*crisp flat-shaded voxel cubes*: kepala kubus + visor/mata indikator arah pandang, torso blok, pelvis, 2 lengan artikulasi, 2 tungkai artikulasi) menggunakan `StructuralVertex` dan `part_ranges` yang kompatibel dengan `MeshPass` (`structural_clay.wgsl`).

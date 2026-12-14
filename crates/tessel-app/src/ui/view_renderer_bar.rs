@@ -292,18 +292,18 @@ pub fn show_view_renderer_bar(
                         }
                     }
 
-                    let is_clay = helper_visual == WalkthroughHelperVisual::HumanClay;
+                    let is_solid = helper_visual.is_solid();
                     let vis_btn = egui::Button::new(
                         RichText::new(helper_visual.label())
                             .strong()
                             .size(10.5)
-                            .color(if is_clay {
+                            .color(if is_solid {
                                 tokens::ON_PRIMARY
                             } else {
                                 tokens::ON_SURFACE
                             }),
                     )
-                    .fill(if is_clay {
+                    .fill(if is_solid {
                         tokens::PRIMARY_CONTAINER
                     } else {
                         tokens::SURFACE_LOW
@@ -312,7 +312,7 @@ pub fn show_view_renderer_bar(
                     if ui
                         .add(vis_btn)
                         .on_hover_text(
-                            "Toggle Solid 3D Human Clay proxy vs Wireframe Collision Capsule",
+                            "Toggle Solid 3D character proxy (Human Clay / Voxel Char) vs Wireframe Collision Capsule",
                         )
                         .clicked()
                     {
@@ -467,6 +467,7 @@ mod tests {
         let ch = WalkthroughCharacterState::new(Vec3::new(1.0, 0.0, -2.0), 0.0, cfg);
         for visual in [
             WalkthroughHelperVisual::HumanClay,
+            WalkthroughHelperVisual::VoxelCharacter,
             WalkthroughHelperVisual::WireframeCapsule,
         ] {
             let mut act = ViewRendererBarAction::None;

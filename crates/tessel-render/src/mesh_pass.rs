@@ -24,6 +24,10 @@ use crate::vertex::{
     InstanceRaw, MaterialUniform, SceneLightsUniform, ShadowMapUniform, StructuralVertex,
     StudioVertex3D,
 };
+use crate::voxel_character::{
+    build_unit_voxel_character_mesh, voxel_character_part_world_matrices,
+    voxel_character_status_tint, VOXEL_CHAR_PART_COUNT,
+};
 
 const SHADOW_MAP_SIZE: u32 = 2048;
 
@@ -307,6 +311,10 @@ pub struct MeshPass {
     human_clay_instance_buffer: wgpu::Buffer,
     _human_clay_model_buffer: wgpu::Buffer,
     human_clay_model_bg: wgpu::BindGroup,
+    voxel_char_vb: wgpu::Buffer,
+    voxel_char_ib: wgpu::Buffer,
+    voxel_char_part_ranges: [std::ops::Range<u32>; VOXEL_CHAR_PART_COUNT],
+    voxel_char_instance_buffer: wgpu::Buffer,
     group_arenas: GroupArenaPool,
     indirect_pool: IndirectDrawPool,
     indirect_cmd_scratch: std::cell::RefCell<Vec<DrawIndexedIndirectArgs>>,
@@ -1501,6 +1509,26 @@ impl MeshPass {
             }],
         });
 
+        let voxel_char_mesh = build_unit_voxel_character_mesh();
+        let voxel_char_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("tessel-voxel-char-vb"),
+            contents: bytemuck::cast_slice(&voxel_char_mesh.vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let voxel_char_ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("tessel-voxel-char-ib"),
+            contents: bytemuck::cast_slice(&voxel_char_mesh.indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let voxel_char_part_ranges = voxel_char_mesh.part_ranges;
+        let default_voxel_char_instances = [InstanceRaw::default(); VOXEL_CHAR_PART_COUNT];
+        let voxel_char_instance_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("tessel-voxel-char-instance-vb"),
+                contents: bytemuck::cast_slice(&default_voxel_char_instances),
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            });
+
         let indirect_pool = IndirectDrawPool::new(device);
 
         Self {
@@ -1558,6 +1586,10 @@ impl MeshPass {
             human_clay_instance_buffer,
             _human_clay_model_buffer: human_clay_model_buffer,
             human_clay_model_bg,
+            voxel_char_vb,
+            voxel_char_ib,
+            voxel_char_part_ranges,
+            voxel_char_instance_buffer,
             group_arenas: GroupArenaPool::new(),
             indirect_pool,
             indirect_cmd_scratch: std::cell::RefCell::new(Vec::new()),
@@ -1982,6 +2014,45 @@ impl MeshPass {
         pass.set_index_buffer(self.human_clay_ib.slice(..), wgpu::IndexFormat::Uint32);
         let mut drawn = 0u64;
         for (i, range) in self.human_clay_part_ranges.iter().enumerate() {
+            if range.is_empty() {
+                continue;
+            }
+            let inst = i as u32;
+            pass.draw_indexed(range.clone(), 0, inst..(inst + 1));
+            drawn += 1;
+        }
+        self.structural_clay_draw_count
+            .set(self.structural_clay_draw_count.get().saturating_add(drawn));
+    }
+
+    /// Uploads the per-frame articulated world transforms & physical status tint for all
+    /// [`VOXEL_CHAR_PART_COUNT`] body segments of the `Spawn Character Helper` Voxel Character proxy (`PV2`).
+    pub fn update_voxel_character_instance(
+        &self,
+        queue: &wgpu::Queue,
+        capsule: &WalkthroughCapsuleOverlay,
+    ) {
+        let part_mats = voxel_character_part_world_matrices(capsule);
+        let tint = voxel_character_status_tint(capsule);
+        let instances: [InstanceRaw; VOXEL_CHAR_PART_COUNT] =
+            std::array::from_fn(|i| InstanceRaw::from_matrix(part_mats[i], 0, tint));
+        queue.write_buffer(
+            &self.voxel_char_instance_buffer,
+            0,
+            bytemuck::cast_slice(&instances),
+        );
+    }
+
+    /// Draws the articulated 3D Voxel Character proxy inside the main HDR/Structural Clay pass (`PV2`).
+    pub fn draw_voxel_character<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
+        pass.set_pipeline(&self.clay_pipeline);
+        pass.set_bind_group(0, &self.clay_bg, &[]);
+        pass.set_bind_group(1, &self.human_clay_model_bg, &[]);
+        pass.set_vertex_buffer(0, self.voxel_char_vb.slice(..));
+        pass.set_vertex_buffer(1, self.voxel_char_instance_buffer.slice(..));
+        pass.set_index_buffer(self.voxel_char_ib.slice(..), wgpu::IndexFormat::Uint32);
+        let mut drawn = 0u64;
+        for (i, range) in self.voxel_char_part_ranges.iter().enumerate() {
             if range.is_empty() {
                 continue;
             }
