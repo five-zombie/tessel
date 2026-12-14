@@ -1,6 +1,6 @@
 # Post-v5.9 Audit Remaining Phase 2 — Formal Audit Closure & Residual Enhancements Plan
 
-**Status:** `IN_PROGRESS` (`ARP1–ARP3: DONE; ARP4: PENDING`)
+**Status:** `DONE` (`ARP1–ARP4: DONE`)
 
 ## Model Routing
 
@@ -37,7 +37,7 @@ Seluruh item pada rencana ini diekstrak dari [`.knowledges/audit-remaining.md`](
 | **ARP1** | Audit formal (`rules <root>/audit.md` + `raw audit & no knl-view`) untuk `MF3–MF6`, `SO1–SO3`, `UX1–UX4`, `UL1–UL4` + update `0 -> 1` | `au-004`, `au-029`–`au-035` | 0 (docs/audit) | `false` | `medium` | `low` | **`hydrogen`** | Medium | `DONE` |
 | **ARP2** | Drag-and-drop hover highlight, shift-click range checkbox grup, & shortcut `Left Toolbar` / `Right Sidebar` / `Clean Viewport` | `au-030`, `au-035` | 1 (`app`) | `false` | `low` | `low` | **`hydrogen`** | Low | `DONE` |
 | **ARP3** | `FirstPersonEye` pointer lock, Edit Mode marquee/edge-loop/scroll-wheel, normal handle `Extrude`/`Inset`, & `light_gizmos` render toggle | `au-031`, `au-033`, `au-034`, `au-035` | 2 (`app`, `render`) | `false` | `medium` | `medium` | **`neon`** | High | `DONE` |
-| **ARP4** | Varian native `Command::MoveMeshModifier` + `UndoDelta` untuk reorder modifier stack satu-delta | `au-034` | 2 (`core`, `app`) | `true` | `medium` | `medium` | **`neon`** | Medium | `PENDING` |
+| **ARP4** | Varian native `Command::MoveMeshModifier` + `UndoDelta` untuk reorder modifier stack satu-delta | `au-034` | 2 (`core`, `app`) | `true` | `medium` | `medium` | **`neon`** | Medium | `DONE` |
 
 ---
 
@@ -58,9 +58,9 @@ Seluruh item pada rencana ini diekstrak dari [`.knowledges/audit-remaining.md`](
 3. **`crates/tessel-app/src/ui/viewport.rs` & `crates/tessel-render/src/{overlay_pass.rs, viewport.rs, lib.rs}` (`au-034`, commit `d76893d`)**: Tambah handle gizmo drag visual 3D+2D langsung pada normal face saat `Extrude`/`Inset` aktif (`PolyFaceHandleOverlay`, `push_poly_face_normal_handle`, `compute_active_poly_face_handle`, click-to-reanchor face, & kompensasi world-scale), serta penyesuaian jumlah `Cuts` via scroll wheel saat hover/drag `Loop Cut` (`step_loop_cut_scroll_accum` dengan raw scroll + trackpad accumulator & supresi zoom kamera).
 4. **`crates/tessel-app/src/{app.rs, ui/viewport.rs}` & `crates/tessel-render/src/{overlay_pass.rs, viewport.rs}` (`au-035`, commit `d76893d`)**: Hubungkan toggle `light_gizmos` di `UiVisibilitySettings` ke pass wireframe light gizmo di `tessel-render` (`set_show_light_gizmos`, `append_scene_light_gizmos`), badge 2D, target gizmo, serta raycast picking 3D (`pick_scene_node`) — diaudit 2 jalur di [`.knowledges/roasted/phase-arp3-audit_v1.md`](../roasted/phase-arp3-audit_v1.md) (**734/734** tests PASS).
 
-### Fase ARP4 — Native `Command::MoveMeshModifier` (`neon`, `PENDING`)
-1. **`crates/tessel-core/src/command/` (`au-034`)**: Tambah varian `Command::MoveMeshModifier { node_id, from_index, to_index }` dan `UndoDelta` terkait agar reorder modifier stack menjadi satu-delta atomik tanpa `Command::Transaction`.
-2. **`crates/tessel-app/src/ui/inspector.rs`**: Alihkan tombol reorder `↑`/`↓` modifier stack ke `Command::MoveMeshModifier`.
+### Fase ARP4 — Native `Command::MoveMeshModifier` (`neon`, `DONE`)
+1. **`crates/tessel-core/src/command/{bus/{mod.rs, mesh_cmd.rs, revert.rs, tests.rs}, diff.rs}` (`au-034`, commit `99c294f`)**: Tambah varian native `Command::MoveMeshModifier { node_id, from_index, to_index }` dan `UndoDelta::MoveMeshModifier { node_id, from_index, to_index }` untuk reorder modifier stack satu-delta atomik (tanpa `Command::Transaction` & nol kloning `LowPolyMesh` di undo delta), guard zero-clone no-op `from_index == to_index` pada `bump_mesh_versions_for_delta` / `bump_generation_counters_for_delta`, serta hashing urutan modifier pada `compute_mesh_material_sig` agar `scene_diff` mendeteksi perubahan urutan modifier.
+2. **`crates/tessel-app/src/ui/{inspector_s4.rs, inspector.rs}` (`au-034`, commit `99c294f`)**: Alihkan tombol reorder `↑`/`↓` modifier stack ke `Command::MoveMeshModifier` dengan `pending_mod_cmd` satu-per-frame — diaudit 2 jalur di [`.knowledges/roasted/phase-arp4-audit_v1.md`](../roasted/phase-arp4-audit_v1.md) (**735/735** tests PASS).
 
 ---
 
