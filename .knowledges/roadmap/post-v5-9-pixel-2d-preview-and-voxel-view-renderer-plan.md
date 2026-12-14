@@ -1,6 +1,6 @@
 # Post-v5.9 Dedicated 2D Pixel Preview & Voxel-Native View Renderer Plan
 
-**Status:** `IN_PROGRESS` (`PV1–PV3: DONE`, `PV4: PENDING`)
+**Status:** `DONE` (`PV1–PV4: DONE`)
 
 ## Model Routing
 
@@ -39,7 +39,7 @@ required_model: neon
 | **PV1** | **2D Pixel Preview** khusus `AppMode::Pixel` standalone (`1:1`/`2x`/`4x`/`Fit`, animasi loop, `3×3` tile wrap, background swatch) | 1 (`app`) | `false` | `medium` | `low` | **`hydrogen`** | Medium | `DONE` |
 | **PV2** | **Voxel Character Proxy** (`WalkthroughHelperVisual::VoxelCharacter`) berbasis blok kubus voxel di `tessel-render` & `tessel-app` | 2 (`render`, `app`) | `false` | `medium` | `low` | **`neon`** | Medium | `DONE` |
 | **PV3** | **Voxel View Renderer Mode** (`view_renderer_bar.rs`, `top_bar.rs`, `app.rs`): auto-pilih `VoxelCharacter` di `AppMode::Voxel` & opsi look-dev voxel | 1 (`app`) | `false` | `low` | `low` | **`hydrogen`** | Low | `DONE` |
-| **PV4** | Unit tests (`pixel_preview`, `voxel_character` bounds/faces, mode gating) & `gpu_smoke` headless | 2 (`render`, `app`) | `false` | `low` | `low` | **`neon`** | Low | `PENDING` |
+| **PV4** | Unit tests (`pixel_preview`, `voxel_character` bounds/faces, mode gating) & `gpu_smoke` headless | 2 (`render`, `app`) | `false` | `low` | `low` | **`neon`** | Low | `DONE` |
 
 ---
 
@@ -74,7 +74,16 @@ required_model: neon
    - Di `AppMode::LowPoly` / `Character` / `TesselStudio`, default tetap `HumanClay` (opsi `Human Clay` / `Voxel Char` / `Capsule Wire` dapat dipilih di `TesselStudio`).
    - Sesuaikan judul & kontrol ringkas `view_renderer_bar.rs` agar di `AppMode::Voxel` menonjolkan kontrol look-dev/lighting cepat (Sun azimuth/elevation & shadow preview) selain *Walkthrough* skala ruang.
 
-### Fase PV4 — Unit Test, GPU Smoke & Quality Gates (`neon`, `PENDING`)
-1. **`tessel-render`**: Unit test `voxel_character` (bounding box `min.y == 0.0`, `max.y == 1.0`, orientasi `-Z`, normal ortogonal kubus) + `gpu_smoke` render `WalkthroughHelperVisual::VoxelCharacter`.
-2. **`tessel-app`**: Unit test gating `AppMode::Pixel` membuka `2D Preview` (bukan 3D `ViewRenderer`), serta `AppMode::Voxel` otomatis memakai `VoxelCharacter`.
-3. Jalankan: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo tree -p tessel-core --depth 1`, dan `knl-view sources sync`.
+### Fase PV4 — Unit Test, GPU Smoke & Quality Gates (`neon`, `DONE`)
+- *Implemented in:* `crates/tessel-render/src/voxel_character.rs`, `crates/tessel-render/tests/gpu_smoke.rs`, `crates/tessel-app/src/ui/pixel_preview.rs`, `crates/tessel-app/src/ui/view_renderer_bar.rs`, `crates/tessel-app/src/app.rs`.
+1. **`crates/tessel-render/src/voxel_character.rs` & `crates/tessel-render/tests/gpu_smoke.rs`**:
+   - Added unit test `pv4_voxel_character_box_face_counts_proportions_and_world_transform_scale` verifying unit height (`[0.0, 1.0]`), bounding box proportions, and facing direction.
+   - Added GPU smoke test `smoke_pv4_voxel_character_view_renderer_proxy` rendering `WalkthroughHelperVisual::VoxelCharacter` in headless wgpu context.
+2. **`crates/tessel-app/src/ui/pixel_preview.rs`, `crates/tessel-app/src/ui/view_renderer_bar.rs`, & `crates/tessel-app/src/app.rs`**:
+   - Added unit tests: `pv4_pixel_preview_backdrops_and_zero_dim_safety`, `pv4_voxel_standalone_bar_visual_toggle_and_look_dev_controls`, `pv4_pixel_standalone_toggles_2d_preview_not_3d_view_renderer`, and `pv4_voxel_standalone_view_renderer_auto_selects_voxel_character`.
+3. **Quality Gates Verified**:
+   - `cargo fmt --check`: PASS
+   - `cargo clippy --workspace --all-targets -- -D warnings`: PASS
+   - `cargo test --workspace`: PASS (747 passed, 0 failed, 0 ignored).
+   - `cargo tree -p tessel-core --depth 1`: PASS (`glam`, `serde`, `thiserror` only).
+   - `knl-view sources sync`: PASS.

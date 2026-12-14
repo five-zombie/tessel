@@ -748,4 +748,90 @@ mod tests {
         assert!(cam.pitch < 0.0, "negative dy must look up (decrease pitch)");
         assert!((cam.position() - expected_eye).length() < 1e-4);
     }
+
+    #[test]
+    fn pv4_voxel_standalone_bar_visual_toggle_and_look_dev_controls() {
+        assert_eq!(
+            ViewRendererWorkspaceKind::VoxelStandalone.default_helper_visual(),
+            WalkthroughHelperVisual::VoxelCharacter
+        );
+        assert_eq!(
+            ViewRendererWorkspaceKind::Standard3D.default_helper_visual(),
+            WalkthroughHelperVisual::HumanClay
+        );
+        assert_eq!(
+            ViewRendererWorkspaceKind::Studio.default_helper_visual(),
+            WalkthroughHelperVisual::HumanClay
+        );
+
+        // VoxelStandalone toggles strictly between VoxelCharacter and WireframeCapsule (never HumanClay).
+        assert_eq!(
+            ViewRendererWorkspaceKind::VoxelStandalone
+                .toggled_helper_visual(WalkthroughHelperVisual::VoxelCharacter),
+            WalkthroughHelperVisual::WireframeCapsule
+        );
+        assert_eq!(
+            ViewRendererWorkspaceKind::VoxelStandalone
+                .toggled_helper_visual(WalkthroughHelperVisual::WireframeCapsule),
+            WalkthroughHelperVisual::VoxelCharacter
+        );
+        assert_eq!(
+            ViewRendererWorkspaceKind::VoxelStandalone
+                .toggled_helper_visual(WalkthroughHelperVisual::HumanClay),
+            WalkthroughHelperVisual::VoxelCharacter
+        );
+
+        // Studio cycles all 3 helper visuals.
+        assert_eq!(
+            ViewRendererWorkspaceKind::Studio
+                .toggled_helper_visual(WalkthroughHelperVisual::HumanClay),
+            WalkthroughHelperVisual::VoxelCharacter
+        );
+        assert_eq!(
+            ViewRendererWorkspaceKind::Studio
+                .toggled_helper_visual(WalkthroughHelperVisual::VoxelCharacter),
+            WalkthroughHelperVisual::WireframeCapsule
+        );
+        assert_eq!(
+            ViewRendererWorkspaceKind::Studio
+                .toggled_helper_visual(WalkthroughHelperVisual::WireframeCapsule),
+            WalkthroughHelperVisual::HumanClay
+        );
+
+        // Headless render of VoxelStandalone bar with look-dev controls produces valid shapes.
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let state = ViewRendererState {
+            active: true,
+            active_helper: ViewRendererHelper::SpawnCharacterHelper,
+        };
+        let cfg = WalkthroughCharacterConfig::default();
+        let ch = WalkthroughCharacterState::new(Vec3::ZERO, 0.0, cfg);
+        let out = ctx.run(raw, |ctx| {
+            let act = show_view_renderer_bar(
+                ctx,
+                state,
+                ViewRendererWorkspaceKind::VoxelStandalone,
+                ViewRendererLookDev {
+                    sun_azimuth: 1.1,
+                    sun_elevation: 0.9,
+                    shadow_preview: true,
+                },
+                Some(&ch),
+                WalkthroughCameraView::ThirdPerson,
+                false,
+                WalkthroughHelperVisual::VoxelCharacter,
+                WalkthroughCharacterPreset::HumanStandard,
+                cfg,
+            );
+            assert_eq!(act, ViewRendererBarAction::None);
+        });
+        assert!(!out.shapes.is_empty());
+    }
 }

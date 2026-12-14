@@ -7124,3 +7124,157 @@ fn smoke_ar3_3_decal_custom_tex_normal_blend_local_triplanar_live_modifiers_and_
         "unexpected wgpu validation error on AR3.3/AR4.2 GPU smoke test: {validation_err:?}"
     );
 }
+
+#[test]
+fn smoke_pv4_voxel_character_view_renderer_proxy() {
+    let Some((device, queue, _info, _gpu_guard)) = request_test_device() else {
+        eprintln!("skipping GPU smoke test: no compatible GPU or software adapter available");
+        return;
+    };
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let mut viewport = ViewportRenderer::new(&device, 128, 128);
+    let mut scene = SceneState::new();
+    let mut history = tessel_core::HistoryStack::new();
+    history
+        .execute(&mut scene, tessel_core::Command::SetMode(AppMode::Voxel))
+        .unwrap();
+
+    // Populate a small voxel floor slab so Voxel View Renderer renders real voxel geometry
+    // alongside the VoxelCharacter walkthrough proxy.
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::CreateVoxelVolume {
+                name: "PV4Floor".into(),
+            },
+        )
+        .unwrap();
+    let vox_id = scene.active_voxel_node().unwrap();
+    let mut edits = Vec::new();
+    for x in -2..=2 {
+        for z in -2..=2 {
+            edits.push(tessel_core::VoxelEdit {
+                coord: tessel_core::VoxelCoord::new(x, 0, z),
+                color: Some(tessel_core::PaletteIndex::new(1).unwrap()),
+            });
+        }
+    }
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetVoxels {
+                node_id: vox_id,
+                edits,
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            tessel_core::Command::SetViewRenderer {
+                active: true,
+                helper: Some(tessel_core::ViewRendererHelper::SpawnCharacterHelper),
+            },
+        )
+        .unwrap();
+
+    // Frame 1: grounded walking VoxelCharacter proxy.
+    viewport.set_walkthrough_capsule(Some(tessel_render::WalkthroughCapsuleOverlay {
+        feet_position: [0.0, 1.0, 0.5],
+        height: 1.75,
+        radius: 0.30,
+        yaw: 0.35,
+        grounded: true,
+        blocked_by_wall: false,
+        visual: tessel_render::WalkthroughHelperVisual::VoxelCharacter,
+        walk_phase: std::f32::consts::FRAC_PI_2,
+        walk_blend: 1.0,
+    }));
+    viewport.sync_scene_with_draft(&device, &queue, &scene, None, None, false);
+
+    let mut cam = OrbitCamera::new();
+    cam.target = Vec3::new(0.0, 1.6, 0.5);
+    cam.distance = 4.2;
+    let cam_2d = PixelCamera2D::new();
+
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("tessel-smoke-pv4-voxel-character-grounded"),
+    });
+    viewport.render_with_options(
+        &queue,
+        &mut enc,
+        &scene,
+        &cam,
+        &cam_2d,
+        1.0,
+        tessel_render::ViewportRenderOptions {
+            render_preview: true,
+            draft_mode: false,
+        },
+        scene.light_azimuth,
+        scene.light_elevation,
+    );
+    queue.submit(Some(enc.finish()));
+
+    let (w, h, rgba) = viewport
+        .capture_rgba_bytes_with_timeout(&device, &queue, Duration::from_secs(5))
+        .expect("PV4 VoxelCharacter View Renderer readback must succeed");
+    assert_eq!((w, h), (128, 128));
+    assert_eq!(rgba.len(), 128 * 128 * 4);
+    let first_px = &rgba[0..4];
+    assert!(
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px.as_slice() != first_px),
+        "PV4 VoxelCharacter View Renderer frame must contain visible scene content"
+    );
+    assert!(
+        viewport.structural_clay_draw_count() > 0,
+        "VoxelCharacter Spawn Character Helper must issue structural_clay.wgsl draw calls"
+    );
+
+    // Frame 2: airborne + wall-blocked VoxelCharacter status tint path.
+    viewport.set_walkthrough_capsule(Some(tessel_render::WalkthroughCapsuleOverlay {
+        feet_position: [0.0, 1.35, 0.5],
+        height: 1.75,
+        radius: 0.30,
+        yaw: 0.35,
+        grounded: false,
+        blocked_by_wall: true,
+        visual: tessel_render::WalkthroughHelperVisual::VoxelCharacter,
+        walk_phase: 0.0,
+        walk_blend: 0.0,
+    }));
+    viewport.sync_scene_with_draft(&device, &queue, &scene, None, None, false);
+    let mut enc2 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("tessel-smoke-pv4-voxel-character-blocked"),
+    });
+    viewport.render_with_options(
+        &queue,
+        &mut enc2,
+        &scene,
+        &cam,
+        &cam_2d,
+        1.0,
+        tessel_render::ViewportRenderOptions {
+            render_preview: true,
+            draft_mode: false,
+        },
+        scene.light_azimuth,
+        scene.light_elevation,
+    );
+    queue.submit(Some(enc2.finish()));
+    assert!(
+        viewport.structural_clay_draw_count() > 0,
+        "airborne/blocked VoxelCharacter must continue issuing structural_clay.wgsl draw calls"
+    );
+
+    let validation_err = pollster::block_on(device.pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error on PV4 VoxelCharacter GPU smoke test: {validation_err:?}"
+    );
+}

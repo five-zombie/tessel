@@ -1689,6 +1689,16 @@ impl StudioState {
         }
     }
 
+    fn toggle_preview_or_view_renderer(&mut self, ctx: Option<&egui::Context>) {
+        let tab = self.tabs.active();
+        if !tab.is_studio_workspace() && tab.scene.active_mode == tessel_core::AppMode::Pixel {
+            self.pixel_preview.open = !self.pixel_preview.open;
+        } else {
+            let currently_active = tab.scene.view_renderer.active;
+            self.set_view_renderer_mode(!currently_active, None, ctx);
+        }
+    }
+
     fn set_view_renderer_mode(
         &mut self,
         active: bool,
@@ -4265,13 +4275,7 @@ impl GpuState {
         }
 
         if top_actions.toggle_view_renderer {
-            let tab = studio.tabs.active();
-            if !tab.is_studio_workspace() && tab.scene.active_mode == tessel_core::AppMode::Pixel {
-                studio.pixel_preview.open = !studio.pixel_preview.open;
-            } else {
-                let currently_active = tab.scene.view_renderer.active;
-                studio.set_view_renderer_mode(!currently_active, None, Some(&self.egui_ctx));
-            }
+            studio.toggle_preview_or_view_renderer(Some(&self.egui_ctx));
             ui_dirty_post_ui = true;
         }
         match vr_bar_action {
@@ -6943,5 +6947,81 @@ mod tests {
         };
         assert!(!should_forward_window_event_to_egui(true, &wheel_ev));
         assert!(should_forward_window_event_to_egui(false, &wheel_ev));
+    }
+
+    #[test]
+    fn pv4_pixel_standalone_toggles_2d_preview_not_3d_view_renderer() {
+        let mut studio = StudioState::default();
+        let (pixel_scene, pixel_history) =
+            crate::tabs::create_project_scene(crate::tabs::NewProjectKind::Pixel).unwrap();
+        studio.replace_scene(pixel_scene, pixel_history, false);
+        assert!(!studio.tabs.active().is_studio_workspace());
+        assert_eq!(
+            studio.tabs.active().scene.active_mode,
+            tessel_core::AppMode::Pixel
+        );
+
+        // Toggling preview in standalone Pixel opens 2D Pixel Preview and keeps 3D ViewRenderer off.
+        studio.toggle_preview_or_view_renderer(None);
+        assert!(studio.pixel_preview.open);
+        assert!(!studio.tabs.active().scene.view_renderer.active);
+        assert!(studio.walkthrough_character.is_none());
+
+        // Toggling again closes 2D Pixel Preview.
+        studio.toggle_preview_or_view_renderer(None);
+        assert!(!studio.pixel_preview.open);
+        assert!(!studio.tabs.active().scene.view_renderer.active);
+
+        // In unified TesselStudio workspace, the same toggle enters 3D ViewRenderer (not 2D Preview).
+        let (studio_scene, studio_history) =
+            crate::tabs::create_project_scene(crate::tabs::NewProjectKind::TesselStudio).unwrap();
+        studio.replace_scene(studio_scene, studio_history, true);
+        studio.toggle_preview_or_view_renderer(None);
+        assert!(!studio.pixel_preview.open);
+        assert!(studio.tabs.active().scene.view_renderer.active);
+        assert_eq!(
+            studio.active_view_renderer_workspace_kind(),
+            ui::view_renderer_bar::ViewRendererWorkspaceKind::Studio
+        );
+        assert_eq!(
+            studio.walkthrough_helper_visual,
+            WalkthroughHelperVisual::HumanClay
+        );
+    }
+
+    #[test]
+    fn pv4_voxel_standalone_view_renderer_auto_selects_voxel_character() {
+        let mut studio = StudioState::default();
+        let (voxel_scene, voxel_history) =
+            crate::tabs::create_project_scene(crate::tabs::NewProjectKind::Voxel).unwrap();
+        studio.replace_scene(voxel_scene, voxel_history, false);
+        assert!(!studio.tabs.active().is_studio_workspace());
+        assert_eq!(
+            studio.tabs.active().scene.active_mode,
+            tessel_core::AppMode::Voxel
+        );
+
+        // Pre-seed HumanClay to confirm entering Voxel View Renderer switches to VoxelCharacter.
+        studio.walkthrough_helper_visual = WalkthroughHelperVisual::HumanClay;
+        studio.toggle_preview_or_view_renderer(None);
+        assert!(!studio.pixel_preview.open);
+        assert!(studio.tabs.active().scene.view_renderer.active);
+        assert_eq!(
+            studio.active_view_renderer_workspace_kind(),
+            ui::view_renderer_bar::ViewRendererWorkspaceKind::VoxelStandalone
+        );
+        assert_eq!(
+            studio.walkthrough_helper_visual,
+            WalkthroughHelperVisual::VoxelCharacter
+        );
+
+        // Even if HumanClay is forced while already active in VoxelStandalone, re-entering coerces to VoxelCharacter.
+        studio.walkthrough_helper_visual = WalkthroughHelperVisual::HumanClay;
+        studio.set_view_renderer_mode(true, Some(ViewRendererHelper::SpawnCharacterHelper), None);
+        assert_eq!(
+            studio.walkthrough_helper_visual,
+            WalkthroughHelperVisual::VoxelCharacter
+        );
+        assert!(studio.walkthrough_character.is_some());
     }
 }

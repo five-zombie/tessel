@@ -430,3 +430,12 @@
 - raw audit & no knl-view: 0
 - notes: **Fase PV3 — Voxel View Renderer Mode** (`crates/tessel-app/src/app.rs`, `crates/tessel-app/src/ui/view_renderer_bar.rs`): implemented and passed `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test -p tessel-app` (163 passed), but has **not yet been audited** (pending PV4 tests & full code/UX audit).
 - potensi: Lengkapi unit test & `gpu_smoke` di `PV4`, lalu tutup audit kode & UX penuh dua jalur (`rules <root>/audit.md` dan `raw audit & no knl-view`).
+-------------
+- audit code: au-043
+- audit wave version: v5.9-pv4
+- audit plan ref: .knowledges/roadmap/post-v5-9-pixel-2d-preview-and-voxel-view-renderer-plan.md
+- phase/wave: PV4 (tessel-app, tessel-render)
+- rules <root>/audit.md : 0
+- raw audit & no knl-view: 0
+- notes: **Phase PV4 — Dedicated 2D Pixel Preview & Voxel-Native View Renderer Verification, Quality Gates & Calibration** (`crates/tessel-render/src/voxel_character.rs`, `crates/tessel-render/tests/gpu_smoke.rs`, `crates/tessel-app/src/ui/pixel_preview.rs`, `crates/tessel-app/src/ui/view_renderer_bar.rs`, `crates/tessel-app/src/app.rs`). Implemented `pv4_voxel_character_box_face_counts_proportions_and_world_transform_scale`, `smoke_pv4_voxel_character_view_renderer_proxy`, `pv4_pixel_preview_backdrops_and_zero_dim_safety`, `pv4_voxel_standalone_bar_visual_toggle_and_look_dev_controls`, `StudioState::toggle_preview_or_view_renderer`, `pv4_pixel_standalone_toggles_2d_preview_not_3d_view_renderer`, and `pv4_voxel_standalone_view_renderer_auto_selects_voxel_character`. All quality gates passed successfully: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`747/747` passed: `tessel-core`: 260, `tessel-render`: 101 [65 lib + 36 gpu_smoke], `tessel-app`: 167, `tessel-ai`: 138, `tessel-io`: 81), `cargo tree -p tessel-core --depth 1` headless invariant (`glam`, `serde`, `thiserror`), and `knl-view sources sync`. Unaudited formal rules/raw.
+- potensi: Selesaikan audit formal dua jalur (`rules <root>/audit.md` dan `raw audit`) untuk `PV1–PV4` jika diperlukan.

@@ -19,3 +19,4 @@
 - `view_renderer_bar_renders_noclip_and_character_helper_telemetry` (function, line 633) calls 4 linked, 9 skipped (local-receiver 6, external-callee 3)
 - `ux1_walkthrough_eye_cam_and_character_presets_align_accurately` (function, line 674) calls 6 linked, 8 skipped (local-receiver 6, external-callee 2)
 - `arp3_first_person_relative_mouse_look_updates_yaw_pitch_and_guards_non_finite` (function, line 713) calls 4 linked, 1 skipped (external-callee 1)
+- `pv4_voxel_standalone_bar_visual_toggle_and_look_dev_controls` (function, line 753) calls 3 linked, 7 skipped (local-receiver 5, external-callee 2)

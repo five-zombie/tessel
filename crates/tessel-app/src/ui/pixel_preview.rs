@@ -446,4 +446,29 @@ mod tests {
         });
         assert!(state.texture.is_some());
     }
+
+    #[test]
+    fn pv4_pixel_preview_backdrops_and_zero_dim_safety() {
+        let (scene, _) = create_project_scene(NewProjectKind::Pixel).unwrap();
+        let ctx = egui::Context::default();
+        for backdrop in PixelPreviewBackdrop::ALL {
+            let mut state = PixelPreviewState {
+                open: true,
+                backdrop,
+                zoom: PixelPreviewZoom::TwoX,
+                ..Default::default()
+            };
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                show_pixel_preview(ctx, &scene, false, &mut state);
+            });
+            assert!(!out.shapes.is_empty());
+            assert!(state.texture.is_some());
+        }
+
+        // Zero canvas dimensions must clamp cleanly to >= 1.0 without NaN or panic.
+        let safe_fit =
+            compute_tile_display_size(0, 0, PixelPreviewZoom::Fit, true, Vec2::new(10.0, 10.0));
+        assert!(safe_fit.x >= 1.0 && safe_fit.x.is_finite());
+        assert!(safe_fit.y >= 1.0 && safe_fit.y.is_finite());
+    }
 }

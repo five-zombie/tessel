@@ -39,3 +39,4 @@
 - `smoke_ar3_1_indirect_multidraw_slab_compaction_gpu_skinning_and_cascade_shadows` (function, line 5916) calls 13 linked, 65 skipped (local-receiver 46, external-callee 19)
 - `smoke_ar3_2_ssao_halfres_cutout_ambient_split_dissolve_shadow_burn_edge_tilted_planar_halfres_dof_and_cube_lut` (function, line 6159) calls 39 linked, 125 skipped (local-receiver 83, external-callee 42)
 - `smoke_ar3_3_decal_custom_tex_normal_blend_local_triplanar_live_modifiers_and_hdr_lightmap` (function, line 6673) calls 33 linked, 121 skipped (local-receiver 91, external-callee 30)
+- `smoke_pv4_voxel_character_view_renderer_proxy` (function, line 7129) calls 8 linked, 42 skipped (local-receiver 32, external-callee 10)

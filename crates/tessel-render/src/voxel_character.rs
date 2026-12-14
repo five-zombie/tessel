@@ -590,4 +590,52 @@ mod tests {
         assert_ne!(grounded_tint, blocked_tint);
         assert!(blocked_tint[0] > blocked_tint[1] && blocked_tint[0] > blocked_tint[2]);
     }
+
+    #[test]
+    fn pv4_voxel_character_box_face_counts_proportions_and_world_transform_scale() {
+        let mesh = build_unit_voxel_character_mesh();
+        // Pure flat-shaded voxel cubes: every cube emits 6 quads (24 verts, 36 indices).
+        assert_eq!(mesh.vertices.len() % 24, 0);
+        assert_eq!(mesh.indices.len() % 36, 0);
+        assert_eq!(mesh.vertices.len() / 4, mesh.indices.len() / 6);
+
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        for v in &mesh.vertices {
+            let p = Vec3::from_array(v.position());
+            min = min.min(p);
+            max = max.max(p);
+        }
+        let width = max.x - min.x;
+        let depth = max.z - min.z;
+        assert!(
+            width > 0.20 && width <= 0.40,
+            "voxel character width should stay humanoid-proportioned, got {width}"
+        );
+        assert!(
+            depth > 0.15 && depth <= 0.30,
+            "voxel character depth should stay humanoid-proportioned, got {depth}"
+        );
+
+        // World matrix scales unit-height [0, 1] to exact feet_position.y .. feet_position.y + height.
+        let capsule = sample_voxel_capsule();
+        let world = voxel_character_world_matrix(&capsule);
+        let feet_w = world.transform_point3(Vec3::ZERO);
+        let crown_w = world.transform_point3(Vec3::Y);
+        assert!((feet_w.y - capsule.feet_position[1]).abs() <= 1e-4);
+        assert!((crown_w.y - (capsule.feet_position[1] + capsule.height)).abs() <= 1e-4);
+
+        // Non-finite walk parameters must sanitize cleanly without NaN transforms.
+        let bad_capsule = WalkthroughCapsuleOverlay {
+            walk_phase: f32::NAN,
+            walk_blend: f32::INFINITY,
+            ..capsule
+        };
+        for m in voxel_character_part_world_matrices(&bad_capsule) {
+            assert!(
+                m.to_cols_array().iter().all(|c| c.is_finite()),
+                "voxel character part world matrix must remain finite on non-finite walk inputs"
+            );
+        }
+    }
 }
