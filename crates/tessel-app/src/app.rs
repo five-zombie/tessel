@@ -19,7 +19,7 @@ use tessel_render::{
     WalkthroughHelperVisual,
 };
 
-use crate::input::{handle_global_shortcuts, GlobalShortcutContext};
+use crate::input::{handle_global_shortcuts, handle_ui_layout_shortcuts, GlobalShortcutContext};
 use crate::mcp_debounce::McpRedrawDebouncer;
 use crate::mcp_render_worker::{McpRenderJob, McpRenderWorker};
 use crate::settings::{
@@ -2459,10 +2459,18 @@ impl GpuState {
                     }
                 }
             }
+            let mut ui_vis_changed = false;
+            let mut ui_vis_grid_toggled = None;
             if !modal_blocking_shortcuts
                 && studio.gizmo_drag.is_none()
                 && studio.scene_gadget_drag.is_none()
             {
+                let layout_out =
+                    handle_ui_layout_shortcuts(ctx, &mut studio.settings.ui_visibility);
+                if layout_out.changed {
+                    ui_vis_changed = true;
+                    ui_vis_grid_toggled = layout_out.grid_toggled;
+                }
                 let tab = studio.tabs.active_mut();
                 if let Some(err) = handle_global_shortcuts(
                     ctx,
@@ -2570,11 +2578,17 @@ impl GpuState {
                 )
             };
             if bar.ui_visibility_changed {
+                ui_vis_changed = true;
+                if bar.grid_toggled.is_some() {
+                    ui_vis_grid_toggled = bar.grid_toggled;
+                }
+            }
+            if ui_vis_changed {
                 studio.show_transform_gizmo = studio.settings.ui_visibility.transform_gizmo;
                 let sg = studio.settings.ui_visibility.sun_camera_gadgets;
                 studio.gadget_visibility.camera = sg;
                 studio.gadget_visibility.sun = sg;
-                if let Some(show_grid) = bar.grid_toggled {
+                if let Some(show_grid) = ui_vis_grid_toggled {
                     let tab = studio.tabs.active_mut();
                     tab.camera_2d.show_grid = show_grid;
                     if !tab.scene.is_view_renderer_locked()
@@ -2754,6 +2768,7 @@ impl GpuState {
                 let rev = tab.scene.revision;
                 tab.finish_open(opened_path, rev);
             }
+            ui::set_converter_dialog_open(ctx, studio.converter_dialog.open);
             let (vp_size, hv, g_axis, p_ghost) = {
                 let tab = studio.tabs.active_mut();
                 let out = ui::viewport::show_viewport(

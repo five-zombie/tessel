@@ -515,13 +515,13 @@ fn show_menu_bar(
         ui.menu_button("Panels", |ui| {
             ui.set_min_width(205.0);
             actions.ui_visibility_changed |= ui
-                .checkbox(&mut ui_vis.left_toolbar, "Left Toolbar")
+                .checkbox(&mut ui_vis.left_toolbar, "Left Toolbar (T)")
                 .changed();
             actions.ui_visibility_changed |= ui
                 .checkbox(&mut ui_vis.left_toolbar_compact, "Compact Left Rail")
                 .changed();
             actions.ui_visibility_changed |= ui
-                .checkbox(&mut ui_vis.right_sidebar, "Right Sidebar")
+                .checkbox(&mut ui_vis.right_sidebar, "Right Sidebar (N)")
                 .changed();
             ui.separator();
             actions.ui_visibility_changed |= ui
@@ -580,7 +580,12 @@ fn show_menu_bar(
         ui.menu_button("Workspace Presets", |ui| {
             ui.set_min_width(175.0);
             for preset in UiWorkspacePreset::ALL {
-                if ui.button(preset.label()).clicked() {
+                let label = if preset == UiWorkspacePreset::CleanViewport {
+                    "Clean Viewport (Ctrl+\\)"
+                } else {
+                    preset.label()
+                };
+                if ui.button(label).clicked() {
                     ui_vis.apply_preset(preset);
                     actions.ui_visibility_changed = true;
                     actions.grid_toggled = Some(ui_vis.grid_and_axis);

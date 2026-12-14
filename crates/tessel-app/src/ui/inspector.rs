@@ -197,6 +197,7 @@ pub struct OutlinerRenameState {
     pub request_focus: bool,
     pub collapsed_nodes: BTreeSet<NodeId>,
     pub checked_groups: BTreeSet<NodeId>,
+    pub last_checked_group: Option<NodeId>,
     pub group_move_delta: [f32; 3],
     pending_delete: Option<PendingOutlinerDelete>,
     row_cache: OutlinerRowCache,
@@ -207,6 +208,7 @@ impl OutlinerRenameState {
         self.clear_rename();
         self.collapsed_nodes.clear();
         self.checked_groups.clear();
+        self.last_checked_group = None;
         self.group_move_delta = [0.0, 0.0, 0.0];
         self.pending_delete = None;
         self.row_cache.clear();
@@ -2401,6 +2403,46 @@ fn collect_group_subtree_ids(scene: &SceneState, roots: &[NodeId]) -> Vec<NodeId
     ordered
 }
 
+fn apply_group_checkbox_toggle(
+    rows: &[OutlinerRow],
+    outliner_rename: &mut OutlinerRenameState,
+    clicked_id: NodeId,
+    new_checked: bool,
+    shift_held: bool,
+) {
+    if shift_held {
+        if let Some(anchor_id) = outliner_rename.last_checked_group {
+            if let (Some(a_idx), Some(b_idx)) = (
+                rows.iter().position(|r| r.id == anchor_id),
+                rows.iter().position(|r| r.id == clicked_id),
+            ) {
+                let (lo, hi) = if a_idx <= b_idx {
+                    (a_idx, b_idx)
+                } else {
+                    (b_idx, a_idx)
+                };
+                for row in &rows[lo..=hi] {
+                    if row.kind == tessel_core::NodeKind::Group {
+                        if new_checked {
+                            outliner_rename.checked_groups.insert(row.id);
+                        } else {
+                            outliner_rename.checked_groups.remove(&row.id);
+                        }
+                    }
+                }
+                outliner_rename.last_checked_group = Some(clicked_id);
+                return;
+            }
+        }
+    }
+    if new_checked {
+        outliner_rename.checked_groups.insert(clicked_id);
+    } else {
+        outliner_rename.checked_groups.remove(&clicked_id);
+    }
+    outliner_rename.last_checked_group = Some(clicked_id);
+}
+
 fn top_most_checked_groups(scene: &SceneState, checked: &BTreeSet<NodeId>) -> Vec<NodeId> {
     checked
         .iter()
@@ -2561,6 +2603,7 @@ fn show_checked_groups_bulk_bar(
                 }
                 if outliner_text_button(ui, "Clear", "Clear group checkboxes") {
                     outliner_rename.checked_groups.clear();
+                    outliner_rename.last_checked_group = None;
                 }
             });
             ui.add_space(3.0);
@@ -2630,6 +2673,14 @@ fn show_outliner_section(
             .get(id)
             .is_some_and(|n| n.kind == tessel_core::NodeKind::Group)
     });
+    if outliner_rename.last_checked_group.is_some_and(|id| {
+        !scene
+            .nodes
+            .get(&id)
+            .is_some_and(|n| n.kind == tessel_core::NodeKind::Group)
+    }) {
+        outliner_rename.last_checked_group = None;
+    }
 
     // Drop stale rename or delete-confirmation state if target nodes were deleted externally.
     if outliner_rename
@@ -3069,21 +3120,23 @@ fn show_outliner_section(
                                         );
                                         let mut is_checked =
                                             outliner_rename.checked_groups.contains(&id);
-                                        if ui
+                                        let cb_resp = ui
                                             .put(
                                                 cb_rect,
                                                 egui::Checkbox::without_text(&mut is_checked),
                                             )
                                             .on_hover_text(
-                                                "Check group for bulk Select / Move / Hide / Delete",
-                                            )
-                                            .changed()
-                                        {
-                                            if is_checked {
-                                                outliner_rename.checked_groups.insert(id);
-                                            } else {
-                                                outliner_rename.checked_groups.remove(&id);
-                                            }
+                                                "Check group for bulk Select / Move / Hide / Delete (Shift+Click for range)",
+                                            );
+                                        if cb_resp.changed() {
+                                            let shift_held = ui.ctx().input(|i| i.modifiers.shift);
+                                            apply_group_checkbox_toggle(
+                                                &rows,
+                                                outliner_rename,
+                                                id,
+                                                is_checked,
+                                                shift_held,
+                                            );
                                         }
                                     }
                                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
@@ -3232,6 +3285,7 @@ fn show_outliner_delete_confirm_modal(
         }
         if pending.clear_checked_groups {
             outliner_rename.checked_groups.clear();
+            outliner_rename.last_checked_group = None;
         }
         outliner_rename.pending_delete = None;
     } else if cancel || !open {
@@ -9366,5 +9420,41 @@ mod tests {
         assert!(find_label_center(&out_dlg.shapes, "Auto-Unwrap UV").is_some());
         assert!(find_label_center(&out_dlg.shapes, "POLYCOUNT GUARD").is_some());
         assert!(scene.nodes.contains_key(&node_b));
+    }
+
+    #[test]
+    fn arp2_shift_click_group_checkbox_toggles_contiguous_range() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        let mut g_ids = Vec::new();
+        for idx in 0..4 {
+            history
+                .execute(
+                    &mut scene,
+                    Command::CreateGroupNode {
+                        name: format!("Grp{idx}"),
+                        parent: None,
+                        transform: Default::default(),
+                    },
+                )
+                .unwrap();
+            g_ids.push(scene.selected_node.unwrap());
+        }
+        let rows = build_outliner_tree_rows(&scene, &BTreeSet::new());
+        let mut state = OutlinerRenameState::default();
+
+        // First click sets anchor on g_ids[0], then Shift+Click on g_ids[2] checks 0..=2 only.
+        apply_group_checkbox_toggle(&rows, &mut state, g_ids[0], true, false);
+        apply_group_checkbox_toggle(&rows, &mut state, g_ids[2], true, true);
+        assert!(state.checked_groups.contains(&g_ids[0]));
+        assert!(state.checked_groups.contains(&g_ids[1]));
+        assert!(state.checked_groups.contains(&g_ids[2]));
+        assert!(!state.checked_groups.contains(&g_ids[3]));
+
+        // Shift+Click uncheck from g_ids[2] back to g_ids[1] unchecks 1..=2 while keeping 0.
+        apply_group_checkbox_toggle(&rows, &mut state, g_ids[1], false, true);
+        assert!(state.checked_groups.contains(&g_ids[0]));
+        assert!(!state.checked_groups.contains(&g_ids[1]));
+        assert!(!state.checked_groups.contains(&g_ids[2]));
     }
 }

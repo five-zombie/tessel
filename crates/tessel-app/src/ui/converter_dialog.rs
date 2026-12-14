@@ -190,18 +190,43 @@ pub fn show_converter_dialog(
                 });
             });
 
+            let drop_hover = !state.is_running && super::has_hovered_files(ui.ctx());
+            let (drop_fill, drop_stroke) = if drop_hover {
+                (
+                    tokens::PRIMARY.gamma_multiply(0.14),
+                    Stroke::new(2.0_f32, tokens::PRIMARY),
+                )
+            } else {
+                (
+                    tokens::SURFACE_HIGH,
+                    Stroke::new(1.0_f32, tokens::OUTLINE_VARIANT),
+                )
+            };
+
             Frame::NONE
-                .fill(tokens::SURFACE_HIGH)
-                .stroke(Stroke::new(1.0_f32, tokens::OUTLINE_VARIANT))
+                .fill(drop_fill)
+                .stroke(drop_stroke)
                 .corner_radius(CornerRadius::same(4))
                 .inner_margin(Margin::symmetric(8, 6))
                 .show(ui, |ui| {
-                    if state.source_paths.is_empty() {
+                    if drop_hover {
                         ui.label(
-                            RichText::new("No legacy .tessel files selected yet. Drag & drop .tessel files here or click '+ Add .tessel Files...'.")
-                                .size(11.0)
-                                .color(tokens::ON_SURFACE_VARIANT),
+                            RichText::new(
+                                "Drop legacy .tessel files here to add them to the conversion queue",
+                            )
+                            .strong()
+                            .size(11.5)
+                            .color(tokens::PRIMARY),
                         );
+                    }
+                    if state.source_paths.is_empty() {
+                        if !drop_hover {
+                            ui.label(
+                                RichText::new("No legacy .tessel files selected yet. Drag & drop .tessel files here or click '+ Add .tessel Files...'.")
+                                    .size(11.0)
+                                    .color(tokens::ON_SURFACE_VARIANT),
+                            );
+                        }
                     } else {
                         let mut remove_idx: Option<usize> = None;
                         egui::ScrollArea::vertical()
@@ -509,5 +534,36 @@ mod tests {
         });
         assert_eq!(act, ConverterAction::None);
         assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
+    fn arp2_converter_dialog_highlights_drop_zone_on_hovered_files() {
+        let mut state = ConverterDialogState {
+            open: true,
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let warmup = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(warmup.clone(), |c| {
+            let _ = show_converter_dialog(c, &mut state);
+        });
+        let raw = egui::RawInput {
+            hovered_files: vec![egui::HoveredFile {
+                path: Some(PathBuf::from("/tmp/legacy_v2.tessel")),
+                ..Default::default()
+            }],
+            ..warmup
+        };
+        let out = ctx.run(raw, |c| {
+            let _ = show_converter_dialog(c, &mut state);
+        });
+        let text_dump = format!("{:?}", out.shapes);
+        assert!(text_dump.contains("Drop legacy .tessel files here"));
     }
 }

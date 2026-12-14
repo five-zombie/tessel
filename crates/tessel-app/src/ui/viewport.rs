@@ -2045,6 +2045,13 @@ pub fn show_viewport(
         if !is_pixel_2d && !*render_preview && !view_locked {
             draw_camera_compass(ui, rect, camera_3d);
         }
+        if super::active_tab_is_studio_workspace(ui.ctx())
+            && !view_locked
+            && !super::is_converter_dialog_open(ui.ctx())
+            && super::has_hovered_files(ui.ctx())
+        {
+            draw_studio_drop_hover_overlay(ui, rect);
+        }
     });
 
     (
@@ -2053,6 +2060,41 @@ pub fn show_viewport(
         active_gizmo_axis,
         placement_ghost,
     )
+}
+
+fn draw_studio_drop_hover_overlay(ui: &egui::Ui, rect: egui::Rect) {
+    let painter = ui.painter_at(rect);
+    let inset = rect.shrink(6.0);
+    painter.rect(
+        inset,
+        egui::CornerRadius::same(8),
+        tokens::PRIMARY.gamma_multiply(0.10),
+        egui::Stroke::new(2.0_f32, tokens::PRIMARY),
+        egui::StrokeKind::Inside,
+    );
+    let badge_text = "Drop .tessel / .glb / .obj to Import into TesselStudio";
+    let galley = painter.layout_no_wrap(
+        badge_text.to_string(),
+        egui::FontId::proportional(13.0),
+        tokens::ON_SURFACE,
+    );
+    let pad = egui::vec2(16.0, 9.0);
+    let pill = egui::Rect::from_center_size(inset.center(), galley.size() + pad * 2.0);
+    painter.rect(
+        pill,
+        egui::CornerRadius::same(6),
+        tokens::SURFACE_HIGH.gamma_multiply(0.95),
+        egui::Stroke::new(1.5_f32, tokens::PRIMARY),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        egui::pos2(
+            pill.center().x - galley.size().x * 0.5,
+            pill.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        tokens::ON_SURFACE,
+    );
 }
 
 fn world_ray_to_local(
@@ -9854,5 +9896,29 @@ mod tests {
             updated_dir.dot(expected_dir) > 0.999,
             "spot light should aim at {desired_target:?}: got {updated_dir:?} vs {expected_dir:?}"
         );
+    }
+
+    #[test]
+    fn arp2_studio_viewport_draws_drop_hover_overlay_when_files_hovered() {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 720.0),
+            )),
+            hovered_files: vec![egui::HoveredFile {
+                path: Some(std::path::PathBuf::from("/tmp/prop.glb")),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let out = ctx.run(raw, |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                let rect = ui.max_rect();
+                draw_studio_drop_hover_overlay(ui, rect);
+            });
+        });
+        let dump = format!("{:?}", out.shapes);
+        assert!(dump.contains("Drop .tessel / .glb / .obj to Import into TesselStudio"));
     }
 }

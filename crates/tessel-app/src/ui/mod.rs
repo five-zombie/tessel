@@ -85,6 +85,7 @@ const UI_ACTIVE_DEBOUNCES_ID: &str = "tessel_active_debounces";
 const UI_VIRTUAL_STUDIO_REQ_ID: &str = "tessel_virtual_studio_open_req";
 const UI_ACTIVE_TAB_IS_VS_ID: &str = "tessel_active_tab_is_virtual_studio";
 const UI_ACTIVE_TAB_IS_STUDIO_ID: &str = "tessel_active_tab_is_studio_workspace";
+const UI_CONVERTER_DIALOG_OPEN_ID: &str = "tessel_converter_dialog_open";
 
 /// Shared label lookup for optional `BoneId` combos.
 pub(crate) fn bone_label_or(
@@ -386,6 +387,22 @@ pub fn set_active_tab_is_studio_workspace(ctx: &egui::Context, is_studio: bool) 
 pub fn active_tab_is_studio_workspace(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<bool>(egui::Id::new(UI_ACTIVE_TAB_IS_STUDIO_ID)))
         .unwrap_or(false)
+}
+
+/// Records whether the Legacy `.tessel` Converter modal is currently open (`ARP2`).
+pub fn set_converter_dialog_open(ctx: &egui::Context, open: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(UI_CONVERTER_DIALOG_OPEN_ID), open));
+}
+
+/// Reads whether the Legacy `.tessel` Converter modal is currently open (`ARP2`).
+pub fn is_converter_dialog_open(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::new(UI_CONVERTER_DIALOG_OPEN_ID)))
+        .unwrap_or(false)
+}
+
+/// Returns `true` when external files are currently being dragged over the egui context (`ARP2`).
+pub fn has_hovered_files(ctx: &egui::Context) -> bool {
+    ctx.input(|i| !i.raw.hovered_files.is_empty())
 }
 
 /// Requests opening the given `NodeId` (and its owning Studio group, if any) in Virtual Studio.

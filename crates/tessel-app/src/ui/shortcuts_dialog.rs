@@ -76,6 +76,23 @@ const SECTIONS: &[ShortcutSection] = &[
         ],
     },
     ShortcutSection {
+        title: "Studio Layout & Panels",
+        entries: &[
+            ShortcutEntry {
+                keys: "T",
+                action: "Toggle Left Toolbar",
+            },
+            ShortcutEntry {
+                keys: "N",
+                action: "Toggle Right Sidebar",
+            },
+            ShortcutEntry {
+                keys: "Ctrl/Cmd + \\",
+                action: "Toggle Clean Viewport preset vs Default layout",
+            },
+        ],
+    },
+    ShortcutSection {
         title: "3D Gizmos, Gadgets & Authoring",
         entries: &[
             ShortcutEntry {

@@ -1,3 +1,4 @@
+use crate::settings::{UiVisibilitySettings, UiWorkspacePreset};
 use tessel_core::{AppMode, Command, FrameIndex, HistoryStack, PixelTool, SceneState};
 use tessel_render::{OrbitCamera, PixelCamera2D};
 
@@ -346,6 +347,60 @@ pub fn handle_global_shortcuts(
     }
 
     last_err
+}
+
+/// Outcome of [`handle_ui_layout_shortcuts`] (`ARP2`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UiLayoutShortcutOutcome {
+    pub changed: bool,
+    pub grid_toggled: Option<bool>,
+}
+
+/// Handles studio UI panel/preset shortcuts (`T` Left Toolbar, `N` Right Sidebar, `Ctrl/Cmd+\` Clean Viewport).
+///
+/// Works in both authoring mode and `View Renderer` (non-mutating UI preference).
+pub fn handle_ui_layout_shortcuts(
+    ctx: &egui::Context,
+    ui_vis: &mut UiVisibilitySettings,
+) -> UiLayoutShortcutOutcome {
+    if ctx.wants_keyboard_input() {
+        return UiLayoutShortcutOutcome::default();
+    }
+
+    let (toggle_left, toggle_right, toggle_clean) = ctx.input(|i| {
+        let plain =
+            !i.modifiers.command && !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift;
+        let cmd_only = i.modifiers.command && !i.modifiers.shift && !i.modifiers.alt;
+        (
+            plain && i.key_pressed(egui::Key::T),
+            plain && i.key_pressed(egui::Key::N),
+            cmd_only && i.key_pressed(egui::Key::Backslash),
+        )
+    });
+
+    let mut out = UiLayoutShortcutOutcome::default();
+    if toggle_left {
+        ui_vis.left_toolbar = !ui_vis.left_toolbar;
+        out.changed = true;
+    }
+    if toggle_right {
+        ui_vis.right_sidebar = !ui_vis.right_sidebar;
+        out.changed = true;
+    }
+    if toggle_clean {
+        let is_clean_active = !ui_vis.left_toolbar
+            && !ui_vis.right_sidebar
+            && !ui_vis.viewport_hud
+            && !ui_vis.animation_timeline;
+        if is_clean_active {
+            ui_vis.apply_preset(UiWorkspacePreset::Default);
+        } else {
+            ui_vis.apply_preset(UiWorkspacePreset::CleanViewport);
+        }
+        out.changed = true;
+        out.grid_toggled = Some(ui_vis.grid_and_axis);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -701,5 +756,66 @@ mod tests {
             );
         });
         assert_eq!(scene.nodes.len(), count_before);
+    }
+
+    #[test]
+    fn arp2_ui_layout_shortcuts_toggle_sidebars_and_clean_viewport() {
+        let ctx = egui::Context::default();
+        let mut vis = UiVisibilitySettings::default();
+        assert!(vis.left_toolbar);
+        assert!(vis.right_sidebar);
+
+        let key_event = |key: egui::Key, cmd: bool| {
+            let mods = egui::Modifiers {
+                command: cmd,
+                ctrl: cmd,
+                ..Default::default()
+            };
+            egui::RawInput {
+                modifiers: mods,
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: mods,
+                }],
+                ..Default::default()
+            }
+        };
+
+        let mut out = UiLayoutShortcutOutcome::default();
+        let _ = ctx.run(key_event(egui::Key::T, false), |c| {
+            out = handle_ui_layout_shortcuts(c, &mut vis);
+        });
+        assert!(out.changed);
+        assert!(!vis.left_toolbar);
+        assert!(vis.right_sidebar);
+
+        let _ = ctx.run(key_event(egui::Key::N, false), |c| {
+            out = handle_ui_layout_shortcuts(c, &mut vis);
+        });
+        assert!(out.changed);
+        assert!(!vis.right_sidebar);
+
+        // Cmd/Ctrl + \ toggles Clean Viewport, then back to Default on second press.
+        let _ = ctx.run(key_event(egui::Key::Backslash, true), |c| {
+            out = handle_ui_layout_shortcuts(c, &mut vis);
+        });
+        assert!(out.changed);
+        assert!(!vis.left_toolbar);
+        assert!(!vis.right_sidebar);
+        assert!(!vis.viewport_hud);
+        assert!(!vis.animation_timeline);
+        assert_eq!(out.grid_toggled, Some(vis.grid_and_axis));
+
+        let _ = ctx.run(key_event(egui::Key::Backslash, true), |c| {
+            out = handle_ui_layout_shortcuts(c, &mut vis);
+        });
+        assert!(out.changed);
+        assert!(vis.left_toolbar);
+        assert!(vis.right_sidebar);
+        assert!(vis.viewport_hud);
+        assert_eq!(out.grid_toggled, Some(true));
     }
 }
