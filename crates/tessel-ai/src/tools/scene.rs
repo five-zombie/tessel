@@ -246,15 +246,15 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "tessel_change",
-            "description": "Execute paginated, deadline-bounded, group-aware mutations across a .tessel or .tesselstudio scene with zero-clone Delta-Journal page rollback, strict type_file & View Renderer guards, max_targets (default 250, ceiling 500), execution_deadline_ms (default 2500ms), gpu_rebuild_budget (max 32 dirty refs/page), cursor/next_cursor pagination, and dry_run preview.",
+            "description": "Execute paginated, deadline-bounded, group-aware mutations across a .tessel or .tesselstudio scene with zero-clone Delta-Journal page rollback, strict type_file & View Renderer guards, max_targets (default 250, ceiling 500), execution_deadline_ms (default 2500ms), gpu_rebuild_budget (max 32 dirty refs/page), cursor/next_cursor pagination, server-side session_token for multi-thousand target batches (up to 16384), and dry_run preview.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "targets": {
                         "type": "array",
                         "minItems": 1,
-                        "maxItems": 4096,
-                        "description": "Ordered list of target tool calls executed in paginated slices",
+                        "maxItems": 16384,
+                        "description": "Ordered list of target tool calls executed in paginated slices (omit when resuming via 'session_token')",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -267,6 +267,14 @@ pub(super) fn scene_tools() -> Vec<Value> {
                             },
                             "required": ["name"]
                         }
+                    },
+                    "session_token": {
+                        "type": "string",
+                        "description": "Opaque server-side pagination session token returned by an earlier tessel_change call; resumes remaining pages without re-sending 'targets'"
+                    },
+                    "persist_session": {
+                        "type": "boolean",
+                        "description": "When true (default whenever next_cursor is returned), stores 'targets' server-side under a workspace-isolated session_token; set false to disable session creation"
                     },
                     "cursor": {
                         "type": "integer",
@@ -303,8 +311,37 @@ pub(super) fn scene_tools() -> Vec<Value> {
                         "type": "boolean",
                         "description": "When true, omits verbose per-target 'results' array (default false)"
                     }
-                },
-                "required": ["targets"]
+                }
+            }
+        }),
+        json!({
+            "name": "tessel_change_history",
+            "description": "Inspect or perform per-group / global undo and redo on the two-tier TesselChangeHistory (scene_change per group + global StudioGlobal/SceneBurst timeline). Read-only 'inspect' is allowed in View Renderer mode; 'undo'/'redo' respect ViewRendererReadOnly.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["inspect", "undo", "redo"],
+                        "description": "Operation to perform (default 'inspect')"
+                    },
+                    "group_path": {
+                        "type": "string",
+                        "description": "Optional canonical GroupPath to filter inspection or isolate per-group undo/redo (omit for global history)"
+                    },
+                    "steps": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 50,
+                        "description": "Number of turns to undo or redo (default 1, max 50)"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "description": "Maximum recent turns/blocks returned by 'inspect' (default 50, max 200)"
+                    }
+                }
             }
         }),
         json!({

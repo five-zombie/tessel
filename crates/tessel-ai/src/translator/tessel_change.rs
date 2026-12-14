@@ -1,10 +1,11 @@
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use tessel_core::{
-    CoreError, GroupPath, HistoryStack, NodeId, SceneState, TesselChangeBudget,
+    CoreError, GlobalChangeNode, GroupPath, HistoryStack, NodeId, SceneState, TesselChangeBudget,
     DEFAULT_EXECUTION_DEADLINE_MS, DEFAULT_TESSEL_CHANGE_MAX_TARGETS,
     HARD_MAX_TESSEL_CHANGE_TARGETS, MAX_GPU_REBUILD_REFS_PER_FRAME,
 };
@@ -19,11 +20,30 @@ use super::helpers::{
     resolve_optional_single_node_id,
 };
 use super::scene::collect_scoped_batch_warnings;
+use crate::change_session_store::{TesselChangeSessionStore, MAX_TESSEL_CHANGE_SESSION_TARGETS};
 use crate::error::AiError;
 use crate::tools::ToolMode;
 
 const MAX_TESSEL_CHANGE_TOTAL_TARGETS: usize = 4_096;
 const MAX_EXECUTION_DEADLINE_MS: u64 = 30_000;
+const MAX_HISTORY_UNDO_STEPS: usize = 50;
+const DEFAULT_HISTORY_INSPECT_LIMIT: usize = 50;
+const MAX_HISTORY_INSPECT_LIMIT: usize = 200;
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn lock_session_store(
+    store: &Mutex<TesselChangeSessionStore>,
+) -> std::sync::MutexGuard<'_, TesselChangeSessionStore> {
+    match store.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
 
 fn parse_tessel_change_budget(args: &Value) -> Result<(usize, TesselChangeBudget), AiError> {
     let cursor = parse_opt_usize(args, "cursor", 0)?;
@@ -119,7 +139,11 @@ fn parse_target_group_path(item: &Value) -> Result<Option<GroupPath>, AiError> {
     }
 }
 
-/// Executes the paginated, deadline-bounded, group-aware `tessel_change` MCP tool (`MF6`, `§4.3`).
+/// Executes the paginated, deadline-bounded, group-aware `tessel_change` MCP tool (`MF6`, `§4.3`, `AR5`).
+///
+/// Supports server-side paginated `session_token`s via `change_sessions` so clients submitting
+/// thousands of targets do not need to re-send the `targets` array on subsequent pages.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_tessel_change(
     args: &Value,
     scene: &mut SceneState,
@@ -127,33 +151,106 @@ pub(super) fn execute_tessel_change(
     allowed_export_dir: &Path,
     tool_modes: &[ToolMode],
     active_workspace: Option<&tessel_io::WorkspaceEntry>,
+    change_sessions: Option<&Mutex<TesselChangeSessionStore>>,
 ) -> Result<Value, AiError> {
-    let targets = args
-        .get("targets")
-        .and_then(Value::as_array)
-        .ok_or_else(|| AiError::InvalidArguments("missing 'targets' array".into()))?;
-    if targets.is_empty() {
+    let owner_ws_id = active_workspace.map(|ws| ws.id.as_str());
+    let raw_session_token = match args.get("session_token") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err(AiError::InvalidArguments(
+                    "'session_token' must be a non-empty string".into(),
+                ));
+            }
+            Some(trimmed.to_string())
+        }
+        Some(_) => {
+            return Err(AiError::InvalidArguments(
+                "'session_token' must be a string".into(),
+            ));
+        }
+    };
+    let has_targets_arg = args.get("targets").is_some_and(|v| !v.is_null());
+    if raw_session_token.is_some() && has_targets_arg {
         return Err(AiError::InvalidArguments(
-            "'targets' must contain at least 1 entry".into(),
+            "provide either 'targets' or 'session_token', not both".into(),
         ));
     }
-    if targets.len() > MAX_TESSEL_CHANGE_TOTAL_TARGETS {
-        return Err(AiError::InvalidArguments(format!(
-            "'targets' exceeds maximum length of {MAX_TESSEL_CHANGE_TOTAL_TARGETS}"
-        )));
-    }
 
-    let (cursor, budget) = parse_tessel_change_budget(args)?;
+    let persist_session_opt = match args.get("persist_session") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => {
+            return Err(AiError::InvalidArguments(
+                "'persist_session' must be a boolean".into(),
+            ));
+        }
+    };
+
+    let (arc_targets_guard, session_default_cursor): (Option<Arc<Vec<Value>>>, Option<usize>) =
+        if let Some(ref tok) = raw_session_token {
+            let store_mtx = change_sessions.ok_or_else(|| {
+                AiError::InvalidArguments(
+                    "tessel_change 'session_token' is unavailable in stateless mode; pass 'targets' inline".into(),
+                )
+            })?;
+            let (arc_targets, stored_cursor) =
+                lock_session_store(store_mtx).get_session_for_owner(tok, owner_ws_id)?;
+            (Some(arc_targets), Some(stored_cursor))
+        } else {
+            (None, None)
+        };
+    let targets: &[Value] = if let Some(ref arc_targets) = arc_targets_guard {
+        arc_targets.as_slice()
+    } else {
+        let targets_arr = args
+            .get("targets")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                AiError::InvalidArguments("missing 'targets' array (or 'session_token')".into())
+            })?;
+        if targets_arr.is_empty() {
+            return Err(AiError::InvalidArguments(
+                "'targets' must contain at least 1 entry".into(),
+            ));
+        }
+        let max_allowed = if change_sessions.is_some() {
+            MAX_TESSEL_CHANGE_SESSION_TARGETS
+        } else {
+            MAX_TESSEL_CHANGE_TOTAL_TARGETS
+        };
+        if targets_arr.len() > max_allowed {
+            return Err(AiError::InvalidArguments(format!(
+                "'targets' exceeds maximum length of {max_allowed}"
+            )));
+        }
+        targets_arr.as_slice()
+    };
+
+    let (parsed_cursor, budget) = parse_tessel_change_budget(args)?;
+    let cursor = if args.get("cursor").is_some_and(|v| !v.is_null()) {
+        parsed_cursor
+    } else {
+        session_default_cursor.unwrap_or(parsed_cursor)
+    };
     let continue_on_error = parse_opt_bool(args, "continue_on_error")?;
     let compact = parse_opt_bool(args, "compact")?;
     let total_targets = targets.len();
 
     if cursor >= total_targets {
+        if let (Some(ref tok), Some(store_mtx)) = (&raw_session_token, change_sessions) {
+            if !budget.dry_run {
+                lock_session_store(store_mtx).advance_or_retire_for_owner(tok, owner_ws_id, None);
+            }
+        }
         return Ok(json!({
             "ok": true,
             "dry_run": budget.dry_run,
             "cursor": cursor,
             "next_cursor": Value::Null,
+            "session_token": Value::Null,
+            "session_completed": raw_session_token.is_some(),
             "total_targets": total_targets,
             "applied_count": 0,
             "succeeded": 0,
@@ -239,11 +336,22 @@ pub(super) fn execute_tessel_change(
         }
 
         let affected_list: Vec<String> = affected_groups.into_iter().collect();
-        return Ok(json!({
+        let next_cursor_opt = (next_idx < total_targets).then_some(next_idx);
+        let mut dry_session_token: Option<String> = raw_session_token.clone();
+        let mut dry_session_ttl: Option<u64> = None;
+        if dry_session_token.is_none() && persist_session_opt == Some(true) {
+            if let Some(store_mtx) = change_sessions {
+                let mut store = lock_session_store(store_mtx);
+                let tok = store.create_session_for_owner(targets.to_vec(), cursor, owner_ws_id)?;
+                dry_session_ttl = Some(store.ttl_secs());
+                dry_session_token = Some(tok);
+            }
+        }
+        let mut out = json!({
             "ok": true,
             "dry_run": true,
             "cursor": cursor,
-            "next_cursor": (next_idx < total_targets).then_some(next_idx),
+            "next_cursor": next_cursor_opt,
             "total_targets": total_targets,
             "planned_count": planned_count,
             "applied_count": 0,
@@ -253,7 +361,14 @@ pub(super) fn execute_tessel_change(
             "gpu_rebuild_budget": budget.gpu_rebuild_budget,
             "max_targets": budget.max_targets,
             "execution_deadline_ms": budget.execution_deadline_ms,
-        }));
+        });
+        if let Some(tok) = dry_session_token {
+            out["session_token"] = json!(tok);
+            if let Some(ttl) = dry_session_ttl {
+                out["session_expires_in_secs"] = json!(ttl);
+            }
+        }
+        return Ok(out);
     }
 
     let initial_node_ids: BTreeSet<NodeId> = scene.nodes.keys().copied().collect();
@@ -277,6 +392,7 @@ pub(super) fn execute_tessel_change(
     let mut touched_groups: BTreeSet<GroupPath> = BTreeSet::new();
     let mut touched_nodes: BTreeSet<NodeId> = BTreeSet::new();
     let mut disk_side_effects: Vec<String> = Vec::new();
+    let mut pending_history_turns: Vec<(usize, usize, Option<GroupPath>)> = Vec::new();
     let mut succeeded = 0usize;
     let mut next_idx = cursor;
     let mut timed_out = false;
@@ -513,6 +629,7 @@ pub(super) fn execute_tessel_change(
         }
 
         let before_step_ids: BTreeSet<NodeId> = scene.nodes.keys().copied().collect();
+        let undo_len_before = history.undo_len();
         let target_node_hint =
             resolve_optional_single_node_id(&sub_args, "node_id", "node_name", scene)
                 .ok()
@@ -555,6 +672,14 @@ pub(super) fn execute_tessel_change(
                     explicit_group.as_ref().or(target_group.as_ref()),
                     target_node_hint,
                 );
+                let history_group = explicit_group
+                    .clone()
+                    .or_else(|| target_group.clone())
+                    .or_else(|| synced_groups.first().cloned());
+                let undo_len_after = history.undo_len();
+                if undo_len_after > undo_len_before {
+                    pending_history_turns.push((undo_len_before, undo_len_after, history_group));
+                }
                 for gp in synced_groups {
                     touched_groups.insert(gp);
                 }
@@ -618,6 +743,40 @@ pub(super) fn execute_tessel_change(
         history.end_diff_batch(scene);
     }
 
+    // Mirror committed page entries into per-group `TesselChangeHistory` (`AR5`).
+    let ts_ms = now_epoch_ms();
+    for (start_idx, end_idx, gp) in pending_history_turns {
+        history.record_undo_range_to_tessel_change(start_idx, end_idx, gp, ts_ms);
+    }
+
+    let next_cursor_opt = (next_idx < total_targets).then_some(next_idx);
+    let mut active_session_token: Option<String> = None;
+    let mut session_expires_in_secs: Option<u64> = None;
+    let mut session_completed = false;
+    if let Some(store_mtx) = change_sessions {
+        let mut store = lock_session_store(store_mtx);
+        if let Some(ref existing_tok) = raw_session_token {
+            store.advance_or_retire_for_owner(existing_tok, owner_ws_id, next_cursor_opt);
+            if next_cursor_opt.is_some() {
+                active_session_token = Some(existing_tok.clone());
+                session_expires_in_secs = Some(store.ttl_secs());
+            } else {
+                session_completed = true;
+            }
+        } else {
+            let should_persist = persist_session_opt.unwrap_or(next_cursor_opt.is_some());
+            if should_persist && next_cursor_opt.is_some() {
+                let tok = store.create_session_for_owner(
+                    targets.to_vec(),
+                    next_cursor_opt.unwrap_or(total_targets),
+                    owner_ws_id,
+                )?;
+                active_session_token = Some(tok);
+                session_expires_in_secs = Some(store.ttl_secs());
+            }
+        }
+    }
+
     let created_node_ids: Vec<u64> = scene
         .nodes
         .keys()
@@ -641,7 +800,7 @@ pub(super) fn execute_tessel_change(
         "ok": ok,
         "dry_run": false,
         "cursor": cursor,
-        "next_cursor": (next_idx < total_targets).then_some(next_idx),
+        "next_cursor": next_cursor_opt,
         "total_targets": total_targets,
         "applied_count": results.len(),
         "succeeded": succeeded,
@@ -657,6 +816,15 @@ pub(super) fn execute_tessel_change(
         "created_node_ids": created_node_ids,
         "warnings": warnings,
     });
+    if let Some(tok) = active_session_token {
+        response["session_token"] = json!(tok);
+        if let Some(ttl) = session_expires_in_secs {
+            response["session_expires_in_secs"] = json!(ttl);
+        }
+    } else if session_completed {
+        response["session_token"] = Value::Null;
+        response["session_completed"] = json!(true);
+    }
     if !compact {
         response["results"] = json!(results);
     }
@@ -665,4 +833,124 @@ pub(super) fn execute_tessel_change(
         response["errors"] = json!(errors);
     }
     Ok(response)
+}
+
+/// Executes `tessel_change_history`: inspects or performs per-group / global undo & redo on the
+/// two-tier [`tessel_core::TesselChangeHistory`] (`AR5`, `au-013`).
+pub(super) fn execute_tessel_change_history(
+    args: &Value,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+) -> Result<Value, AiError> {
+    let action = match args.get("action") {
+        None | Some(Value::Null) => "inspect",
+        Some(Value::String(s)) => s.trim(),
+        Some(_) => {
+            return Err(AiError::InvalidArguments(
+                "'action' must be a string (inspect|undo|redo)".into(),
+            ));
+        }
+    };
+    let group_path = parse_target_group_path(args)?;
+
+    match action {
+        "inspect" => {
+            let limit = parse_opt_usize(args, "limit", DEFAULT_HISTORY_INSPECT_LIMIT)?;
+            if limit == 0 || limit > MAX_HISTORY_INSPECT_LIMIT {
+                return Err(AiError::InvalidArguments(format!(
+                    "'limit' must be an integer in 1..={MAX_HISTORY_INSPECT_LIMIT}"
+                )));
+            }
+            let tc = history.tessel_change_history();
+            let groups = tc.inspect_groups(group_path.as_ref(), limit);
+            let total_blocks = tc.blocks().len();
+            let skip_blocks = total_blocks.saturating_sub(limit);
+            let blocks: Vec<Value> = tc
+                .blocks()
+                .iter()
+                .enumerate()
+                .skip(skip_blocks)
+                .map(|(idx, blk)| match blk {
+                    GlobalChangeNode::StudioGlobal {
+                        change_id,
+                        time_range_ms,
+                        ..
+                    } => json!({
+                        "index": idx,
+                        "kind": "studio_global",
+                        "active": idx < tc.active_blocks(),
+                        "change_id": change_id.0,
+                        "time_range_ms": time_range_ms,
+                    }),
+                    GlobalChangeNode::SceneBurst {
+                        group_path: gp,
+                        change_ids,
+                        active_len,
+                        time_range_ms,
+                    } => json!({
+                        "index": idx,
+                        "kind": "scene_burst",
+                        "group_path": gp.as_str(),
+                        "active": idx < tc.active_blocks() && *active_len > 0,
+                        "active_len": active_len,
+                        "total_len": change_ids.len(),
+                        "time_range_ms": time_range_ms,
+                    }),
+                })
+                .collect();
+            Ok(json!({
+                "ok": true,
+                "action": "inspect",
+                "group_path": group_path.as_ref().map(|g| g.as_str()),
+                "active_blocks": tc.active_blocks(),
+                "total_blocks": total_blocks,
+                "active_turns": tc.active_turn_count(),
+                "can_undo": tc.can_undo(),
+                "can_redo": tc.can_redo(),
+                "total_bytes": tc.total_bytes(),
+                "max_bytes": tc.max_bytes(),
+                "group_count": groups.len(),
+                "groups": groups,
+                "blocks": blocks,
+            }))
+        }
+        "undo" | "redo" => {
+            let steps = parse_opt_usize(args, "steps", 1)?;
+            if steps == 0 || steps > MAX_HISTORY_UNDO_STEPS {
+                return Err(AiError::InvalidArguments(format!(
+                    "'steps' must be an integer in 1..={MAX_HISTORY_UNDO_STEPS}"
+                )));
+            }
+            let mut applied_ids: Vec<u64> = Vec::with_capacity(steps);
+            for _ in 0..steps {
+                let res = match (action, group_path.as_ref()) {
+                    ("undo", Some(gp)) => history.tessel_change_history_mut().undo_group(scene, gp),
+                    ("undo", None) => history.tessel_change_history_mut().undo(scene),
+                    ("redo", Some(gp)) => history.tessel_change_history_mut().redo_group(scene, gp),
+                    ("redo", None) => history.tessel_change_history_mut().redo(scene),
+                    _ => unreachable!(),
+                };
+                match res {
+                    Ok(cid) => applied_ids.push(cid.0),
+                    Err(CoreError::EmptyHistory) if !applied_ids.is_empty() => break,
+                    Err(e) => return Err(AiError::Core(e)),
+                }
+            }
+            let tc = history.tessel_change_history();
+            Ok(json!({
+                "ok": true,
+                "action": action,
+                "group_path": group_path.as_ref().map(|g| g.as_str()),
+                "steps_applied": applied_ids.len(),
+                "change_ids": applied_ids,
+                "active_turns": tc.active_turn_count(),
+                "can_undo": tc.can_undo(),
+                "can_redo": tc.can_redo(),
+                "revision": scene.revision,
+            }))
+        }
+        other => Err(AiError::InvalidArguments(format!(
+            "unsupported tessel_change_history action '{other}'; expected inspect|undo|redo"
+        ))),
+    }
 }

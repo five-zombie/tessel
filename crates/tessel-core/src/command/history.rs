@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use crate::error::CoreError;
-use crate::scene::SceneState;
+use crate::scene::{GroupPath, SceneState};
 
 use super::bus::{Command, UndoDelta};
 use super::diff::{
@@ -10,6 +10,7 @@ use super::diff::{
     MAX_DIFF_SNAPSHOTS,
 };
 use super::memory::{estimate_command_bytes, estimate_undo_delta_bytes, DEFAULT_MAX_HISTORY_BYTES};
+use super::tessel_change::{ChangeId, TesselChangeHistory};
 
 const DEFAULT_MAX_HISTORY: usize = 256;
 
@@ -76,6 +77,7 @@ pub struct HistoryStack {
     diff_snapshots: VecDeque<SceneDiffSnapshot>,
     diff_batch_depth: usize,
     rollback_batch: Option<HistoryRollbackBatch>,
+    tessel_change_history: TesselChangeHistory,
 }
 
 impl HistoryStack {
@@ -96,6 +98,7 @@ impl HistoryStack {
             diff_snapshots: VecDeque::new(),
             diff_batch_depth: 0,
             rollback_batch: None,
+            tessel_change_history: TesselChangeHistory::with_max_bytes(max_bytes),
         }
     }
 
@@ -367,7 +370,48 @@ impl HistoryStack {
     /// Updates the undo heap byte cap (`A7`) and immediately evicts oldest entries FIFO if needed.
     pub fn set_max_bytes(&mut self, max_bytes: usize) {
         self.max_bytes = max_bytes;
+        self.tessel_change_history.set_max_bytes(max_bytes);
         self.enforce_limits();
+    }
+
+    /// Read-only view of the two-tier group-aware [`TesselChangeHistory`] (`AR5`).
+    pub fn tessel_change_history(&self) -> &TesselChangeHistory {
+        &self.tessel_change_history
+    }
+
+    /// Mutable access to the two-tier group-aware [`TesselChangeHistory`] (`AR5`).
+    pub fn tessel_change_history_mut(&mut self) -> &mut TesselChangeHistory {
+        &mut self.tessel_change_history
+    }
+
+    /// Mirrors committed `undo_stack[start_idx..end_idx]` entries into `tessel_change_history`
+    /// under `group_path` (or `StudioGlobal` when `None`) without re-executing commands (`AR5`).
+    pub fn record_undo_range_to_tessel_change(
+        &mut self,
+        start_idx: usize,
+        end_idx: usize,
+        group_path: Option<GroupPath>,
+        timestamp_ms: u64,
+    ) -> Vec<ChangeId> {
+        let clamped_end = end_idx.min(self.undo_stack.len());
+        if start_idx >= clamped_end {
+            return Vec::new();
+        }
+        let entries: Vec<(Command, UndoDelta)> = self.undo_stack[start_idx..clamped_end]
+            .iter()
+            .map(|r| (r.command.clone(), r.delta.clone()))
+            .collect();
+        let mut ids = Vec::with_capacity(entries.len());
+        for (cmd, delta) in entries {
+            let cid = self.tessel_change_history.record_committed_turn(
+                group_path.clone(),
+                cmd,
+                delta,
+                timestamp_ms,
+            );
+            ids.push(cid);
+        }
+        ids
     }
 
     /// Saves (or overwrites) a named in-memory checkpoint of `scene`.

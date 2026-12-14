@@ -1033,6 +1033,8 @@ impl StudioState {
                         workspaces: &self.settings.workspaces,
                         header_workspace_id: req.workspace_id.as_deref(),
                         is_background_tab: false,
+                        change_sessions: None,
+                        progress_tx: req.progress_tx.as_ref(),
                     },
                 );
                 let _ = req.reply_tx.send(resp);
@@ -1443,6 +1445,8 @@ impl StudioState {
                         workspaces: &self.settings.workspaces,
                         header_workspace_id: req.workspace_id.as_deref(),
                         is_background_tab: !is_active_tab,
+                        change_sessions: Some(target_tab.mcp_change_sessions.as_ref()),
+                        progress_tx: req.progress_tx.as_ref(),
                     },
                 );
                 let tool_succeeded = resp

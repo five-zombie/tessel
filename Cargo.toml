@@ -39,6 +39,7 @@ tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
+webp = { version = "0.3", default-features = false }
 wgpu = "24"
 winit = "0.30"
 zip = { version = "9", default-features = false, features = ["deflate"] }

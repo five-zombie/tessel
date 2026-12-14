@@ -3,7 +3,6 @@ use std::io::Cursor;
 
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-use image::codecs::webp::WebPEncoder;
 use image::{ExtendedColorType, ImageEncoder, RgbaImage};
 
 use crate::error::RenderError;
@@ -52,7 +51,8 @@ impl ImageOutputFormat {
     }
 }
 
-/// Encodes raw sRGB RGBA8 pixels into PNG, JPEG (lossy `quality` 1..=100), or lossless WebP bytes.
+/// Encodes raw sRGB RGBA8 pixels into PNG, JPEG (lossy `quality` 1..=100), or WebP
+/// (lossy VP8 for `quality` 1..=99, lossless VP8L for `quality == 100`).
 pub fn encode_rgba_image(
     width: u32,
     height: u32,
@@ -98,10 +98,18 @@ pub fn encode_rgba_image(
                 .map_err(|e| RenderError::PreviewEncode(e.to_string()))?;
         }
         ImageOutputFormat::Webp => {
-            let encoder = WebPEncoder::new_lossless(&mut out);
-            encoder
-                .encode(rgba, width, height, ExtendedColorType::Rgba8)
-                .map_err(|e| RenderError::PreviewEncode(e.to_string()))?;
+            let encoder = webp::Encoder::from_rgba(rgba, width, height);
+            let encoded = if q >= 100 {
+                encoder.encode_lossless()
+            } else {
+                encoder.encode(f32::from(q))
+            };
+            if encoded.is_empty() {
+                return Err(RenderError::PreviewEncode(
+                    "failed to encode WebP image".into(),
+                ));
+            }
+            out.extend_from_slice(&encoded);
         }
     }
     Ok(out)
@@ -226,6 +234,57 @@ mod tests {
 
         let webp = encode_rgba_image(16, 16, &rgba, ImageOutputFormat::Webp, 85).unwrap();
         assert!(webp.starts_with(b"RIFF") && &webp[8..12] == b"WEBP");
+    }
+
+    #[test]
+    fn ar5_lossy_webp_respects_quality_and_compresses_smaller_than_lossless() {
+        // Generate a smooth 3D-like shaded gradient with subtle dithering (realistic viewport frame)
+        let width = 128u32;
+        let height = 128u32;
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        let mut rng: u32 = 0x9E37_79B9;
+        for y in 0..height {
+            for x in 0..width {
+                rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let jitter = ((rng >> 24) as i32 % 15) - 7;
+                let r = ((x * 2) as i32 + jitter).clamp(0, 255) as u8;
+                let g = ((y * 2) as i32 + jitter).clamp(0, 255) as u8;
+                let b = (((x + y) as i32) + jitter).clamp(0, 255) as u8;
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        let lossy_low =
+            encode_rgba_image(width, height, &rgba, ImageOutputFormat::Webp, 25).unwrap();
+        let lossy_high =
+            encode_rgba_image(width, height, &rgba, ImageOutputFormat::Webp, 85).unwrap();
+        let lossless =
+            encode_rgba_image(width, height, &rgba, ImageOutputFormat::Webp, 100).unwrap();
+        assert!(lossy_low.starts_with(b"RIFF") && &lossy_low[8..12] == b"WEBP");
+        assert!(lossy_high.starts_with(b"RIFF") && &lossy_high[8..12] == b"WEBP");
+        assert!(lossless.starts_with(b"RIFF") && &lossless[8..12] == b"WEBP");
+        // Verify true VP8 lossy chunk for q < 100 vs VP8L lossless chunk for q == 100
+        assert!(
+            &lossy_low[12..16] == b"VP8 " || &lossy_low[12..16] == b"VP8X",
+            "expected lossy VP8/VP8X chunk for q=25, got {:?}",
+            &lossy_low[12..16]
+        );
+        assert_eq!(
+            &lossless[12..16],
+            b"VP8L",
+            "expected lossless VP8L chunk for q=100"
+        );
+        assert!(
+            lossy_low.len() < lossless.len(),
+            "lossy q=25 ({}) should be smaller than lossless q=100 ({})",
+            lossy_low.len(),
+            lossless.len()
+        );
+        assert!(
+            lossy_low.len() < lossy_high.len(),
+            "lossy q=25 ({}) should be smaller than lossy q=85 ({})",
+            lossy_low.len(),
+            lossy_high.len()
+        );
     }
 
     #[test]

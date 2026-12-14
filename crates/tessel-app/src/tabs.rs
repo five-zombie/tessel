@@ -248,6 +248,7 @@ pub struct TabSession {
     pub history: HistoryStack,
     pub project_files: ProjectFileManager,
     pub mcp_chunk_store: Arc<Mutex<tessel_ai::ScreenshotChunkStore>>,
+    pub mcp_change_sessions: Arc<Mutex<tessel_ai::TesselChangeSessionStore>>,
     pub camera_3d: OrbitCamera,
     pub camera_3d_target: Option<OrbitCamera>,
     pub showcase_camera: OrbitCamera,
@@ -286,6 +287,7 @@ impl TabSession {
             history,
             project_files,
             mcp_chunk_store: Arc::new(Mutex::new(tessel_ai::ScreenshotChunkStore::new())),
+            mcp_change_sessions: Arc::new(Mutex::new(tessel_ai::TesselChangeSessionStore::new())),
             camera_3d: OrbitCamera::new(),
             camera_3d_target: None,
             showcase_camera: OrbitCamera::default_showcase(),
@@ -375,6 +377,7 @@ impl TabSession {
     /// in-flight background MCP render targeting the previous scene cannot resurrect stale chunks.
     pub fn clear_mcp_chunk_store(&mut self) {
         self.mcp_chunk_store = Arc::new(Mutex::new(tessel_ai::ScreenshotChunkStore::new()));
+        self.mcp_change_sessions = Arc::new(Mutex::new(tessel_ai::TesselChangeSessionStore::new()));
     }
 
     pub fn replace_scene(

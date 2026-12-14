@@ -15,11 +15,21 @@ mod voxel;
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::{mpsc, Mutex};
 
 use serde_json::{json, Value};
 use tessel_core::{GroupPath, HistoryStack, NodeId, SceneState};
 
+use crate::change_session_store::TesselChangeSessionStore;
 use crate::error::AiError;
+use crate::mcp::McpProgressUpdate;
+
+/// Optional runtime services passed from MCP dispatch into translator handlers (`AR5`).
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct TranslatorRuntime<'a> {
+    pub change_sessions: Option<&'a Mutex<TesselChangeSessionStore>>,
+    pub progress_tx: Option<&'a mpsc::SyncSender<McpProgressUpdate>>,
+}
 
 pub(crate) use helpers::canonical_export_dir_string;
 pub use helpers::glob_match;
@@ -137,6 +147,31 @@ pub(crate) fn execute_tool_call_with_context_and_group(
     active_workspace: Option<&tessel_io::WorkspaceEntry>,
     explicit_group_path: Option<&GroupPath>,
 ) -> Result<Value, AiError> {
+    execute_tool_call_with_runtime(
+        name,
+        args,
+        scene,
+        history,
+        allowed_export_dir,
+        tool_modes,
+        active_workspace,
+        explicit_group_path,
+        TranslatorRuntime::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_tool_call_with_runtime(
+    name: &str,
+    args: &Value,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+    allowed_export_dir: &Path,
+    tool_modes: &[crate::tools::ToolMode],
+    active_workspace: Option<&tessel_io::WorkspaceEntry>,
+    explicit_group_path: Option<&GroupPath>,
+    runtime: TranslatorRuntime<'_>,
+) -> Result<Value, AiError> {
     let effective_dir = active_workspace
         .map(|ws| ws.root_dir.as_path())
         .unwrap_or(allowed_export_dir);
@@ -180,7 +215,10 @@ pub(crate) fn execute_tool_call_with_context_and_group(
             effective_dir,
             tool_modes,
             active_workspace,
+            runtime.change_sessions,
         )
+    } else if name == "tessel_change_history" {
+        tessel_change::execute_tessel_change_history(args, scene, history)
     } else if name.starts_with("workspace_") {
         crate::mcp::workspace::execute_workspace_tool(name, args, active_workspace)
     } else if matches!(
@@ -225,7 +263,15 @@ pub(crate) fn execute_tool_call_with_context_and_group(
     } else if name.starts_with("character_") || name == "scene_create_clip" {
         character::execute(name, args, scene, history, effective_dir, active_workspace)
     } else if name.starts_with("project_") {
-        project::execute(name, args, scene, history, effective_dir, active_workspace)
+        project::execute(
+            name,
+            args,
+            scene,
+            history,
+            effective_dir,
+            active_workspace,
+            runtime.progress_tx,
+        )
     } else if name.starts_with("scene_")
         || name.starts_with("palette_")
         || name.starts_with("history_")

@@ -18,8 +18,8 @@ pub use memory::{
     estimate_undo_delta_bytes, DEFAULT_MAX_HISTORY_BYTES,
 };
 pub use tessel_change::{
-    ChangeId, GlobalChangeNode, LocalTurnRecord, SceneChangeLog, TesselChangeBudget,
-    TesselChangeHistory, TesselChangePageResult, TesselChangeTarget, DEFAULT_EXECUTION_DEADLINE_MS,
-    DEFAULT_TESSEL_CHANGE_MAX_TARGETS, HARD_MAX_TESSEL_CHANGE_TARGETS,
-    MAX_GPU_REBUILD_REFS_PER_FRAME,
+    ChangeId, GlobalChangeNode, GroupChangeSummary, LocalTurnRecord, SceneChangeLog,
+    TesselChangeBudget, TesselChangeHistory, TesselChangePageResult, TesselChangeTarget,
+    TurnSummary, DEFAULT_EXECUTION_DEADLINE_MS, DEFAULT_TESSEL_CHANGE_MAX_TARGETS,
+    HARD_MAX_TESSEL_CHANGE_TARGETS, MAX_GPU_REBUILD_REFS_PER_FRAME,
 };

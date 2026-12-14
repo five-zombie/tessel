@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::mpsc;
 
 use serde_json::{json, Value};
 use tessel_core::{AppMode, Command, GroupPath, GroupTypeFile, HistoryStack, SceneState};
@@ -16,6 +17,22 @@ use super::helpers::{
 };
 use crate::error::AiError;
 use crate::mcp::workspace::rel_display;
+use crate::mcp::McpProgressUpdate;
+
+fn emit_progress(
+    progress_tx: Option<&mpsc::SyncSender<McpProgressUpdate>>,
+    progress: usize,
+    total: usize,
+    message: impl Into<String>,
+) {
+    if let Some(tx) = progress_tx {
+        let _ = tx.try_send(McpProgressUpdate {
+            progress: progress as f64,
+            total: Some(total as f64),
+            message: Some(message.into()),
+        });
+    }
+}
 
 fn parse_required_filename(args: &Value) -> Result<&str, AiError> {
     match args.get("filename") {
@@ -34,6 +51,7 @@ fn display_sandbox_path(target: &Path, active_workspace: Option<&WorkspaceEntry>
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn execute(
     name: &str,
     args: &Value,
@@ -41,6 +59,7 @@ pub(super) fn execute(
     history: &mut HistoryStack,
     allowed_export_dir: &Path,
     active_workspace: Option<&WorkspaceEntry>,
+    progress_tx: Option<&mpsc::SyncSender<McpProgressUpdate>>,
 ) -> Result<Value, AiError> {
     let is_ws = active_workspace.is_some();
     match name {
@@ -247,6 +266,13 @@ pub(super) fn execute(
                     lvl as i32
                 }
             };
+            let total_steps = if open_after { 4 } else { 3 };
+            emit_progress(
+                progress_tx,
+                0,
+                total_steps,
+                format!("Validating legacy archive '{filename}'..."),
+            );
             let opts = LegacyConversionOptions {
                 create_backup,
                 zstd_level,
@@ -254,14 +280,44 @@ pub(super) fn execute(
                 cleanup_palette,
                 replace_in_place,
             };
+            emit_progress(
+                progress_tx,
+                1,
+                total_steps,
+                format!("Converting legacy v1/v2 archive '{filename}' into modular bundle..."),
+            );
             let report = convert_legacy_tessel(&source_path, output_path.as_deref(), &opts)?;
+            emit_progress(
+                progress_tx,
+                2,
+                total_steps,
+                format!(
+                    "Wrote {} modular group(s) ({} bytes)",
+                    report.save_report.written_groups, report.save_report.total_bytes_written
+                ),
+            );
             if open_after {
+                emit_progress(
+                    progress_tx,
+                    3,
+                    total_steps,
+                    "Loading converted modular bundle into active scene...",
+                );
                 let mut loaded = load_modular_bundle(&report.output_path)?.scene;
                 loaded.mark_modified();
                 *scene = loaded;
                 *history = HistoryStack::new();
                 history.record_diff_snapshot(scene);
             }
+            emit_progress(
+                progress_tx,
+                total_steps,
+                total_steps,
+                format!(
+                    "Legacy conversion complete ({})",
+                    display_sandbox_path(&report.output_path, active_workspace)
+                ),
+            );
             let groups: Vec<Value> = report
                 .assigned_groups
                 .iter()
@@ -482,6 +538,27 @@ pub(super) fn execute(
                 rebake_lod_normals,
                 lod_normal_resolution,
             };
+            let total_steps = 3usize;
+            emit_progress(
+                progress_tx,
+                0,
+                total_steps,
+                format!("Preparing {format:?} export for '{filename}'..."),
+            );
+            let lod_note = if glb_opts.generate_lods.is_empty() {
+                String::new()
+            } else {
+                format!(" with {} LOD level(s)", glb_opts.generate_lods.len())
+            };
+            emit_progress(
+                progress_tx,
+                1,
+                total_steps,
+                format!(
+                    "Building {format:?} geometry & textures ({} node(s){lod_note})...",
+                    scene.nodes.len()
+                ),
+            );
             let mut report = export_scene_to_dir_in_sandbox_with_glb_options(
                 scene,
                 allowed_export_dir,
@@ -490,6 +567,15 @@ pub(super) fn execute(
                 glb_opts,
                 is_ws,
             )?;
+            emit_progress(
+                progress_tx,
+                2,
+                total_steps,
+                format!(
+                    "Finalizing export metadata ({} bytes written)...",
+                    report.file_size_bytes
+                ),
+            );
             if let Some(ws) = active_workspace {
                 report.output_path =
                     rel_display(&ws.root_dir, std::path::Path::new(&report.output_path));
@@ -498,6 +584,15 @@ pub(super) fn execute(
                         rel_display(&ws.root_dir, std::path::Path::new(&lod.output_path));
                 }
             }
+            emit_progress(
+                progress_tx,
+                total_steps,
+                total_steps,
+                format!(
+                    "Export complete: {} ({} bytes)",
+                    report.output_path, report.file_size_bytes
+                ),
+            );
             Ok(serde_json::to_value(report)?)
         }
         "project_checkpoint" => {

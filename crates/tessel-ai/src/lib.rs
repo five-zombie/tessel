@@ -1,4 +1,5 @@
 pub mod batch;
+pub mod change_session_store;
 pub mod chunk_store;
 pub mod direct;
 pub mod error;
@@ -12,6 +13,7 @@ pub use batch::{
     infer_export_format, parse_batch_save_format, parse_batch_script, parse_export_preset,
     run_batch, BatchConfig, BatchOperation, BatchReport, BatchSaveFormat,
 };
+pub use change_session_store::TesselChangeSessionStore;
 pub use chunk_store::ScreenshotChunkStore;
 pub use direct::{AiProviderKind, DirectAiConfig};
 pub use error::AiError;

@@ -442,7 +442,7 @@ pub(super) fn project_tools() -> Vec<Value> {
                     "preview": { "type": "boolean" },
                     "orthographic": { "type": "boolean", "description": "Render with orthographic projection" },
                     "telephoto": { "type": "boolean", "description": "Render with narrow 22-degree telephoto FOV" },
-                    "format": { "type": "string", "enum": ["png", "jpeg", "webp"], "description": "Image encoding format (default 'png'; 'jpeg' supports lossy quality compression, 'webp' uses pure-Rust lossless VP8L)" },
+                    "format": { "type": "string", "enum": ["png", "jpeg", "webp"], "description": "Image encoding format (default 'png'; 'jpeg' and 'webp' support lossy quality 1..=99 compression, 'webp' quality=100 uses lossless VP8L)" },
                     "quality": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Encoding quality 1..=100 (default 85; controls JPEG quality and PNG compression level)" },
                     "render_scale": { "type": "number", "minimum": 0.25, "maximum": 1.0, "description": "Internal render resolution multiplier (0.25..=1.0, default 1.0)" },
                     "draft_mode": { "type": "boolean", "description": "Skip 4x MSAA, shadow map pass, and bloom for fast lightweight preview renders (defaults to scene.draft_mode)" },

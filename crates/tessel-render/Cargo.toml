@@ -12,6 +12,7 @@ rayon.workspace = true
 tessel-core = { path = "../tessel-core", features = ["parallel"] }
 thiserror.workspace = true
 tracing.workspace = true
+webp.workspace = true
 wgpu.workspace = true
 
 [dev-dependencies]

@@ -4,7 +4,7 @@ pub mod workspace;
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -12,13 +12,14 @@ use serde_json::{json, Value};
 use tessel_core::{HistoryStack, SceneState};
 use tessel_io::WorkspaceEntry;
 
+use crate::change_session_store::TesselChangeSessionStore;
 use crate::chunk_store::ScreenshotChunkStore;
 use crate::tools::{
     parse_tool_modes, tool_definitions, tool_definitions_for_modes, tool_mode_for_name, ToolMode,
 };
 use crate::translator::{
-    canonical_export_dir_string, execute_tool_call_with_context, palette_summary_json,
-    scene_summary_json,
+    canonical_export_dir_string, execute_tool_call_with_runtime, palette_summary_json,
+    scene_summary_json, TranslatorRuntime,
 };
 
 pub use http::{LiveMcpRequest, LiveMcpServerHandle, McpProgressUpdate};
@@ -37,7 +38,8 @@ Recommended workflow:
 6. Live GUI viewport only: frame subjects smoothly with `camera_get`, `camera_set_pose`, `camera_list_bookmarks`, `camera_apply_bookmark`, `camera_focus`, `camera_look_at`, `camera_zoom`, `camera_orbit`, `camera_pan`, `camera_preset`, `camera_reset` (pass `camera: \"viewport\" | \"scene\"`), and `viewport_set_preview`.
 7. Sandboxed MCP Workspaces (optional): when the user provides an opaque `workspace_id`, pass it via the `X-Tessel-Workspace-Id` HTTP header (making body `workspace_id` optional) or in tool arguments. Valid workspaces redirect `project_save`/`project_export` into the workspace root and unlock `workspace_verify`, `workspace_mkdir`, `workspace_move_file`, `workspace_list_files`, and `workspace_load_to_gui` (GUI tab scoped exclusively to that workspace). Without a `workspace_id`, default `exports/` mode applies and workspace organize/load tools return `WORKSPACE_REQUIRED`.";
 
-/// Optional dispatch configuration for MCP message handling (preview PNG, mode-scoped toolsets, and workspaces).
+/// Optional dispatch configuration for MCP message handling (preview PNG, mode-scoped toolsets,
+/// workspaces, server-side `tessel_change` sessions, and optional SSE progress channel).
 #[derive(Debug, Default)]
 pub struct McpDispatchOptions<'a> {
     pub preview_png: Option<&'a [u8]>,
@@ -45,6 +47,8 @@ pub struct McpDispatchOptions<'a> {
     pub workspaces: &'a [WorkspaceEntry],
     pub header_workspace_id: Option<&'a str>,
     pub is_background_tab: bool,
+    pub change_sessions: Option<&'a Mutex<TesselChangeSessionStore>>,
+    pub progress_tx: Option<&'a mpsc::SyncSender<McpProgressUpdate>>,
 }
 
 /// Emits a rate-limited `tracing::warn!` on workspace authentication/authorization failures
@@ -128,6 +132,8 @@ pub fn dispatch_mcp_message_with_preview(
             workspaces: &[],
             header_workspace_id: None,
             is_background_tab: false,
+            change_sessions: None,
+            progress_tx: None,
         },
     )
 }
@@ -308,7 +314,7 @@ pub fn dispatch_mcp_message_with_options(
             };
             let safe_tool = crate::observability::sanitize_log_label(tool_name, 64);
             let started = std::time::Instant::now();
-            match execute_tool_call_with_context(
+            match execute_tool_call_with_runtime(
                 tool_name,
                 &args,
                 scene,
@@ -316,6 +322,11 @@ pub fn dispatch_mcp_message_with_options(
                 allowed_export_dir,
                 options.tool_modes,
                 active_workspace,
+                None,
+                TranslatorRuntime {
+                    change_sessions: options.change_sessions,
+                    progress_tx: options.progress_tx,
+                },
             ) {
                 Ok(val) => {
                     let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -628,6 +639,7 @@ pub struct McpServer {
     pub tool_modes: Vec<ToolMode>,
     pub workspaces: Vec<WorkspaceEntry>,
     pub chunk_store: ScreenshotChunkStore,
+    pub change_sessions: Mutex<TesselChangeSessionStore>,
     workspace_sessions: BTreeMap<String, (SceneState, HistoryStack)>,
     workspace_loader: Option<Box<dyn Fn() -> Vec<WorkspaceEntry> + Send>>,
     headless: Option<crate::headless::HeadlessRenderer>,
@@ -654,6 +666,7 @@ impl McpServer {
             tool_modes,
             workspaces,
             chunk_store: ScreenshotChunkStore::new(),
+            change_sessions: Mutex::new(TesselChangeSessionStore::new()),
             workspace_sessions: BTreeMap::new(),
             workspace_loader: None,
             headless: None,
@@ -686,6 +699,10 @@ impl McpServer {
         for id in removed {
             self.workspace_sessions.remove(&id);
             self.chunk_store.purge_owner(&id);
+            match self.change_sessions.lock() {
+                Ok(mut s) => s.purge_owner(&id),
+                Err(poisoned) => poisoned.into_inner().purge_owner(&id),
+            }
         }
         self.workspaces = fresh;
     }
@@ -792,6 +809,8 @@ impl McpServer {
             workspaces: &self.workspaces,
             header_workspace_id: None,
             is_background_tab: false,
+            change_sessions: Some(&self.change_sessions),
+            progress_tx: None,
         };
         if let Some(ws) = active_workspace.as_ref() {
             let (ws_scene, ws_history) = self
@@ -1656,6 +1675,409 @@ mod tests {
         let grid_default =
             crate::headless::parse_screenshot_grid_args(&draft_scene, &json!({})).unwrap();
         assert!(grid_default.draft_mode);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ar5_tessel_change_session_token_paginates_without_resending_targets_and_isolates_workspaces()
+    {
+        let dir = std::env::temp_dir().join("tessel_ar5_session_token_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws_a = WorkspaceEntry {
+            id: "ws_ar5_alpha".into(),
+            name: "Alpha".into(),
+            root_dir: dir.join("alpha"),
+        };
+        let ws_b = WorkspaceEntry {
+            id: "ws_ar5_beta".into(),
+            name: "Beta".into(),
+            root_dir: dir.join("beta"),
+        };
+        std::fs::create_dir_all(&ws_a.root_dir).unwrap();
+        std::fs::create_dir_all(&ws_b.root_dir).unwrap();
+
+        let mut server = McpServer::with_tool_modes_and_workspaces(
+            dir.clone(),
+            Vec::new(),
+            vec![ws_a.clone(), ws_b.clone()],
+        );
+
+        let targets: Vec<Value> = (0..7)
+            .map(|i| {
+                json!({
+                    "name": "mesh_create_primitive",
+                    "arguments": {
+                        "name": format!("Cube_{i}"),
+                        "kind": "cube",
+                        "size": 1.0
+                    }
+                })
+            })
+            .collect();
+
+        // Page 1: send 7 targets with max_targets=3 -> receives session_token and next_cursor=3
+        let p1 = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "tessel_change",
+                    "arguments": {
+                        "workspace_id": "ws_ar5_alpha",
+                        "targets": targets,
+                        "max_targets": 3,
+                        "compact": true
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(p1["result"]["isError"], false, "p1 failed: {p1}");
+        let p1_val: Value =
+            serde_json::from_str(p1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(p1_val["applied_count"], 3);
+        assert_eq!(p1_val["next_cursor"], 3);
+        let token = p1_val["session_token"].as_str().unwrap().to_string();
+        assert!(token.starts_with("tchg_"));
+
+        // Cross-workspace resume must be rejected with identical not-found error
+        let cross = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "tessel_change",
+                    "arguments": {
+                        "workspace_id": "ws_ar5_beta",
+                        "session_token": token,
+                        "max_targets": 3
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(cross["result"]["isError"], true);
+
+        // Page 2: resume using ONLY session_token (no targets, no explicit cursor)
+        let p2 = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "tessel_change",
+                    "arguments": {
+                        "workspace_id": "ws_ar5_alpha",
+                        "session_token": token,
+                        "max_targets": 3,
+                        "compact": true
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(p2["result"]["isError"], false, "p2 failed: {p2}");
+        let p2_val: Value =
+            serde_json::from_str(p2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(p2_val["cursor"], 3);
+        assert_eq!(p2_val["applied_count"], 3);
+        assert_eq!(p2_val["next_cursor"], 6);
+        assert_eq!(p2_val["session_token"], token);
+
+        // Page 3: final target completes and retires the session automatically
+        let p3 = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "tessel_change",
+                    "arguments": {
+                        "workspace_id": "ws_ar5_alpha",
+                        "session_token": token,
+                        "max_targets": 3,
+                        "compact": true
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(p3["result"]["isError"], false, "p3 failed: {p3}");
+        let p3_val: Value =
+            serde_json::from_str(p3["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(p3_val["cursor"], 6);
+        assert_eq!(p3_val["applied_count"], 1);
+        assert!(p3_val["next_cursor"].is_null());
+        assert_eq!(p3_val["session_completed"], true);
+
+        // Retired session token cannot be reused
+        let p4 = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "tessel_change",
+                    "arguments": {
+                        "workspace_id": "ws_ar5_alpha",
+                        "session_token": token
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(p4["result"]["isError"], true);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ar5_tessel_change_history_mcp_inspect_undo_redo_per_group_and_view_renderer_guard() {
+        let dir = std::env::temp_dir().join("tessel_ar5_history_mcp_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut server = McpServer::new(dir.clone());
+        let g_a_main = tessel_core::GroupPath::new("group-scenes/alpha").unwrap();
+        let g_a = tessel_core::GroupPath::new("group-scenes/alpha/props").unwrap();
+        let g_b_main = tessel_core::GroupPath::new("group-scenes/beta").unwrap();
+        let g_b = tessel_core::GroupPath::new("group-scenes/beta/props").unwrap();
+        for (gp, name) in [
+            (g_a_main, "alpha"),
+            (g_a, "props"),
+            (g_b_main, "beta"),
+            (g_b, "props"),
+        ] {
+            server
+                .history
+                .execute(
+                    &mut server.scene,
+                    tessel_core::Command::CreateStudioGroup {
+                        group_path: gp,
+                        name: name.into(),
+                        type_file: tessel_core::GroupTypeFile::LowPoly,
+                        transform: tessel_core::Transform::default(),
+                    },
+                )
+                .unwrap();
+        }
+
+        let run = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "tessel_change",
+                    "arguments": {
+                        "targets": [
+                            {
+                                "group_path": "group-scenes/alpha/props",
+                                "name": "mesh_create_primitive",
+                                "arguments": { "name": "AlphaBox", "kind": "cube" }
+                            },
+                            {
+                                "group_path": "group-scenes/beta/props",
+                                "name": "mesh_create_primitive",
+                                "arguments": { "name": "BetaBox", "kind": "cube" }
+                            }
+                        ]
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(
+            run["result"]["isError"], false,
+            "tessel_change failed: {run}"
+        );
+
+        let insp = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "tessel_change_history",
+                    "arguments": { "action": "inspect" }
+                }
+            }))
+            .unwrap();
+        assert_eq!(insp["result"]["isError"], false);
+        let insp_val: Value =
+            serde_json::from_str(insp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(insp_val["group_count"], 2);
+        assert_eq!(insp_val["active_turns"], 2);
+
+        // Per-group undo on alpha removes AlphaBox while keeping BetaBox intact
+        let undo_a = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "tessel_change_history",
+                    "arguments": {
+                        "action": "undo",
+                        "group_path": "group-scenes/alpha/props"
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(
+            undo_a["result"]["isError"], false,
+            "undo_a failed: {undo_a}"
+        );
+        assert!(server.scene.nodes.values().all(|n| n.name != "AlphaBox"));
+        assert!(server.scene.nodes.values().any(|n| n.name == "BetaBox"));
+
+        // Per-group redo on alpha restores AlphaBox
+        let redo_a = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "tessel_change_history",
+                    "arguments": {
+                        "action": "redo",
+                        "group_path": "group-scenes/alpha/props"
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(
+            redo_a["result"]["isError"], false,
+            "redo_a failed: {redo_a}"
+        );
+        assert!(server.scene.nodes.values().any(|n| n.name == "AlphaBox"));
+
+        // View Renderer allows read-only inspect but blocks undo/redo
+        server.scene.view_renderer.active = true;
+        let vr_insp = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "tessel_change_history",
+                    "arguments": { "action": "inspect" }
+                }
+            }))
+            .unwrap();
+        assert_eq!(vr_insp["result"]["isError"], false);
+
+        let vr_undo = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "tessel_change_history",
+                    "arguments": {
+                        "action": "undo",
+                        "group_path": "group-scenes/alpha/props"
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(vr_undo["result"]["isError"], true);
+        let vr_txt = vr_undo["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(vr_txt.contains("VIEW_RENDERER_READ_ONLY"), "got: {vr_txt}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ar5_project_export_and_convert_legacy_stream_sse_progress_notifications() {
+        let dir = std::env::temp_dir().join("tessel_ar5_export_progress_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        history
+            .execute(
+                &mut scene,
+                tessel_core::Command::CreatePrimitiveMesh {
+                    name: "ExportCube".into(),
+                    kind: tessel_core::PrimitiveKind::Cube,
+                    size: 1.0,
+                    material: tessel_core::PaletteIndex::DEFAULT_ACTIVE,
+                },
+            )
+            .unwrap();
+
+        // 1. project_export emits monotonic SSE progress milestones (0..=3)
+        let (ptx, prx) = mpsc::sync_channel::<McpProgressUpdate>(16);
+        let resp = dispatch_mcp_message_with_options(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "project_export",
+                    "arguments": { "filename": "ar5_out.glb", "format": "glb" }
+                }
+            }),
+            &mut scene,
+            &mut history,
+            &dir,
+            McpDispatchOptions {
+                progress_tx: Some(&ptx),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(resp["result"]["isError"], false, "export failed: {resp}");
+        let export_events: Vec<McpProgressUpdate> = prx.try_iter().collect();
+        assert!(
+            export_events.len() >= 3,
+            "expected >=3 progress milestones for project_export, got {}",
+            export_events.len()
+        );
+        assert_eq!(export_events.first().unwrap().progress, 0.0);
+        let last = export_events.last().unwrap();
+        assert_eq!(Some(last.progress), last.total);
+
+        // 2. project_convert_legacy emits monotonic SSE progress milestones (0..=3)
+        let legacy_path = dir.join("legacy_v2.tessel");
+        let legacy_bytes = tessel_io::encode_tessel_project(&scene).unwrap();
+        std::fs::write(&legacy_path, legacy_bytes).unwrap();
+
+        let (ptx2, prx2) = mpsc::sync_channel::<McpProgressUpdate>(16);
+        let conv = dispatch_mcp_message_with_options(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "project_convert_legacy",
+                    "arguments": {
+                        "filename": "legacy_v2.tessel",
+                        "output_filename": "converted_v3.tessel",
+                        "create_backup": false,
+                        "replace_in_place": false
+                    }
+                }
+            }),
+            &mut scene,
+            &mut history,
+            &dir,
+            McpDispatchOptions {
+                progress_tx: Some(&ptx2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(conv["result"]["isError"], false, "convert failed: {conv}");
+        let conv_events: Vec<McpProgressUpdate> = prx2.try_iter().collect();
+        assert!(
+            conv_events.len() >= 3,
+            "expected >=3 progress milestones for project_convert_legacy, got {}",
+            conv_events.len()
+        );
+        assert_eq!(conv_events.first().unwrap().progress, 0.0);
+        let last_conv = conv_events.last().unwrap();
+        assert_eq!(Some(last_conv.progress), last_conv.total);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

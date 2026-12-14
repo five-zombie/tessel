@@ -197,6 +197,27 @@ pub struct TesselChangeTarget {
     pub command: Command,
 }
 
+/// Serializable summary of a single recorded turn inside a group's `scene_change` log (`AR5`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnSummary {
+    pub change_id: u64,
+    pub timestamp_ms: u64,
+    pub active: bool,
+    pub command: String,
+    pub estimated_bytes: usize,
+}
+
+/// Serializable per-group history summary for MCP `TesselChangeHistory` inspection (`AR5`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupChangeSummary {
+    pub group_path: String,
+    pub active_turns: usize,
+    pub undone_turns: usize,
+    pub total_turns: usize,
+    pub total_bytes: usize,
+    pub recent_turns: Vec<TurnSummary>,
+}
+
 /// Result summary for a paginated `tessel_change` execution or `dry_run` preview (`§4.3`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TesselChangePageResult {
@@ -430,9 +451,202 @@ impl TesselChangeHistory {
         })
     }
 
+    /// Clears all recorded global blocks and per-group `scene_change` logs.
+    pub fn clear(&mut self) {
+        self.blocks.clear();
+        self.active_blocks = 0;
+        self.scene_changes.clear();
+        self.total_bytes = 0;
+    }
+
+    /// Records an already-applied command & undo delta into `TesselChangeHistory` without
+    /// re-executing the command on `scene` (`AR5`).
+    pub fn record_committed_turn(
+        &mut self,
+        group_path: Option<GroupPath>,
+        command: Command,
+        delta: UndoDelta,
+        timestamp_ms: u64,
+    ) -> ChangeId {
+        match group_path {
+            Some(gp) => self.commit_scene_turn(gp, command, delta, timestamp_ms),
+            None => self.commit_studio_global(command, delta, timestamp_ms),
+        }
+    }
+
+    /// Returns a deterministic summary of per-group `scene_change` logs (optionally filtered to one
+    /// `GroupPath`), reporting active/undone turn counts, bytes, and up to `max_recent_turns` turns.
+    pub fn inspect_groups(
+        &self,
+        group_filter: Option<&GroupPath>,
+        max_recent_turns: usize,
+    ) -> Vec<GroupChangeSummary> {
+        let mut active_ids_by_group: BTreeMap<&GroupPath, BTreeSet<ChangeId>> = BTreeMap::new();
+        for block in self.blocks.iter().take(self.active_blocks) {
+            if let GlobalChangeNode::SceneBurst {
+                group_path,
+                change_ids,
+                active_len,
+                ..
+            } = block
+            {
+                let set = active_ids_by_group.entry(group_path).or_default();
+                for &cid in change_ids.iter().take(*active_len) {
+                    set.insert(cid);
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        for (gp, log) in &self.scene_changes {
+            if let Some(filter) = group_filter {
+                if gp != filter {
+                    continue;
+                }
+            }
+            let active_set = active_ids_by_group.get(gp);
+            let total_turns = log.len();
+            let active_turns = log
+                .records()
+                .iter()
+                .filter(|r| active_set.is_some_and(|s| s.contains(&r.change_id)))
+                .count();
+            let undone_turns = total_turns.saturating_sub(active_turns);
+            let skip = total_turns.saturating_sub(max_recent_turns);
+            let recent_turns = log
+                .records()
+                .iter()
+                .skip(skip)
+                .map(|r| TurnSummary {
+                    change_id: r.change_id.0,
+                    timestamp_ms: r.timestamp_ms,
+                    active: active_set.is_some_and(|s| s.contains(&r.change_id)),
+                    command: command_label(&r.command),
+                    estimated_bytes: r.estimated_bytes(),
+                })
+                .collect();
+            out.push(GroupChangeSummary {
+                group_path: gp.as_str().to_string(),
+                active_turns,
+                undone_turns,
+                total_turns,
+                total_bytes: log.total_bytes(),
+                recent_turns,
+            });
+        }
+        out
+    }
+
+    /// Per-group Undo (`AR5`): reverts the most recent active turn belonging to `group_path`
+    /// without disturbing turns recorded in other groups.
+    pub fn undo_group(
+        &mut self,
+        scene: &mut SceneState,
+        group_path: &GroupPath,
+    ) -> Result<ChangeId, CoreError> {
+        let mut target_block_idx: Option<usize> = None;
+        for idx in (0..self.active_blocks).rev() {
+            if let Some(GlobalChangeNode::SceneBurst {
+                group_path: gp,
+                active_len,
+                ..
+            }) = self.blocks.get(idx)
+            {
+                if gp == group_path && *active_len > 0 {
+                    target_block_idx = Some(idx);
+                    break;
+                }
+            }
+        }
+        let block_idx = target_block_idx.ok_or(CoreError::EmptyHistory)?;
+        let cid = match self.blocks.get(block_idx) {
+            Some(GlobalChangeNode::SceneBurst {
+                change_ids,
+                active_len,
+                ..
+            }) if *active_len > 0 => *change_ids
+                .get(*active_len - 1)
+                .ok_or(CoreError::EmptyHistory)?,
+            _ => return Err(CoreError::EmptyHistory),
+        };
+        let log = self
+            .scene_changes
+            .get(group_path)
+            .ok_or(CoreError::EmptyHistory)?;
+        let rec = log.get(cid).ok_or(CoreError::EmptyHistory)?;
+        rec.delta.revert(scene)?;
+        if let Some(entry) = scene.render_refs.get_mut(group_path) {
+            entry.dirty = true;
+        }
+        if let Some(GlobalChangeNode::SceneBurst { active_len, .. }) =
+            self.blocks.get_mut(block_idx)
+        {
+            *active_len -= 1;
+        }
+        while self.active_blocks > 0 {
+            let top_empty = matches!(
+                self.blocks.get(self.active_blocks - 1),
+                Some(GlobalChangeNode::SceneBurst { active_len: 0, .. })
+            );
+            if top_empty {
+                self.active_blocks -= 1;
+            } else {
+                break;
+            }
+        }
+        Ok(cid)
+    }
+
+    /// Per-group Redo (`AR5`): reapplies the next undone turn belonging to `group_path`
+    /// in chronological order without disturbing turns in other groups.
+    pub fn redo_group(
+        &mut self,
+        scene: &mut SceneState,
+        group_path: &GroupPath,
+    ) -> Result<ChangeId, CoreError> {
+        let mut target: Option<(usize, ChangeId)> = None;
+        for (idx, block) in self.blocks.iter().enumerate() {
+            if let GlobalChangeNode::SceneBurst {
+                group_path: gp,
+                change_ids,
+                active_len,
+                ..
+            } = block
+            {
+                if gp == group_path && *active_len < change_ids.len() {
+                    let cid = *change_ids.get(*active_len).ok_or(CoreError::EmptyHistory)?;
+                    target = Some((idx, cid));
+                    break;
+                }
+            }
+        }
+        let (block_idx, cid) = target.ok_or(CoreError::EmptyHistory)?;
+        self.reapply_scene_record(scene, group_path, cid)?;
+        if let Some(GlobalChangeNode::SceneBurst { active_len, .. }) =
+            self.blocks.get_mut(block_idx)
+        {
+            *active_len += 1;
+        }
+        if block_idx >= self.active_blocks {
+            self.active_blocks = block_idx + 1;
+        }
+        Ok(cid)
+    }
+
     /// Global Undo (`§4.2.2`): reverts the most recent active turn, automatically stepping back
     /// across `SceneBurst` and `StudioGlobal` blocks when `active_len` reaches `0`.
     pub fn undo(&mut self, scene: &mut SceneState) -> Result<ChangeId, CoreError> {
+        while self.active_blocks > 0 {
+            let top_empty = matches!(
+                self.blocks.get(self.active_blocks - 1),
+                Some(GlobalChangeNode::SceneBurst { active_len: 0, .. })
+            );
+            if top_empty {
+                self.active_blocks -= 1;
+            } else {
+                break;
+            }
+        }
         if self.active_blocks == 0 {
             return Err(CoreError::EmptyHistory);
         }
@@ -750,7 +964,18 @@ impl TesselChangeHistory {
         self.enforce_byte_cap();
         change_id
     }
+}
 
+/// Returns a compact, stable variant name for a [`Command`] without dumping heavy payloads.
+fn command_label(cmd: &Command) -> String {
+    let dbg = format!("{cmd:?}");
+    let end = dbg
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .unwrap_or(dbg.len());
+    dbg[..end].to_string()
+}
+
+impl TesselChangeHistory {
     /// Evicts the oldest turns FIFO while `total_bytes > max_bytes` and more than 1 active turn exists (`A7`).
     fn enforce_byte_cap(&mut self) {
         while self.total_bytes > self.max_bytes && self.active_turn_count() > 1 {
@@ -1181,5 +1406,115 @@ mod tests {
         assert!(bounded.active_turn_count() >= 1);
         assert!(bounded.active_turn_count() < 8);
         assert!(bounded.total_bytes() <= bounded.max_bytes() || bounded.active_turn_count() == 1);
+    }
+
+    #[test]
+    fn ar5_per_group_undo_redo_and_inspect_isolate_groups_cleanly() {
+        let mut scene = SceneState::new();
+        let mut hist = TesselChangeHistory::new();
+        let g_a_main = GroupPath::new("group-scenes/alpha").unwrap();
+        let g_a = GroupPath::new("group-scenes/alpha/props").unwrap();
+        let g_b_main = GroupPath::new("group-scenes/beta").unwrap();
+        let g_b = GroupPath::new("group-scenes/beta/props").unwrap();
+        for (gp, name) in [
+            (g_a_main, "alpha"),
+            (g_a.clone(), "props"),
+            (g_b_main, "beta"),
+            (g_b.clone(), "props"),
+        ] {
+            Command::CreateStudioGroup {
+                group_path: gp,
+                name: name.into(),
+                type_file: GroupTypeFile::LowPoly,
+                transform: Transform::default(),
+            }
+            .apply(&mut scene)
+            .unwrap();
+        }
+
+        let mat = PaletteIndex::DEFAULT_ACTIVE;
+        hist.execute_scene_turn(
+            &mut scene,
+            g_a.clone(),
+            Command::CreateInStudioChildGroup {
+                child_group_path: g_a.clone(),
+                parent_node: None,
+                command: Box::new(Command::CreatePrimitiveMesh {
+                    name: "AlphaBox".into(),
+                    kind: PrimitiveKind::Cube,
+                    size: 1.0,
+                    material: mat,
+                }),
+            },
+            100,
+        )
+        .unwrap();
+        let id_a = scene.selected_node.unwrap();
+        hist.execute_scene_turn(
+            &mut scene,
+            g_a.clone(),
+            Command::SetNodeTransform {
+                node_id: id_a,
+                transform: Transform {
+                    translation: Vec3::new(4.0, 0.0, 0.0),
+                    ..Transform::default()
+                },
+            },
+            110,
+        )
+        .unwrap();
+        hist.execute_scene_turn(
+            &mut scene,
+            g_b.clone(),
+            Command::CreateInStudioChildGroup {
+                child_group_path: g_b.clone(),
+                parent_node: None,
+                command: Box::new(Command::CreatePrimitiveMesh {
+                    name: "BetaBox".into(),
+                    kind: PrimitiveKind::Cube,
+                    size: 1.0,
+                    material: mat,
+                }),
+            },
+            120,
+        )
+        .unwrap();
+        let id_b = scene.selected_node.unwrap();
+
+        // Inspect both groups before any per-group undo
+        let summaries = hist.inspect_groups(None, 10);
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].group_path, g_a.as_str());
+        assert_eq!(summaries[0].active_turns, 2);
+        assert_eq!(summaries[0].undone_turns, 0);
+        assert_eq!(summaries[1].group_path, g_b.as_str());
+        assert_eq!(summaries[1].active_turns, 1);
+
+        // Undo only group A's transform while leaving group B untouched!
+        hist.undo_group(&mut scene, &g_a).unwrap();
+        assert_eq!(scene.nodes[&id_a].transform.translation, Vec3::ZERO);
+        assert!(scene.nodes.contains_key(&id_b));
+
+        let alpha_only = hist.inspect_groups(Some(&g_a), 10);
+        assert_eq!(alpha_only.len(), 1);
+        assert_eq!(alpha_only[0].active_turns, 1);
+        assert_eq!(alpha_only[0].undone_turns, 1);
+
+        // Redo group A restores its transform without touching group B
+        hist.redo_group(&mut scene, &g_a).unwrap();
+        assert_eq!(
+            scene.nodes[&id_a].transform.translation,
+            Vec3::new(4.0, 0.0, 0.0)
+        );
+        assert!(scene.nodes.contains_key(&id_b));
+
+        // Undo both turns of group A, then global undo cleanly skips empty group A block and undoes group B
+        hist.undo_group(&mut scene, &g_a).unwrap();
+        hist.undo_group(&mut scene, &g_a).unwrap();
+        assert!(!scene.nodes.contains_key(&id_a));
+        assert!(scene.nodes.contains_key(&id_b));
+        hist.undo(&mut scene).unwrap();
+        assert!(!scene.nodes.contains_key(&id_b));
+        assert_eq!(hist.undo(&mut scene), Err(CoreError::EmptyHistory));
     }
 }

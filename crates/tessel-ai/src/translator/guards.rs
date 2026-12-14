@@ -67,6 +67,12 @@ pub(super) fn is_allowed_in_view_renderer(name: &str, args: &Value) -> bool {
         "project_checkpoint" => {
             args.get("action").and_then(Value::as_str) == Some("list")
         }
+        "tessel_change_history" => {
+            matches!(
+                args.get("action").and_then(Value::as_str),
+                None | Some("inspect")
+            )
+        }
         "project_convert_legacy" => {
             !args
                 .get("open_after")

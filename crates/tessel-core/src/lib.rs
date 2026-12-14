@@ -24,12 +24,12 @@ pub use character::{
 pub use command::{
     compute_scene_diff, estimate_command_bytes, estimate_mesh_bytes, estimate_scene_state_bytes,
     estimate_undo_delta_bytes, ChangeId, CheckpointMeta, Command, DeltaJournal, DiffNodeSummary,
-    GlobalChangeNode, HistoryStack, LocalTurnRecord, ModifiedNodeDiff, NodeDiffMeta, PropertyPatch,
-    SceneChangeLog, SceneCheckpoint, SceneDiffReport, SceneDiffSnapshot, TesselChangeBudget,
-    TesselChangeHistory, TesselChangePageResult, TesselChangeTarget, UndoDelta,
-    DEFAULT_EXECUTION_DEADLINE_MS, DEFAULT_MAX_HISTORY_BYTES, DEFAULT_TESSEL_CHANGE_MAX_TARGETS,
-    HARD_MAX_TESSEL_CHANGE_TARGETS, MAX_CHECKPOINTS, MAX_CHECKPOINT_NAME_LEN, MAX_DIFF_SNAPSHOTS,
-    MAX_GPU_REBUILD_REFS_PER_FRAME,
+    GlobalChangeNode, GroupChangeSummary, HistoryStack, LocalTurnRecord, ModifiedNodeDiff,
+    NodeDiffMeta, PropertyPatch, SceneChangeLog, SceneCheckpoint, SceneDiffReport,
+    SceneDiffSnapshot, TesselChangeBudget, TesselChangeHistory, TesselChangePageResult,
+    TesselChangeTarget, TurnSummary, UndoDelta, DEFAULT_EXECUTION_DEADLINE_MS,
+    DEFAULT_MAX_HISTORY_BYTES, DEFAULT_TESSEL_CHANGE_MAX_TARGETS, HARD_MAX_TESSEL_CHANGE_TARGETS,
+    MAX_CHECKPOINTS, MAX_CHECKPOINT_NAME_LEN, MAX_DIFF_SNAPSHOTS, MAX_GPU_REBUILD_REFS_PER_FRAME,
 };
 pub use error::CoreError;
 pub use mesh::{
