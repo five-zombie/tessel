@@ -4,3 +4,6 @@
 - `apply` (function, line 22) calls 107 linked, 834 skipped (external-callee 116, local-receiver 718)
 - `validate_transform_finite` (function, line 1870) calls 1 linked, 4 skipped (local-receiver 3, external-callee 1)
 - `validate_parent_depth` (function, line 1877) calls 1 linked, 5 skipped (external-callee 3, local-receiver 2)
+- `build_standalone_project_init_command` (function, line 1899) calls 0 linked, 5 skipped (local-receiver 3, external-callee 2)
+- `build_studio_project_init_command` (function, line 1916) calls 0 linked, 1 skipped (external-callee 1)
+- `build_studio_group_init_commands` (function, line 1926) calls 2 linked, 4 skipped (local-receiver 3, external-callee 1)

@@ -1890,3 +1890,59 @@ fn validate_parent_depth(
     }
     Ok(hops)
 }
+
+/// Builds the canonical [`Command::Transaction`] to initialize a standalone `.tessel` project (`PT1`).
+///
+/// Validates `type_file` (or resolves [`crate::scene::default_type_file_for_mode`]) against `mode`
+/// and registers the root `group-scene` [`RenderRefEntry`] so `standalone_asset_type_file_lock` is
+/// active immediately.
+pub fn build_standalone_project_init_command(
+    mode: crate::scene::AppMode,
+    type_file: Option<crate::scene::GroupTypeFile>,
+) -> Result<Command, CoreError> {
+    let resolved = type_file.unwrap_or_else(|| crate::scene::default_type_file_for_mode(mode));
+    crate::scene::validate_type_file_for_mode(mode, resolved)?;
+    Ok(Command::Transaction(vec![
+        Command::SetMode(mode),
+        Command::SetStudioWorkspace(false),
+        Command::UpsertRenderRef(crate::scene::RenderRefEntry::new(
+            crate::scene::GroupPath::single_asset_root(),
+            resolved,
+        )),
+    ]))
+}
+
+/// Builds the canonical [`Command::Transaction`] to initialize a modular `.tesselstudio` workspace (`PT1`).
+pub fn build_studio_project_init_command(mode: crate::scene::AppMode) -> Command {
+    Command::Transaction(vec![
+        Command::SetMode(mode),
+        Command::SetStudioWorkspace(true),
+        Command::SetStudioRenderConfig(crate::scene::StudioRenderConfig::studio_default()),
+    ])
+}
+
+/// Builds the [`Command`] sequence to create a `MainGroup` (and optional `ChildGroup`) in
+/// `.tesselstudio` with an explicit `type_file` (`PT1`).
+pub fn build_studio_group_init_commands(
+    main_group_name: &str,
+    child_group_name: Option<&str>,
+    type_file: crate::scene::GroupTypeFile,
+) -> Result<Vec<Command>, CoreError> {
+    let main_gp = crate::scene::GroupPath::studio_group(main_group_name)?;
+    let mut cmds = vec![Command::CreateStudioGroup {
+        group_path: main_gp.clone(),
+        name: main_group_name.to_string(),
+        type_file,
+        transform: Transform::default(),
+    }];
+    if let Some(child_name) = child_group_name {
+        let child_gp = main_gp.join(child_name)?;
+        cmds.push(Command::CreateStudioGroup {
+            group_path: child_gp,
+            name: child_name.to_string(),
+            type_file,
+            transform: Transform::default(),
+        });
+    }
+    Ok(cmds)
+}

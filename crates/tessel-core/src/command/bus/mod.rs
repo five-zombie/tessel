@@ -1831,3 +1831,8 @@ pub(super) fn bump_generation_counters_for_delta(delta: &UndoDelta, scene: &mut 
         }
     }
 }
+
+pub use scene_cmd::{
+    build_standalone_project_init_command, build_studio_group_init_commands,
+    build_studio_project_init_command,
+};

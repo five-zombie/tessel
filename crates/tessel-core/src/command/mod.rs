@@ -5,7 +5,10 @@ pub mod journal;
 pub mod memory;
 pub mod tessel_change;
 
-pub use bus::{Command, PropertyPatch, UndoDelta};
+pub use bus::{
+    build_standalone_project_init_command, build_studio_group_init_commands,
+    build_studio_project_init_command, Command, PropertyPatch, UndoDelta,
+};
 pub use diff::{
     compute_scene_diff, CheckpointMeta, DiffNodeSummary, ModifiedNodeDiff, NodeDiffMeta,
     SceneCheckpoint, SceneDiffReport, SceneDiffSnapshot, MAX_CHECKPOINTS, MAX_CHECKPOINT_NAME_LEN,

@@ -56,6 +56,7 @@ pub use state::{
     ViewportBackgroundMode, ViewportShadingMode, MAX_NODE_HIERARCHY_DEPTH, MAX_NODE_NAME_LEN,
 };
 pub use studio::{
+    default_type_file_for_mode, validate_group_type_file_transition, validate_type_file_for_mode,
     BatchingMode, CollisionProfile, GroupPath, GroupTypeFile, OccluderRole, RenderRefEntry,
     StudioRenderConfig, ViewRendererHelper, ViewRendererState, MAX_GROUP_PATH_DEPTH,
     MAX_GROUP_PATH_LEN, SINGLE_ASSET_GROUP_PATH, STUDIO_GROUPS_PREFIX,

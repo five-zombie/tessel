@@ -1,6 +1,6 @@
 # crates/tessel-core/src/scene/studio.rs
 
-- imports: 2 exact, 0 lazy (6 specifiers unresolved)
+- imports: 4 exact, 0 lazy (7 specifiers unresolved)
 - `GroupTypeFile` (enum, line 29)
 - `GroupTypeFile.as_str` (method, line 52)
 - `GroupTypeFile.label` (method, line 64)
@@ -65,6 +65,11 @@
 - `ViewRendererHelper` (enum, line 683)
 - `ViewRendererState` (struct, line 698)
 - `ViewRendererState.is_read_only` (method, line 706)
-- `mf1c_group_type_file_contracts_reject_high_poly_and_enforce_mediums` (function, line 716)
-- `mf1c_group_path_validation_and_hierarchy_helpers` (function, line 781) calls 2 linked, 8 skipped (local-receiver 8)
-- `mf1c_studio_render_config_and_render_ref_entry_validation` (function, line 847) calls 6 linked, 5 skipped (local-receiver 3, external-callee 2)
+- `default_type_file_for_mode` (function, line 712)
+- `validate_type_file_for_mode` (function, line 725) calls 1 linked, 3 skipped (local-receiver 1, external-callee 2)
+- `validate_group_type_file_transition` (function, line 751) calls 2 linked, 21 skipped (local-receiver 18, external-callee 3)
+- `mf1c_group_type_file_contracts_reject_high_poly_and_enforce_mediums` (function, line 813)
+- `mf1c_group_path_validation_and_hierarchy_helpers` (function, line 878) calls 2 linked, 8 skipped (local-receiver 8)
+- `mf1c_studio_render_config_and_render_ref_entry_validation` (function, line 944) calls 6 linked, 5 skipped (local-receiver 3, external-callee 2)
+- `pt1_validate_type_file_for_mode_enforces_mode_compatibility` (function, line 1013)
+- `pt1_validate_group_type_file_transition_checks_kind_and_polycount` (function, line 1050) calls 8 linked, 17 skipped (local-receiver 16, external-callee 1)

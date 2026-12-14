@@ -408,34 +408,43 @@
 - audit wave version: v5.9-pv1-pv4
 - audit plan ref: .knowledges/roadmap/post-v5-9-pixel-2d-preview-and-voxel-view-renderer-plan.md
 - phase/wave: PV1–PV4 (tessel-app, tessel-render)
-- rules <root>/audit.md : 0
-- raw audit & no knl-view: 0
-- notes: `PV1` (`2D Pixel Preview` in `tessel-app`): implemented and unit-tested (`cargo test -p tessel-app` 163 passed). `PV2` (`Voxel Character Proxy` in `tessel-render` & `tessel-app`) is now implemented and tracked separately in `au-041`, while `PV3–PV4` remain `PENDING` / unaudited.
-- potensi: Selesaikan implementasi `PV3` (`Voxel View Renderer Mode`) dan `PV4` (`Unit Test, GPU Smoke & Quality Gates`), lalu tutup audit formal dua jalur untuk `PV1–PV4`.
+- rules <root>/audit.md : 1
+- raw audit & no knl-view: 1
+- notes: `PV1` (`2D Pixel Preview` in `tessel-app`): implemented, unit-tested, and audited in `.knowledges/roasted/phases-pv1-pv4-audit_v1.md`. Post-audit Track 2 findings (`A2-1` P1 stale-texture cache key `ensure_texture` fixed with `scene.revision` + `active_pixel_node()` + `pv4_pixel_preview_invalidates_texture_on_revision_change`; `A2-2` P3 `paint_backdrop` checkerboard `clip_rect` culling) closed; **748/748** workspace tests PASS (**36/36** `gpu_smoke`).
+- potensi: PV1–PV4 Closed (2026-12-14, `.knowledges/roasted/phases-pv1-pv4-audit_v1.md`).
 -------------
 - audit code: au-041
 - audit wave version: v5.9-pv2
 - audit plan ref: .knowledges/roadmap/post-v5-9-pixel-2d-preview-and-voxel-view-renderer-plan.md
 - phase/wave: PV2 (tessel-render, tessel-app)
-- rules <root>/audit.md : 0
-- raw audit & no knl-view: 0
-- notes: `PV2` (`Voxel Character Proxy` in `tessel-render` & `tessel-app`): implemented `WalkthroughHelperVisual::VoxelCharacter` (`"Voxel Char"` + `is_solid()`), unit-height (`y in [0.0, 1.0]`, facing `-Z`) crisp flat-shaded voxel-block humanoid generator & 7-part articulated walk/jump transforms (`crates/tessel-render/src/voxel_character.rs`), `MeshPass` GPU buffers & `draw_voxel_character` (`structural_clay.wgsl`), `OverlayPass` wall-ring parity, `ViewportRenderer` dispatch, and `view_renderer_bar.rs` solid-proxy highlight parity. All workspace gates pass (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace -- --test-threads=1` 741/741 passed [tessel-core: 260, tessel-app: 163, tessel-ai: 138, tessel-render: 99 incl. 35/35 `gpu_smoke`, tessel-io: 81], `cargo tree -p tessel-core --depth 1` headless invariant, `knl-view sources sync` 81946 files / 5163 symbols / 13321 edges). Formal two-track audit (`rules <root>/audit.md` & raw audit) and `PV4` dedicated `gpu_smoke` render verification for `VoxelCharacter` remain unaudited.
-- potensi: Tambahkan uji `gpu_smoke` khusus untuk `WalkthroughHelperVisual::VoxelCharacter` di `PV4` dan lengkapi auto-selection + look-dev bar `AppMode::Voxel` di `PV3`, lalu tutup audit formal dua jalur untuk `PV1–PV4`.
+- rules <root>/audit.md : 1
+- raw audit & no knl-view: 1
+- notes: `PV2` (`Voxel Character Proxy` in `tessel-render` & `tessel-app`): implemented `WalkthroughHelperVisual::VoxelCharacter` (`"Voxel Char"` + `is_solid()`), unit-height (`y in [0.0, 1.0]`, facing `-Z`) crisp flat-shaded voxel-block humanoid generator & 7-part articulated walk/jump transforms (`crates/tessel-render/src/voxel_character.rs`), `MeshPass` GPU buffers & `draw_voxel_character` (`structural_clay.wgsl`), `OverlayPass` wall-ring parity, `ViewportRenderer` dispatch, and `view_renderer_bar.rs` solid-proxy highlight parity. Audited two-track in `.knowledges/roasted/phases-pv1-pv4-audit_v1.md` (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace -- --test-threads=1` **748/748** passed incl. **36/36** `gpu_smoke`, `cargo tree -p tessel-core --depth 1` headless invariant, `knl-view sources sync`).
+- potensi: PV1–PV4 Closed (2026-12-14, `.knowledges/roasted/phases-pv1-pv4-audit_v1.md`).
 -------------
 - audit code: au-042
 - audit wave version: v5.9-pv3
 - audit plan ref: .knowledges/roadmap/post-v5-9-pixel-2d-preview-and-voxel-view-renderer-plan.md
 - phase/wave: PV3 (tessel-app)
-- rules <root>/audit.md : 0
-- raw audit & no knl-view: 0
-- notes: **Fase PV3 — Voxel View Renderer Mode** (`crates/tessel-app/src/app.rs`, `crates/tessel-app/src/ui/view_renderer_bar.rs`): implemented and passed `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test -p tessel-app` (163 passed), but has **not yet been audited** (pending PV4 tests & full code/UX audit).
-- potensi: Lengkapi unit test & `gpu_smoke` di `PV4`, lalu tutup audit kode & UX penuh dua jalur (`rules <root>/audit.md` dan `raw audit & no knl-view`).
+- rules <root>/audit.md : 1
+- raw audit & no knl-view: 1
+- notes: **Fase PV3 — Voxel View Renderer Mode** (`crates/tessel-app/src/app.rs`, `crates/tessel-app/src/ui/view_renderer_bar.rs`): implemented, verified, and audited two-track in `.knowledges/roasted/phases-pv1-pv4-audit_v1.md` (**748/748** workspace tests PASS, 0 clippy warnings).
+- potensi: PV1–PV4 Closed (2026-12-14, `.knowledges/roasted/phases-pv1-pv4-audit_v1.md`).
 -------------
 - audit code: au-043
 - audit wave version: v5.9-pv4
 - audit plan ref: .knowledges/roadmap/post-v5-9-pixel-2d-preview-and-voxel-view-renderer-plan.md
 - phase/wave: PV4 (tessel-app, tessel-render)
+- rules <root>/audit.md : 1
+- raw audit & no knl-view: 1
+- notes: **Phase PV4 — Dedicated 2D Pixel Preview & Voxel-Native View Renderer Verification, Quality Gates & Calibration** (`crates/tessel-render/src/voxel_character.rs`, `crates/tessel-render/tests/gpu_smoke.rs`, `crates/tessel-app/src/ui/pixel_preview.rs`, `crates/tessel-app/src/ui/view_renderer_bar.rs`, `crates/tessel-app/src/app.rs`). Verified & audited two-track in `.knowledges/roasted/phases-pv1-pv4-audit_v1.md` with post-audit `pixel_preview.rs` P1+P3 fix & regression test `pv4_pixel_preview_invalidates_texture_on_revision_change`. All quality gates passed: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace -- --test-threads=1` (**748/748** passed: `tessel-core`: 260, `tessel-render`: 101 [65 lib + 36 `gpu_smoke`], `tessel-app`: 168, `tessel-ai`: 138, `tessel-io`: 81), `cargo tree -p tessel-core --depth 1` headless invariant (`glam`, `serde`, `thiserror`), and `knl-view sources sync`.
+- potensi: PV1–PV4 Closed (2026-12-14, `.knowledges/roasted/phases-pv1-pv4-audit_v1.md`).
+-------------
+- audit code: au-044
+- audit wave version: v5.9-pt1
+- audit plan ref: .knowledges/roadmap/post-v5-9-poly-tier-and-project-creation-plan.md
+- phase/wave: PT1 (tessel-core)
 - rules <root>/audit.md : 0
 - raw audit & no knl-view: 0
-- notes: **Phase PV4 — Dedicated 2D Pixel Preview & Voxel-Native View Renderer Verification, Quality Gates & Calibration** (`crates/tessel-render/src/voxel_character.rs`, `crates/tessel-render/tests/gpu_smoke.rs`, `crates/tessel-app/src/ui/pixel_preview.rs`, `crates/tessel-app/src/ui/view_renderer_bar.rs`, `crates/tessel-app/src/app.rs`). Implemented `pv4_voxel_character_box_face_counts_proportions_and_world_transform_scale`, `smoke_pv4_voxel_character_view_renderer_proxy`, `pv4_pixel_preview_backdrops_and_zero_dim_safety`, `pv4_voxel_standalone_bar_visual_toggle_and_look_dev_controls`, `StudioState::toggle_preview_or_view_renderer`, `pv4_pixel_standalone_toggles_2d_preview_not_3d_view_renderer`, and `pv4_voxel_standalone_view_renderer_auto_selects_voxel_character`. All quality gates passed successfully: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`747/747` passed: `tessel-core`: 260, `tessel-render`: 101 [65 lib + 36 gpu_smoke], `tessel-app`: 167, `tessel-ai`: 138, `tessel-io`: 81), `cargo tree -p tessel-core --depth 1` headless invariant (`glam`, `serde`, `thiserror`), and `knl-view sources sync`. Unaudited formal rules/raw.
-- potensi: Selesaikan audit formal dua jalur (`rules <root>/audit.md` dan `raw audit`) untuk `PV1–PV4` jika diperlukan.
+- notes: Phase **PT1** (`tessel-core`: `default_type_file_for_mode`, `validate_type_file_for_mode`, `validate_group_type_file_transition`, `build_standalone_project_init_command`, `build_studio_project_init_command`, `build_studio_group_init_commands`) telah diimplementasikan dan lulus unit test (`cargo test -p tessel-core`: **263 passed**), **namun belum diaudit formal** (belum audit / pending audit). Fase **PT2–PT4** masih `PENDING`.
+- potensi: Lanjutkan implementasi `PT2–PT4` (`project_new` `workspace_kind`/`type_file`, `scene_create_studio_group` & `scene_set_group_type_file`, sinkronisasi GUI `tabs.rs`, serta isolasi tier `.tessel`/`.tesselstudio`) dan jalankan audit formal dua jalur untuk `PT1`.

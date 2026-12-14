@@ -3093,3 +3093,64 @@ fn arp4_move_mesh_modifier_single_delta_undo_redo_diff_and_bounds() {
         Err(CoreError::ViewRendererReadOnly)
     ));
 }
+
+#[test]
+fn pt1_project_and_studio_group_init_helpers_produce_valid_scenes() {
+    use crate::command::bus::{
+        build_standalone_project_init_command, build_studio_group_init_commands,
+        build_studio_project_init_command,
+    };
+    use crate::scene::{GroupPath, GroupTypeFile, StudioRenderConfig};
+    use crate::HistoryStack;
+
+    // Standalone init with explicit MidPoly tier.
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let cmd = build_standalone_project_init_command(AppMode::LowPoly, Some(GroupTypeFile::MidPoly))
+        .unwrap();
+    history.execute(&mut scene, cmd).unwrap();
+    assert_eq!(scene.active_mode, AppMode::LowPoly);
+    assert!(!scene.is_studio_workspace());
+    assert_eq!(
+        scene.standalone_asset_type_file_lock(),
+        Some(GroupTypeFile::MidPoly)
+    );
+
+    // Incompatible mode/type_file rejected before command execution.
+    assert!(
+        build_standalone_project_init_command(AppMode::Pixel, Some(GroupTypeFile::LowPoly))
+            .is_err()
+    );
+
+    // Studio workspace + MainGroup -> ChildGroup init.
+    let mut studio_scene = SceneState::new();
+    let mut studio_history = HistoryStack::new();
+    studio_history
+        .execute(
+            &mut studio_scene,
+            build_studio_project_init_command(AppMode::LowPoly),
+        )
+        .unwrap();
+    assert!(studio_scene.is_studio_workspace());
+    assert_eq!(
+        studio_scene.studio_render_config,
+        StudioRenderConfig::studio_default()
+    );
+
+    let group_cmds =
+        build_studio_group_init_commands("zone_a", Some("hero"), GroupTypeFile::LowMidPoly)
+            .unwrap();
+    studio_history
+        .execute(&mut studio_scene, Command::Transaction(group_cmds))
+        .unwrap();
+    let main_gp = GroupPath::studio_group("zone_a").unwrap();
+    let child_gp = main_gp.join("hero").unwrap();
+    assert_eq!(
+        studio_scene.render_refs[&main_gp].type_file,
+        GroupTypeFile::LowMidPoly
+    );
+    assert_eq!(
+        studio_scene.render_refs[&child_gp].type_file,
+        GroupTypeFile::LowMidPoly
+    );
+}

@@ -6,7 +6,7 @@ use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::scene::{NodeId, NodeKind, PostProcessSettings};
+use crate::scene::{AppMode, NodeId, NodeKind, PostProcessSettings, SceneState};
 
 /// Maximum character length allowed for a canonical modular [`GroupPath`].
 pub const MAX_GROUP_PATH_LEN: usize = 256;
@@ -708,6 +708,103 @@ impl ViewRendererState {
     }
 }
 
+/// Returns the default [`GroupTypeFile`] for a given [`AppMode`] when no explicit tier is chosen.
+pub const fn default_type_file_for_mode(mode: AppMode) -> GroupTypeFile {
+    match mode {
+        AppMode::Pixel => GroupTypeFile::Pixel,
+        AppMode::Voxel => GroupTypeFile::Voxel,
+        AppMode::LowPoly | AppMode::Character => GroupTypeFile::LowPoly,
+    }
+}
+
+/// Validates that `type_file` is compatible with `mode` (`PT1`).
+///
+/// - `AppMode::Pixel` requires [`GroupTypeFile::Pixel`].
+/// - `AppMode::Voxel` requires [`GroupTypeFile::Voxel`].
+/// - `AppMode::LowPoly` and `AppMode::Character` require any polygonal tier (`GroupTypeFile::is_poly`).
+pub fn validate_type_file_for_mode(
+    mode: AppMode,
+    type_file: GroupTypeFile,
+) -> Result<(), CoreError> {
+    let valid = match mode {
+        AppMode::Pixel => type_file == GroupTypeFile::Pixel,
+        AppMode::Voxel => type_file == GroupTypeFile::Voxel,
+        AppMode::LowPoly | AppMode::Character => type_file.is_poly(),
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(CoreError::InvalidGroupTypeFile(format!(
+            "type_file '{}' is incompatible with mode '{}'",
+            type_file.as_str(),
+            mode.label()
+        )))
+    }
+}
+
+/// Validates transitioning `group_path` in `scene` to `target` [`GroupTypeFile`] (`PT1`).
+///
+/// Ensures:
+/// 1. `group_path` exists in `scene.render_refs`.
+/// 2. Every member node in the group is permitted by `target.allows_node_kind(node.kind)`.
+/// 3. No `LowPolyMesh` member exceeds `target.max_triangles_per_mesh()`.
+pub fn validate_group_type_file_transition(
+    scene: &SceneState,
+    group_path: &GroupPath,
+    target: GroupTypeFile,
+) -> Result<(), CoreError> {
+    let entry = scene
+        .render_refs
+        .get(group_path)
+        .ok_or_else(|| CoreError::RenderRefNotFound(group_path.to_string()))?;
+
+    let mut node_ids: BTreeSet<NodeId> = BTreeSet::new();
+    if group_path.is_single_asset_root() {
+        node_ids.extend(scene.nodes.keys().copied());
+    } else {
+        if let Some(root_id) = entry.root_node_id {
+            node_ids.insert(root_id);
+        }
+        node_ids.extend(entry.member_node_ids.iter().copied());
+    }
+
+    let max_tris = target.max_triangles_per_mesh();
+    for nid in node_ids {
+        let Some(node) = scene.nodes.get(&nid) else {
+            continue;
+        };
+        if !target.allows_node_kind(node.kind) {
+            return Err(CoreError::GroupTypeMismatch {
+                group_path: group_path.to_string(),
+                expected: target.to_string(),
+                kind: node.kind,
+            });
+        }
+        if node.kind == NodeKind::LowPolyMesh {
+            if let Some(mesh) = scene.lowpoly_meshes.get(&nid) {
+                let tri_count = mesh.triangle_count();
+                if tri_count > max_tris {
+                    return Err(CoreError::PolycountGuardExceeded {
+                        operation: format!("set_group_type_file({})", target.as_str()),
+                        estimated: tri_count as u64,
+                        limit: max_tris as u64,
+                        reason: format!(
+                            "mesh node {} in group '{}' has {} triangles, exceeding '{}' limit of {} triangles",
+                            nid.0,
+                            group_path.as_str(),
+                            tri_count,
+                            target.as_str(),
+                            max_tris
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -910,5 +1007,134 @@ mod tests {
         };
         let preserved = studio.effective_fog_for_post_process(&custom_pp);
         assert_eq!(preserved.fog_start, 12.0);
+    }
+
+    #[test]
+    fn pt1_validate_type_file_for_mode_enforces_mode_compatibility() {
+        assert_eq!(
+            default_type_file_for_mode(AppMode::Pixel),
+            GroupTypeFile::Pixel
+        );
+        assert_eq!(
+            default_type_file_for_mode(AppMode::Voxel),
+            GroupTypeFile::Voxel
+        );
+        assert_eq!(
+            default_type_file_for_mode(AppMode::LowPoly),
+            GroupTypeFile::LowPoly
+        );
+        assert_eq!(
+            default_type_file_for_mode(AppMode::Character),
+            GroupTypeFile::LowPoly
+        );
+
+        assert!(validate_type_file_for_mode(AppMode::Pixel, GroupTypeFile::Pixel).is_ok());
+        assert!(validate_type_file_for_mode(AppMode::Pixel, GroupTypeFile::LowPoly).is_err());
+        assert!(validate_type_file_for_mode(AppMode::Voxel, GroupTypeFile::Voxel).is_ok());
+        assert!(validate_type_file_for_mode(AppMode::Voxel, GroupTypeFile::Pixel).is_err());
+
+        for tier in [
+            GroupTypeFile::LowPoly,
+            GroupTypeFile::LowMidPoly,
+            GroupTypeFile::MidPoly,
+            GroupTypeFile::MidHighPoly,
+        ] {
+            assert!(validate_type_file_for_mode(AppMode::LowPoly, tier).is_ok());
+            assert!(validate_type_file_for_mode(AppMode::Character, tier).is_ok());
+        }
+        assert!(validate_type_file_for_mode(AppMode::LowPoly, GroupTypeFile::Pixel).is_err());
+        assert!(validate_type_file_for_mode(AppMode::Character, GroupTypeFile::Voxel).is_err());
+    }
+
+    #[test]
+    fn pt1_validate_group_type_file_transition_checks_kind_and_polycount() {
+        use std::sync::Arc;
+
+        use crate::mesh::{Face, LowPolyMesh};
+        use crate::palette::PaletteIndex;
+        use crate::scene::{SceneNode, Transform};
+
+        let mut scene = SceneState::new();
+        let child_gp = GroupPath::studio_group("showroom")
+            .unwrap()
+            .join("hero_car")
+            .unwrap();
+
+        // Missing render ref returns RenderRefNotFound.
+        assert_eq!(
+            validate_group_type_file_transition(&scene, &child_gp, GroupTypeFile::MidPoly),
+            Err(CoreError::RenderRefNotFound(child_gp.to_string()))
+        );
+
+        // Build a mesh with 10,001 triangles (exceeds LowPoly 10k, fits LowMidPoly 30k).
+        let mut mesh = LowPolyMesh::new();
+        mesh.vertices = vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ];
+        let mat = PaletteIndex::DEFAULT_ACTIVE;
+        mesh.faces = (0..10_001).map(|_| Face::new(vec![0, 1, 2], mat)).collect();
+        let mesh_id = scene.allocate_node_id();
+        scene.nodes.insert(
+            mesh_id,
+            SceneNode {
+                id: mesh_id,
+                name: "CarBody".into(),
+                kind: NodeKind::LowPolyMesh,
+                visible: true,
+                parent: None,
+                transform: Transform::default(),
+            },
+        );
+        scene.lowpoly_meshes.insert(mesh_id, Arc::new(mesh));
+
+        let mut entry = RenderRefEntry::new(child_gp.clone(), GroupTypeFile::MidPoly);
+        entry.member_node_ids.insert(mesh_id);
+        scene.render_refs.insert(child_gp.clone(), entry);
+
+        // Incompatible NodeKind is rejected.
+        assert!(matches!(
+            validate_group_type_file_transition(&scene, &child_gp, GroupTypeFile::Pixel),
+            Err(CoreError::GroupTypeMismatch {
+                kind: NodeKind::LowPolyMesh,
+                ..
+            })
+        ));
+
+        // Downgrade below existing triangle count (10,001 > 10,000) is rejected.
+        assert!(matches!(
+            validate_group_type_file_transition(&scene, &child_gp, GroupTypeFile::LowPoly),
+            Err(CoreError::PolycountGuardExceeded {
+                estimated: 10_001,
+                limit: 10_000,
+                ..
+            })
+        ));
+
+        // Downgrade to LowMidPoly (30,000) or upgrade to MidHighPoly (250,000) is allowed.
+        assert!(
+            validate_group_type_file_transition(&scene, &child_gp, GroupTypeFile::LowMidPoly)
+                .is_ok()
+        );
+        assert!(
+            validate_group_type_file_transition(&scene, &child_gp, GroupTypeFile::MidHighPoly)
+                .is_ok()
+        );
+
+        // Standalone group-scene validates scene.nodes even when member_node_ids is empty.
+        let root_gp = GroupPath::single_asset_root();
+        scene.render_refs.insert(
+            root_gp.clone(),
+            RenderRefEntry::new(root_gp.clone(), GroupTypeFile::MidPoly),
+        );
+        assert!(matches!(
+            validate_group_type_file_transition(&scene, &root_gp, GroupTypeFile::LowPoly),
+            Err(CoreError::PolycountGuardExceeded {
+                estimated: 10_001,
+                limit: 10_000,
+                ..
+            })
+        ));
     }
 }

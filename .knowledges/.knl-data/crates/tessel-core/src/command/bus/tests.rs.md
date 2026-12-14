@@ -1,6 +1,6 @@
 # crates/tessel-core/src/command/bus/tests.rs
 
-- imports: 4 exact, 0 lazy (10 specifiers unresolved)
+- imports: 5 exact, 0 lazy (11 specifiers unresolved)
 - `rename_and_duplicate_enforce_node_name_bounds` (function, line 5) calls 2 linked, 11 skipped (local-receiver 11)
 - `phase_i_audit_rejects_inverted_rotation_limits_and_invalid_constraints` (function, line 91) calls 2 linked, 4 skipped (local-receiver 4)
 - `phase_i_audit_delete_node_cleans_and_restores_metadata` (function, line 137) calls 2 linked, 18 skipped (local-receiver 17, external-callee 1)
@@ -27,3 +27,4 @@
 - `so1_import_module_group_enforces_strict_main_child_object_hierarchy_and_undo_redo` (function, line 2591) calls 13 linked, 54 skipped (local-receiver 48, external-callee 6)
 - `ar3_3_decal_texture_command_resolve_and_undo_roundtrip` (function, line 2826) calls 3 linked, 18 skipped (local-receiver 14, external-callee 4)
 - `arp4_move_mesh_modifier_single_delta_undo_redo_diff_and_bounds` (function, line 2897) calls 4 linked, 29 skipped (local-receiver 28, external-callee 1)
+- `pt1_project_and_studio_group_init_helpers_produce_valid_scenes` (function, line 3098) calls 8 linked, 14 skipped (local-receiver 12, external-callee 2)
