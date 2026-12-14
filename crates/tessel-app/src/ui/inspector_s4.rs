@@ -1612,6 +1612,7 @@ pub fn show_mesh_deformers_and_pipeline_section(
         );
     } else {
         let mod_count = modifiers_snapshot.len();
+        let mut pending_mod_cmd: Option<Command> = None;
         for (idx, m) in modifiers_snapshot.iter().enumerate() {
             let desc = match *m {
                 tessel_core::MeshModifier::Mirror { axis, enabled } => {
@@ -1645,70 +1646,36 @@ pub fn show_mesh_deformers_and_pipeline_section(
                             .small_button("×")
                             .on_hover_text("Remove modifier")
                             .clicked()
+                            && pending_mod_cmd.is_none()
                         {
-                            super::exec_history(
-                                ui.ctx(),
-                                history,
-                                scene,
-                                Command::RemoveMeshModifier {
-                                    node_id,
-                                    index: idx,
-                                },
-                            );
+                            pending_mod_cmd = Some(Command::RemoveMeshModifier {
+                                node_id,
+                                index: idx,
+                            });
                         }
                         if ui
                             .add_enabled(idx + 1 < mod_count, egui::Button::new("↓").small())
                             .on_hover_text("Move modifier down")
                             .clicked()
+                            && pending_mod_cmd.is_none()
                         {
-                            let mut reordered = modifiers_snapshot.clone();
-                            reordered.swap(idx, idx + 1);
-                            let mut cmds = Vec::with_capacity(mod_count * 2);
-                            for rm_idx in (0..mod_count).rev() {
-                                cmds.push(Command::RemoveMeshModifier {
-                                    node_id,
-                                    index: rm_idx,
-                                });
-                            }
-                            for item in reordered {
-                                cmds.push(Command::AddMeshModifier {
-                                    node_id,
-                                    modifier: item,
-                                });
-                            }
-                            super::exec_history(
-                                ui.ctx(),
-                                history,
-                                scene,
-                                Command::Transaction(cmds),
-                            );
+                            pending_mod_cmd = Some(Command::MoveMeshModifier {
+                                node_id,
+                                from_index: idx,
+                                to_index: idx + 1,
+                            });
                         }
                         if ui
                             .add_enabled(idx > 0, egui::Button::new("↑").small())
                             .on_hover_text("Move modifier up")
                             .clicked()
+                            && pending_mod_cmd.is_none()
                         {
-                            let mut reordered = modifiers_snapshot.clone();
-                            reordered.swap(idx - 1, idx);
-                            let mut cmds = Vec::with_capacity(mod_count * 2);
-                            for rm_idx in (0..mod_count).rev() {
-                                cmds.push(Command::RemoveMeshModifier {
-                                    node_id,
-                                    index: rm_idx,
-                                });
-                            }
-                            for item in reordered {
-                                cmds.push(Command::AddMeshModifier {
-                                    node_id,
-                                    modifier: item,
-                                });
-                            }
-                            super::exec_history(
-                                ui.ctx(),
-                                history,
-                                scene,
-                                Command::Transaction(cmds),
-                            );
+                            pending_mod_cmd = Some(Command::MoveMeshModifier {
+                                node_id,
+                                from_index: idx,
+                                to_index: idx - 1,
+                            });
                         }
                     });
                 });
@@ -1718,13 +1685,12 @@ pub fn show_mesh_deformers_and_pipeline_section(
             .small_button("Apply All Modifiers")
             .on_hover_text("Evaluate and bake all enabled modifiers into base geometry")
             .clicked()
+            && pending_mod_cmd.is_none()
         {
-            super::exec_history(
-                ui.ctx(),
-                history,
-                scene,
-                Command::ApplyMeshModifiers { node_id },
-            );
+            pending_mod_cmd = Some(Command::ApplyMeshModifiers { node_id });
+        }
+        if let Some(cmd) = pending_mod_cmd {
+            super::exec_history(ui.ctx(), history, scene, cmd);
         }
     }
 

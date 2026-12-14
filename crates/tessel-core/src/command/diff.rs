@@ -206,6 +206,30 @@ fn compute_mesh_material_sig(mesh: &crate::mesh::LowPolyMesh) -> u64 {
     mix(&mut h, mesh.paint_layers.len() as u64);
     mix(&mut h, mesh.morphs.len() as u64);
     mix(&mut h, mesh.modifiers.len() as u64);
+    for m in &mesh.modifiers {
+        match *m {
+            crate::mesh::MeshModifier::Mirror { axis, enabled } => {
+                mix(&mut h, 1);
+                mix(&mut h, u64::from(axis));
+                mix(&mut h, u64::from(enabled));
+            }
+            crate::mesh::MeshModifier::Bevel { width, enabled } => {
+                mix(&mut h, 2);
+                mix(&mut h, u64::from(width.to_bits()));
+                mix(&mut h, u64::from(enabled));
+            }
+            crate::mesh::MeshModifier::Solidify { thickness, enabled } => {
+                mix(&mut h, 3);
+                mix(&mut h, u64::from(thickness.to_bits()));
+                mix(&mut h, u64::from(enabled));
+            }
+            crate::mesh::MeshModifier::Decimate { ratio, enabled } => {
+                mix(&mut h, 4);
+                mix(&mut h, u64::from(ratio.to_bits()));
+                mix(&mut h, u64::from(enabled));
+            }
+        }
+    }
     if let Some(first_v) = mesh.vertices.first() {
         mix(&mut h, u64::from(first_v.x.to_bits()));
         mix(&mut h, u64::from(first_v.y.to_bits()));

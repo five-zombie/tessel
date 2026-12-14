@@ -9307,7 +9307,7 @@ mod tests {
             .execute(&mut scene, Command::SelectNode(Some(node_a)))
             .unwrap();
 
-        // Add two modifiers and verify atomic Transaction reorder + undo.
+        // Add two modifiers and verify native Command::MoveMeshModifier reorder + single-delta undo/redo.
         history
             .execute(
                 &mut scene,
@@ -9377,30 +9377,66 @@ mod tests {
         assert!(find_label_center(&out_tb.shapes, "Bridge / Stitch").is_some());
         assert!(find_label_center(&out_tb.shapes, "Modifier Stack").is_some());
 
-        // Click the first modifier's move-down button ("↓") and verify atomic reorder.
-        if let Some(down_pos) = find_label_center(&out_tb.shapes, "↓") {
-            click_at(&ctx, down_pos, |c| {
-                egui::SidePanel::right("ux4_test_deformers")
-                    .default_width(320.0)
-                    .show(c, |ui| {
-                        super::super::inspector_s4::show_mesh_deformers_and_pipeline_section(
-                            ui,
-                            &mut scene,
-                            &mut history,
-                            node_a,
-                        );
-                    });
-            });
-            assert!(matches!(
-                scene.lowpoly_meshes[&node_a].modifiers.first(),
-                Some(tessel_core::MeshModifier::Solidify { .. })
-            ));
-            history.undo(&mut scene).unwrap();
-            assert!(matches!(
-                scene.lowpoly_meshes[&node_a].modifiers.first(),
-                Some(tessel_core::MeshModifier::Bevel { .. })
-            ));
-        }
+        // Click the first modifier's move-down button ("↓") and verify native single-delta reorder + undo/redo.
+        let down_pos =
+            find_label_center(&out_tb.shapes, "↓").expect("move-down modifier button must exist");
+        click_at(&ctx, down_pos, |c| {
+            egui::SidePanel::right("ux4_test_deformers")
+                .default_width(320.0)
+                .show(c, |ui| {
+                    super::super::inspector_s4::show_mesh_deformers_and_pipeline_section(
+                        ui,
+                        &mut scene,
+                        &mut history,
+                        node_a,
+                    );
+                });
+        });
+        assert!(matches!(
+            scene.lowpoly_meshes[&node_a].modifiers.first(),
+            Some(tessel_core::MeshModifier::Solidify { .. })
+        ));
+        history.undo(&mut scene).unwrap();
+        assert!(matches!(
+            scene.lowpoly_meshes[&node_a].modifiers.first(),
+            Some(tessel_core::MeshModifier::Bevel { .. })
+        ));
+        history.redo(&mut scene).unwrap();
+        assert!(matches!(
+            scene.lowpoly_meshes[&node_a].modifiers.first(),
+            Some(tessel_core::MeshModifier::Solidify { .. })
+        ));
+        // Click the second modifier's move-up button ("↑") to restore Bevel to index 0.
+        let up_pos = out_tb
+            .shapes
+            .iter()
+            .rev()
+            .find_map(|cs| find_text_center_in_shape(&cs.shape, "↑"))
+            .expect("second modifier move-up button must exist");
+        click_at(&ctx, up_pos, |c| {
+            egui::SidePanel::right("ux4_test_deformers")
+                .default_width(320.0)
+                .show(c, |ui| {
+                    super::super::inspector_s4::show_mesh_deformers_and_pipeline_section(
+                        ui,
+                        &mut scene,
+                        &mut history,
+                        node_a,
+                    );
+                });
+        });
+        assert!(matches!(
+            scene.lowpoly_meshes[&node_a].modifiers.first(),
+            Some(tessel_core::MeshModifier::Bevel { .. })
+        ));
+        let cmd_wire = Command::MoveMeshModifier {
+            node_id: node_a,
+            from_index: 0,
+            to_index: 1,
+        };
+        let encoded = serde_json::to_string(&cmd_wire).unwrap();
+        let decoded: Command = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, cmd_wire);
 
         // Verify Polycount Guard warning toast + Billboard & Auto-Unwrap dialogs render cleanly.
         let pg =

@@ -715,6 +715,25 @@ impl UndoDelta {
                     LowPolyMesh::cow_mut(mesh_arc).proxy_normals = previous.clone();
                 }
             }
+            Self::MoveMeshModifier {
+                node_id,
+                from_index,
+                to_index,
+            } => {
+                let mesh_arc = scene
+                    .lowpoly_meshes
+                    .get_mut(node_id)
+                    .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+                let len = mesh_arc.modifiers.len();
+                if *from_index >= len || *to_index >= len {
+                    return Err(CoreError::OutOfBounds);
+                }
+                if *from_index != *to_index {
+                    let mesh_mut = LowPolyMesh::cow_mut(mesh_arc);
+                    let modifier = mesh_mut.modifiers.remove(*from_index);
+                    mesh_mut.modifiers.insert(*to_index, modifier);
+                }
+            }
             Self::RestoreAnimationClip {
                 clip_index,
                 previous,

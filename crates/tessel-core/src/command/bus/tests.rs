@@ -2892,3 +2892,204 @@ fn ar3_3_decal_texture_command_resolve_and_undo_roundtrip() {
         )
         .is_err());
 }
+
+#[test]
+fn arp4_move_mesh_modifier_single_delta_undo_redo_diff_and_bounds() {
+    let mut scene = SceneState::new();
+    let mut history = crate::HistoryStack::new();
+    history
+        .execute(
+            &mut scene,
+            Command::CreatePrimitiveMesh {
+                name: "ModCube".into(),
+                kind: PrimitiveKind::Cube,
+                size: 1.0,
+                material: PaletteIndex::DEFAULT_ACTIVE,
+            },
+        )
+        .unwrap();
+    let node_id = scene.selected_node.unwrap();
+
+    // Empty stack rejects any move.
+    assert!(matches!(
+        Command::MoveMeshModifier {
+            node_id,
+            from_index: 0,
+            to_index: 0,
+        }
+        .apply(&mut scene),
+        Err(CoreError::OutOfBounds)
+    ));
+    // Missing node rejects with LowPolyMeshNotFound.
+    assert!(matches!(
+        Command::MoveMeshModifier {
+            node_id: NodeId(999_999),
+            from_index: 0,
+            to_index: 0,
+        }
+        .apply(&mut scene),
+        Err(CoreError::LowPolyMeshNotFound(NodeId(999_999)))
+    ));
+
+    let m_mirror = crate::mesh::MeshModifier::Mirror {
+        axis: 0,
+        enabled: true,
+    };
+    let m_bevel = crate::mesh::MeshModifier::Bevel {
+        width: 0.1,
+        enabled: true,
+    };
+    let m_solidify = crate::mesh::MeshModifier::Solidify {
+        thickness: 0.05,
+        enabled: true,
+    };
+    for modifier in [m_mirror.clone(), m_bevel.clone(), m_solidify.clone()] {
+        history
+            .execute(&mut scene, Command::AddMeshModifier { node_id, modifier })
+            .unwrap();
+    }
+
+    // Direct apply returns a single native UndoDelta::MoveMeshModifier (no Transaction).
+    let ver_before = scene.lowpoly_meshes[&node_id].version();
+    let geom_before = scene.geometry_gen();
+    let delta = Command::MoveMeshModifier {
+        node_id,
+        from_index: 0,
+        to_index: 2,
+    }
+    .apply(&mut scene)
+    .unwrap();
+    assert_eq!(
+        delta,
+        UndoDelta::MoveMeshModifier {
+            node_id,
+            from_index: 2,
+            to_index: 0,
+        }
+    );
+    assert_eq!(
+        crate::command::estimate_undo_delta_bytes(&delta),
+        std::mem::size_of::<UndoDelta>()
+    );
+    assert_eq!(
+        scene.lowpoly_meshes[&node_id].modifiers,
+        vec![m_bevel.clone(), m_solidify.clone(), m_mirror.clone()]
+    );
+    assert_eq!(scene.lowpoly_meshes[&node_id].version(), ver_before + 1);
+    assert_eq!(scene.geometry_gen(), geom_before + 1);
+
+    // Revert restores exact original order and advances mesh version & geometry_gen by 1.
+    let ver_after_apply = scene.lowpoly_meshes[&node_id].version();
+    let geom_after_apply = scene.geometry_gen();
+    delta.revert(&mut scene).unwrap();
+    assert_eq!(
+        scene.lowpoly_meshes[&node_id].modifiers,
+        vec![m_mirror.clone(), m_bevel.clone(), m_solidify.clone()]
+    );
+    assert_eq!(
+        scene.lowpoly_meshes[&node_id].version(),
+        ver_after_apply + 1
+    );
+    assert_eq!(scene.geometry_gen(), geom_after_apply + 1);
+
+    // HistoryStack execute + scene_diff + undo + redo roundtrip (backward move 2 -> 0).
+    let snap_before = crate::command::SceneDiffSnapshot::capture(&scene);
+    history
+        .execute(
+            &mut scene,
+            Command::MoveMeshModifier {
+                node_id,
+                from_index: 2,
+                to_index: 0,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        scene.lowpoly_meshes[&node_id].modifiers,
+        vec![m_solidify.clone(), m_mirror.clone(), m_bevel.clone()]
+    );
+    let snap_after = crate::command::SceneDiffSnapshot::capture(&scene);
+    let diff = crate::command::compute_scene_diff(&snap_before, &snap_after);
+    assert!(
+        diff.modified
+            .iter()
+            .any(|m| m.id == node_id && m.changes.iter().any(|c| c == "material_or_mesh")),
+        "scene_diff must detect modifier reorder"
+    );
+
+    history.undo(&mut scene).unwrap();
+    assert_eq!(
+        scene.lowpoly_meshes[&node_id].modifiers,
+        vec![m_mirror.clone(), m_bevel.clone(), m_solidify.clone()]
+    );
+    history.redo(&mut scene).unwrap();
+    assert_eq!(
+        scene.lowpoly_meshes[&node_id].modifiers,
+        vec![m_solidify.clone(), m_mirror.clone(), m_bevel.clone()]
+    );
+
+    // No-op in-bounds move (from == to) succeeds, avoids Arc clone, and keeps version/gen steady.
+    let shared_before = std::sync::Arc::clone(&scene.lowpoly_meshes[&node_id]);
+    let ver_noop = shared_before.version();
+    let geom_noop = scene.geometry_gen();
+    history
+        .execute(
+            &mut scene,
+            Command::MoveMeshModifier {
+                node_id,
+                from_index: 1,
+                to_index: 1,
+            },
+        )
+        .unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &shared_before,
+        &scene.lowpoly_meshes[&node_id]
+    ));
+    assert_eq!(scene.lowpoly_meshes[&node_id].version(), ver_noop);
+    assert_eq!(scene.geometry_gen(), geom_noop);
+    assert_eq!(
+        scene.lowpoly_meshes[&node_id].modifiers,
+        vec![m_solidify.clone(), m_mirror.clone(), m_bevel.clone()]
+    );
+
+    // Out-of-bounds indices rejected cleanly.
+    assert!(matches!(
+        history.execute(
+            &mut scene,
+            Command::MoveMeshModifier {
+                node_id,
+                from_index: 0,
+                to_index: 3,
+            },
+        ),
+        Err(CoreError::OutOfBounds)
+    ));
+    assert!(matches!(
+        history.execute(
+            &mut scene,
+            Command::MoveMeshModifier {
+                node_id,
+                from_index: 3,
+                to_index: 0,
+            },
+        ),
+        Err(CoreError::OutOfBounds)
+    ));
+
+    // View Renderer read-only lock rejects MoveMeshModifier apply & revert.
+    scene.view_renderer.active = true;
+    assert!(matches!(
+        Command::MoveMeshModifier {
+            node_id,
+            from_index: 0,
+            to_index: 1,
+        }
+        .apply(&mut scene),
+        Err(CoreError::ViewRendererReadOnly)
+    ));
+    assert!(matches!(
+        delta.revert(&mut scene),
+        Err(CoreError::ViewRendererReadOnly)
+    ));
+}

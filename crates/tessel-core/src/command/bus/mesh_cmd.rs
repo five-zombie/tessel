@@ -1961,6 +1961,30 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 previous_mesh: previous,
             }
         }
+        Command::MoveMeshModifier {
+            node_id,
+            from_index,
+            to_index,
+        } => {
+            let mesh_arc = scene
+                .lowpoly_meshes
+                .get_mut(node_id)
+                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+            let len = mesh_arc.modifiers.len();
+            if *from_index >= len || *to_index >= len {
+                return Err(CoreError::OutOfBounds);
+            }
+            if *from_index != *to_index {
+                let mesh_mut = LowPolyMesh::cow_mut(mesh_arc);
+                let modifier = mesh_mut.modifiers.remove(*from_index);
+                mesh_mut.modifiers.insert(*to_index, modifier);
+            }
+            UndoDelta::MoveMeshModifier {
+                node_id: *node_id,
+                from_index: *to_index,
+                to_index: *from_index,
+            }
+        }
         Command::ApplyMeshModifiers { node_id } => {
             let current = scene
                 .lowpoly_meshes

@@ -793,6 +793,11 @@ pub enum Command {
         node_id: NodeId,
         index: usize,
     },
+    MoveMeshModifier {
+        node_id: NodeId,
+        from_index: usize,
+        to_index: usize,
+    },
     ApplyMeshModifiers {
         node_id: NodeId,
     },
@@ -1242,6 +1247,11 @@ pub enum UndoDelta {
         node_id: NodeId,
         previous: std::collections::BTreeMap<usize, glam::Vec3>,
     },
+    MoveMeshModifier {
+        node_id: NodeId,
+        from_index: usize,
+        to_index: usize,
+    },
     RestoreNodeExtras {
         node_id: NodeId,
         previous: Option<std::collections::BTreeMap<String, String>>,
@@ -1554,6 +1564,7 @@ impl Command {
             | Self::CleanupMesh { .. }
             | Self::AddMeshModifier { .. }
             | Self::RemoveMeshModifier { .. }
+            | Self::MoveMeshModifier { .. }
             | Self::ApplyMeshModifiers { .. }
             | Self::ArrayLinearMesh { .. }
             | Self::ArrayRadialMesh { .. }
@@ -1662,6 +1673,15 @@ pub(super) fn bump_mesh_versions_for_delta(delta: &UndoDelta, scene: &mut SceneS
             }
             if scene.selected_node == Some(*node_id) {
                 scene.prune_mesh_selection();
+            }
+        }
+        UndoDelta::MoveMeshModifier {
+            node_id,
+            from_index,
+            to_index,
+        } if from_index != to_index => {
+            if let Some(mesh) = scene.lowpoly_meshes.get_mut(node_id) {
+                LowPolyMesh::cow_mut(mesh).mark_dirty();
             }
         }
         UndoDelta::RemoveNode { id, .. } => {
@@ -1790,6 +1810,15 @@ pub(super) fn bump_generation_counters_for_delta(delta: &UndoDelta, scene: &mut 
         | UndoDelta::RestorePaletteRemap { .. }
         | UndoDelta::RestorePrunedPalette(..) => {
             scene.bump_geometry_gen();
+        }
+        UndoDelta::MoveMeshModifier {
+            from_index,
+            to_index,
+            ..
+        } => {
+            if from_index != to_index {
+                scene.bump_geometry_gen();
+            }
         }
         UndoDelta::RestoreCameraBookmarks(_) | UndoDelta::RestoreReferencePlanes(_) => {}
         UndoDelta::RestoreSceneState(_) => {
