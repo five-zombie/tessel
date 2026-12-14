@@ -9267,3 +9267,229 @@ fn pt2_pt3_tesselstudio_project_new_and_multi_tier_group_isolation() {
     .is_ok());
     assert!(tessel_core::validate_studio_hierarchy(&scene).is_ok());
 }
+
+#[test]
+fn mg5_grouped_tools_enforce_view_renderer_type_file_node_name_and_undo_parity() {
+    let dir = std::env::temp_dir().join("tessel_mg5_grouped_parity");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // 0. Initialize a TesselStudio workspace via grouped `project` (`new`).
+    execute_tool_call(
+        "project",
+        &json!({ "action": "new", "workspace_kind": "tesselstudio", "name": "mg5_studio" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("grouped project new tesselstudio");
+
+    // 1. Studio group via `scene_node` (`create_studio_group`) with `type_file: "low-poly"`.
+    let g_low = execute_tool_call(
+        "scene_node",
+        &json!({
+            "action": "create_studio_group",
+            "main_group_name": "arch",
+            "child_group_name": "walls",
+            "type_file": "low-poly"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("grouped create_studio_group");
+    assert_eq!(g_low["type_file"], "low-poly");
+
+    // 2. Populate via `tessel_change` using grouped tool names inside `targets`.
+    let batch = execute_tool_call(
+        "tessel_change",
+        &json!({
+            "targets": [
+                {
+                    "group_path": "group-scenes/arch/walls",
+                    "name": "mesh_create",
+                    "arguments": { "action": "primitive", "name": "GroupedWall", "kind": "cube", "size": 1.0 }
+                }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("grouped tessel_change");
+    let wall_id = batch["results"][0]["node_id"].as_u64().unwrap();
+
+    // 3. `type_file` poly-tier guard blocks sculpt on `low-poly` even when resolved via `node_name`.
+    let sculpt_err = execute_tool_call(
+        "mesh_edit",
+        &json!({
+            "action": "sculpt_stroke",
+            "node_name": "GroupedWall",
+            "brush": "inflate",
+            "center": [0.0, 0.5, 0.0],
+            "radius": 0.5,
+            "strength": 0.2
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(sculpt_err.structured_code(), "GROUP_TYPE_MISMATCH");
+
+    // Upgrade via `scene_node` (`set_group_type_file`), then sculpt succeeds via `node_name`.
+    execute_tool_call(
+        "scene_node",
+        &json!({
+            "action": "set_group_type_file",
+            "group_path": "group-scenes/arch/walls",
+            "type_file": "low-mid-poly"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("upgrade type_file");
+
+    assert!(execute_tool_call(
+        "mesh_edit",
+        &json!({
+            "action": "sculpt_stroke",
+            "node_name": "GroupedWall",
+            "brush": "inflate",
+            "center": [0.0, 0.5, 0.0],
+            "radius": 0.5,
+            "strength": 0.2
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_ok());
+
+    // 4. `View Renderer` read-only guard parity across grouped tools.
+    execute_tool_call(
+        "viewport",
+        &json!({ "action": "set_view_renderer", "active": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("enable view renderer via grouped viewport");
+
+    assert!(execute_tool_call(
+        "camera",
+        &json!({ "action": "list_bookmarks" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_ok());
+    assert!(execute_tool_call(
+        "scene_node",
+        &json!({ "action": "inspect" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_ok());
+    assert!(execute_tool_call(
+        "mesh_material",
+        &json!({ "action": "analyze_curvature_uv", "node_id": wall_id }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_ok());
+    assert!(execute_tool_call(
+        "scene_spatial",
+        &json!({ "action": "check_overlaps" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_ok());
+
+    let blocked_rig = execute_tool_call(
+        "character_rig",
+        &json!({ "action": "apply_biped_rig", "node_id": wall_id }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        blocked_rig,
+        AiError::Core(tessel_core::CoreError::ViewRendererReadOnly)
+    ));
+
+    let blocked_create = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "primitive", "name": "BlockedBox", "kind": "cube" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        blocked_create,
+        AiError::Core(tessel_core::CoreError::ViewRendererReadOnly)
+    ));
+
+    let blocked_delete = execute_tool_call(
+        "scene_node",
+        &json!({ "action": "delete_node", "node_id": wall_id }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        blocked_delete,
+        AiError::Core(tessel_core::CoreError::ViewRendererReadOnly)
+    ));
+
+    // 5. Disable View Renderer and verify `project` `undo`/`redo` parity.
+    execute_tool_call(
+        "viewport",
+        &json!({ "action": "set_view_renderer", "active": false }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("disable view renderer");
+
+    let extra = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "primitive", "name": "UndoBox", "kind": "cube", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("create UndoBox");
+    let extra_id = extra["node_id"].as_u64().unwrap();
+    assert!(scene.nodes.contains_key(&tessel_core::NodeId(extra_id)));
+
+    execute_tool_call(
+        "project",
+        &json!({ "action": "undo" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("grouped undo");
+    assert!(!scene.nodes.contains_key(&tessel_core::NodeId(extra_id)));
+
+    execute_tool_call(
+        "project",
+        &json!({ "action": "redo" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("grouped redo");
+    assert!(scene.nodes.contains_key(&tessel_core::NodeId(extra_id)));
+}

@@ -1,6 +1,6 @@
 # Post-v5.9 MCP Action-Dispatched Domain Grouping Plan
 
-**Status:** `IN PROGRESS` (`MG1–MG4: DONE`, `MG5: PENDING`)
+**Status:** `DONE` (`MG1–MG5: DONE`)
 
 ## Model Routing
 
@@ -73,7 +73,7 @@ Saat ini `tessel-ai` mendaftarkan **257 MCP tools** flat di `crates/tessel-ai/sr
 | **MG2** | Skema & dispatch 9 tool domain: `project`, `workspace`, `camera`, `viewport`, `palette`, `scene_node`, `scene_lighting`, `scene_spatial`, `tessel_change` | 1 (`ai`) | `true` | `medium` | `low` | **`neon`** | Medium | `DONE` |
 | **MG3** | Skema & dispatch 5 tool domain: `pixel`, `voxel`, `mesh_create`, `mesh_edit`, `mesh_material` | 1 (`ai`) | `true` | `medium` | `low` | **`neon`** | Medium | `DONE` |
 | **MG4** | Skema & dispatch `character_rig` & `character_anim`, switch `tools/list` + Direct AI ke 16 grouped tools, & paritas guard (`guards.rs`, `mcp/mod.rs`) | 1 (`ai`) | `true` | `medium` | `low` | **`neon`** | Medium | `DONE` |
-| **MG5** | Unit test paritas 257/257 legacy <-> grouped, batas ukuran payload `tools/list`, guard/undo parity, & quality gates | 1 (`ai`) | `false` | `low` | `low` | **`hydrogen`** | Low | `PENDING` |
+| **MG5** | Unit test paritas 257/257 legacy <-> grouped, batas ukuran payload `tools/list`, guard/undo parity, & quality gates | 1 (`ai`) | `false` | `low` | `low` | **`hydrogen`** | Low | `DONE` |
 
 ---
 
@@ -100,7 +100,7 @@ Saat ini `tessel-ai` mendaftarkan **257 MCP tools** flat di `crates/tessel-ai/sr
 3. Pastikan `is_known_tool_name()` mengenali baik 16 grouped tools maupun seluruh 257 legacy tool names (+ alias `scene_list_nodes`, `set_node_transform`).
 4. Pastikan `tessel_change` dan `scene_batch` juga menyelesaikan grouped tool calls di dalam `targets` / `calls`.
 
-### Fase MG5 — Pengujian Paritas & Quality Gates (`PENDING`)
+### Fase MG5 — Pengujian Paritas & Quality Gates (DONE)
 1. Unit test di `crates/tessel-ai/src/tools/mod.rs` & `translator/tests.rs`:
    - `tools/list` mengembalikan tepat **16** tool unik, tanpa `workspace_list`, dan ukuran JSON `tools/list` turun >75% dibanding 257 flat schemas.
    - Setiap 1 dari 257 legacy tool names memiliki tepat 1 pemetaan `(grouped_tool, action)` yang valid (uji exhaustiveness 100%).

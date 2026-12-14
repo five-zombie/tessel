@@ -3876,4 +3876,112 @@ mod tests {
         )
         .is_err());
     }
+
+    #[test]
+    fn mg5_grouped_tools_list_payload_shrinks_by_over_75_percent() {
+        let grouped = tool_definitions();
+        let legacy = super::legacy_tool_definitions();
+
+        assert_eq!(grouped.len(), 16);
+        assert_eq!(legacy.len(), 257);
+
+        let grouped_bytes = serde_json::to_vec(&grouped)
+            .expect("serialize grouped tools")
+            .len();
+        let legacy_bytes = serde_json::to_vec(&legacy)
+            .expect("serialize legacy tools")
+            .len();
+
+        assert!(
+            grouped_bytes * 4 < legacy_bytes,
+            "expected grouped payload ({grouped_bytes} B) to be >75% smaller than legacy ({legacy_bytes} B)"
+        );
+
+        let mut mode_filtered_names = HashSet::new();
+        for mode in super::ToolMode::ALL {
+            for def in super::tool_definitions_for_modes(&[mode]) {
+                let name = def["name"].as_str().expect("tool name");
+                assert_ne!(name, "workspace_list");
+                mode_filtered_names.insert(name.to_string());
+            }
+        }
+        assert_eq!(mode_filtered_names.len(), 16);
+    }
+
+    #[test]
+    fn mg5_all_257_legacy_tools_have_unique_1_to_1_grouped_mapping() {
+        use crate::translator::dispatch::{
+            is_grouped_tool_name, legacy_to_grouped, resolve_grouped_tool_call,
+            GROUPED_TOOL_DISPATCH, GROUPED_TOOL_NAMES,
+        };
+
+        let legacy_defs = super::legacy_tool_definitions();
+        let legacy_names: HashSet<&str> = legacy_defs
+            .iter()
+            .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(legacy_names.len(), 257);
+        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 257);
+
+        let mut seen_group_actions = HashSet::new();
+        let mut seen_legacy = HashSet::new();
+
+        for entry in GROUPED_TOOL_DISPATCH {
+            assert!(
+                is_grouped_tool_name(entry.group),
+                "unknown group '{}' in dispatch table",
+                entry.group
+            );
+            assert!(
+                seen_group_actions.insert((entry.group, entry.action)),
+                "duplicate (group, action) pair: ({}, {})",
+                entry.group,
+                entry.action
+            );
+            assert!(
+                seen_legacy.insert(entry.legacy_name),
+                "duplicate legacy_name '{}' in dispatch table",
+                entry.legacy_name
+            );
+            assert!(
+                legacy_names.contains(entry.legacy_name),
+                "dispatch entry legacy_name '{}' is missing from legacy_tool_definitions()",
+                entry.legacy_name
+            );
+            assert_eq!(
+                legacy_to_grouped(entry.legacy_name),
+                Some((entry.group, entry.action)),
+                "legacy_to_grouped mismatch for '{}'",
+                entry.legacy_name
+            );
+
+            let resolved = resolve_grouped_tool_call(
+                entry.group,
+                &json!({ "action": entry.action, "dummy": 1 }),
+            )
+            .expect("valid grouped action must resolve")
+            .expect("grouped tool must return Some");
+            assert_eq!(resolved.0, entry.legacy_name);
+            assert_eq!(resolved.1["dummy"], json!(1));
+        }
+
+        assert_eq!(seen_legacy, legacy_names);
+
+        for group in GROUPED_TOOL_NAMES {
+            if group != "tessel_change" {
+                let err = resolve_grouped_tool_call(group, &json!({})).unwrap_err();
+                assert!(matches!(err, AiError::InvalidArguments(_)));
+            }
+            let unknown_err =
+                resolve_grouped_tool_call(group, &json!({ "action": "__nonexistent__" }))
+                    .unwrap_err();
+            assert!(matches!(unknown_err, AiError::InvalidArguments(_)));
+        }
+
+        // Backward-compat default for `tessel_change` without `action`.
+        let tc = resolve_grouped_tool_call("tessel_change", &json!({ "targets": [] }))
+            .expect("tessel_change default")
+            .expect("Some");
+        assert_eq!(tc.0, "tessel_change");
+    }
 }

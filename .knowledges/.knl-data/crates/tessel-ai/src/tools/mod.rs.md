@@ -1,6 +1,6 @@
 # crates/tessel-ai/src/tools/mod.rs
 
-- imports: 10 exact, 0 lazy (8 specifiers unresolved)
+- imports: 11 exact, 0 lazy (8 specifiers unresolved)
 - `ToolMode` (enum, line 15)
 - `ToolMode.parse_token` (method, line 38) calls 0 linked, 13 skipped (local-receiver 4, external-callee 9)
 - `ToolMode.as_str` (method, line 53)
@@ -31,3 +31,5 @@
 - `c2e_scene_add_decal_presets_normal_alignment_validation_and_undo` (function, line 3276) calls 5 linked, 12 skipped (local-receiver 12)
 - `phase_m2_and_m3_mcp_tools_roundtrip_and_undo` (function, line 3364) calls 13 linked, 25 skipped (local-receiver 25)
 - `phases_m4_m5_m6_mcp_tools_roundtrip_undo_and_view_renderer_guards` (function, line 3587) calls 22 linked, 33 skipped (local-receiver 33)
+- `mg5_grouped_tools_list_payload_shrinks_by_over_75_percent` (function, line 3881) calls 1 linked, 13 skipped (local-receiver 12, external-callee 1)
+- `mg5_all_257_legacy_tools_have_unique_1_to_1_grouped_mapping` (function, line 3912) calls 4 linked, 15 skipped (local-receiver 13, external-callee 2)

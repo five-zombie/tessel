@@ -446,8 +446,8 @@
 - phase/wave: PT1 (tessel-core)
 - rules <root>/audit.md : 0
 - raw audit & no knl-view: 0
-- notes: Phase **PT1** (`tessel-core`: `default_type_file_for_mode`, `validate_type_file_for_mode`, `validate_group_type_file_transition`, `build_standalone_project_init_command`, `build_studio_project_init_command`, `build_studio_group_init_commands`) telah diimplementasikan dan lulus unit test (`cargo test -p tessel-core`: **263 passed**), **namun belum diaudit formal** (belum audit / pending audit). Fase **PT2–PT4** masih `PENDING`.
-- potensi: Lanjutkan implementasi `PT2–PT4` (`project_new` `workspace_kind`/`type_file`, `scene_create_studio_group` & `scene_set_group_type_file`, sinkronisasi GUI `tabs.rs`, serta isolasi tier `.tessel`/`.tesselstudio`) dan jalankan audit formal dua jalur untuk `PT1`.
+- notes: Phase **PT1** (`tessel-core`: `default_type_file_for_mode`, `validate_type_file_for_mode`, `validate_group_type_file_transition`, `build_standalone_project_init_command`, `build_studio_project_init_command`, `build_studio_group_init_commands`) telah diimplementasikan dan lulus unit test (`cargo test -p tessel-core`: **263 passed**), **namun belum diaudit formal** (belum audit / pending audit). Status `PT2–PT4` kemudian diselesaikan dan dicatat pada `au-046`.
+- potensi: Jalankan audit formal dua jalur (`rules <root>/audit.md` dan `raw audit & no knl-view`) untuk seluruh `PT1–PT4`.
 -------------
 - audit code: au-045
 - audit wave version: v5.9-mg1-mg4
@@ -455,5 +455,32 @@
 - phase/wave: MG1–MG4 (tessel-ai)
 - rules <root>/audit.md : 0
 - raw audit & no knl-view: 0
-- notes: Phase **MG1–MG4** (Post-v5.9 MCP Action-Dispatched Domain Grouping) pada `crates/tessel-ai` (`translator/dispatch.rs`, `tools/grouped.rs`, `tools/mod.rs`, `translator/mod.rs`, `translator/scene.rs`, `translator/tessel_change.rs`, `mcp/mod.rs`, `mcp/http.rs`, `direct/mod.rs`, `lib.rs`, `tests/direct_ai_e2e.rs`, `translator/tests.rs`) telah diimplementasikan dan terverifikasi 100% (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace -- --test-threads=1` **753/753 passed**, `knl-view sources sync`), **belum diaudit** (pending MG5 parity tests + security/architecture/contract audit). MG5 (`hydrogen`) masih `PENDING`.
-- potensi: Lanjutkan implementasi MG5 (`hydrogen` parity & integration tests) dan jalankan audit formal dua jalur untuk MG1–MG4.
+- notes: Phase **MG1–MG4** (Post-v5.9 MCP Action-Dispatched Domain Grouping) pada `crates/tessel-ai` (`translator/dispatch.rs`, `tools/grouped.rs`, `tools/mod.rs`, `translator/mod.rs`, `translator/scene.rs`, `translator/tessel_change.rs`, `mcp/mod.rs`, `mcp/http.rs`, `direct/mod.rs`, `lib.rs`, `tests/direct_ai_e2e.rs`, `translator/tests.rs`) telah diimplementasikan dan terverifikasi (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace -- --test-threads=1` **753/753 passed**, `knl-view sources sync`), **namun belum diaudit formal** (laporan `.knowledges/roasted/` belum ada). Penyelesaian & verifikasi `MG5` dicatat pada `au-047`.
+- potensi: Jalankan audit formal dua jalur (`rules <root>/audit.md` dan `raw audit & no knl-view`) untuk keseluruhan `MG1–MG5` dan simpan laporannya di `.knowledges/roasted/`.
+-------------
+- audit code: au-046
+- audit wave version: v5.9-pt2-pt4
+- audit plan ref: .knowledges/roadmap/post-v5-9-poly-tier-and-project-creation-plan.md
+- phase/wave: PT2–PT4 (tessel-core, tessel-ai, tessel-app)
+- rules <root>/audit.md : 0
+- raw audit & no knl-view: 0
+- notes: Phase **PT1–PT4** (`DONE` di `.knowledges/roadmap/post-v5-9-poly-tier-and-project-creation-plan.md`, status plan masih `belum diaudit`): `PT2` perluasan `project_new` (`workspace_kind: "tessel" | "tesselstudio"`, `type_file` [`pixel`, `voxel`, `low-poly`, `low-mid-poly`, `mid-poly`, `mid-high-poly`], `group_name`, `child_group_name`), `PT3` tool `scene_create_studio_group` & `scene_set_group_type_file`, serta `PT4` sinkronisasi `crates/tessel-app/src/tabs.rs` & uji isolasi tier `.tessel`/`.tesselstudio`. Quality gates terverifikasi (**753/753 passed**, **36/36 `gpu_smoke`**), namun belum ada laporan audit formal dua jalur di `.knowledges/roasted/`.
+- potensi: Jalankan audit formal dua jalur (`rules <root>/audit.md` dan `raw audit & no knl-view`) atas `PT1–PT4` dan dokumentasikan di `.knowledges/roasted/`.
+-------------
+- audit code: au-047
+- audit wave version: v5.9-mg5
+- audit plan ref: .knowledges/roadmap/post-v5-9-mcp-tool-grouping-plan.md
+- phase/wave: MG1–MG5 (tessel-ai)
+- rules <root>/audit.md : 0
+- raw audit & no knl-view: 0
+- notes: Phase **MG1–MG5** (`DONE` di `.knowledges/roadmap/post-v5-9-mcp-tool-grouping-plan.md`) telah **terverifikasi** pada `crates/tessel-ai`: konsolidasi permukaan `tools/list` & Direct AI menjadi **16 grouped domain tools** dengan pengurangan ukuran payload JSON `tools/list` **>75%**, paritas **257/257** (1:1 exhaustiveness) pemetaan legacy tool -> `(grouped_tool, action)` termasuk alias mundur tersembunyi, paritas guard `View Renderer` read-only / `type_file` poly-tier / `node_name` / `Undo`/`Redo`, serta seluruh workspace verification gates (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace -- --test-threads=1`, `cargo tree -p tessel-core --depth 1`, `knl-view sources sync`). Audit formal dua jalur (`rules <root>/audit.md` & `raw audit & no knl-view`) dengan laporan di `.knowledges/roasted/` masih berstatus `0` (belum diaudit formal).
+- potensi: Jalankan audit formal dua jalur untuk `MG1–MG5` dan catat di `.knowledges/roasted/`, serta perbarui label status pada `.knowledges/README.md` agar konsisten dengan status `DONE` di plan terkait (`SO2–SO3`, `UL1–UL4`, `MG1–MG5`).
+-------------
+- audit code: au-048
+- audit wave version: v5.9-runtime-qa
+- audit plan ref: .knowledges/docs/release-engineering.md
+- phase/wave: Unverified Runtime, External Provider & Cross-OS QA Scopes
+- rules <root>/audit.md : 0
+- raw audit & no knl-view: 0
+- notes: Pencatatan area yang belum diaudit/terverifikasi secara live pada disk (berdasarkan `.knowledges/docs/`, `.knowledges/roasted/`, `.knowledges/roadmap/`, & `.knowledges/futures/`): (1) **Live interactive GUI window/input loop with real GPU surface**: perilaku pointer/drag/blur interaktif (`roasted/phases-x4-b2-audit_v1.md`, `roasted/phase-w-mcp-workspaces-audit_v1.md`), perilaku `CursorGrabMode::Locked` vs `Confined` pada compositor OS nyata (`roasted/phase-arp3-audit_v1.md`), manual `kill -9` crash-recovery pasca-edit kanvas (`roasted/external-tester-audit_v1.md`), dan seluruh 6 item `[ ]` Pre-Release QA Checklist di `.knowledges/docs/release-engineering.md` §3 (cold startup/RAM, HiDPI 100%/200% multi-monitor, stress test 250k voxel >= 60 FPS, export parity Godot 4/Blender/Three.js, smoke test klien MCP eksternal, crash recovery) baru diuji via unit test headless (`egui::Context::default()`) / `gpu_smoke`, bukan sesi GUI OS interaktif; (2) **Cross-OS & External Engine Live Probes**: verifikasi clean-machine **Windows (`DX12`/`WARP`)** & **macOS (`Metal`)** (`roasted/external-tester-audit_v1.md`: `UNKNOWN` di host Linux) serta live **Blender** & **Three.js** `.glb` interop (`roasted/phase-ar2-audit_v1.md`: `SKIPPED` saat biner `blender`/paket `three` tidak terpasang; hanya Godot 4.7.2 headless yang terverifikasi); (3) **Live external Direct AI provider HTTP calls requiring API keys**: integrasi Direct AI BYOK (OpenAI, Gemini, Anthropic/Claude, Ollama) dengan OS Keyring (`.knowledges/docs/config-and-mcp-setup.md`, `.knowledges/docs/prd.md`, `.knowledges/docs/error-and-logging.md`) hanya tervalidasi melalui `3` test lokal `direct_ai_e2e` pada laporan `.knowledges/roasted/`, belum melalui panggilan HTTP live ke provider eksternal dengan API key nyata; (4) **Status `post-v5-9-audit-remaining*` & `PENDING` Terpisah**: `.knowledges/audit/` tidak ada di disk (artefak audit tersimpan di `.knowledges/roasted/`); kedua plan `post-v5-9-audit-remaining-closure-and-enhancements-plan.md` (`AR1–AR5: DONE`) dan `post-v5-9-audit-remaining-phase2-plan.md` (`ARP1–ARP4: DONE`) sudah `DONE` (catatan `knl-view sources sync` yang sempat tertunda di `au-039`/`AR5` telah dijalankan pada `ARP1–ARP4`, `PV1–PV4`, dan `MG1–MG4`); sementara item terpisah berstatus `PENDING` berada di `.knowledges/futures/` (`texturing-interop-strategy.md` `Bake GPU`, `multi-agent-premium-plan.md`, `remote-web-adapter-premium-plan.md`).
+- potensi: Eksekusi checklist QA interaktif/lintas-OS pada `.knowledges/docs/release-engineering.md` §3 dan `tester-kit/PLAYBOOK.md`, verifikasi opsional smoke test Direct AI live provider dengan BYOK key nyata, serta audit formal untuk `au-044`–`au-047`.

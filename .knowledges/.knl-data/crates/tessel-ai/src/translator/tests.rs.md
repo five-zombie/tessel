@@ -75,3 +75,4 @@
 - `phase_d3b_instancing_palette_names_lods_atlas_and_budget_preflight_roundtrip` (function, line 8819) calls 15 linked, 51 skipped (local-receiver 51)
 - `pt2_pt3_standalone_tessel_mid_poly_project_new_and_tier_upgrade_guard` (function, line 9007) calls 10 linked, 13 skipped (local-receiver 13)
 - `pt2_pt3_tesselstudio_project_new_and_multi_tier_group_isolation` (function, line 9127) calls 10 linked, 15 skipped (local-receiver 15)
+- `mg5_grouped_tools_enforce_view_renderer_type_file_node_name_and_undo_parity` (function, line 9272) calls 15 linked, 22 skipped (local-receiver 22)
