@@ -11,7 +11,7 @@
 - `enrich_workspace_id_schemas` (function, line 171) calls 0 linked, 8 skipped (local-receiver 8)
 - `tool_definitions` (function, line 193) calls 8 linked, 7 skipped (local-receiver 7)
 - `tool_definitions_for_modes` (function, line 207) calls 2 linked, 11 skipped (local-receiver 11)
-- `tool_definitions_has_232_unique_tools` (function, line 234) calls 1 linked, 6 skipped (local-receiver 6)
+- `tool_definitions_has_240_unique_tools` (function, line 234) calls 1 linked, 6 skipped (local-receiver 6)
 - `mcp_schema_to_handler_parity_for_all_tools` (function, line 247) calls 7 linked, 16 skipped (local-receiver 16)
 - `phase_l_and_m_mcp_tools_roundtrip_and_undo` (function, line 316) calls 8 linked, 14 skipped (local-receiver 14)
 - `g1_character_set_node_skinned_roundtrip_and_inspect_weights` (function, line 416) calls 7 linked, 12 skipped (local-receiver 12)
@@ -28,3 +28,4 @@
 - `c1b_multi_light_mcp_schema_translator_aiming_and_undo_redo` (function, line 2827) calls 10 linked, 24 skipped (local-receiver 24)
 - `c2b_mcp_palette_set_material_and_scene_set_node_shading_parity` (function, line 3043) calls 9 linked, 24 skipped (local-receiver 24)
 - `c2e_scene_add_decal_presets_normal_alignment_validation_and_undo` (function, line 3225) calls 5 linked, 12 skipped (local-receiver 12)
+- `phase_m2_and_m3_mcp_tools_roundtrip_and_undo` (function, line 3313) calls 13 linked, 25 skipped (local-receiver 25)

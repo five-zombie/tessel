@@ -22,6 +22,8 @@ pub(super) fn is_allowed_in_view_renderer(name: &str, args: &Value) -> bool {
         | "scene_raycast"
         | "scene_check_overlaps"
         | "scene_diff"
+        | "scene_causal_trace"
+        | "scene_causal_impact"
         | "palette_list_presets"
         | "pixel_inspect"
         | "pixel_export_sprite_sheet"
@@ -111,7 +113,7 @@ enum ToolTypeRequirement {
     Duplicate,
 }
 
-fn classify_tool_type_requirement(name: &str) -> ToolTypeRequirement {
+fn classify_tool_type_requirement(name: &str, has_target_node: bool) -> ToolTypeRequirement {
     match name {
         "pixel_create_canvas" => ToolTypeRequirement::CreateKind(NodeKind::PixelCanvas),
         "voxel_create_volume" | "voxel_import" => {
@@ -127,6 +129,13 @@ fn classify_tool_type_requirement(name: &str) -> ToolTypeRequirement {
         "scene_set_parent" => ToolTypeRequirement::Reparent,
         "scene_duplicate_node" | "scene_instance_node" | "scene_scatter" => {
             ToolTypeRequirement::Duplicate
+        }
+        "mesh_sdf_cutout" | "mesh_engrave_knife_cut" => {
+            if has_target_node {
+                ToolTypeRequirement::MutateKind(NodeKind::LowPolyMesh)
+            } else {
+                ToolTypeRequirement::CreateKind(NodeKind::LowPolyMesh)
+            }
         }
         n if n.starts_with("mesh_create_") || n == "mesh_import" => {
             ToolTypeRequirement::CreateKind(NodeKind::LowPolyMesh)
@@ -291,8 +300,8 @@ pub(super) fn enforce_type_file_guard(
         }
     }
 
-    let req = classify_tool_type_requirement(name);
     let target_node = resolve_target_node_for_guard(args, scene);
+    let req = classify_tool_type_requirement(name, target_node.is_some());
 
     match req {
         ToolTypeRequirement::None => {

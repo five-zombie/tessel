@@ -453,3 +453,549 @@ fn ray_2d_and_3d_primitives_and_voxel_dda_work_accurately() {
     );
     assert!((sky - 1.0).abs() < 1e-5);
 }
+
+fn count_boundary_and_non_manifold(mesh: &crate::mesh::LowPolyMesh) -> (usize, usize) {
+    let mut edge_counts: std::collections::BTreeMap<(usize, usize), u32> =
+        std::collections::BTreeMap::new();
+    for face in &mesh.faces {
+        let n = face.vertices.len();
+        if n < 3 {
+            continue;
+        }
+        for i in 0..n {
+            let a = face.vertices[i];
+            let b = face.vertices[(i + 1) % n];
+            let key = if a < b { (a, b) } else { (b, a) };
+            *edge_counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    let boundary = edge_counts.values().filter(|&&c| c == 1).count();
+    let non_manifold = edge_counts.values().filter(|&&c| c > 2).count();
+    (boundary, non_manifold)
+}
+
+#[test]
+fn m2_surface_deformations_quad_sphere_half_cylinder_and_beveled_cube() {
+    // 1. Cube -> Quad Sphere (N=4 -> 192 tris, N=8 -> 768 tris), watertight & exact radius
+    let sphere_n4 = generate_quad_sphere_mesh(&QuadSphereParams {
+        center: Vec3::new(0.0, 1.0, 0.0),
+        radius: 2.0,
+        subdivisions: 4,
+        morph: 1.0,
+        ..QuadSphereParams::default()
+    })
+    .unwrap();
+    assert_eq!(sphere_n4.triangle_count(), quad_sphere_triangle_count(4));
+    assert_eq!(sphere_n4.triangle_count(), 192);
+    assert_eq!(count_boundary_and_non_manifold(&sphere_n4), (0, 0));
+    for v in &sphere_n4.vertices {
+        assert!(((v.distance(Vec3::new(0.0, 1.0, 0.0))) - 2.0).abs() < 1e-4);
+    }
+    assert_eq!(sphere_n4.proxy_normals.len(), sphere_n4.vertices.len());
+
+    // Morph = 0.0 matches cube corners at distance sqrt(3) * R
+    let cube_morph = generate_quad_sphere_mesh(&QuadSphereParams {
+        radius: 1.0,
+        subdivisions: 2,
+        morph: 0.0,
+        ..QuadSphereParams::default()
+    })
+    .unwrap();
+    let max_dist = cube_morph
+        .vertices
+        .iter()
+        .map(|v| v.length())
+        .fold(0.0f32, f32::max);
+    assert!((max_dist - 3.0f32.sqrt()).abs() < 1e-4);
+
+    // 2. Cube -> All-Quad Half-Cylinder: exact flat cut plane z'=0 and circular arc R=1.5
+    let half_cyl = generate_half_cylinder_mesh(&HalfCylinderParams {
+        center: Vec3::ZERO,
+        radius: 1.5,
+        height: 2.0,
+        radial_subdivisions: 6,
+        height_subdivisions: 1,
+        morph: 1.0,
+        ..HalfCylinderParams::default()
+    })
+    .unwrap();
+    assert_eq!(count_boundary_and_non_manifold(&half_cyl), (0, 0));
+    assert!(half_cyl.vertices.iter().all(|v| v.z >= -1e-4));
+    let curved_pt = half_cylinder_cube_point(Vec3::new(1.0, 0.0, 0.5), 1.5, 2.0, 1.0);
+    assert!((Vec2::new(curved_pt.x, curved_pt.z).length() - 1.5).abs() < 1e-4);
+    let flat_pt = half_cylinder_cube_point(Vec3::new(0.4, 0.0, -1.0), 1.5, 2.0, 1.0);
+    assert!(flat_pt.z.abs() < 1e-5);
+    assert_eq!(
+        half_cylinder_analytic_normal(HalfCylinderRegion::FlatCutPlane, Vec3::ZERO),
+        Vec3::NEG_Z
+    );
+
+    // 3. Bevel of Cube: edge-only subdivision gives exact 44 tris at s=1, watertight, Lk profiles
+    let bevel_s1 = generate_beveled_cube_mesh(&BeveledCubeParams {
+        center: Vec3::ZERO,
+        half_extents: Vec3::splat(1.0),
+        bevel_radius: 0.2,
+        profile_k: 1.0,
+        edge_segments: 1,
+        ..BeveledCubeParams::default()
+    })
+    .unwrap();
+    assert_eq!(bevel_s1.triangle_count(), 44);
+    assert_eq!(bevel_s1.triangle_count(), beveled_cube_triangle_count(1));
+    assert_eq!(count_boundary_and_non_manifold(&bevel_s1), (0, 0));
+
+    // Round fillet (k=2) vs concave (k=0.5) projection check
+    let corner_round = bevel_cube_point(Vec3::splat(1.0), Vec3::splat(1.0), 0.2, 2.0);
+    let corner_concave = bevel_cube_point(Vec3::splat(1.0), Vec3::splat(1.0), 0.2, 0.5);
+    assert!(corner_concave.length() < corner_round.length());
+    let bevel_s3 = generate_beveled_cube_mesh(&BeveledCubeParams {
+        edge_segments: 3,
+        profile_k: 2.0,
+        ..BeveledCubeParams::default()
+    })
+    .unwrap();
+    assert_eq!(bevel_s3.triangle_count(), beveled_cube_triangle_count(3));
+    assert_eq!(count_boundary_and_non_manifold(&bevel_s3), (0, 0));
+}
+
+#[test]
+fn m2_sdf_cutouts_all_five_conditions_and_analytic_openings() {
+    // Analytic opening formulas for 1/2 and 1/3 fractions
+    assert!((cylinder_fraction_opening_width(1.0, 0.5) - 2.0).abs() < 1e-5);
+    let expected_third = 4.0 * (1.0f32 / 3.0 * 2.0 / 3.0).sqrt();
+    assert!((cylinder_fraction_opening_width(1.0, 1.0 / 3.0) - expected_third).abs() < 1e-4);
+    assert!((sphere_fraction_opening_radius(1.0, 0.5) - 1.0).abs() < 1e-5);
+
+    // Smooth vs hard subtraction continuity
+    let hard = sdf_subtract_hard(-0.1, -0.05);
+    let smooth = sdf_subtract_smooth(-0.1, -0.05, 0.2);
+    assert!(smooth >= hard);
+
+    // 1. Box cutout in 10x cube
+    let box_res = generate_sdf_cutout_mesh(&SdfCutoutParams {
+        host_center: Vec3::ZERO,
+        host_half_extents: Vec3::splat(5.0),
+        cutout: SdfCutoutKind::Box {
+            center: Vec3::new(0.0, 0.0, 4.7),
+            half_extents: Vec3::splat(0.5),
+            corner_radius: 0.08,
+        },
+        smooth_k: 0.05,
+        local_resolution: 12,
+        material: crate::palette::PaletteIndex::DEFAULT_ACTIVE,
+        max_triangles: None,
+    })
+    .unwrap();
+    assert!(box_res.mesh.triangle_count() > 24);
+    assert_eq!(count_boundary_and_non_manifold(&box_res.mesh), (0, 0));
+
+    // 2. Fractional cylinder cutout (1/3)
+    let cyl_res = generate_sdf_cutout_mesh(&SdfCutoutParams {
+        host_center: Vec3::ZERO,
+        host_half_extents: Vec3::splat(5.0),
+        cutout: SdfCutoutKind::CylinderFraction {
+            face_axis: CutoutFaceAxis::PosZ,
+            center_uv: [0.0, 0.0],
+            radius: 1.0,
+            fraction: 1.0 / 3.0,
+            axis_length: 2.0,
+        },
+        smooth_k: 0.0,
+        local_resolution: 12,
+        material: crate::palette::PaletteIndex::DEFAULT_ACTIVE,
+        max_triangles: None,
+    })
+    .unwrap();
+    assert!((cyl_res.opening_metric.unwrap() - expected_third).abs() < 1e-4);
+    assert_eq!(count_boundary_and_non_manifold(&cyl_res.mesh), (0, 0));
+
+    // 3. Fractional sphere cutout (1/2 hemisphere)
+    let sph_res = generate_sdf_cutout_mesh(&SdfCutoutParams {
+        host_center: Vec3::ZERO,
+        host_half_extents: Vec3::splat(5.0),
+        cutout: SdfCutoutKind::SphereFraction {
+            face_axis: CutoutFaceAxis::PosZ,
+            center_uv: [0.0, 0.0],
+            radius: 1.0,
+            fraction: 0.5,
+        },
+        smooth_k: 0.0,
+        local_resolution: 12,
+        material: crate::palette::PaletteIndex::DEFAULT_ACTIVE,
+        max_triangles: None,
+    })
+    .unwrap();
+    assert!((sph_res.opening_metric.unwrap() - 1.0).abs() < 1e-4);
+    assert_eq!(count_boundary_and_non_manifold(&sph_res.mesh), (0, 0));
+
+    // 4. Organic noise-displaced spline cutout
+    let org_res = generate_sdf_cutout_mesh(&SdfCutoutParams {
+        host_center: Vec3::ZERO,
+        host_half_extents: Vec3::splat(5.0),
+        cutout: SdfCutoutKind::Organic {
+            base: Box::new(OrganicCutoutBase::SplineSwept {
+                points: vec![Vec3::new(-0.6, 0.0, 4.8), Vec3::new(0.6, 0.2, 4.8)],
+                radii: vec![0.4, 0.25],
+            }),
+            noise_amplitude: 0.08,
+            noise_frequency: 2.0,
+            octaves: 3,
+            seed: 7,
+        },
+        smooth_k: 0.04,
+        local_resolution: 10,
+        material: crate::palette::PaletteIndex::DEFAULT_ACTIVE,
+        max_triangles: None,
+    })
+    .unwrap();
+    assert_eq!(count_boundary_and_non_manifold(&org_res.mesh), (0, 0));
+
+    // 5. Thin slit cutout enforces local_cell_size <= slit_width / 2
+    let slit_res = generate_sdf_cutout_mesh(&SdfCutoutParams {
+        host_center: Vec3::ZERO,
+        host_half_extents: Vec3::splat(5.0),
+        cutout: SdfCutoutKind::ThinSlit {
+            curve_points: vec![
+                Vec3::new(-0.6, 0.0, 4.9),
+                Vec3::new(0.0, 0.15, 4.9),
+                Vec3::new(0.6, 0.0, 4.9),
+            ],
+            slit_width: 0.12,
+            depth: 0.25,
+        },
+        smooth_k: 0.0,
+        local_resolution: 16,
+        material: crate::palette::PaletteIndex::DEFAULT_ACTIVE,
+        max_triangles: None,
+    })
+    .unwrap();
+    assert!(slit_res.local_cell_size <= 0.061);
+    assert_eq!(count_boundary_and_non_manifold(&slit_res.mesh), (0, 0));
+}
+
+#[test]
+fn m2_knife_cut_ribbon_relief_roots_and_parametric_blade() {
+    // 1. Knife-cut V-Groove & S-curve U-Groove
+    let w = resolve_knife_half_width(0.1, None, 90.0).unwrap();
+    assert!((w - 0.1).abs() < 1e-5);
+    assert!(eval_tapered_groove_depth(0.1, 0.0, 0.15).abs() < 1e-6);
+    assert!((eval_tapered_groove_depth(0.1, 0.5, 0.15) - 0.1).abs() < 1e-5);
+    let dh_v = eval_groove_displacement(0.0, 0.5, 0.1, 0.05, 0.15, GrooveProfileKind::VGroove, 0.0);
+    assert!((dh_v + 0.1).abs() < 1e-5);
+
+    let knife_res = generate_knife_cut_mesh(&KnifeCutParams {
+        host_half_extents: Vec3::splat(1.0),
+        points_2d: vec![
+            Vec2::new(-0.5, -0.3),
+            Vec2::new(-0.15, 0.25),
+            Vec2::new(0.15, -0.25),
+            Vec2::new(0.5, 0.3),
+        ],
+        profile: GrooveProfileKind::VGroove,
+        max_depth: 0.08,
+        blade_angle_deg: 60.0,
+        tip_taper: 0.15,
+        lip_ridge_height: 0.006,
+        subdivisions_per_segment: 3,
+        ..KnifeCutParams::default()
+    })
+    .unwrap();
+    assert!(knife_res.groove_length > 1.0);
+    assert!(!knife_res.mesh.crease_edges.is_empty());
+    assert!(knife_res.mesh.triangle_count() < 400);
+    // SDF fallback evaluates negative inside the carved groove
+    let sdf_in = sdf_knife_groove_wedge(
+        Vec3::new(0.0, 0.0, 0.99),
+        Vec3::splat(1.0),
+        CutoutFaceAxis::PosZ,
+        &[Vec2::new(-0.5, 0.0), Vec2::new(0.5, 0.0)],
+        0.1,
+        0.08,
+        0.1,
+        GrooveProfileKind::VGroove,
+    );
+    assert!(sdf_in < 0.0);
+
+    // 2. Murray's Law & Surface-Crawling Roots over a cube + Weld Seam + Ridged Noise
+    let (r1, r2) = murrays_law_child_radii(0.1, 0.35);
+    assert!((r1.powi(3) + r2.powi(3) - 0.1f32.powi(3)).abs() < 1e-6);
+    assert!(ridged_vein_noise_3d(Vec3::new(0.3, 0.5, 0.7), 2.0, 6.0, 1) >= 0.0);
+    assert!(evaluate_slope_lump_mask(Vec3::Y, 30.0));
+    assert!(!evaluate_slope_lump_mask(Vec3::X, 30.0));
+
+    let host_cube = generate_beveled_cube_mesh(&BeveledCubeParams {
+        half_extents: Vec3::splat(0.5),
+        bevel_radius: 0.05,
+        edge_segments: 1,
+        ..BeveledCubeParams::default()
+    })
+    .unwrap();
+    let root_res = generate_creeping_roots_mesh(
+        Some(&host_cube),
+        &CreepingRootParams {
+            start_point: Vec3::new(0.0, 0.0, 0.5),
+            start_direction: Vec3::Y,
+            steps: 12,
+            branch_depth: 2,
+            ..CreepingRootParams::default()
+        },
+    )
+    .unwrap();
+    assert!(root_res.branch_count >= 3);
+    assert_eq!(count_boundary_and_non_manifold(&root_res.mesh), (0, 0));
+
+    let weld_res = generate_weld_seam_mesh(&WeldSeamParams {
+        points: vec![Vec3::new(-0.4, 0.0, 0.5), Vec3::new(0.4, 0.0, 0.5)],
+        surface_normal: Vec3::Z,
+        base_radius: 0.02,
+        ripple_amplitude: 0.25,
+        ripple_frequency: 6.0,
+        embed_fraction: 0.25,
+        radial_sides: 6,
+        material: crate::palette::PaletteIndex::DEFAULT_ACTIVE,
+        max_triangles: None,
+    })
+    .unwrap();
+    assert_eq!(count_boundary_and_non_manifold(&weld_res.mesh), (0, 0));
+
+    // 3. Parametric Blade: all grind & tip styles stay within Low/Mid-Poly budget (~300..1100 tris)
+    for (grind, tip) in [
+        (BladeGrindKind::Flat, BladeTipKind::DropPoint),
+        (
+            BladeGrindKind::Hollow { power: 1.8 },
+            BladeTipKind::ClipPoint,
+        ),
+        (BladeGrindKind::Convex { power: 0.6 }, BladeTipKind::Tanto),
+        (BladeGrindKind::DoubleEdgeDagger, BladeTipKind::SpearDagger),
+    ] {
+        let blade = generate_blade_mesh(&BladeParams {
+            grind,
+            tip,
+            fuller: Some(BladeFullerParams::default()),
+            serration: Some(BladeSerrationParams::default()),
+            ..BladeParams::default()
+        })
+        .unwrap();
+        let tris = blade.triangle_count();
+        assert!(
+            (250..=1200).contains(&tris),
+            "unexpected blade tri count: {tris}"
+        );
+        assert!(!blade.crease_edges.is_empty());
+        assert_eq!(count_boundary_and_non_manifold(&blade), (0, 0));
+    }
+}
+
+#[test]
+fn m3_causal_graph_scene_relations_multihop_cycles_dirty_and_lineage() {
+    use crate::character::CharacterRig;
+    use crate::command::{Command, HistoryStack};
+    use crate::mesh::PrimitiveKind;
+    use crate::palette::PaletteIndex;
+    use crate::scene::{
+        DecalNode, GroupPath, GroupTypeFile, SceneLight, SceneLightKind, SceneState, Transform,
+    };
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // Build a realistic studio scene: MainGroup -> ChildGroup -> Mesh (palette #4) + Light + Decal + Rig
+    let main_gp = GroupPath::studio_group("arena").unwrap();
+    let child_gp = main_gp.join("props").unwrap();
+    history
+        .execute(&mut scene, Command::SetStudioWorkspace(true))
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::CreateStudioGroup {
+                group_path: main_gp.clone(),
+                name: "Arena".into(),
+                type_file: GroupTypeFile::LowPoly,
+                transform: Transform::default(),
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::CreateStudioGroup {
+                group_path: child_gp.clone(),
+                name: "Props".into(),
+                type_file: GroupTypeFile::LowPoly,
+                transform: Transform::default(),
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::CreateInStudioChildGroup {
+                child_group_path: child_gp.clone(),
+                parent_node: None,
+                command: Box::new(Command::CreatePrimitiveMesh {
+                    name: "Pillar".into(),
+                    kind: PrimitiveKind::Cube,
+                    size: 2.0,
+                    material: PaletteIndex::new(4).unwrap(),
+                }),
+            },
+        )
+        .unwrap();
+    let pillar_id = scene.selected_node.unwrap();
+
+    // Attach prefab metadata, a point light illuminating the pillar, and a decal projecting onto it.
+    let mut extras = std::collections::BTreeMap::new();
+    extras.insert("prefab".into(), "stone_pillar_v1".into());
+    history
+        .execute(
+            &mut scene,
+            Command::SetNodeExtras {
+                node_id: pillar_id,
+                extras,
+            },
+        )
+        .unwrap();
+
+    history
+        .execute(
+            &mut scene,
+            Command::CreateInStudioChildGroup {
+                child_group_path: child_gp.clone(),
+                parent_node: None,
+                command: Box::new(Command::AddLightNode {
+                    name: "Torch".into(),
+                    light: SceneLight {
+                        kind: SceneLightKind::Point,
+                        range: 10.0,
+                        ..SceneLight::default()
+                    },
+                    transform: Transform {
+                        translation: Vec3::new(0.0, 2.0, 2.0),
+                        ..Transform::default()
+                    },
+                    parent: None,
+                }),
+            },
+        )
+        .unwrap();
+    let light_id = scene.selected_node.unwrap();
+
+    history
+        .execute(
+            &mut scene,
+            Command::CreateInStudioChildGroup {
+                child_group_path: child_gp.clone(),
+                parent_node: None,
+                command: Box::new(Command::AddDecalNode {
+                    name: "MossPatch".into(),
+                    decal: DecalNode {
+                        box_extents: [2.5, 2.5, 2.5],
+                        texture_id: Some("moss_albedo".into()),
+                        ..DecalNode::default()
+                    },
+                    transform: Transform {
+                        translation: Vec3::new(0.0, 1.0, 0.0),
+                        ..Transform::default()
+                    },
+                    parent: None,
+                }),
+            },
+        )
+        .unwrap();
+    let decal_id = scene.selected_node.unwrap();
+
+    // Attach rig bone binding
+    let rig = CharacterRig::biped_template();
+    let root_bone = rig.bones[0].id;
+    history
+        .execute(&mut scene, Command::SetCharacterRig { rig: Some(rig) })
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::BindNodeToBone {
+                node_id: pillar_id,
+                bone_id: Some(root_bone),
+            },
+        )
+        .unwrap();
+
+    let graph = CausalGraph::from_scene(&scene);
+    assert!(graph.detect_cycles().is_empty());
+    assert!(graph.topological_order().is_ok());
+
+    // Multi-hop trace from MaterialSlot(4) inward -> Pillar -> ChildGroup -> MainGroup
+    let trace_in = graph
+        .trace(
+            &CausalEntityId::MaterialSlot(PaletteIndex::new(4).unwrap()),
+            TraversalDirection::In,
+            3,
+            None,
+        )
+        .unwrap();
+    let entities: Vec<&CausalEntityId> = trace_in.nodes.iter().map(|n| &n.entity).collect();
+    assert!(entities.contains(&&CausalEntityId::Node(pillar_id)));
+    assert!(entities.contains(&&CausalEntityId::ChildGroup(child_gp.as_str().to_string())));
+    assert!(entities.contains(&&CausalEntityId::MainGroup(main_gp.as_str().to_string())));
+
+    // Check Illuminates & ProjectsOnto edges
+    let pillar_in = graph
+        .trace(
+            &CausalEntityId::Node(pillar_id),
+            TraversalDirection::In,
+            1,
+            None,
+        )
+        .unwrap();
+    assert!(pillar_in
+        .edges
+        .iter()
+        .any(|e| e.from == CausalEntityId::Node(light_id)
+            && e.relation == CausalRelation::Illuminates));
+    assert!(pillar_in
+        .edges
+        .iter()
+        .any(|e| e.from == CausalEntityId::Node(decal_id)
+            && e.relation == CausalRelation::ProjectsOnto));
+
+    // Dirty propagation from MaterialSlot(4) impacts Pillar, ChildGroup, MainGroup
+    let dirty = graph
+        .propagate_dirty(
+            &[CausalEntityId::MaterialSlot(PaletteIndex::new(4).unwrap())],
+            None,
+            Some(&scene),
+        )
+        .unwrap();
+    assert!(!dirty.has_cycles);
+    assert!(dirty.dirty_nodes.contains(&pillar_id));
+    assert!(dirty.dirty_groups.contains(&child_gp.as_str().to_string()));
+    assert!(dirty.dirty_groups.contains(&main_gp.as_str().to_string()));
+
+    // Dirty propagation from Light impacts Pillar
+    let light_dirty = graph
+        .propagate_dirty(&[CausalEntityId::Node(light_id)], None, Some(&scene))
+        .unwrap();
+    assert!(light_dirty.dirty_nodes.contains(&pillar_id));
+    assert!(light_dirty.dirty_lights.contains(&light_id));
+
+    // Cycle detection & non-looping propagation on synthetic cyclic graph
+    let mut cyclic = CausalGraph::new();
+    let a = CausalEntityId::Prefab("A".into());
+    let b = CausalEntityId::Prefab("B".into());
+    cyclic.add_edge(a.clone(), CausalRelation::DependsOn, b.clone());
+    cyclic.add_edge(b.clone(), CausalRelation::DependsOn, a.clone());
+    assert_eq!(cyclic.detect_cycles().len(), 1);
+    assert!(cyclic.topological_order().is_err());
+    let cyc_dirty = cyclic
+        .propagate_dirty(std::slice::from_ref(&a), None, None)
+        .unwrap();
+    assert!(cyc_dirty.has_cycles);
+    assert_eq!(cyc_dirty.impacted_entities.len(), 2);
+
+    // Command lineage captures mutations on pillar_id
+    let lineage = extract_command_lineage(&history, Some(&CausalEntityId::Node(pillar_id)));
+    assert!(lineage
+        .iter()
+        .any(|entry| entry.command_kind == "BindNodeToBone"));
+}

@@ -1404,5 +1404,164 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "mesh_create_surface_deform",
+            "description": "Create an analytic deformed cube Low/Mid-Poly mesh: 'quad_sphere' (uniform all-quad sphere with analytic smooth normals and morph), 'half_cylinder' (all-quad elliptical half-disk cylinder with flat cut plane and hard/smooth split normals), or 'beveled_cube' (Inner-Core Clamp Lk Superellipse with edge-only subdivision, 44 tris at edge_segments=1) (Phase M2).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Optional node name" },
+                    "kind": { "type": "string", "enum": ["quad_sphere", "half_cylinder", "beveled_cube"], "description": "Analytic deformation mode (default 'quad_sphere')" },
+                    "radius": { "type": "number", "minimum": 0.001, "description": "Radius in meters for quad_sphere/half_cylinder (default 0.5)" },
+                    "height": { "type": "number", "minimum": 0.001, "description": "Height in meters for half_cylinder (default 1.0)" },
+                    "half_extents": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Box half-extents [ex, ey, ez] for beveled_cube (default [0.5, 0.5, 0.5])" },
+                    "subdivisions": { "type": "integer", "minimum": 1, "maximum": 64, "description": "Per-face grid subdivisions for quad_sphere or radial grid for half_cylinder (default 8)" },
+                    "height_subdivisions": { "type": "integer", "minimum": 1, "maximum": 64, "description": "Vertical subdivisions for half_cylinder (default 1)" },
+                    "morph": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Blend factor 0.0 (cube) .. 1.0 (fully deformed) (default 1.0)" },
+                    "bevel_radius": { "type": "number", "minimum": 0.0, "description": "Bevel radius in meters for beveled_cube (default 0.12)" },
+                    "profile_k": { "type": "number", "minimum": 0.25, "maximum": 16.0, "description": "Lk Superellipse exponent: 1.0=45° chamfer, 2.0=round fillet, >2=squircle, <1=concave (default 2.0)" },
+                    "edge_segments": { "type": "integer", "minimum": 0, "maximum": 32, "description": "Edge-only bevel strip segments for beveled_cube (default 3)" },
+                    "smooth_shading": { "type": "boolean", "description": "Enable smooth analytic shading for quad_sphere (default true)" },
+                    "palette_index": { "type": "integer", "minimum": 1, "maximum": 255, "description": "Palette material slot (default 4)" },
+                    "anchor": { "type": "string", "enum": ["bottom", "center", "top"], "description": "Vertical pivot anchor (default 'bottom')" },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000 }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_sdf_cutout",
+            "description": "Generate or replace a host box mesh with an adaptive localized SDF subtraction cutout supporting 5 conditions: 'box' (sharp/rounded), 'cylinder_fraction' (exact W_open=4R*sqrt(f(1-f))), 'sphere_fraction' (exact r_open=2R*sqrt(f(1-f))), 'organic' (fBM noise or swept spline), and 'thin_slit' (shell/onioning SDF with local cell_size <= slit_width/2) (Phase M2).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Name for newly created mesh (ignored when node_id is provided)" },
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Optional existing Low-Poly mesh node ID to replace in place" },
+                    "cutout_kind": { "type": "string", "enum": ["box", "cylinder_fraction", "sphere_fraction", "organic", "thin_slit"], "description": "Parameterized SDF cutout condition" },
+                    "host_center": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "host_half_extents": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "face_axis": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z"], "description": "Host face axis for cylinder_fraction/sphere_fraction (default '+z')" },
+                    "cutout_center": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "cutout_half_extents": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "corner_radius": { "type": "number", "minimum": 0.0 },
+                    "center_uv": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+                    "radius": { "type": "number", "minimum": 0.001 },
+                    "fraction": { "type": "number", "minimum": 0.02, "maximum": 0.98, "description": "Fractional penetration f (e.g. 0.5 = half, 0.333 = one-third)" },
+                    "axis_length": { "type": "number", "minimum": 0.001 },
+                    "smooth_k": { "type": "number", "minimum": 0.0, "description": "Smooth polynomial fillet blend k (0.0 = hard cut)" },
+                    "noise_amplitude": { "type": "number", "minimum": 0.0 },
+                    "noise_frequency": { "type": "number", "minimum": 0.01 },
+                    "octaves": { "type": "integer", "minimum": 1, "maximum": 6 },
+                    "seed": { "type": "integer", "minimum": 0 },
+                    "curve_points": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "minItems": 2 },
+                    "radii": { "type": "array", "items": { "type": "number" }, "minItems": 1 },
+                    "slit_width": { "type": "number", "minimum": 0.002 },
+                    "depth": { "type": "number", "minimum": 0.002 },
+                    "resolution": { "type": "integer", "minimum": 8, "maximum": 48, "description": "Local cutout grid subdivisions along longest cutout axis (default 16)" },
+                    "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000 }
+                },
+                "required": ["cutout_kind"]
+            }
+        }),
+        json!({
+            "name": "mesh_engrave_knife_cut",
+            "description": "Engrave a polygon-efficient localized Knife-Cut Ribbon ('v_groove' or 'u_groove') along a straight segment or smooth S-curve connected polyline with miter-clamped bends, tip tapering, optional lip micro-ridge, and hard-edge crease marking (Phase M2).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Name for newly created engraved mesh" },
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Optional existing Low-Poly mesh node ID to replace in place" },
+                    "host_center": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "host_half_extents": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "face_axis": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z"], "description": "Host face axis to engrave (default '+z')" },
+                    "points_2d": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }, "minItems": 2, "description": "2D polyline control points [[u, v], ...] in host face-local coordinates" },
+                    "profile": { "type": "string", "enum": ["v_groove", "u_groove"], "description": "Groove cross-section profile (default 'v_groove')" },
+                    "max_depth": { "type": "number", "minimum": 0.001, "description": "Maximum groove depth D in meters (default 0.06)" },
+                    "half_width": { "type": "number", "minimum": 0.001, "description": "Optional explicit half-width w (overrides blade_angle_deg)" },
+                    "blade_angle_deg": { "type": "number", "minimum": 5.0, "maximum": 160.0, "description": "Blade bevel angle alpha in degrees when half_width is omitted (default 60.0)" },
+                    "tip_taper": { "type": "number", "minimum": 0.0, "maximum": 0.49, "description": "Normalized start/end tip taper fraction tau (default 0.15)" },
+                    "lip_ridge_height": { "type": "number", "minimum": 0.0, "description": "Optional subtle raised lip micro-ridge height at r~1.0 (default 0.0)" },
+                    "subdivisions_per_segment": { "type": "integer", "minimum": 1, "maximum": 16, "description": "Catmull-Rom subdivisions per segment for S-curve smoothing (default 4)" },
+                    "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000 }
+                },
+                "required": ["points_2d"]
+            }
+        }),
+        json!({
+            "name": "mesh_create_surface_relief",
+            "description": "Generate raised Low/Mid-Poly surface relief features: 'creeping_roots'/'veins' (surface-crawling tangent projection + closest-point re-projection + Murray's Law branching sweep tubes), 'weld_seam' (periodic modulated bead sweep tube), or 'emboss' (ridged-noise height displacement along target mesh normals) (Phase M2).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Node name" },
+                    "kind": { "type": "string", "enum": ["creeping_roots", "veins", "weld_seam", "emboss"], "description": "Raised relief generator mode (default 'creeping_roots')" },
+                    "target_node_id": { "type": "integer", "minimum": 1, "description": "Optional host Low-Poly mesh ID for surface-crawling projection or emboss" },
+                    "target_node_name": { "type": "string", "description": "Exact name or unique glob of host mesh" },
+                    "start_point": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "direction": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "points_3d": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "minItems": 2, "description": "3D seam path for 'weld_seam'" },
+                    "surface_normal": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "base_radius": { "type": "number", "minimum": 0.001 },
+                    "taper_exponent": { "type": "number", "minimum": 0.05 },
+                    "step_size": { "type": "number", "minimum": 0.002 },
+                    "steps": { "type": "integer", "minimum": 1, "maximum": 128 },
+                    "branch_depth": { "type": "integer", "minimum": 0, "maximum": 5 },
+                    "branch_angle_deg": { "type": "number", "minimum": 5.0, "maximum": 80.0 },
+                    "branch_ratio": { "type": "number", "minimum": 0.05, "maximum": 0.95, "description": "Murray's Law split ratio alpha (default 0.5)" },
+                    "embed_fraction": { "type": "number", "minimum": 0.0, "maximum": 0.75 },
+                    "radial_sides": { "type": "integer", "minimum": 4, "maximum": 12 },
+                    "curl_strength": { "type": "number", "minimum": 0.0, "maximum": 1.5 },
+                    "ripple_amplitude": { "type": "number", "minimum": 0.0, "maximum": 0.6 },
+                    "ripple_frequency": { "type": "number", "minimum": 0.0 },
+                    "height": { "type": "number", "description": "Displacement height for 'emboss'" },
+                    "noise_frequency": { "type": "number", "minimum": 0.05 },
+                    "ridge_power": { "type": "number", "minimum": 1.0, "maximum": 16.0 },
+                    "in_place": { "type": "boolean", "description": "For 'emboss', mutate target_node_id in place instead of creating a copy (default false)" },
+                    "seed": { "type": "integer", "minimum": 0 },
+                    "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000 }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_create_blade",
+            "description": "Construct a Low/Mid-Poly (~300-900 tris) parametric blade/knife mesh via cross-section loft with grind profile ('flat', 'saber', 'hollow', 'convex', 'dagger'), tip convergence ('drop_point', 'clip_point', 'tanto', 'spear_dagger'), distal taper, optional fuller U-groove, serration, beveled guard (k=2), and ergonomic Superellipse handle with finger choil and rivets (Phase M2).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Node name (default 'Blade')" },
+                    "length": { "type": "number", "minimum": 0.02, "description": "Blade length in meters (default 0.24)" },
+                    "width": { "type": "number", "minimum": 0.005, "description": "Blade height/width in meters (default 0.042)" },
+                    "spine_thickness": { "type": "number", "minimum": 0.001, "description": "Spine thickness T0 in meters (default 0.006)" },
+                    "distal_taper_beta": { "type": "number", "minimum": 0.1, "maximum": 3.0, "description": "Distal taper exponent beta (default 0.45)" },
+                    "grind": { "type": "string", "enum": ["flat", "saber", "hollow", "convex", "dagger"], "description": "Cross-section grind profile (default 'saber')" },
+                    "grind_power": { "type": "number", "minimum": 0.4, "maximum": 2.2, "description": "Profile power p (hollow: 1.3..2.2, convex: 0.4..0.8)" },
+                    "bevel_ratio": { "type": "number", "minimum": 0.15, "maximum": 1.0, "description": "Normalized grind-line height v_bevel (default 0.55)" },
+                    "tip": { "type": "string", "enum": ["drop_point", "clip_point", "tanto", "spear_dagger"], "description": "Tip convergence profile (default 'drop_point')" },
+                    "length_segments": { "type": "integer", "minimum": 4, "maximum": 64, "description": "Longitudinal loft stations (default 14)" },
+                    "width_segments": { "type": "integer", "minimum": 3, "maximum": 24, "description": "Cross-section stations (default 6)" },
+                    "fuller": { "type": "boolean", "description": "Carve symmetric tapered U-groove fuller on both flats (default false)" },
+                    "serration": { "type": "boolean", "description": "Add serrated teeth near cutting edge base (default false)" },
+                    "include_guard": { "type": "boolean", "description": "Attach beveled guard/bolster at u=0 (default true)" },
+                    "include_handle": { "type": "boolean", "description": "Attach ergonomic Superellipse handle with finger choil and rivets (default true)" },
+                    "handle_length": { "type": "number", "minimum": 0.02, "description": "Handle length in meters (default 0.125)" },
+                    "handle_superellipse_k": { "type": "number", "minimum": 1.5, "maximum": 4.0, "description": "Handle Superellipse exponent k (default 2.5)" },
+                    "blade_palette_index": { "type": "integer", "minimum": 1, "maximum": 255, "description": "Palette slot for blade (default 1)" },
+                    "guard_palette_index": { "type": "integer", "minimum": 1, "maximum": 255, "description": "Palette slot for guard & rivets (default 2)" },
+                    "handle_palette_index": { "type": "integer", "minimum": 1, "maximum": 255, "description": "Palette slot for handle (default 3)" },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000 }
+                }
+            }
+        }),
     ]
 }

@@ -1,6 +1,6 @@
 # Roadmap Plan — Internal Math, Spatial, Terrain, Causal Graph, Ray Casting & Physics Engine
 
-**Status:** `IN_PROGRESS` (`M1: DONE; M2–M6: PENDING`)
+**Status:** `IN_PROGRESS` (`M1–M3: DONE; M4–M6: PENDING`)
 
 ## Model Routing
 
@@ -37,8 +37,8 @@ required_model: neon
 | Fase | Ruang Lingkup (`§` Futures) | Crates | `contract_change` | `complexity` | `risk` | `required_model` | Status |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **M1** | Core Math, 2D/3D Spatial Metrics, Terrain Sampling & Ray Primitives (`§2.1` dasar, `§2.2`, `§2.3`, `§2.5`) | 1 (`core`) | `false` | `medium` | `low` | **`hydrogen`** | `DONE` |
-| **M2** | Surface Deformation, SDF Cutouts, Knife-Cut Ribbon, Raised Relief/Roots & Blade (`§2.1` lanjutan) | 2 (`core`, `ai`) | `true` | `high` | `medium` | **`neon`** | `PENDING` |
-| **M3** | File-Scoped Causal Graph, Multi-Hop Blast Radius & Dirty Propagation (`§2.4`) | 2 (`core`, `ai`) | `true` | `high` | `medium` | **`neon`** | `PENDING` |
+| **M2** | Surface Deformation, SDF Cutouts, Knife-Cut Ribbon, Raised Relief/Roots & Blade (`§2.1` lanjutan) | 2 (`core`, `ai`) | `true` | `high` | `medium` | **`neon`** | `DONE` |
+| **M3** | File-Scoped Causal Graph, Multi-Hop Blast Radius & Dirty Propagation (`§2.4`) | 2 (`core`, `ai`) | `true` | `high` | `medium` | **`neon`** | `DONE` |
 | **M4** | Deformers (`Bend`/`Twist`/`Taper`/`FFD`), Shell, Curves, Curvature, UV Texel & 3-Point Light (`§2.6`) | 2 (`core`, `ai`) | `true` | `high` | `medium` | **`neon`** | `PENDING` |
 | **M5** | Anatomical Joint Limits (`Swing–Twist`), Rational Gait (`Walk`/`Jog`/`Sprint`) & Dynamic Actions (`§2.7`–`§2.9`) | 3 (`core`, `ai`, `app`) | `true` | `high` | `high` | **`neon`** | `PENDING` |
 | **M6** | Environment Dynamics (`Verlet Rope`/`Sway`), Facial Blink, Gerstner Buoyancy, Voronoi Shatter & Modular Snap (`§2.10`) | 3 (`core`, `render`, `ai`) | `true` | `high` | `high` | **`neon`** | `PENDING` |
@@ -52,14 +52,14 @@ required_model: neon
 2. **2D/3D Spatial & Density (`§2.2`):** 2D AABB/Circle/Polygon, *Poisson-disk* 2D, OBB/AABB *clearance* & *penetration depth*, $\rho_{2D}/\rho_{3D}$, *Nearest-Neighbor Index*, *Signed Mesh Volume*, dan proyeksi coverage layar untuk Auto-LOD.
 3. **Terrain & Ray Primitives (`§2.3`, `§2.5`):** `sample_height`/`sample_normal`, *terrace quantization*, 2D/3D DDA, Möller–Trumbore, Ray-OBB/Capsule/Sphere, dan *nearest/any/multi-hit*.
 
-### Fase M2 — Surface Deformation, SDF Cutouts, Knife-Cut, Raised Relief & Blade (`neon`, `PENDING`)
+### Fase M2 — Surface Deformation, SDF Cutouts, Knife-Cut, Raised Relief & Blade (`neon`, `DONE` — `crates/tessel-core/src/math/{surface_deform,sdf_cutout,knife_cut,surface_relief,blade}.rs` & `crates/tessel-ai/src/translator/mesh_m2.rs`, diaudit di [`roasted/phases-m2-m3-internal-math-engine-audit_v1.md`](../roasted/phases-m2-m3-internal-math-engine-audit_v1.md))
 1. **Analytic Cube Deformations (`§2.1`):** `Cube → Quad Sphere`, `Cube → All-Quad Half-Cylinder` (*split normals*), dan `Bevel of Cube` ($L_k$ *Superellipse* + *Edge-Only Subdivision*).
 2. **Localized Cutouts & Engraving (`§2.1`):** *Parameterized SDF Subtraction* (kotak, fraksi silinder/bola, organik *noise/spline*, *thin slit* lokal) dan *Localized Knife-Cut Ribbon* (`V-Groove`/`U-Groove` jalur lurus & `S`).
 3. **Relief & Parametric Blade (`§2.1`):** *Murray's Law* veins, *Surface-Crawling* roots/vines (`smin`), *Weld Seam*/emboss, serta *Parametric Cross-Section Loft* bilah tajam (*Flat/Hollow/Convex/Dagger* + tip + gagang).
 
-### Fase M3 — File-Scoped Causal Graph, Multi-Hop & Dirty Propagation (`neon`, `PENDING`)
+### Fase M3 — File-Scoped Causal Graph, Multi-Hop & Dirty Propagation (`neon`, `DONE` — `crates/tessel-core/src/math/causal_graph.rs` & `crates/tessel-ai/src/translator/causal.rs`, diaudit di [`roasted/phases-m2-m3-internal-math-engine-audit_v1.md`](../roasted/phases-m2-m3-internal-math-engine-audit_v1.md))
 1. **Graph & Lineage (`§2.4`):** Bangun graph internal per-proyek (`MainGroup → ChildGroup → Object`, `uses_material`, `instances_prefab`, `attached_to_bone`, `projects_onto`, `illuminates`).
-2. **Query & Cache (`§2.4`):** Traversal `in`/`out`/`both` dengan `max_hops`, *topological sort* + deteksi siklus untuk *dirty propagation*, dan ekspos *impact analysis* ke MCP.
+2. **Query & Cache (`§2.4`):** Traversal `in`/`out`/`both` dengan `max_hops`, *topological sort* + deteksi siklus untuk *dirty propagation*, dan ekspos *impact analysis* ke MCP (`scene_causal_trace`, `scene_causal_impact`).
 
 ### Fase M4 — Deformers, Shell, Curves, Curvature, UV Texel & 3-Point Light (`neon`, `PENDING`)
 1. **Deformers & Shell (`§2.6`):** *Bend*, *Twist*, *Taper*, *3D Lattice / FFD*, dan *Shell / Solidify* dengan *miter-clamped weighted normals*.

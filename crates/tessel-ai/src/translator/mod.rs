@@ -1,9 +1,11 @@
+mod causal;
 mod character;
 mod guards;
 mod helpers;
 mod mesh;
 mod mesh_d1;
 mod mesh_d2;
+mod mesh_m2;
 mod pixel;
 mod project;
 mod scene;
@@ -52,6 +54,8 @@ fn handles_node_name_natively(name: &str) -> bool {
             | "scene_check_overlaps"
             | "scene_set_node_tint"
             | "scene_set_node_shading"
+            | "scene_causal_trace"
+            | "scene_causal_impact"
             | "project_prefab_save"
     )
 }
@@ -272,6 +276,10 @@ pub(crate) fn execute_tool_call_with_runtime(
             active_workspace,
             runtime.progress_tx,
         )
+    } else if name == "scene_causal_trace" {
+        causal::execute_causal_trace(args, scene)
+    } else if name == "scene_causal_impact" {
+        causal::execute_causal_impact(args, scene, history)
     } else if name.starts_with("scene_")
         || name.starts_with("palette_")
         || name.starts_with("history_")

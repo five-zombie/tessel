@@ -924,5 +924,43 @@ pub(super) fn scene_tools() -> Vec<Value> {
                 "required": ["count"]
             }
         }),
+        json!({
+            "name": "scene_causal_trace",
+            "description": "Query the file-scoped internal Causal Graph (MainGroup -> ChildGroup -> Object, uses_material, instances_prefab, attached_to_bone, projects_onto, illuminates) with multi-hop traversal ('in', 'out', 'both') and optional relation filter, or summarize the entire scene graph when no target is supplied (read-only, Phase M3).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Optional target scene node ID" },
+                    "node_name": { "type": "string", "description": "Optional target scene node name or unique glob" },
+                    "entity": { "type": "string", "description": "Optional canonical entity key (node:<id>, material:<1..255>, bone:<id>, main_group:<path>, child_group:<path>, prefab:<name>, decal_texture:<id>)" },
+                    "direction": { "type": "string", "enum": ["in", "out", "both"], "description": "Edge traversal direction (default 'both')" },
+                    "max_hops": { "type": "integer", "minimum": 1, "maximum": 16, "description": "Maximum BFS hop depth (default 2)" },
+                    "relations": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": ["contains_group", "contains_object", "uses_material", "instances_prefab", "attached_to_bone", "projects_onto", "illuminates", "depends_on"]
+                        },
+                        "description": "Optional whitelist of causal relation kinds to follow"
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_causal_impact",
+            "description": "Compute causal blast radius and dirty propagation from one or more source entities/nodes (topological order, impacted nodes, affected modular render groups, lights, decals, cycle detection, and deterministic Command Bus lineage) before deleting, refactoring, or re-baking (read-only, Phase M3).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Single dirty source node ID" },
+                    "node_name": { "type": "string", "description": "Single dirty source node name or unique glob" },
+                    "node_ids": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "description": "Multiple dirty source node IDs" },
+                    "entity": { "type": "string", "description": "Single canonical dirty source entity key (e.g. 'material:4', 'bone:1', 'child_group:group-scenes/a/b')" },
+                    "entities": { "type": "array", "items": { "type": "string" }, "description": "Multiple canonical dirty source entity keys" },
+                    "max_hops": { "type": "integer", "minimum": 1, "maximum": 16, "description": "Maximum causal propagation depth (default 16)" },
+                    "include_lineage": { "type": "boolean", "description": "Include deterministic Command history lineage entries for the target (default true)" }
+                }
+            }
+        }),
     ]
 }

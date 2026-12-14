@@ -191,7 +191,7 @@ fn enrich_workspace_id_schemas(tools: &mut [Value]) {
 
 /// Single source of truth for tool schemas shared by both Direct AI and MCP `tools/list`.
 pub fn tool_definitions() -> Vec<Value> {
-    let mut tools = Vec::with_capacity(233);
+    let mut tools = Vec::with_capacity(240);
     tools.extend(scene::scene_tools());
     tools.extend(voxel::voxel_tools());
     tools.extend(pixel::pixel_tools());
@@ -231,9 +231,9 @@ mod tests {
     use crate::translator::execute_tool_call;
 
     #[test]
-    fn tool_definitions_has_233_unique_tools() {
+    fn tool_definitions_has_240_unique_tools() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 233);
+        assert_eq!(defs.len(), 240);
         let names: HashSet<&str> = defs
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
@@ -3307,5 +3307,228 @@ mod tests {
         assert_eq!(scene.decals.len(), 1);
         history.redo(&mut scene).unwrap();
         assert_eq!(scene.decals.len(), 2);
+    }
+
+    #[test]
+    fn phase_m2_and_m3_mcp_tools_roundtrip_and_undo() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        let export_dir = std::env::temp_dir().join("tessel_m2_m3_mcp_test");
+
+        // 1. M2: mesh_create_surface_deform (quad_sphere, half_cylinder, beveled_cube)
+        let qs = execute_tool_call(
+            "mesh_create_surface_deform",
+            &json!({
+                "name": "HeroSphere",
+                "kind": "quad_sphere",
+                "radius": 0.6,
+                "subdivisions": 4,
+                "morph": 1.0,
+                "palette_index": 4
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("quad_sphere");
+        assert_eq!(qs["ok"], json!(true));
+        assert_eq!(qs["triangles"], json!(192));
+        assert_eq!(qs["is_watertight"], json!(true));
+
+        let hc = execute_tool_call(
+            "mesh_create_surface_deform",
+            &json!({
+                "name": "ArchHalfCyl",
+                "kind": "half_cylinder",
+                "radius": 0.5,
+                "height": 1.2,
+                "subdivisions": 6
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("half_cylinder");
+        assert_eq!(hc["is_watertight"], json!(true));
+
+        let bc = execute_tool_call(
+            "mesh_create_surface_deform",
+            &json!({
+                "name": "ChamferBox",
+                "kind": "beveled_cube",
+                "half_extents": [0.5, 0.5, 0.5],
+                "bevel_radius": 0.1,
+                "profile_k": 1.0,
+                "edge_segments": 1
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("beveled_cube");
+        assert_eq!(bc["triangles"], json!(44));
+        assert_eq!(bc["is_watertight"], json!(true));
+        let box_id = bc["node_id"].as_u64().unwrap();
+
+        // 2. M2: mesh_sdf_cutout (sphere_fraction) + Undo restore
+        let cut = execute_tool_call(
+            "mesh_sdf_cutout",
+            &json!({
+                "name": "CutoutBlock",
+                "cutout_kind": "sphere_fraction",
+                "host_half_extents": [2.0, 2.0, 2.0],
+                "radius": 0.6,
+                "fraction": 0.5,
+                "resolution": 10
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("mesh_sdf_cutout");
+        assert_eq!(cut["ok"], json!(true));
+        assert_eq!(cut["is_watertight"], json!(true));
+        assert!((cut["opening_metric"].as_f64().unwrap() - 0.6).abs() < 1e-4);
+
+        // 3. M2: mesh_engrave_knife_cut (S-curve V-Groove)
+        let knife = execute_tool_call(
+            "mesh_engrave_knife_cut",
+            &json!({
+                "name": "EngravedStone",
+                "host_half_extents": [0.8, 0.8, 0.4],
+                "points_2d": [[-0.4, -0.2], [0.0, 0.2], [0.4, -0.2]],
+                "profile": "v_groove",
+                "max_depth": 0.05,
+                "blade_angle_deg": 60.0
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("mesh_engrave_knife_cut");
+        assert_eq!(knife["ok"], json!(true));
+        assert!(knife["crease_edges"].as_u64().unwrap() > 0);
+
+        // 4. M2: mesh_create_surface_relief (creeping_roots on ChamferBox + weld_seam)
+        let roots = execute_tool_call(
+            "mesh_create_surface_relief",
+            &json!({
+                "name": "BoxRoots",
+                "kind": "creeping_roots",
+                "target_node_id": box_id,
+                "start_point": [0.0, 0.5, 0.5],
+                "direction": [0.0, 1.0, 0.0],
+                "steps": 10,
+                "branch_depth": 2
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("mesh_create_surface_relief roots");
+        assert!(roots["branch_count"].as_u64().unwrap() >= 3);
+
+        // 5. M2: mesh_create_blade (hollow tanto + fuller + guard + handle)
+        let blade = execute_tool_call(
+            "mesh_create_blade",
+            &json!({
+                "name": "TacticalBlade",
+                "grind": "hollow",
+                "tip": "tanto",
+                "fuller": true,
+                "serration": true,
+                "include_guard": true,
+                "include_handle": true
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("mesh_create_blade");
+        assert_eq!(blade["ok"], json!(true));
+        let blade_tris = blade["triangles"].as_u64().unwrap();
+        assert!((250..=1200).contains(&blade_tris));
+        let blade_id = blade["node_id"].as_u64().unwrap();
+
+        // Undo removes blade cleanly, Redo restores it.
+        history.undo(&mut scene).expect("undo blade");
+        assert!(!scene.nodes.contains_key(&tessel_core::NodeId(blade_id)));
+        history.redo(&mut scene).expect("redo blade");
+        assert!(scene.nodes.contains_key(&tessel_core::NodeId(blade_id)));
+
+        // 6. M3: Add a Point light illuminating HeroSphere and query scene_causal_trace + scene_causal_impact
+        let light = execute_tool_call(
+            "scene_add_light",
+            &json!({
+                "name": "KeyPoint",
+                "kind": "point",
+                "position": [0.0, 1.5, 1.5],
+                "range": 10.0
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("scene_add_light");
+        let light_id = light["node_id"].as_u64().unwrap();
+
+        let trace = execute_tool_call(
+            "scene_causal_trace",
+            &json!({ "entity": "material:4", "direction": "in", "max_hops": 2 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("scene_causal_trace material:4");
+        assert_eq!(trace["ok"], json!(true));
+        assert_eq!(trace["mode"], json!("trace"));
+        assert!(!trace["edges"].as_array().unwrap().is_empty());
+
+        let impact = execute_tool_call(
+            "scene_causal_impact",
+            &json!({ "node_id": light_id }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("scene_causal_impact light");
+        assert_eq!(impact["ok"], json!(true));
+        assert_eq!(impact["has_cycles"], json!(false));
+        assert!(impact["dirty_nodes"].as_array().unwrap().len() >= 2);
+
+        // M3 tools must remain permitted while read-only View Renderer is active.
+        execute_tool_call(
+            "viewport_set_view_renderer",
+            &json!({ "active": true }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("enable view renderer");
+        assert!(execute_tool_call(
+            "scene_causal_trace",
+            &json!({}),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_ok());
+        assert!(execute_tool_call(
+            "scene_causal_impact",
+            &json!({ "entity": "material:4" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_ok());
+        // Mutating M2 tool must be blocked in View Renderer mode.
+        assert!(execute_tool_call(
+            "mesh_create_blade",
+            &json!({ "name": "BlockedBlade" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
     }
 }

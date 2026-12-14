@@ -320,7 +320,9 @@ pub fn estimate_command_bytes(cmd: &Command) -> usize {
     let base = size_of::<Command>();
     let payload = match cmd {
         Command::ImportVoxelVolume { volume, .. } => estimate_voxel_volume_bytes(volume),
-        Command::ImportLowPolyMesh { mesh, .. } => estimate_mesh_bytes(mesh),
+        Command::ImportLowPolyMesh { mesh, .. } | Command::ReplaceLowPolyMesh { mesh, .. } => {
+            estimate_mesh_bytes(mesh)
+        }
         Command::SetVoxels { edits, .. } => edits.len().saturating_mul(16),
         Command::DrawPixels { edits, .. } => edits.len().saturating_mul(16),
         Command::SetMeshTexture { texture, .. }

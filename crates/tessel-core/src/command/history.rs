@@ -351,6 +351,11 @@ impl HistoryStack {
         self.undo_stack.len()
     }
 
+    /// Read-only iterator over applied commands in chronological undo-stack order (`M3` lineage).
+    pub fn undo_commands(&self) -> impl Iterator<Item = &Command> {
+        self.undo_stack.iter().map(|rec| &rec.command)
+    }
+
     pub fn redo_len(&self) -> usize {
         self.redo_stack.len()
     }

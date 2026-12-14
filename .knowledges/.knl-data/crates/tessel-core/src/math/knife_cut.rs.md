@@ -1,0 +1,18 @@
+# crates/tessel-core/src/math/knife_cut.rs
+
+- imports: 3 exact, 0 lazy (12 specifiers unresolved)
+- `GrooveProfileKind` (enum, line 31)
+- `GrooveProfileKind.parse` (method, line 40) calls 0 linked, 5 skipped (local-receiver 3, external-callee 2)
+- `GrooveProfileKind.as_str` (method, line 48)
+- `PolylineGrooveSample` (struct, line 58)
+- `KnifeCutParams` (struct, line 73)
+- `KnifeCutParams.default` (method, line 97) calls 0 linked, 1 skipped (external-callee 1)
+- `KnifeCutResult` (struct, line 118)
+- `resolve_knife_half_width` (function, line 127) calls 6 linked, 5 skipped (external-callee 2, local-receiver 3)
+- `polyline_closest_point_2d` (function, line 152) calls 1 linked, 17 skipped (local-receiver 15, external-callee 2)
+- `eval_tapered_groove_depth` (function, line 202) calls 2 linked, 2 skipped (local-receiver 2)
+- `eval_groove_displacement` (function, line 213) calls 1 linked, 4 skipped (local-receiver 4)
+- `sdf_knife_groove_wedge` (function, line 252) calls 2 linked, 12 skipped (local-receiver 11, external-callee 1)
+- `resample_groove_path_2d` (function, line 289) calls 1 linked, 17 skipped (local-receiver 15, external-callee 2)
+- `compute_miter_offsets_2d` (function, line 315) calls 0 linked, 14 skipped (local-receiver 12, external-callee 2)
+- `generate_knife_cut_mesh` (function, line 353) calls 18 linked, 114 skipped (local-receiver 86, external-callee 28)

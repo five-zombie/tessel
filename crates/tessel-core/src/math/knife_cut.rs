@@ -1,0 +1,648 @@
+//! Localized Knife-Cut Ribbon & V/U-Groove Engraving Math (`M2` / `§2.1`).
+//!
+//! Computes exact perpendicular distance & normalized arc-length along straight lines or
+//! connected S-curve polylines, tapered V-Groove / U-Groove depth profiles with optional
+//! lip micro-ridge, miter-clamped ribbon geometry (`~6 × segments` tris for V-Groove),
+//! and an SDF V-wedge subtraction fallback when a cut penetrates a box edge.
+
+use glam::{Vec2, Vec3};
+use serde::{Deserialize, Serialize};
+
+use crate::error::CoreError;
+use crate::mesh::{check_generated_triangle_limit, Face, LowPolyMesh};
+use crate::palette::PaletteIndex;
+
+use super::nano::{
+    ensure_finite_f32, ensure_finite_vec2, ensure_finite_vec3, smoothstep, MATH_EPSILON,
+};
+use super::procedural::sample_catmull_rom_chain;
+use super::sdf_cutout::CutoutFaceAxis;
+use super::spatial2d::closest_point_on_segment_2d;
+
+/// Maximum polyline control points accepted by knife-cut engraving.
+pub const MAX_KNIFE_CUT_POINTS: usize = 256;
+
+/// Maximum miter extension factor at sharp S-curve bends (prevents self-intersecting spikes).
+pub const MAX_MITER_LIMIT: f32 = 2.0;
+
+/// Groove cross-section profile (`§2.1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrooveProfileKind {
+    /// Sharp V-shaped knife cut: `Δh = -D(u) * (1 - r)`.
+    #[default]
+    VGroove,
+    /// Rounded U-shaped chisel/carving groove: `Δh = -D(u) * sqrt(1 - r²)`.
+    UGroove,
+}
+
+impl GrooveProfileKind {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "v" | "v_groove" | "v-groove" | "sharp" => Some(Self::VGroove),
+            "u" | "u_groove" | "u-groove" | "round" | "blunt" => Some(Self::UGroove),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::VGroove => "v_groove",
+            Self::UGroove => "u_groove",
+        }
+    }
+}
+
+/// Closest-point query result along a 2D polyline groove path (`§2.1`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PolylineGrooveSample {
+    /// Perpendicular distance `d_⊥` from query point to the polyline.
+    pub perp_distance: f32,
+    /// Normalized arc-length parameter `u ∈ [0, 1]` from start to end of the polyline.
+    pub arc_u: f32,
+    /// Closest point on the polyline.
+    pub closest_point: Vec2,
+    /// Unit tangent along the polyline at `closest_point`.
+    pub tangent: Vec2,
+    /// Signed lateral distance (positive to the left of `tangent`).
+    pub signed_offset: f32,
+}
+
+/// Parameters for localized knife-cut ribbon engraving on a slab / box face (`§2.1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnifeCutParams {
+    pub host_center: Vec3,
+    pub host_half_extents: Vec3,
+    pub face_axis: CutoutFaceAxis,
+    /// 2D path coordinates in face-local `(u, v)` space (`[-e_u, +e_u] × [-e_v, +e_v]`).
+    pub points_2d: Vec<Vec2>,
+    pub profile: GrooveProfileKind,
+    /// Maximum groove depth `D > 0`.
+    pub max_depth: f32,
+    /// Explicit half-width `w`; when `None`, computed from `max_depth * tan(blade_angle_deg / 2)`.
+    pub half_width: Option<f32>,
+    /// Blade bevel angle `α` in degrees (`5.0..=160.0`, default `60.0`) used when `half_width` is `None`.
+    pub blade_angle_deg: f32,
+    /// Normalized tip-taper fraction `τ ∈ [0.0, 0.49]` (default `0.15`).
+    pub tip_taper: f32,
+    /// Optional subtle raised lip micro-ridge height at `r ≈ 1.0` (`>= 0.0`).
+    pub lip_ridge_height: f32,
+    /// Smooth Catmull-Rom subdivisions per input segment (`1` = raw polyline, `>= 2` = smooth S-curve).
+    pub subdivisions_per_segment: u32,
+    pub material: PaletteIndex,
+    pub max_triangles: Option<usize>,
+}
+
+impl Default for KnifeCutParams {
+    fn default() -> Self {
+        Self {
+            host_center: Vec3::ZERO,
+            host_half_extents: Vec3::splat(0.5),
+            face_axis: CutoutFaceAxis::PosZ,
+            points_2d: vec![Vec2::new(-0.3, 0.0), Vec2::new(0.3, 0.0)],
+            profile: GrooveProfileKind::VGroove,
+            max_depth: 0.06,
+            half_width: None,
+            blade_angle_deg: 60.0,
+            tip_taper: 0.15,
+            lip_ridge_height: 0.0,
+            subdivisions_per_segment: 4,
+            material: PaletteIndex::DEFAULT_ACTIVE,
+            max_triangles: None,
+        }
+    }
+}
+
+/// Output summary & generated mesh for localized knife-cut ribbon engraving (`§2.1`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct KnifeCutResult {
+    pub mesh: LowPolyMesh,
+    pub groove_length: f32,
+    pub effective_half_width: f32,
+    pub ribbon_segments: usize,
+}
+
+/// Computes effective groove half-width `w = D * tan(α / 2)` when `explicit_half_width` is `None`.
+#[inline]
+pub fn resolve_knife_half_width(
+    max_depth: f32,
+    explicit_half_width: Option<f32>,
+    blade_angle_deg: f32,
+) -> Result<f32, CoreError> {
+    ensure_finite_f32(max_depth)?;
+    ensure_finite_f32(blade_angle_deg)?;
+    if max_depth <= MATH_EPSILON {
+        return Err(CoreError::OutOfBounds);
+    }
+    if let Some(w) = explicit_half_width {
+        ensure_finite_f32(w)?;
+        if w <= MATH_EPSILON {
+            return Err(CoreError::OutOfBounds);
+        }
+        return Ok(w);
+    }
+    if !(5.0..=160.0).contains(&blade_angle_deg) {
+        return Err(CoreError::OutOfBounds);
+    }
+    Ok(max_depth * (blade_angle_deg.to_radians() * 0.5).tan())
+}
+
+/// Evaluates closest point, perpendicular distance `d_⊥`, and normalized arc-length `u ∈ [0, 1]`
+/// from 2D query point `p` to a connected polyline `points` (`§2.1`).
+pub fn polyline_closest_point_2d(p: Vec2, points: &[Vec2]) -> Option<PolylineGrooveSample> {
+    if points.len() < 2 {
+        return None;
+    }
+    let mut cum_len = Vec::with_capacity(points.len());
+    cum_len.push(0.0f32);
+    let mut total_len = 0.0f32;
+    for i in 0..(points.len() - 1) {
+        total_len += points[i].distance(points[i + 1]);
+        cum_len.push(total_len);
+    }
+    if total_len <= MATH_EPSILON {
+        return None;
+    }
+
+    let mut best_dist_sq = f32::INFINITY;
+    let mut best_sample = None;
+
+    for i in 0..(points.len() - 1) {
+        let a = points[i];
+        let b = points[i + 1];
+        let seg = b - a;
+        let seg_len = seg.length();
+        if seg_len <= MATH_EPSILON {
+            continue;
+        }
+        let closest = closest_point_on_segment_2d(p, a, b);
+        let diff = p - closest;
+        let dist_sq = diff.length_squared();
+        if dist_sq < best_dist_sq {
+            best_dist_sq = dist_sq;
+            let local_t = ((closest - a).dot(seg) / (seg_len * seg_len)).clamp(0.0, 1.0);
+            let arc_u = ((cum_len[i] + local_t * seg_len) / total_len).clamp(0.0, 1.0);
+            let tangent = seg / seg_len;
+            let left_n = Vec2::new(-tangent.y, tangent.x);
+            let signed_offset = diff.dot(left_n);
+            best_sample = Some(PolylineGrooveSample {
+                perp_distance: dist_sq.sqrt(),
+                arc_u,
+                closest_point: closest,
+                tangent,
+                signed_offset,
+            });
+        }
+    }
+    best_sample
+}
+
+/// Evaluates the tapered knife depth `D(u) = D * smoothstep(0, τ, u) * smoothstep(0, τ, 1 - u)`.
+#[inline]
+pub fn eval_tapered_groove_depth(max_depth: f32, arc_u: f32, tip_taper: f32) -> f32 {
+    let tau = tip_taper.clamp(0.0, 0.49);
+    if tau <= MATH_EPSILON {
+        return max_depth;
+    }
+    let u = arc_u.clamp(0.0, 1.0);
+    max_depth * smoothstep(0.0, tau, u) * smoothstep(0.0, tau, 1.0 - u)
+}
+
+/// Evaluates the groove height displacement `Δh` at perpendicular distance `d_perp` and normalized
+/// arc-length `arc_u` for `VGroove` or `UGroove` with optional lip micro-ridge (`§2.1`).
+pub fn eval_groove_displacement(
+    d_perp: f32,
+    arc_u: f32,
+    max_depth: f32,
+    half_width: f32,
+    tip_taper: f32,
+    profile: GrooveProfileKind,
+    lip_ridge_height: f32,
+) -> f32 {
+    if half_width <= MATH_EPSILON {
+        return 0.0;
+    }
+    let depth_u = eval_tapered_groove_depth(max_depth, arc_u, tip_taper);
+    let r = (d_perp / half_width).max(0.0);
+    let groove_dh = if r >= 1.0 {
+        0.0
+    } else {
+        match profile {
+            GrooveProfileKind::VGroove => -depth_u * (1.0 - r),
+            GrooveProfileKind::UGroove => -depth_u * (1.0 - r * r).max(0.0).sqrt(),
+        }
+    };
+    let lip_dh = if lip_ridge_height > MATH_EPSILON {
+        let taper_factor = if max_depth > MATH_EPSILON {
+            depth_u / max_depth
+        } else {
+            1.0
+        };
+        let delta = (r - 1.0) / 0.18;
+        lip_ridge_height * taper_factor * (-delta * delta).exp()
+    } else {
+        0.0
+    };
+    groove_dh + lip_dh
+}
+
+/// SDF fallback for a V-wedge / U-groove cut along a 2D polyline on `face_axis` (used when a
+/// knife cut penetrates through the side edge of a box, `§2.1`).
+#[allow(clippy::too_many_arguments)]
+pub fn sdf_knife_groove_wedge(
+    local_p: Vec3,
+    host_half_extents: Vec3,
+    face_axis: CutoutFaceAxis,
+    points_2d: &[Vec2],
+    max_depth: f32,
+    half_width: f32,
+    tip_taper: f32,
+    profile: GrooveProfileKind,
+) -> f32 {
+    let (u_ax, v_ax, n_ax) = face_axis.basis();
+    let face_h = face_axis.face_coord(host_half_extents);
+    let uv = Vec2::new(local_p.dot(u_ax), local_p.dot(v_ax));
+    let height_above_face = local_p.dot(n_ax) - face_h;
+    let Some(sample) = polyline_closest_point_2d(uv, points_2d) else {
+        return f32::INFINITY;
+    };
+    let dh = eval_groove_displacement(
+        sample.perp_distance,
+        sample.arc_u,
+        max_depth,
+        half_width,
+        tip_taper,
+        profile,
+        0.0,
+    );
+    if dh >= -MATH_EPSILON {
+        let outside_r = (sample.perp_distance - half_width).max(0.0);
+        let below = (-height_above_face).max(0.0);
+        return (outside_r * outside_r + below * below).sqrt().max(1e-4);
+    }
+    // Inside groove footprint: carved volume is between `face_h + dh` and `+∞` above the face.
+    let dist_from_bottom = (face_h + dh) - local_p.dot(n_ax);
+    let dist_from_wall = sample.perp_distance - half_width;
+    dist_from_bottom.max(dist_from_wall)
+}
+
+fn resample_groove_path_2d(points: &[Vec2], subdivisions_per_segment: u32) -> Vec<Vec2> {
+    if points.len() <= 2 || subdivisions_per_segment <= 1 {
+        if points.len() == 2 && subdivisions_per_segment > 1 {
+            let steps = subdivisions_per_segment.clamp(1, 32) as usize;
+            let mut out = Vec::with_capacity(steps + 1);
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                out.push(points[0].lerp(points[1], t));
+            }
+            return out;
+        }
+        return points.to_vec();
+    }
+    let pts3: Vec<Vec3> = points.iter().map(|p| Vec3::new(p.x, p.y, 0.0)).collect();
+    let sampled = sample_catmull_rom_chain(
+        &pts3,
+        subdivisions_per_segment.clamp(1, 16) as usize,
+        false,
+        0.5,
+    )
+    .unwrap_or(pts3);
+    sampled.into_iter().map(|p| Vec2::new(p.x, p.y)).collect()
+}
+
+/// Computes miter-clamped 2D left-normal offset vectors at every vertex of a polyline so sharp
+/// `S`-curve bends never self-intersect (`§2.1`).
+fn compute_miter_offsets_2d(path: &[Vec2], half_width: f32) -> Vec<Vec2> {
+    let n = path.len();
+    let mut offsets = Vec::with_capacity(n);
+    for i in 0..n {
+        let t_prev = if i > 0 {
+            (path[i] - path[i - 1]).normalize_or_zero()
+        } else {
+            Vec2::ZERO
+        };
+        let t_next = if i + 1 < n {
+            (path[i + 1] - path[i]).normalize_or_zero()
+        } else {
+            Vec2::ZERO
+        };
+        let n_prev = Vec2::new(-t_prev.y, t_prev.x);
+        let n_next = Vec2::new(-t_next.y, t_next.x);
+        let offset = if t_prev.length_squared() <= MATH_EPSILON {
+            n_next * half_width
+        } else if t_next.length_squared() <= MATH_EPSILON {
+            n_prev * half_width
+        } else {
+            let bisector = (n_prev + n_next).normalize_or_zero();
+            if bisector.length_squared() <= MATH_EPSILON {
+                n_next * half_width
+            } else {
+                let denom = bisector.dot(n_next).max(1.0 / MAX_MITER_LIMIT);
+                let miter_len = (half_width / denom).min(half_width * MAX_MITER_LIMIT);
+                bisector * miter_len
+            }
+        };
+        offsets.push(offset);
+    }
+    offsets
+}
+
+/// Generates a localized Knife-Cut Ribbon engraved onto the specified face of a Low-Poly host box
+/// (`~6 × segments` tris for V-Groove ribbon + clean perimeter framing + hard-edge crease records,
+/// `§2.1`).
+pub fn generate_knife_cut_mesh(params: &KnifeCutParams) -> Result<KnifeCutResult, CoreError> {
+    ensure_finite_vec3(params.host_center)?;
+    ensure_finite_vec3(params.host_half_extents)?;
+    ensure_finite_f32(params.max_depth)?;
+    ensure_finite_f32(params.tip_taper)?;
+    ensure_finite_f32(params.lip_ridge_height)?;
+    if params.host_half_extents.min_element() <= MATH_EPSILON
+        || params.points_2d.len() < 2
+        || params.points_2d.len() > MAX_KNIFE_CUT_POINTS
+        || params.lip_ridge_height < 0.0
+    {
+        return Err(CoreError::OutOfBounds);
+    }
+    for &p in &params.points_2d {
+        ensure_finite_vec2(p)?;
+    }
+
+    let half_w =
+        resolve_knife_half_width(params.max_depth, params.half_width, params.blade_angle_deg)?;
+
+    let (u_ax, v_ax, n_ax) = params.face_axis.basis();
+    let face_u_ext = u_ax.abs().dot(params.host_half_extents);
+    let face_v_ext = v_ax.abs().dot(params.host_half_extents);
+    let face_n_ext = n_ax.abs().dot(params.host_half_extents);
+
+    let safe_depth = params.max_depth.min((face_n_ext * 1.9).max(MATH_EPSILON));
+
+    let path = resample_groove_path_2d(&params.points_2d, params.subdivisions_per_segment);
+    if path.len() < 2 {
+        return Err(CoreError::OutOfBounds);
+    }
+
+    let mut cum_len = Vec::with_capacity(path.len());
+    cum_len.push(0.0f32);
+    let mut total_len = 0.0f32;
+    for i in 0..(path.len() - 1) {
+        total_len += path[i].distance(path[i + 1]);
+        cum_len.push(total_len);
+    }
+    if total_len <= MATH_EPSILON {
+        return Err(CoreError::OutOfBounds);
+    }
+
+    // Clamp groove path comfortably within host face margins so ribbon stays strictly inside the face.
+    let margin = half_w * 0.1 + 1e-4;
+    let clamped_path: Vec<Vec2> = path
+        .iter()
+        .map(|&p| {
+            Vec2::new(
+                p.x.clamp(
+                    -(face_u_ext - margin).max(0.0),
+                    (face_u_ext - margin).max(0.0),
+                ),
+                p.y.clamp(
+                    -(face_v_ext - margin).max(0.0),
+                    (face_v_ext - margin).max(0.0),
+                ),
+            )
+        })
+        .collect();
+
+    let offsets = compute_miter_offsets_2d(&clamped_path, half_w);
+
+    // Cross-section stations `r ∈ [-1, +1]`:
+    // VGroove: 3 stations (-1.0 left lip, 0.0 center crease, +1.0 right lip) -> 2 quads/seg = 4 tris/seg (+ caps ~6 tris/seg).
+    // UGroove: 5 stations (-1.0, -0.5, 0.0, +0.5, +1.0) -> 4 quads/seg for smooth concave U trough.
+    let stations: &[f32] = match params.profile {
+        GrooveProfileKind::VGroove => &[-1.0, 0.0, 1.0],
+        GrooveProfileKind::UGroove => &[-1.0, -0.5, 0.0, 0.5, 1.0],
+    };
+    let cols = stations.len();
+    let rows = clamped_path.len();
+    let est_tris = (rows - 1) * (cols - 1) * 2 + 24;
+    check_generated_triangle_limit("knife_cut_ribbon", est_tris, params.max_triangles)?;
+
+    let mut vertices: Vec<Vec3> = Vec::with_capacity(rows * cols + 16);
+    let mut faces: Vec<Face> = Vec::with_capacity((rows - 1) * (cols - 1) + 16);
+    let mut crease_edges: Vec<(usize, usize)> = Vec::new();
+    let mat = params.material;
+
+    let to_world = |uv: Vec2, dh: f32| -> Vec3 {
+        params.host_center + u_ax * uv.x + v_ax * uv.y + n_ax * (face_n_ext + dh)
+    };
+
+    // Build ribbon vertices: rows × cols.
+    for (row_i, (&center_uv, &miter_off)) in clamped_path.iter().zip(offsets.iter()).enumerate() {
+        let u_arc = (cum_len[row_i] / total_len).clamp(0.0, 1.0);
+        for &s in stations {
+            let uv = Vec2::new(
+                (center_uv.x + miter_off.x * s).clamp(-face_u_ext, face_u_ext),
+                (center_uv.y + miter_off.y * s).clamp(-face_v_ext, face_v_ext),
+            );
+            let dh = eval_groove_displacement(
+                s.abs() * half_w,
+                u_arc,
+                safe_depth,
+                half_w,
+                params.tip_taper,
+                params.profile,
+                params.lip_ridge_height,
+            );
+            vertices.push(to_world(uv, dh));
+        }
+    }
+
+    // Emit ribbon quads (oriented outward along +n_ax).
+    let center_col = cols / 2;
+    for r in 0..(rows - 1) {
+        for c in 0..(cols - 1) {
+            let v00 = r * cols + c;
+            let v01 = r * cols + (c + 1);
+            let v11 = (r + 1) * cols + (c + 1);
+            let v10 = (r + 1) * cols + c;
+            let p0 = vertices[v00];
+            let p1 = vertices[v01];
+            let p2 = vertices[v11];
+            let quad = if (p1 - p0).cross(p2 - p0).dot(n_ax) >= 0.0 {
+                vec![v00, v01, v11, v10]
+            } else {
+                vec![v00, v10, v11, v01]
+            };
+            faces.push(Face::new(quad, mat));
+        }
+        // Record hard crease edges along the center V bottom and both outer lips.
+        for crease_c in [0usize, center_col, cols - 1] {
+            let a = r * cols + crease_c;
+            let b = (r + 1) * cols + crease_c;
+            crease_edges.push(if a < b { (a, b) } else { (b, a) });
+        }
+    }
+
+    // Emit the 5 untouched outer faces + top-face perimeter frame of the host box so the
+    // engraved block is immediately previewable and editable in the viewport.
+    let base_idx = vertices.len();
+    let corners_uv = [
+        Vec2::new(-face_u_ext, -face_v_ext),
+        Vec2::new(face_u_ext, -face_v_ext),
+        Vec2::new(face_u_ext, face_v_ext),
+        Vec2::new(-face_u_ext, face_v_ext),
+    ];
+    // Top face corners (indices base_idx..base_idx+4) and bottom face corners (base_idx+4..base_idx+8).
+    for &uv in &corners_uv {
+        vertices.push(to_world(uv, 0.0));
+    }
+    for &uv in &corners_uv {
+        vertices.push(params.host_center + u_ax * uv.x + v_ax * uv.y - n_ax * face_n_ext);
+    }
+
+    let t0 = base_idx;
+    let t1 = base_idx + 1;
+    let t2 = base_idx + 2;
+    let t3 = base_idx + 3;
+    let b0 = base_idx + 4;
+    let b1 = base_idx + 5;
+    let b2 = base_idx + 6;
+    let b3 = base_idx + 7;
+
+    let push_box_face = |faces: &mut Vec<Face>, mut q: [usize; 4], hint: Vec3| {
+        let n = (vertices[q[1]] - vertices[q[0]]).cross(vertices[q[2]] - vertices[q[0]]);
+        if n.dot(hint) < 0.0 {
+            q.reverse();
+        }
+        faces.push(Face::new(q.to_vec(), mat));
+    };
+
+    // Back face (-n_ax) and 4 side walls (±u_ax, ±v_ax).
+    push_box_face(&mut faces, [b0, b3, b2, b1], -n_ax);
+    push_box_face(&mut faces, [b0, b1, t1, t0], -v_ax);
+    push_box_face(&mut faces, [b1, b2, t2, t1], u_ax);
+    push_box_face(&mut faces, [b2, b3, t3, t2], v_ax);
+    push_box_face(&mut faces, [b3, b0, t0, t3], -u_ax);
+
+    // Stitch the outer lip perimeter of the groove ribbon cleanly to the 4 top-face box corners
+    // using a deterministic fan around the ribbon boundary loop (zero T-junctions on the slab!).
+    let mut ribbon_loop: Vec<usize> = Vec::with_capacity(rows * 2 + cols * 2);
+    // Start end cap: left -> right
+    for c in 0..cols {
+        ribbon_loop.push(c);
+    }
+    // Right lip: row 1..rows
+    for r in 1..rows {
+        ribbon_loop.push(r * cols + (cols - 1));
+    }
+    // End cap: right-1 -> 0
+    for c in (0..(cols - 1)).rev() {
+        ribbon_loop.push((rows - 1) * cols + c);
+    }
+    // Left lip: row rows-2 ..= 1
+    for r in (1..(rows - 1)).rev() {
+        ribbon_loop.push(r * cols);
+    }
+
+    // Assign each ribbon loop vertex to its nearest top-face corner (projected in UV) and stitch
+    // triangles between consecutive loop vertices and corner transitions.
+    if ribbon_loop.len() >= 3 {
+        let corner_ids = [t0, t1, t2, t3];
+        let project_uv = |vi: usize| -> Vec2 {
+            let rel = vertices[vi] - params.host_center;
+            Vec2::new(rel.dot(u_ax), rel.dot(v_ax))
+        };
+        let corner_angle = |p: Vec2| -> f32 { p.y.atan2(p.x) };
+        let loop_center = ribbon_loop
+            .iter()
+            .fold(Vec2::ZERO, |acc, &vi| acc + project_uv(vi))
+            / (ribbon_loop.len() as f32);
+
+        // Ensure loop runs CCW around `loop_center` in (u, v) space so perimeter triangles face +n_ax.
+        let mut signed_area = 0.0f32;
+        for i in 0..ribbon_loop.len() {
+            let a = project_uv(ribbon_loop[i]) - loop_center;
+            let b = project_uv(ribbon_loop[(i + 1) % ribbon_loop.len()]) - loop_center;
+            signed_area += a.x * b.y - a.y * b.x;
+        }
+        if signed_area < 0.0 {
+            ribbon_loop.reverse();
+        }
+
+        // Order corners CCW by angle around `loop_center`: t0 (-,-), t1 (+,-), t2 (+,+), t3 (-,+).
+        let corner_angles: [f32; 4] = [
+            corner_angle(corners_uv[0] - loop_center),
+            corner_angle(corners_uv[1] - loop_center),
+            corner_angle(corners_uv[2] - loop_center),
+            corner_angle(corners_uv[3] - loop_center),
+        ];
+
+        let nearest_corner = |p: Vec2| -> usize {
+            let ang = corner_angle(p - loop_center);
+            let mut best_k = 0usize;
+            let mut best_diff = f32::INFINITY;
+            for (k, &ca) in corner_angles.iter().enumerate() {
+                let mut diff = (ang - ca).abs();
+                if diff > std::f32::consts::PI {
+                    diff = std::f32::consts::TAU - diff;
+                }
+                if diff < best_diff {
+                    best_diff = diff;
+                    best_k = k;
+                }
+            }
+            best_k
+        };
+
+        let loop_corners: Vec<usize> = ribbon_loop
+            .iter()
+            .map(|&vi| nearest_corner(project_uv(vi)))
+            .collect();
+
+        let mut push_top_tri = |mut tri: [usize; 3]| {
+            if tri[0] == tri[1] || tri[1] == tri[2] || tri[2] == tri[0] {
+                return;
+            }
+            let n =
+                (vertices[tri[1]] - vertices[tri[0]]).cross(vertices[tri[2]] - vertices[tri[0]]);
+            if n.length_squared() <= 1e-12 {
+                return;
+            }
+            if n.dot(n_ax) < 0.0 {
+                tri.swap(1, 2);
+            }
+            faces.push(Face::new(tri.to_vec(), mat));
+        };
+
+        let m = ribbon_loop.len();
+        for i in 0..m {
+            let next = (i + 1) % m;
+            let vi = ribbon_loop[i];
+            let vj = ribbon_loop[next];
+            let ci = loop_corners[i];
+            let cj = loop_corners[next];
+            push_top_tri([vi, corner_ids[ci], vj]);
+            let mut cur = ci;
+            let mut guard = 0;
+            while cur != cj && guard < 4 {
+                let next_c = (cur + 1) % 4;
+                push_top_tri([vj, corner_ids[cur], corner_ids[next_c]]);
+                cur = next_c;
+                guard += 1;
+            }
+        }
+    }
+
+    crease_edges.sort_unstable();
+    crease_edges.dedup();
+
+    let mut mesh = LowPolyMesh::from_geometry(vertices, faces);
+    mesh.smooth_shading = true;
+    mesh.auto_smooth_angle_deg = Some(35.0);
+    mesh.crease_edges = crease_edges;
+
+    Ok(KnifeCutResult {
+        mesh,
+        groove_length: total_len,
+        effective_half_width: half_w,
+        ribbon_segments: rows - 1,
+    })
+}

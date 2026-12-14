@@ -200,6 +200,11 @@ pub enum Command {
         name: String,
         mesh: Box<LowPolyMesh>,
     },
+    /// Replaces an existing `LowPolyMesh` payload atomically with full undo support (`M2`).
+    ReplaceLowPolyMesh {
+        node_id: NodeId,
+        mesh: Box<LowPolyMesh>,
+    },
     /// Creates a crossed-plane or camera-facing alpha billboard card (`D2b`).
     CreateBillboardMesh {
         name: String,
@@ -1486,6 +1491,7 @@ impl Command {
             | Self::CreateCurveTubeMesh { .. }
             | Self::CreateSweepMesh { .. }
             | Self::ImportLowPolyMesh { .. }
+            | Self::ReplaceLowPolyMesh { .. }
             | Self::CreateBillboardMesh { .. }
             | Self::ExtrudeMeshFace { .. }
             | Self::ExtrudeMeshFaces { .. }

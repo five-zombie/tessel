@@ -129,6 +129,20 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 previous_selection,
             }
         }
+        Command::ReplaceLowPolyMesh { node_id, mesh } => {
+            let current = scene
+                .lowpoly_meshes
+                .get(node_id)
+                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
+                .clone();
+            let mut next = (**mesh).clone();
+            next.mark_dirty();
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
+            UndoDelta::RestoreLowPolyMesh {
+                node_id: *node_id,
+                previous_mesh: current,
+            }
+        }
         Command::ExtrudeMeshFace {
             node_id,
             face_id,

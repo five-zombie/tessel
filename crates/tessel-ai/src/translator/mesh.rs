@@ -5205,6 +5205,19 @@ pub(super) fn execute(
             super::mesh_d2::execute_create_billboard(args, scene, history, target_group)
         }
         "mesh_unwrap_auto" => super::mesh_d2::execute_unwrap_auto(args, scene, history),
+        "mesh_create_surface_deform" => {
+            super::mesh_m2::execute_create_surface_deform(args, scene, history, target_group)
+        }
+        "mesh_sdf_cutout" => super::mesh_m2::execute_sdf_cutout(args, scene, history, target_group),
+        "mesh_engrave_knife_cut" => {
+            super::mesh_m2::execute_engrave_knife_cut(args, scene, history, target_group)
+        }
+        "mesh_create_surface_relief" => {
+            super::mesh_m2::execute_create_surface_relief(args, scene, history, target_group)
+        }
+        "mesh_create_blade" => {
+            super::mesh_m2::execute_create_blade(args, scene, history, target_group)
+        }
         other => Err(AiError::UnknownTool(other.to_string())),
     }
 }
