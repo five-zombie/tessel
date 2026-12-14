@@ -71,6 +71,7 @@ struct StudioState {
     converter_dialog: ui::converter_dialog::ConverterDialogState,
     settings_dialog: ui::settings_dialog::SettingsDialogState,
     mcp_dialog: ui::mcp_dialog::McpDialogState,
+    pixel_preview: ui::pixel_preview::PixelPreviewState,
     ai_state: ui::inspector::DirectAiUiState,
     command_palette: ui::command_palette::CommandPaletteState,
     quick_start: ui::quick_start::QuickStartState,
@@ -1981,6 +1982,7 @@ impl Default for StudioState {
             converter_dialog: ui::converter_dialog::ConverterDialogState::default(),
             settings_dialog,
             mcp_dialog: ui::mcp_dialog::McpDialogState::default(),
+            pixel_preview: ui::pixel_preview::PixelPreviewState::default(),
             ai_state,
             command_palette: ui::command_palette::CommandPaletteState::default(),
             quick_start: ui::quick_start::QuickStartState {
@@ -2678,6 +2680,7 @@ impl GpuState {
                     mcp_port,
                     is_studio_workspace,
                     &mut studio.settings.ui_visibility,
+                    studio.pixel_preview.open,
                 )
             };
             if bar.ui_visibility_changed {
@@ -2996,6 +2999,12 @@ impl GpuState {
                 ui::shortcuts_dialog::show_shortcuts_dialog(ctx, &mut studio.shortcuts_open);
             }
             ui::quick_start::show_about_dialog(ctx, &mut studio.about_open);
+            ui::pixel_preview::show_pixel_preview(
+                ctx,
+                &studio.tabs.active().scene,
+                is_studio_workspace,
+                &mut studio.pixel_preview,
+            );
             {
                 let tab = studio.tabs.active_mut();
                 ui::command_palette::show_command_palette(
@@ -4206,8 +4215,13 @@ impl GpuState {
         }
 
         if top_actions.toggle_view_renderer {
-            let currently_active = studio.tabs.active().scene.view_renderer.active;
-            studio.set_view_renderer_mode(!currently_active, None, Some(&self.egui_ctx));
+            let tab = studio.tabs.active();
+            if !tab.is_studio_workspace() && tab.scene.active_mode == tessel_core::AppMode::Pixel {
+                studio.pixel_preview.open = !studio.pixel_preview.open;
+            } else {
+                let currently_active = tab.scene.view_renderer.active;
+                studio.set_view_renderer_mode(!currently_active, None, Some(&self.egui_ctx));
+            }
             ui_dirty_post_ui = true;
         }
         match vr_bar_action {

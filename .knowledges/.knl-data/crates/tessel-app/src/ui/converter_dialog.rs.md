@@ -11,5 +11,6 @@
 - `ConverterAction` (enum, line 92)
 - `asset_type_label` (function, line 100)
 - `bundle_kind_badge` (function, line 112)
-- `show_converter_dialog` (function, line 120) calls 2 linked, 202 skipped (local-receiver 168, external-callee 34)
-- `converter_dialog_prepopulates_legacy_file_and_renders_results` (function, line 471) calls 2 linked, 16 skipped (local-receiver 7, external-callee 9)
+- `show_converter_dialog` (function, line 120) calls 2 linked, 211 skipped (local-receiver 175, external-callee 36)
+- `converter_dialog_prepopulates_legacy_file_and_renders_results` (function, line 496) calls 2 linked, 16 skipped (local-receiver 7, external-callee 9)
+- `arp2_converter_dialog_highlights_drop_zone_on_hovered_files` (function, line 540) calls 2 linked, 9 skipped (local-receiver 8, external-callee 1)

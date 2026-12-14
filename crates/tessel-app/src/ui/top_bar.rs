@@ -41,6 +41,7 @@ pub fn show_top_bar(
     mcp_port: Option<u16>,
     is_studio_workspace: bool,
     ui_vis: &mut UiVisibilitySettings,
+    pixel_preview_open: bool,
 ) -> TopBarActions {
     let mut actions = TopBarActions::default();
     let frame = Frame::NONE
@@ -76,6 +77,7 @@ pub fn show_top_bar(
                     export_open,
                     is_studio_workspace,
                     view_locked,
+                    pixel_preview_open,
                     ui_vis,
                     &mut actions,
                 );
@@ -153,16 +155,19 @@ pub fn show_top_bar(
 
                     let poly_selected = scene.active_mode == AppMode::LowPoly;
                     let active_tier = scene.single_asset_type_file();
-                    let poly_label = if poly_selected {
-                        format!("{} {} ▾", ToolIcon::ModeLowPoly.glyph(), active_tier.label())
+                    let poly_tooltip = if poly_selected {
+                        format!(
+                            "Poly ({}) — Click to switch between Low-Poly and Mid-Poly",
+                            active_tier.label()
+                        )
                     } else {
-                        format!("{} Poly ▾", ToolIcon::ModeLowPoly.glyph())
+                        "Poly — Start in Low-Poly or Mid-Poly (1-click upgrade available in Inspector)"
+                            .to_string()
                     };
                     ui.add_enabled_ui(!view_locked, |ui| {
                         let poly_btn = ui.menu_button(
-                            RichText::new(poly_label)
-                                .strong()
-                                .size(11.5)
+                            RichText::new(ToolIcon::ModeLowPoly.glyph())
+                                .size(15.0)
                                 .color(if poly_selected {
                                     tokens::PRIMARY
                                 } else {
@@ -192,9 +197,7 @@ pub fn show_top_bar(
                                 }
                             },
                         );
-                        poly_btn.response.on_hover_text(
-                            "Poly ▾ — Start in Low-Poly or Mid-Poly (1-click upgrade available in Inspector)",
-                        );
+                        poly_btn.response.on_hover_text(poly_tooltip);
                     });
 
                     let char_selected = scene.active_mode == AppMode::Character;
@@ -295,29 +298,40 @@ pub fn show_top_bar(
                 }
 
                 ui.separator();
+                let is_standalone_pixel =
+                    !is_studio_workspace && scene.active_mode == AppMode::Pixel;
+                let preview_active = if is_standalone_pixel {
+                    pixel_preview_open
+                } else {
+                    view_locked
+                };
+                let preview_label = if is_standalone_pixel {
+                    "2D Preview"
+                } else {
+                    "View Renderer"
+                };
+                let preview_tooltip = if is_standalone_pixel {
+                    "2D Pixel Preview — 1:1 / 2x / 4x / Fit, animation loop, 3×3 tile wrap & backdrop (read-only)"
+                } else {
+                    "View Renderer — unified Poly + Voxel + Pixel 3D walkthrough (100% read-only lock, Camera Walk Noclip & Spawn Character Helper)"
+                };
                 let vr_btn = egui::Button::new(
-                    RichText::new("View Renderer")
+                    RichText::new(preview_label)
                         .strong()
                         .size(11.0)
-                        .color(if view_locked {
+                        .color(if preview_active {
                             tokens::ON_PRIMARY
                         } else {
                             tokens::ON_SURFACE
                         }),
                 )
-                .fill(if view_locked {
+                .fill(if preview_active {
                     tokens::PRIMARY_CONTAINER
                 } else {
                     tokens::SURFACE_HIGH
                 })
                 .corner_radius(CornerRadius::same(4));
-                if ui
-                    .add(vr_btn)
-                    .on_hover_text(
-                        "View Renderer — unified Poly + Voxel + Pixel 3D walkthrough (100% read-only lock, Camera Walk Noclip & Spawn Character Helper)",
-                    )
-                    .clicked()
-                {
+                if ui.add(vr_btn).on_hover_text(preview_tooltip).clicked() {
                     actions.toggle_view_renderer = true;
                 }
 
@@ -399,6 +413,7 @@ fn show_menu_bar(
     export_open: &mut bool,
     is_studio_workspace: bool,
     view_locked: bool,
+    pixel_preview_open: bool,
     ui_vis: &mut UiVisibilitySettings,
     actions: &mut TopBarActions,
 ) {
@@ -595,8 +610,14 @@ fn show_menu_bar(
         });
 
         ui.separator();
+        let is_standalone_pixel = !is_studio_workspace && scene.active_mode == AppMode::Pixel;
+        let (menu_preview_active, menu_preview_label) = if is_standalone_pixel {
+            (pixel_preview_open, "2D Pixel Preview")
+        } else {
+            (view_locked, "View Renderer (Read-Only)")
+        };
         if ui
-            .selectable_label(view_locked, "View Renderer (Read-Only)")
+            .selectable_label(menu_preview_active, menu_preview_label)
             .clicked()
         {
             actions.toggle_view_renderer = true;
@@ -654,6 +675,7 @@ mod tests {
                 None,
                 false,
                 &mut ui_vis,
+                false,
             );
             assert!(!act.new_studio_project);
             assert_eq!(act.request_poly_entry, None);
@@ -673,6 +695,7 @@ mod tests {
                 Some(8765),
                 true,
                 &mut ui_vis,
+                false,
             );
             assert!(!act.import_studio_tessel_folder);
             assert!(!act.import_studio_mesh_module);

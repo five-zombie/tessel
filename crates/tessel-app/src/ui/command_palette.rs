@@ -163,7 +163,7 @@ const ACTIONS: &[ActionEntry] = &[
         action: PaletteAction::ToggleCameraWalk,
     },
     ActionEntry {
-        label: "View Renderer: Toggle Unified Read-Only Walkthrough",
+        label: "View Renderer / 2D Pixel Preview: Toggle Read-Only Preview",
         shortcut: "",
         action: PaletteAction::ToggleViewRenderer,
     },

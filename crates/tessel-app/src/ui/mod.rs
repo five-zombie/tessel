@@ -6,6 +6,7 @@ pub mod inspector;
 pub mod inspector_s4;
 pub mod inspector_s5;
 pub mod mcp_dialog;
+pub mod pixel_preview;
 pub mod quick_start;
 pub mod rotate_gizmo;
 pub mod settings_dialog;
