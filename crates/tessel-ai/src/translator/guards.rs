@@ -210,23 +210,29 @@ fn validate_poly_tier_tool_limits(
     if !entry.type_file.is_poly() {
         return Ok(());
     }
+    let max_tris = entry.type_file.max_triangles_per_mesh();
+    let tier_err = || {
+        AiError::Core(CoreError::GroupTypeMismatch {
+            group_path: entry.group_path.to_string(),
+            expected: entry.type_file.to_string(),
+            kind: NodeKind::LowPolyMesh,
+        })
+    };
+    let resolve_mesh = |nid_opt: Option<NodeId>| {
+        nid_opt
+            .or_else(|| scene.active_lowpoly_node())
+            .and_then(|nid| scene.lowpoly_meshes.get(&nid).map(|mesh| (nid, mesh)))
+    };
+
     match name {
         "mesh_sculpt_stroke" => {
             if !entry.type_file.allows_dense_sculpt_or_smooth_subdivide() {
-                return Err(AiError::Core(CoreError::GroupTypeMismatch {
-                    group_path: entry.group_path.to_string(),
-                    expected: entry.type_file.to_string(),
-                    kind: NodeKind::LowPolyMesh,
-                }));
+                return Err(tier_err());
             }
         }
         "mesh_smooth_subdivide" => {
             if !entry.type_file.allows_dense_sculpt_or_smooth_subdivide() {
-                return Err(AiError::Core(CoreError::GroupTypeMismatch {
-                    group_path: entry.group_path.to_string(),
-                    expected: entry.type_file.to_string(),
-                    kind: NodeKind::LowPolyMesh,
-                }));
+                return Err(tier_err());
             }
             let levels = args
                 .get("iterations")
@@ -235,23 +241,13 @@ fn validate_poly_tier_tool_limits(
                 .unwrap_or(1)
                 .min(u64::from(u32::MAX)) as u32;
             if levels > entry.type_file.max_smooth_subdivide_levels() {
-                return Err(AiError::Core(CoreError::GroupTypeMismatch {
-                    group_path: entry.group_path.to_string(),
-                    expected: entry.type_file.to_string(),
-                    kind: NodeKind::LowPolyMesh,
-                }));
+                return Err(tier_err());
             }
-            if let Some(nid) = target_node.or_else(|| scene.active_lowpoly_node()) {
-                if let Some(mesh) = scene.lowpoly_meshes.get(&nid) {
-                    let (_, est_tris) =
-                        tessel_core::estimate_smooth_subdivide_counts(mesh, levels.clamp(1, 3));
-                    if est_tris > entry.type_file.max_triangles_per_mesh() {
-                        return Err(AiError::Core(CoreError::GroupTypeMismatch {
-                            group_path: entry.group_path.to_string(),
-                            expected: entry.type_file.to_string(),
-                            kind: NodeKind::LowPolyMesh,
-                        }));
-                    }
+            if let Some((_, mesh)) = resolve_mesh(target_node) {
+                let (_, est_tris) =
+                    tessel_core::estimate_smooth_subdivide_counts(mesh, levels.clamp(1, 3));
+                if est_tris > max_tris {
+                    return Err(tier_err());
                 }
             }
         }
@@ -265,12 +261,235 @@ fn validate_poly_tier_tool_limits(
                             .map_or(1, |v| v.len().saturating_sub(2).max(1))
                     })
                     .sum();
-                if est_tris > entry.type_file.max_triangles_per_mesh() {
-                    return Err(AiError::Core(CoreError::GroupTypeMismatch {
-                        group_path: entry.group_path.to_string(),
-                        expected: entry.type_file.to_string(),
-                        kind: NodeKind::LowPolyMesh,
-                    }));
+                if est_tris > max_tris {
+                    return Err(tier_err());
+                }
+            }
+        }
+        "mesh_create_terrain" => {
+            let subdiv_x = args
+                .get("subdiv_x")
+                .and_then(Value::as_u64)
+                .unwrap_or(16)
+                .clamp(1, 128) as usize;
+            let subdiv_z = args
+                .get("subdiv_z")
+                .and_then(Value::as_u64)
+                .unwrap_or(16)
+                .clamp(1, 128) as usize;
+            let est_tris = subdiv_x.saturating_mul(subdiv_z).saturating_mul(2);
+            if est_tris > max_tris {
+                return Err(tier_err());
+            }
+        }
+        "mesh_create_lathe" => {
+            let profile_len = args
+                .get("profile")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let segments = args
+                .get("segments")
+                .and_then(Value::as_u64)
+                .unwrap_or(16)
+                .clamp(3, 64) as usize;
+            let cap_ends = args
+                .get("cap_ends")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let side_tris = profile_len
+                .saturating_sub(1)
+                .saturating_mul(segments)
+                .saturating_mul(2);
+            let cap_tris = if cap_ends {
+                segments.saturating_mul(2)
+            } else {
+                0
+            };
+            if side_tris.saturating_add(cap_tris) > max_tris {
+                return Err(tier_err());
+            }
+        }
+        "mesh_create_loft" => {
+            let sections = args.get("sections").and_then(Value::as_array);
+            let sec_len = sections.map_or(0, Vec::len);
+            let ring_len = sections
+                .and_then(|s| s.first())
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let cap_ends = args
+                .get("cap_ends")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let side_tris = sec_len
+                .saturating_sub(1)
+                .saturating_mul(ring_len)
+                .saturating_mul(2);
+            let cap_tris = if cap_ends {
+                ring_len.saturating_sub(2).saturating_mul(2)
+            } else {
+                0
+            };
+            if side_tris.saturating_add(cap_tris) > max_tris {
+                return Err(tier_err());
+            }
+        }
+        "mesh_create_sweep" => {
+            let prof_len = args
+                .get("profile")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let path_len = args
+                .get("path")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let closed_path = args
+                .get("closed_path")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let spans = if closed_path {
+                path_len
+            } else {
+                path_len.saturating_sub(1)
+            };
+            let est_tris = spans.saturating_mul(prof_len).saturating_mul(2);
+            if est_tris > max_tris {
+                return Err(tier_err());
+            }
+        }
+        "mesh_create_curve_tube" => {
+            let pts_len = args
+                .get("points")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let est_tris = pts_len.saturating_sub(1).saturating_mul(16);
+            if est_tris > max_tris {
+                return Err(tier_err());
+            }
+        }
+        "mesh_subdivide_face" => {
+            if let Some((nid, mesh)) = resolve_mesh(target_node) {
+                let cur_tris = mesh.triangle_count();
+                let added_tris: usize =
+                    match super::mesh_d1::resolve_single_or_filtered_faces(args, scene, nid) {
+                        Ok(face_ids) => face_ids
+                            .iter()
+                            .filter_map(|fid| mesh.faces.get(fid.0))
+                            .map(|f| f.vertices.len().saturating_add(2))
+                            .sum(),
+                        Err(_) => 6,
+                    };
+                if cur_tris.saturating_add(added_tris) > max_tris {
+                    return Err(tier_err());
+                }
+            }
+        }
+        "mesh_extrude_face" => {
+            if let Some((nid, mesh)) = resolve_mesh(target_node) {
+                let cur_tris = mesh.triangle_count();
+                let mirror_x = args
+                    .get("mirror_x")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let base_added: usize =
+                    match super::mesh_d1::resolve_single_or_filtered_faces(args, scene, nid) {
+                        Ok(face_ids) => face_ids
+                            .iter()
+                            .filter_map(|fid| mesh.faces.get(fid.0))
+                            .map(|f| f.vertices.len().saturating_mul(2))
+                            .sum(),
+                        Err(_) => 8,
+                    };
+                let added_tris = if mirror_x {
+                    base_added.saturating_mul(2)
+                } else {
+                    base_added
+                };
+                if cur_tris.saturating_add(added_tris) > max_tris {
+                    return Err(tier_err());
+                }
+            }
+        }
+        "mesh_bevel" => {
+            if let Some((_, mesh)) = resolve_mesh(target_node) {
+                let cur_tris = mesh.triangle_count();
+                let edge_quads_tris: usize = mesh.faces.iter().map(|f| f.vertices.len()).sum();
+                let est_tris = cur_tris
+                    .saturating_add(edge_quads_tris)
+                    .saturating_add(mesh.vertices.len());
+                if est_tris > max_tris {
+                    return Err(tier_err());
+                }
+            }
+        }
+        "mesh_boolean" => {
+            let target_tris = resolve_mesh(target_node).map_or(0, |(_, m)| m.triangle_count());
+            let operand_tris = resolve_optional_single_node_id(
+                args,
+                "operand_node_id",
+                "operand_node_name",
+                scene,
+            )
+            .ok()
+            .flatten()
+            .and_then(|oid| scene.lowpoly_meshes.get(&oid))
+            .map_or(0, |m| m.triangle_count());
+            if target_tris.saturating_add(operand_tris) > max_tris {
+                return Err(tier_err());
+            }
+        }
+        "mesh_bridge" => {
+            let target_tris = resolve_mesh(target_node).map_or(0, |(_, m)| m.triangle_count());
+            let other_tris =
+                resolve_optional_single_node_id(args, "other_node_id", "other_node_name", scene)
+                    .ok()
+                    .flatten()
+                    .and_then(|oid| scene.lowpoly_meshes.get(&oid))
+                    .map_or(0, |m| m.triangle_count());
+            if target_tris.saturating_add(other_tris) > max_tris {
+                return Err(tier_err());
+            }
+        }
+        "mesh_array_linear" | "mesh_array_radial" => {
+            if let Some((_, mesh)) = resolve_mesh(target_node) {
+                let count = args.get("count").and_then(Value::as_u64).unwrap_or(1) as usize;
+                let mode = args
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("instances");
+                let est_tris = if mode == "merge" {
+                    mesh.triangle_count().saturating_mul(count.max(1))
+                } else {
+                    mesh.triangle_count()
+                };
+                if est_tris > max_tris {
+                    return Err(tier_err());
+                }
+            }
+        }
+        "mesh_solidify_shell" => {
+            if let Some((_, mesh)) = resolve_mesh(target_node) {
+                let est_tris = mesh.triangle_count().saturating_mul(2);
+                if est_tris > max_tris {
+                    return Err(tier_err());
+                }
+            }
+        }
+        "mesh_fracture_voronoi" => {
+            if let Some((_, mesh)) = resolve_mesh(target_node) {
+                let seed_count =
+                    args.get("seed_count").and_then(Value::as_u64).unwrap_or(8) as usize;
+                let est_tris = mesh
+                    .triangle_count()
+                    .saturating_add(seed_count.saturating_mul(12));
+                if est_tris > max_tris {
+                    return Err(tier_err());
+                }
+            }
+        }
+        "mesh_displace_noise" => {
+            if let Some((_, mesh)) = resolve_mesh(target_node) {
+                if mesh.triangle_count() > max_tris {
+                    return Err(tier_err());
                 }
             }
         }

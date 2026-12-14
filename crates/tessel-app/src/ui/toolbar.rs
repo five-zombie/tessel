@@ -1254,8 +1254,15 @@ fn fire_toolbar_action(
         }
         ToolbarAction::Smooth => {
             if let Some(node_id) = scene.active_lowpoly_node() {
+                let tier_cap = scene
+                    .render_ref_for_node(node_id)
+                    .map(|entry| entry.type_file)
+                    .unwrap_or_else(|| scene.single_asset_type_file())
+                    .max_triangles_per_mesh();
+                let max_triangles = (tier_cap > 0).then_some(tier_cap);
                 if let Some(mesh) = scene.lowpoly_meshes.get(&node_id) {
-                    let report = tessel_core::evaluate_smooth_subdivide_guard(mesh, 1, None);
+                    let report =
+                        tessel_core::evaluate_smooth_subdivide_guard(mesh, 1, max_triangles);
                     if super::report_polyguard_warnings(ctx, &report) {
                         return rig_io;
                     }
@@ -1266,7 +1273,7 @@ fn fire_toolbar_action(
                     scene,
                     Command::SmoothSubdivideMesh {
                         node_id,
-                        max_triangles: None,
+                        max_triangles,
                     },
                 );
             }

@@ -221,7 +221,11 @@ impl OverlayPass {
                         let s = scene.unit_scale;
                         let min = Vec3::new(c.x as f32 * s, c.y as f32 * s, c.z as f32 * s);
                         let max = min + Vec3::splat(s);
-                        push_wire_box(&mut lines, min, max, amber);
+                        let world_mat = scene
+                            .active_voxel_node()
+                            .map(|nid| scene.node_world_matrix(nid))
+                            .unwrap_or(glam::Mat4::IDENTITY);
+                        push_transformed_wire_box(&mut lines, world_mat, min, max, amber);
                     }
                 }
                 AppMode::LowPoly => {
@@ -682,15 +686,25 @@ fn push_walkthrough_capsule(out: &mut Vec<OverlayVertex>, capsule: WalkthroughCa
 }
 
 fn push_wire_box(out: &mut Vec<OverlayVertex>, min: Vec3, max: Vec3, color: [f32; 4]) {
+    push_transformed_wire_box(out, glam::Mat4::IDENTITY, min, max, color);
+}
+
+fn push_transformed_wire_box(
+    out: &mut Vec<OverlayVertex>,
+    mat: glam::Mat4,
+    min: Vec3,
+    max: Vec3,
+    color: [f32; 4],
+) {
     let c = [
-        Vec3::new(min.x, min.y, min.z),
-        Vec3::new(max.x, min.y, min.z),
-        Vec3::new(max.x, min.y, max.z),
-        Vec3::new(min.x, min.y, max.z),
-        Vec3::new(min.x, max.y, min.z),
-        Vec3::new(max.x, max.y, min.z),
-        Vec3::new(max.x, max.y, max.z),
-        Vec3::new(min.x, max.y, max.z),
+        mat.transform_point3(Vec3::new(min.x, min.y, min.z)),
+        mat.transform_point3(Vec3::new(max.x, min.y, min.z)),
+        mat.transform_point3(Vec3::new(max.x, min.y, max.z)),
+        mat.transform_point3(Vec3::new(min.x, min.y, max.z)),
+        mat.transform_point3(Vec3::new(min.x, max.y, min.z)),
+        mat.transform_point3(Vec3::new(max.x, max.y, min.z)),
+        mat.transform_point3(Vec3::new(max.x, max.y, max.z)),
+        mat.transform_point3(Vec3::new(min.x, max.y, max.z)),
     ];
     let edges = [
         (0, 1),
@@ -2031,5 +2045,50 @@ mod tests {
             GIZMO_AXIS_LEN,
         );
         assert!(zero_lines.is_empty());
+    }
+
+    #[test]
+    fn dp1_vx03_transformed_wire_box_applies_world_matrix() {
+        let mut lines = Vec::new();
+        let mat = glam::Mat4::from_scale_rotation_translation(
+            Vec3::splat(2.0),
+            glam::Quat::IDENTITY,
+            Vec3::new(10.0, 5.0, -3.0),
+        );
+        push_transformed_wire_box(
+            &mut lines,
+            mat,
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 1.0, 1.0),
+            [1.0, 0.5, 0.2, 1.0],
+        );
+        assert_eq!(lines.len(), 24);
+        let min_x = lines
+            .iter()
+            .map(|v| v.position[0])
+            .fold(f32::INFINITY, f32::min);
+        let max_x = lines
+            .iter()
+            .map(|v| v.position[0])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let min_y = lines
+            .iter()
+            .map(|v| v.position[1])
+            .fold(f32::INFINITY, f32::min);
+        let max_y = lines
+            .iter()
+            .map(|v| v.position[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let min_z = lines
+            .iter()
+            .map(|v| v.position[2])
+            .fold(f32::INFINITY, f32::min);
+        let max_z = lines
+            .iter()
+            .map(|v| v.position[2])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!((min_x - 10.0).abs() < 1e-4 && (max_x - 12.0).abs() < 1e-4);
+        assert!((min_y - 5.0).abs() < 1e-4 && (max_y - 7.0).abs() < 1e-4);
+        assert!((min_z - (-3.0)).abs() < 1e-4 && (max_z - (-1.0)).abs() < 1e-4);
     }
 }

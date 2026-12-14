@@ -84,7 +84,7 @@ pub(super) fn execute(
                 ));
             }
             let bytes = std::fs::read(&path).map_err(tessel_io::IoError::from)?;
-            let (vol, _) = tessel_io::import_vox_bytes(&bytes)?;
+            let (vol, vox_palette) = tessel_io::import_vox_bytes(&bytes)?;
             let name = args
                 .get("name")
                 .and_then(Value::as_str)
@@ -95,34 +95,43 @@ pub(super) fn execute(
                         .unwrap_or("Imported Voxel")
                         .to_string()
                 });
-            let edits: Vec<tessel_core::VoxelEdit> = vol
-                .iter_voxels()
-                .into_iter()
-                .take(MAX_BATCH_VOXELS)
-                .map(|(coord, color)| tessel_core::VoxelEdit {
-                    coord,
-                    color: Some(color),
-                })
-                .collect();
-            let count = edits.len();
+            let count = vol.voxel_count();
+            let mut used_indices = std::collections::BTreeSet::new();
+            for (_, color) in vol.iter_voxels() {
+                used_indices.insert(color);
+            }
+            let mut palette_cmds = Vec::with_capacity(used_indices.len());
+            for idx in used_indices {
+                if let Some(entry) = vox_palette.get(idx) {
+                    palette_cmds.push(Command::SetPaletteEntry {
+                        index: idx,
+                        entry: entry.clone(),
+                    });
+                }
+            }
+            let palette_applied = palette_cmds.len();
             super::guards::execute_node_creation(
                 history,
                 scene,
-                Command::CreateVoxelVolume { name: name.clone() },
+                Command::ImportVoxelVolume {
+                    name: name.clone(),
+                    volume: Box::new(vol),
+                },
                 target_group,
                 None,
             )?;
             let node_id = scene
                 .selected_node
                 .ok_or_else(|| AiError::InvalidArguments("failed to create voxel volume".into()))?;
-            if !edits.is_empty() {
-                history.execute(scene, Command::SetVoxels { node_id, edits })?;
+            if !palette_cmds.is_empty() {
+                history.execute(scene, Command::Transaction(palette_cmds))?;
             }
             Ok(json!({
                 "ok": true,
                 "node_id": node_id.0,
                 "name": name,
-                "voxels_imported": count
+                "voxels_imported": count,
+                "palette_entries_applied": palette_applied
             }))
         }
         "voxel_set_voxels" => {
@@ -287,15 +296,19 @@ pub(super) fn execute(
                 .and_then(Value::as_str)
                 .unwrap_or("Converted LowPoly")
                 .to_string();
-            let mode = match args.get("mode").filter(|v| !v.is_null()) {
+            let mode_arg = args
+                .get("mode")
+                .filter(|v| !v.is_null())
+                .or_else(|| args.get("method").filter(|v| !v.is_null()));
+            let mode = match mode_arg {
                 None => tessel_core::VoxelRemeshMode::Greedy,
                 Some(v) => {
                     let s = v.as_str().ok_or_else(|| {
-                        AiError::InvalidArguments("'mode' must be a string".into())
+                        AiError::InvalidArguments("'mode'/'method' must be a string".into())
                     })?;
                     tessel_core::VoxelRemeshMode::parse(s).ok_or_else(|| {
                         AiError::InvalidArguments(format!(
-                            "unsupported remesh 'mode' '{s}'; expected greedy|dual_contouring|laplacian"
+                            "unsupported remesh 'mode'/'method' '{s}'; expected greedy|dual_contouring|laplacian"
                         ))
                     })?
                 }

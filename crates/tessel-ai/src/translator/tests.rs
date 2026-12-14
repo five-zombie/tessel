@@ -9493,3 +9493,206 @@ fn mg5_grouped_tools_enforce_view_renderer_type_file_node_name_and_undo_parity()
     .expect("grouped redo");
     assert!(scene.nodes.contains_key(&tessel_core::NodeId(extra_id)));
 }
+
+#[test]
+fn dp1_vx01_voxel_convert_accepts_method_alias_and_grouped_schema_complete() {
+    let dir = std::env::temp_dir().join("tessel_dp1_vx01");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Verify grouped `voxel` schema has all DP1 properties and integer `center`.
+    let defs = crate::tools::tool_definitions();
+    let voxel_def = defs
+        .iter()
+        .find(|d| d.get("name").and_then(Value::as_str) == Some("voxel"))
+        .expect("grouped voxel tool definition");
+    let props = voxel_def["inputSchema"]["properties"]
+        .as_object()
+        .expect("voxel properties");
+    assert_eq!(props["center"]["items"]["type"], "integer");
+    for key in [
+        "hollow",
+        "method",
+        "mode",
+        "smooth_strength",
+        "preserve_volume",
+        "smooth_shading",
+        "auto_smooth_angle_deg",
+        "max_triangles",
+        "sharp_features",
+        "qef_threshold",
+    ] {
+        assert!(
+            props.contains_key(key),
+            "grouped voxel schema missing property '{key}'"
+        );
+    }
+
+    // 2. Verify `method: "dual_contouring"` works via grouped `voxel` tool.
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    execute_tool_call(
+        "voxel",
+        &json!({
+            "action": "fill_box",
+            "min": [0, 0, 0],
+            "max": [2, 2, 2],
+            "palette_index": 2
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("fill voxel box");
+
+    let converted = execute_tool_call(
+        "voxel",
+        &json!({
+            "action": "convert_to_lowpoly",
+            "name": "DcMesh",
+            "method": "dual_contouring",
+            "smooth_iterations": 1,
+            "sharp_features": true,
+            "qef_threshold": 0.15
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("convert_to_lowpoly with method alias");
+    assert_eq!(converted["mode"], "dual_contouring");
+}
+
+#[test]
+fn dp1_vx02_voxel_import_applies_palette_and_preserves_full_volume() {
+    let dir = std::env::temp_dir().join("tessel_dp1_vx02");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut vol = tessel_core::VoxelVolume::new();
+    let custom_idx = tessel_core::PaletteIndex::new(17).unwrap();
+    vol.set(tessel_core::VoxelCoord::new(0, 0, 0), Some(custom_idx));
+    vol.set(tessel_core::VoxelCoord::new(1, 0, 0), Some(custom_idx));
+    vol.set(tessel_core::VoxelCoord::new(0, 1, 0), Some(custom_idx));
+
+    let mut pal = tessel_core::Palette::default();
+    let custom_rgba = tessel_core::Rgba8::rgba(12, 234, 98, 255);
+    pal.set(
+        custom_idx,
+        tessel_core::PaletteEntry::matte("VoxEmerald", custom_rgba),
+    );
+    let vox_bytes = tessel_io::export_vox_bytes(&vol, &pal).expect("export vox");
+    std::fs::write(dir.join("emerald.vox"), &vox_bytes).unwrap();
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let res = execute_tool_call(
+        "voxel_import",
+        &json!({ "filename": "emerald.vox", "name": "EmeraldVox" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("voxel_import");
+    assert_eq!(res["voxels_imported"], 3);
+    assert_eq!(res["palette_entries_applied"], 1);
+    let applied = scene.palette.get(custom_idx).expect("applied palette slot");
+    assert_eq!(applied.color, custom_rgba);
+}
+
+#[test]
+fn dp1_pl02_poly_tier_guards_enforce_max_triangles_across_mesh_tools() {
+    let dir = std::env::temp_dir().join("tessel_dp1_pl02");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    execute_tool_call(
+        "project_new",
+        &json!({
+            "workspace_kind": "tessel",
+            "type_file": "low-poly",
+            "name": "dp1_lowpoly"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("new low-poly project");
+
+    // Terrain 80x80 => 12,800 tris > 10,000 low-poly cap -> blocked.
+    let terrain_err = execute_tool_call(
+        "mesh_create_terrain",
+        &json!({ "name": "TooDenseTerrain", "subdiv_x": 80, "subdiv_z": 80 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(terrain_err.structured_code(), "GROUP_TYPE_MISMATCH");
+
+    // Terrain 50x50 => 5,000 tris <= 10,000 -> allowed.
+    let ok_terrain = execute_tool_call(
+        "mesh_create_terrain",
+        &json!({ "name": "ValidTerrain", "subdiv_x": 50, "subdiv_z": 50 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("valid low-poly terrain");
+    let tid = ok_terrain["node_id"].as_u64().unwrap();
+
+    // Array linear merge with count=3 => 15,000 tris > 10,000 -> blocked.
+    let arr_err = execute_tool_call(
+        "mesh_array_linear",
+        &json!({ "node_id": tid, "count": 3, "offset": [12.0, 0.0, 0.0], "mode": "merge" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(arr_err.structured_code(), "GROUP_TYPE_MISMATCH");
+
+    // Bevel on 5,000-tri terrain => ~15,000+ tris > 10,000 -> blocked.
+    let bevel_err = execute_tool_call(
+        "mesh_bevel",
+        &json!({ "node_id": tid, "amount": 0.15 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(bevel_err.structured_code(), "GROUP_TYPE_MISMATCH");
+
+    // Solidify shell on a 5,001+ tri mesh (>10,000 doubled) -> blocked.
+    let ok_terrain2 = execute_tool_call(
+        "mesh_create_terrain",
+        &json!({ "name": "HalfCapTerrain", "subdiv_x": 51, "subdiv_z": 50 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("5100-tri terrain");
+    let tid2 = ok_terrain2["node_id"].as_u64().unwrap();
+    let solidify_err = execute_tool_call(
+        "mesh_solidify_shell",
+        &json!({ "node_id": tid2, "thickness": 0.1 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(solidify_err.structured_code(), "GROUP_TYPE_MISMATCH");
+
+    // Boolean combining 5,000 + 5,100 = 10,100 tris > 10,000 -> blocked.
+    let bool_err = execute_tool_call(
+        "mesh_boolean",
+        &json!({ "operation": "union", "target_node_id": tid, "operand_node_id": tid2 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(bool_err.structured_code(), "GROUP_TYPE_MISMATCH");
+}

@@ -76,3 +76,6 @@
 - `pt2_pt3_standalone_tessel_mid_poly_project_new_and_tier_upgrade_guard` (function, line 9007) calls 10 linked, 13 skipped (local-receiver 13)
 - `pt2_pt3_tesselstudio_project_new_and_multi_tier_group_isolation` (function, line 9127) calls 10 linked, 15 skipped (local-receiver 15)
 - `mg5_grouped_tools_enforce_view_renderer_type_file_node_name_and_undo_parity` (function, line 9272) calls 15 linked, 22 skipped (local-receiver 22)
+- `dp1_vx01_voxel_convert_accepts_method_alias_and_grouped_schema_complete` (function, line 9498) calls 4 linked, 16 skipped (local-receiver 15, external-callee 1)
+- `dp1_vx02_voxel_import_applies_palette_and_preserves_full_volume` (function, line 9567) calls 11 linked, 21 skipped (local-receiver 18, external-callee 3)
+- `dp1_pl02_poly_tier_guards_enforce_max_triangles_across_mesh_tools` (function, line 9604) calls 10 linked, 17 skipped (local-receiver 17)
