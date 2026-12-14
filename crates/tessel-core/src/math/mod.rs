@@ -1,15 +1,23 @@
 //! Internal headless math, 2D/3D spatial metrics, terrain sampling, ray casting primitives (`M1`),
 //! analytic surface deformations, SDF cutouts, knife-cut ribbon, raised relief & parametric blade
-//! (`M2`), and file-scoped causal graph, multi-hop traversal & dirty propagation (`M3`).
+//! (`M2`), file-scoped causal graph, multi-hop traversal & dirty propagation (`M3`), non-linear
+//! deformers, shell/solidify, natural curves, mean curvature, UV texel density, analytic 2-bone IK,
+//! damped spring & 3-point studio light solver (`M4`), anatomical joint constraints, rational
+//! locomotion gait & dynamic action physics (`M5`), and environment dynamics, Verlet rope/cloth,
+//! facial micro-motion, Gerstner buoyancy, 3D Voronoi fracture & Blondel/socket modular snap (`M6`).
 //!
 //! Strictly Pure Rust (`glam`, `serde`, `thiserror`) with zero GPU, windowing, or async runtime
-//! dependencies, organized by Single Responsibility Principle (`nano` → `transform` / `procedural` /
-//! `spatial2d` / `spatial3d` / `terrain` / `ray` / `surface_deform` / `sdf_cutout` / `knife_cut` /
-//! `surface_relief` / `blade` / `causal_graph`).
+//! dependencies, organized by Single Responsibility Principle under `crates/tessel-core/src/math/`.
 
+pub mod anatomy;
 pub mod blade;
 pub mod causal_graph;
+pub mod curves_lookdev;
+pub mod deform;
+pub mod dynamics;
+pub mod fracture_arch;
 pub mod knife_cut;
+pub mod locomotion;
 pub mod nano;
 pub mod procedural;
 pub mod ray;
@@ -24,6 +32,14 @@ pub mod transform;
 #[cfg(test)]
 mod tests;
 
+pub use anatomy::{
+    anatomical_joint_profiles, apply_anatomical_limits_to_rig, apply_soft_joint_limit,
+    compute_avian_head_stabilization, compute_avian_wing_zfold, compute_clavicle_elevation_deg,
+    compute_coupled_finger_dip_deg, compute_eye_vergence_and_eyelid, decompose_swing_twist,
+    evaluate_center_of_mass_balance, match_anatomical_profile, AnatomicalJointProfile,
+    AnatomySpecies, BalanceReport, EyeVergenceResult, JointAngularLimit, JointDofKind, MassPoint,
+    SoftLimitResult, SwingTwistDecomposition, DEFAULT_SOFT_LIMIT_FRACTION,
+};
 pub use blade::{
     eval_blade_half_thickness, eval_blade_profile_u, generate_blade_mesh, BladeFullerParams,
     BladeGrindKind, BladeParams, BladeSerrationParams, BladeTipKind,
@@ -33,10 +49,55 @@ pub use causal_graph::{
     CausalLineageEntry, CausalRelation, CausalTraceNode, CausalTraceResult, DirtyPropagationReport,
     TraceVia, TraversalDirection, MAX_CAUSAL_HOPS,
 };
+pub use curves_lookdev::{
+    analyze_mesh_uv_texel_density, compute_mesh_mean_curvature,
+    generate_curve_tube_mesh_from_points, generate_phyllotaxis_points, sample_catenary_curve,
+    sample_helix_curve, solve_analytic_two_bone_ik, solve_catenary_parameter_a,
+    solve_three_point_studio_lights, step_damped_spring_1d, step_damped_spring_3d,
+    AnalyticTwoBoneIkResult, CatenaryParams, DampedSpringParams, DampedSpringState1D,
+    DampedSpringState3D, FaceUvQuality, HelixParams, MeshCurvatureReport, MeshUvTexelReport,
+    PhyllotaxisParams, PhyllotaxisPoint, PhyllotaxisSurface, SolvedStudioLight,
+    ThreePointLightPreset, ThreePointLightingSolution, VertexCurvatureSample, GOLDEN_ANGLE_DEG,
+    GOLDEN_ANGLE_RAD, MAX_MATH_CURVE_SAMPLES,
+};
+pub use deform::{
+    compute_angle_weighted_miter_offsets, deform_mesh_bend, deform_mesh_ffd, deform_mesh_taper,
+    deform_mesh_twist, deform_point_bend, deform_point_taper, deform_point_twist, eval_bernstein,
+    solidify_mesh_shell, BendDeformParams, DeformAxis, FfdLattice3D, ShellSolidifyParams,
+    ShellSolidifyResult, TaperDeformParams, TwistDeformParams, MAX_FFD_AXIS_POINTS,
+    MIN_FFD_AXIS_POINTS,
+};
+pub use dynamics::{
+    apply_foliage_sway_to_mesh, bake_rope_frames_to_bone_chain, build_rope_swept_tube_mesh,
+    capstan_holding_tension, eval_foliage_sway_offset, evaluate_archimedes_buoyancy,
+    evaluate_facial_micro_motion, resolve_point_capsule_collision,
+    resolve_point_cylinder_collision, sample_gerstner_wave, step_verlet_cloth_grid,
+    step_verlet_rope, BuoyancyBodyParams, BuoyancyStepResult, CapsuleCollider, CylinderCollider,
+    FacialMicroMotionParams, FacialRigSample, FoliageWindParams, GerstnerWaveComponent,
+    VerletClothGridParams, VerletClothGridState, VerletRopeParams, VerletRopeState, VisemeKind,
+    WaterSurfaceSample, MAX_ROPE_PARTICLES, MIN_ROPE_PARTICLES,
+};
+pub use fracture_arch::{
+    compute_socket_snap_transform, fracture_mesh_voronoi, generate_blondel_stair_mesh,
+    solve_blondel_stairs, BlondelStairParams, BlondelStairSpec, ModularSocket, SocketSnapResult,
+    VoronoiCellShard, VoronoiFractureParams, VoronoiFractureResult, MAX_VORONOI_SHARDS,
+    MIN_VORONOI_SHARDS,
+};
 pub use knife_cut::{
     eval_groove_displacement, eval_tapered_groove_depth, generate_knife_cut_mesh,
     polyline_closest_point_2d, resolve_knife_half_width, sdf_knife_groove_wedge, GrooveProfileKind,
     KnifeCutParams, KnifeCutResult, PolylineGrooveSample, MAX_KNIFE_CUT_POINTS, MAX_MITER_LIMIT,
+};
+pub use locomotion::{
+    advance_distance_driven_phase, bake_dynamic_action_clip, bake_rational_gait_clip,
+    classify_gait_by_froude, classify_parkour_obstacle, compute_banking_lean_rad,
+    compute_froude_number, eval_locomotion_arm_swing_rad, eval_swing_foot_arc_height,
+    evaluate_gait_frame, evaluate_kinetic_strike_chain, evaluate_landing_roll,
+    evaluate_power_slide, evaluate_side_hop, rational_duty_factor, rational_stride_length_m,
+    sample_jump_pose, solve_jump_ballistics, DynamicActionBakeKind, GaitMode, GaitPoseFrame,
+    JumpBallisticsParams, JumpPhase, JumpPoseSample, JumpTrajectoryReport, KineticChainParams,
+    KineticChainSample, LandingRollReport, LimbPhaseSample, ObstacleActionKind, PowerSlideParams,
+    PowerSlideSample, SideHopParams, SideHopSample, StrikePhase, SurfaceFrictionPreset,
 };
 pub use nano::{
     ensure_finite_f32, ensure_finite_mat4, ensure_finite_quat, ensure_finite_vec2,

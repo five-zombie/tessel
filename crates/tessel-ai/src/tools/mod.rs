@@ -191,7 +191,7 @@ fn enrich_workspace_id_schemas(tools: &mut [Value]) {
 
 /// Single source of truth for tool schemas shared by both Direct AI and MCP `tools/list`.
 pub fn tool_definitions() -> Vec<Value> {
-    let mut tools = Vec::with_capacity(240);
+    let mut tools = Vec::with_capacity(255);
     tools.extend(scene::scene_tools());
     tools.extend(voxel::voxel_tools());
     tools.extend(pixel::pixel_tools());
@@ -231,9 +231,9 @@ mod tests {
     use crate::translator::execute_tool_call;
 
     #[test]
-    fn tool_definitions_has_240_unique_tools() {
+    fn tool_definitions_has_255_unique_tools() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 240);
+        assert_eq!(defs.len(), 255);
         let names: HashSet<&str> = defs
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
@@ -3525,6 +3525,300 @@ mod tests {
         assert!(execute_tool_call(
             "mesh_create_blade",
             &json!({ "name": "BlockedBlade" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn phases_m4_m5_m6_mcp_tools_roundtrip_undo_and_view_renderer_guards() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        let export_dir = std::env::temp_dir().join("tessel_m4_m5_m6_mcp_test");
+
+        // Create base cube mesh for M4/M6 tests.
+        let cube = execute_tool_call(
+            "mesh_create_primitive",
+            &json!({ "name": "BaseBox", "kind": "cube", "size": 1.0 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("create base cube");
+        let box_id = cube["node_id"].as_u64().unwrap();
+
+        // M4: mesh_deform_nonlinear (bend + twist + taper + ffd_lattice) + Undo
+        let orig_verts = scene.lowpoly_meshes[&tessel_core::NodeId(box_id)]
+            .vertices
+            .clone();
+        let bend = execute_tool_call(
+            "mesh_deform_nonlinear",
+            &json!({ "node_id": box_id, "kind": "bend", "axis": "y", "curve_axis": "x", "angle_deg": 45.0 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("bend deform");
+        assert_eq!(bend["ok"], json!(true));
+        history.undo(&mut scene).expect("undo bend");
+        assert_eq!(
+            scene.lowpoly_meshes[&tessel_core::NodeId(box_id)].vertices,
+            orig_verts
+        );
+
+        let ffd = execute_tool_call(
+            "mesh_deform_nonlinear",
+            &json!({
+                "node_id": box_id,
+                "kind": "ffd_lattice",
+                "lattice_dims": [2, 2, 2],
+                "control_offsets": [{ "index": [1, 1, 1], "delta": [0.25, 0.1, 0.0] }]
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("ffd deform");
+        assert_eq!(ffd["ok"], json!(true));
+
+        // M4: mesh_solidify_shell
+        let shell = execute_tool_call(
+            "mesh_solidify_shell",
+            &json!({ "node_id": box_id, "thickness": 0.08, "offset": -1.0, "miter_limit": 2.5 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("solidify shell");
+        assert_eq!(shell["ok"], json!(true));
+        assert!(shell["inner_faces"].as_u64().unwrap() >= 6);
+
+        // M4: mesh_create_math_curve (catenary + helix + phyllotaxis)
+        for kind in ["catenary", "helix", "phyllotaxis"] {
+            let curve = execute_tool_call(
+                "mesh_create_math_curve",
+                &json!({ "name": format!("Curve_{kind}"), "kind": kind }),
+                &mut scene,
+                &mut history,
+                &export_dir,
+            )
+            .expect("create math curve");
+            assert_eq!(curve["ok"], json!(true));
+            assert!(curve["triangles"].as_u64().unwrap() > 0);
+        }
+
+        // M4: mesh_analyze_curvature_uv
+        let analysis = execute_tool_call(
+            "mesh_analyze_curvature_uv",
+            &json!({ "node_id": box_id, "texture_resolution": 512 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("analyze curvature & uv");
+        assert_eq!(analysis["ok"], json!(true));
+        assert!(analysis["curvature"]["vertex_count"].as_u64().unwrap() > 0);
+
+        // M4: scene_apply_three_point_lighting + Undo
+        let lights_before = scene.scene_lights.len();
+        let lighting = execute_tool_call(
+            "scene_apply_three_point_lighting",
+            &json!({ "node_id": box_id, "preset": "dramatic_rembrandt" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("apply 3-point lighting");
+        assert_eq!(lighting["ok"], json!(true));
+        assert_eq!(scene.scene_lights.len(), lights_before + 3);
+        history.undo(&mut scene).expect("undo 3-point lighting");
+        assert_eq!(scene.scene_lights.len(), lights_before);
+
+        // M5: Character rig anatomical limits, balance, gait clip & action clip
+        execute_tool_call(
+            "character_apply_biped_rig",
+            &json!({ "preset": "humanoid" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("apply humanoid rig");
+
+        let limits = execute_tool_call(
+            "character_apply_anatomical_limits",
+            &json!({ "species": "humanoid", "clamp_current_pose": true }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("apply anatomical limits");
+        assert_eq!(limits["ok"], json!(true));
+        assert!(limits["matched_bones"].as_u64().unwrap() > 0);
+
+        let balance = execute_tool_call(
+            "character_evaluate_balance",
+            &json!({ "species": "humanoid" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("evaluate balance");
+        assert_eq!(balance["ok"], json!(true));
+
+        let gait = execute_tool_call(
+            "character_generate_gait_clip",
+            &json!({ "name": "SprintTest", "species": "humanoid", "speed_mps": 7.5, "duration_secs": 1.0, "fps": 12 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("generate gait clip");
+        assert_eq!(gait["ok"], json!(true));
+        assert_eq!(gait["gait_mode"], json!("sprint_gallop"));
+
+        let action = execute_tool_call(
+            "character_generate_action_clip",
+            &json!({ "action": "jump", "name": "JumpTest", "apex_height_m": 0.6, "horizontal_speed_mps": 3.2, "fps": 12 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("generate action clip");
+        assert_eq!(action["ok"], json!(true));
+        assert!(
+            action["telemetry"]["horizontal_distance_m"]
+                .as_f64()
+                .unwrap()
+                > 1.0
+        );
+
+        // M6: Rope/Whip simulation, Foliage sway, Voronoi shatter, Blondel stairs, Modular socket snap, Env dynamics
+        let rope = execute_tool_call(
+            "mesh_simulate_rope_whip",
+            &json!({
+                "name": "WhipRope",
+                "particle_count": 16,
+                "steps": 12,
+                "tree_cylinders": [{ "a": [1.0, 0.0, 0.0], "b": [1.0, 3.0, 0.0], "radius": 0.25 }]
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("simulate rope whip");
+        assert_eq!(rope["ok"], json!(true));
+        assert!(rope["triangles"].as_u64().unwrap() > 0);
+
+        let sway = execute_tool_call(
+            "mesh_apply_foliage_sway",
+            &json!({ "node_id": box_id, "time_s": 1.25 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("apply foliage sway");
+        assert_eq!(sway["ok"], json!(true));
+
+        let shatter = execute_tool_call(
+            "mesh_fracture_voronoi",
+            &json!({ "node_id": box_id, "seed_count": 6, "impact_point": [0.1, 0.5, 0.1] }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("voronoi fracture");
+        assert_eq!(shatter["ok"], json!(true));
+        assert_eq!(shatter["shard_count"], json!(6));
+        assert_eq!(shatter["watertight_shard_count"], json!(6));
+
+        let stairs = execute_tool_call(
+            "mesh_create_blondel_stairs",
+            &json!({ "name": "LobbyStairs", "total_rise_m": 2.72, "width_m": 1.4 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("blondel stairs");
+        assert_eq!(stairs["ok"], json!(true));
+        assert_eq!(stairs["spec"]["walkable_by_character"], json!(true));
+        let stair_id = stairs["node_id"].as_u64().unwrap();
+
+        let snap = execute_tool_call(
+            "scene_snap_modular_socket",
+            &json!({
+                "node_id": stair_id,
+                "oppose_forward": true,
+                "source_socket": { "position": [0.0, 0.0, 0.0], "forward": [0.0, 0.0, -1.0], "up": [0.0, 1.0, 0.0] },
+                "target_socket": { "position": [3.0, 0.0, 2.0], "forward": [1.0, 0.0, 0.0], "up": [0.0, 1.0, 0.0] }
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("socket snap");
+        assert_eq!(snap["ok"], json!(true));
+        assert!(snap["gap_distance_m"].as_f64().unwrap() < 1e-4);
+
+        let buoy = execute_tool_call(
+            "scene_evaluate_environment_dynamics",
+            &json!({ "mode": "gerstner_buoyancy", "time_s": 0.5 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("gerstner buoyancy");
+        assert_eq!(buoy["ok"], json!(true));
+        assert_eq!(buoy["is_floating"], json!(true));
+
+        let facial = execute_tool_call(
+            "scene_evaluate_environment_dynamics",
+            &json!({ "mode": "facial_micro_motion", "time_s": 0.035, "viseme": "a", "viseme_strength": 0.8 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("facial micro motion");
+        assert_eq!(facial["ok"], json!(true));
+        assert!(facial["jaw_pitch_deg"].as_f64().unwrap() > 10.0);
+
+        // View Renderer read-only guards: M4/M5/M6 read-only tools permitted, mutating blocked.
+        execute_tool_call(
+            "viewport_set_view_renderer",
+            &json!({ "active": true }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("enable view renderer");
+        assert!(execute_tool_call(
+            "mesh_analyze_curvature_uv",
+            &json!({ "node_id": stair_id }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_ok());
+        assert!(execute_tool_call(
+            "character_evaluate_balance",
+            &json!({}),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_ok());
+        assert!(execute_tool_call(
+            "scene_evaluate_environment_dynamics",
+            &json!({ "mode": "facial_micro_motion", "time_s": 1.0 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_ok());
+        assert!(execute_tool_call(
+            "mesh_create_blondel_stairs",
+            &json!({ "total_rise_m": 2.0 }),
             &mut scene,
             &mut history,
             &export_dir,

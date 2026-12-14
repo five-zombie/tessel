@@ -999,3 +999,415 @@ fn m3_causal_graph_scene_relations_multihop_cycles_dirty_and_lineage() {
         .iter()
         .any(|entry| entry.command_kind == "BindNodeToBone"));
 }
+
+#[test]
+fn m4_deformers_shell_curves_curvature_uv_ik_spring_and_three_point_lights() {
+    use crate::mesh::ops::create_primitive;
+    use crate::mesh::PrimitiveKind;
+    use crate::palette::PaletteIndex;
+
+    let cube = create_primitive(PrimitiveKind::Cube, 1.0, PaletteIndex::DEFAULT_ACTIVE);
+
+    // 1. Bend, Twist, Taper, and FFD Lattice
+    let bent = deform_mesh_bend(
+        &cube,
+        &BendDeformParams {
+            axis: DeformAxis::Y,
+            curve_axis: DeformAxis::X,
+            angle_rad: std::f32::consts::FRAC_PI_2,
+            origin_fraction: 0.0,
+        },
+    )
+    .unwrap();
+    assert_eq!(bent.vertices.len(), cube.vertices.len());
+    assert!(bent
+        .vertices
+        .iter()
+        .zip(cube.vertices.iter())
+        .any(|(a, b)| a.distance(*b) > 0.05));
+
+    let twisted = deform_mesh_twist(
+        &cube,
+        &TwistDeformParams {
+            axis: DeformAxis::Y,
+            max_angle_rad: std::f32::consts::FRAC_PI_2,
+            origin_fraction: 0.0,
+        },
+    )
+    .unwrap();
+    assert!(twisted
+        .vertices
+        .iter()
+        .zip(cube.vertices.iter())
+        .any(|(a, b)| a.distance(*b) > 0.05));
+
+    let tapered = deform_mesh_taper(
+        &cube,
+        &TaperDeformParams {
+            axis: DeformAxis::Y,
+            start_scale: 1.0,
+            end_scale: 0.25,
+            power: 1.0,
+        },
+    )
+    .unwrap();
+    let (_, tmax) = tapered.bounds();
+    assert!(tmax.x <= 0.51);
+
+    let (bmin, bmax) = cube.bounds();
+    let mut ffd = FfdLattice3D::from_bounds_identity(bmin, bmax, [3, 3, 3]).unwrap();
+    // Identity FFD preserves points exactly.
+    let id_cube = deform_mesh_ffd(&cube, &ffd).unwrap();
+    for (a, b) in id_cube.vertices.iter().zip(cube.vertices.iter()) {
+        assert!(a.distance(*b) < 1e-4);
+    }
+    ffd.offset_control_point(2, 2, 2, Vec3::new(0.4, 0.2, 0.0))
+        .unwrap();
+    let ffd_cube = deform_mesh_ffd(&cube, &ffd).unwrap();
+    assert!(ffd_cube.bounds().1.x > cube.bounds().1.x + 0.1);
+
+    // 2. Shell / Solidify (open plane bridges rim cleanly into closed box)
+    let plane = create_primitive(PrimitiveKind::Plane, 1.0, PaletteIndex::DEFAULT_ACTIVE);
+    let shell = solidify_mesh_shell(
+        &plane,
+        &ShellSolidifyParams {
+            thickness: 0.1,
+            offset: -1.0,
+            miter_limit: 2.5,
+            rim_bridge: true,
+            inner_material: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(shell.outer_face_count, plane.faces.len());
+    assert_eq!(shell.inner_face_count, plane.faces.len());
+    assert!(shell.rim_face_count >= 4);
+
+    // 3. Catenary, Helix & Golden-Angle Phyllotaxis
+    let cat = sample_catenary_curve(&CatenaryParams {
+        start: Vec3::new(-2.0, 2.0, 0.0),
+        end: Vec3::new(2.0, 2.0, 0.0),
+        sag: 0.5,
+        segments: 20,
+    })
+    .unwrap();
+    assert_eq!(cat.len(), 21);
+    assert!((cat[0].y - 2.0).abs() < 1e-4);
+    assert!((cat[20].y - 2.0).abs() < 1e-4);
+    assert!((cat[10].y - 1.5).abs() < 0.03);
+
+    let helix = sample_helix_curve(&HelixParams::default()).unwrap();
+    assert_eq!(helix.len(), 49);
+    assert!(helix.last().unwrap().y > helix.first().unwrap().y + 1.0);
+
+    let phyllo = generate_phyllotaxis_points(&PhyllotaxisParams {
+        count: 32,
+        surface: PhyllotaxisSurface::Dome,
+        ..PhyllotaxisParams::default()
+    })
+    .unwrap();
+    assert_eq!(phyllo.len(), 32);
+    assert!(((phyllo[2].angle_rad - phyllo[1].angle_rad) - GOLDEN_ANGLE_RAD).abs() < 1e-5);
+
+    // 4. Mean Curvature & UV Texel Density
+    let curv = compute_mesh_mean_curvature(&cube);
+    assert_eq!(curv.samples.len(), cube.vertices.len());
+    assert_eq!(curv.convex_vertex_count, cube.vertices.len());
+
+    let mut cube_uv = cube.clone();
+    for face in &mut cube_uv.faces {
+        face.uvs = vec![[0.0, 0.0], [0.5, 0.0], [0.5, 0.5], [0.0, 0.5]];
+    }
+    let uv_rep = analyze_mesh_uv_texel_density(&cube_uv, 512);
+    assert_eq!(uv_rep.face_count, cube_uv.faces.len());
+    assert!(uv_rep.mean_texels_per_meter > 10.0);
+    assert_eq!(uv_rep.flipped_face_count, 0);
+
+    // 5. Analytic 2-Bone IK & Damped Harmonic Spring
+    let ik = solve_analytic_two_bone_ik(
+        Vec3::ZERO,
+        Vec3::new(0.0, -0.5, 0.0),
+        Vec3::new(0.0, -1.0, 0.0),
+        Vec3::new(0.0, -0.6, 0.4),
+        Vec3::Z,
+    )
+    .unwrap();
+    assert!(!ik.clamped);
+    assert!(ik.end_position.distance(Vec3::new(0.0, -0.6, 0.4)) < 1e-3);
+
+    let mut sp = DampedSpringState3D {
+        position: Vec3::ZERO,
+        velocity: Vec3::ZERO,
+    };
+    let sp_params = DampedSpringParams {
+        angular_freq_omega: 12.0,
+        damping_ratio_zeta: 1.0,
+    };
+    for _ in 0..30 {
+        sp = step_damped_spring_3d(sp, Vec3::new(1.0, 0.0, 0.0), 0.05, &sp_params);
+    }
+    assert!(sp.position.distance(Vec3::new(1.0, 0.0, 0.0)) < 1e-3);
+
+    // 6. 3-Point Studio Light Solver
+    let lights = solve_three_point_studio_lights(
+        Vec3::splat(-1.0),
+        Vec3::splat(1.0),
+        Vec3::new(0.0, 1.5, 5.0),
+        ThreePointLightPreset::NeutralStudio,
+    )
+    .unwrap();
+    assert!(lights.key.light.intensity > lights.fill.light.intensity);
+    let key_xz = Vec2::new(lights.key.direction.x, lights.key.direction.z);
+    let rim_xz = Vec2::new(lights.rim.direction.x, lights.rim.direction.z);
+    assert!(key_xz.dot(rim_xz) < 0.0);
+}
+
+#[test]
+fn m5_anatomy_swing_twist_limits_balance_gait_froude_and_dynamic_actions() {
+    // 1. Swing-Twist Decomposition & Soft-Limit Clamping (Elbow Hinge 0..+145°)
+    let q = Quat::from_euler(glam::EulerRot::XYZ, 0.7, 0.4, -0.3);
+    let st = decompose_swing_twist(q, Vec3::Y).unwrap();
+    let reconstructed = st.swing * st.twist;
+    assert!(q.angle_between(reconstructed) < 1e-3);
+
+    let profiles = anatomical_joint_profiles(AnatomySpecies::Humanoid);
+    let elbow = match_anatomical_profile("LeftElbow", &profiles).unwrap();
+    // Hyperextension (-45°) must be blocked cleanly at >= 0°.
+    let bad_elbow = Quat::from_rotation_x(-45.0f32.to_radians());
+    let clamped = apply_soft_joint_limit(bad_elbow, elbow.twist_axis, &elbow.limit).unwrap();
+    assert!(clamped.was_clamped);
+    let decomp_after = decompose_swing_twist(clamped.clamped_quat, elbow.twist_axis).unwrap();
+    assert!(decomp_after.swing_x_rad >= -1e-3);
+
+    // Coupled anatomical helpers (clavicle, DIP, eye Listing's law, avian wing Z-fold & head hold)
+    assert!(compute_clavicle_elevation_deg(135.0) > 10.0);
+    assert!((compute_coupled_finger_dip_deg(80.0) - 52.0).abs() < 1e-3);
+    let eyes = compute_eye_vergence_and_eyelid(
+        Vec3::new(-0.032, 1.65, 0.0),
+        Vec3::new(0.032, 1.65, 0.0),
+        Vec3::Z,
+        Vec3::Y,
+        Vec3::new(0.0, 1.85, 1.5),
+        0.4,
+    )
+    .unwrap();
+    assert_eq!(eyes.roll_deg, 0.0);
+    assert!(eyes.upper_eyelid_pitch_deg > 0.0);
+    let (wf_h, wf_u, wf_m) = compute_avian_wing_zfold(1.0);
+    assert!(wf_h > 0.0 && wf_u > 0.0 && wf_m < 0.0);
+    assert!(
+        compute_avian_head_stabilization(0.1, 0.5) > compute_avian_head_stabilization(0.6, 0.5)
+    );
+
+    // 2. Center of Mass & Support Polygon
+    let bal = evaluate_center_of_mass_balance(
+        &[
+            MassPoint {
+                position: Vec3::new(0.0, 1.0, 0.0),
+                mass: 50.0,
+            },
+            MassPoint {
+                position: Vec3::new(0.0, 1.6, 0.0),
+                mass: 10.0,
+            },
+        ],
+        &[Vec2::new(-0.18, 0.0), Vec2::new(0.18, 0.0)],
+    )
+    .unwrap();
+    assert!(bal.is_balanced);
+    assert!(bal.signed_margin_m >= 0.0);
+
+    // 3. Froude Number Gait Classification & Quadruped/Avian Gait
+    assert_eq!(classify_gait_by_froude(1.4, 0.9, 9.81), GaitMode::Walk);
+    assert_eq!(classify_gait_by_froude(3.2, 0.9, 9.81), GaitMode::JogTrot);
+    assert_eq!(
+        classify_gait_by_froude(7.5, 0.9, 9.81),
+        GaitMode::SprintGallop
+    );
+
+    let q_gallop = evaluate_gait_frame(AnatomySpecies::Quadruped, 9.0, 0.45, 0.25, Some(5.0), 9.81);
+    assert_eq!(q_gallop.mode, GaitMode::SprintGallop);
+    assert_eq!(q_gallop.limbs.len(), 4);
+    assert!(q_gallop.banking_lean_deg.abs() > 5.0);
+
+    // 4. Dynamic Actions (Jump, Side-Hop, Power Slide, Kinetic Strike, Landing Roll, Parkour)
+    let jump = solve_jump_ballistics(&JumpBallisticsParams {
+        apex_height_m: 0.6,
+        horizontal_speed_mps: 4.0,
+        start_y: 0.0,
+        landing_y: 0.0,
+        gravity: 9.81,
+    })
+    .unwrap();
+    assert!(jump.reachable_landing);
+    assert!((jump.takeoff_vy_mps - (2.0 * 9.81 * 0.6f32).sqrt()).abs() < 1e-3);
+    assert!(jump.horizontal_distance_m > 2.5);
+
+    let slide_ice = evaluate_power_slide(
+        0.5,
+        &PowerSlideParams {
+            initial_speed_mps: 6.0,
+            slope_deg: 20.0,
+            friction: SurfaceFrictionPreset::Ice,
+            gravity: 9.81,
+        },
+    )
+    .unwrap();
+    assert!(slide_ice.is_accelerating_downhill);
+    assert!(slide_ice.acceleration_mps2 > 0.0);
+
+    let strike = evaluate_kinetic_strike_chain(0.45, &KineticChainParams::default());
+    assert_eq!(strike.phase, StrikePhase::Strike);
+    assert!(strike.tip_speed_mps > 5.0);
+
+    let roll = evaluate_landing_roll(2.5, 4.0, 0.32);
+    assert!(roll.requires_roll);
+    assert_eq!(
+        classify_parkour_obstacle(0.5, 1.75),
+        ObstacleActionKind::StepUp
+    );
+    assert_eq!(
+        classify_parkour_obstacle(1.2, 1.75),
+        ObstacleActionKind::Vault
+    );
+    assert_eq!(
+        classify_parkour_obstacle(1.8, 1.75),
+        ObstacleActionKind::Mantle
+    );
+}
+
+#[test]
+fn m6_dynamics_foliage_rope_capstan_cloth_facial_gerstner_voronoi_blondel_and_socket_snap() {
+    use crate::mesh::ops::create_primitive;
+    use crate::mesh::PrimitiveKind;
+    use crate::palette::PaletteIndex;
+
+    // 1. Foliage wind sway preserves base (w_pin=0) and displaces top
+    let bush = create_primitive(PrimitiveKind::Cube, 1.0, PaletteIndex::DEFAULT_ACTIVE);
+    let wind = FoliageWindParams::default();
+    let swayed = apply_foliage_sway_to_mesh(&bush, 1.1, &wind).unwrap();
+    let (bmin, _) = bush.bounds();
+    for (a, b) in bush.vertices.iter().zip(swayed.vertices.iter()) {
+        if (a.y - bmin.y).abs() < 1e-4 {
+            assert!(a.distance(*b) < 1e-5);
+        }
+    }
+
+    // 2. Capstan friction & Verlet Rope/Whip + Tree-Cylinder Wrapping + Bone Chain Bake
+    let hold = capstan_holding_tension(10.0, 0.5, std::f32::consts::TAU);
+    assert!(hold > 10.0 * 20.0);
+
+    let r_params = VerletRopeParams::default();
+    let mut rope =
+        VerletRopeState::new_chain(Vec3::new(0.0, 2.5, 0.0), Vec3::X, &r_params).unwrap();
+    let tree = [CylinderCollider {
+        a: Vec3::new(1.0, 0.0, 0.0),
+        b: Vec3::new(1.0, 3.0, 0.0),
+        radius: 0.25,
+    }];
+    let mut frames = vec![rope.positions.clone()];
+    for _ in 0..16 {
+        step_verlet_rope(
+            &mut rope,
+            1.0 / 30.0,
+            Vec3::new(0.0, 2.5, 0.0),
+            Vec3::new(0.0, 0.0, 4.0),
+            &[],
+            &tree,
+            &r_params,
+        )
+        .unwrap();
+        frames.push(rope.positions.clone());
+    }
+    assert!(rope.positions[0].distance(Vec3::new(0.0, 2.5, 0.0)) < 1e-5);
+    let tube =
+        build_rope_swept_tube_mesh(&rope.positions, 0.02, 6, PaletteIndex::DEFAULT_ACTIVE).unwrap();
+    assert!(tube.triangle_count() > 50);
+    let (bones, clip) = bake_rope_frames_to_bone_chain(&frames, 30.0, "RopeWhip").unwrap();
+    assert_eq!(bones.len(), rope.positions.len() - 1);
+    assert_eq!(clip.channels.len(), bones.len());
+
+    // 3. Verlet Cloth Grid + Capsule Collision
+    let c_params = VerletClothGridParams::default();
+    let mut cloth = VerletClothGridState::new_hanging(Vec3::new(0.0, 1.5, 0.0), &c_params).unwrap();
+    let cap = [CapsuleCollider {
+        a: Vec3::new(0.0, 0.5, 0.02),
+        b: Vec3::new(0.0, 1.3, 0.02),
+        radius: 0.22,
+    }];
+    step_verlet_cloth_grid(&mut cloth, 0.032, Vec3::new(0.0, 0.0, 3.0), &cap, &c_params).unwrap();
+    for (i, &p) in cloth.positions.iter().enumerate() {
+        if cloth.inv_masses[i] > 0.0 {
+            let (_, hit) =
+                resolve_point_capsule_collision(p, c_params.particle_radius * 0.9, &cap[0]);
+            assert!(!hit, "cloth particle penetrated capsule");
+        }
+    }
+
+    // 4. Facial Micro-Motion (Natural Blink, Saccades, Jaw, Visemes)
+    let f_params = FacialMicroMotionParams::default();
+    let blink_sample = evaluate_facial_micro_motion(0.035, VisemeKind::A, 1.0, &f_params);
+    assert!(blink_sample.blink_weight > 0.3);
+    assert!(blink_sample.jaw_pitch_deg > 20.0 && blink_sample.jaw_pitch_deg <= 35.0);
+    assert!((blink_sample.viseme_weights[VisemeKind::A.index()] - 1.0).abs() < 1e-5);
+
+    // 5. Gerstner Waves & Archimedes Buoyancy
+    let waves = [GerstnerWaveComponent::default()];
+    let ws = sample_gerstner_wave(Vec2::new(1.5, 0.5), 0.8, &waves);
+    assert!(ws.normal.y > 0.5);
+    let buoy = evaluate_archimedes_buoyancy(
+        Vec3::new(0.0, -0.3, 0.0),
+        Quat::IDENTITY,
+        0.8,
+        &waves,
+        &BuoyancyBodyParams::default(),
+    )
+    .unwrap();
+    assert!(buoy.is_floating);
+    assert!(buoy.buoyancy_force_n > 0.0);
+
+    // 6. 3D Voronoi Shatter (watertight shards summing close to host volume)
+    let block = create_primitive(PrimitiveKind::Cube, 2.0, PaletteIndex::DEFAULT_ACTIVE);
+    let frac = fracture_mesh_voronoi(
+        &block,
+        &VoronoiFractureParams {
+            seed_count: 8,
+            impact_point: Some(Vec3::new(0.2, 0.5, 0.2)),
+            impact_concentration: 0.7,
+            explode_offset: 0.0,
+            seed: 99,
+            interior_material: PaletteIndex::new(2).unwrap(),
+        },
+    )
+    .unwrap();
+    assert_eq!(frac.shards.len(), 8);
+    assert_eq!(frac.watertight_shard_count, 8);
+    let sum_vol: f32 = frac.shards.iter().map(|s| s.volume).sum();
+    assert!(
+        (sum_vol - 8.0).abs() < 0.05,
+        "Voronoi shard volume conservation failed: {sum_vol}"
+    );
+
+    // 7. Blondel's Law Stairs & Modular Socket Snapping
+    let (stair_spec, stair_mesh) =
+        generate_blondel_stair_mesh(&BlondelStairParams::default()).unwrap();
+    assert!((stair_spec.blondel_value_m - 0.63).abs() <= 0.03);
+    assert!(stair_spec.walkable_by_character);
+    assert!(stair_mesh.triangle_count() > 20);
+
+    let src_sock = ModularSocket {
+        name: "PortA".into(),
+        position: Vec3::new(0.0, 0.0, -1.0),
+        forward: Vec3::NEG_Z,
+        up: Vec3::Y,
+    };
+    let dst_sock = ModularSocket {
+        name: "PortB".into(),
+        position: Vec3::new(4.0, 0.0, 2.0),
+        forward: Vec3::X,
+        up: Vec3::Y,
+    };
+    let snap = compute_socket_snap_transform(&src_sock, &dst_sock, true).unwrap();
+    assert!(snap.gap_distance_m < 1e-4);
+    assert!(snap.alignment_error_rad < 1e-4);
+}

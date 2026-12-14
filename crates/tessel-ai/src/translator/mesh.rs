@@ -5218,6 +5218,24 @@ pub(super) fn execute(
         "mesh_create_blade" => {
             super::mesh_m2::execute_create_blade(args, scene, history, target_group)
         }
+        "mesh_deform_nonlinear" => super::mesh_m4::execute_deform_nonlinear(args, scene, history),
+        "mesh_solidify_shell" => super::mesh_m4::execute_solidify_shell(args, scene, history),
+        "mesh_create_math_curve" => {
+            super::mesh_m4::execute_create_math_curve(args, scene, history, target_group)
+        }
+        "mesh_analyze_curvature_uv" => super::mesh_m4::execute_analyze_curvature_uv(args, scene),
+        "mesh_simulate_rope_whip" => {
+            super::dynamics_m6::execute_simulate_rope_whip(args, scene, history, target_group)
+        }
+        "mesh_apply_foliage_sway" => {
+            super::dynamics_m6::execute_apply_foliage_sway(args, scene, history)
+        }
+        "mesh_fracture_voronoi" => {
+            super::dynamics_m6::execute_fracture_voronoi(args, scene, history, target_group)
+        }
+        "mesh_create_blondel_stairs" => {
+            super::dynamics_m6::execute_create_blondel_stairs(args, scene, history, target_group)
+        }
         other => Err(AiError::UnknownTool(other.to_string())),
     }
 }

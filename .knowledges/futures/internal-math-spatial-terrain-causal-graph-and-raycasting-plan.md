@@ -1,6 +1,6 @@
 # Internal Math, 2D/3D Spatial, Terrain Math, Causal Graph & Ray Casting Plan
 
-- **Status:** `IN_PROGRESS` *(`M1–M3: DONE; M4–M6: PENDING`; diaudit di [`roasted/phase-m1-internal-math-engine-audit_v1.md`](../roasted/phase-m1-internal-math-engine-audit_v1.md) & [`roasted/phases-m2-m3-internal-math-engine-audit_v1.md`](../roasted/phases-m2-m3-internal-math-engine-audit_v1.md) — dipromosikan ke roadmap bertahap [`post-v5-9-internal-math-engine-plan.md`](../roadmap/post-v5-9-internal-math-engine-plan.md): `M1: hydrogen`, `M2–M6: neon`)*
+- **Status:** `DONE` *(`M1–M6: DONE`; diaudit di [`roasted/phase-m1-internal-math-engine-audit_v1.md`](../roasted/phase-m1-internal-math-engine-audit_v1.md), [`roasted/phases-m2-m3-internal-math-engine-audit_v1.md`](../roasted/phases-m2-m3-internal-math-engine-audit_v1.md), & [`roasted/phases-m4-m5-m6-internal-math-engine-audit_v1.md`](../roasted/phases-m4-m5-m6-internal-math-engine-audit_v1.md) — dipromosikan ke roadmap bertahap [`post-v5-9-internal-math-engine-plan.md`](../roadmap/post-v5-9-internal-math-engine-plan.md): `M1: hydrogen`, `M2–M6: neon`)*
 - **When:** `roadmap` (antrean aktif `M1–M6` setelah perbaikan GUI/Audit)
 - **Scope Boundary:** 100% internal **Pure Rust** di `tessel-core` (headless, zero external DB/daemon). Batasan graph & kalkulasi bersifat **per-file / per-project** (mengikuti siklus hidup `.tessel` / `.tesselstudio`).
 

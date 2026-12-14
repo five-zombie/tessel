@@ -1,11 +1,14 @@
 mod causal;
 mod character;
+mod character_m5;
+mod dynamics_m6;
 mod guards;
 mod helpers;
 mod mesh;
 mod mesh_d1;
 mod mesh_d2;
 mod mesh_m2;
+mod mesh_m4;
 mod pixel;
 mod project;
 mod scene;
@@ -280,6 +283,12 @@ pub(crate) fn execute_tool_call_with_runtime(
         causal::execute_causal_trace(args, scene)
     } else if name == "scene_causal_impact" {
         causal::execute_causal_impact(args, scene, history)
+    } else if name == "scene_apply_three_point_lighting" {
+        mesh_m4::execute_apply_three_point_lighting(args, scene, history, target_group.as_ref())
+    } else if name == "scene_snap_modular_socket" {
+        dynamics_m6::execute_snap_modular_socket(args, scene, history)
+    } else if name == "scene_evaluate_environment_dynamics" {
+        dynamics_m6::execute_evaluate_environment_dynamics(args)
     } else if name.starts_with("scene_")
         || name.starts_with("palette_")
         || name.starts_with("history_")

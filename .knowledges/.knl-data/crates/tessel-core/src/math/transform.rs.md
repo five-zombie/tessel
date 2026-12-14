@@ -1,0 +1,21 @@
+# crates/tessel-core/src/math/transform.rs
+
+- imports: 1 exact, 0 lazy (11 specifiers unresolved)
+- `safe_quat_normalize` (function, line 11) calls 0 linked, 3 skipped (local-receiver 3)
+- `quat_from_direction` (function, line 23) calls 4 linked, 21 skipped (local-receiver 18, external-callee 3)
+- `quat_from_neg_z_direction` (function, line 57) calls 1 linked, 0 skipped
+- `look_at_quat` (function, line 65) calls 4 linked, 1 skipped (external-callee 1)
+- `euler_deg_to_quat` (function, line 73) calls 2 linked, 9 skipped (external-callee 3, local-receiver 6)
+- `quat_to_euler_deg` (function, line 84) calls 2 linked, 8 skipped (local-receiver 7, external-callee 1)
+- `quat_slerp_safe` (function, line 94) calls 3 linked, 4 skipped (local-receiver 4)
+- `quat_nlerp_safe` (function, line 109) calls 3 linked, 4 skipped (local-receiver 3, external-callee 1)
+- `local_to_world_point` (function, line 130) calls 3 linked, 1 skipped (local-receiver 1)
+- `world_to_local_point` (function, line 138) calls 4 linked, 4 skipped (local-receiver 4)
+- `local_to_world_dir` (function, line 149) calls 3 linked, 1 skipped (local-receiver 1)
+- `world_to_local_dir` (function, line 157) calls 4 linked, 4 skipped (local-receiver 4)
+- `world_to_parent_local_matrix` (function, line 167) calls 4 linked, 3 skipped (local-receiver 3)
+- `parent_local_to_world_matrix` (function, line 181) calls 3 linked, 0 skipped
+- `safe_normal_matrix` (function, line 193) calls 4 linked, 11 skipped (external-callee 2, local-receiver 9)
+- `transform_normal_safe` (function, line 215) calls 2 linked, 6 skipped (local-receiver 5, external-callee 1)
+- `pivot_point_for_bounds` (function, line 227) calls 3 linked, 3 skipped (external-callee 3)
+- `recenter_points_by_pivot` (function, line 251) calls 3 linked, 8 skipped (local-receiver 5, external-callee 3)

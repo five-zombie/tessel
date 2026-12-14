@@ -1,0 +1,34 @@
+# crates/tessel-core/src/math/procedural.rs
+
+- imports: 1 exact, 0 lazy (9 specifiers unresolved)
+- `SeededRng` (struct, line 12)
+- `SeededRng.new` (method, line 17) calls 0 linked, 1 skipped (external-callee 1)
+- `SeededRng.next_u64` (method, line 23) calls 0 linked, 3 skipped (local-receiver 3)
+- `SeededRng.next_f32` (method, line 33) calls 1 linked, 0 skipped
+- `SeededRng.next_signed_f32` (method, line 40) calls 1 linked, 0 skipped
+- `SeededRng.range_f32` (method, line 46) calls 1 linked, 0 skipped
+- `SeededRng.next_usize` (method, line 53) calls 1 linked, 0 skipped
+- `hash_2d` (function, line 63) calls 0 linked, 4 skipped (local-receiver 4)
+- `hash_3d` (function, line 75) calls 0 linked, 5 skipped (local-receiver 5)
+- `hash_to_unit_f32` (function, line 87)
+- `EasingKind` (enum, line 94)
+- `ease` (function, line 113) calls 2 linked, 10 skipped (local-receiver 10)
+- `eval_quadratic_bezier` (function, line 163) calls 0 linked, 1 skipped (local-receiver 1)
+- `eval_quadratic_bezier_tangent` (function, line 171) calls 0 linked, 1 skipped (local-receiver 1)
+- `eval_cubic_bezier` (function, line 178) calls 0 linked, 1 skipped (local-receiver 1)
+- `eval_cubic_bezier_tangent` (function, line 188) calls 0 linked, 1 skipped (local-receiver 1)
+- `eval_catmull_rom` (function, line 197) calls 1 linked, 8 skipped (local-receiver 5, external-callee 3)
+- `sample_catmull_rom_chain` (function, line 228) calls 2 linked, 12 skipped (local-receiver 11, external-callee 1)
+- `WorleyMetric` (enum, line 286)
+- `WorleySample` (struct, line 296)
+- `NoiseKind` (enum, line 306)
+- `FbmParams` (struct, line 316)
+- `FbmParams.default` (method, line 325)
+- `value_noise_2d` (function, line 337) calls 11 linked, 8 skipped (local-receiver 8)
+- `value_noise_3d` (function, line 359) calls 23 linked, 17 skipped (local-receiver 17)
+- `simplex_noise_2d` (function, line 423) calls 1 linked, 12 skipped (local-receiver 9, external-callee 3)
+- `simplex_noise_3d` (function, line 462) calls 1 linked, 19 skipped (local-receiver 15, external-callee 4)
+- `worley_noise_2d` (function, line 545) calls 4 linked, 10 skipped (local-receiver 9, external-callee 1)
+- `worley_noise_3d` (function, line 594) calls 6 linked, 13 skipped (local-receiver 12, external-callee 1)
+- `fbm_2d` (function, line 649) calls 4 linked, 12 skipped (local-receiver 12)
+- `fbm_3d` (function, line 695) calls 4 linked, 12 skipped (local-receiver 12)

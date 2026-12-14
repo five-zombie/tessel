@@ -24,6 +24,7 @@ pub(super) fn is_allowed_in_view_renderer(name: &str, args: &Value) -> bool {
         | "scene_diff"
         | "scene_causal_trace"
         | "scene_causal_impact"
+        | "scene_evaluate_environment_dynamics"
         | "palette_list_presets"
         | "pixel_inspect"
         | "pixel_export_sprite_sheet"
@@ -34,10 +35,12 @@ pub(super) fn is_allowed_in_view_renderer(name: &str, args: &Value) -> bool {
         | "mesh_list_modifiers"
         | "mesh_validate_topology"
         | "mesh_preflight"
+        | "mesh_analyze_curvature_uv"
         | "character_list_bones"
         | "character_inspect_weights"
         | "character_inspect_clip"
         | "character_export_rig"
+        | "character_evaluate_balance"
         // Camera walkthrough & read-only viewport capture tools.
         | "camera_get"
         | "camera_set_pose"
@@ -124,7 +127,9 @@ fn classify_tool_type_requirement(name: &str, has_target_node: bool) -> ToolType
             ToolTypeRequirement::CrossMediumConvert(NodeKind::LowPolyMesh)
         }
         "scene_create_group" => ToolTypeRequirement::CreateKind(NodeKind::Group),
-        "scene_add_light" => ToolTypeRequirement::CreateKind(NodeKind::Light),
+        "scene_add_light" | "scene_apply_three_point_lighting" => {
+            ToolTypeRequirement::CreateKind(NodeKind::Light)
+        }
         "scene_add_decal" => ToolTypeRequirement::CreateKind(NodeKind::Decal),
         "scene_set_parent" => ToolTypeRequirement::Reparent,
         "scene_duplicate_node" | "scene_instance_node" | "scene_scatter" => {
@@ -137,7 +142,10 @@ fn classify_tool_type_requirement(name: &str, has_target_node: bool) -> ToolType
                 ToolTypeRequirement::CreateKind(NodeKind::LowPolyMesh)
             }
         }
-        n if n.starts_with("mesh_create_") || n == "mesh_import" => {
+        n if n.starts_with("mesh_create_")
+            || n == "mesh_import"
+            || n == "mesh_simulate_rope_whip" =>
+        {
             ToolTypeRequirement::CreateKind(NodeKind::LowPolyMesh)
         }
         n if n.starts_with("pixel_")
@@ -157,6 +165,7 @@ fn classify_tool_type_requirement(name: &str, has_target_node: bool) -> ToolType
                     | "mesh_list_modifiers"
                     | "mesh_validate_topology"
                     | "mesh_preflight"
+                    | "mesh_analyze_curvature_uv"
             ) =>
         {
             ToolTypeRequirement::MutateKind(NodeKind::LowPolyMesh)

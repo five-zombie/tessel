@@ -962,5 +962,71 @@ pub(super) fn scene_tools() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "scene_apply_three_point_lighting",
+            "description": "Solve and apply deterministic 3-Point Studio Lighting (Key, Fill, Rim) automatically from target node or scene AABB and camera position with full Undo/Redo (Phase M4).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Optional target node ID to light (defaults to visible scene bounds)" },
+                    "preset": { "type": "string", "enum": ["neutral_studio", "dramatic_rembrandt", "soft_product", "rim_silhouette"], "description": "Studio lighting preset (default 'neutral_studio')" },
+                    "camera_position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional reference camera world position [x, y, z]" },
+                    "name_prefix": { "type": "string", "description": "Name prefix for Key/Fill/Rim light nodes (default 'Studio')" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_snap_modular_socket",
+            "description": "Snap a scene node cleanly onto a target architectural socket via exact 1-matrix Socket_A -> Socket_B alignment (position + forward + up) with zero gap (undoable, Phase M6).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Scene node to snap" },
+                    "target_node_id": { "type": "integer", "minimum": 1, "description": "Optional target node whose world transform lifts target_socket from local to world space" },
+                    "oppose_forward": { "type": "boolean", "description": "Align source forward to -target forward for flush face-to-face mating (default true)" },
+                    "source_socket": {
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string" },
+                            "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                            "forward": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                            "up": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                        },
+                        "required": ["position", "forward"]
+                    },
+                    "target_socket": {
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string" },
+                            "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                            "forward": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                            "up": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                        },
+                        "required": ["position", "forward"]
+                    }
+                },
+                "required": ["source_socket", "target_socket"]
+            }
+        }),
+        json!({
+            "name": "scene_evaluate_environment_dynamics",
+            "description": "Read-only solver evaluating either 'gerstner_buoyancy' (Gerstner ocean waves + Archimedes buoyancy equilibrium & wave-normal tilt) or 'facial_micro_motion' (Natural Blink 3-6s, idle micro-saccades, jaw hinge & viseme blendshapes) (Phase M6).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["gerstner_buoyancy", "facial_micro_motion"], "description": "Dynamics evaluation mode (default 'gerstner_buoyancy')" },
+                    "time_s": { "type": "number", "description": "Evaluation time in seconds (default 0.0)" },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "wave_amplitude": { "type": "number", "minimum": 0.0 },
+                    "wavelength": { "type": "number", "minimum": 0.1 },
+                    "steepness": { "type": "number", "minimum": 0.0, "maximum": 0.95 },
+                    "water_density_kg_m3": { "type": "number", "minimum": 100.0, "maximum": 2000.0 },
+                    "body_mass_kg": { "type": "number", "minimum": 0.1 },
+                    "viseme": { "type": "string", "enum": ["neutral", "a", "i", "u", "e", "o", "m"] },
+                    "viseme_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "seed": { "type": "integer", "minimum": 0 }
+                }
+            }
+        }),
     ]
 }

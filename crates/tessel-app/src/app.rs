@@ -2386,30 +2386,18 @@ impl GpuState {
                                     let next_xz =
                                         glam::Vec2::new(ch.feet_position.x, ch.feet_position.z);
                                     let moved_dist = (next_xz - prev_xz).length();
-                                    let cycle_len = (ch.config.height * 0.72).max(0.55);
-                                    if ch.grounded && moved_dist > 1e-4 {
-                                        studio.walkthrough_walk_phase =
-                                            (studio.walkthrough_walk_phase
-                                                + (moved_dist / cycle_len)
-                                                    * std::f32::consts::TAU)
-                                                .rem_euclid(std::f32::consts::TAU);
-                                    }
-                                    let target_blend = if ch.grounded && moved_dist > 1e-4 {
-                                        let speed = moved_dist / step_dt.max(1e-3);
-                                        (speed / ch.config.walk_speed.max(0.5)).clamp(0.35, 1.0)
-                                    } else {
-                                        0.0
-                                    };
-                                    let blend_alpha =
-                                        (1.0 - (-12.0 * step_dt).exp()).clamp(0.0, 1.0);
-                                    studio.walkthrough_walk_blend +=
-                                        (target_blend - studio.walkthrough_walk_blend)
-                                            * blend_alpha;
-                                    if studio.walkthrough_walk_blend < 0.005
-                                        && target_blend == 0.0
-                                    {
-                                        studio.walkthrough_walk_blend = 0.0;
-                                    }
+                                    let (new_phase, new_blend, _) = advance_walkthrough_gait_state(
+                                        studio.walkthrough_walk_phase,
+                                        studio.walkthrough_walk_blend,
+                                        moved_dist,
+                                        step_dt,
+                                        ch.grounded,
+                                        ch.config.height,
+                                        ch.config.walk_speed,
+                                        ch.config.gravity,
+                                    );
+                                    studio.walkthrough_walk_phase = new_phase;
+                                    studio.walkthrough_walk_blend = new_blend;
                                     tab.camera_3d_target = None;
                                     ui::view_renderer_bar::apply_walkthrough_camera_pose(
                                         &mut tab.camera_3d,
@@ -5199,6 +5187,68 @@ fn apply_live_screenshot_preview_default(args: &mut serde_json::Value, render_pr
     }
 }
 
+/// Advances walkthrough character gait phase (`radians`) and blend (`0..=1`) using Phase M5
+/// Froude-number gait classification and distance-driven phase (`delta_phi = (v * dt) / L_stride`)
+/// to eliminate foot sliding across Walk, Jog, and Sprint speeds (`§2.8`).
+#[allow(clippy::too_many_arguments)]
+fn advance_walkthrough_gait_state(
+    current_phase_rad: f32,
+    current_blend: f32,
+    moved_dist: f32,
+    dt: f32,
+    grounded: bool,
+    character_height_m: f32,
+    walk_speed_mps: f32,
+    gravity: f32,
+) -> (f32, f32, tessel_core::math::GaitMode) {
+    let leg_length_m = (character_height_m * 0.52).clamp(0.25, 2.5);
+    let dt_safe = dt.max(1e-3);
+    let speed = if grounded && moved_dist > 1e-4 {
+        moved_dist / dt_safe
+    } else {
+        0.0
+    };
+    let mode = if grounded && moved_dist > 1e-4 {
+        tessel_core::math::classify_gait_by_froude(speed, leg_length_m, gravity)
+    } else {
+        tessel_core::math::GaitMode::Idle
+    };
+
+    let next_phase_rad = if grounded && moved_dist > 1e-4 {
+        let stride = tessel_core::math::rational_stride_length_m(
+            tessel_core::math::AnatomySpecies::Humanoid,
+            mode,
+            leg_length_m,
+        );
+        let norm_prev = (current_phase_rad / std::f32::consts::TAU).rem_euclid(1.0);
+        let norm_next =
+            tessel_core::math::advance_distance_driven_phase(norm_prev, speed, dt_safe, stride);
+        norm_next * std::f32::consts::TAU
+    } else {
+        current_phase_rad
+    };
+
+    let target_blend = if grounded && moved_dist > 1e-4 {
+        let mode_gain = match mode {
+            tessel_core::math::GaitMode::Idle => 0.0,
+            tessel_core::math::GaitMode::Walk => 0.65,
+            tessel_core::math::GaitMode::JogTrot => 0.85,
+            tessel_core::math::GaitMode::SprintGallop => 1.0,
+        };
+        ((speed / walk_speed_mps.max(0.5)).clamp(0.35, 1.0) * mode_gain).clamp(0.30, 1.0)
+    } else {
+        0.0
+    };
+
+    let blend_alpha = (1.0 - (-12.0 * dt.max(0.0)).exp()).clamp(0.0, 1.0);
+    let mut next_blend = current_blend + (target_blend - current_blend) * blend_alpha;
+    if next_blend < 0.005 && target_blend == 0.0 {
+        next_blend = 0.0;
+    }
+
+    (next_phase_rad, next_blend, mode)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6511,5 +6561,40 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn m5_walkthrough_gait_froude_distance_driven_phase_transitions() {
+        let dt = 0.1;
+        let h = 1.75;
+        let walk_speed = 3.6;
+        let g = 9.81;
+
+        // Walk speed (~1.4 m/s -> Fr < 0.5 -> Walk)
+        let (p_walk, b_walk, m_walk) =
+            advance_walkthrough_gait_state(0.0, 0.0, 0.14, dt, true, h, walk_speed, g);
+        assert_eq!(m_walk, tessel_core::math::GaitMode::Walk);
+        assert!(p_walk > 0.0 && p_walk < std::f32::consts::TAU);
+        assert!(b_walk > 0.0);
+
+        // Jog speed (~3.2 m/s -> 0.5 <= Fr < 2.0 -> JogTrot)
+        let (p_jog, _, m_jog) =
+            advance_walkthrough_gait_state(0.0, 0.0, 0.32, dt, true, h, walk_speed, g);
+        assert_eq!(m_jog, tessel_core::math::GaitMode::JogTrot);
+        assert!(p_jog > 0.0);
+
+        // Sprint speed (~6.5 m/s -> Fr >= 2.0 -> SprintGallop)
+        let (p_sprint, b_sprint, m_sprint) =
+            advance_walkthrough_gait_state(0.0, 0.5, 0.65, dt, true, h, walk_speed, g);
+        assert_eq!(m_sprint, tessel_core::math::GaitMode::SprintGallop);
+        assert!(p_sprint > 0.0);
+        assert!(b_sprint > 0.5);
+
+        // Airborne stops phase advance and decays blend
+        let (p_air, b_air, m_air) =
+            advance_walkthrough_gait_state(1.2, 0.8, 0.4, dt, false, h, walk_speed, g);
+        assert_eq!(m_air, tessel_core::math::GaitMode::Idle);
+        assert!((p_air - 1.2).abs() < 1e-6);
+        assert!(b_air < 0.8);
     }
 }

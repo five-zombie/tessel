@@ -1,6 +1,6 @@
 # Roadmap Plan — Internal Math, Spatial, Terrain, Causal Graph, Ray Casting & Physics Engine
 
-**Status:** `IN_PROGRESS` (`M1–M3: DONE; M4–M6: PENDING`)
+**Status:** `DONE` (`M1–M6: DONE`)
 
 ## Model Routing
 
@@ -39,9 +39,9 @@ required_model: neon
 | **M1** | Core Math, 2D/3D Spatial Metrics, Terrain Sampling & Ray Primitives (`§2.1` dasar, `§2.2`, `§2.3`, `§2.5`) | 1 (`core`) | `false` | `medium` | `low` | **`hydrogen`** | `DONE` |
 | **M2** | Surface Deformation, SDF Cutouts, Knife-Cut Ribbon, Raised Relief/Roots & Blade (`§2.1` lanjutan) | 2 (`core`, `ai`) | `true` | `high` | `medium` | **`neon`** | `DONE` |
 | **M3** | File-Scoped Causal Graph, Multi-Hop Blast Radius & Dirty Propagation (`§2.4`) | 2 (`core`, `ai`) | `true` | `high` | `medium` | **`neon`** | `DONE` |
-| **M4** | Deformers (`Bend`/`Twist`/`Taper`/`FFD`), Shell, Curves, Curvature, UV Texel & 3-Point Light (`§2.6`) | 2 (`core`, `ai`) | `true` | `high` | `medium` | **`neon`** | `PENDING` |
-| **M5** | Anatomical Joint Limits (`Swing–Twist`), Rational Gait (`Walk`/`Jog`/`Sprint`) & Dynamic Actions (`§2.7`–`§2.9`) | 3 (`core`, `ai`, `app`) | `true` | `high` | `high` | **`neon`** | `PENDING` |
-| **M6** | Environment Dynamics (`Verlet Rope`/`Sway`), Facial Blink, Gerstner Buoyancy, Voronoi Shatter & Modular Snap (`§2.10`) | 3 (`core`, `render`, `ai`) | `true` | `high` | `high` | **`neon`** | `PENDING` |
+| **M4** | Deformers (`Bend`/`Twist`/`Taper`/`FFD`), Shell, Curves, Curvature, UV Texel & 3-Point Light (`§2.6`) | 2 (`core`, `ai`) | `true` | `high` | `medium` | **`neon`** | `DONE` |
+| **M5** | Anatomical Joint Limits (`Swing–Twist`), Rational Gait (`Walk`/`Jog`/`Sprint`) & Dynamic Actions (`§2.7`–`§2.9`) | 3 (`core`, `ai`, `app`) | `true` | `high` | `high` | **`neon`** | `DONE` |
+| **M6** | Environment Dynamics (`Verlet Rope`/`Sway`), Facial Blink, Gerstner Buoyancy, Voronoi Shatter & Modular Snap (`§2.10`) | 3 (`core`, `render`, `ai`) | `true` | `high` | `high` | **`neon`** | `DONE` |
 
 ---
 
@@ -61,15 +61,15 @@ required_model: neon
 1. **Graph & Lineage (`§2.4`):** Bangun graph internal per-proyek (`MainGroup → ChildGroup → Object`, `uses_material`, `instances_prefab`, `attached_to_bone`, `projects_onto`, `illuminates`).
 2. **Query & Cache (`§2.4`):** Traversal `in`/`out`/`both` dengan `max_hops`, *topological sort* + deteksi siklus untuk *dirty propagation*, dan ekspos *impact analysis* ke MCP (`scene_causal_trace`, `scene_causal_impact`).
 
-### Fase M4 — Deformers, Shell, Curves, Curvature, UV Texel & 3-Point Light (`neon`, `PENDING`)
+### Fase M4 — Deformers, Shell, Curves, Curvature, UV Texel & 3-Point Light (`neon`, `DONE` — `crates/tessel-core/src/math/{deform,curves_lookdev}.rs` & `crates/tessel-ai/src/translator/mesh_m4.rs`, diaudit di [`roasted/phases-m4-m5-m6-internal-math-engine-audit_v1.md`](../roasted/phases-m4-m5-m6-internal-math-engine-audit_v1.md))
 1. **Deformers & Shell (`§2.6`):** *Bend*, *Twist*, *Taper*, *3D Lattice / FFD*, dan *Shell / Solidify* dengan *miter-clamped weighted normals*.
 2. **Curves, Curvature & Look-Dev (`§2.6`):** *Catenary*, *Helix*, *Golden Angle Phyllotaxis*, *Mean Curvature* masker wear/cavity, *UV Texel Density* validator, *Analytic 2-Bone IK*, *Damped Harmonic Spring*, dan *3-Point Studio Light Solver*.
 
-### Fase M5 — Anatomical Bone Physics, Rational Gait & Dynamic Actions (`neon`, `PENDING`)
+### Fase M5 — Anatomical Bone Physics, Rational Gait & Dynamic Actions (`neon`, `DONE` — `crates/tessel-core/src/math/{anatomy,locomotion}.rs`, `crates/tessel-ai/src/translator/character_m5.rs`, & `crates/tessel-app/src/app.rs`, diaudit di [`roasted/phases-m4-m5-m6-internal-math-engine-audit_v1.md`](../roasted/phases-m4-m5-m6-internal-math-engine-audit_v1.md))
 1. **Joint Constraints (`§2.7`):** *Swing–Twist Decomposition*, *Elliptical Cone* + 15% *soft-limit resistance*, profil batas rasional Humanoid, Quadruped (kucing/anjing), Avian (ayam/burung), dan *Center of Mass / Support Polygon*.
 2. **Locomotion & Actions (`§2.8`, `§2.9`):** *Distance-driven phase* anti-foot-sliding, *Froude Number* (`Walk`/`Jog`/`Sprint`), *Arm Counter-Momentum*, *Jump Ballistics*, *Lateral Side-Hop*, *Power Slide* ($\mu$ permukaan), *Landing Roll*, dan *Vault/Mantle*.
 
-### Fase M6 — Environment Dynamics, Facial, Buoyancy, Fracture & Modular Snap (`neon`, `PENDING`)
+### Fase M6 — Environment Dynamics, Facial, Buoyancy, Fracture & Modular Snap (`neon`, `DONE` — `crates/tessel-core/src/math/{dynamics,fracture_arch}.rs`, `crates/tessel-render/src/dynamic_visuals.rs`, & `crates/tessel-ai/src/translator/dynamics_m6.rs`, diaudit di [`roasted/phases-m4-m5-m6-internal-math-engine-audit_v1.md`](../roasted/phases-m4-m5-m6-internal-math-engine-audit_v1.md))
 1. **Physics & Dynamics (`§2.10`):** *Verlet/XPBD Rope & Whip* (*Capstan friction* + bake ke *Bone Chain*), *Foliage Sway*, *Verlet Cloth + Capsule Collision*, *Natural Blink & Micro-Saccades*, *Gerstner Wave + Archimedes Buoyancy*, dan *3D Voronoi Shatter*.
 2. **Modular Architecture (`§2.10`):** *Blondel's Law* tangga ergonomis dan *Socket/Port Snapping* presisi di `TesselStudio` & MCP.
 

@@ -1563,5 +1563,195 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "mesh_deform_nonlinear",
+            "description": "Apply a non-linear math deformer ('bend' R=L/theta, 'twist', 'taper', or 'ffd_lattice' 3D Bernstein polynomial lattice) in-place to a Low-Poly mesh with full Undo/Redo (Phase M4).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "kind": { "type": "string", "enum": ["bend", "twist", "taper", "ffd_lattice"] },
+                    "axis": { "type": "string", "enum": ["x", "y", "z"], "description": "Primary longitudinal deform axis (default 'y')" },
+                    "curve_axis": { "type": "string", "enum": ["x", "y", "z"], "description": "Perpendicular arc bend axis for 'bend'" },
+                    "angle_deg": { "type": "number", "description": "Bend or Twist angle in degrees" },
+                    "origin_fraction": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Normalized pivot fraction along axis (default 0.5)" },
+                    "start_scale": { "type": "number", "minimum": 0.01, "maximum": 20.0, "description": "Taper start scale (default 1.0)" },
+                    "end_scale": { "type": "number", "minimum": 0.01, "maximum": 20.0, "description": "Taper end scale (default 0.5)" },
+                    "power": { "type": "number", "minimum": 0.1, "maximum": 8.0, "description": "Taper curve exponent (default 1.0)" },
+                    "lattice_dims": { "type": "array", "items": { "type": "integer", "minimum": 2, "maximum": 5 }, "minItems": 3, "maxItems": 3, "description": "FFD lattice dimensions [nx, ny, nz] (2..=5)" },
+                    "control_offsets": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "index": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 4 }, "minItems": 3, "maxItems": 3 },
+                                "delta": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                            },
+                            "required": ["index", "delta"]
+                        }
+                    }
+                },
+                "required": ["kind"]
+            }
+        }),
+        json!({
+            "name": "mesh_solidify_shell",
+            "description": "Solidify a Low-Poly mesh into a uniform-wall-thickness shell using angle-weighted miter-clamped normals and optional boundary rim bridging (Phase M4).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "thickness": { "type": "number", "minimum": 0.0001, "maximum": 50.0, "description": "Uniform wall thickness t in meters (default 0.08)" },
+                    "offset": { "type": "number", "minimum": -1.0, "maximum": 1.0, "description": "-1=inward, 0=centered, +1=outward (default -1.0)" },
+                    "miter_limit": { "type": "number", "minimum": 1.0, "maximum": 8.0, "description": "Maximum corner miter clamp multiplier (default 2.5)" },
+                    "rim_bridge": { "type": "boolean", "description": "Stitch open boundary loops with quad rim walls (default true)" },
+                    "inner_palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000 }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_create_math_curve",
+            "description": "Create natural or structural curve geometry: 'catenary' (y=a*cosh(x/a) hanging cable/chain), 'helix' (3D coil/spring/spiral), or 'phyllotaxis' (137.508° Golden-Angle disk/dome/cylinder organic distribution) (Phase M4).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["catenary", "helix", "phyllotaxis"], "description": "Curve/distribution kind (default 'catenary')" },
+                    "start": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "end": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "sag": { "type": "number", "minimum": 0.0 },
+                    "center": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "start_radius": { "type": "number", "minimum": 0.0 },
+                    "end_radius": { "type": "number", "minimum": 0.0 },
+                    "radius": { "type": "number", "minimum": 0.001 },
+                    "height": { "type": "number" },
+                    "turns": { "type": "number" },
+                    "phase_deg": { "type": "number" },
+                    "segments": { "type": "integer", "minimum": 2, "maximum": 512 },
+                    "count": { "type": "integer", "minimum": 1, "maximum": 512 },
+                    "surface": { "type": "string", "enum": ["disk", "dome", "cylinder"] },
+                    "petal_size": { "type": "number", "minimum": 0.005, "maximum": 2.0 },
+                    "tube_radius": { "type": "number", "minimum": 0.0005, "maximum": 10.0 },
+                    "radial_sides": { "type": "integer", "minimum": 3, "maximum": 16 },
+                    "cap_ends": { "type": "boolean" },
+                    "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000 }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_analyze_curvature_uv",
+            "description": "Read-only diagnostic computing discrete per-vertex Mean Curvature (convexity edge-wear & concave cavity masks) and per-face UV Texel Density (texels/meter), Jacobian stretch distortion, flipped UVs, and [0,1] bounds (Phase M4).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "texture_resolution": { "type": "integer", "minimum": 16, "maximum": 16384, "description": "Reference texture resolution in pixels (default 512)" },
+                    "include_samples": { "type": "boolean", "description": "Include full per-vertex curvature & per-face UV arrays (default false)" }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_simulate_rope_whip",
+            "description": "Simulate a Verlet/XPBD rope or whip chain with mass taper, bending constraints, capsule/tree-cylinder wrapping, and Capstan friction (T_hold = T_pull * exp(mu * theta)), generating a 6-8 sided swept tube mesh and optionally baking Rope_0..Rope_N bones + AnimationClip (Phase M6).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "origin": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "direction": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "wind_accel": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "particle_count": { "type": "integer", "minimum": 4, "maximum": 64 },
+                    "total_length": { "type": "number", "minimum": 0.1, "maximum": 100.0 },
+                    "mass_taper_gamma": { "type": "number", "minimum": 0.0, "maximum": 4.0 },
+                    "substeps": { "type": "integer", "minimum": 4, "maximum": 8 },
+                    "rope_radius": { "type": "number", "minimum": 0.002, "maximum": 1.0 },
+                    "capstan_mu": { "type": "number", "minimum": 0.0, "maximum": 3.0 },
+                    "steps": { "type": "integer", "minimum": 1, "maximum": 240 },
+                    "dt": { "type": "number", "minimum": 0.002, "maximum": 0.05 },
+                    "radial_sides": { "type": "integer", "minimum": 6, "maximum": 12 },
+                    "bake_to_rig": { "type": "boolean", "description": "Bake simulated rope trajectory into Rope_0..Rope_N skeletal bones + AnimationClip (default false)" },
+                    "tree_cylinders": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "a": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                                "b": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                                "radius": { "type": "number", "minimum": 0.01 }
+                            }
+                        }
+                    },
+                    "capsules": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "a": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                                "b": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                                "radius": { "type": "number", "minimum": 0.01 }
+                            }
+                        }
+                    },
+                    "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000 }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_apply_foliage_sway",
+            "description": "Apply multi-harmonic foliage/grass wind sway displacement anchored at the mesh base (w_pin in [0,1]) with full Undo/Redo (Phase M6).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "time_s": { "type": "number" },
+                    "wind_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "amp_primary": { "type": "number" },
+                    "freq_primary": { "type": "number" },
+                    "amp_secondary": { "type": "number" },
+                    "freq_secondary": { "type": "number" },
+                    "seed": { "type": "integer", "minimum": 0 }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_fracture_voronoi",
+            "description": "Shatter a Low-Poly mesh volume via 3D Voronoi half-space bisector partitioning with optional impact-point seed clustering, spawning closed watertight shard nodes atomically with full Undo/Redo (Phase M6).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "seed_count": { "type": "integer", "minimum": 2, "maximum": 48, "description": "Number of Voronoi shards (default 8)" },
+                    "impact_point": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional local-space impact focal point for denser fragmentation" },
+                    "impact_concentration": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "explode_offset": { "type": "number", "minimum": 0.0, "maximum": 10.0 },
+                    "seed": { "type": "integer", "minimum": 0 },
+                    "palette_index": { "type": "integer", "minimum": 1, "maximum": 255, "description": "Interior fracture surface palette slot (default 2)" },
+                    "hide_source": { "type": "boolean", "description": "Hide original intact mesh after shattering (default true)" },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000 }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_create_blondel_stairs",
+            "description": "Generate an ergonomic watertight staircase complying with Blondel's Law (2R + T ≈ 0.63m) and synchronized with View Renderer character step-up height (Phase M6).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "total_rise_m": { "type": "number", "minimum": 0.05, "maximum": 100.0, "description": "Total vertical climb in meters (default 2.72)" },
+                    "width_m": { "type": "number", "minimum": 0.1, "maximum": 50.0, "description": "Stair width in meters (default 1.2)" },
+                    "target_blondel_m": { "type": "number", "minimum": 0.55, "maximum": 0.70, "description": "Blondel target 2R + T in meters (default 0.63)" },
+                    "preferred_riser_m": { "type": "number", "minimum": 0.10, "maximum": 0.24, "description": "Preferred step riser height R (default 0.17)" },
+                    "max_character_step_up_m": { "type": "number", "minimum": 0.10, "maximum": 0.50 },
+                    "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000 }
+                }
+            }
+        }),
     ]
 }

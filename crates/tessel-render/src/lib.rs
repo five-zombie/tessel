@@ -2,6 +2,7 @@ pub(crate) mod arena;
 pub mod background_pass;
 pub mod camera;
 pub mod decal_pass;
+pub mod dynamic_visuals;
 pub mod error;
 pub mod grid_pass;
 pub mod human_clay;
@@ -26,6 +27,10 @@ pub use camera::{
     CameraFramingReport, CameraPreset, GizmoAxis, OrbitCamera, PanAxisLock, PanBounds,
     TransformGizmoMode, DEFAULT_PAN_BOUND_EXTENT, GIZMO_PLANE_MAX, GIZMO_PLANE_MIN,
     MAX_CAMERA_DISTANCE, MIN_CAMERA_DISTANCE,
+};
+pub use dynamic_visuals::{
+    apply_foliage_wind_to_gpu_vertices, build_dynamic_rope_gpu_vertices,
+    build_gerstner_water_patch_gpu_vertices, DynamicGpuMeshBuffer,
 };
 pub use error::RenderError;
 pub use human_clay::WalkthroughHelperVisual;

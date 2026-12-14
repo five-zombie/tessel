@@ -2894,6 +2894,16 @@ pub(super) fn execute(
                 "bones": bone_names
             }))
         }
+        "character_apply_anatomical_limits" => {
+            super::character_m5::execute_apply_anatomical_limits(args, scene, history)
+        }
+        "character_evaluate_balance" => super::character_m5::execute_evaluate_balance(args, scene),
+        "character_generate_gait_clip" => {
+            super::character_m5::execute_generate_gait_clip(args, scene, history)
+        }
+        "character_generate_action_clip" => {
+            super::character_m5::execute_generate_action_clip(args, scene, history)
+        }
         other => Err(AiError::UnknownTool(other.to_string())),
     }
 }

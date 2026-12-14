@@ -1,0 +1,18 @@
+# crates/tessel-core/src/math/tests.rs
+
+- imports: 6 exact, 0 lazy (7 specifiers unresolved)
+- `numeric_guards_and_snapping_work_deterministically` (function, line 8) calls 1 linked, 1 skipped (external-callee 1)
+- `transform_aiming_normal_matrix_and_pivot_recenter` (function, line 31) calls 14 linked, 26 skipped (local-receiver 15, external-callee 11)
+- `procedural_splines_easings_and_noise_are_deterministic_and_bounded` (function, line 86) calls 9 linked, 16 skipped (external-callee 13, local-receiver 3)
+- `spatial_2d_intersections_hull_poisson_and_packing` (function, line 162) calls 4 linked, 21 skipped (external-callee 14, local-receiver 7)
+- `spatial_3d_bounds_clearance_metrics_and_mesh_volume` (function, line 219) calls 13 linked, 36 skipped (local-receiver 18, external-callee 18)
+- `terrain_sampling_walkability_shaping_and_erosion` (function, line 311) calls 1 linked, 24 skipped (local-receiver 16, external-callee 8)
+- `ray_2d_and_3d_primitives_and_voxel_dda_work_accurately` (function, line 367) calls 17 linked, 31 skipped (local-receiver 14, external-callee 17)
+- `count_boundary_and_non_manifold` (function, line 457) calls 0 linked, 10 skipped (local-receiver 10)
+- `m2_surface_deformations_quad_sphere_half_cylinder_and_beveled_cube` (function, line 478) calls 14 linked, 17 skipped (local-receiver 9, external-callee 8)
+- `m2_sdf_cutouts_all_five_conditions_and_analytic_openings` (function, line 562) calls 7 linked, 14 skipped (local-receiver 7, external-callee 7)
+- `m2_knife_cut_ribbon_relief_roots_and_parametric_blade` (function, line 677) calls 15 linked, 17 skipped (local-receiver 7, external-callee 10)
+- `m3_causal_graph_scene_relations_multihop_cycles_dirty_and_lineage` (function, line 790) calls 16 linked, 83 skipped (local-receiver 74, external-callee 9)
+- `m4_deformers_shell_curves_curvature_uv_ik_spring_and_three_point_lights` (function, line 1004) calls 19 linked, 32 skipped (local-receiver 20, external-callee 12)
+- `m5_anatomy_swing_twist_limits_balance_gait_froude_and_dynamic_actions` (function, line 1166) calls 14 linked, 19 skipped (external-callee 10, local-receiver 9)
+- `m6_dynamics_foliage_rope_capstan_cloth_facial_gerstner_voronoi_blondel_and_socket_snap` (function, line 1280) calls 25 linked, 41 skipped (local-receiver 26, external-callee 15)
