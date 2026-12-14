@@ -1,6 +1,7 @@
 mod causal;
 mod character;
 mod character_m5;
+pub mod dispatch;
 mod dynamics_m6;
 mod guards;
 mod helpers;
@@ -36,6 +37,7 @@ pub(crate) struct TranslatorRuntime<'a> {
     pub progress_tx: Option<&'a mpsc::SyncSender<McpProgressUpdate>>,
 }
 
+pub use dispatch::resolve_grouped_tool_call;
 pub(crate) use helpers::canonical_export_dir_string;
 pub use helpers::glob_match;
 
@@ -182,6 +184,13 @@ pub(crate) fn execute_tool_call_with_runtime(
     let effective_dir = active_workspace
         .map(|ws| ws.root_dir.as_path())
         .unwrap_or(allowed_export_dir);
+    // Resolve action-dispatched grouped domain tools to their canonical legacy handler name and
+    // normalized arguments BEFORE node_name resolution and centralized View Renderer / type_file guards.
+    let grouped_buf = dispatch::resolve_grouped_tool_call(name, args)?;
+    let (name, args) = match grouped_buf.as_ref() {
+        Some((legacy_name, legacy_args)) => (*legacy_name, legacy_args),
+        None => (name, args),
+    };
     let resolved_buf = maybe_resolve_node_name_arg(name, args, scene)?;
     let args = resolved_buf.as_ref().unwrap_or(args);
 

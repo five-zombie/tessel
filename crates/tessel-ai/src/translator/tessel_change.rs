@@ -300,6 +300,19 @@ pub(super) fn execute_tessel_change(
                     )));
                 }
             };
+            let (sub_name, sub_args) =
+                match super::dispatch::resolve_grouped_tool_call(sub_name, &sub_args)? {
+                    Some((legacy_name, legacy_args)) => (legacy_name, legacy_args),
+                    None => (sub_name, sub_args),
+                };
+            if matches!(
+                sub_name,
+                "tessel_change" | "scene_batch" | "workspace_load_to_gui"
+            ) {
+                return Err(AiError::InvalidArguments(format!(
+                    "'{sub_name}' cannot be invoked inside tessel_change"
+                )));
+            }
             validate_sub_workspace_id(&sub_args, active_workspace)?;
             if sub_name == "viewport_set_view_renderer" {
                 if let Some(a) = sub_args.get("active").and_then(Value::as_bool) {
@@ -563,6 +576,50 @@ pub(super) fn execute_tessel_change(
                 continue;
             }
         };
+
+        let (sub_name, sub_args) =
+            match super::dispatch::resolve_grouped_tool_call(sub_name, &sub_args) {
+                Ok(Some((legacy_name, legacy_args))) => (legacy_name, legacy_args),
+                Ok(None) => (sub_name, sub_args),
+                Err(dispatch_err) => {
+                    if let Err(e) = abort_or_record(
+                        abs_idx,
+                        sub_name,
+                        dispatch_err,
+                        false,
+                        &disk_side_effects,
+                        &mut results,
+                        &mut errors,
+                    ) {
+                        page_err = Some(e);
+                        break;
+                    }
+                    next_idx = abs_idx + 1;
+                    continue;
+                }
+            };
+
+        if matches!(
+            sub_name,
+            "tessel_change" | "scene_batch" | "workspace_load_to_gui"
+        ) {
+            if let Err(e) = abort_or_record(
+                abs_idx,
+                sub_name,
+                AiError::InvalidArguments(format!(
+                    "'{sub_name}' cannot be invoked inside tessel_change"
+                )),
+                false,
+                &disk_side_effects,
+                &mut results,
+                &mut errors,
+            ) {
+                page_err = Some(e);
+                break;
+            }
+            next_idx = abs_idx + 1;
+            continue;
+        }
 
         if let Err(ws_err) = validate_sub_workspace_id(&sub_args, active_workspace) {
             if let Err(e) = abort_or_record(

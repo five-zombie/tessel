@@ -139,7 +139,7 @@ fn direct_ai_e2e_openai_tool_calls_execute_and_undo_on_scene() {
         .filter(|t| {
             !t.get("name")
                 .and_then(Value::as_str)
-                .is_some_and(|n| n.starts_with("workspace_"))
+                .is_some_and(|n| n == "workspace" || n.starts_with("workspace_"))
         })
         .count();
     let sent_tools = sent_body["tools"].as_array().unwrap();
@@ -147,7 +147,7 @@ fn direct_ai_e2e_openai_tool_calls_execute_and_undo_on_scene() {
     assert!(sent_tools.iter().all(|t| {
         !t["function"]["name"]
             .as_str()
-            .is_some_and(|n| n.starts_with("workspace_"))
+            .is_some_and(|n| n == "workspace" || n.starts_with("workspace_"))
     }));
 
     assert_eq!(resp.tool_calls.len(), 2);

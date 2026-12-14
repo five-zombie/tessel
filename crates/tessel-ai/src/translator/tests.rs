@@ -2893,7 +2893,7 @@ fn mcp_quick_wins_batch_schema_double_sided_duplicate_bulk_keyframes_and_playing
     let dir = std::env::temp_dir();
 
     // 1. scene_batch schema maxItems is synchronized to 512
-    let batch_def = crate::tools::tool_definitions()
+    let batch_def = crate::tools::legacy_tool_definitions()
         .into_iter()
         .find(|t| t["name"] == "scene_batch")
         .unwrap();
@@ -4845,7 +4845,7 @@ fn pixel_canvas_4k_and_resize_mcp_tools_roundtrip() {
 
 #[test]
 fn b1_scene_select_node_schema_and_null_deselect() {
-    let tools = crate::tools::tool_definitions();
+    let tools = crate::tools::legacy_tool_definitions();
     let select_schema = tools
         .iter()
         .find(|t| t["name"] == "scene_select_node")

@@ -709,6 +709,8 @@ impl McpServer {
 
     /// Processes a single JSON-RPC 2.0 request and returns an optional response (`None` for notifications).
     pub fn handle_message(&mut self, request: &Value) -> Option<Value> {
+        let normalized_req = crate::translator::dispatch::normalize_mcp_tools_call_request(request);
+        let request = normalized_req.as_ref().unwrap_or(request);
         let method = request.get("method").and_then(Value::as_str).unwrap_or("");
         if method.starts_with("notifications/") {
             return None;
@@ -1502,10 +1504,10 @@ mod tests {
             .handle_message(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
             .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert!(tools.iter().any(|t| t["name"] == "scene_inspect"));
-        assert!(tools.iter().any(|t| t["name"] == "mesh_create_primitive"));
-        assert!(!tools.iter().any(|t| t["name"] == "pixel_create_canvas"));
-        assert!(!tools.iter().any(|t| t["name"] == "viewport_screenshot"));
+        assert!(tools.iter().any(|t| t["name"] == "scene_node"));
+        assert!(tools.iter().any(|t| t["name"] == "mesh_create"));
+        assert!(!tools.iter().any(|t| t["name"] == "pixel"));
+        assert!(!tools.iter().any(|t| t["name"] == "viewport"));
 
         // Allowed tool succeeds
         let ok_call = server
@@ -1589,13 +1591,9 @@ mod tests {
             }))
             .unwrap();
         let partial_tools = partial_intersect["result"]["tools"].as_array().unwrap();
-        assert!(partial_tools.iter().any(|t| t["name"] == "scene_inspect"));
-        assert!(!partial_tools
-            .iter()
-            .any(|t| t["name"] == "pixel_create_canvas"));
-        assert!(!partial_tools
-            .iter()
-            .any(|t| t["name"] == "mesh_create_primitive"));
+        assert!(partial_tools.iter().any(|t| t["name"] == "scene_node"));
+        assert!(!partial_tools.iter().any(|t| t["name"] == "pixel"));
+        assert!(!partial_tools.iter().any(|t| t["name"] == "mesh_create"));
 
         // L2: initialize reports listChanged=false and unknown tool returns unknown_tool (not disabled mode)
         let init = server

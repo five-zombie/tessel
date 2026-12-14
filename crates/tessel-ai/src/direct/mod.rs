@@ -145,16 +145,34 @@ fn tool_call_is_conditionally_gated(name: &str, arguments: &Value) -> bool {
     }
 }
 
-/// Returns true if a planned Direct AI tool call (including nested calls inside `scene_batch`)
-/// requires explicit user confirmation before execution.
+/// Returns true if a planned Direct AI tool call (including grouped domain tools and nested calls
+/// inside `scene_batch` / `tessel_change`) requires explicit user confirmation before execution.
 pub fn tool_call_requires_confirmation(call: &PlannedToolCall) -> bool {
-    if is_destructive_or_file_write_tool(&call.name)
-        || tool_call_is_conditionally_gated(&call.name, &call.arguments)
+    let resolved =
+        crate::translator::dispatch::resolve_grouped_tool_call(&call.name, &call.arguments);
+    let (eff_name, eff_args): (&str, &Value) = match &resolved {
+        Ok(Some((legacy_name, legacy_args))) => (*legacy_name, legacy_args),
+        Ok(None) => (call.name.as_str(), &call.arguments),
+        // Invalid/missing action on a destructive-capable domain tool fails closed.
+        Err(_) => {
+            if matches!(call.name.as_str(), "project" | "workspace") {
+                return true;
+            }
+            (call.name.as_str(), &call.arguments)
+        }
+    };
+    if is_destructive_or_file_write_tool(eff_name)
+        || tool_call_is_conditionally_gated(eff_name, eff_args)
     {
         return true;
     }
-    if call.name == "scene_batch" {
-        let Some(calls) = call.arguments.get("calls").and_then(Value::as_array) else {
+    if eff_name == "scene_batch" || eff_name == "tessel_change" {
+        let items_key = if eff_name == "scene_batch" {
+            "calls"
+        } else {
+            "targets"
+        };
+        let Some(calls) = eff_args.get(items_key).and_then(Value::as_array) else {
             return true;
         };
         for item in calls {
@@ -162,9 +180,16 @@ pub fn tool_call_requires_confirmation(call: &PlannedToolCall) -> bool {
                 return true;
             };
             let sub_args = item.get("arguments").unwrap_or(&Value::Null);
-            if sub_name == "scene_batch"
-                || is_destructive_or_file_write_tool(sub_name)
-                || tool_call_is_conditionally_gated(sub_name, sub_args)
+            let sub_resolved =
+                crate::translator::dispatch::resolve_grouped_tool_call(sub_name, sub_args);
+            let (sub_eff_name, sub_eff_args): (&str, &Value) = match &sub_resolved {
+                Ok(Some((legacy_name, legacy_args))) => (*legacy_name, legacy_args),
+                Ok(None) => (sub_name, sub_args),
+                Err(_) => return true,
+            };
+            if matches!(sub_eff_name, "scene_batch" | "tessel_change")
+                || is_destructive_or_file_write_tool(sub_eff_name)
+                || tool_call_is_conditionally_gated(sub_eff_name, sub_eff_args)
             {
                 return true;
             }
@@ -194,7 +219,7 @@ fn direct_ai_tool_definitions() -> Vec<Value> {
         .filter(|t| {
             t.get("name")
                 .and_then(Value::as_str)
-                .is_none_or(|n| !n.starts_with("workspace_"))
+                .is_none_or(|n| n != "workspace" && !n.starts_with("workspace_"))
         })
         .collect()
 }

@@ -24,4 +24,8 @@ pub use mcp::{
     McpProgressUpdate, McpServer, WORKSPACE_ID_HEADER,
 };
 pub use observability::{redact_header_value, redact_sensitive_text, LogDecision, LogRateLimiter};
-pub use tools::{parse_tool_modes, tool_definitions, tool_definitions_for_modes, ToolMode};
+pub use tools::{
+    legacy_tool_definitions, parse_tool_modes, tool_definitions, tool_definitions_for_modes,
+    ToolMode,
+};
+pub use translator::resolve_grouped_tool_call;

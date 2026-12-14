@@ -797,6 +797,53 @@ pub(super) fn execute(
                         continue;
                     }
                 };
+                let (sub_name, sub_args) =
+                    match super::dispatch::resolve_grouped_tool_call(sub_name, &sub_args) {
+                        Ok(Some((legacy_name, legacy_args))) => (legacy_name, legacy_args),
+                        Ok(None) => (sub_name, sub_args),
+                        Err(err) => {
+                            if let Err(e) = abort_or_record(
+                                idx,
+                                sub_name,
+                                err.to_string(),
+                                &disk_side_effects,
+                                &mut results,
+                                &mut errors,
+                            ) {
+                                batch_err = Some(e);
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                if matches!(sub_name, "scene_batch" | "tessel_change") {
+                    if let Err(e) = abort_or_record(
+                        idx,
+                        sub_name,
+                        format!("nested '{sub_name}' is not allowed"),
+                        &disk_side_effects,
+                        &mut results,
+                        &mut errors,
+                    ) {
+                        batch_err = Some(e);
+                        break;
+                    }
+                    continue;
+                }
+                if sub_name == "workspace_load_to_gui" {
+                    if let Err(e) = abort_or_record(
+                        idx,
+                        sub_name,
+                        "workspace_load_to_gui cannot be invoked inside scene_batch; call it directly".into(),
+                        &disk_side_effects,
+                        &mut results,
+                        &mut errors,
+                    ) {
+                        batch_err = Some(e);
+                        break;
+                    }
+                    continue;
+                }
                 if let Some(sub_ws_val) = sub_args.get("workspace_id").filter(|v| !v.is_null()) {
                     let sub_ws_err: Option<AiError> = match sub_ws_val.as_str() {
                         Some(sub_ws) => {

@@ -7,5 +7,5 @@
 - `validate_sub_workspace_id` (function, line 90) calls 2 linked, 17 skipped (local-receiver 14, external-callee 3)
 - `target_replaces_whole_scene` (function, line 117) calls 0 linked, 7 skipped (local-receiver 7)
 - `parse_target_group_path` (function, line 132) calls 2 linked, 7 skipped (local-receiver 3, external-callee 4)
-- `execute_tessel_change` (function, line 147) calls 36 linked, 226 skipped (local-receiver 171, external-callee 55)
-- `execute_tessel_change_history` (function, line 840) calls 8 linked, 35 skipped (local-receiver 28, external-callee 7)
+- `execute_tessel_change` (function, line 147) calls 37 linked, 234 skipped (local-receiver 173, external-callee 61)
+- `execute_tessel_change_history` (function, line 897) calls 8 linked, 35 skipped (local-receiver 28, external-callee 7)

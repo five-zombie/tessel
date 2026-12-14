@@ -899,6 +899,9 @@ fn handle_http_connection(
         }
     };
 
+    let payload =
+        crate::translator::dispatch::normalize_mcp_tools_call_request(&payload).unwrap_or(payload);
+
     let timeout = request_timeout_for_payload_with_config(&payload, config);
     let is_notification = payload
         .get("method")

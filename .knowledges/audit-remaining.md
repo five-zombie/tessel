@@ -448,3 +448,12 @@
 - raw audit & no knl-view: 0
 - notes: Phase **PT1** (`tessel-core`: `default_type_file_for_mode`, `validate_type_file_for_mode`, `validate_group_type_file_transition`, `build_standalone_project_init_command`, `build_studio_project_init_command`, `build_studio_group_init_commands`) telah diimplementasikan dan lulus unit test (`cargo test -p tessel-core`: **263 passed**), **namun belum diaudit formal** (belum audit / pending audit). Fase **PT2–PT4** masih `PENDING`.
 - potensi: Lanjutkan implementasi `PT2–PT4` (`project_new` `workspace_kind`/`type_file`, `scene_create_studio_group` & `scene_set_group_type_file`, sinkronisasi GUI `tabs.rs`, serta isolasi tier `.tessel`/`.tesselstudio`) dan jalankan audit formal dua jalur untuk `PT1`.
+-------------
+- audit code: au-045
+- audit wave version: v5.9-mg1-mg4
+- audit plan ref: .knowledges/roadmap/post-v5-9-mcp-tool-grouping-plan.md
+- phase/wave: MG1–MG4 (tessel-ai)
+- rules <root>/audit.md : 0
+- raw audit & no knl-view: 0
+- notes: Phase **MG1–MG4** (Post-v5.9 MCP Action-Dispatched Domain Grouping) pada `crates/tessel-ai` (`translator/dispatch.rs`, `tools/grouped.rs`, `tools/mod.rs`, `translator/mod.rs`, `translator/scene.rs`, `translator/tessel_change.rs`, `mcp/mod.rs`, `mcp/http.rs`, `direct/mod.rs`, `lib.rs`, `tests/direct_ai_e2e.rs`, `translator/tests.rs`) telah diimplementasikan dan terverifikasi 100% (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace -- --test-threads=1` **753/753 passed**, `knl-view sources sync`), **belum diaudit** (pending MG5 parity tests + security/architecture/contract audit). MG5 (`hydrogen`) masih `PENDING`.
+- potensi: Lanjutkan implementasi MG5 (`hydrogen` parity & integration tests) dan jalankan audit formal dua jalur untuk MG1–MG4.

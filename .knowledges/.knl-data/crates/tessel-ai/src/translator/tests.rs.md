@@ -73,3 +73,5 @@
 - `phase_d2c_auto_unwrap_and_polyguard_mcp_roundtrip_warnings_and_blocks` (function, line 8353) calls 23 linked, 41 skipped (local-receiver 41)
 - `phase_d2d_single_bounce_gi_lightmap_and_vertex_gi_mcp_roundtrip_and_undo` (function, line 8640) calls 14 linked, 23 skipped (local-receiver 23)
 - `phase_d3b_instancing_palette_names_lods_atlas_and_budget_preflight_roundtrip` (function, line 8819) calls 15 linked, 51 skipped (local-receiver 51)
+- `pt2_pt3_standalone_tessel_mid_poly_project_new_and_tier_upgrade_guard` (function, line 9007) calls 10 linked, 13 skipped (local-receiver 13)
+- `pt2_pt3_tesselstudio_project_new_and_multi_tier_group_isolation` (function, line 9127) calls 10 linked, 15 skipped (local-receiver 15)

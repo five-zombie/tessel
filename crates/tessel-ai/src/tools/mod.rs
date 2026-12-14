@@ -1,4 +1,5 @@
 mod character;
+pub mod grouped;
 mod mesh;
 mod pixel;
 mod project;
@@ -91,8 +92,11 @@ pub fn parse_tool_modes(raw: &str) -> Result<Vec<ToolMode>, AiError> {
     Ok(out)
 }
 
-/// Classifies a tool name into its owning [`ToolMode`] category.
+/// Classifies a tool name (grouped domain tool or legacy alias) into its owning [`ToolMode`] category.
 pub fn tool_mode_for_name(name: &str) -> ToolMode {
+    if let Some(mode) = grouped::grouped_tool_mode(name) {
+        return mode;
+    }
     if name.starts_with("pixel_") {
         ToolMode::Pixel
     } else if name.starts_with("voxel_") {
@@ -112,17 +116,23 @@ pub fn tool_mode_for_name(name: &str) -> ToolMode {
     }
 }
 
-/// Returns `true` when `name` matches any registered MCP tool definition or supported legacy alias.
+/// Returns `true` when `name` matches any registered grouped MCP tool, legacy tool definition,
+/// or supported legacy alias.
 pub fn is_known_tool_name(name: &str) -> bool {
     use std::collections::HashSet;
     use std::sync::OnceLock;
 
     static KNOWN: OnceLock<HashSet<String>> = OnceLock::new();
     let set = KNOWN.get_or_init(|| {
-        let mut s: HashSet<String> = tool_definitions()
-            .into_iter()
-            .filter_map(|def| def.get("name").and_then(Value::as_str).map(str::to_string))
+        let mut s: HashSet<String> = crate::translator::dispatch::GROUPED_TOOL_NAMES
+            .iter()
+            .map(|n| (*n).to_string())
             .collect();
+        for def in legacy_tool_definitions() {
+            if let Some(n) = def.get("name").and_then(Value::as_str) {
+                s.insert(n.to_string());
+            }
+        }
         s.insert("scene_list_nodes".to_string());
         s.insert("set_node_transform".to_string());
         s
@@ -189,8 +199,9 @@ fn enrich_workspace_id_schemas(tools: &mut [Value]) {
     }
 }
 
-/// Single source of truth for tool schemas shared by both Direct AI and MCP `tools/list`.
-pub fn tool_definitions() -> Vec<Value> {
+/// Returns all 257 flat legacy tool schemas (retained internally for backward-compatibility
+/// validation and parity testing).
+pub fn legacy_tool_definitions() -> Vec<Value> {
     let mut tools = Vec::with_capacity(257);
     tools.extend(scene::scene_tools());
     tools.extend(voxel::voxel_tools());
@@ -198,6 +209,16 @@ pub fn tool_definitions() -> Vec<Value> {
     tools.extend(mesh::mesh_tools());
     tools.extend(character::character_tools());
     tools.extend(project::project_tools());
+    enrich_node_name_schemas(&mut tools);
+    enrich_workspace_id_schemas(&mut tools);
+    tools
+}
+
+/// Single source of truth for public tool schemas shared by both Direct AI and MCP `tools/list`.
+/// Exposes the 16 action-dispatched domain tools while all 257 legacy tool names remain
+/// transparently callable via `tools/call`, `tessel_change`, and `scene_batch`.
+pub fn tool_definitions() -> Vec<Value> {
+    let mut tools = grouped::grouped_tool_definitions();
     enrich_node_name_schemas(&mut tools);
     enrich_workspace_id_schemas(&mut tools);
     tools
@@ -231,9 +252,9 @@ mod tests {
     use crate::translator::execute_tool_call;
 
     #[test]
-    fn tool_definitions_has_257_unique_tools() {
+    fn tool_definitions_has_16_grouped_and_257_legacy_unique_tools() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 257);
+        assert_eq!(defs.len(), 16);
         let names: HashSet<&str> = defs
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
@@ -241,6 +262,15 @@ mod tests {
         assert_eq!(names.len(), defs.len());
         // Blind ID security invariant: workspace_list must never exist.
         assert!(!names.contains("workspace_list"));
+
+        let legacy_defs = super::legacy_tool_definitions();
+        assert_eq!(legacy_defs.len(), 257);
+        let legacy_names: HashSet<&str> = legacy_defs
+            .iter()
+            .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(legacy_names.len(), legacy_defs.len());
+        assert!(!legacy_names.contains("workspace_list"));
     }
 
     #[test]
@@ -2350,7 +2380,28 @@ mod tests {
                 }
             }
         }
-        assert!(checked >= 90, "expected >= 90 node_id tools, got {checked}");
+        assert!(
+            checked >= 10,
+            "expected >= 10 grouped node_id tools, got {checked}"
+        );
+
+        let legacy_defs = super::legacy_tool_definitions();
+        let mut legacy_checked = 0usize;
+        for def in &legacy_defs {
+            let name = def["name"].as_str().unwrap();
+            let props = def["inputSchema"]["properties"].as_object().unwrap();
+            if props.contains_key("node_id") {
+                legacy_checked += 1;
+                assert!(
+                    props.contains_key("node_name"),
+                    "legacy tool '{name}' exposes node_id but is missing node_name"
+                );
+            }
+        }
+        assert!(
+            legacy_checked >= 90,
+            "expected >= 90 legacy node_id tools, got {legacy_checked}"
+        );
     }
 
     #[test]
@@ -2427,7 +2478,7 @@ mod tests {
 
     #[test]
     fn b4_viewport_background_mcp_schema_translator_and_undo_redo() {
-        let defs = tool_definitions();
+        let defs = super::legacy_tool_definitions();
 
         // 1. Verify MCP JSON schema contracts for both `viewport_set_background` and `scene_set_environment`.
         let vp_bg = defs
@@ -2634,7 +2685,7 @@ mod tests {
 
     #[test]
     fn c1a_ibl_and_hemisphere_mcp_schema_translator_and_undo_redo() {
-        let defs = tool_definitions();
+        let defs = super::legacy_tool_definitions();
 
         for tool_name in ["scene_set_environment", "scene_set_lookdev"] {
             let def = defs
@@ -2825,7 +2876,7 @@ mod tests {
 
     #[test]
     fn c1b_multi_light_mcp_schema_translator_aiming_and_undo_redo() {
-        let defs = tool_definitions();
+        let defs = super::legacy_tool_definitions();
         for tool_name in ["scene_add_light", "scene_update_light", "scene_list_lights"] {
             assert!(
                 defs.iter()
