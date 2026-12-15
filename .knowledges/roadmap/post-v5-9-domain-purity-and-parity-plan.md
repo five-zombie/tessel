@@ -1,6 +1,6 @@
 # Post-v5.9 Domain Purity, Tier Enforcement & GUI-MCP Parity Plan
 
-**Status:** `IN PROGRESS` (`DP1: DONE`, `DP2–DP6: PENDING`)
+**Status:** `IN PROGRESS` (`DP1–DP2: DONE`, `DP3–DP6: PENDING`)
 
 ## Model Routing
 
@@ -38,7 +38,7 @@ Plan ini disusun langsung dari 4 artefak audit di `.knowledges/roasted/`:
 | Fase | Ruang Lingkup Utama | Crates | `contract_change` | `complexity` | `risk` | `required_model` | Effort | Status |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **DP1** | **P1 Bug & Guard Parity**: `VX-01`, `VX-02`, `VX-03`, `PL-02`, `PL-03` | 3 (`ai`, `render`, `app`) | `true` | `medium` | `low` | **`neon`** | Medium | `DONE` |
-| **DP2** | **Poly 4-Tier GUI Enforcement & Purity**: `PL-01`, `PL-05`, `PL-07` | 1 (`app`) | `false` | `medium` | `low` | **`hydrogen`** | Medium | `PENDING` |
+| **DP2** | **Poly 4-Tier GUI Enforcement & Purity**: `PL-01`, `PL-05`, `PL-07` | 1 (`app`) | `false` | `medium` | `low` | **`hydrogen`** | Medium | `DONE` |
 | **DP3** | **Voxel GUI Ergonomics & MCP Tools**: `VX-04`..`VX-08` | 3 (`core`, `app`, `ai`) | `true` | `medium` | `low` | **`neon`** | High | `PENDING` |
 | **DP4** | **Rig Voxel vs Poly Separation & SDF Re-homing**: `PL-06`, `RV-01`..`RV-04` | 4 (`core`, `render`, `io`, `app`) | `true` | `high` | `high` | **`neon`** | High | `PENDING` |
 | **DP5** | **Character Parity & Scene Timeline NLE**: `CH-01`, `CH-03`..`CH-07` | 3 (`core`, `app`, `ai`) | `true` | `high` | `high` | **`neon`** | High | `PENDING` |
@@ -61,6 +61,7 @@ Plan ini disusun langsung dari 4 artefak audit di `.knowledges/roasted/`:
    - Hubungkan `show_scene_budget_section` (`inspector.rs`) dan `ToolbarAction::Smooth` (`toolbar.rs`) ke `scene.single_asset_type_file().max_triangles_per_mesh()` alih-alih hardcoded `50_000` / `None`.
 
 ### Fase DP2 — Poly 4-Tier GUI Enforcement & Purity (`hydrogen`)
+- **Status:** `DONE` (verified: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`: `762/762` passed, `36/36` `gpu_smoke`, `knl-view sources sync`).
 - **Targets:** `PL-01`, `PL-05`, `PL-07`.
 1. **`crates/tessel-app/src/ui/toolbar.rs`, `inspector.rs`, `inspector_s4.rs`**:
    - Terapkan gating `GroupTypeFile`: nonaktifkan `Sculpt`, `Smooth`, dan `Subdiv Face` pada tier `LowPoly` (`allows_dense_sculpt_or_smooth_subdivide() == false`), batasi level `Smooth` sesuai `max_smooth_subdivide_levels()`, dan bedakan opsi shading/map baking antara `LowPoly` vs `LowMidPoly`..`MidHighPoly`.

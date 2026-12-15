@@ -493,3 +493,12 @@
 - raw audit & no knl-view: 0
 - notes: **Fase DP1 — P1 Bug Fixes & Guard Parity** (Targets: `VX-01`, `VX-02`, `VX-03`, `PL-02`, `PL-03`) telah diimplementasikan pada `crates/tessel-ai/src/tools/grouped.rs`, `crates/tessel-ai/src/translator/voxel.rs`, `crates/tessel-ai/src/translator/guards.rs`, `crates/tessel-ai/src/translator/tests.rs`, `crates/tessel-render/src/overlay_pass.rs`, `crates/tessel-app/src/ui/inspector.rs`, dan `crates/tessel-app/src/ui/toolbar.rs`. Verification baseline lulus (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`: **760/760** passing, **36/36** `gpu_smoke`), namun **BELUM DIAUDIT** formal (`PENDING` laporan audit dua jalur di `.knowledges/roasted/`).
 - potensi: Jalankan audit formal dua jalur (`rules <root>/audit.md` dan `raw audit & no knl-view`) untuk `DP1` serta lanjutkan implementasi `DP2–DP6`.
+-------------
+- audit code: au-050
+- audit wave version: v5.9-dp2
+- audit plan ref: .knowledges/roadmap/post-v5-9-domain-purity-and-parity-plan.md
+- phase/wave: DP2 (tessel-app)
+- rules <root>/audit.md : 0
+- raw audit & no knl-view: 0
+- notes: **Fase DP2 — Poly 4-Tier GUI Enforcement & Purity** (Targets: `PL-01`, `PL-05`, `PL-07`) telah diimplementasikan pada `crates/tessel-app/src/ui/toolbar.rs`, `crates/tessel-app/src/ui/inspector.rs`, `crates/tessel-app/src/ui/inspector_s4.rs`, `crates/tessel-app/src/ui/studio_panel.rs`, `crates/tessel-app/src/input.rs`, dan `crates/tessel-app/src/ui/timeline.rs` (gating `GroupTypeFile` untuk `Sculpt`/`Smooth`/`Subdiv Face`/`Shade Smooth`/map baking, kontrol `Decimate` ratio, `Twist` nonlinear deform, `Displace Noise`, `Solidify Shell`, tier switcher/downgrade dengan validasi cap segitiga, serta isolasi rig playback/timeline/quick-key dari `AppMode::LowPoly`). Verification gates lulus (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`: **762/762** passed, **36/36** `gpu_smoke`, `knl-view sources sync`), namun **BELUM DIAUDIT** formal (`PENDING` laporan audit dua jalur di `.knowledges/roasted/`).
+- potensi: Jalankan audit formal dua jalur (`rules <root>/audit.md` dan `raw audit & no knl-view`) untuk `DP2` serta lanjutkan implementasi `DP3–DP6`.

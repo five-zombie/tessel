@@ -539,6 +539,17 @@ struct DeformerUiState {
     bend_axis: u8,
     bend_curve_axis: u8,
     bend_angle_deg: f32,
+    twist_axis: u8,
+    twist_angle_deg: f32,
+    displace_strength: f32,
+    displace_scale: f32,
+    displace_octaves: u32,
+    displace_seed: u32,
+    displace_noise: tessel_core::DisplaceNoiseKind,
+    displace_dir: tessel_core::DisplaceDirection,
+    solidify_thickness: f32,
+    solidify_offset: f32,
+    solidify_rim_bridge: bool,
     join_source: Option<NodeId>,
     custom_origin: [f32; 3],
     cleanup_weld_eps: f32,
@@ -573,6 +584,17 @@ impl Default for DeformerUiState {
             bend_axis: 1,
             bend_curve_axis: 0,
             bend_angle_deg: 45.0,
+            twist_axis: 1,
+            twist_angle_deg: 90.0,
+            displace_strength: 0.15,
+            displace_scale: 2.0,
+            displace_octaves: 3,
+            displace_seed: 0,
+            displace_noise: tessel_core::DisplaceNoiseKind::Perlin,
+            displace_dir: tessel_core::DisplaceDirection::Normal,
+            solidify_thickness: 0.08,
+            solidify_offset: -1.0,
+            solidify_rim_bridge: true,
             join_source: None,
             custom_origin: [0.0, 0.0, 0.0],
             cleanup_weld_eps: 0.001,
@@ -1296,6 +1318,204 @@ pub fn show_mesh_deformers_and_pipeline_section(
     });
 
     ui.add_space(4.0);
+    // 2b. Twist (Nonlinear Deform)
+    ui.label(
+        RichText::new("Twist (Nonlinear)")
+            .strong()
+            .size(11.0)
+            .color(tokens::ON_SURFACE),
+    );
+    ui.horizontal_wrapped(|ui| {
+        for ax in 0u8..3 {
+            if ui
+                .selectable_label(st.twist_axis == ax, axis_label(ax))
+                .clicked()
+            {
+                st.twist_axis = ax;
+            }
+        }
+        ui.add(
+            egui::DragValue::new(&mut st.twist_angle_deg)
+                .speed(1.0)
+                .range(-720.0..=720.0)
+                .suffix("°"),
+        );
+        if ui.small_button("Apply").clicked() {
+            if let Some(mesh) = scene.lowpoly_meshes.get(&node_id).cloned() {
+                let axis = match st.twist_axis {
+                    0 => tessel_core::math::DeformAxis::X,
+                    1 => tessel_core::math::DeformAxis::Y,
+                    _ => tessel_core::math::DeformAxis::Z,
+                };
+                match tessel_core::math::deform_mesh_twist(
+                    &mesh,
+                    &tessel_core::math::TwistDeformParams {
+                        axis,
+                        max_angle_rad: st.twist_angle_deg.to_radians(),
+                        origin_fraction: 0.5,
+                    },
+                ) {
+                    Ok(deformed) => {
+                        super::exec_history(
+                            ui.ctx(),
+                            history,
+                            scene,
+                            Command::ReplaceLowPolyMesh {
+                                node_id,
+                                mesh: Box::new(deformed),
+                            },
+                        );
+                    }
+                    Err(err) => super::push_ui_error(ui.ctx(), format!("Twist failed: {err}")),
+                }
+            }
+        }
+    });
+
+    ui.add_space(4.0);
+    // 2c. Displace Noise
+    ui.label(
+        RichText::new("Displace Noise")
+            .strong()
+            .size(11.0)
+            .color(tokens::ON_SURFACE),
+    );
+    ui.horizontal_wrapped(|ui| {
+        for (kind, lbl) in [
+            (tessel_core::DisplaceNoiseKind::Perlin, "Perlin"),
+            (tessel_core::DisplaceNoiseKind::Simplex, "Simplex"),
+        ] {
+            if ui
+                .selectable_label(st.displace_noise == kind, lbl)
+                .clicked()
+            {
+                st.displace_noise = kind;
+            }
+        }
+        for (dir, lbl) in [
+            (tessel_core::DisplaceDirection::Normal, "Nrm"),
+            (tessel_core::DisplaceDirection::Xyz, "XYZ"),
+        ] {
+            if ui.selectable_label(st.displace_dir == dir, lbl).clicked() {
+                st.displace_dir = dir;
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.add(
+            egui::DragValue::new(&mut st.displace_strength)
+                .speed(0.01)
+                .range(-10.0..=10.0)
+                .prefix("Str "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut st.displace_scale)
+                .speed(0.05)
+                .range(0.01..=100.0)
+                .prefix("Scl "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut st.displace_octaves)
+                .range(1..=6)
+                .prefix("Oct "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut st.displace_seed)
+                .range(0..=9999)
+                .prefix("Seed "),
+        );
+        if ui.small_button("Apply").clicked() {
+            super::exec_history(
+                ui.ctx(),
+                history,
+                scene,
+                Command::DisplaceMeshNoise {
+                    node_id,
+                    params: tessel_core::DisplaceNoiseParams {
+                        strength: st.displace_strength,
+                        scale: st.displace_scale,
+                        octaves: st.displace_octaves,
+                        persistence: 0.5,
+                        lacunarity: 2.0,
+                        seed: st.displace_seed,
+                        noise_type: st.displace_noise,
+                        direction: st.displace_dir,
+                        vertex_ids: None,
+                    },
+                },
+            );
+        }
+    });
+
+    ui.add_space(4.0);
+    // 2d. Solidify Shell
+    ui.label(
+        RichText::new("Solidify Shell")
+            .strong()
+            .size(11.0)
+            .color(tokens::ON_SURFACE),
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.add(
+            egui::DragValue::new(&mut st.solidify_thickness)
+                .speed(0.005)
+                .range(0.001..=5.0)
+                .prefix("Thk "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut st.solidify_offset)
+                .speed(0.05)
+                .range(-1.0..=1.0)
+                .prefix("Off "),
+        );
+        ui.checkbox(&mut st.solidify_rim_bridge, "Rim");
+        if ui.small_button("Apply").clicked() {
+            if let Some(mesh) = scene.lowpoly_meshes.get(&node_id).cloned() {
+                match tessel_core::math::solidify_mesh_shell(
+                    &mesh,
+                    &tessel_core::math::ShellSolidifyParams {
+                        thickness: st.solidify_thickness,
+                        offset: st.solidify_offset,
+                        miter_limit: 2.5,
+                        rim_bridge: st.solidify_rim_bridge,
+                        inner_material: None,
+                    },
+                ) {
+                    Ok(res) => {
+                        let tier_cap = scene
+                            .render_ref_for_node(node_id)
+                            .map(|e| e.type_file)
+                            .unwrap_or_else(|| scene.single_asset_type_file())
+                            .max_triangles_per_mesh();
+                        if tier_cap > 0 && res.mesh.triangle_count() > tier_cap {
+                            super::push_ui_error(
+                                ui.ctx(),
+                                format!(
+                                    "Solidify Shell produces {} tris, exceeding active tier cap ({tier_cap}).",
+                                    res.mesh.triangle_count()
+                                ),
+                            );
+                        } else {
+                            super::exec_history(
+                                ui.ctx(),
+                                history,
+                                scene,
+                                Command::ReplaceLowPolyMesh {
+                                    node_id,
+                                    mesh: Box::new(res.mesh),
+                                },
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        super::push_ui_error(ui.ctx(), format!("Solidify failed: {err}"));
+                    }
+                }
+            }
+        }
+    });
+
+    ui.add_space(4.0);
     // 3. Join another Low-Poly Mesh
     let other_meshes: Vec<(NodeId, String)> = scene
         .lowpoly_meshes
@@ -1541,6 +1761,20 @@ pub fn show_mesh_deformers_and_pipeline_section(
             .size(11.0)
             .color(tokens::ON_SURFACE),
     );
+    ui.horizontal_wrapped(|ui| {
+        ui.add(
+            egui::DragValue::new(&mut st.mod_solidify_thickness)
+                .speed(0.005)
+                .range(0.005..=2.0)
+                .prefix("Sol "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut st.mod_decimate_ratio)
+                .speed(0.02)
+                .range(0.1..=0.95)
+                .prefix("Dec "),
+        );
+    });
     ui.horizontal_wrapped(|ui| {
         if ui.small_button("+ Mirror").clicked() {
             super::exec_history(
@@ -2230,6 +2464,17 @@ pub fn show_paint_layers_and_bake_section(
     ui.add_space(4.0);
 
     // 2. Full Bake Maps (AO, Curvature, Thickness, Normal, GI Lightmap, Vertex GI)
+    let bake_tier = scene
+        .render_ref_for_node(node_id)
+        .map(|e| e.type_file)
+        .unwrap_or_else(|| scene.single_asset_type_file());
+    let allows_dense_bake =
+        !bake_tier.is_poly() || bake_tier.allows_dense_sculpt_or_smooth_subdivide();
+    if !allows_dense_bake {
+        st.curvature = false;
+        st.thickness = false;
+        st.normal = false;
+    }
     ui.label(
         RichText::new("Bake Surface & GI Maps")
             .strong()
@@ -2238,14 +2483,31 @@ pub fn show_paint_layers_and_bake_section(
     );
     ui.horizontal_wrapped(|ui| {
         ui.checkbox(&mut st.ao, "AO");
-        ui.checkbox(&mut st.curvature, "Curv")
-            .on_hover_text("Exports curvature PNG to default export folder");
-        ui.checkbox(&mut st.thickness, "Thick")
-            .on_hover_text("Exports thickness PNG to default export folder");
-        ui.checkbox(&mut st.normal, "Normal");
+        ui.add_enabled(
+            allows_dense_bake,
+            egui::Checkbox::new(&mut st.curvature, "Curv"),
+        )
+        .on_hover_text("Exports curvature PNG to default export folder (Low-Mid-Poly+)");
+        ui.add_enabled(
+            allows_dense_bake,
+            egui::Checkbox::new(&mut st.thickness, "Thick"),
+        )
+        .on_hover_text("Exports thickness PNG to default export folder (Low-Mid-Poly+)");
+        ui.add_enabled(
+            allows_dense_bake,
+            egui::Checkbox::new(&mut st.normal, "Normal"),
+        )
+        .on_hover_text("Tangent-space normal map baking (Low-Mid-Poly+)");
         ui.checkbox(&mut st.lightmap, "GI Lightmap");
         ui.checkbox(&mut st.vertex_gi, "Vertex GI");
     });
+    if !allows_dense_bake {
+        ui.label(
+            RichText::new("Low-Poly tier: AO / GI Lightmap / Vertex GI active; upgrade to Low-Mid-Poly+ for Normal / Curvature / Thickness.")
+                .size(9.5)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+    }
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Res:").size(10.5));
         for res in [256u32, 512, 1024, 2048, 4096] {

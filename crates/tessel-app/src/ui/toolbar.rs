@@ -16,6 +16,34 @@ type TextureLoadResult = Option<(
     Result<tessel_core::MeshTexture, String>,
 )>;
 
+fn active_poly_tier(scene: &SceneState) -> tessel_core::GroupTypeFile {
+    scene
+        .active_lowpoly_node()
+        .and_then(|node_id| scene.render_ref_for_node(node_id))
+        .map(|entry| entry.type_file)
+        .unwrap_or_else(|| scene.single_asset_type_file())
+}
+
+fn active_poly_allows_dense(scene: &SceneState) -> bool {
+    let tier = active_poly_tier(scene);
+    !tier.is_poly() || tier.allows_dense_sculpt_or_smooth_subdivide()
+}
+
+fn get_decimate_ratio(ctx: &egui::Context) -> f32 {
+    ctx.data(|d| d.get_temp::<f32>(egui::Id::new("toolbar_decimate_ratio")))
+        .unwrap_or(0.5)
+        .clamp(0.1, 0.95)
+}
+
+fn set_decimate_ratio(ctx: &egui::Context, ratio: f32) {
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            egui::Id::new("toolbar_decimate_ratio"),
+            ratio.clamp(0.1, 0.95),
+        );
+    });
+}
+
 fn poll_texture_load_job(ctx: &egui::Context, scene: &mut SceneState, history: &mut HistoryStack) {
     let slot_id = egui::Id::new("toolbar_texture_load_slot");
     let Some(slot) =
@@ -660,11 +688,18 @@ pub fn show_toolbar(
                                 );
                             }
                             ui.separator();
+                            let allows_dense = active_poly_allows_dense(scene);
+                            if !allows_dense && scene.sculpt_mode {
+                                scene.sculpt_mode = false;
+                                if *interaction_tool == ViewportInteractionTool::Edit {
+                                    *interaction_tool = ViewportInteractionTool::Select;
+                                }
+                            }
                             let is_smooth = scene
                                 .active_lowpoly_node()
                                 .and_then(|id| scene.lowpoly_meshes.get(&id))
                                 .is_some_and(|m| m.smooth_shading);
-                            let edit = [
+                            let mut edit = vec![
                                 IconItem {
                                     icon: icons::ToolIcon::Extrude,
                                     tip: "Interactive Extrude (drag in viewport)",
@@ -702,28 +737,10 @@ pub fn show_toolbar(
                                     action: ToolbarAction::LoopCut,
                                 },
                                 IconItem {
-                                    icon: icons::ToolIcon::Smooth,
-                                    tip: "Smooth Subdivide (with Polycount Guard)",
-                                    active: false,
-                                    action: ToolbarAction::Smooth,
-                                },
-                                IconItem {
                                     icon: icons::ToolIcon::Decimate,
-                                    tip: "Decimate",
+                                    tip: "Decimate (uses ratio below)",
                                     active: false,
                                     action: ToolbarAction::Decimate,
-                                },
-                                IconItem {
-                                    icon: icons::ToolIcon::ShadeSmooth,
-                                    tip: "Shade Smooth",
-                                    active: is_smooth,
-                                    action: ToolbarAction::ToggleShade,
-                                },
-                                IconItem {
-                                    icon: icons::ToolIcon::BoxFill,
-                                    tip: "Subdiv Face",
-                                    active: false,
-                                    action: ToolbarAction::SubdivideFace,
                                 },
                                 IconItem {
                                     icon: icons::ToolIcon::AxisX,
@@ -744,6 +761,35 @@ pub fn show_toolbar(
                                     action: ToolbarAction::ProjectUvs,
                                 },
                             ];
+                            if allows_dense {
+                                edit.insert(
+                                    4,
+                                    IconItem {
+                                        icon: icons::ToolIcon::Smooth,
+                                        tip: "Smooth Subdivide (with Polycount Guard)",
+                                        active: false,
+                                        action: ToolbarAction::Smooth,
+                                    },
+                                );
+                                edit.insert(
+                                    6,
+                                    IconItem {
+                                        icon: icons::ToolIcon::ShadeSmooth,
+                                        tip: "Shade Smooth",
+                                        active: is_smooth,
+                                        action: ToolbarAction::ToggleShade,
+                                    },
+                                );
+                                edit.insert(
+                                    7,
+                                    IconItem {
+                                        icon: icons::ToolIcon::BoxFill,
+                                        tip: "Subdiv Face",
+                                        active: false,
+                                        action: ToolbarAction::SubdivideFace,
+                                    },
+                                );
+                            }
                             if let Some(action) = icons::icon_group(ui, "mesh_edit", "EDIT", &edit)
                             {
                                 fire_toolbar_action(
@@ -755,6 +801,26 @@ pub fn show_toolbar(
                                     free_view,
                                 );
                             }
+                            let mut dec_ratio = get_decimate_ratio(ui.ctx());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Dec")
+                                        .size(9.5)
+                                        .color(tokens::ON_SURFACE_VARIANT),
+                                );
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut dec_ratio)
+                                            .speed(0.02)
+                                            .range(0.1..=0.95)
+                                            .fixed_decimals(2),
+                                    )
+                                    .on_hover_text("Target triangle ratio for Decimate (0.10..=0.95)")
+                                    .changed()
+                                {
+                                    set_decimate_ratio(ui.ctx(), dec_ratio);
+                                }
+                            });
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 3.0;
                                 if ui
@@ -839,11 +905,17 @@ pub fn show_toolbar(
                                 super::set_paint_brush_settings(ui.ctx(), brush);
                             }
                             ui.separator();
+                            let sculpt_tip = if allows_dense {
+                                "Toggle organic sculpting brush (Smooth/Inflate/Grab/Crease/Flatten/Pinch/Draw Sharp)"
+                            } else {
+                                "Sculpt disabled on Low-Poly tier; upgrade to Low-Mid-Poly or higher"
+                            };
                             if ui
-                                .selectable_label(scene.sculpt_mode, "Sculpt")
-                                .on_hover_text(
-                                    "Toggle organic sculpting brush (Smooth/Inflate/Grab/Crease/Flatten/Pinch/Draw Sharp)",
+                                .add_enabled(
+                                    allows_dense,
+                                    egui::Button::new("Sculpt").selected(scene.sculpt_mode),
                                 )
+                                .on_hover_text(sculpt_tip)
                                 .clicked()
                             {
                                 scene.sculpt_mode = !scene.sculpt_mode;
@@ -1254,11 +1326,21 @@ fn fire_toolbar_action(
         }
         ToolbarAction::Smooth => {
             if let Some(node_id) = scene.active_lowpoly_node() {
-                let tier_cap = scene
-                    .render_ref_for_node(node_id)
-                    .map(|entry| entry.type_file)
-                    .unwrap_or_else(|| scene.single_asset_type_file())
-                    .max_triangles_per_mesh();
+                let tier = active_poly_tier(scene);
+                if tier.is_poly()
+                    && (!tier.allows_dense_sculpt_or_smooth_subdivide()
+                        || tier.max_smooth_subdivide_levels() == 0)
+                {
+                    super::push_ui_error(
+                        ctx,
+                        format!(
+                            "Smooth Subdivide is disabled on {} tier (upgrade to Low-Mid-Poly+).",
+                            tier.label()
+                        ),
+                    );
+                    return rig_io;
+                }
+                let tier_cap = tier.max_triangles_per_mesh();
                 let max_triangles = (tier_cap > 0).then_some(tier_cap);
                 if let Some(mesh) = scene.lowpoly_meshes.get(&node_id) {
                     let report =
@@ -1280,19 +1362,28 @@ fn fire_toolbar_action(
         }
         ToolbarAction::Decimate => {
             if let Some(node_id) = scene.active_lowpoly_node() {
+                let ratio = get_decimate_ratio(ctx);
                 super::exec_history(
                     ctx,
                     history,
                     scene,
-                    Command::DecimateMesh {
-                        node_id,
-                        ratio: 0.5,
-                    },
+                    Command::DecimateMesh { node_id, ratio },
                 );
             }
         }
         ToolbarAction::ToggleShade => {
             if let Some(node_id) = scene.active_lowpoly_node() {
+                let tier = active_poly_tier(scene);
+                if tier.is_poly() && !tier.allows_dense_sculpt_or_smooth_subdivide() {
+                    super::push_ui_error(
+                        ctx,
+                        format!(
+                            "Smooth Shading is disabled on {} tier; upgrade to Low-Mid-Poly+.",
+                            tier.label()
+                        ),
+                    );
+                    return rig_io;
+                }
                 let (smooth, existing_angle) = scene
                     .lowpoly_meshes
                     .get(&node_id)
@@ -1314,6 +1405,17 @@ fn fire_toolbar_action(
         }
         ToolbarAction::SubdivideFace => {
             if let Some(node_id) = scene.active_lowpoly_node() {
+                let tier = active_poly_tier(scene);
+                if tier.is_poly() && !tier.allows_dense_sculpt_or_smooth_subdivide() {
+                    super::push_ui_error(
+                        ctx,
+                        format!(
+                            "Subdiv Face is disabled on {} tier; upgrade to Low-Mid-Poly+.",
+                            tier.label()
+                        ),
+                    );
+                    return rig_io;
+                }
                 let face_id = scene.selected_face.unwrap_or(FaceId(0));
                 super::exec_history(
                     ctx,
@@ -1436,5 +1538,75 @@ fn toggle_poly_interactive_tool(
         scene.lowpoly_paint_mode = false;
         scene.sculpt_mode = false;
         *free_view = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tabs::{create_project_scene, NewProjectKind};
+
+    #[test]
+    fn dp2_lowpoly_tier_blocks_smooth_subdivide_and_toggle_shade() {
+        let ctx = egui::Context::default();
+        let (mut scene, mut history) = create_project_scene(NewProjectKind::LowPoly).unwrap();
+        let mesh = tessel_core::mesh::ops::create_primitive(
+            tessel_core::PrimitiveKind::Cube,
+            1.0,
+            tessel_core::PaletteIndex::new(1).unwrap(),
+        );
+        let init_tris = mesh.triangle_count();
+        history
+            .execute(
+                &mut scene,
+                Command::ImportLowPolyMesh {
+                    name: "Cube".into(),
+                    mesh: Box::new(mesh),
+                },
+            )
+            .unwrap();
+        let node_id = scene.active_lowpoly_node().unwrap();
+        assert!(!active_poly_allows_dense(&scene));
+
+        let mut tool = ViewportInteractionTool::Select;
+        let mut free_view = false;
+        fire_toolbar_action(
+            &ctx,
+            ToolbarAction::Smooth,
+            &mut scene,
+            &mut history,
+            &mut tool,
+            &mut free_view,
+        );
+        assert_eq!(
+            scene.lowpoly_meshes.get(&node_id).unwrap().triangle_count(),
+            init_tris,
+            "Smooth must be blocked on Low-Poly tier"
+        );
+
+        fire_toolbar_action(
+            &ctx,
+            ToolbarAction::ToggleShade,
+            &mut scene,
+            &mut history,
+            &mut tool,
+            &mut free_view,
+        );
+        assert!(
+            !scene.lowpoly_meshes.get(&node_id).unwrap().smooth_shading,
+            "Smooth Shading must remain disabled on Low-Poly tier"
+        );
+    }
+
+    #[test]
+    fn dp2_decimate_ratio_is_clamped_and_persisted() {
+        let ctx = egui::Context::default();
+        assert!((get_decimate_ratio(&ctx) - 0.5).abs() < 1e-6);
+        set_decimate_ratio(&ctx, 0.25);
+        assert!((get_decimate_ratio(&ctx) - 0.25).abs() < 1e-6);
+        set_decimate_ratio(&ctx, 0.01);
+        assert!((get_decimate_ratio(&ctx) - 0.1).abs() < 1e-6);
+        set_decimate_ratio(&ctx, 1.5);
+        assert!((get_decimate_ratio(&ctx) - 0.95).abs() < 1e-6);
     }
 }

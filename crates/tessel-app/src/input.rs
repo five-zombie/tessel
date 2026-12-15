@@ -326,7 +326,7 @@ pub fn handle_global_shortcuts(
                 scene.toggle_pixel_symmetry_y();
             }
         }
-        AppMode::Voxel | AppMode::LowPoly => {
+        AppMode::Voxel => {
             let has_clips = scene
                 .character_rig
                 .as_ref()
@@ -344,6 +344,7 @@ pub fn handle_global_shortcuts(
                 }
             }
         }
+        AppMode::LowPoly => {}
     }
 
     last_err

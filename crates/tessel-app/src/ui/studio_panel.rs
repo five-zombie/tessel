@@ -275,12 +275,55 @@ pub fn show_asset_poly_tier_section(
                 .size(11.0)
                 .color(tokens::ON_SURFACE_VARIANT),
         );
-        ui.label(
-            RichText::new(format!("{} ({})", current.label(), current.as_str()))
-                .strong()
-                .size(11.0)
-                .color(tokens::PRIMARY),
-        );
+        let mut next_tf = current;
+        egui::ComboBox::from_id_salt("asset_poly_tier_selector")
+            .width(ui.available_width().max(120.0))
+            .selected_text(format!("{} ({})", current.label(), current.as_str()))
+            .show_ui(ui, |ui| {
+                for tf in GroupTypeFile::ALL
+                    .into_iter()
+                    .filter(|tf| tf.is_poly())
+                {
+                    let cap = tf.max_triangles_per_mesh();
+                    let over_cap = scene
+                        .lowpoly_meshes
+                        .values()
+                        .map(|m| m.triangle_count())
+                        .max()
+                        .unwrap_or(0)
+                        > cap;
+                    let label = if over_cap {
+                        format!("{} ({} tris cap — over)", tf.label(), cap)
+                    } else {
+                        format!("{} ({} tris cap)", tf.label(), cap)
+                    };
+                    ui.add_enabled_ui(!over_cap, |ui| {
+                        if ui.selectable_label(next_tf == tf, label).clicked() {
+                            next_tf = tf;
+                        }
+                    });
+                }
+            });
+        if next_tf != current {
+            let cap = next_tf.max_triangles_per_mesh();
+            let max_mesh_tris = scene
+                .lowpoly_meshes
+                .values()
+                .map(|m| m.triangle_count())
+                .max()
+                .unwrap_or(0);
+            if max_mesh_tris > cap {
+                super::push_ui_error(
+                    ui.ctx(),
+                    format!(
+                        "Cannot switch to {} ({cap} tris cap): mesh has {max_mesh_tris} triangles. Decimate first.",
+                        next_tf.label()
+                    ),
+                );
+            } else {
+                apply_single_asset_type_file(ui.ctx(), scene, history, next_tf);
+            }
+        }
     });
 
     if let (Some(target), Some(btn_label)) =
@@ -309,9 +352,14 @@ pub fn show_asset_poly_tier_section(
     } else if current.is_poly() {
         ui.add_space(2.0);
         ui.label(
-            RichText::new("Upgraded tier active (game-ready cap; high-poly is a non-goal).")
-                .size(10.0)
-                .color(tokens::ON_SURFACE_VARIANT),
+            RichText::new(format!(
+                "{} tier active ({} tris/mesh cap, max {}x smooth subdiv).",
+                current.label(),
+                current.max_triangles_per_mesh(),
+                current.max_smooth_subdivide_levels()
+            ))
+            .size(10.0)
+            .color(tokens::ON_SURFACE_VARIANT),
         );
     }
 }

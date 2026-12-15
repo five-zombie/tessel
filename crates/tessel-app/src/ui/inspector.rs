@@ -3589,9 +3589,14 @@ fn show_transform_section(
                     },
                 );
             }
-            if scene.active_mode != AppMode::Pixel {
+            if !matches!(scene.active_mode, AppMode::Pixel | AppMode::LowPoly) {
                 ui.add_space(4.0);
                 super::inspector_s5::show_node_transform_quick_key(ui, scene, history, node_id);
+            }
+            if scene.active_mode != AppMode::Pixel {
+                if matches!(scene.active_mode, AppMode::LowPoly) {
+                    ui.add_space(4.0);
+                }
                 show_selected_light_properties_section(ui, scene, history, node_id);
             }
             ui.add_space(6.0);
@@ -3765,15 +3770,35 @@ fn show_transform_section(
                     .get(&node_id)
                     .map(|m| (m.smooth_shading, m.auto_smooth_angle_deg))
                 {
+                    let node_tier = scene
+                        .render_ref_for_node(node_id)
+                        .map(|entry| entry.type_file)
+                        .unwrap_or_else(|| scene.single_asset_type_file());
+                    let allows_smooth_shading =
+                        !node_tier.is_poly() || node_tier.allows_dense_sculpt_or_smooth_subdivide();
                     let mut sh_changed = false;
                     let mut sh_dragging = false;
                     let mut sh_stopped = false;
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        sh_changed |= ui.checkbox(&mut smooth, "Smooth Shading").changed();
+                        let smooth_tip = if allows_smooth_shading {
+                            "Toggle smooth vertex normals"
+                        } else {
+                            "Flat shading only on Low-Poly tier; upgrade to Low-Mid-Poly+"
+                        };
+                        sh_changed |= ui
+                            .add_enabled(
+                                allows_smooth_shading,
+                                egui::Checkbox::new(&mut smooth, "Smooth Shading"),
+                            )
+                            .on_hover_text(smooth_tip)
+                            .changed();
                         let mut auto_on = auto_angle.is_some();
                         if ui
-                            .add_enabled(smooth, egui::Checkbox::new(&mut auto_on, "Auto-Smooth"))
+                            .add_enabled(
+                                allows_smooth_shading && smooth,
+                                egui::Checkbox::new(&mut auto_on, "Auto-Smooth"),
+                            )
                             .on_hover_text("Split normals across edges sharper than dihedral angle")
                             .changed()
                         {

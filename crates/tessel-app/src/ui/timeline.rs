@@ -215,11 +215,20 @@ pub fn show_timeline(ctx: &egui::Context, scene: &mut SceneState, history: &mut 
     match scene.active_mode {
         AppMode::Pixel => show_pixel_timeline(ctx, scene, history),
         AppMode::Character => show_character_timeline(ctx, scene, history),
-        AppMode::Voxel | AppMode::LowPoly => {
+        AppMode::Voxel => {
             if scene
                 .character_rig
                 .as_ref()
                 .is_some_and(|r| !r.animations.is_empty())
+            {
+                show_character_timeline(ctx, scene, history);
+            }
+        }
+        AppMode::LowPoly => {
+            if scene
+                .character_rig
+                .as_ref()
+                .is_some_and(|r| r.bones.is_empty() && !r.animations.is_empty())
             {
                 show_character_timeline(ctx, scene, history);
             }
@@ -2228,10 +2237,20 @@ mod tests {
         history
             .execute(&mut scene, Command::ApplyHumanoidRig)
             .unwrap();
-        let out_rig = ctx.run(raw_input, |ctx| {
+        let out_rig = ctx.run(raw_input.clone(), |ctx| {
             show_timeline(ctx, &mut scene, &mut history);
         });
         assert!(!out_rig.shapes.is_empty());
+
+        // DP2: LowPoly mode isolates Character Timeline even when rig has animations.
+        scene.active_mode = AppMode::LowPoly;
+        let out_lowpoly = ctx.run(raw_input, |ctx| {
+            show_timeline(ctx, &mut scene, &mut history);
+        });
+        assert!(
+            out_lowpoly.shapes.is_empty(),
+            "Character Timeline must not leak into AppMode::LowPoly"
+        );
     }
 
     fn find_text_center_after_x(
