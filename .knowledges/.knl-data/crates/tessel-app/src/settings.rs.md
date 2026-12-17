@@ -1,6 +1,6 @@
 # crates/tessel-app/src/settings.rs
 
-- imports: 0 exact, 0 lazy (21 specifiers unresolved)
+- imports: 0 exact, 0 lazy (22 specifiers unresolved)
 - `SettingsError` (enum, line 14)
 - `default_export_dir` (function, line 34) calls 0 linked, 7 skipped (local-receiver 6, external-callee 1)
 - `AppPaths` (struct, line 44)
@@ -39,9 +39,9 @@
 - `read_mcp_token_file` (function, line 703) calls 1 linked, 19 skipped (local-receiver 16, external-callee 3)
 - `load_or_create_mcp_token` (function, line 741) calls 3 linked, 9 skipped (local-receiver 9)
 - `rotate_mcp_token` (function, line 763) calls 1 linked, 1 skipped (local-receiver 1)
-- `save_mcp_token` (function, line 769) calls 3 linked, 26 skipped (local-receiver 22, external-callee 4)
-- `mcp_token_persists_until_explicitly_rotated` (function, line 859) calls 3 linked, 8 skipped (local-receiver 6, external-callee 2)
-- `save_returns_error_when_config_dir_is_an_existing_file` (function, line 882) calls 1 linked, 14 skipped (local-receiver 10, external-callee 4)
-- `workspaces_enforce_max_limit_and_serde_default` (function, line 903) calls 1 linked, 35 skipped (local-receiver 28, external-callee 7)
-- `default_viewport_background_roundtrip_and_apply` (function, line 992) calls 1 linked, 8 skipped (local-receiver 8)
-- `ul1_ui_visibility_settings_roundtrip_legacy_and_presets` (function, line 1037) calls 1 linked, 5 skipped (local-receiver 5)
+- `save_mcp_token` (function, line 769) calls 3 linked, 39 skipped (local-receiver 32, external-callee 7)
+- `mcp_token_persists_until_explicitly_rotated` (function, line 877) calls 3 linked, 8 skipped (local-receiver 6, external-callee 2)
+- `save_returns_error_when_config_dir_is_an_existing_file` (function, line 900) calls 1 linked, 14 skipped (local-receiver 10, external-callee 4)
+- `workspaces_enforce_max_limit_and_serde_default` (function, line 921) calls 1 linked, 35 skipped (local-receiver 28, external-callee 7)
+- `default_viewport_background_roundtrip_and_apply` (function, line 1010) calls 1 linked, 8 skipped (local-receiver 8)
+- `ul1_ui_visibility_settings_roundtrip_legacy_and_presets` (function, line 1055) calls 1 linked, 5 skipped (local-receiver 5)

@@ -6952,6 +6952,12 @@ fn mf6_viewport_set_view_renderer_locks_all_mutating_mcp_tools() {
         );
     }
 
+    // character_sample_pose is read-only and allowed while View Renderer is active (RA-10).
+    assert!(super::guards::is_allowed_in_view_renderer(
+        "character_sample_pose",
+        &json!({ "clip_name": "Idle", "time_secs": 0.0 })
+    ));
+
     // Switch helper while still active, then disable View Renderer.
     let switched = execute_tool_call(
         "viewport_set_view_renderer",

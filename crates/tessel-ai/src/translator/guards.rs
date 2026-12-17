@@ -43,6 +43,7 @@ pub(super) fn is_allowed_in_view_renderer(name: &str, args: &Value) -> bool {
         | "character_list_bones"
         | "character_inspect_weights"
         | "character_inspect_clip"
+        | "character_sample_pose"
         | "character_export_rig"
         | "character_evaluate_balance"
         // Camera walkthrough & read-only viewport capture tools.

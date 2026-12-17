@@ -841,11 +841,29 @@ fn save_mcp_token(paths: &AppPaths, token: &str) {
     }
     #[cfg(not(unix))]
     {
-        if let Err(err) = fs::write(&token_path, token) {
+        use std::io::Write;
+        static TOKEN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TOKEN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = paths
+            .config_dir
+            .join(format!(".mcp-token.tmp.{}.{seq}", std::process::id()));
+        let write_res: std::io::Result<()> = (|| {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            file.write_all(token.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, &token_path)?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
             tracing::warn!(
                 path = %token_path.display(),
                 error = %err,
-                "Failed to write MCP token file"
+                "Failed to atomically write MCP token file"
             );
         }
     }

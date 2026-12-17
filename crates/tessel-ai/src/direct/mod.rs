@@ -111,6 +111,8 @@ pub fn is_destructive_or_file_write_tool(name: &str) -> bool {
             | "project_open"
             | "project_restore"
             | "project_export"
+            | "project_import_module"
+            | "project_convert_legacy"
             | "project_prefab_save"
             | "project_prefab_load"
             | "project_prefab_list"
@@ -118,6 +120,7 @@ pub fn is_destructive_or_file_write_tool(name: &str) -> bool {
             | "workspace_move_file"
             | "workspace_load_to_gui"
             | "voxel_import"
+            | "voxel_export"
             | "mesh_import"
             | "mesh_load_texture"
             | "mesh_load_normal_map"
@@ -133,7 +136,7 @@ pub fn is_destructive_or_file_write_tool(name: &str) -> bool {
 
 fn tool_call_is_conditionally_gated(name: &str, arguments: &Value) -> bool {
     match name {
-        "mesh_set_npr_slot" => arguments
+        "mesh_set_npr_slot" | "character_retarget_mixamo" => arguments
             .get("filename")
             .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty())),
         // `project_checkpoint` delete is non-undoable; fail closed unless explicitly `save` or `list`.
@@ -856,11 +859,26 @@ mod tests {
         assert!(is_destructive_or_file_write_tool("project_prefab_load"));
         assert!(is_destructive_or_file_write_tool("project_prefab_list"));
         assert!(is_destructive_or_file_write_tool("voxel_import"));
+        assert!(is_destructive_or_file_write_tool("voxel_export"));
         assert!(is_destructive_or_file_write_tool("mesh_import"));
         assert!(is_destructive_or_file_write_tool("mesh_load_texture"));
         assert!(is_destructive_or_file_write_tool("mesh_load_normal_map"));
         assert!(is_destructive_or_file_write_tool("workspace_load_to_gui"));
+        assert!(is_destructive_or_file_write_tool("project_import_module"));
+        assert!(is_destructive_or_file_write_tool("project_convert_legacy"));
         assert!(!is_destructive_or_file_write_tool("mesh_create_primitive"));
+
+        let retarget_with_file = PlannedToolCall {
+            name: "character_retarget_mixamo".into(),
+            arguments: json!({ "filename": "walk.glb" }),
+        };
+        assert!(tool_call_requires_confirmation(&retarget_with_file));
+
+        let retarget_without_file = PlannedToolCall {
+            name: "character_retarget_mixamo".into(),
+            arguments: json!({ "source_clip_name": "Idle" }),
+        };
+        assert!(!tool_call_requires_confirmation(&retarget_without_file));
 
         let npr_with_file = PlannedToolCall {
             name: "mesh_set_npr_slot".into(),

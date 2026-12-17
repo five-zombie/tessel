@@ -2771,7 +2771,10 @@ impl GpuState {
                         );
                     }
                 }
-                let _ = studio.settings.save(&studio.paths);
+                if let Err(err) = studio.settings.save(&studio.paths) {
+                    tracing::warn!(error = %err, "Failed to save studio settings");
+                    studio.last_error = Some(err.to_string());
+                }
             }
             top_actions.open_mcp |= bar.open_mcp;
             top_actions.save_project |= bar.save_project;
@@ -2886,7 +2889,10 @@ impl GpuState {
                         ));
                     }
                     if studio.settings.ui_visibility.left_toolbar_compact != prev_compact {
-                        let _ = studio.settings.save(&studio.paths);
+                        if let Err(err) = studio.settings.save(&studio.paths) {
+                            tracing::warn!(error = %err, "Failed to save studio settings");
+                            studio.last_error = Some(err.to_string());
+                        }
                     }
                 }
             }
@@ -2920,7 +2926,10 @@ impl GpuState {
                 ));
                 studio.settings.ui_visibility = ui_vis;
                 if ui_vis.active_inspector_tab != prev_tab {
-                    let _ = studio.settings.save(&studio.paths);
+                    if let Err(err) = studio.settings.save(&studio.paths) {
+                        tracing::warn!(error = %err, "Failed to save studio settings");
+                        studio.last_error = Some(err.to_string());
+                    }
                 }
             }
             if studio.tabs.active().scene.scene_uid() != prev_uid_before_inspector {

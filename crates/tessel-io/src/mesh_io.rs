@@ -465,6 +465,22 @@ fn read_glb_vec3_accessor(
         ));
     }
     let count = acc.count();
+    if count > 0 {
+        let span = (count - 1)
+            .checked_mul(stride)
+            .ok_or_else(|| IoError::InvalidFormat("GLB accessor byte range overflow".into()))?;
+        let last_start = base_offset
+            .checked_add(span)
+            .ok_or_else(|| IoError::InvalidFormat("GLB accessor byte range overflow".into()))?;
+        let last_end = last_start
+            .checked_add(elem_size)
+            .ok_or_else(|| IoError::InvalidFormat("GLB accessor byte range overflow".into()))?;
+        if last_end > buf.len() {
+            return Err(IoError::InvalidFormat(
+                "GLB accessor extends past binary chunk".into(),
+            ));
+        }
+    }
     let normalized = acc.normalized();
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
@@ -2247,6 +2263,32 @@ mod tests {
         let bad_glb = build_minimal_glb(singular_json, &[]);
         assert!(matches!(
             import_glb_rig_bytes(&bad_glb),
+            Err(IoError::InvalidFormat(_))
+        ));
+    }
+
+    #[test]
+    fn glb_rejects_oversized_accessor_count_before_allocation() {
+        let gltf_json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": 12 }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 12 }],
+            "accessors": [{
+                "bufferView": 0,
+                "componentType": 5126,
+                "count": 1_000_000,
+                "type": "VEC3"
+            }],
+            "meshes": [{
+                "primitives": [{
+                    "attributes": { "POSITION": 0 }
+                }]
+            }],
+            "nodes": [{ "mesh": 0 }]
+        });
+        let glb = build_minimal_glb(gltf_json, &[0u8; 12]);
+        assert!(matches!(
+            import_glb_module_bytes(&glb, PaletteIndex::DEFAULT_ACTIVE),
             Err(IoError::InvalidFormat(_))
         ));
     }
