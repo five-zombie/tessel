@@ -1411,3 +1411,42 @@ fn m6_dynamics_foliage_rope_capstan_cloth_facial_gerstner_voronoi_blondel_and_so
     assert!(snap.gap_distance_m < 1e-4);
     assert!(snap.alignment_error_rad < 1e-4);
 }
+
+#[test]
+fn te3_beveled_cube_thin_elongated_parts_pass_validate_topology() {
+    let cases = [
+        (Vec3::new(0.032, 0.044, 0.0032), 0.001_f32),
+        (Vec3::new(0.032, 0.044, 0.0032), 0.12_f32),
+        (Vec3::new(0.0042, 0.0032, 0.058), 0.001_f32),
+        (Vec3::new(0.0042, 0.0032, 0.058), 0.12_f32),
+    ];
+    for (half_extents, bevel_radius) in cases {
+        let mesh = generate_beveled_cube_mesh(&BeveledCubeParams {
+            center: Vec3::ZERO,
+            half_extents,
+            bevel_radius,
+            profile_k: 2.0,
+            edge_segments: 3,
+            ..BeveledCubeParams::default()
+        })
+        .unwrap();
+        let topo = crate::mesh::validate_mesh_topology(&mesh);
+        assert_eq!(
+            count_boundary_and_non_manifold(&mesh),
+            (0, 0),
+            "beveled_cube must remain watertight for {half_extents:?} r={bevel_radius}"
+        );
+        assert_eq!(
+            topo.degenerate_normals, 0,
+            "expected 0 degenerate_normals for {half_extents:?} r={bevel_radius}"
+        );
+        assert_eq!(
+            topo.sliver_triangles, 0,
+            "expected 0 sliver_triangles for {half_extents:?} r={bevel_radius}"
+        );
+        assert!(
+            topo.is_clean,
+            "expected is_clean=true for {half_extents:?} r={bevel_radius}: {topo:?}"
+        );
+    }
+}

@@ -1694,6 +1694,7 @@ fn bridge_voxel_remesh_internal(
         uv_seams: Vec::new(),
         proxy_normals: BTreeMap::new(),
         modifiers: Vec::new(),
+        primitive_segments: None,
         version: Default::default(),
         cached_local_bounds: Default::default(),
         cached_bvh: Default::default(),

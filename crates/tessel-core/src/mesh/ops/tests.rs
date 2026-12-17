@@ -561,3 +561,117 @@ fn d1d_proportional_editing_falloff_curves_respect_radius_and_ordering() {
     assert!(smo2.vertices[1].y > lin2.vertices[1].y);
     assert!(lin2.vertices[1].y > shp2.vertices[1].y);
 }
+
+#[test]
+fn te3_tier_aware_primitives_sub_5mm_precision_and_preflight_coarse_warning() {
+    use crate::mesh::pipeline::preflight_check_scene_with_options;
+    use crate::scene::{GroupPath, GroupTypeFile, RenderRefEntry, SceneState};
+
+    const { assert!(MIN_PRIMITIVE_SIZE <= 0.0005) };
+    let mat = PaletteIndex::new(4).unwrap();
+
+    // 1. Sub-5mm cylinder preserves real millimeter dimensions and validates cleanly
+    let tiny = create_primitive_with_options(
+        PrimitiveKind::Cylinder,
+        0.0022,
+        mat,
+        GroupTypeFile::MidHighPoly,
+        PrimitiveOptions {
+            segments: Some(24),
+            ..PrimitiveOptions::default()
+        },
+    );
+    let (lo, hi) = tiny.bounds();
+    assert!(((hi.y - lo.y) - 0.0022).abs() < 1e-6);
+    assert_eq!(tiny.vertices.len(), 48);
+    assert_eq!(tiny.faces.len(), 26);
+    assert_eq!(tiny.primitive_segments, Some(24));
+    assert!(tiny.smooth_shading);
+    assert_eq!(tiny.auto_smooth_angle_deg, Some(45.0));
+    let topo = crate::mesh::validate_mesh_topology(&tiny);
+    assert!(topo.is_clean, "sub-5mm cylinder must be clean: {topo:?}");
+    assert_eq!(topo.degenerate_normals, 0);
+
+    // 2. Tier defaults differ across LowPoly vs MidHighPoly on curved primitives
+    let low_cyl = create_primitive_with_options(
+        PrimitiveKind::Cylinder,
+        1.0,
+        mat,
+        GroupTypeFile::LowPoly,
+        PrimitiveOptions::default(),
+    );
+    assert_eq!(low_cyl.primitive_segments, Some(8));
+    assert!(!low_cyl.smooth_shading);
+    assert_eq!(low_cyl.auto_smooth_angle_deg, None);
+
+    let hi_cyl = create_primitive_with_options(
+        PrimitiveKind::Cylinder,
+        1.0,
+        mat,
+        GroupTypeFile::MidHighPoly,
+        PrimitiveOptions::default(),
+    );
+    assert_eq!(hi_cyl.primitive_segments, Some(32));
+    assert!(hi_cyl.smooth_shading);
+    assert_eq!(hi_cyl.auto_smooth_angle_deg, Some(45.0));
+
+    for kind in [
+        PrimitiveKind::Cone,
+        PrimitiveKind::Sphere,
+        PrimitiveKind::Torus,
+        PrimitiveKind::Capsule,
+    ] {
+        let custom = create_primitive_with_options(
+            kind,
+            1.0,
+            mat,
+            GroupTypeFile::MidPoly,
+            PrimitiveOptions {
+                segments: Some(20),
+                smooth_shading: Some(true),
+                auto_smooth_angle_deg: Some(Some(38.0)),
+                ..PrimitiveOptions::default()
+            },
+        );
+        assert_eq!(custom.primitive_segments, Some(20));
+        assert!(custom.smooth_shading);
+        assert_eq!(custom.auto_smooth_angle_deg, Some(38.0));
+    }
+
+    // 3. Preflight warns when coarse primitive (segments <= 8) is used in mid-poly / mid-high-poly
+    let mut scene = SceneState::default();
+    let root = GroupPath::single_asset_root();
+    scene.render_refs.insert(
+        root.clone(),
+        RenderRefEntry::new(root, GroupTypeFile::MidHighPoly),
+    );
+    let coarse = create_primitive_with_options(
+        PrimitiveKind::Cylinder,
+        1.0,
+        mat,
+        GroupTypeFile::MidHighPoly,
+        PrimitiveOptions {
+            segments: Some(8),
+            ..PrimitiveOptions::default()
+        },
+    );
+    let mut history = crate::HistoryStack::default();
+    history
+        .execute(
+            &mut scene,
+            crate::Command::ImportLowPolyMesh {
+                name: "CoarseCyl".into(),
+                mesh: Box::new(coarse),
+            },
+        )
+        .unwrap();
+    let report = preflight_check_scene_with_options(&scene, 250_000, 10, None);
+    assert!(
+        report
+            .issues
+            .iter()
+            .any(|i| i.code == "COARSE_PRIMITIVE_FOR_TIER"),
+        "expected COARSE_PRIMITIVE_FOR_TIER warning: {:?}",
+        report.issues
+    );
+}

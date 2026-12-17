@@ -103,10 +103,70 @@ pub(super) fn execute(
                     ));
                 }
             };
+            let active_tier = target_group
+                .and_then(|gp| scene.render_refs.get(gp).map(|e| e.type_file))
+                .unwrap_or_else(|| scene.active_type_file());
+            let segments = match args.get("segments") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let seg = v.as_u64().ok_or_else(|| {
+                        AiError::InvalidArguments("'segments' must be a positive integer".into())
+                    })?;
+                    let min_seg = u64::from(tessel_core::mesh::ops::MIN_PRIMITIVE_SEGMENTS);
+                    let max_seg = u64::from(tessel_core::mesh::ops::MAX_PRIMITIVE_SEGMENTS);
+                    if !(min_seg..=max_seg).contains(&seg) {
+                        return Err(AiError::InvalidArguments(format!(
+                            "'segments' must be in {min_seg}..={max_seg}"
+                        )));
+                    }
+                    Some(seg as u32)
+                }
+            };
+            let smooth_shading = match args.get("smooth_shading") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(b)) => Some(*b),
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'smooth_shading' must be a boolean".into(),
+                    ));
+                }
+            };
+            let auto_smooth_angle_deg = match args.get("auto_smooth_angle_deg") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(v) => {
+                    let deg = v.as_f64().ok_or_else(|| {
+                        AiError::InvalidArguments(
+                            "'auto_smooth_angle_deg' must be a number in 0..=180 or null".into(),
+                        )
+                    })? as f32;
+                    if !deg.is_finite() || !(0.0..=180.0).contains(&deg) {
+                        return Err(AiError::InvalidArguments(
+                            "'auto_smooth_angle_deg' must be finite and in 0..=180".into(),
+                        ));
+                    }
+                    Some(Some(deg))
+                }
+            };
+            let prim_opts = tessel_core::mesh::ops::PrimitiveOptions {
+                segments,
+                rings: None,
+                smooth_shading,
+                auto_smooth_angle_deg,
+            };
             let min_s = tessel_core::mesh::ops::MIN_PRIMITIVE_SIZE;
+            let use_custom_builder = active_tier != tessel_core::GroupTypeFile::LowPoly
+                || prim_opts.has_overrides()
+                || anchor != PrimitiveAnchor::Bottom;
             let (actual_size_json, clamped) = if let Some(v) = size_vec_scale {
                 let actual_v = glam::Vec3::new(v.x.max(min_s), v.y.max(min_s), v.z.max(min_s));
-                let mut mesh = tessel_core::mesh::ops::create_primitive(kind, 1.0, material);
+                let mut mesh = tessel_core::mesh::ops::create_primitive_with_options(
+                    kind,
+                    1.0,
+                    material,
+                    active_tier,
+                    prim_opts,
+                );
                 for vert in &mut mesh.vertices {
                     *vert *= actual_v;
                 }
@@ -123,9 +183,15 @@ pub(super) fn execute(
                 )?;
                 let was_clamped = (actual_v - v).abs().max_element() > 1e-6;
                 (json!(actual_v.to_array()), was_clamped)
-            } else if anchor != PrimitiveAnchor::Bottom {
+            } else if use_custom_builder {
                 let actual_s = size.max(min_s);
-                let mut mesh = tessel_core::mesh::ops::create_primitive(kind, actual_s, material);
+                let mut mesh = tessel_core::mesh::ops::create_primitive_with_options(
+                    kind,
+                    actual_s,
+                    material,
+                    active_tier,
+                    prim_opts,
+                );
                 apply_primitive_anchor(&mut mesh, anchor);
                 super::guards::execute_node_creation(
                     history,
@@ -174,15 +240,25 @@ pub(super) fn execute(
                 }
                 history.execute(scene, Command::SetNodeTransform { node_id, transform })?;
             }
-            let bounds = created_id
+            let (bounds, out_segments, out_smooth, out_auto_smooth) = created_id
                 .and_then(|id| scene.lowpoly_meshes.get(&id))
                 .map(|m| {
                     let (lo, hi) = m.bounds();
-                    json!({ "min": lo.to_array(), "max": hi.to_array() })
-                });
+                    (
+                        Some(json!({ "min": lo.to_array(), "max": hi.to_array() })),
+                        m.primitive_segments,
+                        m.smooth_shading,
+                        m.auto_smooth_angle_deg,
+                    )
+                })
+                .unwrap_or((None, None, false, None));
             Ok(json!({
                 "ok": true,
                 "node_id": created_id.map(|n| n.0),
+                "type_file": active_tier.as_str(),
+                "segments": out_segments,
+                "smooth_shading": out_smooth,
+                "auto_smooth_angle_deg": out_auto_smooth,
                 "anchor": anchor.as_str(),
                 "actual_size": actual_size_json,
                 "clamped": clamped,

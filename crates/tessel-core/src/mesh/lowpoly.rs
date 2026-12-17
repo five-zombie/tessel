@@ -341,6 +341,9 @@ pub struct LowPolyMesh {
     /// Non-destructive modifier stack evaluated on top of base mesh (`v5.9`).
     #[serde(default)]
     pub modifiers: Vec<super::pipeline::MeshModifier>,
+    /// Optional radial segment count recorded for curved primitives (`GH-07`, `PE-03`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primitive_segments: Option<u32>,
     #[serde(skip, default)]
     pub(crate) version: MeshVersion,
     #[serde(skip, default)]
@@ -508,7 +511,7 @@ impl LowPolyMesh {
                             sum_cross += cross;
                         }
                     }
-                    if sum_cross.length_squared() >= 1e-10 {
+                    if sum_cross.length_squared() >= 1e-20 {
                         f_weighted[fi] = sum_cross;
                         f_unit[fi] = sum_cross.normalize();
                         for &vi in &face.vertices {
@@ -544,7 +547,7 @@ impl LowPolyMesh {
                             continue;
                         };
                         let cross = (p1 - p0).cross(p2 - p0);
-                        if cross.length_squared() >= 1e-10 {
+                        if cross.length_squared() >= 1e-20 {
                             acc[i0] += cross;
                             acc[i1] += cross;
                             acc[i2] += cross;

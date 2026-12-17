@@ -83,3 +83,4 @@
 - `dp4_pl06_sdf_and_rope_rehoming_aliases_and_lowpoly_guards` (function, line 9908) calls 18 linked, 26 skipped (local-receiver 26)
 - `dp5_scene_anim_domain_separation_and_mixamo_retarget_roundtrip` (function, line 10074) calls 13 linked, 27 skipped (local-receiver 27)
 - `te2_poly_four_tier_entity_reports_and_preflight_caps_are_separated` (function, line 10276) calls 10 linked, 20 skipped (local-receiver 20)
+- `te3_mcp_mesh_create_primitive_tier_defaults_segments_sub_5mm_and_preflight_warning` (function, line 10400) calls 9 linked, 16 skipped (local-receiver 16)

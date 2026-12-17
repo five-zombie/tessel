@@ -1,6 +1,6 @@
 # Post-v5.9 Poly Tier Entity Separation, Issue #7, Security & Deduplication Plan
 
-**Status:** `IN_PROGRESS` (`TE1–TE2: DONE`; `TE3–TE5: PENDING`)
+**Status:** `IN_PROGRESS` (`TE1–TE3: DONE`; `TE4–TE5: PENDING`)
 
 ## Model Routing
 
@@ -37,7 +37,7 @@ Plan ini mengangkat seluruh temuan dari 3 artefak audit di `.knowledges/roasted/
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **TE1** | **Security, RUSTSEC & Guard Hardening**: `GH-04`..`GH-06`, `RA-01`, `RA-02`, `RA-09`, `RA-10` | 3 (`io`, `ai`, `app`) | `false` | `low` | `medium` | **`hydrogen`** | Low | `DONE` |
 | **TE2** | **Poly 4-Tier Entity, Report & Triangle-Cap Separation**: `PE-01`, `PE-02`, `PE-04`, `PE-05`, `RA-04` | 3 (`core`, `ai`, `app`) | `true` | `medium` | `medium` | **`neon`** | Medium | `DONE` |
-| **TE3** | **Tier-Aware Primitives, Sub-5mm Precision & `beveled_cube` Fix**: `GH-07`, `PE-03` | 2 (`core`, `ai`) | `true` | `medium` | `medium` | **`neon`** | Medium | `PENDING` |
+| **TE3** | **Tier-Aware Primitives, Sub-5mm Precision & `beveled_cube` Fix**: `GH-07`, `PE-03` | 2 (`core`, `ai`) | `true` | `medium` | `medium` | **`neon`** | Medium | `DONE` |
 | **TE4** | **Cross-Crate Constant & Helper Deduplication**: `RA-03`, `RA-05`..`RA-08` | 5 (`core`, `render`, `io`, `ai`, `app`) | `false` | `medium` | `low` | **`hydrogen`** | Medium | `PENDING` |
 | **TE5** | **Docs Hygiene, Dead Code & Workspace Quality Gates**: `RA-11`, `RA-12` | 5 (`core`, `render`, `io`, `ai`, `app`) | `false` | `low` | `low` | **`hydrogen`** | Low | `PENDING` |
 
@@ -66,7 +66,7 @@ Plan ini mengangkat seluruh temuan dari 3 artefak audit di `.knowledges/roasted/
    - Pastikan `scene_inspect`, `mesh_inspect`, dan `mesh_preflight` selalu melaporkan tier/`type_file` eksplisit yang akurat.
    - Hapus hardcode `10_000` pada `mesh_preflight` MCP, `inspector_s4.rs` (`preflight_max_tris`), dan fallback `50_000` di `inspector.rs` agar otomatis membaca cap tier aktif (`10k`/`30k`/`100k`/`250k`, max `ABSOLUTE_POLYGUARD_MAX_TRIANGLES = 250_000`).
 
-### Fase TE3 — Tier-Aware Primitives, Sub-5mm Precision & `beveled_cube` Fix (`neon`) — `PENDING`
+### Fase TE3 — Tier-Aware Primitives, Sub-5mm Precision & `beveled_cube` Fix (`neon`) — `DONE`
 - **Targets:** `GH-07`, `PE-03`.
 1. **`crates/tessel-core/src/mesh/ops/primitives.rs` & `crates/tessel-ai/src/translator/mesh.rs`**:
    - Teruskan parameter `segments` (dan opsi `smooth_shading` / `auto_smooth_angle_deg`) dari `mesh_create(action="primitive")` ke generator `Cylinder`, `Cone`, `Sphere`, `Torus`, dan `Capsule` dengan default resolusi yang menyesuaikan `GroupTypeFile` aktif (tetap berbagi fungsi generator internal agar bebas duplikasi).

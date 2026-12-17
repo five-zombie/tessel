@@ -530,7 +530,8 @@ pub fn generate_beveled_cube_mesh(params: &BeveledCubeParams) -> Result<LowPolyM
     }
 
     let min_ext = params.half_extents.min_element();
-    let r_safe = params.bevel_radius.clamp(0.0, (min_ext - 1e-4).max(0.0));
+    let max_bevel = (min_ext * 0.92).min((min_ext - 1e-4).max(0.0));
+    let r_safe = params.bevel_radius.clamp(0.0, max_bevel);
     if r_safe <= MATH_EPSILON || params.edge_segments == 0 {
         // Degenerate zero-bevel: standard 6-quad watertight box.
         let e = params.half_extents;
@@ -558,162 +559,218 @@ pub fn generate_beveled_cube_mesh(params: &BeveledCubeParams) -> Result<LowPolyM
     }
 
     let s = params.edge_segments;
-    let est_tris = beveled_cube_triangle_count(s);
-    check_generated_triangle_limit("beveled_cube", est_tris, params.max_triangles)?;
-
     let k = params.profile_k;
     let core = (params.half_extents - Vec3::splat(r_safe)).max(Vec3::ZERO);
 
-    // Combinatorial vertex table: key = (sx_bit, sy_bit, sz_bit, i, j, m) with i + j + m = s.
-    // sx_bit = 0 -> -1, 1 -> +1.
+    // Subdivide elongated axes only when aspect ratio vs bevel strip or perpendicular flat span
+    // would produce sliver triangles (`GH-07`); standard proportions keep `nx = ny = nz = 1`.
+    let bevel_strip_w = (std::f32::consts::FRAC_PI_2 * r_safe / (s as f32)).max(MATH_EPSILON);
+    let span_x = 2.0 * core.x;
+    let span_y = 2.0 * core.y;
+    let span_z = 2.0 * core.z;
+    let axis_subdivs = |span: f32, other_a: f32, other_b: f32| -> u32 {
+        let mut min_perp = bevel_strip_w;
+        if other_a > MATH_EPSILON {
+            min_perp = min_perp.min(other_a);
+        }
+        if other_b > MATH_EPSILON {
+            min_perp = min_perp.min(other_b);
+        }
+        if span > min_perp * 16.0 {
+            ((span / (min_perp * 14.0)).ceil() as u32).clamp(1, 32)
+        } else {
+            1
+        }
+    };
+    let nx = axis_subdivs(span_x, span_y, span_z);
+    let ny = axis_subdivs(span_y, span_x, span_z);
+    let nz = axis_subdivs(span_z, span_x, span_y);
+
+    let est_tris = 4
+        * (nx as usize * ny as usize + ny as usize * nz as usize + nx as usize * nz as usize)
+        + 8 * (s as usize) * (nx as usize + ny as usize + nz as usize)
+        + 8 * (s as usize) * (s as usize);
+    check_generated_triangle_limit("beveled_cube", est_tris, params.max_triangles)?;
+
+    // Combinatorial vertex table: key = (ix, iy, iz, i, j, m) where
+    // ix in 0..=nx, iy in 0..=ny, iz in 0..=nz, and i + j + m = s.
+    // Interior grid indices (0 < ix < nx) always have i = 0 (and similarly for iy/j, iz/m).
     let mut vert_map: BTreeMap<[u8; 6], usize> = BTreeMap::new();
     let mut vertices: Vec<Vec3> = Vec::new();
     let inv_s = 1.0 / (s as f32);
 
-    // Pre-populate all 8 octant corner vertices deterministically.
-    for sx_b in 0..=1u8 {
-        for sy_b in 0..=1u8 {
-            for sz_b in 0..=1u8 {
-                for i in 0..=s {
-                    for j in 0..=(s - i) {
-                        let m = s - i - j;
-                        let key = [sx_b, sy_b, sz_b, i as u8, j as u8, m as u8];
-                        if vert_map.contains_key(&key) {
-                            continue;
-                        }
-                        let sx = if sx_b == 0 { -1.0f32 } else { 1.0f32 };
-                        let sy = if sy_b == 0 { -1.0f32 } else { 1.0f32 };
-                        let sz = if sz_b == 0 { -1.0f32 } else { 1.0f32 };
-                        let q = Vec3::new(sx * core.x, sy * core.y, sz * core.z);
-                        let d = Vec3::new(
-                            sx * (i as f32) * inv_s,
-                            sy * (j as f32) * inv_s,
-                            sz * (m as f32) * inv_s,
-                        );
-                        let lk = (d.x.abs().powf(k) + d.y.abs().powf(k) + d.z.abs().powf(k))
-                            .powf(1.0 / k);
-                        let local_p = if lk.is_finite() && lk > MATH_EPSILON {
-                            q + d * (r_safe / lk)
-                        } else {
-                            q
-                        };
-                        let idx = vertices.len();
-                        vertices.push(params.center + local_p);
-                        vert_map.insert(key, idx);
-                    }
+    let ensure_vert = |vert_map: &mut BTreeMap<[u8; 6], usize>,
+                       vertices: &mut Vec<Vec3>,
+                       ix: u32,
+                       iy: u32,
+                       iz: u32,
+                       i: u32,
+                       j: u32,
+                       m: u32|
+     -> usize {
+        let key = [ix as u8, iy as u8, iz as u8, i as u8, j as u8, m as u8];
+        if let Some(&idx) = vert_map.get(&key) {
+            return idx;
+        }
+        let tx = if nx == 0 {
+            0.0
+        } else {
+            (ix as f32) / (nx as f32)
+        };
+        let ty = if ny == 0 {
+            0.0
+        } else {
+            (iy as f32) / (ny as f32)
+        };
+        let tz = if nz == 0 {
+            0.0
+        } else {
+            (iz as f32) / (nz as f32)
+        };
+        let q = Vec3::new(
+            (-core.x) + span_x * tx,
+            (-core.y) + span_y * ty,
+            (-core.z) + span_z * tz,
+        );
+        let sx = if ix == 0 { -1.0f32 } else { 1.0f32 };
+        let sy = if iy == 0 { -1.0f32 } else { 1.0f32 };
+        let sz = if iz == 0 { -1.0f32 } else { 1.0f32 };
+        let d = Vec3::new(
+            sx * (i as f32) * inv_s,
+            sy * (j as f32) * inv_s,
+            sz * (m as f32) * inv_s,
+        );
+        let lk = (d.x.abs().powf(k) + d.y.abs().powf(k) + d.z.abs().powf(k)).powf(1.0 / k);
+        let local_p = if lk.is_finite() && lk > MATH_EPSILON {
+            q + d * (r_safe / lk)
+        } else {
+            q
+        };
+        let idx = vertices.len();
+        vertices.push(params.center + local_p);
+        vert_map.insert(key, idx);
+        idx
+    };
+
+    let mut faces: Vec<Face> = Vec::with_capacity(est_tris / 2 + 8);
+    let mat = params.material;
+
+    // 1. 6 flat center faces (subdivided along elongated axes to stay watertight & sliver-free).
+    // ±X faces (ix in {0, nx}; i = s, j = 0, m = 0)
+    for (sx_b, ix) in [(0u8, 0u32), (1u8, nx)] {
+        let hint = if sx_b == 1 { Vec3::X } else { Vec3::NEG_X };
+        for iy in 0..ny {
+            for iz in 0..nz {
+                let v0 = ensure_vert(&mut vert_map, &mut vertices, ix, iy, iz, s, 0, 0);
+                let v1 = ensure_vert(&mut vert_map, &mut vertices, ix, iy, iz + 1, s, 0, 0);
+                let v2 = ensure_vert(&mut vert_map, &mut vertices, ix, iy + 1, iz + 1, s, 0, 0);
+                let v3 = ensure_vert(&mut vert_map, &mut vertices, ix, iy + 1, iz, s, 0, 0);
+                push_oriented_quad(&mut faces, &vertices, [v0, v1, v2, v3], hint, mat);
+            }
+        }
+    }
+    // ±Y faces (iy in {0, ny}; i = 0, j = s, m = 0)
+    for (sy_b, iy) in [(0u8, 0u32), (1u8, ny)] {
+        let hint = if sy_b == 1 { Vec3::Y } else { Vec3::NEG_Y };
+        for ix in 0..nx {
+            for iz in 0..nz {
+                let v0 = ensure_vert(&mut vert_map, &mut vertices, ix, iy, iz, 0, s, 0);
+                let v1 = ensure_vert(&mut vert_map, &mut vertices, ix + 1, iy, iz, 0, s, 0);
+                let v2 = ensure_vert(&mut vert_map, &mut vertices, ix + 1, iy, iz + 1, 0, s, 0);
+                let v3 = ensure_vert(&mut vert_map, &mut vertices, ix, iy, iz + 1, 0, s, 0);
+                push_oriented_quad(&mut faces, &vertices, [v0, v1, v2, v3], hint, mat);
+            }
+        }
+    }
+    // ±Z faces (iz in {0, nz}; i = 0, j = 0, m = s)
+    for (sz_b, iz) in [(0u8, 0u32), (1u8, nz)] {
+        let hint = if sz_b == 1 { Vec3::Z } else { Vec3::NEG_Z };
+        for ix in 0..nx {
+            for iy in 0..ny {
+                let v0 = ensure_vert(&mut vert_map, &mut vertices, ix, iy, iz, 0, 0, s);
+                let v1 = ensure_vert(&mut vert_map, &mut vertices, ix + 1, iy, iz, 0, 0, s);
+                let v2 = ensure_vert(&mut vert_map, &mut vertices, ix + 1, iy + 1, iz, 0, 0, s);
+                let v3 = ensure_vert(&mut vert_map, &mut vertices, ix, iy + 1, iz, 0, 0, s);
+                push_oriented_quad(&mut faces, &vertices, [v0, v1, v2, v3], hint, mat);
+            }
+        }
+    }
+
+    // 2. 12 bevel edges (nx/ny/nz × s quads each).
+    // 4 edges parallel to X (ix in 0..nx; i=0, j+m=s)
+    for (sy_b, iy) in [(0u8, 0u32), (1u8, ny)] {
+        for (sz_b, iz) in [(0u8, 0u32), (1u8, nz)] {
+            let hint = Vec3::new(
+                0.0,
+                if sy_b == 1 { 1.0 } else { -1.0 },
+                if sz_b == 1 { 1.0 } else { -1.0 },
+            );
+            for ix in 0..nx {
+                for step in 0..s {
+                    let j0 = step;
+                    let m0 = s - step;
+                    let j1 = step + 1;
+                    let m1 = s - (step + 1);
+                    let v0 = ensure_vert(&mut vert_map, &mut vertices, ix, iy, iz, 0, j0, m0);
+                    let v1 = ensure_vert(&mut vert_map, &mut vertices, ix + 1, iy, iz, 0, j0, m0);
+                    let v2 = ensure_vert(&mut vert_map, &mut vertices, ix + 1, iy, iz, 0, j1, m1);
+                    let v3 = ensure_vert(&mut vert_map, &mut vertices, ix, iy, iz, 0, j1, m1);
+                    push_oriented_quad(&mut faces, &vertices, [v0, v1, v2, v3], hint, mat);
+                }
+            }
+        }
+    }
+    // 4 edges parallel to Y (iy in 0..ny; j=0, i+m=s)
+    for (sx_b, ix) in [(0u8, 0u32), (1u8, nx)] {
+        for (sz_b, iz) in [(0u8, 0u32), (1u8, nz)] {
+            let hint = Vec3::new(
+                if sx_b == 1 { 1.0 } else { -1.0 },
+                0.0,
+                if sz_b == 1 { 1.0 } else { -1.0 },
+            );
+            for iy in 0..ny {
+                for step in 0..s {
+                    let i0 = step;
+                    let m0 = s - step;
+                    let i1 = step + 1;
+                    let m1 = s - (step + 1);
+                    let v0 = ensure_vert(&mut vert_map, &mut vertices, ix, iy, iz, i0, 0, m0);
+                    let v1 = ensure_vert(&mut vert_map, &mut vertices, ix, iy + 1, iz, i0, 0, m0);
+                    let v2 = ensure_vert(&mut vert_map, &mut vertices, ix, iy + 1, iz, i1, 0, m1);
+                    let v3 = ensure_vert(&mut vert_map, &mut vertices, ix, iy, iz, i1, 0, m1);
+                    push_oriented_quad(&mut faces, &vertices, [v0, v1, v2, v3], hint, mat);
+                }
+            }
+        }
+    }
+    // 4 edges parallel to Z (iz in 0..nz; m=0, i+j=s)
+    for (sx_b, ix) in [(0u8, 0u32), (1u8, nx)] {
+        for (sy_b, iy) in [(0u8, 0u32), (1u8, ny)] {
+            let hint = Vec3::new(
+                if sx_b == 1 { 1.0 } else { -1.0 },
+                if sy_b == 1 { 1.0 } else { -1.0 },
+                0.0,
+            );
+            for iz in 0..nz {
+                for step in 0..s {
+                    let i0 = step;
+                    let j0 = s - step;
+                    let i1 = step + 1;
+                    let j1 = s - (step + 1);
+                    let v0 = ensure_vert(&mut vert_map, &mut vertices, ix, iy, iz, i0, j0, 0);
+                    let v1 = ensure_vert(&mut vert_map, &mut vertices, ix, iy, iz + 1, i0, j0, 0);
+                    let v2 = ensure_vert(&mut vert_map, &mut vertices, ix, iy, iz + 1, i1, j1, 0);
+                    let v3 = ensure_vert(&mut vert_map, &mut vertices, ix, iy, iz, i1, j1, 0);
+                    push_oriented_quad(&mut faces, &vertices, [v0, v1, v2, v3], hint, mat);
                 }
             }
         }
     }
 
-    let get_vert = |sx_b: u8, sy_b: u8, sz_b: u8, i: u32, j: u32, m: u32| -> usize {
-        vert_map
-            .get(&[sx_b, sy_b, sz_b, i as u8, j as u8, m as u8])
-            .copied()
-            .unwrap_or(0)
-    };
-
-    let mut faces: Vec<Face> = Vec::with_capacity(6 + 12 * s as usize + 8 * (s * s) as usize);
-    let mat = params.material;
-
-    // 1. 6 flat center faces (each 1 quad).
-    // ±X faces (i = s, j = 0, m = 0)
-    for sx_b in 0..=1u8 {
-        let hint = if sx_b == 1 { Vec3::X } else { Vec3::NEG_X };
-        let v0 = get_vert(sx_b, 0, 0, s, 0, 0);
-        let v1 = get_vert(sx_b, 0, 1, s, 0, 0);
-        let v2 = get_vert(sx_b, 1, 1, s, 0, 0);
-        let v3 = get_vert(sx_b, 1, 0, s, 0, 0);
-        push_oriented_quad(&mut faces, &vertices, [v0, v1, v2, v3], hint, mat);
-    }
-    // ±Y faces (i = 0, j = s, m = 0)
-    for sy_b in 0..=1u8 {
-        let hint = if sy_b == 1 { Vec3::Y } else { Vec3::NEG_Y };
-        let v0 = get_vert(0, sy_b, 0, 0, s, 0);
-        let v1 = get_vert(1, sy_b, 0, 0, s, 0);
-        let v2 = get_vert(1, sy_b, 1, 0, s, 0);
-        let v3 = get_vert(0, sy_b, 1, 0, s, 0);
-        push_oriented_quad(&mut faces, &vertices, [v0, v1, v2, v3], hint, mat);
-    }
-    // ±Z faces (i = 0, j = 0, m = s)
-    for sz_b in 0..=1u8 {
-        let hint = if sz_b == 1 { Vec3::Z } else { Vec3::NEG_Z };
-        let v0 = get_vert(0, 0, sz_b, 0, 0, s);
-        let v1 = get_vert(1, 0, sz_b, 0, 0, s);
-        let v2 = get_vert(1, 1, sz_b, 0, 0, s);
-        let v3 = get_vert(0, 1, sz_b, 0, 0, s);
-        push_oriented_quad(&mut faces, &vertices, [v0, v1, v2, v3], hint, mat);
-    }
-
-    // 2. 12 bevel edges (s quads each).
-    // 4 edges parallel to X (between sx=0 and sx=1; i=0, j+m=s)
-    for sy_b in 0..=1u8 {
-        for sz_b in 0..=1u8 {
-            let hint = Vec3::new(
-                0.0,
-                if sy_b == 1 { 1.0 } else { -1.0 },
-                if sz_b == 1 { 1.0 } else { -1.0 },
-            );
-            for step in 0..s {
-                let j0 = step;
-                let m0 = s - step;
-                let j1 = step + 1;
-                let m1 = s - (step + 1);
-                let v0 = get_vert(0, sy_b, sz_b, 0, j0, m0);
-                let v1 = get_vert(1, sy_b, sz_b, 0, j0, m0);
-                let v2 = get_vert(1, sy_b, sz_b, 0, j1, m1);
-                let v3 = get_vert(0, sy_b, sz_b, 0, j1, m1);
-                push_oriented_quad(&mut faces, &vertices, [v0, v1, v2, v3], hint, mat);
-            }
-        }
-    }
-    // 4 edges parallel to Y (between sy=0 and sy=1; j=0, i+m=s)
-    for sx_b in 0..=1u8 {
-        for sz_b in 0..=1u8 {
-            let hint = Vec3::new(
-                if sx_b == 1 { 1.0 } else { -1.0 },
-                0.0,
-                if sz_b == 1 { 1.0 } else { -1.0 },
-            );
-            for step in 0..s {
-                let i0 = step;
-                let m0 = s - step;
-                let i1 = step + 1;
-                let m1 = s - (step + 1);
-                let v0 = get_vert(sx_b, 0, sz_b, i0, 0, m0);
-                let v1 = get_vert(sx_b, 1, sz_b, i0, 0, m0);
-                let v2 = get_vert(sx_b, 1, sz_b, i1, 0, m1);
-                let v3 = get_vert(sx_b, 0, sz_b, i1, 0, m1);
-                push_oriented_quad(&mut faces, &vertices, [v0, v1, v2, v3], hint, mat);
-            }
-        }
-    }
-    // 4 edges parallel to Z (between sz=0 and sz=1; m=0, i+j=s)
-    for sx_b in 0..=1u8 {
-        for sy_b in 0..=1u8 {
-            let hint = Vec3::new(
-                if sx_b == 1 { 1.0 } else { -1.0 },
-                if sy_b == 1 { 1.0 } else { -1.0 },
-                0.0,
-            );
-            for step in 0..s {
-                let i0 = step;
-                let j0 = s - step;
-                let i1 = step + 1;
-                let j1 = s - (step + 1);
-                let v0 = get_vert(sx_b, sy_b, 0, i0, j0, 0);
-                let v1 = get_vert(sx_b, sy_b, 1, i0, j0, 0);
-                let v2 = get_vert(sx_b, sy_b, 1, i1, j1, 0);
-                let v3 = get_vert(sx_b, sy_b, 0, i1, j1, 0);
-                push_oriented_quad(&mut faces, &vertices, [v0, v1, v2, v3], hint, mat);
-            }
-        }
-    }
-
     // 3. 8 bevel corners (s² triangles each).
-    for sx_b in 0..=1u8 {
-        for sy_b in 0..=1u8 {
-            for sz_b in 0..=1u8 {
+    for (sx_b, ix) in [(0u8, 0u32), (1u8, nx)] {
+        for (sy_b, iy) in [(0u8, 0u32), (1u8, ny)] {
+            for (sz_b, iz) in [(0u8, 0u32), (1u8, nz)] {
                 let hint = Vec3::new(
                     if sx_b == 1 { 1.0 } else { -1.0 },
                     if sy_b == 1 { 1.0 } else { -1.0 },
@@ -724,14 +781,25 @@ pub fn generate_beveled_cube_mesh(params: &BeveledCubeParams) -> Result<LowPolyM
                     for j in 0..row_max {
                         let m = s - i - j;
                         // Upward triangle: (i, j, m), (i+1, j, m-1), (i, j+1, m-1)
-                        let a = get_vert(sx_b, sy_b, sz_b, i, j, m);
-                        let b = get_vert(sx_b, sy_b, sz_b, i + 1, j, m - 1);
-                        let c = get_vert(sx_b, sy_b, sz_b, i, j + 1, m - 1);
+                        let a = ensure_vert(&mut vert_map, &mut vertices, ix, iy, iz, i, j, m);
+                        let b =
+                            ensure_vert(&mut vert_map, &mut vertices, ix, iy, iz, i + 1, j, m - 1);
+                        let c =
+                            ensure_vert(&mut vert_map, &mut vertices, ix, iy, iz, i, j + 1, m - 1);
                         push_oriented_tri(&mut faces, &vertices, [a, b, c], hint, mat);
 
                         // Downward triangle when within grid: (i+1, j, m-1), (i+1, j+1, m-2), (i, j+1, m-1)
                         if j + 1 < row_max {
-                            let d = get_vert(sx_b, sy_b, sz_b, i + 1, j + 1, m - 2);
+                            let d = ensure_vert(
+                                &mut vert_map,
+                                &mut vertices,
+                                ix,
+                                iy,
+                                iz,
+                                i + 1,
+                                j + 1,
+                                m - 2,
+                            );
                             push_oriented_tri(&mut faces, &vertices, [b, d, c], hint, mat);
                         }
                     }

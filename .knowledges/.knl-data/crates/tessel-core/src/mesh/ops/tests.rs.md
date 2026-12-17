@@ -1,6 +1,6 @@
 # crates/tessel-core/src/mesh/ops/tests.rs
 
-- imports: 3 exact, 0 lazy (2 specifiers unresolved)
+- imports: 5 exact, 0 lazy (2 specifiers unresolved)
 - `cube_extrude_adds_four_side_faces` (function, line 11) calls 4 linked, 2 skipped (local-receiver 2)
 - `voxel_to_lowpoly_welds_shared_vertices` (function, line 21) calls 4 linked, 3 skipped (local-receiver 2, external-callee 1)
 - `raycast_picks_front_face_of_cube` (function, line 31) calls 3 linked, 3 skipped (local-receiver 1, external-callee 2)
@@ -28,3 +28,4 @@
 - `weight_paint_brush_blends_smoothly_and_normalizes` (function, line 407) calls 7 linked, 12 skipped (local-receiver 10, external-callee 2)
 - `d1c_auto_smooth_splits_sharp_edges_and_smooths_curved_sides` (function, line 450) calls 2 linked, 29 skipped (local-receiver 23, external-callee 6)
 - `d1d_proportional_editing_falloff_curves_respect_radius_and_ordering` (function, line 514) calls 8 linked, 15 skipped (local-receiver 7, external-callee 8)
+- `te3_tier_aware_primitives_sub_5mm_precision_and_preflight_coarse_warning` (function, line 566) calls 11 linked, 20 skipped (local-receiver 14, external-callee 6)

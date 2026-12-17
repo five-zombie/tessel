@@ -5,13 +5,39 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::palette::PaletteIndex;
+use crate::scene::GroupTypeFile;
 use crate::voxel::{greedy_mesh_volume, VoxelVolume};
 
 use super::super::face::Face;
 use super::super::lowpoly::LowPolyMesh;
 use super::super::nano::{PrimitiveAnchor, PrimitiveKind};
 
-pub const MIN_PRIMITIVE_SIZE: f32 = 0.005;
+pub const MIN_PRIMITIVE_SIZE: f32 = 0.0005;
+pub const MIN_PRIMITIVE_SEGMENTS: u32 = 3;
+pub const MAX_PRIMITIVE_SEGMENTS: u32 = 128;
+
+/// Optional tessellation & shading overrides for [`create_primitive_with_options`] (`GH-07`, `PE-03`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PrimitiveOptions {
+    /// Radial segment count for curved primitives (`Cylinder`, `Cone`, `Sphere`, `Torus`, `Capsule`).
+    pub segments: Option<u32>,
+    /// Optional ring count for `Sphere` (or hemisphere rings for `Capsule`).
+    pub rings: Option<u32>,
+    /// Optional smooth vertex-normal shading override.
+    pub smooth_shading: Option<bool>,
+    /// Optional auto-smooth dihedral angle threshold in degrees (`0.0..=180.0`).
+    /// `Some(Some(deg))` enables auto-smooth at `deg`; `Some(None)` explicitly clears it; `None` uses tier default.
+    pub auto_smooth_angle_deg: Option<Option<f32>>,
+}
+
+impl PrimitiveOptions {
+    pub fn has_overrides(self) -> bool {
+        self.segments.is_some()
+            || self.rings.is_some()
+            || self.smooth_shading.is_some()
+            || self.auto_smooth_angle_deg.is_some()
+    }
+}
 
 /// Parameters for procedural low-poly heightmap / fBm noise terrain generation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -263,13 +289,43 @@ pub fn apply_primitive_anchor(mesh: &mut LowPolyMesh, anchor: PrimitiveAnchor) {
 
 /// Generates a starter low-poly primitive mesh centered on X/Z with base at Y = 0.
 pub fn create_primitive(kind: PrimitiveKind, size: f32, material: PaletteIndex) -> LowPolyMesh {
+    create_primitive_with_options(
+        kind,
+        size,
+        material,
+        GroupTypeFile::LowPoly,
+        PrimitiveOptions::default(),
+    )
+}
+
+/// Generates a tier-aware primitive mesh centered on X/Z with base at Y = 0, honoring explicit
+/// `segments`, `smooth_shading`, and `auto_smooth_angle_deg` overrides while deriving defaults
+/// from `tier`'s [`crate::scene::PolyTierProfile`] (`GH-07`, `PE-03`).
+pub fn create_primitive_with_options(
+    kind: PrimitiveKind,
+    size: f32,
+    material: PaletteIndex,
+    tier: GroupTypeFile,
+    options: PrimitiveOptions,
+) -> LowPolyMesh {
     let s = if size.is_finite() {
         size.max(MIN_PRIMITIVE_SIZE)
     } else {
         1.0
     };
     let h = s * 0.5;
-    match kind {
+    let profile = tier
+        .poly_tier_profile()
+        .or_else(|| GroupTypeFile::LowPoly.poly_tier_profile());
+    let default_radial = profile.map_or(8, |p| p.default_radial_segments);
+    let default_rings = profile.map_or(8, |p| p.default_sphere_rings);
+    let tier_smooth = profile.is_some_and(|p| p.default_smooth_shading);
+    let tier_auto_smooth = profile
+        .filter(|p| p.default_smooth_shading && p.default_auto_smooth_angle_deg > 0.0)
+        .map(|p| p.default_auto_smooth_angle_deg);
+    let is_low_poly_default = tier == GroupTypeFile::LowPoly && options.segments.is_none();
+
+    let (mut mesh, resolved_segments, default_smooth, default_auto_smooth) = match kind {
         PrimitiveKind::Cube => {
             let vertices = vec![
                 Vec3::new(-h, 0.0, h),
@@ -289,7 +345,12 @@ pub fn create_primitive(kind: PrimitiveKind, size: f32, material: PaletteIndex) 
                 Face::new(vec![3, 2, 6, 7], material), // +Y top
                 Face::new(vec![4, 5, 1, 0], material), // -Y bottom
             ];
-            build_lowpoly_mesh(vertices, faces, false)
+            (
+                build_lowpoly_mesh(vertices, faces, false),
+                None,
+                false,
+                None,
+            )
         }
         PrimitiveKind::Plane => {
             let vertices = vec![
@@ -299,14 +360,131 @@ pub fn create_primitive(kind: PrimitiveKind, size: f32, material: PaletteIndex) 
                 Vec3::new(-h, 0.0, -h),
             ];
             let faces = vec![Face::new(vec![0, 1, 2, 3], material)];
-            build_lowpoly_mesh(vertices, faces, false)
+            (
+                build_lowpoly_mesh(vertices, faces, false),
+                None,
+                false,
+                None,
+            )
         }
-        PrimitiveKind::Cylinder => create_cylinder(8, h, s, material),
-        PrimitiveKind::Cone => create_cone(8, h, s, material),
-        PrimitiveKind::Sphere => create_uv_sphere(8, 12, h, material),
-        PrimitiveKind::Torus => create_torus(12, 8, s * 0.36, s * 0.14, material),
-        PrimitiveKind::Capsule => create_capsule(4, 12, s * 0.25, s, material),
+        PrimitiveKind::Cylinder => {
+            let segs = options
+                .segments
+                .unwrap_or(default_radial)
+                .clamp(MIN_PRIMITIVE_SEGMENTS, MAX_PRIMITIVE_SEGMENTS);
+            (
+                create_cylinder(segs as usize, h, s, material),
+                Some(segs),
+                tier_smooth,
+                tier_auto_smooth,
+            )
+        }
+        PrimitiveKind::Cone => {
+            let segs = options
+                .segments
+                .unwrap_or(default_radial)
+                .clamp(MIN_PRIMITIVE_SEGMENTS, MAX_PRIMITIVE_SEGMENTS);
+            (
+                create_cone(segs as usize, h, s, material),
+                Some(segs),
+                tier_smooth,
+                tier_auto_smooth,
+            )
+        }
+        PrimitiveKind::Sphere => {
+            let sectors = if is_low_poly_default {
+                12
+            } else {
+                options
+                    .segments
+                    .unwrap_or(default_radial)
+                    .clamp(MIN_PRIMITIVE_SEGMENTS, MAX_PRIMITIVE_SEGMENTS)
+            };
+            let rings = options
+                .rings
+                .unwrap_or_else(|| {
+                    if options.segments.is_some() {
+                        (sectors / 2).max(4)
+                    } else {
+                        default_rings
+                    }
+                })
+                .clamp(3, 64);
+            (
+                create_uv_sphere(rings as usize, sectors as usize, h, material),
+                Some(sectors),
+                true,
+                tier_auto_smooth,
+            )
+        }
+        PrimitiveKind::Torus => {
+            let major = if is_low_poly_default {
+                12
+            } else {
+                options
+                    .segments
+                    .unwrap_or(default_radial)
+                    .clamp(MIN_PRIMITIVE_SEGMENTS, MAX_PRIMITIVE_SEGMENTS)
+            };
+            let minor = if is_low_poly_default {
+                8
+            } else {
+                (major / 2).clamp(6, 64)
+            };
+            (
+                create_torus(major as usize, minor as usize, s * 0.36, s * 0.14, material),
+                Some(major),
+                true,
+                tier_auto_smooth,
+            )
+        }
+        PrimitiveKind::Capsule => {
+            let sectors = if is_low_poly_default {
+                12
+            } else {
+                options
+                    .segments
+                    .unwrap_or(default_radial)
+                    .clamp(MIN_PRIMITIVE_SEGMENTS, MAX_PRIMITIVE_SEGMENTS)
+            };
+            let hemi_rings = if is_low_poly_default {
+                4
+            } else {
+                options.rings.unwrap_or((sectors / 4).max(4)).clamp(2, 32)
+            };
+            (
+                create_capsule(hemi_rings as usize, sectors as usize, s * 0.25, s, material),
+                Some(sectors),
+                true,
+                tier_auto_smooth,
+            )
+        }
+    };
+
+    mesh.primitive_segments = resolved_segments;
+    match options.auto_smooth_angle_deg {
+        Some(Some(deg)) if deg.is_finite() => {
+            mesh.smooth_shading = options.smooth_shading.unwrap_or(true);
+            mesh.auto_smooth_angle_deg = if mesh.smooth_shading {
+                Some(deg.clamp(0.0, 180.0))
+            } else {
+                None
+            };
+        }
+        Some(None) => {
+            mesh.smooth_shading = options.smooth_shading.unwrap_or(default_smooth);
+            mesh.auto_smooth_angle_deg = None;
+        }
+        _ => {
+            mesh.smooth_shading = options.smooth_shading.unwrap_or(default_smooth);
+            mesh.auto_smooth_angle_deg = if mesh.smooth_shading {
+                default_auto_smooth
+            } else {
+                None
+            };
+        }
     }
+    mesh
 }
 
 fn create_cylinder(
@@ -452,7 +630,7 @@ fn create_capsule(
     material: PaletteIndex,
 ) -> LowPolyMesh {
     let r = radius.min(total_height * 0.45);
-    let cyl_h = (total_height - 2.0 * r).max(0.001);
+    let cyl_h = (total_height - 2.0 * r).max(1e-5);
     let mut vertices = Vec::new();
     vertices.push(Vec3::new(0.0, 0.0, 0.0)); // 0: bottom pole
 

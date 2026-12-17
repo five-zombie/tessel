@@ -20,9 +20,9 @@
 - `tex_fingerprint` (function, line 335) calls 1 linked, 0 skipped
 - `preflight_check_scene` (function, line 341) calls 1 linked, 0 skipped
 - `preflight_check_scene_with_top_n` (function, line 346) calls 1 linked, 0 skipped
-- `preflight_check_scene_with_options` (function, line 356) calls 3 linked, 182 skipped (local-receiver 156, external-callee 24, ambiguous-callee 2)
-- `ImageSilhouettePalette` (struct, line 673)
-- `extract_rgba_silhouette_and_palette` (function, line 684) calls 1 linked, 21 skipped (local-receiver 19, external-callee 2)
-- `orm_packing_modifier_stack_preflight_and_silhouette_work` (function, line 756) calls 5 linked, 4 skipped (local-receiver 3, external-callee 1)
-- `preflight_budget_report_counts_instances_textures_draw_calls_and_top_heavy_nodes` (function, line 793) calls 4 linked, 14 skipped (local-receiver 13, external-callee 1)
-- `ar4_1_preflight_warns_when_texture_memory_exceeds_vram_preset` (function, line 853) calls 6 linked, 11 skipped (local-receiver 8, external-callee 3)
+- `preflight_check_scene_with_options` (function, line 356) calls 3 linked, 188 skipped (local-receiver 161, external-callee 25, ambiguous-callee 2)
+- `ImageSilhouettePalette` (struct, line 695)
+- `extract_rgba_silhouette_and_palette` (function, line 706) calls 1 linked, 21 skipped (local-receiver 19, external-callee 2)
+- `orm_packing_modifier_stack_preflight_and_silhouette_work` (function, line 778) calls 5 linked, 4 skipped (local-receiver 3, external-callee 1)
+- `preflight_budget_report_counts_instances_textures_draw_calls_and_top_heavy_nodes` (function, line 815) calls 4 linked, 14 skipped (local-receiver 13, external-callee 1)
+- `ar4_1_preflight_warns_when_texture_memory_exceeds_vram_preset` (function, line 875) calls 6 linked, 11 skipped (local-receiver 8, external-callee 3)

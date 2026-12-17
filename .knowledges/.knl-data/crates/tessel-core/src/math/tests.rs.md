@@ -16,3 +16,4 @@
 - `m4_deformers_shell_curves_curvature_uv_ik_spring_and_three_point_lights` (function, line 1004) calls 19 linked, 32 skipped (local-receiver 20, external-callee 12)
 - `m5_anatomy_swing_twist_limits_balance_gait_froude_and_dynamic_actions` (function, line 1166) calls 14 linked, 19 skipped (external-callee 10, local-receiver 9)
 - `m6_dynamics_foliage_rope_capstan_cloth_facial_gerstner_voronoi_blondel_and_socket_snap` (function, line 1280) calls 25 linked, 41 skipped (local-receiver 26, external-callee 15)
+- `te3_beveled_cube_thin_elongated_parts_pass_validate_topology` (function, line 1416) calls 2 linked, 6 skipped (external-callee 4, local-receiver 2)

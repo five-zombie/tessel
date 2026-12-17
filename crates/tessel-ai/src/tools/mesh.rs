@@ -4,7 +4,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
     vec![
         json!({
             "name": "mesh_create_primitive",
-            "description": "Create a low-poly primitive mesh (cube, plane, cylinder, cone, sphere, torus, capsule) with optional world position, rotation_deg, scale, and vertical pivot anchor ('bottom' default, 'center', or 'top'). 'size' accepts either a scalar (>= 0.005) or [sx, sy, sz] non-uniform dimensions.",
+            "description": "Create a tier-aware primitive mesh (cube, plane, cylinder, cone, sphere, torus, capsule) with optional segments, smooth_shading, auto_smooth_angle_deg, world position, rotation_deg, scale, and vertical pivot anchor ('bottom' default, 'center', or 'top'). 'size' accepts either a scalar (>= 0.0005) or [sx, sy, sz] non-uniform dimensions.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -12,10 +12,13 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                     "kind": { "type": "string", "enum": ["cube", "plane", "cylinder", "cone", "sphere", "torus", "capsule"] },
                     "size": {
                         "oneOf": [
-                            { "type": "number", "minimum": 0.005 },
-                            { "type": "array", "items": { "type": "number", "minimum": 0.005 }, "minItems": 3, "maxItems": 3 }
+                            { "type": "number", "minimum": 0.0005 },
+                            { "type": "array", "items": { "type": "number", "minimum": 0.0005 }, "minItems": 3, "maxItems": 3 }
                         ]
                     },
+                    "segments": { "type": "integer", "minimum": 3, "maximum": 128, "description": "Radial segment count for curved primitives (cylinder, cone, sphere, torus, capsule); defaults to active Poly tier profile" },
+                    "smooth_shading": { "type": "boolean", "description": "Enable smooth vertex normals; defaults to active Poly tier profile for curved primitives" },
+                    "auto_smooth_angle_deg": { "type": ["number", "null"], "minimum": 0.0, "maximum": 180.0, "description": "Optional auto-smooth dihedral angle threshold in degrees (0..=180) or null to clear; defaults to active Poly tier profile" },
                     "anchor": { "type": "string", "enum": ["bottom", "center", "top"], "description": "Local vertical pivot anchor (default 'bottom': y in [0, size_y]; 'center': y in [-size_y/2, +size_y/2]; 'top': y in [-size_y, 0])" },
                     "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
                     "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "World position of the selected pivot anchor [x, y, z]" },

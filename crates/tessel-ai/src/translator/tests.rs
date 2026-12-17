@@ -10395,3 +10395,102 @@ fn te2_poly_four_tier_entity_reports_and_preflight_caps_are_separated() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn te3_mcp_mesh_create_primitive_tier_defaults_segments_sub_5mm_and_preflight_warning() {
+    let dir =
+        std::env::temp_dir().join(format!("tessel_te3_primitives_test_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let mut scene = SceneState::default();
+    let mut history = HistoryStack::default();
+
+    execute_tool_call(
+        "project_new",
+        &json!({ "type_file": "mid-high-poly" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // 1. Sub-5mm cylinder with explicit segments=24 in mid-high-poly
+    let cyl = execute_tool_call(
+        "mesh_create",
+        &json!({
+            "action": "primitive",
+            "name": "MicroPin",
+            "kind": "cylinder",
+            "size": [0.0038, 0.0022, 0.0038],
+            "segments": 24
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(cyl["clamped"], json!(false));
+    assert_eq!(cyl["type_file"], json!("mid-high-poly"));
+    assert_eq!(cyl["segments"], json!(24));
+    assert_eq!(cyl["smooth_shading"], json!(true));
+    assert_eq!(cyl["auto_smooth_angle_deg"], json!(45.0));
+    let pin_id = cyl["node_id"].as_u64().unwrap();
+    let pin_mesh = &scene.lowpoly_meshes[&NodeId(pin_id)];
+    assert_eq!(pin_mesh.vertices.len(), 48);
+    assert_eq!(pin_mesh.faces.len(), 26);
+
+    // 2. Coarse cylinder (segments=8) in mid-high-poly triggers COARSE_PRIMITIVE_FOR_TIER preflight warning
+    execute_tool_call(
+        "mesh_create",
+        &json!({
+            "action": "primitive",
+            "name": "CoarseCyl",
+            "kind": "cylinder",
+            "size": 0.5,
+            "segments": 8
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let preflight =
+        execute_tool_call("mesh_preflight", &json!({}), &mut scene, &mut history, &dir).unwrap();
+    let issues = preflight["issues"].as_array().unwrap();
+    assert!(
+        issues
+            .iter()
+            .any(|i| i["code"] == json!("COARSE_PRIMITIVE_FOR_TIER")),
+        "expected COARSE_PRIMITIVE_FOR_TIER in {issues:?}"
+    );
+
+    // 3. Thin/elongated beveled_cube passes validate_topology cleanly via MCP
+    let bev = execute_tool_call(
+        "mesh_create",
+        &json!({
+            "action": "surface_deform",
+            "name": "ThinPlate",
+            "kind": "beveled_cube",
+            "half_extents": [0.032, 0.044, 0.0032],
+            "bevel_radius": 0.001,
+            "edge_segments": 3
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let bev_id = bev["node_id"].as_u64().unwrap();
+    let topo = execute_tool_call(
+        "mesh_validate_topology",
+        &json!({ "node_id": bev_id }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(topo["report"]["is_clean"], json!(true), "topo={topo}");
+    assert_eq!(topo["report"]["degenerate_normals"], json!(0));
+    assert_eq!(topo["report"]["sliver_triangles"], json!(0));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

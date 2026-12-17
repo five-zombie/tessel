@@ -420,7 +420,8 @@ pub fn grouped_tool_definitions() -> Vec<Value> {
                     "bevel_radius": { "type": "number", "minimum": 0.0, "description": "Corner bevel radius in meters (surface_deform beveled_cube)" },
                     "profile_k": { "type": "number", "minimum": 0.25, "maximum": 16.0, "description": "Lk Superellipse exponent (surface_deform beveled_cube)" },
                     "edge_segments": { "type": "integer", "minimum": 0, "maximum": 32, "description": "Bevel strip segments (surface_deform beveled_cube)" },
-                    "smooth_shading": { "type": "boolean", "description": "Enable smooth vertex normals (surface_deform)" }
+                    "smooth_shading": { "type": "boolean", "description": "Enable smooth vertex normals (primitive, surface_deform)" },
+                    "auto_smooth_angle_deg": { "type": ["number", "null"], "minimum": 0.0, "maximum": 180.0, "description": "Optional auto-smooth dihedral angle threshold in degrees (primitive)" }
                 }),
                 json!({
                     "target_node_id": { "type": "integer", "minimum": 1, "description": "Host Low-Poly mesh ID for surface-crawling projection or emboss (surface_relief)" },

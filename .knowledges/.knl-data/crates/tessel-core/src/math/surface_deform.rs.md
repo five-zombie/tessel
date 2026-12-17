@@ -20,4 +20,4 @@
 - `bevel_cube_normal` (function, line 457) calls 0 linked, 10 skipped (local-receiver 9, external-callee 1)
 - `push_oriented_quad` (function, line 478) calls 1 linked, 5 skipped (local-receiver 5)
 - `push_oriented_tri` (function, line 495) calls 1 linked, 5 skipped (local-receiver 5)
-- `generate_beveled_cube_mesh` (function, line 515) calls 17 linked, 61 skipped (local-receiver 21, external-callee 40)
+- `generate_beveled_cube_mesh` (function, line 515) calls 16 linked, 67 skipped (local-receiver 24, external-callee 43)

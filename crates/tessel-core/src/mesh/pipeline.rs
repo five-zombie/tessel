@@ -508,6 +508,28 @@ pub fn preflight_check_scene_with_options(
             });
         }
 
+        let node_tier = scene.resolve_node_type_file(nid);
+        if matches!(
+            node_tier,
+            crate::scene::GroupTypeFile::MidPoly | crate::scene::GroupTypeFile::MidHighPoly
+        ) {
+            if let Some(segs) = mesh.primitive_segments {
+                if segs <= 8 {
+                    let recommended = node_tier
+                        .poly_tier_profile()
+                        .map_or(16, |p| p.default_radial_segments);
+                    issues.push(PreflightIssue {
+                        severity: PreflightSeverity::Warn,
+                        code: "COARSE_PRIMITIVE_FOR_TIER".into(),
+                        node_id: Some(nid.0),
+                        message: format!(
+                            "curved primitive uses coarse segments ({segs} <= 8) in '{}' tier; consider >= {recommended} segments",
+                            node_tier.as_str()
+                        ),
+                    });
+                }
+            }
+        }
         let topo = crate::mesh::npr::validate_mesh_topology(mesh);
         if topo.degenerate_normals > 0 {
             issues.push(PreflightIssue {
