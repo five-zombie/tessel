@@ -1132,7 +1132,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 500000 },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000, "description": "Optional triangle budget ceiling (defaults to active tier cap: 10000/30000/100000/250000; max 250000)" },
                     "top_n": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum number of top_heavy_nodes to return in the budget report (default 10)" }
                 }
             }

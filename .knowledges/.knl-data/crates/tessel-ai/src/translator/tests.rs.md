@@ -82,3 +82,4 @@
 - `dp3_voxel_grouped_actions_and_direct_vox_export_roundtrip` (function, line 9708) calls 15 linked, 20 skipped (local-receiver 20)
 - `dp4_pl06_sdf_and_rope_rehoming_aliases_and_lowpoly_guards` (function, line 9908) calls 18 linked, 26 skipped (local-receiver 26)
 - `dp5_scene_anim_domain_separation_and_mixamo_retarget_roundtrip` (function, line 10074) calls 13 linked, 27 skipped (local-receiver 27)
+- `te2_poly_four_tier_entity_reports_and_preflight_caps_are_separated` (function, line 10276) calls 10 linked, 20 skipped (local-receiver 20)

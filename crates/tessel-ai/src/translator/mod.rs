@@ -596,10 +596,12 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
                 )
                 .then(|| rig.should_skin_node_with_kind(n.id, n.kind))
             });
+            let node_tf = scene.resolve_node_type_file(n.id);
             let mut obj = json!({
                 "id": n.id.0,
                 "name": n.name,
-                "kind": format!("{:?}", n.kind),
+                "kind": n.kind.entity_label_for_tier(Some(node_tf)),
+                "type_file": node_tf.as_str(),
                 "visible": n.visible,
                 "skinned": skinned,
                 "parent": n.parent.map(|p| p.0),
@@ -633,9 +635,18 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
     let is_paginated_or_scoped =
         opts.limit.is_some() || opts.offset > 0 || opts.group_path.is_some();
 
+    let active_tf = opts
+        .group_path
+        .and_then(|gp| scene.render_refs.get(gp))
+        .map(|e| e.type_file)
+        .unwrap_or_else(|| scene.active_type_file());
+    let active_mode_label = scene.active_mode.label_for_tier(Some(active_tf));
+
     if opts.summary_only {
         let mut out = json!({
-            "active_mode": scene.active_mode.label(),
+            "active_mode": active_mode_label,
+            "type_file": active_tf.as_str(),
+            "max_triangles_per_mesh": active_tf.max_triangles_per_mesh(),
             "revision": scene.revision,
             "selected_node": scene.selected_node.map(|n| n.0),
             "view_renderer": scene.view_renderer,
@@ -679,7 +690,9 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
         .unwrap_or_default();
 
     let mut out = json!({
-        "active_mode": scene.active_mode.label(),
+        "active_mode": active_mode_label,
+        "type_file": active_tf.as_str(),
+        "max_triangles_per_mesh": active_tf.max_triangles_per_mesh(),
         "revision": scene.revision,
         "selected_node": scene.selected_node.map(|n| n.0),
         "shading_mode": scene.shading_mode,

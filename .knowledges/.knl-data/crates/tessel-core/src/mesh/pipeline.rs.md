@@ -13,16 +13,16 @@
 - `PreflightHeavyNode` (struct, line 124)
 - `SceneBudgetReport` (struct, line 135)
 - `PreflightReport` (struct, line 154)
-- `cleanup_mesh` (function, line 163) calls 0 linked, 18 skipped (local-receiver 18)
-- `pack_orm_texture` (function, line 199) calls 0 linked, 23 skipped (local-receiver 22, external-callee 1)
-- `evaluate_modifier_stack` (function, line 249) calls 0 linked, 38 skipped (local-receiver 38)
-- `fnv1a_64` (function, line 325) calls 0 linked, 2 skipped (local-receiver 2)
-- `tex_fingerprint` (function, line 334) calls 1 linked, 0 skipped
-- `preflight_check_scene` (function, line 340) calls 1 linked, 0 skipped
-- `preflight_check_scene_with_top_n` (function, line 345) calls 1 linked, 0 skipped
-- `preflight_check_scene_with_options` (function, line 355) calls 3 linked, 179 skipped (local-receiver 153, external-callee 24, ambiguous-callee 2)
-- `ImageSilhouettePalette` (struct, line 670)
-- `extract_rgba_silhouette_and_palette` (function, line 681) calls 1 linked, 21 skipped (local-receiver 19, external-callee 2)
-- `orm_packing_modifier_stack_preflight_and_silhouette_work` (function, line 753) calls 5 linked, 4 skipped (local-receiver 3, external-callee 1)
-- `preflight_budget_report_counts_instances_textures_draw_calls_and_top_heavy_nodes` (function, line 790) calls 4 linked, 14 skipped (local-receiver 13, external-callee 1)
-- `ar4_1_preflight_warns_when_texture_memory_exceeds_vram_preset` (function, line 850) calls 6 linked, 11 skipped (local-receiver 8, external-callee 3)
+- `cleanup_mesh` (function, line 164) calls 0 linked, 18 skipped (local-receiver 18)
+- `pack_orm_texture` (function, line 200) calls 0 linked, 23 skipped (local-receiver 22, external-callee 1)
+- `evaluate_modifier_stack` (function, line 250) calls 0 linked, 38 skipped (local-receiver 38)
+- `fnv1a_64` (function, line 326) calls 0 linked, 2 skipped (local-receiver 2)
+- `tex_fingerprint` (function, line 335) calls 1 linked, 0 skipped
+- `preflight_check_scene` (function, line 341) calls 1 linked, 0 skipped
+- `preflight_check_scene_with_top_n` (function, line 346) calls 1 linked, 0 skipped
+- `preflight_check_scene_with_options` (function, line 356) calls 3 linked, 182 skipped (local-receiver 156, external-callee 24, ambiguous-callee 2)
+- `ImageSilhouettePalette` (struct, line 673)
+- `extract_rgba_silhouette_and_palette` (function, line 684) calls 1 linked, 21 skipped (local-receiver 19, external-callee 2)
+- `orm_packing_modifier_stack_preflight_and_silhouette_work` (function, line 756) calls 5 linked, 4 skipped (local-receiver 3, external-callee 1)
+- `preflight_budget_report_counts_instances_textures_draw_calls_and_top_heavy_nodes` (function, line 793) calls 4 linked, 14 skipped (local-receiver 13, external-callee 1)
+- `ar4_1_preflight_warns_when_texture_memory_exceeds_vram_preset` (function, line 853) calls 6 linked, 11 skipped (local-receiver 8, external-callee 3)

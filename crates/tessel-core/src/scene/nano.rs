@@ -26,6 +26,16 @@ impl AppMode {
             Self::Character => "Character",
         }
     }
+
+    /// Returns a tier-aware display label that distinguishes the four polygonal tiers
+    /// (`Low-Poly`, `Low-Mid-Poly`, `Mid-Poly`, `Mid-High-Poly`) instead of collapsing
+    /// them into `"Low-Poly"` (`PE-01`).
+    pub const fn label_for_tier(self, tier: Option<super::GroupTypeFile>) -> &'static str {
+        match (self, tier) {
+            (Self::LowPoly, Some(tf)) if tf.is_poly() => tf.label(),
+            _ => self.label(),
+        }
+    }
 }
 
 /// Nano-Unit: Domain kind hosted by a scene node.
@@ -38,6 +48,26 @@ pub enum NodeKind {
     RigRoot,
     Light,
     Decal,
+}
+
+impl NodeKind {
+    /// Returns a tier-explicit entity kind label for reports and inspection (`PE-01`, `PE-02`).
+    /// For polygonal mesh nodes, returns `LowPolyMesh`, `LowMidPolyMesh`, `MidPolyMesh`,
+    /// or `MidHighPolyMesh` according to the owning group's `GroupTypeFile`.
+    pub const fn entity_label_for_tier(self, tier: Option<super::GroupTypeFile>) -> &'static str {
+        match self {
+            Self::Group => "Group",
+            Self::PixelCanvas => "PixelCanvas",
+            Self::VoxelVolume => "VoxelVolume",
+            Self::LowPolyMesh => match tier {
+                Some(tf) if tf.is_poly() => tf.mesh_entity_kind(),
+                _ => "LowPolyMesh",
+            },
+            Self::RigRoot => "RigRoot",
+            Self::Light => "Light",
+            Self::Decal => "Decal",
+        }
+    }
 }
 
 /// Nano-Unit: Right-Handed Y-Up local transform.

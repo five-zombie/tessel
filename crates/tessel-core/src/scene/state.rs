@@ -1727,17 +1727,105 @@ impl SceneState {
         self.render_refs.get(path)
     }
 
+    /// Resolves the active `GroupTypeFile` for this scene without silently downgrading
+    /// medium/high polygonal scenes to `LowPoly` (`PE-01`, `PE-05`).
+    ///
+    /// Resolution order:
+    /// 1. Owning group of `selected_node`, if registered in `render_refs`.
+    /// 2. Standalone asset root (`group-scene`), if present in `render_refs`.
+    /// 3. Highest compatible tier among registered `render_refs` (preserving `LowMidPoly` /
+    ///    `MidPoly` / `MidHighPoly` in `.tesselstudio` scenes where `group-scene` is absent).
+    /// 4. Mode default (`default_type_file_for_mode(self.active_mode)`) only when `render_refs` is empty.
+    pub fn active_type_file(&self) -> GroupTypeFile {
+        if let Some(entry) = self
+            .selected_node
+            .and_then(|nid| self.render_ref_for_node(nid))
+        {
+            return entry.type_file;
+        }
+        if let Some(entry) = self.render_refs.get(&GroupPath::single_asset_root()) {
+            return entry.type_file;
+        }
+        if !self.render_refs.is_empty() {
+            match self.active_mode {
+                AppMode::LowPoly | AppMode::Character => {
+                    if let Some(highest_poly) = self
+                        .render_refs
+                        .values()
+                        .map(|e| e.type_file)
+                        .filter(|tf| tf.is_poly())
+                        .max()
+                    {
+                        return highest_poly;
+                    }
+                }
+                AppMode::Pixel => {
+                    if self
+                        .render_refs
+                        .values()
+                        .any(|e| e.type_file == GroupTypeFile::Pixel)
+                    {
+                        return GroupTypeFile::Pixel;
+                    }
+                }
+                AppMode::Voxel => {
+                    if self
+                        .render_refs
+                        .values()
+                        .any(|e| e.type_file == GroupTypeFile::Voxel)
+                    {
+                        return GroupTypeFile::Voxel;
+                    }
+                }
+            }
+            if let Some(highest) = self.render_refs.values().map(|e| e.type_file).max() {
+                return highest;
+            }
+        }
+        super::studio::default_type_file_for_mode(self.active_mode)
+    }
+
     /// Resolves the active `type_file` for a standalone `.tessel` asset scene (`group-scene`),
-    /// falling back to `active_mode` when no `render_refs` entry has been registered yet (`MF5d`).
+    /// preserving any registered group tier before falling back to `active_mode` (`MF5d`, `PE-05`).
     pub fn single_asset_type_file(&self) -> GroupTypeFile {
         if let Some(entry) = self.render_refs.get(&GroupPath::single_asset_root()) {
             return entry.type_file;
         }
-        match self.active_mode {
-            AppMode::Pixel => GroupTypeFile::Pixel,
-            AppMode::Voxel => GroupTypeFile::Voxel,
-            AppMode::LowPoly | AppMode::Character => GroupTypeFile::LowPoly,
+        if !self.render_refs.is_empty() {
+            return self.active_type_file();
         }
+        super::studio::default_type_file_for_mode(self.active_mode)
+    }
+
+    /// Resolves the [`GroupTypeFile`] governing `node_id` (its owning group, or the scene's active tier).
+    pub fn resolve_node_type_file(&self, node_id: NodeId) -> GroupTypeFile {
+        self.render_ref_for_node(node_id)
+            .map(|entry| entry.type_file)
+            .unwrap_or_else(|| self.active_type_file())
+    }
+
+    /// Tier-aware display label for `self.active_mode` (`PE-01`, `PE-02`).
+    pub fn active_mode_label(&self) -> &'static str {
+        self.active_mode
+            .label_for_tier(Some(self.active_type_file()))
+    }
+
+    /// Resolves the default preflight triangle budget for the current scene based on its active
+    /// polygonal tier(s) (`10k` / `30k` / `100k` / `250k`), never defaulting higher tiers down to
+    /// `10_000` (`PE-05`, `RA-04`).
+    pub fn active_preflight_max_triangles(&self) -> usize {
+        if let Some(max_poly_cap) = self
+            .render_refs
+            .values()
+            .filter(|e| e.type_file.is_poly())
+            .map(|e| e.type_file.max_triangles_per_mesh())
+            .max()
+        {
+            if max_poly_cap > 0 {
+                return max_poly_cap;
+            }
+        }
+        self.active_type_file().preflight_default_max_triangles()
     }
 
     /// Returns `Some(type_file)` when this scene is explicitly locked as a standalone `.tessel`

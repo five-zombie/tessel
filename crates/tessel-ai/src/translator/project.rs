@@ -140,7 +140,7 @@ pub(super) fn execute(
                 Ok(json!({
                     "ok": true,
                     "workspace_kind": "tessel",
-                    "active_mode": scene.active_mode.label(),
+                    "active_mode": scene.active_mode_label(),
                     "type_file": resolved_type_file.as_str(),
                     "group_path": tessel_core::SINGLE_ASSET_GROUP_PATH,
                     "max_triangles_per_mesh": resolved_type_file.max_triangles_per_mesh(),
@@ -188,7 +188,7 @@ pub(super) fn execute(
                 Ok(json!({
                     "ok": true,
                     "workspace_kind": "tesselstudio",
-                    "active_mode": scene.active_mode.label(),
+                    "active_mode": scene.active_mode_label(),
                     "type_file": created_type_file.map(|t| t.as_str()),
                     "group_path": primary_group_path,
                     "main_group_path": main_group_path.as_ref().map(|g| g.as_str()),
@@ -224,9 +224,13 @@ pub(super) fn execute(
             *scene = loaded;
             *history = HistoryStack::new();
             history.record_diff_snapshot(scene);
+            let active_tf = scene.active_type_file();
             Ok(json!({
                 "ok": true,
                 "path": display_sandbox_path(&target, active_workspace),
+                "active_mode": scene.active_mode_label(),
+                "type_file": active_tf.as_str(),
+                "max_triangles_per_mesh": active_tf.max_triangles_per_mesh(),
                 "node_count": node_count,
                 "group_count": group_count,
                 "has_character_rig": has_rig

@@ -20,6 +20,21 @@ pub const SINGLE_ASSET_GROUP_PATH: &str = "group-scene";
 /// Canonical parent prefix for groups inside a modular `.tesselstudio` assembly bundle.
 pub const STUDIO_GROUPS_PREFIX: &str = "group-scenes";
 
+/// Nano-Unit: Explicit per-tier polygonal contract profile (`PE-04`, `TE2`).
+///
+/// Defines the triangle ceiling, default generator tessellation, and default shading contract
+/// for each of the four polygonal entity tiers (`low-poly`, `low-mid-poly`, `mid-poly`, `mid-high-poly`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PolyTierProfile {
+    pub type_file: GroupTypeFile,
+    pub entity_kind: &'static str,
+    pub max_triangles_per_mesh: usize,
+    pub default_radial_segments: u32,
+    pub default_sphere_rings: u32,
+    pub default_smooth_shading: bool,
+    pub default_auto_smooth_angle_deg: f32,
+}
+
 /// Nano-Unit: Cross-medium and geometry-tier contract stored in each group's `type_file`.
 ///
 /// Locks a `group-scene` or `child-group` to exactly one medium/tier and explicitly excludes
@@ -194,6 +209,74 @@ impl GroupTypeFile {
     /// is permitted in this Poly tier (`PL-06`). Pure `LowPoly` uses topological `EdgeLoop` only.
     pub const fn allows_volumetric_sdf_remesh(self) -> bool {
         matches!(self, Self::LowMidPoly | Self::MidPoly | Self::MidHighPoly)
+    }
+
+    /// Tier-explicit entity kind label for mesh/content nodes owned by this `type_file` (`PE-01`, `PE-04`).
+    pub const fn mesh_entity_kind(self) -> &'static str {
+        match self {
+            Self::Pixel => "PixelCanvas",
+            Self::Voxel => "VoxelVolume",
+            Self::LowPoly => "LowPolyMesh",
+            Self::LowMidPoly => "LowMidPolyMesh",
+            Self::MidPoly => "MidPolyMesh",
+            Self::MidHighPoly => "MidHighPolyMesh",
+        }
+    }
+
+    /// Full per-tier polygonal contract profile (`PE-04`, `TE2`).
+    /// Returns `None` for non-polygonal mediums (`Pixel`, `Voxel`).
+    pub const fn poly_tier_profile(self) -> Option<PolyTierProfile> {
+        match self {
+            Self::Pixel | Self::Voxel => None,
+            Self::LowPoly => Some(PolyTierProfile {
+                type_file: Self::LowPoly,
+                entity_kind: "LowPolyMesh",
+                max_triangles_per_mesh: 10_000,
+                default_radial_segments: 8,
+                default_sphere_rings: 8,
+                default_smooth_shading: false,
+                default_auto_smooth_angle_deg: 0.0,
+            }),
+            Self::LowMidPoly => Some(PolyTierProfile {
+                type_file: Self::LowMidPoly,
+                entity_kind: "LowMidPolyMesh",
+                max_triangles_per_mesh: 30_000,
+                default_radial_segments: 16,
+                default_sphere_rings: 12,
+                default_smooth_shading: true,
+                default_auto_smooth_angle_deg: 35.0,
+            }),
+            Self::MidPoly => Some(PolyTierProfile {
+                type_file: Self::MidPoly,
+                entity_kind: "MidPolyMesh",
+                max_triangles_per_mesh: 100_000,
+                default_radial_segments: 24,
+                default_sphere_rings: 16,
+                default_smooth_shading: true,
+                default_auto_smooth_angle_deg: 40.0,
+            }),
+            Self::MidHighPoly => Some(PolyTierProfile {
+                type_file: Self::MidHighPoly,
+                entity_kind: "MidHighPolyMesh",
+                max_triangles_per_mesh: 250_000,
+                default_radial_segments: 32,
+                default_sphere_rings: 24,
+                default_smooth_shading: true,
+                default_auto_smooth_angle_deg: 45.0,
+            }),
+        }
+    }
+
+    /// Default scene preflight triangle budget for this `type_file` (`PE-05`, `RA-04`).
+    /// Polygonal tiers use their exact tier ceiling (`10k` / `30k` / `100k` / `250k`);
+    /// non-polygonal mediums (`Pixel` / `Voxel`) fall back to [`crate::mesh::DEFAULT_POLYGUARD_HARD_MAX_TRIANGLES`].
+    pub const fn preflight_default_max_triangles(self) -> usize {
+        let cap = self.max_triangles_per_mesh();
+        if cap > 0 {
+            cap
+        } else {
+            crate::mesh::DEFAULT_POLYGUARD_HARD_MAX_TRIANGLES
+        }
     }
 }
 
@@ -1170,5 +1253,79 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn te2_four_poly_tiers_have_distinct_profiles_labels_and_caps() {
+        let cases = [
+            (
+                GroupTypeFile::LowPoly,
+                "Low-Poly",
+                "LowPolyMesh",
+                10_000usize,
+                8u32,
+                false,
+            ),
+            (
+                GroupTypeFile::LowMidPoly,
+                "Low-Mid-Poly",
+                "LowMidPolyMesh",
+                30_000usize,
+                16u32,
+                true,
+            ),
+            (
+                GroupTypeFile::MidPoly,
+                "Mid-Poly",
+                "MidPolyMesh",
+                100_000usize,
+                24u32,
+                true,
+            ),
+            (
+                GroupTypeFile::MidHighPoly,
+                "Mid-High-Poly",
+                "MidHighPolyMesh",
+                250_000usize,
+                32u32,
+                true,
+            ),
+        ];
+        for (tier, mode_label, entity_kind, cap, radial_segs, smooth) in cases {
+            let profile = tier.poly_tier_profile().expect("poly tier profile");
+            assert_eq!(profile.type_file, tier);
+            assert_eq!(profile.entity_kind, entity_kind);
+            assert_eq!(profile.max_triangles_per_mesh, cap);
+            assert_eq!(profile.default_radial_segments, radial_segs);
+            assert_eq!(profile.default_smooth_shading, smooth);
+            assert_eq!(tier.preflight_default_max_triangles(), cap);
+            assert_eq!(AppMode::LowPoly.label_for_tier(Some(tier)), mode_label);
+            assert_eq!(
+                NodeKind::LowPolyMesh.entity_label_for_tier(Some(tier)),
+                entity_kind
+            );
+        }
+        assert!(GroupTypeFile::Pixel.poly_tier_profile().is_none());
+        assert!(GroupTypeFile::Voxel.poly_tier_profile().is_none());
+        assert_eq!(
+            GroupTypeFile::Voxel.preflight_default_max_triangles(),
+            crate::mesh::DEFAULT_POLYGUARD_HARD_MAX_TRIANGLES
+        );
+
+        // Studio scene without `group-scene` must NOT downgrade MidHighPoly to LowPoly.
+        let mut studio_scene = SceneState::new();
+        studio_scene.active_mode = AppMode::LowPoly;
+        let gp = GroupPath::new("group-scenes/hero/body").unwrap();
+        studio_scene.render_refs.insert(
+            gp.clone(),
+            RenderRefEntry::new(gp, GroupTypeFile::MidHighPoly),
+        );
+        assert_eq!(studio_scene.active_type_file(), GroupTypeFile::MidHighPoly);
+        assert_eq!(
+            studio_scene.single_asset_type_file(),
+            GroupTypeFile::MidHighPoly
+        );
+        assert_eq!(studio_scene.active_mode_label(), "Mid-High-Poly");
+        assert_eq!(studio_scene.active_preflight_max_triangles(), 250_000);
     }
 }

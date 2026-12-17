@@ -554,6 +554,7 @@ struct DeformerUiState {
     custom_origin: [f32; 3],
     cleanup_weld_eps: f32,
     preflight_max_tris: usize,
+    preflight_tier: Option<tessel_core::GroupTypeFile>,
     // UX4 parity fields (`au-023`..`au-026`)
     mod_mirror_axis: u8,
     mod_bevel_width: f32,
@@ -598,7 +599,8 @@ impl Default for DeformerUiState {
             join_source: None,
             custom_origin: [0.0, 0.0, 0.0],
             cleanup_weld_eps: 0.001,
-            preflight_max_tris: 10_000,
+            preflight_max_tris: tessel_core::GroupTypeFile::LowPoly.max_triangles_per_mesh(),
+            preflight_tier: None,
             mod_mirror_axis: 0,
             mod_bevel_width: 0.10,
             mod_solidify_thickness: 0.05,
@@ -1682,11 +1684,16 @@ pub fn show_mesh_deformers_and_pipeline_section(
             );
         }
     });
+    let active_preflight_tier = scene.active_type_file();
+    if st.preflight_tier != Some(active_preflight_tier) {
+        st.preflight_max_tris = active_preflight_tier.preflight_default_max_triangles();
+        st.preflight_tier = Some(active_preflight_tier);
+    }
     ui.horizontal_wrapped(|ui| {
         ui.add(
             egui::DragValue::new(&mut st.preflight_max_tris)
                 .speed(100.0)
-                .range(100..=500_000)
+                .range(100..=tessel_core::ABSOLUTE_POLYGUARD_MAX_TRIANGLES)
                 .prefix("Max Tris "),
         );
         if ui

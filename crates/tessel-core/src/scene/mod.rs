@@ -59,9 +59,9 @@ pub use state::{
 };
 pub use studio::{
     default_type_file_for_mode, validate_group_type_file_transition, validate_type_file_for_mode,
-    BatchingMode, CollisionProfile, GroupPath, GroupTypeFile, OccluderRole, RenderRefEntry,
-    StudioRenderConfig, ViewRendererHelper, ViewRendererState, MAX_GROUP_PATH_DEPTH,
-    MAX_GROUP_PATH_LEN, SINGLE_ASSET_GROUP_PATH, STUDIO_GROUPS_PREFIX,
+    BatchingMode, CollisionProfile, GroupPath, GroupTypeFile, OccluderRole, PolyTierProfile,
+    RenderRefEntry, StudioRenderConfig, ViewRendererHelper, ViewRendererState,
+    MAX_GROUP_PATH_DEPTH, MAX_GROUP_PATH_LEN, SINGLE_ASSET_GROUP_PATH, STUDIO_GROUPS_PREFIX,
 };
 pub use studio_hierarchy::{
     collect_node_subtree_ids, is_node_studio_child_group_root, is_node_studio_main_group_root,

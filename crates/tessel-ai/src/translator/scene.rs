@@ -47,7 +47,11 @@ pub(super) fn execute(
                 }
             };
             history.execute(scene, Command::SetMode(mode))?;
-            Ok(json!({ "ok": true, "active_mode": mode.label() }))
+            Ok(json!({
+                "ok": true,
+                "active_mode": scene.active_mode_label(),
+                "type_file": scene.active_type_file().as_str()
+            }))
         }
         "scene_inspect" | "scene_list_nodes" => {
             const MAX_INSPECT_LIMIT: usize = 500;

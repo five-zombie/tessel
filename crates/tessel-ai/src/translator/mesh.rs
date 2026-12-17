@@ -3263,9 +3263,13 @@ pub(super) fn execute(
                     })
                 })
                 .collect();
+            let node_tf = scene.resolve_node_type_file(node_id);
             let mut out = json!({
                 "ok": true,
                 "node_id": node_id.0,
+                "type_file": node_tf.as_str(),
+                "entity_kind": tessel_core::NodeKind::LowPolyMesh.entity_label_for_tier(Some(node_tf)),
+                "max_triangles_per_mesh": node_tf.max_triangles_per_mesh(),
                 "vertex_count": mesh.vertices.len(),
                 "face_count": mesh.faces.len(),
                 "smooth_shading": mesh.smooth_shading,
@@ -5147,11 +5151,13 @@ pub(super) fn execute(
             Ok(json!({ "ok": true, "node_id": node_id.0, "modifier_count": count }))
         }
         "mesh_preflight" => {
-            let max_tris = parse_opt_usize(args, "max_triangles", 10_000)?;
-            if !(1..=500_000).contains(&max_tris) {
-                return Err(AiError::InvalidArguments(
-                    "'max_triangles' must be in 1..=500000".into(),
-                ));
+            let default_max_tris = scene.active_preflight_max_triangles();
+            let max_tris = parse_opt_usize(args, "max_triangles", default_max_tris)?;
+            let abs_max = tessel_core::ABSOLUTE_POLYGUARD_MAX_TRIANGLES;
+            if !(1..=abs_max).contains(&max_tris) {
+                return Err(AiError::InvalidArguments(format!(
+                    "'max_triangles' must be in 1..={abs_max}"
+                )));
             }
             let top_n = parse_opt_usize(args, "top_n", 10)?;
             if !(1..=50).contains(&top_n) {

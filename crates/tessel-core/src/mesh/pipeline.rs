@@ -149,10 +149,11 @@ pub struct SceneBudgetReport {
     pub top_heavy_nodes: Vec<PreflightHeavyNode>,
 }
 
-/// Unified pre-export QA report (`v5.9`, enriched with [`SceneBudgetReport`] in `D3b`).
+/// Unified pre-export QA report (`v5.9`, enriched with [`SceneBudgetReport`] in `D3b` and tier identity in `TE2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreflightReport {
     pub status: PreflightSeverity,
+    pub type_file: crate::scene::GroupTypeFile,
     pub total_triangles: usize,
     pub max_triangles: usize,
     pub issues: Vec<PreflightIssue>,
@@ -496,10 +497,11 @@ pub fn preflight_check_scene_with_options(
                 .get(&nid)
                 .map(|n| n.name.clone())
                 .unwrap_or_else(|| format!("Node_{}", nid.0));
+            let node_tier = scene.resolve_node_type_file(nid);
             heavy_nodes.push(PreflightHeavyNode {
                 node_id: nid.0,
                 name,
-                kind: "lowpoly".into(),
+                kind: node_tier.as_str().to_string(),
                 triangles: tris,
                 instance_count: inst_count,
                 texture_memory_bytes: node_tex_bytes,
@@ -645,6 +647,7 @@ pub fn preflight_check_scene_with_options(
 
     PreflightReport {
         status,
+        type_file: scene.active_type_file(),
         total_triangles,
         max_triangles,
         issues,

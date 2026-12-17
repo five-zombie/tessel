@@ -1,6 +1,6 @@
 # Post-v5.9 Poly Tier Entity Separation, Issue #7, Security & Deduplication Plan
 
-**Status:** `IN_PROGRESS` (`TE1: DONE`; `TE2–TE5: PENDING`)
+**Status:** `IN_PROGRESS` (`TE1–TE2: DONE`; `TE3–TE5: PENDING`)
 
 ## Model Routing
 
@@ -36,7 +36,7 @@ Plan ini mengangkat seluruh temuan dari 3 artefak audit di `.knowledges/roasted/
 | Fase | Ruang Lingkup Utama | Crates | `contract_change` | `complexity` | `risk` | `required_model` | Effort | Status |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **TE1** | **Security, RUSTSEC & Guard Hardening**: `GH-04`..`GH-06`, `RA-01`, `RA-02`, `RA-09`, `RA-10` | 3 (`io`, `ai`, `app`) | `false` | `low` | `medium` | **`hydrogen`** | Low | `DONE` |
-| **TE2** | **Poly 4-Tier Entity, Report & Triangle-Cap Separation**: `PE-01`, `PE-02`, `PE-04`, `PE-05`, `RA-04` | 3 (`core`, `ai`, `app`) | `true` | `medium` | `medium` | **`neon`** | Medium | `PENDING` |
+| **TE2** | **Poly 4-Tier Entity, Report & Triangle-Cap Separation**: `PE-01`, `PE-02`, `PE-04`, `PE-05`, `RA-04` | 3 (`core`, `ai`, `app`) | `true` | `medium` | `medium` | **`neon`** | Medium | `DONE` |
 | **TE3** | **Tier-Aware Primitives, Sub-5mm Precision & `beveled_cube` Fix**: `GH-07`, `PE-03` | 2 (`core`, `ai`) | `true` | `medium` | `medium` | **`neon`** | Medium | `PENDING` |
 | **TE4** | **Cross-Crate Constant & Helper Deduplication**: `RA-03`, `RA-05`..`RA-08` | 5 (`core`, `render`, `io`, `ai`, `app`) | `false` | `medium` | `low` | **`hydrogen`** | Medium | `PENDING` |
 | **TE5** | **Docs Hygiene, Dead Code & Workspace Quality Gates**: `RA-11`, `RA-12` | 5 (`core`, `render`, `io`, `ai`, `app`) | `false` | `low` | `low` | **`hydrogen`** | Low | `PENDING` |
@@ -57,7 +57,7 @@ Plan ini mengangkat seluruh temuan dari 3 artefak audit di `.knowledges/roasted/
 4. **`crates/tessel-app/src/app.rs` & `settings.rs`**:
    - Log warning / tampilkan status saat `studio.settings.save(...)` gagal alih-alih `let _ = ...`; buat penulisan token MCP non-Unix atomik.
 
-### Fase TE2 — Poly 4-Tier Entity, Report & Triangle-Cap Separation (`neon`) — `PENDING`
+### Fase TE2 — Poly 4-Tier Entity, Report & Triangle-Cap Separation (`neon`) — `DONE`
 - **Targets:** `PE-01`, `PE-02`, `PE-04`, `PE-05`, `RA-04`.
 1. **`crates/tessel-core/src/scene/studio.rs`, `nano.rs`, `state.rs`**:
    - Pisahkan representasi identitas keempat tier (`low-poly`, `low-mid-poly`, `mid-poly`, `mid-high-poly`) sehingga tidak dicampuradukkan menjadi satu label `"Low-Poly"` / `"LowPolyMesh"` ambigu di report & state.

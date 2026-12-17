@@ -5017,13 +5017,8 @@ fn show_array_and_scatter_section(
 }
 
 fn show_scene_budget_section(ui: &mut egui::Ui, scene: &SceneState) {
-    let active_tier = scene
-        .selected_node
-        .and_then(|nid| scene.render_ref_for_node(nid))
-        .map(|entry| entry.type_file)
-        .unwrap_or_else(|| scene.single_asset_type_file());
-    let tier_cap = active_tier.max_triangles_per_mesh();
-    let max_triangles = if tier_cap > 0 { tier_cap } else { 50_000 };
+    let active_tier = scene.active_type_file();
+    let max_triangles = active_tier.preflight_default_max_triangles();
     let report = tessel_core::preflight_check_scene(scene, max_triangles);
     let b = &report.budget;
     ui.label(

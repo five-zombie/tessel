@@ -10271,3 +10271,127 @@ fn dp5_scene_anim_domain_separation_and_mixamo_retarget_roundtrip() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn te2_poly_four_tier_entity_reports_and_preflight_caps_are_separated() {
+    let dir = std::env::temp_dir().join("tessel_te2_poly_tier_separation");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let tiers = [
+        ("low-poly", "Low-Poly", "LowPolyMesh", 10_000u64),
+        ("low-mid-poly", "Low-Mid-Poly", "LowMidPolyMesh", 30_000u64),
+        ("mid-poly", "Mid-Poly", "MidPolyMesh", 100_000u64),
+        (
+            "mid-high-poly",
+            "Mid-High-Poly",
+            "MidHighPolyMesh",
+            250_000u64,
+        ),
+    ];
+
+    for (type_file, expected_mode, expected_kind, expected_cap) in tiers {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+
+        let created = execute_tool_call(
+            "project_new",
+            &json!({ "workspace_kind": "tessel", "type_file": type_file }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(created["active_mode"], json!(expected_mode));
+        assert_eq!(created["type_file"], json!(type_file));
+        assert_eq!(created["max_triangles_per_mesh"], json!(expected_cap));
+
+        let prim = execute_tool_call(
+            "mesh_create_primitive",
+            &json!({ "kind": "cube", "name": "TierCube", "size": 1.0 }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+        let cube_id = prim["node_id"].as_u64().unwrap();
+
+        let inspected =
+            execute_tool_call("scene_inspect", &json!({}), &mut scene, &mut history, &dir).unwrap();
+        let inspected_scene = &inspected["scene"];
+        assert_eq!(inspected_scene["active_mode"], json!(expected_mode));
+        assert_eq!(inspected_scene["type_file"], json!(type_file));
+        assert_eq!(
+            inspected_scene["max_triangles_per_mesh"],
+            json!(expected_cap)
+        );
+        let cube_node = inspected_scene["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == json!(cube_id))
+            .expect("cube node present in scene_inspect");
+        assert_eq!(cube_node["kind"], json!(expected_kind));
+        assert_eq!(cube_node["type_file"], json!(type_file));
+
+        let inspected_mesh = execute_tool_call(
+            "mesh_inspect",
+            &json!({ "node_id": cube_id }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(inspected_mesh["type_file"], json!(type_file));
+        assert_eq!(inspected_mesh["entity_kind"], json!(expected_kind));
+        assert_eq!(
+            inspected_mesh["max_triangles_per_mesh"],
+            json!(expected_cap)
+        );
+
+        // mesh_preflight without explicit max_triangles must default to active tier cap, NOT 10_000.
+        let preflight =
+            execute_tool_call("mesh_preflight", &json!({}), &mut scene, &mut history, &dir)
+                .unwrap();
+        assert_eq!(preflight["type_file"], json!(type_file));
+        assert_eq!(preflight["max_triangles"], json!(expected_cap));
+        assert_eq!(
+            preflight["budget"]["top_heavy_nodes"][0]["kind"],
+            json!(type_file)
+        );
+
+        // Upper bound above ABSOLUTE_POLYGUARD_MAX_TRIANGLES (250_000) must be rejected.
+        let over_cap = execute_tool_call(
+            "mesh_preflight",
+            &json!({ "max_triangles": 250_001 }),
+            &mut scene,
+            &mut history,
+            &dir,
+        );
+        assert!(over_cap.is_err());
+
+        // Save and re-open preserves explicit tier identity in project_open response.
+        let filename = format!("{type_file}.tessel");
+        execute_tool_call(
+            "project_save",
+            &json!({ "filename": filename }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+        let reopened = execute_tool_call(
+            "project_open",
+            &json!({ "filename": filename }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(reopened["active_mode"], json!(expected_mode));
+        assert_eq!(reopened["type_file"], json!(type_file));
+        assert_eq!(reopened["max_triangles_per_mesh"], json!(expected_cap));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
