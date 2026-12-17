@@ -1,6 +1,6 @@
 # Post-v5.9 Domain Purity, Tier Enforcement & GUI-MCP Parity Plan
 
-**Status:** `IN PROGRESS` (`DP1–DP2: DONE`, `DP3–DP6: PENDING`)
+**Status:** `IN PROGRESS` (`DP1–DP3: DONE`, `DP4–DP6: PENDING`)
 
 ## Model Routing
 
@@ -39,7 +39,7 @@ Plan ini disusun langsung dari 4 artefak audit di `.knowledges/roasted/`:
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **DP1** | **P1 Bug & Guard Parity**: `VX-01`, `VX-02`, `VX-03`, `PL-02`, `PL-03` | 3 (`ai`, `render`, `app`) | `true` | `medium` | `low` | **`neon`** | Medium | `DONE` |
 | **DP2** | **Poly 4-Tier GUI Enforcement & Purity**: `PL-01`, `PL-05`, `PL-07` | 1 (`app`) | `false` | `medium` | `low` | **`hydrogen`** | Medium | `DONE` |
-| **DP3** | **Voxel GUI Ergonomics & MCP Tools**: `VX-04`..`VX-08` | 3 (`core`, `app`, `ai`) | `true` | `medium` | `low` | **`neon`** | High | `PENDING` |
+| **DP3** | **Voxel GUI Ergonomics & MCP Tools**: `VX-04`..`VX-08` | 3 (`core`, `app`, `ai`) | `true` | `medium` | `low` | **`neon`** | High | `DONE` |
 | **DP4** | **Rig Voxel vs Poly Separation & SDF Re-homing**: `PL-06`, `RV-01`..`RV-04` | 4 (`core`, `render`, `io`, `app`) | `true` | `high` | `high` | **`neon`** | High | `PENDING` |
 | **DP5** | **Character Parity & Scene Timeline NLE**: `CH-01`, `CH-03`..`CH-07` | 3 (`core`, `app`, `ai`) | `true` | `high` | `high` | **`neon`** | High | `PENDING` |
 | **DP6** | **Grouped Schema Polish & Workspace Quality Gates**: `PL-04`, `PL-08` | 3 (`core`, `app`, `ai`) | `false` | `low` | `low` | **`neon`** | Low | `PENDING` |
@@ -69,7 +69,8 @@ Plan ini disusun langsung dari 4 artefak audit di `.knowledges/roasted/`:
 2. **`crates/tessel-app/src/input.rs`, `timeline.rs`, `inspector.rs`**:
    - Isolasi playback rig (`Space`, `Left/Right`, `Home`), *Character Timeline*, dan `show_node_transform_quick_key` dari `AppMode::LowPoly` agar tidak membocorkan kontrol animasi karakter ke editor mesh.
 
-### Fase DP3 — Voxel GUI Ergonomics, Inspector & MCP Tools (`neon`)
+### Fase DP3 — Voxel GUI Ergonomics, Inspector & MCP Tools (`neon`) — `DONE`
+- **Status:** `DONE` (verified: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`: `768/768` passed, `36/36` `gpu_smoke`, `knl-view sources sync`; 16 grouped domain tools / 267 legacy tools including 17 `voxel` actions).
 - **Targets:** `VX-04`, `VX-05`, `VX-06`, `VX-07`, `VX-08`.
 1. **`crates/tessel-app/src/ui/viewport.rs`, `toolbar.rs`, `inspector.rs`, `input.rs`, `shortcuts_dialog.rs`**:
    - Tambahkan continuous drag stroke untuk `Place`, `Erase`, dan `Paint`; jadikan `BoxFill` mendukung drag-to-box / ukuran X-Y-Z + `hollow` + `voxel_symmetry` + preview ghost volume.

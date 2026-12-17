@@ -225,9 +225,21 @@ pub fn show_toolbar(
                         }
                         ui.separator();
                         if scene.active_pixel_node().is_some() {
+                            let mut depth = super::get_pixel_to_voxel_depth(ui.ctx());
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut depth)
+                                        .range(1..=32)
+                                        .prefix("D "),
+                                )
+                                .on_hover_text("Voxel extrusion depth in voxels (1..=32)")
+                                .changed()
+                            {
+                                super::set_pixel_to_voxel_depth(ui.ctx(), depth);
+                            }
                             let convert = [IconItem {
                                 icon: icons::ToolIcon::ToVoxel,
-                                tip: "To Voxel",
+                                tip: "To Voxel (using configured depth)",
                                 active: false,
                                 action: ToolbarAction::ConvertToVoxel,
                             }];
@@ -289,6 +301,46 @@ pub fn show_toolbar(
                                 free_view,
                             );
                         }
+                        if scene.voxel_tool == tessel_core::VoxelTool::BoxFill {
+                            let mut box_cfg = super::get_voxel_box_tool_settings(ui.ctx());
+                            ui.label(
+                                RichText::new("BOX")
+                                    .size(9.5)
+                                    .color(tokens::ON_SURFACE_VARIANT),
+                            );
+                            let mut changed = false;
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut box_cfg.size[0])
+                                        .range(1..=32)
+                                        .prefix("X "),
+                                )
+                                .on_hover_text("Box stamp width X (1..=32); or drag in viewport")
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut box_cfg.size[1])
+                                        .range(1..=32)
+                                        .prefix("Y "),
+                                )
+                                .on_hover_text("Box stamp height Y (1..=32); or drag in viewport")
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut box_cfg.size[2])
+                                        .range(1..=32)
+                                        .prefix("Z "),
+                                )
+                                .on_hover_text("Box stamp depth Z (1..=32); or drag in viewport")
+                                .changed();
+                            changed |= ui
+                                .checkbox(&mut box_cfg.hollow, "Hollow")
+                                .on_hover_text("Fill only the 1-voxel outer shell")
+                                .changed();
+                            if changed {
+                                super::set_voxel_box_tool_settings(ui.ctx(), box_cfg);
+                            }
+                        }
                         if scene.voxel_tool == tessel_core::VoxelTool::EllipsoidFill {
                             ui.add(
                                 egui::DragValue::new(&mut scene.voxel_ellipsoid_radius)
@@ -301,19 +353,19 @@ pub fn show_toolbar(
                         let mirror = [
                             IconItem {
                                 icon: icons::ToolIcon::AxisX,
-                                tip: "Mirror X",
+                                tip: "Mirror X (X)",
                                 active: scene.voxel_symmetry.x,
                                 action: ToolbarAction::ToggleVoxelSymX,
                             },
                             IconItem {
                                 icon: icons::ToolIcon::AxisY,
-                                tip: "Mirror Y",
+                                tip: "Mirror Y (Y)",
                                 active: scene.voxel_symmetry.y,
                                 action: ToolbarAction::ToggleVoxelSymY,
                             },
                             IconItem {
                                 icon: icons::ToolIcon::AxisZ,
-                                tip: "Mirror Z",
+                                tip: "Mirror Z (Z)",
                                 active: scene.voxel_symmetry.z,
                                 action: ToolbarAction::ToggleVoxelSymZ,
                             },
@@ -329,67 +381,6 @@ pub fn show_toolbar(
                                 interaction_tool,
                                 free_view,
                             );
-                        }
-                        ui.separator();
-                        if scene.active_voxel_node().is_some() {
-                            let mut vox_cfg = super::get_voxel_convert_settings(ui.ctx());
-                            ui.label(
-                                RichText::new("REMESH")
-                                    .size(9.5)
-                                    .color(tokens::ON_SURFACE_VARIANT),
-                            );
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0;
-                                for (lbl, mode) in [
-                                    ("Grd", tessel_core::VoxelRemeshMode::Greedy),
-                                    ("DC", tessel_core::VoxelRemeshMode::DualContouring),
-                                    ("Lap", tessel_core::VoxelRemeshMode::Laplacian),
-                                ] {
-                                    if ui
-                                        .selectable_label(vox_cfg.remesh.mode == mode, lbl)
-                                        .on_hover_text(format!("Remesh mode: {}", mode.as_str()))
-                                        .clicked()
-                                    {
-                                        vox_cfg.remesh.mode = mode;
-                                    }
-                                }
-                            });
-                            if vox_cfg.remesh.mode != tessel_core::VoxelRemeshMode::Greedy {
-                                let mut iters = vox_cfg.remesh.effective_smooth_iterations();
-                                if ui
-                                    .add(
-                                        egui::DragValue::new(&mut iters)
-                                            .range(0..=tessel_core::MAX_VOXEL_REMESH_SMOOTH_ITERATIONS)
-                                            .prefix("Sm "),
-                                    )
-                                    .on_hover_text("Taubin/Laplacian smooth iterations")
-                                    .changed()
-                                {
-                                    vox_cfg.remesh.smooth_iterations = Some(iters);
-                                }
-                                ui.checkbox(&mut vox_cfg.remesh.preserve_volume, "Vol")
-                                    .on_hover_text("Preserve volume (Taubin smoothing)");
-                            }
-                            super::set_voxel_convert_settings(ui.ctx(), vox_cfg);
-
-                            let convert = [IconItem {
-                                icon: icons::ToolIcon::ToMesh,
-                                tip: "To Mesh (using selected Remesh mode)",
-                                active: false,
-                                action: ToolbarAction::ConvertToMesh,
-                            }];
-                            if let Some(action) =
-                                icons::icon_group(ui, "voxel_convert", "CONVERT", &convert)
-                            {
-                                fire_toolbar_action(
-                                    ui.ctx(),
-                                    action,
-                                    scene,
-                                    history,
-                                    interaction_tool,
-                                    free_view,
-                                );
-                            }
                         }
                     }
                     AppMode::LowPoly => {
@@ -1177,6 +1168,7 @@ fn fire_toolbar_action(
         }
         ToolbarAction::ConvertToVoxel => {
             if let Some(pixel_node_id) = scene.active_pixel_node() {
+                let depth = super::get_pixel_to_voxel_depth(ctx);
                 super::exec_history(
                     ctx,
                     history,
@@ -1184,35 +1176,10 @@ fn fire_toolbar_action(
                     Command::Transaction(vec![
                         Command::ConvertPixelToVoxel {
                             pixel_node_id,
-                            depth: 3,
+                            depth,
                             name: "Voxelized Sprite".into(),
                         },
                         Command::SetMode(AppMode::Voxel),
-                    ]),
-                );
-            }
-        }
-        ToolbarAction::ConvertToMesh => {
-            if let Some(voxel_node_id) = scene.active_voxel_node() {
-                let vox_cfg = super::get_voxel_convert_settings(ctx);
-                if let Some(vol) = scene.voxel_volumes.get(&voxel_node_id) {
-                    let report =
-                        tessel_core::evaluate_voxel_remesh_guard(vol, &vox_cfg.remesh, None);
-                    if super::report_polyguard_warnings(ctx, &report) {
-                        return rig_io;
-                    }
-                }
-                super::exec_history(
-                    ctx,
-                    history,
-                    scene,
-                    Command::Transaction(vec![
-                        Command::ConvertVoxelToLowPoly {
-                            voxel_node_id,
-                            name: "LowPoly Mesh".into(),
-                            remesh: vox_cfg.remesh,
-                        },
-                        Command::SetMode(AppMode::LowPoly),
                     ]),
                 );
             }

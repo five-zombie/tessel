@@ -579,6 +579,28 @@ pub fn show_inspector(
                                     },
                                 );
                             }
+                        } else if !is_studio_workspace && scene.active_mode == AppMode::Voxel {
+                            show_inspector_group(
+                                ui,
+                                "inspector_group_voxel_volume",
+                                "Voxel Volume",
+                                true,
+                                |ui| {
+                                    show_voxel_volume_section(ui, scene, history);
+                                },
+                            );
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                            show_inspector_group(
+                                ui,
+                                "inspector_group_voxel_convert",
+                                "Convert to Low-Poly",
+                                false,
+                                |ui| {
+                                    show_voxel_convert_to_lowpoly_section(ui, scene, history);
+                                },
+                            );
                         }
                     }
                     crate::settings::InspectorTab::World => {
@@ -3589,7 +3611,7 @@ fn show_transform_section(
                     },
                 );
             }
-            if !matches!(scene.active_mode, AppMode::Pixel | AppMode::LowPoly) {
+            if scene.active_mode == AppMode::Character {
                 ui.add_space(4.0);
                 super::inspector_s5::show_node_transform_quick_key(ui, scene, history, node_id);
             }
@@ -6332,6 +6354,483 @@ fn show_direct_ai_section(
             RichText::new("Enter a prompt to collaborate with Direct AI, or run `tessel mcp` for external agents.")
                 .size(11.0)
                 .color(tokens::ON_SURFACE_VARIANT),
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct VoxelVolumeOpsUiState {
+    hollow_thickness: u32,
+    mirror_copy: bool,
+    replace_from: u8,
+}
+
+impl Default for VoxelVolumeOpsUiState {
+    fn default() -> Self {
+        Self {
+            hollow_thickness: 1,
+            mirror_copy: false,
+            replace_from: 1,
+        }
+    }
+}
+
+fn show_voxel_volume_section(
+    ui: &mut egui::Ui,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+) {
+    let Some(node_id) = scene.active_voxel_node() else {
+        ui.label(
+            RichText::new("Select or create a Voxel Volume to inspect stats and volume tools.")
+                .size(11.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        return;
+    };
+    let Some(vol) = scene.voxel_volumes.get(&node_id) else {
+        return;
+    };
+
+    let voxel_count = vol.voxel_count();
+    let chunk_count = vol.chunks().len();
+    let bounds = vol.bounds();
+    let span = tessel_core::voxel::ops::volume_span(vol);
+    let used_colors = tessel_core::voxel::ops::volume_used_palette_count(vol);
+
+    egui::Grid::new("voxel_volume_stats_grid")
+        .num_columns(2)
+        .spacing([8.0, 2.0])
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new("Voxels")
+                    .size(11.0)
+                    .color(tokens::ON_SURFACE_VARIANT),
+            );
+            ui.label(
+                RichText::new(format!("{voxel_count}"))
+                    .monospace()
+                    .size(11.0),
+            );
+            ui.end_row();
+
+            ui.label(
+                RichText::new("Chunks")
+                    .size(11.0)
+                    .color(tokens::ON_SURFACE_VARIANT),
+            );
+            ui.label(
+                RichText::new(format!("{chunk_count}"))
+                    .monospace()
+                    .size(11.0),
+            );
+            ui.end_row();
+
+            ui.label(
+                RichText::new("Colors")
+                    .size(11.0)
+                    .color(tokens::ON_SURFACE_VARIANT),
+            );
+            ui.label(
+                RichText::new(format!("{used_colors}"))
+                    .monospace()
+                    .size(11.0),
+            );
+            ui.end_row();
+
+            ui.label(
+                RichText::new("Bounds")
+                    .size(11.0)
+                    .color(tokens::ON_SURFACE_VARIANT),
+            );
+            if let Some((mn, mx)) = bounds {
+                ui.label(
+                    RichText::new(format!(
+                        "[{},{},{}]..[{},{},{}]",
+                        mn.x, mn.y, mn.z, mx.x, mx.y, mx.z
+                    ))
+                    .monospace()
+                    .size(10.5),
+                );
+            } else {
+                ui.label(
+                    RichText::new("Empty")
+                        .size(11.0)
+                        .color(tokens::ON_SURFACE_VARIANT),
+                );
+            }
+            ui.end_row();
+
+            ui.label(
+                RichText::new("Span")
+                    .size(11.0)
+                    .color(tokens::ON_SURFACE_VARIANT),
+            );
+            if let Some([dx, dy, dz]) = span {
+                ui.label(
+                    RichText::new(format!("{dx} × {dy} × {dz}"))
+                        .monospace()
+                        .size(11.0),
+                );
+            } else {
+                ui.label(RichText::new("0 × 0 × 0").monospace().size(11.0));
+            }
+            ui.end_row();
+        });
+
+    if let Some(s) = span {
+        let max_dim = s[0].max(s[1]).max(s[2]);
+        if max_dim > tessel_core::GREEDY_MESH_MAX_SPAN {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "⚠ Span ({max_dim}) exceeds Greedy Mesher limit ({}) — viewport mesh will render empty!",
+                    tessel_core::GREEDY_MESH_MAX_SPAN
+                ))
+                .size(10.5)
+                .color(tokens::ERROR),
+            );
+        } else if max_dim > tessel_core::VOX_MAX_DIM {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "⚠ Span ({max_dim}) exceeds MagicaVoxel .vox limit ({}) — .vox export unavailable.",
+                    tessel_core::VOX_MAX_DIM
+                ))
+                .size(10.5)
+                .color(egui::Color32::from_rgb(0xE5, 0x9C, 0x3C)),
+            );
+        }
+    }
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new("Volume Operations")
+            .strong()
+            .size(11.5)
+            .color(tokens::ON_SURFACE),
+    );
+    ui.add_space(3.0);
+
+    let state_id = egui::Id::new("tessel_dp3_voxel_ops_ui");
+    let mut ops_ui = ui
+        .ctx()
+        .data(|d| d.get_temp::<VoxelVolumeOpsUiState>(state_id))
+        .unwrap_or_default();
+
+    // 1. Hollow Shell
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::DragValue::new(&mut ops_ui.hollow_thickness)
+                .range(1..=8)
+                .prefix("Wall "),
+        )
+        .on_hover_text("Outer shell wall thickness in voxels (1..=8)");
+        if ui
+            .add_enabled(voxel_count > 0, egui::Button::new("Hollow Shell"))
+            .on_hover_text("Erase interior voxels while keeping the outer shell")
+            .clicked()
+        {
+            if let Some(v) = scene.voxel_volumes.get(&node_id) {
+                let edits = tessel_core::voxel::ops::hollow_volume_edits(
+                    v,
+                    ops_ui.hollow_thickness,
+                    tessel_core::MAX_VOXEL_OP_EDITS,
+                );
+                if !edits.is_empty() {
+                    super::exec_history(
+                        ui.ctx(),
+                        history,
+                        scene,
+                        Command::SetVoxels { node_id, edits },
+                    );
+                }
+            }
+        }
+    });
+
+    // 2. Mirror Volume
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Mirror")
+                .size(11.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        ui.checkbox(&mut ops_ui.mirror_copy, "Copy")
+            .on_hover_text("Keep originals and mirror across origin (unchecked = flip in place)");
+        for (lbl, axis) in [
+            ("X", tessel_core::VoxelAxis::X),
+            ("Y", tessel_core::VoxelAxis::Y),
+            ("Z", tessel_core::VoxelAxis::Z),
+        ] {
+            if ui
+                .add_enabled(voxel_count > 0, egui::Button::new(lbl))
+                .clicked()
+            {
+                if let Some(v) = scene.voxel_volumes.get(&node_id) {
+                    let edits = tessel_core::voxel::ops::mirror_volume_edits(
+                        v,
+                        axis,
+                        ops_ui.mirror_copy,
+                        None,
+                        tessel_core::MAX_VOXEL_OP_EDITS,
+                    );
+                    if !edits.is_empty() {
+                        super::exec_history(
+                            ui.ctx(),
+                            history,
+                            scene,
+                            Command::SetVoxels { node_id, edits },
+                        );
+                    }
+                }
+            }
+        }
+    });
+
+    // 3. Rotate 90°
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Rotate 90°")
+                .size(11.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        for (lbl, axis) in [
+            ("X", tessel_core::VoxelAxis::X),
+            ("Y", tessel_core::VoxelAxis::Y),
+            ("Z", tessel_core::VoxelAxis::Z),
+        ] {
+            if ui
+                .add_enabled(voxel_count > 0, egui::Button::new(lbl))
+                .on_hover_text(format!("Rotate volume +90° around {lbl} axis"))
+                .clicked()
+            {
+                if let Some(v) = scene.voxel_volumes.get(&node_id) {
+                    let edits = tessel_core::voxel::ops::rotate_volume_90_edits(
+                        v,
+                        axis,
+                        1,
+                        tessel_core::MAX_VOXEL_OP_EDITS,
+                    );
+                    if !edits.is_empty() {
+                        super::exec_history(
+                            ui.ctx(),
+                            history,
+                            scene,
+                            Command::SetVoxels { node_id, edits },
+                        );
+                    }
+                }
+            }
+        }
+    });
+
+    // 4. Replace Color
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new("Replace")
+                .size(11.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        ui.add(
+            egui::DragValue::new(&mut ops_ui.replace_from)
+                .range(1..=255)
+                .prefix("#"),
+        )
+        .on_hover_text("Source palette slot index (1..=255)");
+        if ui
+            .add_enabled(voxel_count > 0, egui::Button::new("-> Active"))
+            .on_hover_text("Replace all voxels of source slot with the active palette color")
+            .clicked()
+        {
+            if let Ok(from_idx) = tessel_core::PaletteIndex::new(ops_ui.replace_from) {
+                if let Some(v) = scene.voxel_volumes.get(&node_id) {
+                    let edits = tessel_core::voxel::ops::replace_color_edits(
+                        v,
+                        from_idx,
+                        Some(scene.active_color),
+                        tessel_core::MAX_VOXEL_OP_EDITS,
+                    );
+                    if !edits.is_empty() {
+                        super::exec_history(
+                            ui.ctx(),
+                            history,
+                            scene,
+                            Command::SetVoxels { node_id, edits },
+                        );
+                    }
+                }
+            }
+        }
+        if ui
+            .add_enabled(voxel_count > 0, egui::Button::new("Erase"))
+            .on_hover_text("Erase all voxels using the source palette slot")
+            .clicked()
+        {
+            if let Ok(from_idx) = tessel_core::PaletteIndex::new(ops_ui.replace_from) {
+                if let Some(v) = scene.voxel_volumes.get(&node_id) {
+                    let edits = tessel_core::voxel::ops::replace_color_edits(
+                        v,
+                        from_idx,
+                        None,
+                        tessel_core::MAX_VOXEL_OP_EDITS,
+                    );
+                    if !edits.is_empty() {
+                        super::exec_history(
+                            ui.ctx(),
+                            history,
+                            scene,
+                            Command::SetVoxels { node_id, edits },
+                        );
+                    }
+                }
+            }
+        }
+    });
+
+    ui.ctx().data_mut(|d| d.insert_temp(state_id, ops_ui));
+}
+
+fn show_voxel_convert_to_lowpoly_section(
+    ui: &mut egui::Ui,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+) {
+    let Some(voxel_node_id) = scene.active_voxel_node() else {
+        ui.label(
+            RichText::new("Select a Voxel Volume to convert to a Low-Poly mesh.")
+                .size(11.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        return;
+    };
+
+    let mut vox_cfg = super::get_voxel_convert_settings(ui.ctx());
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new("Mode")
+                .size(11.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        for (lbl, mode) in [
+            ("Greedy", tessel_core::VoxelRemeshMode::Greedy),
+            (
+                "Dual Contouring",
+                tessel_core::VoxelRemeshMode::DualContouring,
+            ),
+            ("Laplacian", tessel_core::VoxelRemeshMode::Laplacian),
+        ] {
+            if ui
+                .selectable_label(vox_cfg.remesh.mode == mode, lbl)
+                .clicked()
+            {
+                vox_cfg.remesh.mode = mode;
+            }
+        }
+    });
+
+    if vox_cfg.remesh.mode != tessel_core::VoxelRemeshMode::Greedy {
+        let mut iters = vox_cfg.remesh.effective_smooth_iterations();
+        if ui
+            .add(
+                egui::Slider::new(
+                    &mut iters,
+                    0..=tessel_core::MAX_VOXEL_REMESH_SMOOTH_ITERATIONS,
+                )
+                .text("Smooth Iters"),
+            )
+            .changed()
+        {
+            vox_cfg.remesh.smooth_iterations = Some(iters);
+        }
+        ui.add(
+            egui::Slider::new(&mut vox_cfg.remesh.smooth_strength, 0.0..=1.0)
+                .fixed_decimals(2)
+                .text("Strength"),
+        );
+        ui.checkbox(
+            &mut vox_cfg.remesh.preserve_volume,
+            "Preserve Volume (Taubin)",
+        );
+        if vox_cfg.remesh.mode == tessel_core::VoxelRemeshMode::DualContouring {
+            ui.checkbox(&mut vox_cfg.remesh.sharp_features, "Sharp Features (QEF)")
+                .on_hover_text("Preserve crisp creases and edges during Dual Contouring");
+            if vox_cfg.remesh.sharp_features {
+                ui.add(
+                    egui::Slider::new(&mut vox_cfg.remesh.qef_threshold, 1e-4..=1.0)
+                        .logarithmic(true)
+                        .fixed_decimals(4)
+                        .text("QEF Threshold"),
+                );
+            }
+        }
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new("Shading")
+                .size(11.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+        for (lbl, val) in [
+            ("Auto", None),
+            ("Smooth", Some(true)),
+            ("Flat", Some(false)),
+        ] {
+            if ui
+                .selectable_label(vox_cfg.remesh.smooth_shading == val, lbl)
+                .clicked()
+            {
+                vox_cfg.remesh.smooth_shading = val;
+            }
+        }
+    });
+
+    let mut auto_smooth_enabled = vox_cfg.remesh.auto_smooth_angle_deg.is_some();
+    if ui
+        .checkbox(&mut auto_smooth_enabled, "Auto-Smooth Angle")
+        .changed()
+    {
+        vox_cfg.remesh.auto_smooth_angle_deg = if auto_smooth_enabled {
+            Some(45.0)
+        } else {
+            None
+        };
+    }
+    if let Some(ref mut deg) = vox_cfg.remesh.auto_smooth_angle_deg {
+        ui.add(egui::Slider::new(deg, 0.0..=180.0).suffix("°"));
+    }
+
+    super::set_voxel_convert_settings(ui.ctx(), vox_cfg);
+
+    ui.add_space(6.0);
+    if ui
+        .button(format!(
+            "{} Convert to Low-Poly Mesh",
+            ToolIcon::ToMesh.glyph()
+        ))
+        .clicked()
+    {
+        if let Some(vol) = scene.voxel_volumes.get(&voxel_node_id) {
+            let report = tessel_core::evaluate_voxel_remesh_guard(vol, &vox_cfg.remesh, None);
+            if super::report_polyguard_warnings(ui.ctx(), &report) {
+                return;
+            }
+        }
+        super::exec_history(
+            ui.ctx(),
+            history,
+            scene,
+            Command::Transaction(vec![
+                Command::ConvertVoxelToLowPoly {
+                    voxel_node_id,
+                    name: "LowPoly Mesh".into(),
+                    remesh: vox_cfg.remesh,
+                },
+                Command::SetMode(AppMode::LowPoly),
+            ]),
         );
     }
 }

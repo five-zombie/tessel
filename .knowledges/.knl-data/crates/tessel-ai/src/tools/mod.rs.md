@@ -12,7 +12,7 @@
 - `legacy_tool_definitions` (function, line 204) calls 8 linked, 7 skipped (local-receiver 7)
 - `tool_definitions` (function, line 220) calls 3 linked, 0 skipped
 - `tool_definitions_for_modes` (function, line 228) calls 2 linked, 11 skipped (local-receiver 11)
-- `tool_definitions_has_16_grouped_and_257_legacy_unique_tools` (function, line 255) calls 1 linked, 13 skipped (local-receiver 13)
+- `tool_definitions_has_16_grouped_and_267_legacy_unique_tools` (function, line 255) calls 1 linked, 13 skipped (local-receiver 13)
 - `mcp_schema_to_handler_parity_for_all_tools` (function, line 277) calls 7 linked, 16 skipped (local-receiver 16)
 - `phase_l_and_m_mcp_tools_roundtrip_and_undo` (function, line 346) calls 8 linked, 14 skipped (local-receiver 14)
 - `g1_character_set_node_skinned_roundtrip_and_inspect_weights` (function, line 446) calls 7 linked, 12 skipped (local-receiver 12)
@@ -32,4 +32,4 @@
 - `phase_m2_and_m3_mcp_tools_roundtrip_and_undo` (function, line 3364) calls 13 linked, 25 skipped (local-receiver 25)
 - `phases_m4_m5_m6_mcp_tools_roundtrip_undo_and_view_renderer_guards` (function, line 3587) calls 22 linked, 33 skipped (local-receiver 33)
 - `mg5_grouped_tools_list_payload_shrinks_by_over_75_percent` (function, line 3881) calls 1 linked, 13 skipped (local-receiver 12, external-callee 1)
-- `mg5_all_257_legacy_tools_have_unique_1_to_1_grouped_mapping` (function, line 3912) calls 4 linked, 15 skipped (local-receiver 13, external-callee 2)
+- `mg5_all_267_legacy_tools_have_unique_1_to_1_grouped_mapping` (function, line 3912) calls 4 linked, 15 skipped (local-receiver 13, external-callee 2)

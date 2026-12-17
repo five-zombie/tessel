@@ -20,6 +20,18 @@ pub fn grouped_tool_mode(name: &str) -> Option<ToolMode> {
     }
 }
 
+fn merge_json_objects<const N: usize>(objects: [Value; N]) -> Value {
+    let mut merged = serde_json::Map::new();
+    for obj in objects {
+        if let Value::Object(map) = obj {
+            for (k, v) in map {
+                merged.insert(k, v);
+            }
+        }
+    }
+    Value::Object(merged)
+}
+
 fn grouped_tool(
     name: &str,
     description: &str,
@@ -299,34 +311,54 @@ pub fn grouped_tool_definitions() -> Vec<Value> {
         ),
         grouped_tool(
             "voxel",
-            "3D Voxel Volume creation, sculpting, CSG boxes/ellipsoids, inspection, `.vox` import, and conversion to Low-Poly mesh: `create_volume`, `set_voxels`, `inspect`, `import`, `fill_box`, `fill_ellipsoid`, `convert_to_lowpoly`.",
+            "3D Voxel Volume creation, sculpting, primitives, reading, slicing, volume ops, `.vox` import/export, and Low-Poly conversion: `create_volume`, `set_voxels`, `inspect`, `read_voxels`, `sample_slice`, `import`, `export`, `fill_box`, `fill_ellipsoid`, `fill_cylinder`, `draw_line`, `flood_fill`, `replace_color`, `hollow`, `mirror_volume`, `rotate_90`, `convert_to_lowpoly`.",
             "Voxel volume operation to execute.",
             true,
-            json!({
-                "node_id": { "type": "integer", "description": "Target VoxelVolume node ID" },
-                "name": { "type": "string", "description": "Volume name" },
-                "voxels": { "type": "array", "items": { "type": "object" }, "description": "Voxel list [{x, y, z, palette_index}]" },
-                "min": { "type": "array", "items": { "type": "integer" }, "description": "Box min corner [x,y,z]" },
-                "max": { "type": "array", "items": { "type": "integer" }, "description": "Box max corner [x,y,z]" },
-                "hollow": { "type": "boolean", "description": "If true, fill only the 1-voxel outer shell (fill_box)" },
-                "center": { "type": "array", "items": { "type": "integer" }, "description": "Ellipsoid center [x,y,z]" },
-                "radii": { "type": "array", "items": { "type": "number" }, "description": "Ellipsoid radii [rx,ry,rz]" },
-                "palette_index": { "type": ["integer", "null"], "description": "Palette slot 1..=255 or null to carve" },
-                "mirror_x": { "type": "boolean", "description": "Mirror across X=0" },
-                "mirror_y": { "type": "boolean", "description": "Mirror across Y=0" },
-                "mirror_z": { "type": "boolean", "description": "Mirror across Z=0" },
-                "filename": { "type": "string", "description": "Relative .vox filename (import)" },
-                "method": { "type": "string", "enum": ["greedy", "dual_contouring", "laplacian"], "description": "Meshing method for convert_to_lowpoly (alias: mode)" },
-                "mode": { "type": "string", "enum": ["greedy", "dual_contouring", "laplacian"], "description": "Meshing mode for convert_to_lowpoly (alias: method)" },
-                "smooth_iterations": { "type": "integer", "minimum": 0, "maximum": 32, "description": "Taubin/Laplacian smoothing passes (convert_to_lowpoly)" },
-                "smooth_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Smoothing step strength lambda 0.0..=1.0 (convert_to_lowpoly)" },
-                "preserve_volume": { "type": "boolean", "description": "Use volume-preserving Taubin smoothing instead of shrinking Laplacian (convert_to_lowpoly)" },
-                "smooth_shading": { "type": "boolean", "description": "Enable smooth vertex normals on output mesh (convert_to_lowpoly)" },
-                "auto_smooth_angle_deg": { "type": "number", "minimum": 0.0, "maximum": 180.0, "description": "Optional auto-smooth dihedral angle threshold in degrees (convert_to_lowpoly)" },
-                "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000, "description": "Optional Polycount Guard triangle safety ceiling (convert_to_lowpoly)" },
-                "sharp_features": { "type": "boolean", "description": "Preserve sharp creases via QEF Dual Contouring (convert_to_lowpoly)" },
-                "qef_threshold": { "type": "number", "minimum": 0.0001, "maximum": 1.0, "description": "QEF singular-value threshold for sharp_features (convert_to_lowpoly)" }
-            }),
+            merge_json_objects([
+                json!({
+                    "node_id": { "type": "integer", "description": "Target VoxelVolume node ID" },
+                    "name": { "type": "string", "description": "Volume name" },
+                    "voxels": { "type": "array", "items": { "type": "object" }, "description": "Voxel list [{x, y, z, palette_index}]" },
+                    "min": { "type": "array", "items": { "type": "integer" }, "description": "Box or query min corner [x,y,z]" },
+                    "max": { "type": "array", "items": { "type": "integer" }, "description": "Box or query max corner [x,y,z]" },
+                    "hollow": { "type": "boolean", "description": "If true, fill only the 1-voxel outer shell (fill_box, fill_cylinder)" },
+                    "center": { "type": "array", "items": { "type": "integer" }, "description": "Ellipsoid or cylinder base center [x,y,z]" },
+                    "radii": { "type": "array", "items": { "type": "number" }, "description": "Ellipsoid radii [rx,ry,rz]" },
+                    "radius": { "type": "number", "description": "Cylinder radius (>0) or 3D line brush radius (0..=8)" },
+                    "height": { "type": "integer", "minimum": 1, "maximum": 256, "description": "Cylinder height in voxels (fill_cylinder)" },
+                    "axis": { "type": "string", "enum": ["x", "y", "z"], "description": "Axis for sample_slice, fill_cylinder, mirror_volume, or rotate_90" },
+                    "slice": { "type": "integer", "description": "Slice coordinate along axis (sample_slice)" },
+                    "u_range": { "type": "array", "items": { "type": "integer" }, "description": "Optional [u_min, u_max] filter (sample_slice)" },
+                    "v_range": { "type": "array", "items": { "type": "integer" }, "description": "Optional [v_min, v_max] filter (sample_slice)" },
+                    "start": { "type": "array", "items": { "type": "integer" }, "description": "3D line start [x,y,z] (draw_line)" },
+                    "end": { "type": "array", "items": { "type": "integer" }, "description": "3D line end [x,y,z] (draw_line)" },
+                    "seed": { "type": "array", "items": { "type": "integer" }, "description": "3D flood fill seed [x,y,z] (flood_fill)" },
+                    "palette_index": { "type": ["integer", "null"], "description": "Palette slot 1..=255 or null to carve/erase" },
+                    "from_palette_index": { "type": "integer", "minimum": 1, "maximum": 255, "description": "Source palette slot to replace (replace_color)" }
+                }),
+                json!({
+                    "to_palette_index": { "type": ["integer", "null"], "minimum": 1, "maximum": 255, "description": "Target palette slot or null to erase (replace_color)" },
+                    "thickness": { "type": "integer", "minimum": 1, "maximum": 8, "description": "Preserved outer shell wall thickness in voxels (hollow)" },
+                    "copy": { "type": "boolean", "description": "Keep originals when mirroring (mirror_volume)" },
+                    "pivot": { "type": "integer", "description": "Optional mirror reflection plane coordinate (mirror_volume)" },
+                    "steps": { "type": "integer", "description": "Number of 90-degree turns (rotate_90, default 1)" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50000, "description": "Maximum returned/modified voxels (read_voxels, sample_slice, flood_fill)" },
+                    "mirror_x": { "type": "boolean", "description": "Mirror across X=0" },
+                    "mirror_y": { "type": "boolean", "description": "Mirror across Y=0" },
+                    "mirror_z": { "type": "boolean", "description": "Mirror across Z=0" },
+                    "filename": { "type": "string", "description": "Relative .vox filename (import, export)" },
+                    "method": { "type": "string", "enum": ["greedy", "dual_contouring", "laplacian"], "description": "Meshing method for convert_to_lowpoly (alias: mode)" },
+                    "mode": { "type": "string", "enum": ["greedy", "dual_contouring", "laplacian"], "description": "Meshing mode for convert_to_lowpoly (alias: method)" },
+                    "smooth_iterations": { "type": "integer", "minimum": 0, "maximum": 32, "description": "Taubin/Laplacian smoothing passes (convert_to_lowpoly)" },
+                    "smooth_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Smoothing step strength lambda 0.0..=1.0 (convert_to_lowpoly)" },
+                    "preserve_volume": { "type": "boolean", "description": "Use volume-preserving Taubin smoothing instead of shrinking Laplacian (convert_to_lowpoly)" },
+                    "smooth_shading": { "type": "boolean", "description": "Enable smooth vertex normals on output mesh (convert_to_lowpoly)" },
+                    "auto_smooth_angle_deg": { "type": "number", "minimum": 0.0, "maximum": 180.0, "description": "Optional auto-smooth dihedral angle threshold in degrees (convert_to_lowpoly)" },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000, "description": "Optional Polycount Guard triangle safety ceiling (convert_to_lowpoly)" },
+                    "sharp_features": { "type": "boolean", "description": "Preserve sharp creases via QEF Dual Contouring (convert_to_lowpoly)" },
+                    "qef_threshold": { "type": "number", "minimum": 0.0001, "maximum": 1.0, "description": "QEF singular-value threshold for sharp_features (convert_to_lowpoly)" }
+                }),
+            ]),
         ),
         grouped_tool(
             "mesh_create",

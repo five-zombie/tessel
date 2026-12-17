@@ -199,10 +199,10 @@ fn enrich_workspace_id_schemas(tools: &mut [Value]) {
     }
 }
 
-/// Returns all 257 flat legacy tool schemas (retained internally for backward-compatibility
+/// Returns all 267 flat legacy tool schemas (retained internally for backward-compatibility
 /// validation and parity testing).
 pub fn legacy_tool_definitions() -> Vec<Value> {
-    let mut tools = Vec::with_capacity(257);
+    let mut tools = Vec::with_capacity(267);
     tools.extend(scene::scene_tools());
     tools.extend(voxel::voxel_tools());
     tools.extend(pixel::pixel_tools());
@@ -215,7 +215,7 @@ pub fn legacy_tool_definitions() -> Vec<Value> {
 }
 
 /// Single source of truth for public tool schemas shared by both Direct AI and MCP `tools/list`.
-/// Exposes the 16 action-dispatched domain tools while all 257 legacy tool names remain
+/// Exposes the 16 action-dispatched domain tools while all 267 legacy tool names remain
 /// transparently callable via `tools/call`, `tessel_change`, and `scene_batch`.
 pub fn tool_definitions() -> Vec<Value> {
     let mut tools = grouped::grouped_tool_definitions();
@@ -252,7 +252,7 @@ mod tests {
     use crate::translator::execute_tool_call;
 
     #[test]
-    fn tool_definitions_has_16_grouped_and_257_legacy_unique_tools() {
+    fn tool_definitions_has_16_grouped_and_267_legacy_unique_tools() {
         let defs = tool_definitions();
         assert_eq!(defs.len(), 16);
         let names: HashSet<&str> = defs
@@ -264,7 +264,7 @@ mod tests {
         assert!(!names.contains("workspace_list"));
 
         let legacy_defs = super::legacy_tool_definitions();
-        assert_eq!(legacy_defs.len(), 257);
+        assert_eq!(legacy_defs.len(), 267);
         let legacy_names: HashSet<&str> = legacy_defs
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
@@ -3883,7 +3883,7 @@ mod tests {
         let legacy = super::legacy_tool_definitions();
 
         assert_eq!(grouped.len(), 16);
-        assert_eq!(legacy.len(), 257);
+        assert_eq!(legacy.len(), 267);
 
         let grouped_bytes = serde_json::to_vec(&grouped)
             .expect("serialize grouped tools")
@@ -3909,7 +3909,7 @@ mod tests {
     }
 
     #[test]
-    fn mg5_all_257_legacy_tools_have_unique_1_to_1_grouped_mapping() {
+    fn mg5_all_267_legacy_tools_have_unique_1_to_1_grouped_mapping() {
         use crate::translator::dispatch::{
             is_grouped_tool_name, legacy_to_grouped, resolve_grouped_tool_call,
             GROUPED_TOOL_DISPATCH, GROUPED_TOOL_NAMES,
@@ -3920,8 +3920,8 @@ mod tests {
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
             .collect();
-        assert_eq!(legacy_names.len(), 257);
-        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 257);
+        assert_eq!(legacy_names.len(), 267);
+        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 267);
 
         let mut seen_group_actions = HashSet::new();
         let mut seen_legacy = HashSet::new();

@@ -79,3 +79,4 @@
 - `dp1_vx01_voxel_convert_accepts_method_alias_and_grouped_schema_complete` (function, line 9498) calls 4 linked, 16 skipped (local-receiver 15, external-callee 1)
 - `dp1_vx02_voxel_import_applies_palette_and_preserves_full_volume` (function, line 9567) calls 11 linked, 21 skipped (local-receiver 18, external-callee 3)
 - `dp1_pl02_poly_tier_guards_enforce_max_triangles_across_mesh_tools` (function, line 9604) calls 10 linked, 17 skipped (local-receiver 17)
+- `dp3_voxel_grouped_actions_and_direct_vox_export_roundtrip` (function, line 9701) calls 15 linked, 20 skipped (local-receiver 20)

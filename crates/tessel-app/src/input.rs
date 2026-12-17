@@ -326,25 +326,7 @@ pub fn handle_global_shortcuts(
                 scene.toggle_pixel_symmetry_y();
             }
         }
-        AppMode::Voxel => {
-            let has_clips = scene
-                .character_rig
-                .as_ref()
-                .is_some_and(|r| !r.animations.is_empty());
-            if has_clips {
-                if play_toggle {
-                    toggle_character_playback(scene, history);
-                }
-                if step_prev {
-                    step_character_frame(scene, history, -1);
-                } else if step_next {
-                    step_character_frame(scene, history, 1);
-                } else if rewind_home {
-                    rewind_character(scene, history);
-                }
-            }
-        }
-        AppMode::LowPoly => {}
+        AppMode::Voxel | AppMode::LowPoly => {}
     }
 
     last_err
@@ -818,5 +800,58 @@ mod tests {
         assert!(vis.right_sidebar);
         assert!(vis.viewport_hud);
         assert_eq!(out.grid_toggled, Some(true));
+    }
+
+    #[test]
+    fn dp3_voxel_mode_blocks_character_rig_playback_shortcuts() {
+        let ctx = egui::Context::default();
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        history
+            .execute(&mut scene, Command::ApplyHumanoidRig)
+            .expect("apply humanoid rig");
+        history
+            .execute(
+                &mut scene,
+                Command::AddAnimationClip {
+                    name: "Idle".into(),
+                    duration_secs: 1.0,
+                },
+            )
+            .expect("add clip");
+        scene.active_mode = AppMode::Voxel;
+        let mut cam3d = OrbitCamera::new();
+        let mut cam_target = None;
+        let mut cam2d = PixelCamera2D::default();
+        let mut req_mode = None;
+
+        let space_input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(space_input, |c| {
+            handle_global_shortcuts(
+                c,
+                GlobalShortcutContext {
+                    scene: &mut scene,
+                    history: &mut history,
+                    camera_3d: &mut cam3d,
+                    camera_3d_target: &mut cam_target,
+                    camera_2d: &mut cam2d,
+                    viewport_logical_size: [800.0, 600.0],
+                    requested_mode: &mut req_mode,
+                },
+            );
+        });
+        assert!(
+            !scene.character_rig.as_ref().is_some_and(|r| r.playing),
+            "Space in AppMode::Voxel must not toggle character rig playback"
+        );
     }
 }

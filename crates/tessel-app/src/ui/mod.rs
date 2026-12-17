@@ -79,6 +79,8 @@ const UI_LAST_ERROR_ID: &str = "tessel_ui_last_error";
 const UI_WARNING_TOAST_ID: &str = "tessel_ui_warning_toast";
 const UI_PAINT_BRUSH_SETTINGS_ID: &str = "tessel_lowpoly_paint_brush_settings";
 const UI_VOXEL_CONVERT_SETTINGS_ID: &str = "tessel_voxel_convert_settings";
+const UI_VOXEL_BOX_TOOL_SETTINGS_ID: &str = "tessel_voxel_box_tool_settings";
+const UI_PIXEL_TO_VOXEL_DEPTH_ID: &str = "tessel_pixel_to_voxel_depth";
 const UI_BILLBOARD_DIALOG_ID: &str = "tessel_ux4_billboard_dialog";
 const UI_AUTO_UNWRAP_DIALOG_ID: &str = "tessel_ux4_auto_unwrap_dialog";
 const UI_RIG_STATUS_ID: &str = "tessel_ui_rig_status";
@@ -571,6 +573,55 @@ pub fn get_voxel_convert_settings(ctx: &egui::Context) -> VoxelConvertSettings {
 
 pub fn set_voxel_convert_settings(ctx: &egui::Context, settings: VoxelConvertSettings) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::new(UI_VOXEL_CONVERT_SETTINGS_ID), settings));
+}
+
+/// Shared `BoxFill` tool stamp dimensions and hollow toggle (`DP3` / `VX-04`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VoxelBoxToolSettings {
+    pub size: [u8; 3],
+    pub hollow: bool,
+}
+
+impl Default for VoxelBoxToolSettings {
+    fn default() -> Self {
+        Self {
+            size: [3, 3, 3],
+            hollow: false,
+        }
+    }
+}
+
+pub fn get_voxel_box_tool_settings(ctx: &egui::Context) -> VoxelBoxToolSettings {
+    ctx.data(|d| d.get_temp::<VoxelBoxToolSettings>(egui::Id::new(UI_VOXEL_BOX_TOOL_SETTINGS_ID)))
+        .unwrap_or_default()
+}
+
+pub fn set_voxel_box_tool_settings(ctx: &egui::Context, settings: VoxelBoxToolSettings) {
+    let clamped = VoxelBoxToolSettings {
+        size: [
+            settings.size[0].clamp(1, 32),
+            settings.size[1].clamp(1, 32),
+            settings.size[2].clamp(1, 32),
+        ],
+        hollow: settings.hollow,
+    };
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(UI_VOXEL_BOX_TOOL_SETTINGS_ID), clamped));
+}
+
+/// Configurable Z-extrusion depth (`1..=32`, default `3`) for `ConvertPixelToVoxel` (`DP3` / `VX-08`).
+pub fn get_pixel_to_voxel_depth(ctx: &egui::Context) -> u32 {
+    ctx.data(|d| d.get_temp::<u32>(egui::Id::new(UI_PIXEL_TO_VOXEL_DEPTH_ID)))
+        .unwrap_or(3)
+        .clamp(1, 32)
+}
+
+pub fn set_pixel_to_voxel_depth(ctx: &egui::Context, depth: u32) {
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            egui::Id::new(UI_PIXEL_TO_VOXEL_DEPTH_ID),
+            depth.clamp(1, 32),
+        )
+    });
 }
 
 #[derive(Debug, Clone)]

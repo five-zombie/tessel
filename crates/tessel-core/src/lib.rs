@@ -137,6 +137,7 @@ pub use scene::{
 };
 pub use voxel::{
     greedy_mesh_chunk_split, greedy_mesh_volume, greedy_mesh_volume_split, ChunkCoord,
-    SplitVoxelMeshOutput, Symmetry3D, VoxelChunk, VoxelCoord, VoxelEdit, VoxelHit, VoxelMeshOutput,
-    VoxelTool, VoxelVertex, VoxelVolume,
+    SplitVoxelMeshOutput, Symmetry3D, VoxelAxis, VoxelChunk, VoxelCoord, VoxelEdit, VoxelHit,
+    VoxelMeshOutput, VoxelSliceCell, VoxelTool, VoxelVertex, VoxelVolume, GREEDY_MESH_MAX_SPAN,
+    MAX_VOXEL_OP_EDITS, VOX_MAX_DIM,
 };

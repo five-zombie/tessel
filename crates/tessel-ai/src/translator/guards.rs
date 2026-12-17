@@ -29,6 +29,9 @@ pub(super) fn is_allowed_in_view_renderer(name: &str, args: &Value) -> bool {
         | "pixel_inspect"
         | "pixel_export_sprite_sheet"
         | "voxel_inspect"
+        | "voxel_read_voxels"
+        | "voxel_sample_slice"
+        | "voxel_export"
         | "mesh_inspect"
         | "mesh_list_vertices"
         | "mesh_layer_list"
@@ -153,7 +156,12 @@ fn classify_tool_type_requirement(name: &str, has_target_node: bool) -> ToolType
         {
             ToolTypeRequirement::MutateKind(NodeKind::PixelCanvas)
         }
-        n if n.starts_with("voxel_") && n != "voxel_inspect" => {
+        n if n.starts_with("voxel_")
+            && !matches!(
+                n,
+                "voxel_inspect" | "voxel_read_voxels" | "voxel_sample_slice" | "voxel_export"
+            ) =>
+        {
             ToolTypeRequirement::MutateKind(NodeKind::VoxelVolume)
         }
         n if n.starts_with("mesh_")

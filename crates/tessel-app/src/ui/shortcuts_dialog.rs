@@ -156,6 +156,31 @@ const SECTIONS: &[ShortcutSection] = &[
         ],
     },
     ShortcutSection {
+        title: "Voxel Mode (3D Voxel Sculpting)",
+        entries: &[
+            ShortcutEntry {
+                keys: "Q",
+                action: "Switch to Select / Transform Object tool (exit voxel sculpting)",
+            },
+            ShortcutEntry {
+                keys: "B / C / P",
+                action: "Select Voxel Place (B), Erase (C), or Paint (P) — click or continuous drag",
+            },
+            ShortcutEntry {
+                keys: "G / O / I",
+                action: "Select Voxel Box Fill (G, click stamp or drag-to-box), Ellipsoid (O), or Eyedropper (I)",
+            },
+            ShortcutEntry {
+                keys: "X / Y / Z (Voxel Mode)",
+                action: "Toggle 3D Voxel Mirror Symmetry on X, Y, or Z axis",
+            },
+            ShortcutEntry {
+                keys: "Shift + Drag (Box Fill)",
+                action: "Adjust vertical Y height while dragging a Box Fill region",
+            },
+        ],
+    },
+    ShortcutSection {
         title: "Low-Poly Edit Mode (Sub-Element Editing)",
         entries: &[
             ShortcutEntry {

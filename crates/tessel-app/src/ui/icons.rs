@@ -272,7 +272,6 @@ pub enum ToolbarAction {
     Primitive(tessel_core::PrimitiveKind),
     CreateTerrain,
     ConvertToVoxel,
-    ConvertToMesh,
     TogglePaint,
     LoadTexture { normal: bool },
     FillTexture,
@@ -455,12 +454,15 @@ pub fn pixel_tool_icon(tool: tessel_core::PixelTool) -> (ToolIcon, &'static str)
 /// Icon plus tooltip for a voxel tool (exhaustive, same as above).
 pub fn voxel_tool_icon(tool: tessel_core::VoxelTool) -> (ToolIcon, &'static str) {
     match tool {
-        tessel_core::VoxelTool::Place => (ToolIcon::Place, tool.label()),
-        tessel_core::VoxelTool::Erase => (ToolIcon::Eraser, tool.label()),
-        tessel_core::VoxelTool::Paint => (ToolIcon::Brush, tool.label()),
-        tessel_core::VoxelTool::BoxFill => (ToolIcon::BoxFill, tool.label()),
-        tessel_core::VoxelTool::EllipsoidFill => (ToolIcon::Sphere, tool.label()),
-        tessel_core::VoxelTool::Eyedropper => (ToolIcon::Eyedropper, tool.label()),
+        tessel_core::VoxelTool::Place => (ToolIcon::Place, "Place Voxel (B) — click or drag"),
+        tessel_core::VoxelTool::Erase => (ToolIcon::Eraser, "Erase Voxel (C) — click or drag"),
+        tessel_core::VoxelTool::Paint => (ToolIcon::Brush, "Paint Voxel (P) — click or drag"),
+        tessel_core::VoxelTool::BoxFill => (
+            ToolIcon::BoxFill,
+            "Box Fill (G) — click stamp or drag-to-box",
+        ),
+        tessel_core::VoxelTool::EllipsoidFill => (ToolIcon::Sphere, "Ellipsoid Fill (O)"),
+        tessel_core::VoxelTool::Eyedropper => (ToolIcon::Eyedropper, "Eyedropper (I / Alt+Click)"),
     }
 }
 

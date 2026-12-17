@@ -215,15 +215,7 @@ pub fn show_timeline(ctx: &egui::Context, scene: &mut SceneState, history: &mut 
     match scene.active_mode {
         AppMode::Pixel => show_pixel_timeline(ctx, scene, history),
         AppMode::Character => show_character_timeline(ctx, scene, history),
-        AppMode::Voxel => {
-            if scene
-                .character_rig
-                .as_ref()
-                .is_some_and(|r| !r.animations.is_empty())
-            {
-                show_character_timeline(ctx, scene, history);
-            }
-        }
+        AppMode::Voxel => {}
         AppMode::LowPoly => {
             if scene
                 .character_rig

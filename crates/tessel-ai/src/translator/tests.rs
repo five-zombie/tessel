@@ -9696,3 +9696,203 @@ fn dp1_pl02_poly_tier_guards_enforce_max_triangles_across_mesh_tools() {
     .unwrap_err();
     assert_eq!(bool_err.structured_code(), "GROUP_TYPE_MISMATCH");
 }
+
+#[test]
+fn dp3_voxel_grouped_actions_and_direct_vox_export_roundtrip() {
+    let dir = std::env::temp_dir().join("tessel_dp3_voxel_actions");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // 1. Create volume & fill cylinder.
+    let created = execute_tool_call(
+        "voxel",
+        &json!({ "action": "create_volume", "name": "Tower" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("create_volume");
+    let nid = created["node_id"].as_u64().unwrap();
+
+    let cyl = execute_tool_call(
+        "voxel",
+        &json!({
+            "action": "fill_cylinder",
+            "node_id": nid,
+            "center": [0, 0, 0],
+            "axis": "y",
+            "radius": 2.0,
+            "height": 5,
+            "palette_index": 4
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("fill_cylinder");
+    assert!(cyl["voxels_modified"].as_u64().unwrap() > 20);
+
+    // 2. Hollow interior voxels.
+    let hollowed = execute_tool_call(
+        "voxel",
+        &json!({ "action": "hollow", "node_id": nid, "thickness": 1 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("hollow");
+    assert!(hollowed["voxels_removed"].as_u64().unwrap() > 0);
+
+    // 3. Draw 3D Bresenham line with color 6.
+    let line = execute_tool_call(
+        "voxel",
+        &json!({
+            "action": "draw_line",
+            "node_id": nid,
+            "start": [0, 5, 0],
+            "end": [4, 7, 2],
+            "palette_index": 6
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("draw_line");
+    assert_eq!(line["voxels_modified"].as_u64().unwrap(), 5);
+
+    // 4. Flood fill the connected color-6 line to color 8.
+    let flood = execute_tool_call(
+        "voxel",
+        &json!({
+            "action": "flood_fill",
+            "node_id": nid,
+            "seed": [0, 5, 0],
+            "palette_index": 8
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("flood_fill");
+    assert!(flood["voxels_modified"].as_u64().unwrap() >= 1);
+
+    // 5. Replace color 4 -> 9.
+    let replaced = execute_tool_call(
+        "voxel",
+        &json!({
+            "action": "replace_color",
+            "node_id": nid,
+            "from_palette_index": 4,
+            "to_palette_index": 9
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("replace_color");
+    assert!(replaced["voxels_modified"].as_u64().unwrap() > 0);
+
+    // 6. Read voxels & sample orthogonal slice.
+    let read = execute_tool_call(
+        "voxel",
+        &json!({
+            "action": "read_voxels",
+            "node_id": nid,
+            "min": [-2, 0, -2],
+            "max": [2, 0, 2]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("read_voxels");
+    assert!(read["count"].as_u64().unwrap() > 0);
+
+    let slice = execute_tool_call(
+        "voxel",
+        &json!({
+            "action": "sample_slice",
+            "node_id": nid,
+            "axis": "y",
+            "slice": 0
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("sample_slice");
+    assert_eq!(slice["u_axis"], json!("x"));
+    assert_eq!(slice["v_axis"], json!("z"));
+    assert_eq!(slice["count"], read["count"]);
+
+    // 7. Mirror volume & rotate 90° around Y.
+    let mirrored = execute_tool_call(
+        "voxel",
+        &json!({ "action": "mirror_volume", "node_id": nid, "axis": "x", "copy": false }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("mirror_volume");
+    assert_eq!(mirrored["ok"], json!(true));
+
+    let rotated = execute_tool_call(
+        "voxel",
+        &json!({ "action": "rotate_90", "node_id": nid, "axis": "y", "steps": 1 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("rotate_90");
+    assert_eq!(rotated["steps"], json!(1));
+
+    // 8. Enriched inspect reports span & limit flags.
+    let inspected = execute_tool_call(
+        "voxel",
+        &json!({ "action": "inspect", "node_id": nid }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("inspect");
+    assert_eq!(inspected["exceeds_vox_limit"], json!(false));
+    assert_eq!(inspected["exceeds_greedy_limit"], json!(false));
+    assert!(inspected["used_palette_colors"].as_u64().unwrap() >= 1);
+
+    // 9. Direct node-scoped `.vox` export works even in read-only View Renderer mode,
+    //    while mutating voxel actions are blocked.
+    scene.view_renderer.active = true;
+    assert!(execute_tool_call(
+        "voxel",
+        &json!({ "action": "hollow", "node_id": nid }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_err());
+
+    let exported = execute_tool_call(
+        "voxel",
+        &json!({ "action": "export", "node_id": nid, "filename": "tower_out.vox" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("voxel export allowed in view renderer");
+    assert!(exported["file_size_bytes"].as_u64().unwrap() > 20);
+    assert!(dir.join("tower_out.vox").exists());
+
+    let read_vr = execute_tool_call(
+        "voxel",
+        &json!({ "action": "read_voxels", "node_id": nid, "limit": 5 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("read_voxels allowed in view renderer");
+    assert_eq!(read_vr["count"].as_u64().unwrap(), 5);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

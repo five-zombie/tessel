@@ -34,7 +34,7 @@ pub const GROUPED_TOOL_NAMES: [&str; 16] = [
     "character_anim",
 ];
 
-/// Complete 1:1 canonical dispatch table covering all 257 legacy tools across the 16 domain tools.
+/// Complete 1:1 canonical dispatch table covering all 267 legacy tools across the 16 domain tools.
 pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
     // -------------------------------------------------------------------------
     // 1. project (13) — ToolMode::Project
@@ -667,7 +667,7 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         inner_action_key: None,
     },
     // -------------------------------------------------------------------------
-    // 11. voxel (7) — ToolMode::Voxel
+    // 11. voxel (17) — ToolMode::Voxel
     // -------------------------------------------------------------------------
     GroupedActionEntry {
         group: "voxel",
@@ -689,8 +689,26 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
     },
     GroupedActionEntry {
         group: "voxel",
+        action: "read_voxels",
+        legacy_name: "voxel_read_voxels",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "voxel",
+        action: "sample_slice",
+        legacy_name: "voxel_sample_slice",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "voxel",
         action: "import",
         legacy_name: "voxel_import",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "voxel",
+        action: "export",
+        legacy_name: "voxel_export",
         inner_action_key: None,
     },
     GroupedActionEntry {
@@ -703,6 +721,48 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         group: "voxel",
         action: "fill_ellipsoid",
         legacy_name: "voxel_fill_ellipsoid",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "voxel",
+        action: "fill_cylinder",
+        legacy_name: "voxel_fill_cylinder",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "voxel",
+        action: "draw_line",
+        legacy_name: "voxel_draw_line",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "voxel",
+        action: "flood_fill",
+        legacy_name: "voxel_flood_fill",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "voxel",
+        action: "replace_color",
+        legacy_name: "voxel_replace_color",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "voxel",
+        action: "hollow",
+        legacy_name: "voxel_hollow",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "voxel",
+        action: "mirror_volume",
+        legacy_name: "voxel_mirror_volume",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "voxel",
+        action: "rotate_90",
+        legacy_name: "voxel_rotate_90",
         inner_action_key: None,
     },
     GroupedActionEntry {
