@@ -8110,7 +8110,9 @@ fn selected_node_geometry_bounds(
                 scene
                     .character_rig
                     .as_ref()
-                    .filter(|r| r.should_skin_node(node_id))
+                    .filter(|r| {
+                        r.should_skin_node_with_kind(node_id, tessel_core::NodeKind::LowPolyMesh)
+                    })
                     .and_then(|rig| {
                         let solver = tessel_core::AutoSkinSolver::from_rig(rig, 1.0)?;
                         let mats = solver.skin_matrices(rig);
@@ -8169,11 +8171,9 @@ fn selected_node_geometry_bounds(
         if !vol.is_empty() {
             let s = scene.unit_scale;
             if parent_override.is_none() {
-                if let Some(rig) = scene
-                    .character_rig
-                    .as_ref()
-                    .filter(|r| r.should_skin_node(node_id))
-                {
+                if let Some(rig) = scene.character_rig.as_ref().filter(|r| {
+                    r.should_skin_node_with_kind(node_id, tessel_core::NodeKind::VoxelVolume)
+                }) {
                     if let Some(solver) = tessel_core::AutoSkinSolver::from_rig(rig, 1.0) {
                         let skin_mats = solver.skin_matrices(rig);
                         let is_identity = skin_mats
@@ -10841,10 +10841,41 @@ mod tests {
         }
         .apply(&mut scene)
         .unwrap();
+        // RV-01: Unbound VoxelVolume defaults to static/rigid segment workflow (not auto-skinned).
+        let vox_default = selected_node_world_bounds(&scene, vox_id).unwrap();
+        assert!(
+            vox_default.0.y < 1.5,
+            "unbound voxel bounds must stay at rest transform by default (RV-01)"
+        );
+        // Rigid binding activates bone transform cleanly.
+        Command::BindNodeToBone {
+            node_id: vox_id,
+            bone_id: Some(root_id),
+        }
+        .apply(&mut scene)
+        .unwrap();
+        let vox_rigid = selected_node_world_bounds(&scene, vox_id).unwrap();
+        assert!(
+            vox_rigid.0.y > 5.0,
+            "rigidly-bound voxel bounds should follow root bone translation"
+        );
+        Command::BindNodeToBone {
+            node_id: vox_id,
+            bone_id: None,
+        }
+        .apply(&mut scene)
+        .unwrap();
+        // Explicit opt-in smooth skinning follows root bone translation; opting out restores rest.
+        Command::SetNodeRigSkinned {
+            node_id: vox_id,
+            skinned: true,
+        }
+        .apply(&mut scene)
+        .unwrap();
         let vox_skinned = selected_node_world_bounds(&scene, vox_id).unwrap();
         assert!(
             vox_skinned.0.y > 5.0,
-            "skinned voxel bounds should follow root bone translation"
+            "opt-in smooth-skinned voxel bounds should follow root bone translation"
         );
         Command::SetNodeRigSkinned {
             node_id: vox_id,

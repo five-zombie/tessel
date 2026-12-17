@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
-use crate::scene::{NodeId, Transform};
+use crate::scene::{NodeId, NodeKind, SceneState, Transform};
 
 use super::anim::AnimationClip;
 use super::bone::Bone;
@@ -391,6 +391,11 @@ pub struct CharacterRig {
     /// Empty by default so legacy `.tessel` files retain full auto-skinning behavior.
     #[serde(default)]
     pub unrigged_nodes: BTreeSet<NodeId>,
+    /// `VoxelVolume` nodes explicitly opted into smooth multi-bone vertex skinning (`RV-01`).
+    /// Empty by default so voxel volumes use Rigid Segment Binding (`bindings`) instead of
+    /// smooth GPU vertex skinning that distorts blocky cubes.
+    #[serde(default)]
+    pub smooth_skinned_voxel_nodes: BTreeSet<NodeId>,
 }
 
 impl CharacterRig {
@@ -427,6 +432,10 @@ impl CharacterRig {
             .filter_map(|((id, name), w)| id_map.get(&id.0).map(|&m| ((m, name), w)))
             .collect();
         self.unrigged_nodes = std::mem::take(&mut self.unrigged_nodes)
+            .into_iter()
+            .filter_map(|id| id_map.get(&id.0).copied())
+            .collect();
+        self.smooth_skinned_voxel_nodes = std::mem::take(&mut self.smooth_skinned_voxel_nodes)
             .into_iter()
             .filter_map(|id| id_map.get(&id.0).copied())
             .collect();
@@ -578,9 +587,49 @@ impl CharacterRig {
         self.bones.iter_mut().find(|b| b.id == id)
     }
 
-    /// Single source of truth for whether `node_id` participates in rig skinning deformation.
+    /// Returns `true` when `node_id` has an explicit rigid single-bone `SkinBinding`.
+    pub fn is_node_rigidly_bound(&self, node_id: NodeId) -> bool {
+        self.bindings.iter().any(|b| b.node_id == node_id)
+    }
+
+    /// Returns `true` when a `VoxelVolume` node has explicitly opted into smooth multi-bone
+    /// vertex skinning (`RV-01`).
+    pub fn is_voxel_smooth_skinned(&self, node_id: NodeId) -> bool {
+        self.smooth_skinned_voxel_nodes.contains(&node_id)
+    }
+
+    /// Legacy single-arg skinning check for callers that only know `NodeId`.
+    /// Prefer [`Self::should_skin_node_with_kind`] or [`Self::should_skin_node_in_scene`]
+    /// so `VoxelVolume` defaults to Rigid Segment Binding (`RV-01`).
     pub fn should_skin_node(&self, node_id: NodeId) -> bool {
         !self.unrigged_nodes.contains(&node_id)
+    }
+
+    /// Domain-aware single source of truth for whether `node_id` participates in rig deformation (`RV-01`).
+    /// - `LowPolyMesh`: skinned by default unless listed in `unrigged_nodes`.
+    /// - `VoxelVolume`: defaults to Rigid Segment Binding (`bindings`) so blocky cubes are not
+    ///   distorted by smooth auto-skinning; participates only when rigidly bound to a bone OR
+    ///   explicitly opted in via `smooth_skinned_voxel_nodes` (and not in `unrigged_nodes`).
+    pub fn should_skin_node_with_kind(&self, node_id: NodeId, kind: NodeKind) -> bool {
+        if self.unrigged_nodes.contains(&node_id) {
+            return false;
+        }
+        match kind {
+            NodeKind::LowPolyMesh => true,
+            NodeKind::VoxelVolume => {
+                self.is_node_rigidly_bound(node_id)
+                    || self.smooth_skinned_voxel_nodes.contains(&node_id)
+            }
+            _ => false,
+        }
+    }
+
+    /// Scene-aware wrapper around [`Self::should_skin_node_with_kind`].
+    pub fn should_skin_node_in_scene(&self, scene: &SceneState, node_id: NodeId) -> bool {
+        scene
+            .nodes
+            .get(&node_id)
+            .is_some_and(|n| self.should_skin_node_with_kind(node_id, n.kind))
     }
 
     /// Validates bone ID uniqueness, valid names, finite strictly-positive transforms, valid parent

@@ -3154,3 +3154,368 @@ fn pt1_project_and_studio_group_init_helpers_produce_valid_scenes() {
         GroupTypeFile::LowMidPoly
     );
 }
+
+#[test]
+fn dp4_rv01_voxel_defaults_to_rigid_segment_binding_and_opt_in_smooth() {
+    let mut scene = SceneState::new();
+    let mut history = crate::HistoryStack::default();
+
+    history
+        .execute(
+            &mut scene,
+            Command::CreateVoxelVolume {
+                name: "VoxHero".into(),
+            },
+        )
+        .unwrap();
+    let vox_id = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::FillVoxelBox {
+                node_id: vox_id,
+                min: VoxelCoord::new(0, 0, 0),
+                max: VoxelCoord::new(2, 4, 2),
+                color: Some(PaletteIndex::new(1).unwrap()),
+                hollow: false,
+            },
+        )
+        .unwrap();
+    history.execute(&mut scene, Command::ApplyBipedRig).unwrap();
+
+    // Unbound VoxelVolume is NOT smooth-skinned by default (`RV-01`).
+    assert!(!scene
+        .character_rig
+        .as_ref()
+        .unwrap()
+        .should_skin_node_in_scene(&scene, vox_id));
+
+    // Rigid segment binding activates skinning cleanly (1-bone rigid weight = 1.0).
+    let root_bone = scene.character_rig.as_ref().unwrap().bones[0].id;
+    history
+        .execute(
+            &mut scene,
+            Command::BindNodeToBone {
+                node_id: vox_id,
+                bone_id: Some(root_bone),
+            },
+        )
+        .unwrap();
+    assert!(scene
+        .character_rig
+        .as_ref()
+        .unwrap()
+        .should_skin_node_in_scene(&scene, vox_id));
+
+    // Unbinding returns it to static unless explicitly opted into smooth voxel skinning.
+    history
+        .execute(
+            &mut scene,
+            Command::BindNodeToBone {
+                node_id: vox_id,
+                bone_id: None,
+            },
+        )
+        .unwrap();
+    assert!(!scene
+        .character_rig
+        .as_ref()
+        .unwrap()
+        .should_skin_node_in_scene(&scene, vox_id));
+
+    // Explicit opt-in smooth skinning + Undo/Redo.
+    history
+        .execute(
+            &mut scene,
+            Command::SetNodeRigSkinned {
+                node_id: vox_id,
+                skinned: true,
+            },
+        )
+        .unwrap();
+    assert!(scene
+        .character_rig
+        .as_ref()
+        .unwrap()
+        .is_voxel_smooth_skinned(vox_id));
+    assert!(scene
+        .character_rig
+        .as_ref()
+        .unwrap()
+        .should_skin_node_in_scene(&scene, vox_id));
+
+    history.undo(&mut scene).unwrap();
+    assert!(!scene
+        .character_rig
+        .as_ref()
+        .unwrap()
+        .is_voxel_smooth_skinned(vox_id));
+    history.redo(&mut scene).unwrap();
+    assert!(scene
+        .character_rig
+        .as_ref()
+        .unwrap()
+        .is_voxel_smooth_skinned(vox_id));
+}
+
+#[test]
+fn dp4_rv02_split_voxel_by_rig_and_flipbook_commands_roundtrip() {
+    let mut scene = SceneState::new();
+    let mut history = crate::HistoryStack::default();
+
+    history
+        .execute(
+            &mut scene,
+            Command::CreateVoxelVolume {
+                name: "BlockMan".into(),
+            },
+        )
+        .unwrap();
+    let vox_id = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::FillVoxelBox {
+                node_id: vox_id,
+                min: VoxelCoord::new(-2, 0, -1),
+                max: VoxelCoord::new(2, 16, 1),
+                color: Some(PaletteIndex::new(2).unwrap()),
+                hollow: false,
+            },
+        )
+        .unwrap();
+    history.execute(&mut scene, Command::ApplyBipedRig).unwrap();
+
+    let head_bone = scene
+        .character_rig
+        .as_ref()
+        .unwrap()
+        .bones
+        .iter()
+        .find(|b| b.name == "Head")
+        .unwrap()
+        .id;
+    let initial_node_count = scene.nodes.len();
+    history
+        .execute(
+            &mut scene,
+            Command::SplitVoxelVolumeByRig {
+                node_id: vox_id,
+                regions: vec![crate::voxel::VoxelBoneRegion {
+                    bone_id: head_bone,
+                    min: VoxelCoord::new(-2, 14, -1),
+                    max: VoxelCoord::new(2, 16, 1),
+                }],
+                hide_source: true,
+            },
+        )
+        .unwrap();
+
+    assert!(scene.nodes.len() > initial_node_count);
+    assert!(!scene.nodes[&vox_id].visible);
+    let rig = scene.character_rig.as_ref().unwrap();
+    assert!(rig.bindings.iter().any(|b| b.bone_id == head_bone));
+
+    // Undo restores original visibility, removes split parts, and restores rig bindings.
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.nodes.len(), initial_node_count);
+    assert!(scene.nodes[&vox_id].visible);
+    assert!(scene.character_rig.as_ref().unwrap().bindings.is_empty());
+
+    // Voxel Flipbook add/switch/fps/remove + Undo/Redo.
+    let orig_count = scene.voxel_volumes[&vox_id].voxel_count();
+    history
+        .execute(
+            &mut scene,
+            Command::AddVoxelFlipbookFrame {
+                node_id: vox_id,
+                name: Some("PoseB".into()),
+                duplicate_current: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(scene.voxel_flipbooks[&vox_id].frames.len(), 2);
+    assert_eq!(scene.voxel_flipbooks[&vox_id].active_frame, 1);
+    assert_eq!(scene.voxel_volumes[&vox_id].voxel_count(), 0);
+
+    history
+        .execute(
+            &mut scene,
+            Command::SetVoxels {
+                node_id: vox_id,
+                edits: vec![VoxelEdit {
+                    coord: VoxelCoord::new(0, 0, 0),
+                    color: Some(PaletteIndex::new(3).unwrap()),
+                }],
+            },
+        )
+        .unwrap();
+    assert_eq!(scene.voxel_volumes[&vox_id].voxel_count(), 1);
+
+    history
+        .execute(
+            &mut scene,
+            Command::SetVoxelFlipbookFrame {
+                node_id: vox_id,
+                frame_index: 0,
+            },
+        )
+        .unwrap();
+    assert_eq!(scene.voxel_volumes[&vox_id].voxel_count(), orig_count);
+
+    history
+        .execute(
+            &mut scene,
+            Command::SetVoxelFlipbookFrame {
+                node_id: vox_id,
+                frame_index: 1,
+            },
+        )
+        .unwrap();
+    assert_eq!(scene.voxel_volumes[&vox_id].voxel_count(), 1);
+
+    history
+        .execute(
+            &mut scene,
+            Command::SetVoxelFlipbookFps {
+                node_id: vox_id,
+                fps: 12.0,
+                looping: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(scene.voxel_flipbooks[&vox_id].fps, 12.0);
+    assert!(!scene.voxel_flipbooks[&vox_id].looping);
+
+    history
+        .execute(
+            &mut scene,
+            Command::RemoveVoxelFlipbookFrame {
+                node_id: vox_id,
+                frame_index: 1,
+            },
+        )
+        .unwrap();
+    assert_eq!(scene.voxel_flipbooks[&vox_id].frames.len(), 1);
+    assert_eq!(scene.voxel_volumes[&vox_id].voxel_count(), orig_count);
+
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.voxel_flipbooks[&vox_id].frames.len(), 2);
+}
+
+#[test]
+fn dp4_rv04_poly_tier_capabilities_and_mesh_weight_utilities() {
+    use crate::GroupTypeFile;
+
+    assert_eq!(GroupTypeFile::Voxel.max_skin_influences(), 1);
+    assert_eq!(GroupTypeFile::LowPoly.max_skin_influences(), 2);
+    assert_eq!(GroupTypeFile::LowMidPoly.max_skin_influences(), 4);
+    assert!(!GroupTypeFile::LowPoly.allows_advanced_weight_paint());
+    assert!(GroupTypeFile::LowMidPoly.allows_advanced_weight_paint());
+    assert!(!GroupTypeFile::LowPoly.allows_morph_targets());
+    assert!(GroupTypeFile::MidPoly.allows_morph_targets());
+    assert!(!GroupTypeFile::LowPoly.allows_cloth_bone_grid());
+    assert!(GroupTypeFile::MidHighPoly.allows_cloth_bone_grid());
+    assert!(!GroupTypeFile::LowPoly.allows_volumetric_sdf_remesh());
+    assert!(GroupTypeFile::LowMidPoly.allows_volumetric_sdf_remesh());
+
+    let mut scene = SceneState::new();
+    let mut history = crate::HistoryStack::default();
+    history
+        .execute(
+            &mut scene,
+            Command::CreatePrimitiveMesh {
+                name: "Cube".into(),
+                kind: PrimitiveKind::Cube,
+                size: 1.0,
+                material: PaletteIndex::new(1).unwrap(),
+            },
+        )
+        .unwrap();
+    let mesh_id = scene.selected_node.unwrap();
+    history.execute(&mut scene, Command::ApplyBipedRig).unwrap();
+
+    // Paint a +X vertex with 3 bones, then test Normalize(2), Smooth, and MirrorX.
+    let left_arm_idx = scene
+        .character_rig
+        .as_ref()
+        .unwrap()
+        .bones
+        .iter()
+        .position(|b| b.name == "LeftArm")
+        .unwrap() as u16;
+    let right_arm_idx = scene
+        .character_rig
+        .as_ref()
+        .unwrap()
+        .bones
+        .iter()
+        .position(|b| b.name == "RightArm")
+        .unwrap() as u16;
+    let pos_x_vert = scene.lowpoly_meshes[&mesh_id]
+        .vertices
+        .iter()
+        .position(|v| v.x > 0.1)
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::SetMeshVertexWeights {
+                node_id: mesh_id,
+                vertex_ids: vec![pos_x_vert],
+                joints: [left_arm_idx, 0, 1, 0],
+                weights: [0.6, 0.25, 0.15, 0.0],
+            },
+        )
+        .unwrap();
+
+    history
+        .execute(
+            &mut scene,
+            Command::ProcessMeshSkinWeights {
+                node_id: mesh_id,
+                op: crate::mesh::MeshWeightOp::Normalize { max_influences: 2 },
+            },
+        )
+        .unwrap();
+    let w_norm = scene.lowpoly_meshes[&mesh_id].skin_weights[&pos_x_vert];
+    assert_eq!(w_norm.weights[2], 0.0);
+    assert!((w_norm.weights.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+
+    history
+        .execute(
+            &mut scene,
+            Command::ProcessMeshSkinWeights {
+                node_id: mesh_id,
+                op: crate::mesh::MeshWeightOp::MirrorX {
+                    left_to_right: true,
+                },
+            },
+        )
+        .unwrap();
+    let mirrored_found = scene.lowpoly_meshes[&mesh_id]
+        .skin_weights
+        .iter()
+        .any(|(&vi, sw)| {
+            scene.lowpoly_meshes[&mesh_id].vertices[vi].x < -0.1 && sw.joints[0] == right_arm_idx
+        });
+    assert!(
+        mirrored_found,
+        "MirrorX must copy +X LeftArm weights to -X vertex with RightArm joint"
+    );
+
+    history
+        .execute(
+            &mut scene,
+            Command::ProcessMeshSkinWeights {
+                node_id: mesh_id,
+                op: crate::mesh::MeshWeightOp::Smooth {
+                    iterations: 1,
+                    factor: 0.5,
+                    max_influences: 4,
+                },
+            },
+        )
+        .unwrap();
+    history.undo(&mut scene).unwrap();
+}

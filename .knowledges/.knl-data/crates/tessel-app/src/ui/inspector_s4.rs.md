@@ -28,5 +28,5 @@
 - `show_pixel_onion_skin_section` (function, line 664) calls 1 linked, 54 skipped (local-receiver 46, external-callee 8)
 - `show_procedural_mesh_section` (function, line 783) calls 5 linked, 250 skipped (local-receiver 240, external-callee 10)
 - `axis_label` (function, line 1204)
-- `show_mesh_deformers_and_pipeline_section` (function, line 1213) calls 7 linked, 506 skipped (local-receiver 476, external-callee 30)
-- `show_paint_layers_and_bake_section` (function, line 2176) calls 9 linked, 228 skipped (local-receiver 213, external-callee 15)
+- `show_mesh_deformers_and_pipeline_section` (function, line 1213) calls 7 linked, 519 skipped (local-receiver 488, external-callee 31)
+- `show_paint_layers_and_bake_section` (function, line 2202) calls 9 linked, 228 skipped (local-receiver 213, external-callee 15)

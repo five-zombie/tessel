@@ -161,6 +161,40 @@ impl GroupTypeFile {
             Self::MidPoly | Self::MidHighPoly => 2,
         }
     }
+
+    /// Maximum vertex skinning bone influences per vertex for this tier (`RV-04`).
+    /// `Voxel` defaults to 1-bone rigid segment binding; `LowPoly` uses hard 1–2 bone skinning;
+    /// `LowMidPoly`..`MidHighPoly` support full smooth 4-bone Linear Blend Skinning.
+    pub const fn max_skin_influences(self) -> usize {
+        match self {
+            Self::Pixel => 0,
+            Self::Voxel => 1,
+            Self::LowPoly => 2,
+            Self::LowMidPoly | Self::MidPoly | Self::MidHighPoly => 4,
+        }
+    }
+
+    /// Returns `true` when advanced smooth weight-paint tools (`Mirror X`, `Smooth`, 4-bone
+    /// `Normalize`) are permitted (`RV-04`).
+    pub const fn allows_advanced_weight_paint(self) -> bool {
+        matches!(self, Self::LowMidPoly | Self::MidPoly | Self::MidHighPoly)
+    }
+
+    /// Returns `true` when Morph Targets / Facial Blend Shapes are supported (`RV-04`).
+    pub const fn allows_morph_targets(self) -> bool {
+        matches!(self, Self::LowMidPoly | Self::MidPoly | Self::MidHighPoly)
+    }
+
+    /// Returns `true` when dense Cloth Bone Grid secondary rigs are permitted (`RV-04`).
+    pub const fn allows_cloth_bone_grid(self) -> bool {
+        matches!(self, Self::LowMidPoly | Self::MidPoly | Self::MidHighPoly)
+    }
+
+    /// Returns `true` when volumetric SDF remeshing (`MeshBridgeMode::VoxelRemesh`, `sdf_cutout`)
+    /// is permitted in this Poly tier (`PL-06`). Pure `LowPoly` uses topological `EdgeLoop` only.
+    pub const fn allows_volumetric_sdf_remesh(self) -> bool {
+        matches!(self, Self::LowMidPoly | Self::MidPoly | Self::MidHighPoly)
+    }
 }
 
 impl fmt::Display for GroupTypeFile {

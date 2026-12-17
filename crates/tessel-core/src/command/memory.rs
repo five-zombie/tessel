@@ -118,6 +118,7 @@ pub fn estimate_character_rig_bytes(rig: &CharacterRig) -> usize {
         .saturating_add(rig.bones.len().saturating_mul(128))
         .saturating_add(rig.bindings.len().saturating_mul(24))
         .saturating_add(rig.unrigged_nodes.len().saturating_mul(16))
+        .saturating_add(rig.smooth_skinned_voxel_nodes.len().saturating_mul(16))
         .saturating_add(rig.node_bone_masks.len().saturating_mul(64))
         .saturating_add(rig.morph_weights.len().saturating_mul(48))
         .saturating_add(rig.node_visibility.len().saturating_mul(24))
@@ -160,6 +161,11 @@ pub fn estimate_scene_state_bytes(scene: &SceneState) -> usize {
     }
     for vol in scene.voxel_volumes.values() {
         bytes = bytes.saturating_add(estimate_voxel_volume_bytes(vol));
+    }
+    for fb in scene.voxel_flipbooks.values() {
+        for frame in &fb.frames {
+            bytes = bytes.saturating_add(estimate_voxel_volume_bytes(&frame.volume));
+        }
     }
     for canvas in scene.pixel_canvases.values() {
         bytes = bytes.saturating_add(estimate_pixel_canvas_bytes(canvas));
@@ -221,6 +227,27 @@ pub fn estimate_undo_delta_bytes(delta: &UndoDelta) -> usize {
         UndoDelta::RestoreVoxels {
             previous_voxels, ..
         } => previous_voxels.len().saturating_mul(16),
+        UndoDelta::RestoreVoxelFlipbook {
+            previous_volume,
+            previous_flipbook,
+            ..
+        } => {
+            let mut n = estimate_voxel_volume_bytes(previous_volume);
+            if let Some(fb) = previous_flipbook {
+                for frame in &fb.frames {
+                    n = n.saturating_add(estimate_voxel_volume_bytes(&frame.volume));
+                }
+            }
+            n
+        }
+        UndoDelta::RevertSplitVoxelByRig {
+            created_nodes,
+            previous_bindings,
+            ..
+        } => created_nodes
+            .len()
+            .saturating_mul(16)
+            .saturating_add(previous_bindings.len().saturating_mul(24)),
         UndoDelta::RestoreLowPolyMesh { previous_mesh, .. } => estimate_mesh_bytes(previous_mesh),
         UndoDelta::RestoreMeshTexturePixels {
             previous_pixels, ..

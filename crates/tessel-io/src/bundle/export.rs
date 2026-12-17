@@ -212,7 +212,7 @@ fn group_owns_character_rig(
     }
     let has_skinned_geom = owned_nodes.iter().any(|&nid| {
         (scene.lowpoly_meshes.contains_key(&nid) || scene.voxel_volumes.contains_key(&nid))
-            && rig.should_skin_node(nid)
+            && rig.should_skin_node_in_scene(scene, nid)
     });
     if !has_skinned_geom {
         return false;
@@ -326,6 +326,9 @@ fn extract_group_export_scene(
         if let Some(vol) = scene.voxel_volumes.get(&nid) {
             sub.voxel_volumes.insert(nid, vol.clone());
         }
+        if let Some(fb) = scene.voxel_flipbooks.get(&nid) {
+            sub.voxel_flipbooks.insert(nid, fb.clone());
+        }
         if let Some(canvas) = scene.pixel_canvases.get(&nid) {
             sub.pixel_canvases.insert(nid, canvas.clone());
         }
@@ -355,6 +358,8 @@ fn extract_group_export_scene(
             let mut rig = orig_rig.clone();
             rig.bindings.retain(|b| owned_nodes.contains(&b.node_id));
             rig.unrigged_nodes.retain(|id| owned_nodes.contains(id));
+            rig.smooth_skinned_voxel_nodes
+                .retain(|id| owned_nodes.contains(id));
             rig.node_bone_masks.retain(|id, _| owned_nodes.contains(id));
             rig.node_visibility.retain(|id, _| owned_nodes.contains(id));
             rig.node_transform_overrides

@@ -1951,7 +1951,7 @@ pub(super) fn execute(
                     "provide 'point' [x,y,z] and/or 'node_id'".into(),
                 ));
             };
-            let skinned = node_id.is_none_or(|nid| rig.should_skin_node(nid))
+            let skinned = node_id.is_none_or(|nid| rig.should_skin_node_in_scene(scene, nid))
                 && solver
                     .as_ref()
                     .is_some_and(|s| node_id.is_none_or(|nid| s.node_has_skin_influence(nid)));
@@ -2867,6 +2867,12 @@ pub(super) fn execute(
                 if let Some(existing) = scene.character_rig.as_ref() {
                     imported.unrigged_nodes = existing
                         .unrigged_nodes
+                        .iter()
+                        .copied()
+                        .filter(|nid| scene.nodes.contains_key(nid))
+                        .collect();
+                    imported.smooth_skinned_voxel_nodes = existing
+                        .smooth_skinned_voxel_nodes
                         .iter()
                         .copied()
                         .filter(|nid| scene.nodes.contains_key(nid))

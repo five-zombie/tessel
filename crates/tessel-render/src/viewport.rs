@@ -230,6 +230,10 @@ fn hash_node_skin_binding(rig: Option<&tessel_core::CharacterRig>, node_id: Node
     } else {
         h = fnv1a_step(h, 0);
     }
+    h = fnv1a_step(
+        h,
+        u8::from(rig.smooth_skinned_voxel_nodes.contains(&node_id)),
+    );
     h
 }
 
@@ -2029,10 +2033,9 @@ impl ViewportRenderer {
             }
             let (node_mat, has_parent_override) = effective_node_world(*node_id);
             let skip_skin = has_parent_override
-                || !scene
-                    .character_rig
-                    .as_ref()
-                    .is_some_and(|r| r.should_skin_node(*node_id));
+                || !scene.character_rig.as_ref().is_some_and(|r| {
+                    r.should_skin_node_with_kind(*node_id, tessel_core::NodeKind::VoxelVolume)
+                });
             let is_skinned = !skip_skin && skin_solver.is_some();
             let normal_mat = if is_skinned && node_mat.determinant().abs() > 1e-8 {
                 node_mat.inverse().transpose()
@@ -2695,10 +2698,9 @@ impl ViewportRenderer {
             }
             let (node_mat, has_parent_override) = effective_node_world(*node_id);
             let skip_skin = has_parent_override
-                || !scene
-                    .character_rig
-                    .as_ref()
-                    .is_some_and(|r| r.should_skin_node(*node_id));
+                || !scene.character_rig.as_ref().is_some_and(|r| {
+                    r.should_skin_node_with_kind(*node_id, tessel_core::NodeKind::LowPolyMesh)
+                });
             let is_skinned = !skip_skin && skin_solver.is_some();
             let rest_node_mat = if is_skinned {
                 scene.node_rest_world_matrix(*node_id)

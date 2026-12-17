@@ -9896,3 +9896,169 @@ fn dp3_voxel_grouped_actions_and_direct_vox_export_roundtrip() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn dp4_pl06_sdf_and_rope_rehoming_aliases_and_lowpoly_guards() {
+    use crate::translator::dispatch::{legacy_to_grouped, resolve_grouped_tool_call};
+
+    // 1. Canonical grouped re-homing (`PL-06`):
+    //    - `mesh_sdf_cutout` -> `voxel` (`sdf_cutout`)
+    //    - `mesh_simulate_rope_whip` -> `character_rig` (`simulate_rope_whip`)
+    assert_eq!(
+        legacy_to_grouped("mesh_sdf_cutout"),
+        Some(("voxel", "sdf_cutout"))
+    );
+    assert_eq!(
+        legacy_to_grouped("mesh_simulate_rope_whip"),
+        Some(("character_rig", "simulate_rope_whip"))
+    );
+    // Backward-compatible hidden aliases remain operational:
+    let (alias_sdf, _) = resolve_grouped_tool_call("mesh_edit", &json!({ "action": "sdf_cutout" }))
+        .unwrap()
+        .unwrap();
+    assert_eq!(alias_sdf, "mesh_sdf_cutout");
+    let (alias_rope, _) =
+        resolve_grouped_tool_call("mesh_create", &json!({ "action": "simulate_rope_whip" }))
+            .unwrap()
+            .unwrap();
+    assert_eq!(alias_rope, "mesh_simulate_rope_whip");
+
+    // 2. Pure `LowPoly` tier rejects volumetric `mesh_bridge` (`voxel_remesh`) and `mesh_sdf_cutout`,
+    //    while allowing topological `edge_loop`.
+    let dir = std::env::temp_dir().join("tessel_dp4_pl06_guards_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    execute_tool_call(
+        "project",
+        &json!({ "action": "new", "mode": "poly", "type_file": "low-poly" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("new low-poly project");
+
+    let c1 = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "primitive", "name": "A", "kind": "cube", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("cube A");
+    let c2 = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "primitive", "name": "B", "kind": "cube", "size": 1.0, "position": [1.5, 0.0, 0.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("cube B");
+    let a_id = c1["node_id"].as_u64().unwrap();
+    let b_id = c2["node_id"].as_u64().unwrap();
+
+    // Volumetric SDF remesh bridge is rejected in pure LowPoly tier.
+    let err_remesh = execute_tool_call(
+        "mesh_edit",
+        &json!({ "action": "bridge", "node_id": a_id, "other_node_id": b_id, "mode": "voxel_remesh" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    );
+    assert!(
+        err_remesh.is_err(),
+        "mesh_bridge voxel_remesh must be rejected on pure LowPoly tier"
+    );
+
+    // Volumetric SDF cutout is rejected in pure LowPoly tier.
+    let err_sdf = execute_tool_call(
+        "voxel",
+        &json!({
+            "action": "sdf_cutout",
+            "kind": "box",
+            "host_size": [1.0, 1.0, 1.0],
+            "cutout_size": [0.4, 0.4, 0.4]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    );
+    assert!(
+        err_sdf.is_err(),
+        "sdf_cutout must be rejected on pure LowPoly tier"
+    );
+
+    // 3. RV-02 MCP voxel actions (`split_by_rig`, `flipbook_add_frame`, `flipbook_set_frame`, `flipbook_set_fps`).
+    let mut vscene = SceneState::new();
+    let mut vhistory = HistoryStack::new();
+    let vcreate = execute_tool_call(
+        "voxel",
+        &json!({ "action": "create_volume", "name": "HeroVox" }),
+        &mut vscene,
+        &mut vhistory,
+        &dir,
+    )
+    .expect("create_volume");
+    let vid = vcreate["node_id"].as_u64().unwrap();
+    execute_tool_call(
+        "voxel",
+        &json!({ "action": "fill_box", "node_id": vid, "min": [0, 0, 0], "max": [1, 10, 1], "palette_index": 1 }),
+        &mut vscene,
+        &mut vhistory,
+        &dir,
+    )
+    .expect("fill_box");
+
+    let fb_add = execute_tool_call(
+        "voxel",
+        &json!({ "action": "flipbook_add_frame", "node_id": vid, "name": "Step2", "duplicate_current": true }),
+        &mut vscene,
+        &mut vhistory,
+        &dir,
+    )
+    .expect("flipbook_add_frame");
+    assert_eq!(fb_add["frame_count"], json!(2));
+    assert_eq!(fb_add["active_frame"], json!(1));
+
+    let fb_fps = execute_tool_call(
+        "voxel",
+        &json!({ "action": "flipbook_set_fps", "node_id": vid, "fps": 10.0, "looping": true }),
+        &mut vscene,
+        &mut vhistory,
+        &dir,
+    )
+    .expect("flipbook_set_fps");
+    assert_eq!(fb_fps["fps"], json!(10.0));
+
+    let fb_set = execute_tool_call(
+        "voxel",
+        &json!({ "action": "flipbook_set_frame", "node_id": vid, "frame_index": 0 }),
+        &mut vscene,
+        &mut vhistory,
+        &dir,
+    )
+    .expect("flipbook_set_frame");
+    assert_eq!(fb_set["active_frame"], json!(0));
+
+    execute_tool_call(
+        "character_rig",
+        &json!({ "action": "apply_biped_rig", "preset": "starter" }),
+        &mut vscene,
+        &mut vhistory,
+        &dir,
+    )
+    .expect("apply_biped_rig");
+    let split = execute_tool_call(
+        "voxel",
+        &json!({ "action": "split_by_rig", "node_id": vid, "hide_source": true }),
+        &mut vscene,
+        &mut vhistory,
+        &dir,
+    )
+    .expect("split_by_rig");
+    assert!(!split["created_parts"].as_array().unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

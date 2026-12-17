@@ -263,5 +263,66 @@ pub(super) fn voxel_tools() -> Vec<Value> {
                 "required": ["filename"]
             }
         }),
+        json!({
+            "name": "voxel_split_by_rig",
+            "description": "Auto-split a monolithic VoxelVolume into rigid per-bone child VoxelVolume parts and rigidly bind each part to its assigned bone on the active CharacterRig (supports optional explicit per-region AABB overrides).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer" },
+                    "hide_source": { "type": "boolean", "description": "Hide original unsplit VoxelVolume after splitting (default true)" },
+                    "regions": {
+                        "type": "array",
+                        "description": "Optional explicit region-to-bone overrides [{bone_id, min:[x,y,z], max:[x,y,z]}]",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "bone_id": { "type": "integer" },
+                                "min": { "type": "array", "items": { "type": "integer" } },
+                                "max": { "type": "array", "items": { "type": "integer" } }
+                            },
+                            "required": ["bone_id", "min", "max"]
+                        }
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "voxel_flipbook_add_frame",
+            "description": "Add a blank or duplicated frame to a VoxelVolume's stop-motion flipbook / frame-swap animation and activate it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer" },
+                    "name": { "type": "string" },
+                    "duplicate_current": { "type": "boolean", "description": "Copy voxels from the active frame (default false)" }
+                }
+            }
+        }),
+        json!({
+            "name": "voxel_flipbook_set_frame",
+            "description": "Switch the active frame of a VoxelVolume's flipbook, persisting current volume edits to the outgoing frame.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer" },
+                    "frame_index": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["frame_index"]
+            }
+        }),
+        json!({
+            "name": "voxel_flipbook_set_fps",
+            "description": "Configure playback FPS (1..=60) and looping mode on a VoxelVolume's flipbook.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer" },
+                    "fps": { "type": "number", "minimum": 1.0, "maximum": 60.0 },
+                    "looping": { "type": "boolean" }
+                },
+                "required": ["fps"]
+            }
+        }),
     ]
 }

@@ -2010,6 +2010,14 @@ pub fn show_mesh_deformers_and_pipeline_section(
     {
         st.bridge_other = None;
     }
+    let bridge_tier = scene
+        .render_ref_for_node(node_id)
+        .map(|e| e.type_file)
+        .unwrap_or_else(|| scene.single_asset_type_file());
+    let allow_sdf_remesh = !bridge_tier.is_poly() || bridge_tier.allows_volumetric_sdf_remesh();
+    if !allow_sdf_remesh && st.bridge_mode == tessel_core::MeshBridgeMode::VoxelRemesh {
+        st.bridge_mode = tessel_core::MeshBridgeMode::EdgeLoop;
+    }
     let bridge_lbl = st
         .bridge_other
         .and_then(|oid| other_meshes.iter().find(|(id, _)| *id == oid))
@@ -2025,14 +2033,31 @@ pub fn show_mesh_deformers_and_pipeline_section(
                     ui.selectable_value(&mut st.bridge_other, Some(*id), name);
                 }
             });
-        for (lbl, mode) in [
-            ("EdgeLoop", tessel_core::MeshBridgeMode::EdgeLoop),
-            ("Remesh", tessel_core::MeshBridgeMode::VoxelRemesh),
-        ] {
-            if ui.selectable_label(st.bridge_mode == mode, lbl).clicked() {
-                st.bridge_mode = mode;
-            }
+        if ui
+            .selectable_label(
+                st.bridge_mode == tessel_core::MeshBridgeMode::EdgeLoop,
+                "EdgeLoop (Poly)",
+            )
+            .clicked()
+        {
+            st.bridge_mode = tessel_core::MeshBridgeMode::EdgeLoop;
         }
+        ui.add_enabled_ui(allow_sdf_remesh, |ui| {
+            if ui
+                .selectable_label(
+                    st.bridge_mode == tessel_core::MeshBridgeMode::VoxelRemesh,
+                    "SDF Remesh (Volumetric)",
+                )
+                .on_hover_text(if allow_sdf_remesh {
+                    "Volumetric voxel-grid SDF union & remesh (available on Low-Mid-Poly..Mid-High-Poly)"
+                } else {
+                    "Volumetric SDF Remesh is restricted from pure Low-Poly tier (use EdgeLoop stitching or upgrade tier)"
+                })
+                .clicked()
+            {
+                st.bridge_mode = tessel_core::MeshBridgeMode::VoxelRemesh;
+            }
+        });
     });
     ui.horizontal_wrapped(|ui| {
         if st.bridge_mode == tessel_core::MeshBridgeMode::EdgeLoop {
@@ -2075,6 +2100,7 @@ pub fn show_mesh_deformers_and_pipeline_section(
                 blend_radius: st.bridge_blend_radius,
                 ..tessel_core::MeshBridgeParams::default()
             };
+            let tier_cap = Some(bridge_tier.max_triangles_per_mesh()).filter(|&c| c > 0);
             let blocked = scene
                 .lowpoly_meshes
                 .get(&node_id)
@@ -2087,7 +2113,7 @@ pub fn show_mesh_deformers_and_pipeline_section(
                         target_mesh,
                         other_mesh,
                         &params,
-                        None,
+                        tier_cap,
                     );
                     super::report_polyguard_warnings(ui.ctx(), &report)
                 });

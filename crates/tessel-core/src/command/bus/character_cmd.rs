@@ -24,6 +24,7 @@ use super::{insert_validated_scene_node, Command, PropertyPatch, UndoDelta};
 fn apply_rig_template(scene: &mut SceneState, mut next: CharacterRig) -> UndoDelta {
     if let Some(existing) = scene.character_rig.as_ref() {
         next.unrigged_nodes = existing.unrigged_nodes.clone();
+        next.smooth_skinned_voxel_nodes = existing.smooth_skinned_voxel_nodes.clone();
     }
     let prev_selected_bone = scene.selected_bone.take();
     let prev = scene.character_rig.replace(next);
@@ -136,6 +137,11 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                         }
                     }
                     for &nid in &validated.unrigged_nodes {
+                        if !scene.nodes.contains_key(&nid) {
+                            return Err(CoreError::NodeNotFound(nid));
+                        }
+                    }
+                    for &nid in &validated.smooth_skinned_voxel_nodes {
                         if !scene.nodes.contains_key(&nid) {
                             return Err(CoreError::NodeNotFound(nid));
                         }
@@ -507,7 +513,8 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .nodes
                 .get(node_id)
                 .ok_or(CoreError::NodeNotFound(*node_id))?;
-            if !matches!(node.kind, NodeKind::VoxelVolume | NodeKind::LowPolyMesh) {
+            let node_kind = node.kind;
+            if !matches!(node_kind, NodeKind::VoxelVolume | NodeKind::LowPolyMesh) {
                 return Err(CoreError::OutOfBounds);
             }
             let rig = scene
@@ -515,7 +522,18 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .as_mut()
                 .ok_or(CoreError::CharacterRigNotFound)?;
             let previous_unrigged = rig.unrigged_nodes.contains(node_id);
-            if *skinned {
+            let previous_voxel_smooth = rig.smooth_skinned_voxel_nodes.contains(node_id);
+            if node_kind == NodeKind::VoxelVolume {
+                if *skinned {
+                    rig.unrigged_nodes.remove(node_id);
+                    rig.smooth_skinned_voxel_nodes.insert(*node_id);
+                } else {
+                    rig.smooth_skinned_voxel_nodes.remove(node_id);
+                    if !rig.is_node_rigidly_bound(*node_id) {
+                        rig.unrigged_nodes.remove(node_id);
+                    }
+                }
+            } else if *skinned {
                 rig.unrigged_nodes.remove(node_id);
             } else {
                 rig.unrigged_nodes.insert(*node_id);
@@ -523,6 +541,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             UndoDelta::RestoreNodeRigSkinned {
                 node_id: *node_id,
                 previous_unrigged,
+                previous_voxel_smooth,
             }
         }
         Command::AddAnimationClip {

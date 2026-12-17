@@ -368,6 +368,7 @@ pub(crate) fn prepare_scene_for_export<'a>(
             }
         }
         cloned.voxel_volumes.retain(|id, _| subtree.contains(id));
+        cloned.voxel_flipbooks.retain(|id, _| subtree.contains(id));
         cloned.lowpoly_meshes.retain(|id, _| subtree.contains(id));
         cloned.nodes.retain(|id, _| keep_nodes.contains(id));
         cloned.node_extras.retain(|id, _| keep_nodes.contains(id));
@@ -378,6 +379,8 @@ pub(crate) fn prepare_scene_for_export<'a>(
         if let Some(rig) = cloned.character_rig.as_mut() {
             rig.bindings.retain(|b| subtree.contains(&b.node_id));
             rig.unrigged_nodes.retain(|id| subtree.contains(id));
+            rig.smooth_skinned_voxel_nodes
+                .retain(|id| subtree.contains(id));
             rig.node_bone_masks.retain(|id, _| subtree.contains(id));
             rig.node_visibility.retain(|id, _| keep_nodes.contains(id));
             rig.node_transform_overrides
@@ -399,8 +402,14 @@ pub(crate) fn prepare_scene_for_export<'a>(
             let any_skinned_geom = cloned
                 .voxel_volumes
                 .keys()
-                .chain(cloned.lowpoly_meshes.keys())
-                .any(|&id| rig.should_skin_node(id));
+                .map(|&id| (id, tessel_core::NodeKind::VoxelVolume))
+                .chain(
+                    cloned
+                        .lowpoly_meshes
+                        .keys()
+                        .map(|&id| (id, tessel_core::NodeKind::LowPolyMesh)),
+                )
+                .any(|(id, kind)| rig.should_skin_node_with_kind(id, kind));
             let any_bone_parent_switch = rig
                 .node_parent_overrides
                 .values()

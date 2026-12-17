@@ -1,6 +1,6 @@
 # Post-v5.9 Domain Purity, Tier Enforcement & GUI-MCP Parity Plan
 
-**Status:** `IN PROGRESS` (`DP1–DP3: DONE`, `DP4–DP6: PENDING`)
+**Status:** `IN PROGRESS` (`DP1–DP4: DONE`, `DP5–DP6: PENDING`)
 
 ## Model Routing
 
@@ -40,7 +40,7 @@ Plan ini disusun langsung dari 4 artefak audit di `.knowledges/roasted/`:
 | **DP1** | **P1 Bug & Guard Parity**: `VX-01`, `VX-02`, `VX-03`, `PL-02`, `PL-03` | 3 (`ai`, `render`, `app`) | `true` | `medium` | `low` | **`neon`** | Medium | `DONE` |
 | **DP2** | **Poly 4-Tier GUI Enforcement & Purity**: `PL-01`, `PL-05`, `PL-07` | 1 (`app`) | `false` | `medium` | `low` | **`hydrogen`** | Medium | `DONE` |
 | **DP3** | **Voxel GUI Ergonomics & MCP Tools**: `VX-04`..`VX-08` | 3 (`core`, `app`, `ai`) | `true` | `medium` | `low` | **`neon`** | High | `DONE` |
-| **DP4** | **Rig Voxel vs Poly Separation & SDF Re-homing**: `PL-06`, `RV-01`..`RV-04` | 4 (`core`, `render`, `io`, `app`) | `true` | `high` | `high` | **`neon`** | High | `PENDING` |
+| **DP4** | **Rig Voxel vs Poly Separation & SDF Re-homing**: `PL-06`, `RV-01`..`RV-04` | 4 (`core`, `render`, `io`, `app`) | `true` | `high` | `high` | **`neon`** | High | `DONE` |
 | **DP5** | **Character Parity & Scene Timeline NLE**: `CH-01`, `CH-03`..`CH-07` | 3 (`core`, `app`, `ai`) | `true` | `high` | `high` | **`neon`** | High | `PENDING` |
 | **DP6** | **Grouped Schema Polish & Workspace Quality Gates**: `PL-04`, `PL-08` | 3 (`core`, `app`, `ai`) | `false` | `low` | `low` | **`neon`** | Low | `PENDING` |
 
@@ -79,7 +79,8 @@ Plan ini disusun langsung dari 4 artefak audit di `.knowledges/roasted/`:
 2. **`crates/tessel-core/src/voxel/` & `crates/tessel-ai/src/tools/`, `translator/voxel.rs`**:
    - Tambahkan tool/action Voxel: `read_voxels` / `sample_slice`, `fill_cylinder`, `draw_line` (3D Bresenham), `flood_fill`, `replace_color`, `hollow`, `mirror_volume`, `rotate_90`, dan `export` `.vox` langsung (`node_id`-scoped).
 
-### Fase DP4 — Rig Voxel vs Poly Separation & Volumetric Re-homing (`neon`)
+### Fase DP4 — Rig Voxel vs Poly Separation & Volumetric Re-homing (`neon`) — `DONE`
+- **Status:** `DONE` (verified: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`: `774/774` passed, `36/36` `gpu_smoke`, `cargo tree -p tessel-core --depth 1` headless, `knl-view sources sync`; 16 grouped domain tools / 271 legacy tools).
 - **Targets:** `PL-06`, `RV-01`, `RV-02`, `RV-03`, `RV-04`.
 1. **`crates/tessel-core/src/character/`, `tessel-render/src/viewport.rs`, `tessel-app/src/ui/inspector.rs`**:
    - Jadikan *Rigid Segment Binding* (`bind_node`) sebagai default untuk `VoxelVolume` pada `CharacterRig` (matikan smooth auto-skinning default pada voxel agar blok kubus tidak terdistorsi; jadikan opt-in eksplisit).

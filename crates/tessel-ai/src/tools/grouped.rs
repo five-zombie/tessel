@@ -311,8 +311,8 @@ pub fn grouped_tool_definitions() -> Vec<Value> {
         ),
         grouped_tool(
             "voxel",
-            "3D Voxel Volume creation, sculpting, primitives, reading, slicing, volume ops, `.vox` import/export, and Low-Poly conversion: `create_volume`, `set_voxels`, `inspect`, `read_voxels`, `sample_slice`, `import`, `export`, `fill_box`, `fill_ellipsoid`, `fill_cylinder`, `draw_line`, `flood_fill`, `replace_color`, `hollow`, `mirror_volume`, `rotate_90`, `convert_to_lowpoly`.",
-            "Voxel volume operation to execute.",
+            "3D Voxel Volume creation, sculpting, primitives, reading, slicing, volume ops, rigid rig auto-split, flipbook frame-swap, volumetric SDF cutout, `.vox` import/export, and Low-Poly conversion: `create_volume`, `set_voxels`, `inspect`, `read_voxels`, `sample_slice`, `import`, `export`, `fill_box`, `fill_ellipsoid`, `fill_cylinder`, `draw_line`, `flood_fill`, `replace_color`, `hollow`, `mirror_volume`, `rotate_90`, `split_by_rig`, `flipbook_add_frame`, `flipbook_set_frame`, `flipbook_set_fps`, `sdf_cutout`, `convert_to_lowpoly`.",
+            "Voxel volume or volumetric SDF operation to execute.",
             true,
             merge_json_objects([
                 json!({
@@ -356,13 +356,21 @@ pub fn grouped_tool_definitions() -> Vec<Value> {
                     "auto_smooth_angle_deg": { "type": "number", "minimum": 0.0, "maximum": 180.0, "description": "Optional auto-smooth dihedral angle threshold in degrees (convert_to_lowpoly)" },
                     "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000, "description": "Optional Polycount Guard triangle safety ceiling (convert_to_lowpoly)" },
                     "sharp_features": { "type": "boolean", "description": "Preserve sharp creases via QEF Dual Contouring (convert_to_lowpoly)" },
-                    "qef_threshold": { "type": "number", "minimum": 0.0001, "maximum": 1.0, "description": "QEF singular-value threshold for sharp_features (convert_to_lowpoly)" }
+                    "qef_threshold": { "type": "number", "minimum": 0.0001, "maximum": 1.0, "description": "QEF singular-value threshold for sharp_features (convert_to_lowpoly)" },
+                    "hide_source": { "type": "boolean", "description": "Hide original VoxelVolume after rigid bone split (split_by_rig)" },
+                    "regions": { "type": "array", "items": { "type": "object" }, "description": "Explicit per-region bone overrides [{bone_id, min, max}] (split_by_rig)" },
+                    "duplicate_current": { "type": "boolean", "description": "Copy active frame voxels into new flipbook frame (flipbook_add_frame)" },
+                    "frame_index": { "type": "integer", "minimum": 0, "description": "0-based flipbook frame index (flipbook_set_frame)" },
+                    "fps": { "type": "number", "minimum": 1.0, "maximum": 60.0, "description": "Flipbook playback FPS (flipbook_set_fps)" },
+                    "looping": { "type": "boolean", "description": "Loop flipbook playback (flipbook_set_fps)" },
+                    "kind": { "type": "string", "description": "Volumetric SDF cutout kind (box, cylinder_fraction, sphere_fraction, organic, thin_slit)" },
+                    "resolution": { "type": "integer", "description": "Local SDF grid resolution (sdf_cutout)" }
                 }),
             ]),
         ),
         grouped_tool(
             "mesh_create",
-            "Create or import 3D meshes (primitives, terrain, lathe, extruded polygon, loft, raw geometry, curve tubes, sweeps, ribbons, billboards, surface deform/relief, blades, math curves, stairs, OBJ/GLB import, rope whip): `primitive`, `terrain`, `lathe`, `extruded_polygon`, `loft`, `raw`, `curve_tube`, `sweep`, `ribbon`, `billboard`, `surface_deform`, `surface_relief`, `blade`, `math_curve`, `blondel_stairs`, `import`, `simulate_rope_whip`.",
+            "Create or import 3D meshes (primitives, terrain, lathe, extruded polygon, loft, raw geometry, curve tubes, sweeps, ribbons, billboards, surface deform/relief, blades, math curves, stairs, OBJ/GLB import): `primitive`, `terrain`, `lathe`, `extruded_polygon`, `loft`, `raw`, `curve_tube`, `sweep`, `ribbon`, `billboard`, `surface_deform`, `surface_relief`, `blade`, `math_curve`, `blondel_stairs`, `import`.",
             "Mesh creation or import operation.",
             true,
             json!({
@@ -389,7 +397,7 @@ pub fn grouped_tool_definitions() -> Vec<Value> {
         ),
         grouped_tool(
             "mesh_edit",
-            "Mesh geometry, topology, sculpting, CSG booleans, remeshing, modifiers, deformations, arrays, morph targets, and vertex/face editing (`subdivide_face`, `extrude_face`, `inset_face`, `list_vertices`, `translate_face`, `move_vertices`, `set_vertex`, `set_vertices`, `join`, `mirror`, `taper`, `bend`, `set_origin`, `apply_transform`, `weld_vertices`, `flip_normals`, `set_vertex_weights`, `clear_vertex_weights`, `morph_delta`, `morph_clear`, `morph_set_deltas`, `morph_set_weight`, `bevel`, `smooth_subdivide`, `decimate`, `proxy_cage_deform`, `cleanup`, `add_modifier`, `list_modifiers`, `remove_modifier`, `apply_modifiers`, `sculpt_stroke`, `array_linear`, `array_radial`, `loop_cut`, `displace_noise`, `boolean`, `bridge`, `sdf_cutout`, `engrave_knife_cut`, `deform_nonlinear`, `solidify_shell`, `apply_foliage_sway`, `fracture_voronoi`).",
+            "Mesh geometry, topology, sculpting, CSG booleans, remeshing, modifiers, deformations, arrays, morph targets, and vertex/face editing (`subdivide_face`, `extrude_face`, `inset_face`, `list_vertices`, `translate_face`, `move_vertices`, `set_vertex`, `set_vertices`, `join`, `mirror`, `taper`, `bend`, `set_origin`, `apply_transform`, `weld_vertices`, `flip_normals`, `set_vertex_weights`, `clear_vertex_weights`, `morph_delta`, `morph_clear`, `morph_set_deltas`, `morph_set_weight`, `bevel`, `smooth_subdivide`, `decimate`, `proxy_cage_deform`, `cleanup`, `add_modifier`, `list_modifiers`, `remove_modifier`, `apply_modifiers`, `sculpt_stroke`, `array_linear`, `array_radial`, `loop_cut`, `displace_noise`, `boolean`, `bridge`, `engrave_knife_cut`, `deform_nonlinear`, `solidify_shell`, `apply_foliage_sway`, `fracture_voronoi`).",
             "Mesh geometry, topology, sculpt, or modifier operation.",
             true,
             json!({
@@ -452,7 +460,7 @@ pub fn grouped_tool_definitions() -> Vec<Value> {
         // ---------------------------------------------------------------------
         grouped_tool(
             "character_rig",
-            "Character skeleton, bones, biped/humanoid rig presets, node binding, skinning/weights, constraints, sockets, cloth/spring physics, anatomical limits, balance evaluation, and rig import/export (`apply_biped_rig`, `add_bone`, `remove_bone`, `rename_bone`, `reparent_bone`, `list_bones`, `set_bone_rest_position`, `set_bone_scale`, `set_bone_properties`, `create_bone_grid`, `bind_node`, `set_node_bone_mask`, `set_node_skinned`, `inspect_weights`, `set_constraint`, `set_socket`, `apply_anatomical_limits`, `evaluate_balance`, `bake_cloth_wind`, `bake_spring_bones`, `export_rig`, `import_rig`).",
+            "Character skeleton, bones, biped/humanoid rig presets, node binding, skinning/weights, constraints, sockets, cloth/spring/rope physics, anatomical limits, balance evaluation, and rig import/export (`apply_biped_rig`, `add_bone`, `remove_bone`, `rename_bone`, `reparent_bone`, `list_bones`, `set_bone_rest_position`, `set_bone_scale`, `set_bone_properties`, `create_bone_grid`, `bind_node`, `set_node_bone_mask`, `set_node_skinned`, `inspect_weights`, `set_constraint`, `set_socket`, `apply_anatomical_limits`, `evaluate_balance`, `bake_cloth_wind`, `bake_spring_bones`, `simulate_rope_whip`, `export_rig`, `import_rig`).",
             "Character rigging, bone, skinning, or rig I/O operation.",
             true,
             json!({

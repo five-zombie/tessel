@@ -343,6 +343,217 @@ pub fn clear_vertex_weights(
     Ok(next)
 }
 
+/// High-level weight-paint utility operation for `LowPolyMesh` (`RV-04`).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum MeshWeightOp {
+    /// Prunes tiny weights, caps influences to `max_influences` (1..=4), and renormalizes sums to 1.0.
+    Normalize { max_influences: usize },
+    /// Iteratively blends painted vertex weights toward adjacent face-neighbor averages.
+    Smooth {
+        iterations: u32,
+        factor: f32,
+        max_influences: usize,
+    },
+    /// Mirrors painted weights across the local X=0 plane, swapping Left/Right bone pairs when present.
+    MirrorX { left_to_right: bool },
+}
+
+fn pack_normalized_skin_weights(
+    pairs: &[(u16, f32)],
+    max_influences: usize,
+) -> Option<VertexSkinWeights> {
+    let cap = max_influences.clamp(1, 4);
+    let mut acc: BTreeMap<u16, f32> = BTreeMap::new();
+    for &(joint, w) in pairs {
+        if w.is_finite() && w > 1e-6 {
+            *acc.entry(joint).or_insert(0.0) += w;
+        }
+    }
+    let mut sorted: Vec<(u16, f32)> = acc.into_iter().collect();
+    sorted.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    sorted.truncate(cap);
+    let sum: f32 = sorted.iter().map(|(_, w)| *w).sum();
+    if !sum.is_finite() || sum <= 1e-6 {
+        return None;
+    }
+    let mut joints = [0u16; 4];
+    let mut weights = [0.0f32; 4];
+    for (slot, (j, w)) in sorted.into_iter().enumerate() {
+        joints[slot] = j;
+        weights[slot] = w / sum;
+    }
+    let rem = (1.0 - weights[1] - weights[2] - weights[3]).max(0.0);
+    weights[0] = rem;
+    Some(VertexSkinWeights { joints, weights })
+}
+
+/// Normalizes all manual `skin_weights` on `mesh`, capping per-vertex influences to `max_influences` (`RV-04`).
+pub fn normalize_vertex_weights(
+    mesh: &LowPolyMesh,
+    max_influences: usize,
+) -> Result<LowPolyMesh, CoreError> {
+    let cap = max_influences.clamp(1, 4);
+    let mut next = mesh.clone();
+    let mut updated = BTreeMap::new();
+    for (&vi, sw) in &mesh.skin_weights {
+        if vi >= mesh.vertices.len() {
+            continue;
+        }
+        let pairs: Vec<(u16, f32)> = (0..4)
+            .map(|k| (sw.joints[k], sw.weights[k]))
+            .filter(|&(_, w)| w > 0.0)
+            .collect();
+        if let Some(norm) = pack_normalized_skin_weights(&pairs, cap) {
+            updated.insert(vi, norm);
+        }
+    }
+    next.skin_weights = updated;
+    Ok(next)
+}
+
+/// Smooths manual `skin_weights` across topological vertex adjacency (`RV-04`).
+pub fn smooth_vertex_weights(
+    mesh: &LowPolyMesh,
+    iterations: u32,
+    factor: f32,
+    max_influences: usize,
+) -> Result<LowPolyMesh, CoreError> {
+    if !factor.is_finite() || factor <= 0.0 {
+        return Err(CoreError::OutOfBounds);
+    }
+    let iters = iterations.clamp(1, 16);
+    let alpha = factor.clamp(0.05, 1.0);
+    let cap = max_influences.clamp(1, 4);
+    if mesh.skin_weights.is_empty() {
+        return Ok(mesh.clone());
+    }
+
+    let mut neighbors: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); mesh.vertices.len()];
+    for face in &mesh.faces {
+        let len = face.vertices.len();
+        if len < 2 {
+            continue;
+        }
+        for i in 0..len {
+            let a = face.vertices[i];
+            let b = face.vertices[(i + 1) % len];
+            if a < mesh.vertices.len() && b < mesh.vertices.len() && a != b {
+                neighbors[a].insert(b);
+                neighbors[b].insert(a);
+            }
+        }
+    }
+
+    let mut cur = mesh.skin_weights.clone();
+    for _ in 0..iters {
+        let mut next_map = cur.clone();
+        for (&vi, sw) in &cur {
+            let Some(adj) = neighbors.get(vi) else {
+                continue;
+            };
+            let mut avg: BTreeMap<u16, f32> = BTreeMap::new();
+            let mut count = 0usize;
+            for &ni in adj {
+                if let Some(nsw) = cur.get(&ni) {
+                    count += 1;
+                    for k in 0..4 {
+                        if nsw.weights[k] > 0.0 {
+                            *avg.entry(nsw.joints[k]).or_insert(0.0) += nsw.weights[k];
+                        }
+                    }
+                }
+            }
+            if count == 0 {
+                continue;
+            }
+            let inv_n = 1.0 / (count as f32);
+            let mut blended: BTreeMap<u16, f32> = BTreeMap::new();
+            for k in 0..4 {
+                if sw.weights[k] > 0.0 {
+                    *blended.entry(sw.joints[k]).or_insert(0.0) += sw.weights[k] * (1.0 - alpha);
+                }
+            }
+            for (j, w_sum) in avg {
+                *blended.entry(j).or_insert(0.0) += (w_sum * inv_n) * alpha;
+            }
+            let pairs: Vec<(u16, f32)> = blended.into_iter().collect();
+            if let Some(packed) = pack_normalized_skin_weights(&pairs, cap) {
+                next_map.insert(vi, packed);
+            }
+        }
+        cur = next_map;
+    }
+
+    let mut next = mesh.clone();
+    next.skin_weights = cur;
+    Ok(next)
+}
+
+/// Mirrors manual `skin_weights` across the local X=0 plane (`left_to_right`: `+X -> -X`, else `-X -> +X`),
+/// remapping Left/Right bone joint indices via [`crate::character::find_mirror_bone`] (`RV-04`).
+pub fn mirror_vertex_weights_x(
+    mesh: &LowPolyMesh,
+    rig: &crate::character::CharacterRig,
+    left_to_right: bool,
+    max_influences: usize,
+) -> Result<LowPolyMesh, CoreError> {
+    if mesh.skin_weights.is_empty() || mesh.vertices.is_empty() {
+        return Ok(mesh.clone());
+    }
+    let cap = max_influences.clamp(1, 4);
+    let tol = super::symmetry::symmetry_tolerance_from_vertices(&mesh.vertices);
+
+    // Build joint-index mirror lookup from rig bone names.
+    let mut joint_mirror: Vec<u16> = Vec::with_capacity(rig.bones.len());
+    for (idx, bone) in rig.bones.iter().enumerate() {
+        let Ok(j) = u16::try_from(idx) else {
+            break;
+        };
+        let mapped = crate::character::find_mirror_bone(rig, bone.id)
+            .and_then(|mb| rig.bones.iter().position(|b| b.id == mb))
+            .and_then(|m_idx| u16::try_from(m_idx).ok())
+            .unwrap_or(j);
+        joint_mirror.push(mapped);
+    }
+
+    let mut next = mesh.clone();
+    let eps = tol.max(1e-4);
+    for (&vi, sw) in &mesh.skin_weights {
+        let Some(&pos) = mesh.vertices.get(vi) else {
+            continue;
+        };
+        let is_source_side = if left_to_right {
+            pos.x > eps
+        } else {
+            pos.x < -eps
+        };
+        if !is_source_side {
+            continue;
+        }
+        if let Some(mirror_vi) =
+            super::symmetry::find_mirror_x_vertex_in_slice(&mesh.vertices, vi, tol)
+        {
+            let pairs: Vec<(u16, f32)> = (0..4)
+                .filter_map(|k| {
+                    let w = sw.weights[k];
+                    if w <= 0.0 {
+                        return None;
+                    }
+                    let mj = joint_mirror
+                        .get(usize::from(sw.joints[k]))
+                        .copied()
+                        .unwrap_or(sw.joints[k]);
+                    Some((mj, w))
+                })
+                .collect();
+            if let Some(packed) = pack_normalized_skin_weights(&pairs, cap) {
+                next.skin_weights.insert(mirror_vi, packed);
+            }
+        }
+    }
+    Ok(next)
+}
+
 /// Adds (accumulates) a position delta onto a named morph target
 /// (blend shape), creating the target if missing. Deltas compose with the
 /// base vertex positions at export. Survives index-stable edits; cleared by

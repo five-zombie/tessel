@@ -851,6 +851,151 @@ pub(super) fn execute(
             }
             Ok(resp)
         }
+        "voxel_split_by_rig" => {
+            let node_id = find_voxel_node(args, scene)?;
+            let hide_source = super::helpers::parse_opt_bool_default(args, "hide_source", true)?;
+            let mut regions = Vec::new();
+            if let Some(arr) = args.get("regions").and_then(Value::as_array) {
+                for item in arr {
+                    let bid = item
+                        .get("bone_id")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .map(tessel_core::BoneId)
+                        .ok_or_else(|| {
+                            AiError::InvalidArguments("region missing valid 'bone_id'".into())
+                        })?;
+                    let min = parse_ivec3(
+                        item.get("min").ok_or_else(|| {
+                            AiError::InvalidArguments("region missing 'min'".into())
+                        })?,
+                        "region.min",
+                    )?;
+                    let max = parse_ivec3(
+                        item.get("max").ok_or_else(|| {
+                            AiError::InvalidArguments("region missing 'max'".into())
+                        })?,
+                        "region.max",
+                    )?;
+                    regions.push(tessel_core::VoxelBoneRegion {
+                        bone_id: bid,
+                        min,
+                        max,
+                    });
+                }
+            }
+            let before_ids: std::collections::BTreeSet<NodeId> =
+                scene.nodes.keys().copied().collect();
+            history.execute(
+                scene,
+                Command::SplitVoxelVolumeByRig {
+                    node_id,
+                    regions,
+                    hide_source,
+                },
+            )?;
+            let created: Vec<Value> = scene
+                .nodes
+                .iter()
+                .filter(|(id, _)| !before_ids.contains(id))
+                .map(|(id, n)| {
+                    let bound = scene
+                        .character_rig
+                        .as_ref()
+                        .and_then(|r| r.bindings.iter().find(|b| b.node_id == *id))
+                        .map(|b| b.bone_id.0);
+                    let count = scene.voxel_volumes.get(id).map_or(0, |v| v.voxel_count());
+                    json!({
+                        "node_id": id.0,
+                        "name": n.name,
+                        "bone_id": bound,
+                        "voxel_count": count
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "ok": true,
+                "source_node_id": node_id.0,
+                "hide_source": hide_source,
+                "created_parts": created
+            }))
+        }
+        "voxel_flipbook_add_frame" => {
+            let node_id = find_voxel_node(args, scene)?;
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let duplicate_current =
+                super::helpers::parse_opt_bool_default(args, "duplicate_current", false)?;
+            history.execute(
+                scene,
+                Command::AddVoxelFlipbookFrame {
+                    node_id,
+                    name,
+                    duplicate_current,
+                },
+            )?;
+            let (frame_count, active_frame) = scene
+                .voxel_flipbooks
+                .get(&node_id)
+                .map_or((1, 0), |fb| (fb.frames.len(), fb.active_frame));
+            Ok(json!({
+                "ok": true,
+                "node_id": node_id.0,
+                "frame_count": frame_count,
+                "active_frame": active_frame
+            }))
+        }
+        "voxel_flipbook_set_frame" => {
+            let node_id = find_voxel_node(args, scene)?;
+            let frame_index = args
+                .get("frame_index")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| AiError::InvalidArguments("missing integer 'frame_index'".into()))?
+                as usize;
+            history.execute(
+                scene,
+                Command::SetVoxelFlipbookFrame {
+                    node_id,
+                    frame_index,
+                },
+            )?;
+            let voxel_count = scene
+                .voxel_volumes
+                .get(&node_id)
+                .map_or(0, |v| v.voxel_count());
+            Ok(json!({
+                "ok": true,
+                "node_id": node_id.0,
+                "active_frame": frame_index,
+                "voxel_count": voxel_count
+            }))
+        }
+        "voxel_flipbook_set_fps" => {
+            let node_id = find_voxel_node(args, scene)?;
+            let fps = args
+                .get("fps")
+                .and_then(Value::as_f64)
+                .map(|v| v as f32)
+                .ok_or_else(|| AiError::InvalidArguments("missing numeric 'fps'".into()))?;
+            let looping = super::helpers::parse_opt_bool_default(args, "looping", true)?;
+            history.execute(
+                scene,
+                Command::SetVoxelFlipbookFps {
+                    node_id,
+                    fps,
+                    looping,
+                },
+            )?;
+            Ok(json!({
+                "ok": true,
+                "node_id": node_id.0,
+                "fps": fps,
+                "looping": looping
+            }))
+        }
         other => Err(AiError::UnknownTool(other.to_string())),
     }
 }

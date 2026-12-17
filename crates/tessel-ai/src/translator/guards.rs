@@ -446,6 +446,17 @@ fn validate_poly_tier_tool_limits(
             }
         }
         "mesh_bridge" => {
+            let mode_str = args
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("edge_loop")
+                .trim()
+                .to_ascii_lowercase();
+            if matches!(mode_str.as_str(), "voxel_remesh" | "remesh")
+                && !entry.type_file.allows_volumetric_sdf_remesh()
+            {
+                return Err(tier_err());
+            }
             let target_tris = resolve_mesh(target_node).map_or(0, |(_, m)| m.triangle_count());
             let other_tris =
                 resolve_optional_single_node_id(args, "other_node_id", "other_node_name", scene)
@@ -454,6 +465,11 @@ fn validate_poly_tier_tool_limits(
                     .and_then(|oid| scene.lowpoly_meshes.get(&oid))
                     .map_or(0, |m| m.triangle_count());
             if target_tris.saturating_add(other_tris) > max_tris {
+                return Err(tier_err());
+            }
+        }
+        "mesh_sdf_cutout" => {
+            if !entry.type_file.allows_volumetric_sdf_remesh() {
                 return Err(tier_err());
             }
         }

@@ -598,6 +598,41 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 previous_mesh: current,
             }
         }
+        Command::ProcessMeshSkinWeights { node_id, op } => {
+            let current = scene
+                .lowpoly_meshes
+                .get(node_id)
+                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
+                .clone();
+            let next = match *op {
+                crate::mesh::MeshWeightOp::Normalize { max_influences } => {
+                    mesh_ops::normalize_vertex_weights(&current, max_influences)?
+                }
+                crate::mesh::MeshWeightOp::Smooth {
+                    iterations,
+                    factor,
+                    max_influences,
+                } => mesh_ops::smooth_vertex_weights(&current, iterations, factor, max_influences)?,
+                crate::mesh::MeshWeightOp::MirrorX { left_to_right } => {
+                    let rig = scene
+                        .character_rig
+                        .as_ref()
+                        .ok_or(CoreError::CharacterRigNotFound)?;
+                    let max_inf = scene
+                        .group_path_for_node(*node_id)
+                        .and_then(|gp| scene.render_refs.get(gp).map(|r| r.type_file))
+                        .unwrap_or_else(|| scene.single_asset_type_file())
+                        .max_skin_influences()
+                        .max(1);
+                    mesh_ops::mirror_vertex_weights_x(&current, rig, left_to_right, max_inf)?
+                }
+            };
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
+            UndoDelta::RestoreLowPolyMesh {
+                node_id: *node_id,
+                previous_mesh: current,
+            }
+        }
         Command::AddMorphDelta {
             node_id,
             name,

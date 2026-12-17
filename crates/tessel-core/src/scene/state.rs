@@ -1336,6 +1336,9 @@ pub struct SceneState {
     pub nodes: BTreeMap<NodeId, SceneNode>,
     pub pixel_canvases: BTreeMap<NodeId, PixelCanvas>,
     pub voxel_volumes: BTreeMap<NodeId, VoxelVolume>,
+    /// Optional multi-frame Voxel Flipbook / Frame-Swap animations keyed by `VoxelVolume` `NodeId` (`RV-02`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub voxel_flipbooks: BTreeMap<NodeId, crate::voxel::VoxelFlipbook>,
     pub lowpoly_meshes: BTreeMap<NodeId, Arc<LowPolyMesh>>,
     #[serde(default)]
     pub scene_lights: BTreeMap<NodeId, super::light::SceneLight>,
@@ -1533,6 +1536,7 @@ impl SceneState {
             nodes: BTreeMap::new(),
             pixel_canvases: BTreeMap::new(),
             voxel_volumes: BTreeMap::new(),
+            voxel_flipbooks: BTreeMap::new(),
             lowpoly_meshes: BTreeMap::new(),
             scene_lights: BTreeMap::new(),
             decals: BTreeMap::new(),

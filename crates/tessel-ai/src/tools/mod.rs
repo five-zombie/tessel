@@ -252,7 +252,7 @@ mod tests {
     use crate::translator::execute_tool_call;
 
     #[test]
-    fn tool_definitions_has_16_grouped_and_267_legacy_unique_tools() {
+    fn tool_definitions_has_16_grouped_and_271_legacy_unique_tools() {
         let defs = tool_definitions();
         assert_eq!(defs.len(), 16);
         let names: HashSet<&str> = defs
@@ -264,7 +264,7 @@ mod tests {
         assert!(!names.contains("workspace_list"));
 
         let legacy_defs = super::legacy_tool_definitions();
-        assert_eq!(legacy_defs.len(), 267);
+        assert_eq!(legacy_defs.len(), 271);
         let legacy_names: HashSet<&str> = legacy_defs
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
@@ -3883,7 +3883,7 @@ mod tests {
         let legacy = super::legacy_tool_definitions();
 
         assert_eq!(grouped.len(), 16);
-        assert_eq!(legacy.len(), 267);
+        assert_eq!(legacy.len(), 271);
 
         let grouped_bytes = serde_json::to_vec(&grouped)
             .expect("serialize grouped tools")
@@ -3920,8 +3920,8 @@ mod tests {
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
             .collect();
-        assert_eq!(legacy_names.len(), 267);
-        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 267);
+        assert_eq!(legacy_names.len(), 271);
+        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 271);
 
         let mut seen_group_actions = HashSet::new();
         let mut seen_legacy = HashSet::new();

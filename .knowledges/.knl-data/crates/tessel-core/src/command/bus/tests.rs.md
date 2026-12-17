@@ -1,6 +1,6 @@
 # crates/tessel-core/src/command/bus/tests.rs
 
-- imports: 5 exact, 0 lazy (11 specifiers unresolved)
+- imports: 5 exact, 0 lazy (12 specifiers unresolved)
 - `rename_and_duplicate_enforce_node_name_bounds` (function, line 5) calls 2 linked, 11 skipped (local-receiver 11)
 - `phase_i_audit_rejects_inverted_rotation_limits_and_invalid_constraints` (function, line 91) calls 2 linked, 4 skipped (local-receiver 4)
 - `phase_i_audit_delete_node_cleans_and_restores_metadata` (function, line 137) calls 2 linked, 18 skipped (local-receiver 17, external-callee 1)
@@ -28,3 +28,6 @@
 - `ar3_3_decal_texture_command_resolve_and_undo_roundtrip` (function, line 2826) calls 3 linked, 18 skipped (local-receiver 14, external-callee 4)
 - `arp4_move_mesh_modifier_single_delta_undo_redo_diff_and_bounds` (function, line 2897) calls 4 linked, 29 skipped (local-receiver 28, external-callee 1)
 - `pt1_project_and_studio_group_init_helpers_produce_valid_scenes` (function, line 3098) calls 8 linked, 14 skipped (local-receiver 12, external-callee 2)
+- `dp4_rv01_voxel_defaults_to_rigid_segment_binding_and_opt_in_smooth` (function, line 3159) calls 5 linked, 23 skipped (local-receiver 21, external-callee 2)
+- `dp4_rv02_split_voxel_by_rig_and_flipbook_commands_roundtrip` (function, line 3262) calls 5 linked, 39 skipped (local-receiver 37, external-callee 2)
+- `dp4_rv04_poly_tier_capabilities_and_mesh_weight_utilities` (function, line 3407) calls 3 linked, 32 skipped (local-receiver 32)

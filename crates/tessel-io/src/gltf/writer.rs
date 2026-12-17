@@ -563,7 +563,7 @@ fn export_glb_bytes_inner(
             && scene
                 .character_rig
                 .as_ref()
-                .is_some_and(|rig| rig.should_skin_node(node_id))
+                .is_some_and(|rig| rig.should_skin_node_in_scene(scene, node_id))
     };
     let instanced_nodes =
         collect_instanced_lowpoly_nodes(scene, glb_opts.preserve_instances, node_is_skinned);

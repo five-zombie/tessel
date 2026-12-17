@@ -23,6 +23,7 @@ fn remove_node_data(scene: &mut SceneState, id: NodeId) {
     scene.nodes.remove(&id);
     scene.pixel_canvases.remove(&id);
     scene.voxel_volumes.remove(&id);
+    scene.voxel_flipbooks.remove(&id);
     scene.lowpoly_meshes.remove(&id);
     scene.node_extras.remove(&id);
     scene.collision_hulls.remove(&id);
@@ -86,6 +87,7 @@ impl UndoDelta {
                 if let Some(rig) = scene.character_rig.as_mut() {
                     rig.bindings.retain(|b| b.node_id != *id);
                     rig.unrigged_nodes.remove(id);
+                    rig.smooth_skinned_voxel_nodes.remove(id);
                 }
                 remove_node_data(scene, *id);
                 scene.selected_node = *previous_selection;
@@ -95,6 +97,7 @@ impl UndoDelta {
                 node,
                 pixel_canvas,
                 voxel_volume,
+                voxel_flipbook,
                 lowpoly_mesh,
                 previous_selection,
                 previous_selected_face,
@@ -114,6 +117,9 @@ impl UndoDelta {
                 }
                 if let Some(volume) = voxel_volume {
                     scene.voxel_volumes.insert(node.id, (**volume).clone());
+                }
+                if let Some(fb) = voxel_flipbook {
+                    scene.voxel_flipbooks.insert(node.id, (**fb).clone());
                 }
                 if let Some(mesh) = lowpoly_mesh {
                     scene.lowpoly_meshes.insert(node.id, Arc::clone(mesh));
@@ -651,6 +657,7 @@ impl UndoDelta {
             Self::RestoreNodeRigSkinned {
                 node_id,
                 previous_unrigged,
+                previous_voxel_smooth,
             } => {
                 let rig = scene
                     .character_rig
@@ -660,6 +667,51 @@ impl UndoDelta {
                     rig.unrigged_nodes.insert(*node_id);
                 } else {
                     rig.unrigged_nodes.remove(node_id);
+                }
+                if *previous_voxel_smooth {
+                    rig.smooth_skinned_voxel_nodes.insert(*node_id);
+                } else {
+                    rig.smooth_skinned_voxel_nodes.remove(node_id);
+                }
+            }
+            Self::RevertSplitVoxelByRig {
+                source_node_id,
+                previous_source_visible,
+                created_nodes,
+                previous_selection,
+                previous_bindings,
+            } => {
+                for &cid in created_nodes.iter().rev() {
+                    if let Some(rig) = scene.character_rig.as_mut() {
+                        rig.bindings.retain(|b| b.node_id != cid);
+                        rig.unrigged_nodes.remove(&cid);
+                        rig.smooth_skinned_voxel_nodes.remove(&cid);
+                    }
+                    remove_node_data(scene, cid);
+                }
+                if let Some(src) = scene.nodes.get_mut(source_node_id) {
+                    src.visible = *previous_source_visible;
+                }
+                if let Some(rig) = scene.character_rig.as_mut() {
+                    rig.bindings = previous_bindings.clone();
+                }
+                scene.selected_node = *previous_selection;
+            }
+            Self::RestoreVoxelFlipbook {
+                node_id,
+                previous_volume,
+                previous_flipbook,
+            } => {
+                scene
+                    .voxel_volumes
+                    .insert(*node_id, (**previous_volume).clone());
+                match previous_flipbook {
+                    Some(fb) => {
+                        scene.voxel_flipbooks.insert(*node_id, (**fb).clone());
+                    }
+                    None => {
+                        scene.voxel_flipbooks.remove(node_id);
+                    }
                 }
             }
             Self::PopAnimationClip {

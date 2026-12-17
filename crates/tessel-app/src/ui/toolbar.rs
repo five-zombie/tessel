@@ -1042,6 +1042,15 @@ pub fn show_toolbar(
                             ));
                         }
                         if scene.character_rig.is_some() && scene.active_lowpoly_node().is_some() {
+                            let lp_id = scene.active_lowpoly_node();
+                            let poly_tier = active_poly_tier(scene);
+                            let allows_adv_weights = !poly_tier.is_poly()
+                                || poly_tier.allows_advanced_weight_paint();
+                            let max_inf = if poly_tier.is_poly() {
+                                poly_tier.max_skin_influences().max(1)
+                            } else {
+                                4
+                            };
                             ui.separator();
                             let weight_tools = [
                                 IconItem {
@@ -1068,6 +1077,82 @@ pub fn show_toolbar(
                                     interaction_tool,
                                     free_view,
                                 );
+                            }
+                            if let Some(node_id) = lp_id {
+                                let has_weights = scene
+                                    .lowpoly_meshes
+                                    .get(&node_id)
+                                    .is_some_and(|m| !m.skin_weights.is_empty());
+                                if ui
+                                    .add_enabled(has_weights, egui::Button::new("Norm").small())
+                                    .on_hover_text(format!(
+                                        "Normalize weights (cap {max_inf} bone influences for {})",
+                                        poly_tier.as_str()
+                                    ))
+                                    .clicked()
+                                {
+                                    super::exec_history(
+                                        ui.ctx(),
+                                        history,
+                                        scene,
+                                        Command::ProcessMeshSkinWeights {
+                                            node_id,
+                                            op: tessel_core::MeshWeightOp::Normalize {
+                                                max_influences: max_inf,
+                                            },
+                                        },
+                                    );
+                                }
+                                if ui
+                                    .add_enabled(
+                                        has_weights && allows_adv_weights,
+                                        egui::Button::new("Smooth").small(),
+                                    )
+                                    .on_hover_text(if allows_adv_weights {
+                                        "Smooth painted weights across neighboring vertices"
+                                    } else {
+                                        "Smooth weight blending requires Low-Mid-Poly or higher tier"
+                                    })
+                                    .clicked()
+                                {
+                                    super::exec_history(
+                                        ui.ctx(),
+                                        history,
+                                        scene,
+                                        Command::ProcessMeshSkinWeights {
+                                            node_id,
+                                            op: tessel_core::MeshWeightOp::Smooth {
+                                                iterations: 2,
+                                                factor: 0.45,
+                                                max_influences: max_inf,
+                                            },
+                                        },
+                                    );
+                                }
+                                if ui
+                                    .add_enabled(
+                                        has_weights && allows_adv_weights,
+                                        egui::Button::new("Mir X").small(),
+                                    )
+                                    .on_hover_text(if allows_adv_weights {
+                                        "Mirror painted weights across X=0 (Left -> Right)"
+                                    } else {
+                                        "Mirror X weight painting requires Low-Mid-Poly or higher tier"
+                                    })
+                                    .clicked()
+                                {
+                                    super::exec_history(
+                                        ui.ctx(),
+                                        history,
+                                        scene,
+                                        Command::ProcessMeshSkinWeights {
+                                            node_id,
+                                            op: tessel_core::MeshWeightOp::MirrorX {
+                                                left_to_right: true,
+                                            },
+                                        },
+                                    );
+                                }
                             }
                             if scene.weight_paint_mode {
                                 ui.label(

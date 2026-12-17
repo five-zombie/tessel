@@ -457,7 +457,7 @@ impl SkinnedBoundsCache {
             if excluded_nodes.contains(&node_id) {
                 return false;
             }
-            if !rig.should_skin_node(node_id) {
+            if !rig.should_skin_node_in_scene(scene, node_id) {
                 return false;
             }
             if rig.node_parent_overrides.contains_key(&node_id) {

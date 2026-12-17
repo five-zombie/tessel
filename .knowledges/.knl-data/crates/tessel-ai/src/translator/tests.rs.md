@@ -1,6 +1,6 @@
 # crates/tessel-ai/src/translator/tests.rs
 
-- imports: 0 exact, 0 lazy (15 specifiers unresolved)
+- imports: 1 exact, 0 lazy (15 specifiers unresolved)
 - `ai_tools_pose_and_keyframe_character_rig` (function, line 5) calls 5 linked, 6 skipped (local-receiver 6)
 - `ai_tool_mesh_import_loads_exported_obj_and_glb` (function, line 48) calls 6 linked, 10 skipped (local-receiver 10)
 - `ai_tools_set_node_transform_and_primitive_position` (function, line 99) calls 19 linked, 26 skipped (local-receiver 26)
@@ -80,3 +80,4 @@
 - `dp1_vx02_voxel_import_applies_palette_and_preserves_full_volume` (function, line 9567) calls 11 linked, 21 skipped (local-receiver 18, external-callee 3)
 - `dp1_pl02_poly_tier_guards_enforce_max_triangles_across_mesh_tools` (function, line 9604) calls 10 linked, 17 skipped (local-receiver 17)
 - `dp3_voxel_grouped_actions_and_direct_vox_export_roundtrip` (function, line 9701) calls 15 linked, 20 skipped (local-receiver 20)
+- `dp4_pl06_sdf_and_rope_rehoming_aliases_and_lowpoly_guards` (function, line 9901) calls 18 linked, 26 skipped (local-receiver 26)

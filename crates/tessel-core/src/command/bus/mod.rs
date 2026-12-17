@@ -165,6 +165,37 @@ pub enum Command {
         depth: u32,
         name: String,
     },
+    /// Partitions a monolithic `VoxelVolume` into rigid per-bone child `VoxelVolume` parts and
+    /// binds each part rigidly to its assigned bone on `CharacterRig` (`RV-02`).
+    SplitVoxelVolumeByRig {
+        node_id: NodeId,
+        #[serde(default)]
+        regions: Vec<crate::voxel::VoxelBoneRegion>,
+        #[serde(default)]
+        hide_source: bool,
+    },
+    /// Adds a new frame (blank or duplicated from current) to a `VoxelVolume`'s flipbook (`RV-02`).
+    AddVoxelFlipbookFrame {
+        node_id: NodeId,
+        name: Option<String>,
+        duplicate_current: bool,
+    },
+    /// Removes a frame from a `VoxelVolume`'s flipbook (must retain >= 1 frame) (`RV-02`).
+    RemoveVoxelFlipbookFrame {
+        node_id: NodeId,
+        frame_index: usize,
+    },
+    /// Switches the active frame of a `VoxelVolume`'s flipbook, persisting edits on the outgoing frame (`RV-02`).
+    SetVoxelFlipbookFrame {
+        node_id: NodeId,
+        frame_index: usize,
+    },
+    /// Updates playback FPS and looping flag for a `VoxelVolume`'s flipbook (`RV-02`).
+    SetVoxelFlipbookFps {
+        node_id: NodeId,
+        fps: f32,
+        looping: bool,
+    },
     CreatePrimitiveMesh {
         name: String,
         kind: PrimitiveKind,
@@ -331,6 +362,11 @@ pub enum Command {
     ClearMeshVertexWeights {
         node_id: NodeId,
         vertex_ids: Option<Vec<usize>>,
+    },
+    /// Runs a weight-paint utility (`Normalize`, `Smooth`, `MirrorX`) on a `LowPolyMesh` (`RV-04`).
+    ProcessMeshSkinWeights {
+        node_id: NodeId,
+        op: crate::mesh::MeshWeightOp,
     },
     AddMorphDelta {
         node_id: NodeId,
@@ -1000,6 +1036,7 @@ pub enum UndoDelta {
         node: Box<SceneNode>,
         pixel_canvas: Option<Box<PixelCanvas>>,
         voxel_volume: Option<Arc<VoxelVolume>>,
+        voxel_flipbook: Option<Box<crate::voxel::VoxelFlipbook>>,
         lowpoly_mesh: Option<Arc<LowPolyMesh>>,
         previous_selection: Option<NodeId>,
         previous_selected_face: Option<FaceId>,
@@ -1207,6 +1244,19 @@ pub enum UndoDelta {
     RestoreNodeRigSkinned {
         node_id: NodeId,
         previous_unrigged: bool,
+        previous_voxel_smooth: bool,
+    },
+    RevertSplitVoxelByRig {
+        source_node_id: NodeId,
+        previous_source_visible: bool,
+        created_nodes: Vec<NodeId>,
+        previous_selection: Option<NodeId>,
+        previous_bindings: Vec<SkinBinding>,
+    },
+    RestoreVoxelFlipbook {
+        node_id: NodeId,
+        previous_volume: Arc<VoxelVolume>,
+        previous_flipbook: Option<Box<crate::voxel::VoxelFlipbook>>,
     },
     PopAnimationClip {
         previous_active: usize,
@@ -1482,7 +1532,12 @@ impl Command {
             | Self::SetVoxels { .. }
             | Self::FillVoxelBox { .. }
             | Self::ConvertPixelToVoxel { .. }
-            | Self::ConvertVoxelToLowPoly { .. } => voxel_cmd::apply(self, scene),
+            | Self::ConvertVoxelToLowPoly { .. }
+            | Self::SplitVoxelVolumeByRig { .. }
+            | Self::AddVoxelFlipbookFrame { .. }
+            | Self::RemoveVoxelFlipbookFrame { .. }
+            | Self::SetVoxelFlipbookFrame { .. }
+            | Self::SetVoxelFlipbookFps { .. } => voxel_cmd::apply(self, scene),
             Self::CreatePixelCanvas { .. }
             | Self::ResizePixelCanvas { .. }
             | Self::DrawPixels { .. }
@@ -1524,6 +1579,7 @@ impl Command {
             | Self::SetMeshVertexWeights { .. }
             | Self::PaintMeshWeights { .. }
             | Self::ClearMeshVertexWeights { .. }
+            | Self::ProcessMeshSkinWeights { .. }
             | Self::AddMorphDelta { .. }
             | Self::ClearMorphs { .. }
             | Self::SmoothSubdivideMesh { .. }
@@ -1747,7 +1803,8 @@ pub(super) fn bump_generation_counters_for_delta(delta: &UndoDelta, scene: &mut 
         UndoDelta::RemovePrefabSubtree { .. }
         | UndoDelta::RemoveImportedModuleGroup { .. }
         | UndoDelta::RemoveStudioGroup { .. }
-        | UndoDelta::RestoreStudioWorkspace(..) => {
+        | UndoDelta::RestoreStudioWorkspace(..)
+        | UndoDelta::RevertSplitVoxelByRig { .. } => {
             scene.bump_geometry_gen();
             scene.bump_transform_gen();
             scene.bump_lighting_gen();
@@ -1765,6 +1822,7 @@ pub(super) fn bump_generation_counters_for_delta(delta: &UndoDelta, scene: &mut 
         | UndoDelta::RestoreActivePixelLayer { .. }
         | UndoDelta::RestorePixelFps { .. }
         | UndoDelta::RestoreVoxels { .. }
+        | UndoDelta::RestoreVoxelFlipbook { .. }
         | UndoDelta::RestoreLowPolyMesh { .. }
         | UndoDelta::RestoreMeshTexturePixels { .. }
         | UndoDelta::RestoreMeshTextureFull { .. }

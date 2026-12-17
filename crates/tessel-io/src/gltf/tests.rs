@@ -134,6 +134,13 @@ fn glb_export_passes_gltf_parser_validation_with_animations() {
     .apply(&mut scene)
     .unwrap();
     Command::ApplyBipedRig.apply(&mut scene).unwrap();
+    let root_bone = scene.character_rig.as_ref().unwrap().bones[0].id;
+    Command::BindNodeToBone {
+        node_id: id,
+        bone_id: Some(root_bone),
+    }
+    .apply(&mut scene)
+    .unwrap();
 
     let (glb, tris) = export_glb_bytes(&scene, ExportPreset::Godot4).unwrap();
     assert_eq!(tris, 12);
@@ -2318,5 +2325,73 @@ fn ar4_1_glb_exports_orm_roughness_map_and_rebaked_lod_normals() {
     assert!(
         lod1_mat.normal_texture().is_some(),
         "re-baked LOD1 tangent-space normal map must be bound as normalTexture"
+    );
+}
+
+#[test]
+fn dp4_rv01_glb_export_voxel_rigid_default_vs_opt_in_smooth() {
+    let mut scene = SceneState::new();
+    Command::CreateVoxelVolume {
+        name: "BlockProp".into(),
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let vox_id = scene.selected_node.unwrap();
+    Command::FillVoxelBox {
+        node_id: vox_id,
+        min: tessel_core::VoxelCoord::new(0, 0, 0),
+        max: tessel_core::VoxelCoord::new(1, 3, 1),
+        color: Some(PaletteIndex::new(1).unwrap()),
+        hollow: false,
+    }
+    .apply(&mut scene)
+    .unwrap();
+    Command::ApplyBipedRig.apply(&mut scene).unwrap();
+
+    // 1. Unbound VoxelVolume exports unskinned (static) by default.
+    let (glb_static, tris) = export_glb_bytes(&scene, ExportPreset::Godot4).unwrap();
+    assert!(tris > 0);
+    let parsed_static = gltf::Gltf::from_slice(&glb_static).unwrap();
+    assert_eq!(
+        parsed_static.skins().count(),
+        0,
+        "unbound VoxelVolume must not emit auto-skinned glTF skin by default (RV-01)"
+    );
+
+    // 2. Rigidly-bound VoxelVolume exports skinned to its bound bone (1.0 rigid weight).
+    let root_bone = scene.character_rig.as_ref().unwrap().bones[0].id;
+    Command::BindNodeToBone {
+        node_id: vox_id,
+        bone_id: Some(root_bone),
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let (glb_rigid, _) = export_glb_bytes(&scene, ExportPreset::Godot4).unwrap();
+    let parsed_rigid = gltf::Gltf::from_slice(&glb_rigid).unwrap();
+    assert_eq!(
+        parsed_rigid.skins().count(),
+        1,
+        "rigidly-bound VoxelVolume must export with skeletal skinning"
+    );
+
+    // 3. Unbound VoxelVolume with explicit opt-in smooth skinning also exports skinned.
+    Command::BindNodeToBone {
+        node_id: vox_id,
+        bone_id: None,
+    }
+    .apply(&mut scene)
+    .unwrap();
+    Command::SetNodeRigSkinned {
+        node_id: vox_id,
+        skinned: true,
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let (glb_smooth, _) = export_glb_bytes(&scene, ExportPreset::Godot4).unwrap();
+    let parsed_smooth = gltf::Gltf::from_slice(&glb_smooth).unwrap();
+    assert_eq!(
+        parsed_smooth.skins().count(),
+        1,
+        "explicit smooth opt-in VoxelVolume must export skinned"
     );
 }

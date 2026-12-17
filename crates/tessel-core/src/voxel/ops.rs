@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use glam::{IVec3, Vec3};
+use glam::{IVec3, Mat4, Vec3};
+use serde::{Deserialize, Serialize};
 
+use crate::character::{AutoSkinSolver, BoneId, CharacterRig};
+use crate::error::CoreError;
 use crate::palette::PaletteIndex;
 use crate::pixel::{PixelCanvas, PixelCoord};
 
@@ -783,6 +786,119 @@ pub fn ellipsoid_fill_edits(
         }
     }
     edits
+}
+
+/// Optional explicit voxel-space AABB override assigning a voxel region to a specific bone (`RV-02`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoxelBoneRegion {
+    pub bone_id: BoneId,
+    pub min: VoxelCoord,
+    pub max: VoxelCoord,
+}
+
+impl VoxelBoneRegion {
+    pub fn contains(&self, coord: VoxelCoord) -> bool {
+        let min_x = self.min.x.min(self.max.x);
+        let max_x = self.min.x.max(self.max.x);
+        let min_y = self.min.y.min(self.max.y);
+        let max_y = self.min.y.max(self.max.y);
+        let min_z = self.min.z.min(self.max.z);
+        let max_z = self.min.z.max(self.max.z);
+        coord.x >= min_x
+            && coord.x <= max_x
+            && coord.y >= min_y
+            && coord.y <= max_y
+            && coord.z >= min_z
+            && coord.z <= max_z
+    }
+}
+
+/// One rigid part emitted by [`split_voxel_volume_by_rig`] (`RV-02`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoxelSplitPart {
+    pub bone_id: BoneId,
+    pub bone_name: String,
+    pub volume: VoxelVolume,
+}
+
+/// Partitions a monolithic [`VoxelVolume`] into per-bone rigid segment [`VoxelVolume`] parts (`RV-02`).
+///
+/// Each occupied voxel is assigned to:
+/// 1. The first matching explicit [`VoxelBoneRegion`] (whose `bone_id` exists in `rig`), OR
+/// 2. The dominant nearest bone from [`AutoSkinSolver`] evaluated at the voxel's world center.
+pub fn split_voxel_volume_by_rig(
+    volume: &VoxelVolume,
+    unit_scale: f32,
+    node_world_mat: Mat4,
+    rig: &CharacterRig,
+    explicit_regions: &[VoxelBoneRegion],
+) -> Result<Vec<VoxelSplitPart>, CoreError> {
+    if volume.is_empty() || rig.bones.is_empty() || !unit_scale.is_finite() || unit_scale <= 0.0 {
+        return Err(CoreError::OutOfBounds);
+    }
+    for reg in explicit_regions {
+        if rig.bone(reg.bone_id).is_none() {
+            return Err(CoreError::OutOfBounds);
+        }
+    }
+    let solver = AutoSkinSolver::from_rig(rig, 1.0);
+    let rest_mats = rig.world_rest_matrices();
+    let fallback_bone = rig.bones[0].id;
+
+    let mut buckets: BTreeMap<BoneId, VoxelVolume> = BTreeMap::new();
+    for (coord, color) in volume.iter_voxels() {
+        let mut assigned: Option<BoneId> = None;
+        for reg in explicit_regions {
+            if reg.contains(coord) {
+                assigned = Some(reg.bone_id);
+                break;
+            }
+        }
+        let bone_id = assigned.unwrap_or_else(|| {
+            let local_center = Vec3::new(
+                (coord.x as f32 + 0.5) * unit_scale,
+                (coord.y as f32 + 0.5) * unit_scale,
+                (coord.z as f32 + 0.5) * unit_scale,
+            );
+            let world_pos = node_world_mat.transform_point3(local_center);
+            if let Some(ref s) = solver {
+                let w = s.weights_for_vertex(None, world_pos);
+                if w.weights[0] > 0.0 {
+                    if let Some(b) = rig.bones.get(usize::from(w.joints[0])) {
+                        return b.id;
+                    }
+                }
+            }
+            rig.bones
+                .iter()
+                .filter_map(|b| {
+                    rest_mats.get(&b.id).map(|m| {
+                        (
+                            b.id,
+                            m.transform_point3(Vec3::ZERO).distance_squared(world_pos),
+                        )
+                    })
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(id, _)| id)
+                .unwrap_or(fallback_bone)
+        });
+        buckets.entry(bone_id).or_default().set(coord, Some(color));
+    }
+
+    let mut out = Vec::new();
+    for bone in &rig.bones {
+        if let Some(vol) = buckets.remove(&bone.id) {
+            if !vol.is_empty() {
+                out.push(VoxelSplitPart {
+                    bone_id: bone.id,
+                    bone_name: bone.name.clone(),
+                    volume: vol,
+                });
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Maximum source pixel canvas dimension allowed for voxel extrusion (`512×512`).

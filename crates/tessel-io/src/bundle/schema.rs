@@ -220,6 +220,8 @@ pub struct BundleItemPayload {
     pub pixel_canvas: Option<PixelCanvas>,
     #[serde(default)]
     pub voxel_volume: Option<VoxelVolume>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voxel_flipbook: Option<tessel_core::VoxelFlipbook>,
     #[serde(default)]
     pub lowpoly_mesh: Option<Arc<LowPolyMesh>>,
     #[serde(default)]
@@ -243,6 +245,7 @@ impl BundleItemPayload {
             node,
             pixel_canvas: scene.pixel_canvases.get(&node_id).cloned(),
             voxel_volume: scene.voxel_volumes.get(&node_id).cloned(),
+            voxel_flipbook: scene.voxel_flipbooks.get(&node_id).cloned(),
             lowpoly_mesh: scene.lowpoly_meshes.get(&node_id).cloned(),
             scene_light: scene.scene_lights.get(&node_id).copied(),
             decal: scene.decals.get(&node_id).cloned(),
@@ -261,6 +264,9 @@ impl BundleItemPayload {
         }
         if let Some(vol) = self.voxel_volume {
             scene.voxel_volumes.insert(id, vol);
+        }
+        if let Some(fb) = self.voxel_flipbook {
+            scene.voxel_flipbooks.insert(id, fb);
         }
         if let Some(mesh) = self.lowpoly_mesh {
             scene.lowpoly_meshes.insert(id, mesh);
@@ -324,6 +330,8 @@ pub struct RigSkeletonPayload {
     pub root_motion_bone: Option<BoneId>,
     #[serde(default)]
     pub unrigged_nodes: BTreeSet<NodeId>,
+    #[serde(default)]
+    pub smooth_skinned_voxel_nodes: BTreeSet<NodeId>,
 }
 
 impl RigSkeletonPayload {
@@ -346,6 +354,7 @@ impl RigSkeletonPayload {
             pose_library: rig.pose_library.clone(),
             root_motion_bone: rig.root_motion_bone,
             unrigged_nodes: rig.unrigged_nodes.clone(),
+            smooth_skinned_voxel_nodes: rig.smooth_skinned_voxel_nodes.clone(),
         }
     }
 
@@ -370,6 +379,7 @@ impl RigSkeletonPayload {
             pose_library: self.pose_library,
             root_motion_bone: self.root_motion_bone,
             unrigged_nodes: self.unrigged_nodes,
+            smooth_skinned_voxel_nodes: self.smooth_skinned_voxel_nodes,
         }
     }
 }

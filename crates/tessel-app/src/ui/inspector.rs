@@ -1104,6 +1104,16 @@ struct BoneRowSnapshot {
     pose_rot: glam::Quat,
 }
 
+#[derive(Clone)]
+struct RigTargetSnapshot {
+    id: NodeId,
+    name: String,
+    kind: tessel_core::NodeKind,
+    active_in_rig: bool,
+    bound_bone: Option<BoneId>,
+    voxel_smooth: bool,
+}
+
 fn next_bone_name(rig: &tessel_core::CharacterRig, base: &str) -> String {
     if !rig.bones.iter().any(|b| b.name == base) {
         return base.to_string();
@@ -1285,17 +1295,15 @@ fn show_character_rig_section(
     let current_mask = scene
         .selected_node
         .and_then(|nid| rig.node_bone_masks.get(&nid).cloned());
-    let rig_targets_cache_id = egui::Id::new("inspector_rig_targets_cache");
+    let rig_targets_cache_id = egui::Id::new("inspector_rig_targets_cache_v2");
     let rig_targets_key = (scene.scene_uid(), scene.revision);
-    let rig_targets: std::sync::Arc<Vec<(NodeId, String, bool)>> = ui
+    let rig_targets: std::sync::Arc<Vec<RigTargetSnapshot>> = ui
         .ctx()
         .data(|d| {
-            d.get_temp::<((u64, u64), std::sync::Arc<Vec<(NodeId, String, bool)>>)>(
-                rig_targets_cache_id,
-            )
-            .and_then(|(cached_key, cached_targets)| {
-                (cached_key == rig_targets_key).then_some(cached_targets)
-            })
+            d.get_temp::<((u64, u64), std::sync::Arc<Vec<RigTargetSnapshot>>)>(rig_targets_cache_id)
+                .and_then(|(cached_key, cached_targets)| {
+                    (cached_key == rig_targets_key).then_some(cached_targets)
+                })
         })
         .unwrap_or_else(|| {
             let built = std::sync::Arc::new(
@@ -1308,7 +1316,21 @@ fn show_character_rig_section(
                             tessel_core::NodeKind::VoxelVolume | tessel_core::NodeKind::LowPolyMesh
                         )
                     })
-                    .map(|n| (n.id, n.name.clone(), rig.should_skin_node(n.id)))
+                    .map(|n| {
+                        let bound_bone = rig
+                            .bindings
+                            .iter()
+                            .find(|b| b.node_id == n.id)
+                            .map(|b| b.bone_id);
+                        RigTargetSnapshot {
+                            id: n.id,
+                            name: n.name.clone(),
+                            kind: n.kind,
+                            active_in_rig: rig.should_skin_node_with_kind(n.id, n.kind),
+                            bound_bone,
+                            voxel_smooth: rig.is_voxel_smooth_skinned(n.id),
+                        }
+                    })
                     .collect::<Vec<_>>(),
             );
             ui.ctx().data_mut(|d| {
@@ -1376,106 +1398,159 @@ fn show_character_rig_section(
                 .color(tokens::ON_SURFACE_VARIANT),
         );
     } else {
-        let row_height = ui.spacing().interact_size.y.max(18.0);
+        let poly_targets: Vec<&RigTargetSnapshot> = rig_targets
+            .iter()
+            .filter(|t| t.kind == tessel_core::NodeKind::LowPolyMesh)
+            .collect();
+        let voxel_targets: Vec<&RigTargetSnapshot> = rig_targets
+            .iter()
+            .filter(|t| t.kind == tessel_core::NodeKind::VoxelVolume)
+            .collect();
         egui::ScrollArea::vertical()
             .id_salt("rig_targets_scroll")
-            .max_height(160.0)
+            .max_height(180.0)
             .auto_shrink([false, true])
-            .show_rows(ui, row_height, rig_targets.len(), |ui, row_range| {
-                for (target_id, target_name, initial_skinned) in &rig_targets[row_range] {
-                    let target_id = *target_id;
-                    let mut is_skinned = *initial_skinned;
-                    ui.push_id(target_id, |ui| {
-                        if ui
-                            .checkbox(&mut is_skinned, target_name)
-                            .on_hover_text(
-                                "Include this object in character rig skinning deformation",
-                            )
-                            .changed()
-                        {
-                            super::exec_history(
-                                ui.ctx(),
-                                history,
-                                scene,
-                                Command::SetNodeRigSkinned {
-                                    node_id: target_id,
-                                    skinned: is_skinned,
-                                },
-                            );
-                        }
-                    });
+            .show(ui, |ui| {
+                if !poly_targets.is_empty() {
+                    ui.label(
+                        RichText::new("Poly Meshes (Smooth Skinning)")
+                            .size(10.0)
+                            .color(tokens::ON_SURFACE_VARIANT),
+                    );
+                    for target in &poly_targets {
+                        let target_id = target.id;
+                        let mut is_skinned = target.active_in_rig;
+                        ui.push_id(("poly_target", target_id), |ui| {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .checkbox(&mut is_skinned, &target.name)
+                                    .on_hover_text(
+                                        "Include this Poly mesh in character rig skinning deformation",
+                                    )
+                                    .changed()
+                                {
+                                    super::exec_history(
+                                        ui.ctx(),
+                                        history,
+                                        scene,
+                                        Command::SetNodeRigSkinned {
+                                            node_id: target_id,
+                                            skinned: is_skinned,
+                                        },
+                                    );
+                                }
+                                if let Some(bid) = target.bound_bone {
+                                    let bname = bones
+                                        .iter()
+                                        .find(|b| b.id == bid)
+                                        .map(|b| b.name.as_str())
+                                        .unwrap_or("Bone");
+                                    ui.label(
+                                        RichText::new(format!("[Rigid: {bname}]"))
+                                            .size(9.5)
+                                            .color(tokens::PRIMARY),
+                                    );
+                                }
+                            });
+                        });
+                    }
+                }
+                if !voxel_targets.is_empty() {
+                    if !poly_targets.is_empty() {
+                        ui.add_space(4.0);
+                    }
+                    ui.label(
+                        RichText::new("Voxel Volumes (Rigid Segment Default)")
+                            .size(10.0)
+                            .color(tokens::ON_SURFACE_VARIANT),
+                    );
+                    for target in &voxel_targets {
+                        let target_id = target.id;
+                        let mut smooth_opt_in = target.voxel_smooth;
+                        let status_tag = if let Some(bid) = target.bound_bone {
+                            let bname = bones
+                                .iter()
+                                .find(|b| b.id == bid)
+                                .map(|b| b.name.as_str())
+                                .unwrap_or("Bone");
+                            format!("Rigid -> {bname}")
+                        } else if smooth_opt_in {
+                            "Smooth Opt-In".to_string()
+                        } else {
+                            "Static (Bind Bone)".to_string()
+                        };
+                        ui.push_id(("voxel_target", target_id), |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let selected = scene.selected_node == Some(target_id);
+                                if ui
+                                    .selectable_label(selected, &target.name)
+                                    .on_hover_text(
+                                        "Select voxel volume to assign rigid bone or auto-split",
+                                    )
+                                    .clicked()
+                                {
+                                    scene.selected_node = Some(target_id);
+                                }
+                                ui.label(
+                                    RichText::new(format!("[{status_tag}]"))
+                                        .size(9.5)
+                                        .color(if target.bound_bone.is_some() {
+                                            tokens::PRIMARY
+                                        } else {
+                                            tokens::ON_SURFACE_VARIANT
+                                        }),
+                                );
+                                if ui
+                                    .checkbox(&mut smooth_opt_in, "Smooth")
+                                    .on_hover_text(
+                                        "Opt-in smooth vertex skinning (may distort voxel cubes; custom weights & morphs require Poly conversion)",
+                                    )
+                                    .changed()
+                                {
+                                    super::exec_history(
+                                        ui.ctx(),
+                                        history,
+                                        scene,
+                                        Command::SetNodeRigSkinned {
+                                            node_id: target_id,
+                                            skinned: smooth_opt_in,
+                                        },
+                                    );
+                                }
+                            });
+                        });
+                    }
                 }
             });
     }
     ui.add_space(6.0);
 
-    let selected_skinned = scene.selected_node.is_some_and(|nid| {
-        scene
-            .character_rig
-            .as_ref()
-            .is_some_and(|r| r.should_skin_node(nid))
-    });
-
     if let Some(selected_id) = scene.selected_node {
-        if let Some((node_name, is_3d_geo)) = scene.nodes.get(&selected_id).map(|node| {
-            (
-                node.name.clone(),
-                matches!(
-                    node.kind,
-                    tessel_core::NodeKind::VoxelVolume | tessel_core::NodeKind::LowPolyMesh
-                ),
-            )
-        }) {
-            if is_3d_geo {
-                let mut skinned_toggle = selected_skinned;
-                if ui
-                    .checkbox(&mut skinned_toggle, "Skinned by Rig")
-                    .on_hover_text("Toggle whether the selected object is deformed by this rig")
-                    .changed()
-                {
-                    super::exec_history(
-                        ui.ctx(),
-                        history,
-                        scene,
-                        Command::SetNodeRigSkinned {
-                            node_id: selected_id,
-                            skinned: skinned_toggle,
-                        },
-                    );
-                }
-                if !selected_skinned {
+        if let Some((node_name, node_kind)) = scene
+            .nodes
+            .get(&selected_id)
+            .map(|node| (node.name.clone(), node.kind))
+        {
+            if node_kind == tessel_core::NodeKind::VoxelVolume {
+                let mut voxel_smooth = scene
+                    .character_rig
+                    .as_ref()
+                    .is_some_and(|r| r.is_voxel_smooth_skinned(selected_id));
+                ui.label(
+                    RichText::new(format!("Voxel Rig ('{node_name}'): Rigid Segment Binding"))
+                        .strong()
+                        .size(11.0)
+                        .color(tokens::ON_SURFACE),
+                );
+                if !bones.is_empty() {
                     ui.label(
-                        RichText::new("Excluded from rig deformation.")
+                        RichText::new("Rigid Bind to Bone (default — keeps cubes crisp):")
                             .size(10.5)
                             .color(tokens::ON_SURFACE_VARIANT),
                     );
-                    ui.add_space(6.0);
-                }
-            }
-            if is_3d_geo && selected_skinned && !bones.is_empty() {
-                ui.label(
-                    RichText::new(format!("Bind '{node_name}' to Bone:"))
-                        .size(11.0)
-                        .color(tokens::ON_SURFACE_VARIANT),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .selectable_label(current_binding.is_none(), "None")
-                        .clicked()
-                    {
-                        super::exec_history(
-                            ui.ctx(),
-                            history,
-                            scene,
-                            Command::BindNodeToBone {
-                                node_id: selected_id,
-                                bone_id: None,
-                            },
-                        );
-                    }
-                    for bone in &bones {
+                    ui.horizontal_wrapped(|ui| {
                         if ui
-                            .selectable_label(current_binding == Some(bone.id), &bone.name)
+                            .selectable_label(current_binding.is_none(), "None (Static)")
                             .clicked()
                         {
                             super::exec_history(
@@ -1484,50 +1559,341 @@ fn show_character_rig_section(
                                 scene,
                                 Command::BindNodeToBone {
                                     node_id: selected_id,
-                                    bone_id: Some(bone.id),
+                                    bone_id: None,
                                 },
                             );
                         }
-                    }
-                });
-                ui.add_space(6.0);
-
+                        for bone in &bones {
+                            if ui
+                                .selectable_label(current_binding == Some(bone.id), &bone.name)
+                                .clicked()
+                            {
+                                super::exec_history(
+                                    ui.ctx(),
+                                    history,
+                                    scene,
+                                    Command::BindNodeToBone {
+                                        node_id: selected_id,
+                                        bone_id: Some(bone.id),
+                                    },
+                                );
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    let hide_src_id = egui::Id::new(("dp4_split_voxel_hide_src", selected_id));
+                    let mut hide_source = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<bool>(hide_src_id))
+                        .unwrap_or(true);
+                    ui.horizontal_wrapped(|ui| {
+                        let non_empty = scene
+                            .voxel_volumes
+                            .get(&selected_id)
+                            .is_some_and(|v| !v.is_empty());
+                        if ui
+                            .add_enabled(
+                                non_empty,
+                                egui::Button::new("Auto-Split to Rigid Bone Parts").small(),
+                            )
+                            .on_hover_text(
+                                "Partition this VoxelVolume into rigid child VoxelVolume parts, each bound to its nearest bone",
+                            )
+                            .clicked()
+                        {
+                            super::exec_history(
+                                ui.ctx(),
+                                history,
+                                scene,
+                                Command::SplitVoxelVolumeByRig {
+                                    node_id: selected_id,
+                                    regions: Vec::new(),
+                                    hide_source,
+                                },
+                            );
+                        }
+                        ui.checkbox(&mut hide_source, "Hide original");
+                    });
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(hide_src_id, hide_source));
+                }
+                ui.add_space(4.0);
+                if ui
+                    .checkbox(&mut voxel_smooth, "Opt-in Smooth Vertex Skinning")
+                    .on_hover_text(
+                        "Explicitly enable smooth multi-bone vertex skinning on this VoxelVolume (may stretch/distort cubes)",
+                    )
+                    .changed()
+                {
+                    super::exec_history(
+                        ui.ctx(),
+                        history,
+                        scene,
+                        Command::SetNodeRigSkinned {
+                            node_id: selected_id,
+                            skinned: voxel_smooth,
+                        },
+                    );
+                }
                 ui.label(
-                    RichText::new(format!("Bone Mask ('{node_name}'):"))
-                        .size(11.0)
-                        .color(tokens::ON_SURFACE_VARIANT),
+                    RichText::new(
+                        "Note: Voxel volumes use rigid segments by default and do not support custom vertex weights or morph targets.",
+                    )
+                    .size(9.5)
+                    .color(tokens::ON_SURFACE_VARIANT),
                 );
+                ui.add_space(6.0);
+            } else if node_kind == tessel_core::NodeKind::LowPolyMesh {
+                let selected_skinned = scene
+                    .character_rig
+                    .as_ref()
+                    .is_some_and(|r| r.should_skin_node_with_kind(selected_id, node_kind));
+                let node_tier = scene
+                    .render_ref_for_node(selected_id)
+                    .map(|r| r.type_file)
+                    .unwrap_or_else(|| scene.single_asset_type_file());
+                let allows_adv_weights =
+                    !node_tier.is_poly() || node_tier.allows_advanced_weight_paint();
+                let max_inf = if node_tier.is_poly() {
+                    node_tier.max_skin_influences().max(1)
+                } else {
+                    4
+                };
+                let mut skinned_toggle = selected_skinned;
                 ui.horizontal_wrapped(|ui| {
-                    if ui.selectable_label(current_mask.is_none(), "All").clicked() {
+                    if ui
+                        .checkbox(&mut skinned_toggle, "Skinned by Rig")
+                        .on_hover_text(
+                            "Toggle whether the selected Poly mesh is deformed by this rig",
+                        )
+                        .changed()
+                    {
                         super::exec_history(
                             ui.ctx(),
                             history,
                             scene,
-                            Command::SetNodeBoneMask {
+                            Command::SetNodeRigSkinned {
                                 node_id: selected_id,
-                                bone_ids: None,
+                                skinned: skinned_toggle,
                             },
                         );
                     }
-                    for bone in &bones {
-                        let in_mask = current_mask
-                            .as_ref()
-                            .is_some_and(|list| list.contains(&bone.id));
-                        if ui.selectable_label(in_mask, &bone.name).clicked() {
-                            let next_mask = toggle_bone_in_mask(current_mask.as_deref(), bone.id);
+                    let tier_tag = if allows_adv_weights {
+                        format!("Smooth {max_inf}-Bone")
+                    } else {
+                        format!("Low-Poly Hard {max_inf}-Bone")
+                    };
+                    ui.label(
+                        RichText::new(format!("[{tier_tag}]"))
+                            .size(9.5)
+                            .color(tokens::PRIMARY),
+                    );
+                });
+                if !selected_skinned {
+                    ui.label(
+                        RichText::new("Excluded from rig deformation.")
+                            .size(10.5)
+                            .color(tokens::ON_SURFACE_VARIANT),
+                    );
+                    ui.add_space(6.0);
+                } else if !bones.is_empty() {
+                    ui.label(
+                        RichText::new(format!("Bind '{node_name}' to Bone (Rigid):"))
+                            .size(11.0)
+                            .color(tokens::ON_SURFACE_VARIANT),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .selectable_label(current_binding.is_none(), "None (Auto/Weights)")
+                            .clicked()
+                        {
+                            super::exec_history(
+                                ui.ctx(),
+                                history,
+                                scene,
+                                Command::BindNodeToBone {
+                                    node_id: selected_id,
+                                    bone_id: None,
+                                },
+                            );
+                        }
+                        for bone in &bones {
+                            if ui
+                                .selectable_label(current_binding == Some(bone.id), &bone.name)
+                                .clicked()
+                            {
+                                super::exec_history(
+                                    ui.ctx(),
+                                    history,
+                                    scene,
+                                    Command::BindNodeToBone {
+                                        node_id: selected_id,
+                                        bone_id: Some(bone.id),
+                                    },
+                                );
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+
+                    let painted_count = scene
+                        .lowpoly_meshes
+                        .get(&selected_id)
+                        .map_or(0, |m| m.skin_weights.len());
+                    ui.label(
+                        RichText::new(format!(
+                            "Weight Paint Utilities ({painted_count} painted verts):"
+                        ))
+                        .size(10.5)
+                        .color(tokens::ON_SURFACE_VARIANT),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(
+                                painted_count > 0,
+                                egui::Button::new(format!("Normalize ({max_inf}B)")).small(),
+                            )
+                            .on_hover_text(format!(
+                                "Normalize painted weights and cap to {max_inf} bone influences per vertex"
+                            ))
+                            .clicked()
+                        {
+                            super::exec_history(
+                                ui.ctx(),
+                                history,
+                                scene,
+                                Command::ProcessMeshSkinWeights {
+                                    node_id: selected_id,
+                                    op: tessel_core::MeshWeightOp::Normalize {
+                                        max_influences: max_inf,
+                                    },
+                                },
+                            );
+                        }
+                        if ui
+                            .add_enabled(
+                                painted_count > 0 && allows_adv_weights,
+                                egui::Button::new("Smooth").small(),
+                            )
+                            .on_hover_text(if allows_adv_weights {
+                                "Smooth painted weights across neighboring vertices"
+                            } else {
+                                "Smooth weight blending requires Low-Mid-Poly or higher tier"
+                            })
+                            .clicked()
+                        {
+                            super::exec_history(
+                                ui.ctx(),
+                                history,
+                                scene,
+                                Command::ProcessMeshSkinWeights {
+                                    node_id: selected_id,
+                                    op: tessel_core::MeshWeightOp::Smooth {
+                                        iterations: 2,
+                                        factor: 0.45,
+                                        max_influences: max_inf,
+                                    },
+                                },
+                            );
+                        }
+                        if ui
+                            .add_enabled(
+                                painted_count > 0 && allows_adv_weights,
+                                egui::Button::new("Mirror L→R").small(),
+                            )
+                            .on_hover_text(if allows_adv_weights {
+                                "Mirror painted vertex weights from +X (Left) to -X (Right) swapping Left/Right bones"
+                            } else {
+                                "Mirror X weights requires Low-Mid-Poly or higher tier"
+                            })
+                            .clicked()
+                        {
+                            super::exec_history(
+                                ui.ctx(),
+                                history,
+                                scene,
+                                Command::ProcessMeshSkinWeights {
+                                    node_id: selected_id,
+                                    op: tessel_core::MeshWeightOp::MirrorX {
+                                        left_to_right: true,
+                                    },
+                                },
+                            );
+                        }
+                        if ui
+                            .add_enabled(
+                                painted_count > 0 && allows_adv_weights,
+                                egui::Button::new("Mirror R→L").small(),
+                            )
+                            .on_hover_text(if allows_adv_weights {
+                                "Mirror painted vertex weights from -X (Right) to +X (Left) swapping Right/Left bones"
+                            } else {
+                                "Mirror X weights requires Low-Mid-Poly or higher tier"
+                            })
+                            .clicked()
+                        {
+                            super::exec_history(
+                                ui.ctx(),
+                                history,
+                                scene,
+                                Command::ProcessMeshSkinWeights {
+                                    node_id: selected_id,
+                                    op: tessel_core::MeshWeightOp::MirrorX {
+                                        left_to_right: false,
+                                    },
+                                },
+                            );
+                        }
+                    });
+                    if !allows_adv_weights {
+                        ui.label(
+                            RichText::new(
+                                "Low-Poly tier uses Rigid Bone Binding / Hard 1–2 Bone skinning. Upgrade to Low-Mid-Poly+ for 4-bone Smooth & Mirror X weights.",
+                            )
+                            .size(9.5)
+                            .color(tokens::ON_SURFACE_VARIANT),
+                        );
+                    }
+                    ui.add_space(6.0);
+
+                    ui.label(
+                        RichText::new(format!("Bone Mask ('{node_name}'):"))
+                            .size(11.0)
+                            .color(tokens::ON_SURFACE_VARIANT),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.selectable_label(current_mask.is_none(), "All").clicked() {
                             super::exec_history(
                                 ui.ctx(),
                                 history,
                                 scene,
                                 Command::SetNodeBoneMask {
                                     node_id: selected_id,
-                                    bone_ids: next_mask,
+                                    bone_ids: None,
                                 },
                             );
                         }
-                    }
-                });
-                ui.add_space(6.0);
+                        for bone in &bones {
+                            let in_mask = current_mask
+                                .as_ref()
+                                .is_some_and(|list| list.contains(&bone.id));
+                            if ui.selectable_label(in_mask, &bone.name).clicked() {
+                                let next_mask =
+                                    toggle_bone_in_mask(current_mask.as_deref(), bone.id);
+                                super::exec_history(
+                                    ui.ctx(),
+                                    history,
+                                    scene,
+                                    Command::SetNodeBoneMask {
+                                        node_id: selected_id,
+                                        bone_ids: next_mask,
+                                    },
+                                );
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
             }
         }
     }
@@ -3477,32 +3843,69 @@ fn show_transform_section(
                         }
                     });
                 }
-                if scene.active_mode != AppMode::Character
-                    && scene.nodes.get(&node_id).is_some_and(|n| {
-                        matches!(
-                            n.kind,
-                            tessel_core::NodeKind::VoxelVolume | tessel_core::NodeKind::LowPolyMesh
-                        )
-                    })
-                {
-                    if let Some(mut skinned) = scene
-                        .character_rig
-                        .as_ref()
-                        .map(|r| r.should_skin_node(node_id))
-                    {
-                        if ui
-                            .checkbox(&mut skinned, "Skinned by Rig")
-                            .on_hover_text(
-                                "Toggle whether this object is deformed by the active character rig",
+                if scene.active_mode != AppMode::Character {
+                    let kind_opt = scene.nodes.get(&node_id).map(|n| n.kind);
+                    if kind_opt == Some(tessel_core::NodeKind::LowPolyMesh) {
+                        if let Some(mut skinned) = scene.character_rig.as_ref().map(|r| {
+                            r.should_skin_node_with_kind(
+                                node_id,
+                                tessel_core::NodeKind::LowPolyMesh,
                             )
-                            .changed()
+                        }) {
+                            if ui
+                                .checkbox(&mut skinned, "Skinned by Rig")
+                                .on_hover_text(
+                                    "Toggle whether this Poly mesh is deformed by the active character rig",
+                                )
+                                .changed()
+                            {
+                                super::exec_history(
+                                    ui.ctx(),
+                                    history,
+                                    scene,
+                                    Command::SetNodeRigSkinned { node_id, skinned },
+                                );
+                            }
+                        }
+                    } else if kind_opt == Some(tessel_core::NodeKind::VoxelVolume) {
+                        if let Some((rigid_bone_name, mut voxel_smooth)) =
+                            scene.character_rig.as_ref().map(|r| {
+                                let bname = r
+                                    .bindings
+                                    .iter()
+                                    .find(|b| b.node_id == node_id)
+                                    .and_then(|b| r.bone(b.bone_id))
+                                    .map(|b| b.name.clone());
+                                (bname, r.is_voxel_smooth_skinned(node_id))
+                            })
                         {
-                            super::exec_history(
-                                ui.ctx(),
-                                history,
-                                scene,
-                                Command::SetNodeRigSkinned { node_id, skinned },
+                            let status = match rigid_bone_name {
+                                Some(bn) => format!("Voxel Rig: Rigid -> {bn}"),
+                                None if voxel_smooth => "Voxel Rig: Smooth Opt-In".to_string(),
+                                None => "Voxel Rig: Static (Rigid Default)".to_string(),
+                            };
+                            ui.label(
+                                RichText::new(status)
+                                    .size(10.5)
+                                    .color(tokens::ON_SURFACE_VARIANT),
                             );
+                            if ui
+                                .checkbox(&mut voxel_smooth, "Opt-in Smooth Voxel Skinning")
+                                .on_hover_text(
+                                    "Voxel volumes default to Rigid Segment Binding so cubes stay blocky; smooth vertex skinning is opt-in and does not support custom weights or morphs",
+                                )
+                                .changed()
+                            {
+                                super::exec_history(
+                                    ui.ctx(),
+                                    history,
+                                    scene,
+                                    Command::SetNodeRigSkinned {
+                                        node_id,
+                                        skinned: voxel_smooth,
+                                    },
+                                );
+                            }
                         }
                     }
                 }
@@ -4063,6 +4466,17 @@ fn show_transform_section(
                 }
                 ui.add_space(6.0);
             }
+            let explicit_morph_tier = scene
+                .render_ref_for_node(node_id)
+                .map(|r| r.type_file)
+                .or_else(|| {
+                    scene
+                        .render_refs
+                        .get(&tessel_core::GroupPath::single_asset_root())
+                        .map(|r| r.type_file)
+                });
+            let allows_morphs =
+                explicit_morph_tier.is_none_or(|t| !t.is_poly() || t.allows_morph_targets());
             let morph_entries: Vec<(String, f32)> = scene
                 .lowpoly_meshes
                 .get(&node_id)
@@ -4073,107 +4487,123 @@ fn show_transform_section(
                         .collect()
                 })
                 .unwrap_or_default();
-            if !morph_entries.is_empty() {
+            if !morph_entries.is_empty() || !allows_morphs {
                 ui.label(
                     RichText::new("Morph Targets / Blend Shapes")
                         .strong()
                         .size(12.0)
                         .color(tokens::ON_SURFACE),
                 );
-                let can_key_morph = scene
-                    .character_rig
-                    .as_ref()
-                    .is_some_and(|r| !r.animations.is_empty());
-                for (m_name, cur_w) in morph_entries {
-                    ui.push_id(&m_name, |ui| {
-                        let mut w = cur_w;
-                        let has_key_at_playhead = scene.character_rig.as_ref().is_some_and(|rig| {
-                            let play_t = rig.active_clip_time();
-                            rig.animations
-                                .get(rig.active_animation)
-                                .is_some_and(|clip| {
-                                    clip.morph_tracks.iter().any(|tr| {
-                                        tr.node == node_id
-                                            && tr.target == m_name
-                                            && tr
-                                                .keys
-                                                .iter()
-                                                .any(|k| (k.time_secs - play_t).abs() <= 1e-3)
-                                    })
-                                })
-                        });
-                        ui.horizontal(|ui| {
-                            let resp = ui.add(egui::Slider::new(&mut w, 0.0..=1.0).text(&m_name));
-                            if resp.changed() || resp.drag_stopped() {
-                                let target_name = m_name.clone();
-                                super::commit_debounced_command(
-                                    ui.ctx(),
-                                    egui::Id::new(("morph_weight_debounce", node_id, &m_name)),
-                                    history,
-                                    scene,
-                                    resp.changed(),
-                                    resp.dragged(),
-                                    resp.drag_stopped(),
-                                    |_| {
-                                        Some(Command::SetMorphDefaultWeight {
-                                            node_id,
-                                            name: target_name.clone(),
-                                            weight: cur_w,
+                if !allows_morphs {
+                    ui.label(
+                        RichText::new(
+                            "Morph Targets require Low-Mid-Poly or higher tier (Low-Poly uses rigid/hard-weight animation).",
+                        )
+                        .size(10.0)
+                        .color(tokens::ON_SURFACE_VARIANT),
+                    );
+                }
+                let can_key_morph = allows_morphs
+                    && scene
+                        .character_rig
+                        .as_ref()
+                        .is_some_and(|r| !r.animations.is_empty());
+                ui.add_enabled_ui(allows_morphs, |ui| {
+                    for (m_name, cur_w) in morph_entries {
+                        ui.push_id(&m_name, |ui| {
+                            let mut w = cur_w;
+                            let has_key_at_playhead =
+                                scene.character_rig.as_ref().is_some_and(|rig| {
+                                    let play_t = rig.active_clip_time();
+                                    rig.animations
+                                        .get(rig.active_animation)
+                                        .is_some_and(|clip| {
+                                            clip.morph_tracks.iter().any(|tr| {
+                                                tr.node == node_id
+                                                    && tr.target == m_name
+                                                    && tr.keys.iter().any(|k| {
+                                                        (k.time_secs - play_t).abs() <= 1e-3
+                                                    })
+                                            })
                                         })
-                                    },
-                                    Command::SetMorphDefaultWeight {
-                                        node_id,
-                                        name: m_name.clone(),
-                                        weight: w,
-                                    },
-                                );
-                            }
-                            if ui
-                                .add_enabled(can_key_morph, egui::Button::new("Key").small())
-                                .on_hover_text("Keyframe morph weight")
-                                .clicked()
-                            {
-                                if let Some(rig) = &scene.character_rig {
-                                    let clip_index = rig.active_animation;
-                                    let time_secs = rig.active_clip_time();
-                                    super::exec_history(
+                                });
+                            ui.horizontal(|ui| {
+                                let resp =
+                                    ui.add(egui::Slider::new(&mut w, 0.0..=1.0).text(&m_name));
+                                if resp.changed() || resp.drag_stopped() {
+                                    let target_name = m_name.clone();
+                                    super::commit_debounced_command(
                                         ui.ctx(),
+                                        egui::Id::new(("morph_weight_debounce", node_id, &m_name)),
                                         history,
                                         scene,
-                                        Command::SetMorphWeightKeyframe {
-                                            clip_index,
+                                        resp.changed(),
+                                        resp.dragged(),
+                                        resp.drag_stopped(),
+                                        |_| {
+                                            Some(Command::SetMorphDefaultWeight {
+                                                node_id,
+                                                name: target_name.clone(),
+                                                weight: cur_w,
+                                            })
+                                        },
+                                        Command::SetMorphDefaultWeight {
                                             node_id,
-                                            target: m_name.clone(),
-                                            time_secs,
+                                            name: m_name.clone(),
                                             weight: w,
                                         },
                                     );
                                 }
-                            }
-                            if ui
-                                .add_enabled(has_key_at_playhead, egui::Button::new("-Key").small())
-                                .on_hover_text("Remove morph weight keyframe at playhead")
-                                .clicked()
-                            {
-                                if let Some(rig) = &scene.character_rig {
-                                    let clip_index = rig.active_animation;
-                                    let time_secs = rig.active_clip_time();
-                                    super::exec_history(
-                                        ui.ctx(),
-                                        history,
-                                        scene,
-                                        Command::RemoveMorphWeightKeyframe {
-                                            clip_index,
-                                            node_id,
-                                            target: m_name.clone(),
-                                            time_secs,
-                                        },
-                                    );
+                                if ui
+                                    .add_enabled(can_key_morph, egui::Button::new("Key").small())
+                                    .on_hover_text("Keyframe morph weight")
+                                    .clicked()
+                                {
+                                    if let Some(rig) = &scene.character_rig {
+                                        let clip_index = rig.active_animation;
+                                        let time_secs = rig.active_clip_time();
+                                        super::exec_history(
+                                            ui.ctx(),
+                                            history,
+                                            scene,
+                                            Command::SetMorphWeightKeyframe {
+                                                clip_index,
+                                                node_id,
+                                                target: m_name.clone(),
+                                                time_secs,
+                                                weight: w,
+                                            },
+                                        );
+                                    }
                                 }
-                            }
+                                if ui
+                                    .add_enabled(
+                                        has_key_at_playhead,
+                                        egui::Button::new("-Key").small(),
+                                    )
+                                    .on_hover_text("Remove morph weight keyframe at playhead")
+                                    .clicked()
+                                {
+                                    if let Some(rig) = &scene.character_rig {
+                                        let clip_index = rig.active_animation;
+                                        let time_secs = rig.active_clip_time();
+                                        super::exec_history(
+                                            ui.ctx(),
+                                            history,
+                                            scene,
+                                            Command::RemoveMorphWeightKeyframe {
+                                                clip_index,
+                                                node_id,
+                                                target: m_name.clone(),
+                                                time_secs,
+                                            },
+                                        );
+                                    }
+                                }
+                            });
                         });
-                    });
-                }
+                    }
+                });
                 ui.add_space(6.0);
             }
             show_decal_properties_section(ui, scene, history, node_id);
@@ -6691,6 +7121,209 @@ fn show_voxel_volume_section(
     });
 
     ui.ctx().data_mut(|d| d.insert_temp(state_id, ops_ui));
+
+    // 5. Voxel Flipbook / Frame-Swap Animation (`RV-02`)
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new("Voxel Flipbook / Frame-Swap")
+            .strong()
+            .size(11.5)
+            .color(tokens::ON_SURFACE),
+    );
+    ui.add_space(3.0);
+
+    // Tick ephemeral preview playback when playing.
+    let dt = ui.input(|i| i.stable_dt);
+    let next_preview_frame = scene.voxel_flipbooks.get_mut(&node_id).and_then(|fb| {
+        let next = fb.advance_playback(dt);
+        if fb.playing && fb.frames.len() > 1 {
+            let period_ms = (1000.0 / fb.clamped_fps()).clamp(16.0, 500.0) as u64;
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(period_ms.min(33)));
+        }
+        next
+    });
+    if let Some(next_idx) = next_preview_frame {
+        if let Some(cur_vol) = scene.voxel_volumes.get(&node_id).cloned() {
+            if let Some(fb) = scene.voxel_flipbooks.get_mut(&node_id) {
+                if let Some(cur_f) = fb.frames.get_mut(fb.active_frame) {
+                    cur_f.volume = cur_vol;
+                }
+                if let Some(target_f) = fb.frames.get(next_idx) {
+                    let swapped = target_f.volume.clone();
+                    fb.active_frame = next_idx;
+                    scene.voxel_volumes.insert(node_id, swapped);
+                    scene.mark_modified();
+                }
+            }
+        }
+    }
+
+    let (fb_frame_count, fb_active, mut fb_fps, mut fb_looping, fb_playing, fb_names) = scene
+        .voxel_flipbooks
+        .get(&node_id)
+        .map(|fb| {
+            (
+                fb.frames.len(),
+                fb.active_frame,
+                fb.fps,
+                fb.looping,
+                fb.playing,
+                fb.frames
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| (i, f.name.clone()))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .unwrap_or_else(|| (1, 0, 8.0, true, false, vec![(0, "Frame 1".to_string())]));
+
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .small_button("+ Empty")
+            .on_hover_text("Add a blank voxel flipbook frame")
+            .clicked()
+        {
+            super::exec_history(
+                ui.ctx(),
+                history,
+                scene,
+                Command::AddVoxelFlipbookFrame {
+                    node_id,
+                    name: None,
+                    duplicate_current: false,
+                },
+            );
+        }
+        if ui
+            .small_button("+ Dup")
+            .on_hover_text("Duplicate current voxel frame into a new flipbook frame")
+            .clicked()
+        {
+            super::exec_history(
+                ui.ctx(),
+                history,
+                scene,
+                Command::AddVoxelFlipbookFrame {
+                    node_id,
+                    name: None,
+                    duplicate_current: true,
+                },
+            );
+        }
+        if ui
+            .add_enabled(fb_frame_count > 1, egui::Button::new("Del Frame").small())
+            .on_hover_text("Remove the active flipbook frame")
+            .clicked()
+        {
+            super::exec_history(
+                ui.ctx(),
+                history,
+                scene,
+                Command::RemoveVoxelFlipbookFrame {
+                    node_id,
+                    frame_index: fb_active,
+                },
+            );
+        }
+        if ui
+            .add_enabled(
+                fb_frame_count > 1,
+                egui::Button::new(if fb_playing { "Stop" } else { "Play" }).small(),
+            )
+            .on_hover_text("Preview stop-motion voxel flipbook animation")
+            .clicked()
+        {
+            if let Some(fb) = scene.voxel_flipbooks.get_mut(&node_id) {
+                fb.playing = !fb.playing;
+                fb.playback_accum_secs = 0.0;
+                if fb.playing {
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+    });
+
+    if fb_frame_count > 1 {
+        ui.horizontal_wrapped(|ui| {
+            for (idx, fname) in &fb_names {
+                if ui
+                    .selectable_label(*idx == fb_active, format!("{} ({})", idx + 1, fname))
+                    .clicked()
+                    && *idx != fb_active
+                {
+                    super::exec_history(
+                        ui.ctx(),
+                        history,
+                        scene,
+                        Command::SetVoxelFlipbookFrame {
+                            node_id,
+                            frame_index: *idx,
+                        },
+                    );
+                }
+            }
+        });
+        let fps_resp = ui
+            .horizontal(|ui| {
+                let r1 = ui.add(
+                    egui::DragValue::new(&mut fb_fps)
+                        .speed(0.5)
+                        .range(
+                            tessel_core::MIN_VOXEL_FLIPBOOK_FPS
+                                ..=tessel_core::MAX_VOXEL_FLIPBOOK_FPS,
+                        )
+                        .prefix("FPS "),
+                );
+                let r2 = ui.checkbox(&mut fb_looping, "Loop");
+                r1.changed() || r2.changed()
+            })
+            .inner;
+        if fps_resp {
+            super::exec_history(
+                ui.ctx(),
+                history,
+                scene,
+                Command::SetVoxelFlipbookFps {
+                    node_id,
+                    fps: fb_fps,
+                    looping: fb_looping,
+                },
+            );
+        }
+    }
+
+    // 6. Rigid Voxel Rig Auto-Split shortcut when a CharacterRig exists (`RV-02`).
+    if scene
+        .character_rig
+        .as_ref()
+        .is_some_and(|r| !r.bones.is_empty())
+    {
+        ui.add_space(4.0);
+        if ui
+            .add_enabled(
+                voxel_count > 0,
+                egui::Button::new("Auto-Split by Rig (Rigid Parts)").small(),
+            )
+            .on_hover_text(
+                "Split this VoxelVolume into per-bone rigid child VoxelVolume parts bound to the active CharacterRig",
+            )
+            .clicked()
+        {
+            super::exec_history(
+                ui.ctx(),
+                history,
+                scene,
+                Command::SplitVoxelVolumeByRig {
+                    node_id,
+                    regions: Vec::new(),
+                    hide_source: true,
+                },
+            );
+        }
+    }
 }
 
 fn show_voxel_convert_to_lowpoly_section(

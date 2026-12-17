@@ -591,7 +591,7 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
                     n.kind,
                     tessel_core::NodeKind::VoxelVolume | tessel_core::NodeKind::LowPolyMesh
                 )
-                .then(|| rig.should_skin_node(n.id))
+                .then(|| rig.should_skin_node_with_kind(n.id, n.kind))
             });
             let mut obj = json!({
                 "id": n.id.0,

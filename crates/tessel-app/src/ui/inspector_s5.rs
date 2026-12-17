@@ -1679,9 +1679,32 @@ fn show_cloth_grid_sub(
         let mesh_nodes: Vec<(NodeId, String)> = scene
             .nodes
             .values()
-            .filter(|n| matches!(n.kind, NodeKind::LowPolyMesh | NodeKind::VoxelVolume))
+            .filter(|n| n.kind == NodeKind::LowPolyMesh)
             .map(|n| (n.id, n.name.clone()))
             .collect();
+        let explicit_tier = scene
+            .active_lowpoly_node()
+            .and_then(|nid| scene.render_ref_for_node(nid))
+            .map(|r| r.type_file)
+            .or_else(|| {
+                scene
+                    .render_refs
+                    .get(&tessel_core::GroupPath::single_asset_root())
+                    .map(|r| r.type_file)
+            });
+        let allows_cloth = match explicit_tier {
+            Some(tier) => tier.allows_cloth_bone_grid(),
+            None => !(scene.lowpoly_meshes.is_empty() && !scene.voxel_volumes.is_empty()),
+        };
+        if !allows_cloth {
+            ui.label(
+                RichText::new(
+                    "Cloth Bone Grid requires Low-Mid-Poly..Mid-High-Poly tier (Low-Poly & Voxel use rigid/hard-weight bones).",
+                )
+                .size(10.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+            );
+        }
         st.grid_parent_bone = st
             .grid_parent_bone
             .filter(|bid| bones.iter().any(|(i, _)| i == bid));
@@ -1769,7 +1792,15 @@ fn show_cloth_grid_sub(
                     }
                 });
         });
-        if ui.small_button("Create Cloth Grid").clicked() {
+        if ui
+            .add_enabled(allows_cloth, egui::Button::new("Create Cloth Grid").small())
+            .on_hover_text(if allows_cloth {
+                "Generate cloth bone grid on active rig"
+            } else {
+                "Cloth Bone Grid is restricted to Low-Mid-Poly or higher Poly tiers"
+            })
+            .clicked()
+        {
             let prefix = if st.grid_prefix.trim().is_empty() {
                 "Cloth".to_string()
             } else {

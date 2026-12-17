@@ -117,6 +117,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             });
             let pixel_canvas = scene.pixel_canvases.remove(id);
             let voxel_volume = scene.voxel_volumes.remove(id);
+            let voxel_flipbook = scene.voxel_flipbooks.remove(id);
             let lowpoly_mesh = scene.lowpoly_meshes.remove(id);
             let previous_extras = scene.node_extras.remove(id);
             let previous_collision_hull = scene.collision_hulls.remove(id);
@@ -156,6 +157,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             if let Some(rig) = scene.character_rig.as_mut() {
                 let has_refs = rig.bindings.iter().any(|b| b.node_id == *id)
                     || rig.unrigged_nodes.contains(id)
+                    || rig.smooth_skinned_voxel_nodes.contains(id)
                     || rig.node_bone_masks.contains_key(id)
                     || rig.node_visibility.contains_key(id)
                     || rig.node_transform_overrides.contains_key(id)
@@ -171,6 +173,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     previous_rig = Some(Box::new(rig.clone()));
                     rig.bindings.retain(|b| b.node_id != *id);
                     rig.unrigged_nodes.remove(id);
+                    rig.smooth_skinned_voxel_nodes.remove(id);
                     rig.node_bone_masks.remove(id);
                     rig.node_visibility.remove(id);
                     rig.node_transform_overrides.remove(id);
@@ -188,6 +191,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 node: Box::new(node),
                 pixel_canvas: pixel_canvas.map(Box::new),
                 voxel_volume: voxel_volume.map(Arc::new),
+                voxel_flipbook: voxel_flipbook.map(Box::new),
                 lowpoly_mesh,
                 previous_selection,
                 previous_selected_face,
@@ -471,6 +475,9 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             if let Some(volume) = scene.voxel_volumes.get(node_id).cloned() {
                 scene.voxel_volumes.insert(id, volume);
             }
+            if let Some(fb) = scene.voxel_flipbooks.get(node_id).cloned() {
+                scene.voxel_flipbooks.insert(id, fb);
+            }
             if let Some(mat_ov) = scene.node_material_overrides.get(node_id).copied() {
                 scene.node_material_overrides.insert(id, mat_ov);
             }
@@ -498,6 +505,9 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 }
                 if rig.unrigged_nodes.contains(node_id) {
                     rig.unrigged_nodes.insert(id);
+                }
+                if rig.smooth_skinned_voxel_nodes.contains(node_id) {
+                    rig.smooth_skinned_voxel_nodes.insert(id);
                 }
             }
             scene.selected_node = Some(id);

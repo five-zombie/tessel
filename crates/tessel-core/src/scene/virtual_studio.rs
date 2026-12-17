@@ -200,6 +200,9 @@ pub fn extract_virtual_studio_group(
         if let Some(vol) = main_scene.voxel_volumes.get(&nid) {
             isolated.voxel_volumes.insert(nid, vol.clone());
         }
+        if let Some(fb) = main_scene.voxel_flipbooks.get(&nid) {
+            isolated.voxel_flipbooks.insert(nid, fb.clone());
+        }
         if let Some(canvas) = main_scene.pixel_canvases.get(&nid) {
             isolated.pixel_canvases.insert(nid, canvas.clone());
         }
@@ -236,7 +239,7 @@ pub fn extract_virtual_studio_group(
             || source_node_ids.iter().any(|id| {
                 (main_scene.lowpoly_meshes.contains_key(id)
                     || main_scene.voxel_volumes.contains_key(id))
-                    && rig.should_skin_node(*id)
+                    && rig.should_skin_node_in_scene(main_scene, *id)
                     && main_scene.render_refs.len() <= 1
             })
     });
@@ -438,6 +441,14 @@ pub fn merge_virtual_studio_into_main(
                 next.voxel_volumes.remove(&target_id);
             }
         }
+        match edited_scene.voxel_flipbooks.get(&edited_id) {
+            Some(fb) => {
+                next.voxel_flipbooks.insert(target_id, fb.clone());
+            }
+            None => {
+                next.voxel_flipbooks.remove(&target_id);
+            }
+        }
         match edited_scene.pixel_canvases.get(&edited_id) {
             Some(c) => {
                 next.pixel_canvases.insert(target_id, c.clone());
@@ -541,6 +552,7 @@ fn remove_node_completely(scene: &mut SceneState, id: NodeId) {
     scene.nodes.remove(&id);
     scene.lowpoly_meshes.remove(&id);
     scene.voxel_volumes.remove(&id);
+    scene.voxel_flipbooks.remove(&id);
     scene.pixel_canvases.remove(&id);
     scene.scene_lights.remove(&id);
     scene.decals.remove(&id);
@@ -551,6 +563,7 @@ fn remove_node_completely(scene: &mut SceneState, id: NodeId) {
     if let Some(rig) = scene.character_rig.as_mut() {
         rig.bindings.retain(|b| b.node_id != id);
         rig.unrigged_nodes.remove(&id);
+        rig.smooth_skinned_voxel_nodes.remove(&id);
     }
     for entry in scene.render_refs.values_mut() {
         if entry.root_node_id == Some(id) {

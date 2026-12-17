@@ -34,7 +34,7 @@ pub const GROUPED_TOOL_NAMES: [&str; 16] = [
     "character_anim",
 ];
 
-/// Complete 1:1 canonical dispatch table covering all 267 legacy tools across the 16 domain tools.
+/// Complete 1:1 canonical dispatch table covering all 271 legacy tools across the 16 domain tools.
 pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
     // -------------------------------------------------------------------------
     // 1. project (13) — ToolMode::Project
@@ -767,6 +767,36 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
     },
     GroupedActionEntry {
         group: "voxel",
+        action: "split_by_rig",
+        legacy_name: "voxel_split_by_rig",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "voxel",
+        action: "flipbook_add_frame",
+        legacy_name: "voxel_flipbook_add_frame",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "voxel",
+        action: "flipbook_set_frame",
+        legacy_name: "voxel_flipbook_set_frame",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "voxel",
+        action: "flipbook_set_fps",
+        legacy_name: "voxel_flipbook_set_fps",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "voxel",
+        action: "sdf_cutout",
+        legacy_name: "mesh_sdf_cutout",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "voxel",
         action: "convert_to_lowpoly",
         legacy_name: "voxel_convert_to_lowpoly",
         inner_action_key: None,
@@ -870,14 +900,8 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         legacy_name: "mesh_import",
         inner_action_key: None,
     },
-    GroupedActionEntry {
-        group: "mesh_create",
-        action: "simulate_rope_whip",
-        legacy_name: "mesh_simulate_rope_whip",
-        inner_action_key: None,
-    },
     // -------------------------------------------------------------------------
-    // 13. mesh_edit (44) — ToolMode::Poly
+    // 13. mesh_edit (43) — ToolMode::Poly
     // -------------------------------------------------------------------------
     GroupedActionEntry {
         group: "mesh_edit",
@@ -1105,12 +1129,6 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         group: "mesh_edit",
         action: "bridge",
         legacy_name: "mesh_bridge",
-        inner_action_key: None,
-    },
-    GroupedActionEntry {
-        group: "mesh_edit",
-        action: "sdf_cutout",
-        legacy_name: "mesh_sdf_cutout",
         inner_action_key: None,
     },
     GroupedActionEntry {
@@ -1463,6 +1481,12 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
     },
     GroupedActionEntry {
         group: "character_rig",
+        action: "simulate_rope_whip",
+        legacy_name: "mesh_simulate_rope_whip",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "character_rig",
         action: "export_rig",
         legacy_name: "character_export_rig",
         inner_action_key: None,
@@ -1761,10 +1785,20 @@ pub fn resolve_grouped_tool_call(
         }
     };
 
-    let Some(entry) = GROUPED_TOOL_DISPATCH
+    // Backward-compatible hidden aliases for domain-rehomed actions (`PL-06`).
+    let entry_opt = GROUPED_TOOL_DISPATCH
         .iter()
         .find(|e| e.group == name && e.action == action)
-    else {
+        .or_else(|| match (name, action) {
+            ("mesh_edit", "sdf_cutout") => GROUPED_TOOL_DISPATCH
+                .iter()
+                .find(|e| e.legacy_name == "mesh_sdf_cutout"),
+            ("mesh_create", "simulate_rope_whip") => GROUPED_TOOL_DISPATCH
+                .iter()
+                .find(|e| e.legacy_name == "mesh_simulate_rope_whip"),
+            _ => None,
+        });
+    let Some(entry) = entry_opt else {
         return Err(AiError::InvalidArguments(format!(
             "unknown action '{action}' for tool '{name}'; valid actions: [{}]",
             valid_actions_list()
