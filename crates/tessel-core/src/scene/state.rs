@@ -2277,6 +2277,22 @@ impl SceneState {
         true
     }
 
+    /// Steps the active frame of a `PixelCanvas` during live timeline playback without recording
+    /// an undo entry (`PX2`). Returns `true` when the active frame changed and viewport needs repaint.
+    pub fn set_pixel_playback_frame(&mut self, node_id: NodeId, frame: usize) -> bool {
+        let Some(canvas) = self.pixel_canvases.get_mut(&node_id) else {
+            return false;
+        };
+        if frame >= canvas.frames.len() || canvas.active_frame == frame {
+            return false;
+        }
+        canvas.active_frame = frame;
+        canvas.mark_full_dirty();
+        self.bump_geometry_gen();
+        self.mark_command_revision();
+        true
+    }
+
     /// Returns the live per-node transform delta override from either the active `CharacterRig`
     /// or standalone [`SceneAnimationState`] (`CH-01`).
     pub fn effective_node_transform_override(

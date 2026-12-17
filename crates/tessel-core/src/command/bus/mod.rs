@@ -546,6 +546,41 @@ pub enum Command {
         enabled: bool,
         settings: crate::pixel::OnionSkinSettings,
     },
+    DeletePixelLayer {
+        node_id: NodeId,
+        frame: FrameIndex,
+        layer_id: LayerId,
+    },
+    RenamePixelLayer {
+        node_id: NodeId,
+        frame: FrameIndex,
+        layer_id: LayerId,
+        name: String,
+    },
+    ReorderPixelLayer {
+        node_id: NodeId,
+        frame: FrameIndex,
+        from_index: usize,
+        to_index: usize,
+    },
+    MergePixelLayerDown {
+        node_id: NodeId,
+        frame: FrameIndex,
+        layer_id: LayerId,
+    },
+    DeletePixelFrame {
+        node_id: NodeId,
+        frame: FrameIndex,
+    },
+    DuplicatePixelFrame {
+        node_id: NodeId,
+        frame: FrameIndex,
+    },
+    ReorderPixelFrame {
+        node_id: NodeId,
+        from_index: usize,
+        to_index: usize,
+    },
     UpdateAnimationClipMeta {
         clip_index: usize,
         name: Option<String>,
@@ -1394,6 +1429,48 @@ pub enum UndoDelta {
         node_id: NodeId,
         previous: Box<PixelCanvas>,
     },
+    RestorePixelLayer {
+        node_id: NodeId,
+        frame: FrameIndex,
+        index: usize,
+        layer: Box<PixelLayer>,
+        previous_active: usize,
+    },
+    RestorePixelLayerName {
+        node_id: NodeId,
+        frame: FrameIndex,
+        layer_id: LayerId,
+        previous: String,
+    },
+    RestorePixelLayerOrder {
+        node_id: NodeId,
+        frame: FrameIndex,
+        from_index: usize,
+        to_index: usize,
+        previous_active: usize,
+    },
+    RestorePixelFrame {
+        node_id: NodeId,
+        frame: FrameIndex,
+        previous: Box<PixelFrame>,
+    },
+    RestoreDeletedPixelFrame {
+        node_id: NodeId,
+        index: usize,
+        frame: Box<PixelFrame>,
+        previous_active: usize,
+    },
+    RemoveInsertedPixelFrame {
+        node_id: NodeId,
+        index: usize,
+        previous_active: usize,
+    },
+    RestorePixelFrameOrder {
+        node_id: NodeId,
+        from_index: usize,
+        to_index: usize,
+        previous_active: usize,
+    },
     RestoreMeshProxyNormals {
         node_id: NodeId,
         previous: std::collections::BTreeMap<usize, glam::Vec3>,
@@ -1668,7 +1745,14 @@ impl Command {
             | Self::SetPixelFps { .. }
             | Self::SetPixelLayerOpacity { .. }
             | Self::SetPixelOnionSkin { .. }
-            | Self::SetPixelOnionSkinSettings { .. } => pixel_cmd::apply(self, scene),
+            | Self::SetPixelOnionSkinSettings { .. }
+            | Self::DeletePixelLayer { .. }
+            | Self::RenamePixelLayer { .. }
+            | Self::ReorderPixelLayer { .. }
+            | Self::MergePixelLayerDown { .. }
+            | Self::DeletePixelFrame { .. }
+            | Self::DuplicatePixelFrame { .. }
+            | Self::ReorderPixelFrame { .. } => pixel_cmd::apply(self, scene),
             Self::CreatePrimitiveMesh { .. }
             | Self::CreateTerrainMesh { .. }
             | Self::CreateCurveTubeMesh { .. }
@@ -1980,6 +2064,13 @@ pub(super) fn bump_generation_counters_for_delta(delta: &UndoDelta, scene: &mut 
         | UndoDelta::RestorePixelOnionSkin { .. }
         | UndoDelta::RestorePixelOnionSkinSettings { .. }
         | UndoDelta::RestorePixelCanvas { .. }
+        | UndoDelta::RestorePixelLayer { .. }
+        | UndoDelta::RestorePixelLayerName { .. }
+        | UndoDelta::RestorePixelLayerOrder { .. }
+        | UndoDelta::RestorePixelFrame { .. }
+        | UndoDelta::RestoreDeletedPixelFrame { .. }
+        | UndoDelta::RemoveInsertedPixelFrame { .. }
+        | UndoDelta::RestorePixelFrameOrder { .. }
         | UndoDelta::RestoreMeshProxyNormals { .. }
         | UndoDelta::RestoreNodeExtras { .. }
         | UndoDelta::RestoreCollisionHull { .. }

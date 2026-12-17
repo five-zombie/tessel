@@ -275,16 +275,52 @@ pub fn show_timeline(ctx: &egui::Context, scene: &mut SceneState, history: &mut 
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct PixelTimelinePlayback {
+    playing: bool,
+    last_step_time: Option<f64>,
+}
+
 fn show_pixel_timeline(ctx: &egui::Context, scene: &mut SceneState, history: &mut HistoryStack) {
     let Some(node_id) = scene.active_pixel_node() else {
         return;
     };
 
-    let (frame_count, active_frame, onion_skin, pixel_fps) =
+    let (frame_count, mut active_frame, onion_skin, pixel_fps) =
         match scene.pixel_canvases.get(&node_id) {
             Some(c) => (c.frames.len(), c.active_frame, c.onion_skin, c.fps),
             None => return,
         };
+
+    let play_state_id = egui::Id::new(("pixel_timeline_playback", scene.scene_uid(), node_id));
+    let mut playback = ctx
+        .data(|d| d.get_temp::<PixelTimelinePlayback>(play_state_id))
+        .unwrap_or_default();
+
+    if frame_count <= 1 {
+        playback.playing = false;
+        playback.last_step_time = None;
+    } else if playback.playing {
+        let now = ctx.input(|i| i.time);
+        let frame_dt = 1.0 / f64::from(pixel_fps.max(1));
+        match playback.last_step_time {
+            None => {
+                playback.last_step_time = Some(now);
+            }
+            Some(prev) => {
+                let elapsed = (now - prev).max(0.0);
+                if elapsed >= frame_dt {
+                    let steps = (elapsed / frame_dt).floor() as usize;
+                    let next_frame = (active_frame + steps.max(1)) % frame_count;
+                    if scene.set_pixel_playback_frame(node_id, next_frame) {
+                        active_frame = next_frame;
+                    }
+                    playback.last_step_time = Some(now);
+                }
+            }
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(frame_dt));
+    }
 
     let frame = Frame::NONE
         .fill(tokens::SURFACE_CONTAINER)
@@ -296,6 +332,24 @@ fn show_pixel_timeline(ctx: &egui::Context, scene: &mut SceneState, history: &mu
         .frame(frame)
         .show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
+                let (play_icon, play_tip) = if playback.playing {
+                    (ToolIcon::Pause, "Pause pixel animation")
+                } else {
+                    (ToolIcon::Play, "Play pixel animation")
+                };
+                ui.add_enabled_ui(frame_count > 1, |ui| {
+                    if icons::hud_icon_button(ui, play_icon, play_tip, playback.playing) {
+                        playback.playing = !playback.playing;
+                        playback.last_step_time = if playback.playing {
+                            Some(ctx.input(|i| i.time))
+                        } else {
+                            None
+                        };
+                    }
+                });
+
+                ui.separator();
+
                 ui.label(
                     RichText::new("Frames")
                         .strong()
@@ -303,44 +357,137 @@ fn show_pixel_timeline(ctx: &egui::Context, scene: &mut SceneState, history: &mu
                         .color(tokens::ON_SURFACE_VARIANT),
                 );
 
-                for idx in 0..frame_count {
-                    ui.push_id(idx, |ui| {
-                        let selected = idx == active_frame;
-                        let fill = if selected {
-                            tokens::PRIMARY_CONTAINER
-                        } else {
-                            tokens::SURFACE_HIGH
-                        };
-                        let text_color = if selected {
-                            tokens::ON_PRIMARY
-                        } else {
-                            tokens::ON_SURFACE
-                        };
-                        let btn = egui::Button::new(
-                            RichText::new(format!("{}", idx + 1))
-                                .monospace()
-                                .size(11.0)
-                                .color(text_color),
-                        )
-                        .fill(fill)
-                        .corner_radius(CornerRadius::same(4));
-                        if ui.add(btn).clicked() && !selected {
-                            super::exec_history(
-                                ctx,
-                                history,
-                                scene,
-                                Command::SetActivePixelFrame {
-                                    node_id,
-                                    frame: FrameIndex(idx),
-                                },
-                            );
-                        }
+                egui::ScrollArea::horizontal()
+                    .id_salt(("pixel_timeline_frames_scroll", node_id))
+                    .max_width(340.0)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for idx in 0..frame_count {
+                                ui.push_id(idx, |ui| {
+                                    let selected = idx == active_frame;
+                                    let fill = if selected {
+                                        tokens::PRIMARY_CONTAINER
+                                    } else {
+                                        tokens::SURFACE_HIGH
+                                    };
+                                    let text_color = if selected {
+                                        tokens::ON_PRIMARY
+                                    } else {
+                                        tokens::ON_SURFACE
+                                    };
+                                    let btn = egui::Button::new(
+                                        RichText::new(format!("{}", idx + 1))
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(text_color),
+                                    )
+                                    .fill(fill)
+                                    .corner_radius(CornerRadius::same(4));
+                                    if ui.add(btn).clicked() && !selected {
+                                        playback.playing = false;
+                                        playback.last_step_time = None;
+                                        super::exec_history(
+                                            ctx,
+                                            history,
+                                            scene,
+                                            Command::SetActivePixelFrame {
+                                                node_id,
+                                                frame: FrameIndex(idx),
+                                            },
+                                        );
+                                    }
+                                });
+                            }
+                        });
                     });
-                }
 
                 if icons::hud_icon_button(ui, ToolIcon::Add, "+ Frame", false) {
+                    playback.playing = false;
+                    playback.last_step_time = None;
                     super::exec_history(ctx, history, scene, Command::AddPixelFrame { node_id });
                 }
+
+                ui.add_enabled_ui(frame_count < 128, |ui| {
+                    if ui
+                        .small_button("Dup")
+                        .on_hover_text("Duplicate active frame (undoable)")
+                        .clicked()
+                    {
+                        playback.playing = false;
+                        playback.last_step_time = None;
+                        super::exec_history(
+                            ctx,
+                            history,
+                            scene,
+                            Command::DuplicatePixelFrame {
+                                node_id,
+                                frame: FrameIndex(active_frame),
+                            },
+                        );
+                    }
+                });
+
+                ui.add_enabled_ui(active_frame > 0, |ui| {
+                    if ui
+                        .small_button("<")
+                        .on_hover_text("Move active frame left")
+                        .clicked()
+                    {
+                        playback.playing = false;
+                        playback.last_step_time = None;
+                        super::exec_history(
+                            ctx,
+                            history,
+                            scene,
+                            Command::ReorderPixelFrame {
+                                node_id,
+                                from_index: active_frame,
+                                to_index: active_frame - 1,
+                            },
+                        );
+                    }
+                });
+
+                ui.add_enabled_ui(active_frame + 1 < frame_count, |ui| {
+                    if ui
+                        .small_button(">")
+                        .on_hover_text("Move active frame right")
+                        .clicked()
+                    {
+                        playback.playing = false;
+                        playback.last_step_time = None;
+                        super::exec_history(
+                            ctx,
+                            history,
+                            scene,
+                            Command::ReorderPixelFrame {
+                                node_id,
+                                from_index: active_frame,
+                                to_index: active_frame + 1,
+                            },
+                        );
+                    }
+                });
+
+                ui.add_enabled_ui(frame_count > 1, |ui| {
+                    if ui
+                        .small_button("- Frame")
+                        .on_hover_text("Delete active frame (undoable)")
+                        .clicked()
+                    {
+                        playback.playing = false;
+                        playback.last_step_time = None;
+                        super::exec_history(
+                            ctx,
+                            history,
+                            scene,
+                            Command::DeletePixelFrame {
+                                node_id,
+                                frame: FrameIndex(active_frame),
+                            },
+                        );
+                    }
+                });
 
                 ui.separator();
 
@@ -390,6 +537,8 @@ fn show_pixel_timeline(ctx: &egui::Context, scene: &mut SceneState, history: &mu
                 }
             });
         });
+
+    ctx.data_mut(|d| d.insert_temp(play_state_id, playback));
 }
 
 fn node_name_or(scene: &SceneState, id: Option<NodeId>, fallback: &str) -> String {

@@ -1121,6 +1121,131 @@ impl UndoDelta {
                 }
                 scene.pixel_canvases.insert(*node_id, (**previous).clone());
             }
+            Self::RestorePixelLayer {
+                node_id,
+                frame,
+                index,
+                layer,
+                previous_active,
+            } => {
+                let canvas = scene
+                    .pixel_canvases
+                    .get_mut(node_id)
+                    .ok_or(CoreError::PixelCanvasNotFound(*node_id))?;
+                let frame_ref = canvas
+                    .frame_mut(*frame)
+                    .ok_or(CoreError::PixelFrameNotFound(*frame))?;
+                let insert_at = (*index).min(frame_ref.layers.len());
+                frame_ref.layers.insert(insert_at, (**layer).clone());
+                frame_ref.active_layer =
+                    (*previous_active).min(frame_ref.layers.len().saturating_sub(1));
+                canvas.mark_full_dirty();
+            }
+            Self::RestorePixelLayerName {
+                node_id,
+                frame,
+                layer_id,
+                previous,
+            } => {
+                let canvas = scene
+                    .pixel_canvases
+                    .get_mut(node_id)
+                    .ok_or(CoreError::PixelCanvasNotFound(*node_id))?;
+                let frame_ref = canvas
+                    .frame_mut(*frame)
+                    .ok_or(CoreError::PixelFrameNotFound(*frame))?;
+                let layer = frame_ref
+                    .layer_mut(*layer_id)
+                    .ok_or(CoreError::PixelLayerNotFound(*layer_id))?;
+                layer.name = previous.clone();
+            }
+            Self::RestorePixelLayerOrder {
+                node_id,
+                frame,
+                from_index,
+                to_index,
+                previous_active,
+            } => {
+                let canvas = scene
+                    .pixel_canvases
+                    .get_mut(node_id)
+                    .ok_or(CoreError::PixelCanvasNotFound(*node_id))?;
+                let frame_ref = canvas
+                    .frame_mut(*frame)
+                    .ok_or(CoreError::PixelFrameNotFound(*frame))?;
+                if *from_index < frame_ref.layers.len() && *to_index < frame_ref.layers.len() {
+                    let moved = frame_ref.layers.remove(*from_index);
+                    frame_ref.layers.insert(*to_index, moved);
+                }
+                frame_ref.active_layer =
+                    (*previous_active).min(frame_ref.layers.len().saturating_sub(1));
+                canvas.mark_full_dirty();
+            }
+            Self::RestorePixelFrame {
+                node_id,
+                frame,
+                previous,
+            } => {
+                let canvas = scene
+                    .pixel_canvases
+                    .get_mut(node_id)
+                    .ok_or(CoreError::PixelCanvasNotFound(*node_id))?;
+                let frame_ref = canvas
+                    .frame_mut(*frame)
+                    .ok_or(CoreError::PixelFrameNotFound(*frame))?;
+                *frame_ref = (**previous).clone();
+                canvas.mark_full_dirty();
+            }
+            Self::RestoreDeletedPixelFrame {
+                node_id,
+                index,
+                frame,
+                previous_active,
+            } => {
+                let canvas = scene
+                    .pixel_canvases
+                    .get_mut(node_id)
+                    .ok_or(CoreError::PixelCanvasNotFound(*node_id))?;
+                let insert_at = (*index).min(canvas.frames.len());
+                canvas.frames.insert(insert_at, (**frame).clone());
+                canvas.active_frame = (*previous_active).min(canvas.frames.len().saturating_sub(1));
+                canvas.mark_full_dirty();
+            }
+            Self::RemoveInsertedPixelFrame {
+                node_id,
+                index,
+                previous_active,
+            } => {
+                let canvas = scene
+                    .pixel_canvases
+                    .get_mut(node_id)
+                    .ok_or(CoreError::PixelCanvasNotFound(*node_id))?;
+                if *index < canvas.frames.len() && canvas.frames.len() > 1 {
+                    let removed = canvas.frames.remove(*index);
+                    for layer in removed.layers.iter().rev() {
+                        canvas.rollback_layer_id(layer.id);
+                    }
+                }
+                canvas.active_frame = (*previous_active).min(canvas.frames.len().saturating_sub(1));
+                canvas.mark_full_dirty();
+            }
+            Self::RestorePixelFrameOrder {
+                node_id,
+                from_index,
+                to_index,
+                previous_active,
+            } => {
+                let canvas = scene
+                    .pixel_canvases
+                    .get_mut(node_id)
+                    .ok_or(CoreError::PixelCanvasNotFound(*node_id))?;
+                if *from_index < canvas.frames.len() && *to_index < canvas.frames.len() {
+                    let moved = canvas.frames.remove(*from_index);
+                    canvas.frames.insert(*to_index, moved);
+                }
+                canvas.active_frame = (*previous_active).min(canvas.frames.len().saturating_sub(1));
+                canvas.mark_full_dirty();
+            }
             Self::RestorePixelTiles {
                 node_id,
                 frame,

@@ -254,6 +254,21 @@ pub fn estimate_undo_delta_bytes(delta: &UndoDelta) -> usize {
         } => previous_pixels.len().saturating_mul(16),
         UndoDelta::RestorePixelTiles { tiles, .. } => estimate_pixel_tiles_bytes(tiles),
         UndoDelta::RestorePixelCanvas { previous, .. } => estimate_pixel_canvas_bytes(previous),
+        UndoDelta::RestorePixelLayer { layer, .. } => size_of::<crate::pixel::PixelLayer>()
+            .saturating_add(layer.name.len())
+            .saturating_add(layer.pixels().len()),
+        UndoDelta::RestorePixelLayerName { previous, .. } => previous.len().saturating_add(32),
+        UndoDelta::RestorePixelFrame { previous, .. }
+        | UndoDelta::RestoreDeletedPixelFrame {
+            frame: previous, ..
+        } => previous
+            .layers
+            .iter()
+            .fold(size_of::<crate::pixel::PixelFrame>(), |acc, layer| {
+                acc.saturating_add(size_of::<crate::pixel::PixelLayer>())
+                    .saturating_add(layer.name.len())
+                    .saturating_add(layer.pixels().len())
+            }),
         UndoDelta::RestoreVoxels {
             previous_voxels, ..
         } => previous_voxels.len().saturating_mul(16),

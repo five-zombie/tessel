@@ -372,9 +372,455 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 previous_settings,
             }
         }
+        Command::DeletePixelLayer {
+            node_id,
+            frame,
+            layer_id,
+        } => {
+            let canvas = scene
+                .pixel_canvases
+                .get_mut(node_id)
+                .ok_or(CoreError::PixelCanvasNotFound(*node_id))?;
+            let frame_ref = canvas
+                .frame_mut(*frame)
+                .ok_or(CoreError::PixelFrameNotFound(*frame))?;
+            if frame_ref.layers.len() <= 1 {
+                return Err(CoreError::OutOfBounds);
+            }
+            let index = frame_ref
+                .layers
+                .iter()
+                .position(|l| l.id == *layer_id)
+                .ok_or(CoreError::PixelLayerNotFound(*layer_id))?;
+            let previous_active = frame_ref.active_layer;
+            let removed = frame_ref.layers.remove(index);
+            if frame_ref.active_layer >= frame_ref.layers.len() {
+                frame_ref.active_layer = frame_ref.layers.len().saturating_sub(1);
+            } else if frame_ref.active_layer > index {
+                frame_ref.active_layer = frame_ref.active_layer.saturating_sub(1);
+            }
+            canvas.mark_full_dirty();
+            UndoDelta::RestorePixelLayer {
+                node_id: *node_id,
+                frame: *frame,
+                index,
+                layer: Box::new(removed),
+                previous_active,
+            }
+        }
+        Command::RenamePixelLayer {
+            node_id,
+            frame,
+            layer_id,
+            name,
+        } => {
+            let trimmed = name.trim();
+            if trimmed.is_empty() || trimmed.len() > 64 {
+                return Err(CoreError::OutOfBounds);
+            }
+            let canvas = scene
+                .pixel_canvases
+                .get_mut(node_id)
+                .ok_or(CoreError::PixelCanvasNotFound(*node_id))?;
+            let frame_ref = canvas
+                .frame_mut(*frame)
+                .ok_or(CoreError::PixelFrameNotFound(*frame))?;
+            let layer = frame_ref
+                .layer_mut(*layer_id)
+                .ok_or(CoreError::PixelLayerNotFound(*layer_id))?;
+            let previous = std::mem::replace(&mut layer.name, trimmed.to_string());
+            UndoDelta::RestorePixelLayerName {
+                node_id: *node_id,
+                frame: *frame,
+                layer_id: *layer_id,
+                previous,
+            }
+        }
+        Command::ReorderPixelLayer {
+            node_id,
+            frame,
+            from_index,
+            to_index,
+        } => {
+            let canvas = scene
+                .pixel_canvases
+                .get_mut(node_id)
+                .ok_or(CoreError::PixelCanvasNotFound(*node_id))?;
+            let frame_ref = canvas
+                .frame_mut(*frame)
+                .ok_or(CoreError::PixelFrameNotFound(*frame))?;
+            let len = frame_ref.layers.len();
+            if *from_index >= len || *to_index >= len {
+                return Err(CoreError::OutOfBounds);
+            }
+            if from_index == to_index {
+                return Ok(UndoDelta::Transaction(Vec::new()));
+            }
+            let previous_active = frame_ref.active_layer;
+            let active_id = frame_ref.layers.get(previous_active).map(|l| l.id);
+            let moved = frame_ref.layers.remove(*from_index);
+            frame_ref.layers.insert(*to_index, moved);
+            if let Some(aid) = active_id {
+                if let Some(new_active) = frame_ref.layers.iter().position(|l| l.id == aid) {
+                    frame_ref.active_layer = new_active;
+                }
+            }
+            canvas.mark_full_dirty();
+            UndoDelta::RestorePixelLayerOrder {
+                node_id: *node_id,
+                frame: *frame,
+                from_index: *to_index,
+                to_index: *from_index,
+                previous_active,
+            }
+        }
+        Command::MergePixelLayerDown {
+            node_id,
+            frame,
+            layer_id,
+        } => {
+            let canvas = scene
+                .pixel_canvases
+                .get_mut(node_id)
+                .ok_or(CoreError::PixelCanvasNotFound(*node_id))?;
+            let (w, h) = (canvas.width, canvas.height);
+            let frame_ref = canvas
+                .frame_mut(*frame)
+                .ok_or(CoreError::PixelFrameNotFound(*frame))?;
+            let idx = frame_ref
+                .layers
+                .iter()
+                .position(|l| l.id == *layer_id)
+                .ok_or(CoreError::PixelLayerNotFound(*layer_id))?;
+            if idx == 0 {
+                return Err(CoreError::OutOfBounds);
+            }
+            let previous = Box::new(frame_ref.clone());
+            let upper = frame_ref.layers.remove(idx);
+            let lower = &mut frame_ref.layers[idx - 1];
+            for y in 0..h {
+                for x in 0..w {
+                    let coord = crate::pixel::PixelCoord::new(x, y);
+                    if let Some(color) = upper.get(coord) {
+                        let _ = lower.set(coord, Some(color));
+                    }
+                }
+            }
+            frame_ref.active_layer = idx - 1;
+            canvas.mark_full_dirty();
+            UndoDelta::RestorePixelFrame {
+                node_id: *node_id,
+                frame: *frame,
+                previous,
+            }
+        }
+        Command::DeletePixelFrame { node_id, frame } => {
+            let canvas = scene
+                .pixel_canvases
+                .get_mut(node_id)
+                .ok_or(CoreError::PixelCanvasNotFound(*node_id))?;
+            if canvas.frames.len() <= 1 {
+                return Err(CoreError::OutOfBounds);
+            }
+            if frame.0 >= canvas.frames.len() {
+                return Err(CoreError::PixelFrameNotFound(*frame));
+            }
+            let previous_active = canvas.active_frame;
+            let removed = canvas.frames.remove(frame.0);
+            if canvas.active_frame >= canvas.frames.len() {
+                canvas.active_frame = canvas.frames.len().saturating_sub(1);
+            } else if canvas.active_frame > frame.0 {
+                canvas.active_frame = canvas.active_frame.saturating_sub(1);
+            }
+            canvas.mark_full_dirty();
+            UndoDelta::RestoreDeletedPixelFrame {
+                node_id: *node_id,
+                index: frame.0,
+                frame: Box::new(removed),
+                previous_active,
+            }
+        }
+        Command::DuplicatePixelFrame { node_id, frame } => {
+            let canvas = scene
+                .pixel_canvases
+                .get_mut(node_id)
+                .ok_or(CoreError::PixelCanvasNotFound(*node_id))?;
+            if canvas.frames.len() >= 128 {
+                return Err(CoreError::OutOfBounds);
+            }
+            let mut cloned = canvas
+                .frame(*frame)
+                .ok_or(CoreError::PixelFrameNotFound(*frame))?
+                .clone();
+            for layer in &mut cloned.layers {
+                layer.id = canvas.allocate_layer_id();
+            }
+            let previous_active = canvas.active_frame;
+            let insert_idx = frame.0.saturating_add(1).min(canvas.frames.len());
+            canvas.frames.insert(insert_idx, cloned);
+            canvas.active_frame = insert_idx;
+            canvas.mark_full_dirty();
+            UndoDelta::RemoveInsertedPixelFrame {
+                node_id: *node_id,
+                index: insert_idx,
+                previous_active,
+            }
+        }
+        Command::ReorderPixelFrame {
+            node_id,
+            from_index,
+            to_index,
+        } => {
+            let canvas = scene
+                .pixel_canvases
+                .get_mut(node_id)
+                .ok_or(CoreError::PixelCanvasNotFound(*node_id))?;
+            let len = canvas.frames.len();
+            if *from_index >= len || *to_index >= len {
+                return Err(CoreError::OutOfBounds);
+            }
+            if from_index == to_index {
+                return Ok(UndoDelta::Transaction(Vec::new()));
+            }
+            let previous_active = canvas.active_frame;
+            let moved = canvas.frames.remove(*from_index);
+            canvas.frames.insert(*to_index, moved);
+            canvas.active_frame = if previous_active == *from_index {
+                *to_index
+            } else if *from_index < previous_active && previous_active <= *to_index {
+                previous_active.saturating_sub(1)
+            } else if *to_index <= previous_active && previous_active < *from_index {
+                previous_active.saturating_add(1)
+            } else {
+                previous_active
+            };
+            canvas.mark_full_dirty();
+            UndoDelta::RestorePixelFrameOrder {
+                node_id: *node_id,
+                from_index: *to_index,
+                to_index: *from_index,
+                previous_active,
+            }
+        }
         _ => return Err(CoreError::OutOfBounds),
     };
     super::bump_generation_counters_for_delta(&delta, scene);
     scene.mark_command_revision();
     Ok(delta)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        Command, FrameIndex, HistoryStack, PaletteIndex, PixelCoord, PixelEdit, SceneState,
+    };
+
+    #[test]
+    fn px2_pixel_layer_and_frame_commands_roundtrip_undo_redo() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        history
+            .execute(
+                &mut scene,
+                Command::CreatePixelCanvas {
+                    name: "Sprite".into(),
+                    width: 8,
+                    height: 8,
+                },
+            )
+            .unwrap();
+        let node_id = scene.active_pixel_node().unwrap();
+        let f0 = FrameIndex(0);
+        let l1 = scene.pixel_canvases[&node_id].frames[0].layers[0].id;
+
+        // Add second layer, paint on both, rename, reorder, merge down, undo/redo
+        history
+            .execute(
+                &mut scene,
+                Command::AddPixelLayer {
+                    node_id,
+                    frame: f0,
+                    name: "Highlights".into(),
+                },
+            )
+            .unwrap();
+        let l2 = scene.pixel_canvases[&node_id].frames[0].layers[1].id;
+
+        let c1 = PaletteIndex::new(1).unwrap();
+        let c2 = PaletteIndex::new(2).unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::DrawPixels {
+                    node_id,
+                    frame: f0,
+                    layer_id: l1,
+                    edits: vec![PixelEdit {
+                        coord: PixelCoord::new(1, 1),
+                        color: Some(c1),
+                    }],
+                },
+            )
+            .unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::DrawPixels {
+                    node_id,
+                    frame: f0,
+                    layer_id: l2,
+                    edits: vec![PixelEdit {
+                        coord: PixelCoord::new(2, 2),
+                        color: Some(c2),
+                    }],
+                },
+            )
+            .unwrap();
+
+        // Rename layer
+        history
+            .execute(
+                &mut scene,
+                Command::RenamePixelLayer {
+                    node_id,
+                    frame: f0,
+                    layer_id: l2,
+                    name: "Outline".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            scene.pixel_canvases[&node_id].frames[0].layers[1].name,
+            "Outline"
+        );
+        history.undo(&mut scene).unwrap();
+        assert_eq!(
+            scene.pixel_canvases[&node_id].frames[0].layers[1].name,
+            "Highlights"
+        );
+        history.redo(&mut scene).unwrap();
+        assert_eq!(
+            scene.pixel_canvases[&node_id].frames[0].layers[1].name,
+            "Outline"
+        );
+
+        // Reorder layers
+        history
+            .execute(
+                &mut scene,
+                Command::ReorderPixelLayer {
+                    node_id,
+                    frame: f0,
+                    from_index: 1,
+                    to_index: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(scene.pixel_canvases[&node_id].frames[0].layers[0].id, l2);
+        assert_eq!(scene.pixel_canvases[&node_id].frames[0].active_layer, 0);
+        history.undo(&mut scene).unwrap();
+        assert_eq!(scene.pixel_canvases[&node_id].frames[0].layers[1].id, l2);
+        assert_eq!(scene.pixel_canvases[&node_id].frames[0].active_layer, 1);
+
+        // Merge layer down
+        history
+            .execute(
+                &mut scene,
+                Command::MergePixelLayerDown {
+                    node_id,
+                    frame: f0,
+                    layer_id: l2,
+                },
+            )
+            .unwrap();
+        assert_eq!(scene.pixel_canvases[&node_id].frames[0].layers.len(), 1);
+        assert_eq!(
+            scene.pixel_canvases[&node_id].frames[0].layers[0].get(PixelCoord::new(1, 1)),
+            Some(c1)
+        );
+        assert_eq!(
+            scene.pixel_canvases[&node_id].frames[0].layers[0].get(PixelCoord::new(2, 2)),
+            Some(c2)
+        );
+        // Deleting the last remaining layer must fail
+        assert!(history
+            .execute(
+                &mut scene,
+                Command::DeletePixelLayer {
+                    node_id,
+                    frame: f0,
+                    layer_id: l1,
+                },
+            )
+            .is_err());
+
+        // Undo merge, then delete l2 and undo
+        history.undo(&mut scene).unwrap();
+        assert_eq!(scene.pixel_canvases[&node_id].frames[0].layers.len(), 2);
+        history
+            .execute(
+                &mut scene,
+                Command::DeletePixelLayer {
+                    node_id,
+                    frame: f0,
+                    layer_id: l2,
+                },
+            )
+            .unwrap();
+        assert_eq!(scene.pixel_canvases[&node_id].frames[0].layers.len(), 1);
+        history.undo(&mut scene).unwrap();
+        assert_eq!(scene.pixel_canvases[&node_id].frames[0].layers.len(), 2);
+
+        // Frame ops: Duplicate, Reorder, Delete + Undo
+        history
+            .execute(
+                &mut scene,
+                Command::DuplicatePixelFrame { node_id, frame: f0 },
+            )
+            .unwrap();
+        assert_eq!(scene.pixel_canvases[&node_id].frames.len(), 2);
+        assert_eq!(scene.pixel_canvases[&node_id].active_frame, 1);
+        assert_eq!(
+            scene.pixel_canvases[&node_id].frames[1].layers[0].get(PixelCoord::new(1, 1)),
+            Some(c1)
+        );
+        // Duplicated frame must have fresh distinct LayerIds
+        assert_ne!(
+            scene.pixel_canvases[&node_id].frames[1].layers[0].id,
+            scene.pixel_canvases[&node_id].frames[0].layers[0].id
+        );
+
+        history
+            .execute(
+                &mut scene,
+                Command::ReorderPixelFrame {
+                    node_id,
+                    from_index: 1,
+                    to_index: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(scene.pixel_canvases[&node_id].active_frame, 0);
+        history.undo(&mut scene).unwrap();
+        assert_eq!(scene.pixel_canvases[&node_id].active_frame, 1);
+
+        history
+            .execute(
+                &mut scene,
+                Command::DeletePixelFrame {
+                    node_id,
+                    frame: FrameIndex(1),
+                },
+            )
+            .unwrap();
+        assert_eq!(scene.pixel_canvases[&node_id].frames.len(), 1);
+        assert_eq!(scene.pixel_canvases[&node_id].active_frame, 0);
+        // Deleting the last frame must fail
+        assert!(history
+            .execute(&mut scene, Command::DeletePixelFrame { node_id, frame: f0 },)
+            .is_err());
+
+        history.undo(&mut scene).unwrap();
+        assert_eq!(scene.pixel_canvases[&node_id].frames.len(), 2);
+    }
 }

@@ -200,12 +200,17 @@ pub(super) fn pixel_tools() -> Vec<Value> {
         }),
         json!({
             "name": "pixel_inspect",
-            "description": "Report canvas dimensions, fps, frames, and per-frame layers with painted-pixel counts.",
+            "description": "Report canvas dimensions, fps, frames, and per-frame layers with painted-pixel counts; optionally return sparse painted pixel lists (with optional layer_id and min/max crop region).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer" },
-                    "frame": { "type": "integer", "minimum": 0 }
+                    "frame": { "type": "integer", "minimum": 0 },
+                    "layer_id": { "type": "integer", "minimum": 1 },
+                    "include_pixels": { "type": "boolean" },
+                    "min": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 2, "maxItems": 2 },
+                    "max": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 2, "maxItems": 2 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 16384 }
                 }
             }
         }),

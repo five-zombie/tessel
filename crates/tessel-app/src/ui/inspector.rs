@@ -436,7 +436,9 @@ pub fn show_inspector(
                         );
                     }
                     crate::settings::InspectorTab::Properties => {
-                        if ui_vis.panel_transform_material {
+                        if ui_vis.panel_transform_material
+                            && (is_studio_workspace || scene.active_mode != AppMode::Pixel)
+                        {
                             show_inspector_group(
                                 ui,
                                 "inspector_group_transform",
@@ -802,75 +804,83 @@ fn show_palette_section(ui: &mut egui::Ui, scene: &mut SceneState, history: &mut
                 );
             }
         });
-        ui.add_space(4.0);
-        egui::CollapsingHeader::new(
-            RichText::new("Palette Material")
-                .size(11.5)
-                .color(tokens::ON_SURFACE),
-        )
-        .id_salt("palette_material_header")
-        .default_open(false)
-        .show(ui, |ui| {
-            let active_idx = scene.active_color;
-            if let Some(mut updated) = scene.palette.get(active_idx).cloned() {
-                let mut changed = false;
-                let mut dragging = false;
-                let mut drag_stopped = false;
-                for r in [
-                    ui.add(egui::Slider::new(&mut updated.roughness, 0.05..=1.0).text("Roughness")),
-                    ui.add(egui::Slider::new(&mut updated.metallic, 0.0..=1.0).text("Metallic")),
-                    ui.add(egui::Slider::new(&mut updated.emissive, 0.0..=20.0).text("Emissive")),
-                    ui.add(
-                        egui::Slider::new(&mut updated.transmission, 0.0..=1.0)
-                            .text("Transmission"),
-                    ),
-                    ui.add(egui::Slider::new(&mut updated.ior, 1.0..=2.5).text("IOR")),
-                    ui.add(
-                        egui::Slider::new(&mut updated.wrap_sss_strength, 0.0..=1.0)
-                            .text("Wrap / SSS"),
-                    ),
-                    ui.add(
-                        egui::Slider::new(&mut updated.fresnel_fade_power, 0.0..=8.0)
-                            .text("Fresnel Fade"),
-                    ),
-                    ui.add(
-                        egui::Slider::new(&mut updated.dissolve_threshold, 0.0..=1.0)
-                            .text("Dissolve"),
-                    ),
-                    ui.add(
-                        egui::Slider::new(&mut updated.dissolve_noise_scale, 0.5..=64.0)
-                            .text("Dissolve Scale"),
-                    ),
-                ] {
-                    changed |= r.changed();
-                    dragging |= r.dragged();
-                    drag_stopped |= r.drag_stopped();
+        if scene.active_mode != AppMode::Pixel {
+            ui.add_space(4.0);
+            egui::CollapsingHeader::new(
+                RichText::new("Palette Material")
+                    .size(11.5)
+                    .color(tokens::ON_SURFACE),
+            )
+            .id_salt("palette_material_header")
+            .default_open(false)
+            .show(ui, |ui| {
+                let active_idx = scene.active_color;
+                if let Some(mut updated) = scene.palette.get(active_idx).cloned() {
+                    let mut changed = false;
+                    let mut dragging = false;
+                    let mut drag_stopped = false;
+                    for r in [
+                        ui.add(
+                            egui::Slider::new(&mut updated.roughness, 0.05..=1.0).text("Roughness"),
+                        ),
+                        ui.add(
+                            egui::Slider::new(&mut updated.metallic, 0.0..=1.0).text("Metallic"),
+                        ),
+                        ui.add(
+                            egui::Slider::new(&mut updated.emissive, 0.0..=20.0).text("Emissive"),
+                        ),
+                        ui.add(
+                            egui::Slider::new(&mut updated.transmission, 0.0..=1.0)
+                                .text("Transmission"),
+                        ),
+                        ui.add(egui::Slider::new(&mut updated.ior, 1.0..=2.5).text("IOR")),
+                        ui.add(
+                            egui::Slider::new(&mut updated.wrap_sss_strength, 0.0..=1.0)
+                                .text("Wrap / SSS"),
+                        ),
+                        ui.add(
+                            egui::Slider::new(&mut updated.fresnel_fade_power, 0.0..=8.0)
+                                .text("Fresnel Fade"),
+                        ),
+                        ui.add(
+                            egui::Slider::new(&mut updated.dissolve_threshold, 0.0..=1.0)
+                                .text("Dissolve"),
+                        ),
+                        ui.add(
+                            egui::Slider::new(&mut updated.dissolve_noise_scale, 0.5..=64.0)
+                                .text("Dissolve Scale"),
+                        ),
+                    ] {
+                        changed |= r.changed();
+                        dragging |= r.dragged();
+                        drag_stopped |= r.drag_stopped();
+                    }
+                    if changed || drag_stopped {
+                        super::commit_debounced_command(
+                            ui.ctx(),
+                            egui::Id::new(("palette_material_debounce", active_idx)),
+                            history,
+                            scene,
+                            changed,
+                            dragging,
+                            drag_stopped,
+                            |s| {
+                                s.palette.get(active_idx).cloned().map(|entry| {
+                                    Command::SetPaletteEntry {
+                                        index: active_idx,
+                                        entry,
+                                    }
+                                })
+                            },
+                            Command::SetPaletteEntry {
+                                index: active_idx,
+                                entry: updated,
+                            },
+                        );
+                    }
                 }
-                if changed || drag_stopped {
-                    super::commit_debounced_command(
-                        ui.ctx(),
-                        egui::Id::new(("palette_material_debounce", active_idx)),
-                        history,
-                        scene,
-                        changed,
-                        dragging,
-                        drag_stopped,
-                        |s| {
-                            s.palette.get(active_idx).cloned().map(|entry| {
-                                Command::SetPaletteEntry {
-                                    index: active_idx,
-                                    entry,
-                                }
-                            })
-                        },
-                        Command::SetPaletteEntry {
-                            index: active_idx,
-                            entry: updated,
-                        },
-                    );
-                }
-            }
-        });
+            });
+        }
     }
 }
 
@@ -1050,48 +1060,231 @@ fn show_pixel_layers_section(
                 f.layers
                     .iter()
                     .enumerate()
-                    .map(|(idx, l)| (idx, l.id, l.name.clone(), l.visible))
+                    .map(|(idx, l)| (idx, l.id, l.name.clone(), l.visible, l.opacity))
                     .collect::<Vec<_>>(),
             )
         })
     });
 
     if let Some((active_frame, active_layer, layers)) = snapshot {
-        for (idx, layer_id, name, visible) in layers.into_iter().rev() {
-            ui.horizontal(|ui| {
-                let (vis_icon, vis_tip) = if visible {
-                    (ToolIcon::EyeOpen, "Hide layer")
-                } else {
-                    (ToolIcon::EyeClosed, "Show layer")
-                };
-                if icons::hud_icon_button(ui, vis_icon, vis_tip, false) {
-                    super::exec_history(
-                        ui.ctx(),
-                        history,
-                        scene,
-                        Command::SetPixelLayerVisible {
-                            node_id,
-                            frame: FrameIndex(active_frame),
-                            layer_id,
-                            visible: !visible,
-                        },
-                    );
-                }
-                let selected = idx == active_layer;
-                if ui.selectable_label(selected, name).clicked() && !selected {
-                    super::exec_history(
-                        ui.ctx(),
-                        history,
-                        scene,
-                        Command::SetActivePixelLayer {
-                            node_id,
-                            frame: FrameIndex(active_frame),
-                            layer_index: idx,
-                        },
-                    );
-                }
+        let layer_count = layers.len();
+        if let Some((_, active_layer_id, _, _, active_opacity)) = layers.get(active_layer) {
+            let mut opacity = active_opacity.clamp(0.0, 1.0);
+            let active_layer_id = *active_layer_id;
+            let op_resp = ui
+                .add(
+                    egui::Slider::new(&mut opacity, 0.0..=1.0)
+                        .fixed_decimals(2)
+                        .text("Opacity"),
+                )
+                .on_hover_text("Active layer opacity (0.0..=1.0)");
+            if op_resp.changed() || op_resp.drag_stopped() {
+                super::commit_debounced_command(
+                    ui.ctx(),
+                    egui::Id::new((
+                        "pixel_layer_opacity_debounce",
+                        node_id,
+                        active_frame,
+                        active_layer_id,
+                    )),
+                    history,
+                    scene,
+                    op_resp.changed(),
+                    op_resp.dragged(),
+                    op_resp.drag_stopped(),
+                    |s| {
+                        s.pixel_canvases
+                            .get(&node_id)
+                            .and_then(|c| c.frame(FrameIndex(active_frame)))
+                            .and_then(|f| f.layer(active_layer_id))
+                            .map(|l| Command::SetPixelLayerOpacity {
+                                node_id,
+                                frame: FrameIndex(active_frame),
+                                layer_id: active_layer_id,
+                                opacity: l.opacity,
+                            })
+                    },
+                    Command::SetPixelLayerOpacity {
+                        node_id,
+                        frame: FrameIndex(active_frame),
+                        layer_id: active_layer_id,
+                        opacity,
+                    },
+                );
+            }
+            ui.add_space(4.0);
+        }
+
+        let rename_state_id = egui::Id::new(("pixel_layer_rename", scene.scene_uid(), node_id));
+        let mut rename_state = ui
+            .ctx()
+            .data_mut(|d| {
+                d.get_temp::<Option<(usize, tessel_core::LayerId, String)>>(rename_state_id)
+            })
+            .flatten();
+        if rename_state.as_ref().is_some_and(|(rf, rlid, _)| {
+            *rf != active_frame || !layers.iter().any(|(_, id, _, _, _)| id == rlid)
+        }) {
+            rename_state = None;
+        }
+
+        for (idx, layer_id, name, visible, _opacity) in layers.into_iter().rev() {
+            ui.push_id(("pixel_layer_row", active_frame, layer_id), |ui| {
+                ui.horizontal(|ui| {
+                    let (vis_icon, vis_tip) = if visible {
+                        (ToolIcon::EyeOpen, "Hide layer")
+                    } else {
+                        (ToolIcon::EyeClosed, "Show layer")
+                    };
+                    if icons::hud_icon_button(ui, vis_icon, vis_tip, false) {
+                        super::exec_history(
+                            ui.ctx(),
+                            history,
+                            scene,
+                            Command::SetPixelLayerVisible {
+                                node_id,
+                                frame: FrameIndex(active_frame),
+                                layer_id,
+                                visible: !visible,
+                            },
+                        );
+                    }
+
+                    let is_renaming = rename_state
+                        .as_ref()
+                        .is_some_and(|(_, rlid, _)| *rlid == layer_id);
+                    if is_renaming {
+                        if let Some((_, _, ref mut draft)) = rename_state {
+                            let edit_resp = ui.add(
+                                egui::TextEdit::singleline(draft)
+                                    .desired_width(92.0)
+                                    .char_limit(64),
+                            );
+                            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                            if esc {
+                                rename_state = None;
+                            } else if enter || edit_resp.lost_focus() {
+                                let trimmed = draft.trim().to_string();
+                                if !trimmed.is_empty() && trimmed != name {
+                                    super::exec_history(
+                                        ui.ctx(),
+                                        history,
+                                        scene,
+                                        Command::RenamePixelLayer {
+                                            node_id,
+                                            frame: FrameIndex(active_frame),
+                                            layer_id,
+                                            name: trimmed,
+                                        },
+                                    );
+                                }
+                                rename_state = None;
+                            }
+                        }
+                    } else {
+                        let selected = idx == active_layer;
+                        let lbl_resp = ui.selectable_label(selected, &name);
+                        if lbl_resp.double_clicked() {
+                            rename_state = Some((active_frame, layer_id, name.clone()));
+                        } else if lbl_resp.clicked() && !selected {
+                            super::exec_history(
+                                ui.ctx(),
+                                history,
+                                scene,
+                                Command::SetActivePixelLayer {
+                                    node_id,
+                                    frame: FrameIndex(active_frame),
+                                    layer_index: idx,
+                                },
+                            );
+                        }
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_enabled_ui(layer_count > 1, |ui| {
+                            if ui
+                                .small_button("×")
+                                .on_hover_text("Delete layer (undoable)")
+                                .clicked()
+                            {
+                                super::exec_history(
+                                    ui.ctx(),
+                                    history,
+                                    scene,
+                                    Command::DeletePixelLayer {
+                                        node_id,
+                                        frame: FrameIndex(active_frame),
+                                        layer_id,
+                                    },
+                                );
+                            }
+                        });
+                        ui.add_enabled_ui(idx > 0, |ui| {
+                            if ui
+                                .small_button("M")
+                                .on_hover_text("Merge layer down into layer below (undoable)")
+                                .clicked()
+                            {
+                                super::exec_history(
+                                    ui.ctx(),
+                                    history,
+                                    scene,
+                                    Command::MergePixelLayerDown {
+                                        node_id,
+                                        frame: FrameIndex(active_frame),
+                                        layer_id,
+                                    },
+                                );
+                            }
+                        });
+                        ui.add_enabled_ui(idx > 0, |ui| {
+                            if ui
+                                .small_button("v")
+                                .on_hover_text("Move layer down")
+                                .clicked()
+                            {
+                                super::exec_history(
+                                    ui.ctx(),
+                                    history,
+                                    scene,
+                                    Command::ReorderPixelLayer {
+                                        node_id,
+                                        frame: FrameIndex(active_frame),
+                                        from_index: idx,
+                                        to_index: idx - 1,
+                                    },
+                                );
+                            }
+                        });
+                        ui.add_enabled_ui(idx + 1 < layer_count, |ui| {
+                            if ui
+                                .small_button("^")
+                                .on_hover_text("Move layer up")
+                                .clicked()
+                            {
+                                super::exec_history(
+                                    ui.ctx(),
+                                    history,
+                                    scene,
+                                    Command::ReorderPixelLayer {
+                                        node_id,
+                                        frame: FrameIndex(active_frame),
+                                        from_index: idx,
+                                        to_index: idx + 1,
+                                    },
+                                );
+                            }
+                        });
+                        if ui.small_button("R").on_hover_text("Rename layer").clicked() {
+                            rename_state = Some((active_frame, layer_id, name.clone()));
+                        }
+                    });
+                });
             });
         }
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(rename_state_id, rename_state));
     }
 }
 
@@ -3241,7 +3434,9 @@ fn show_outliner_section(
                         }
                     });
                 }
-                if outliner_text_button(ui, "+ Group", "Add Group") {
+                if scene.active_mode != AppMode::Pixel
+                    && outliner_text_button(ui, "+ Group", "Add Group")
+                {
                     let group_cmd = create_outliner_group_command(scene);
                     super::exec_history(ui.ctx(), history, scene, group_cmd);
                 }
@@ -5017,6 +5212,46 @@ fn show_array_and_scatter_section(
 }
 
 fn show_scene_budget_section(ui: &mut egui::Ui, scene: &SceneState) {
+    let is_studio_ws =
+        super::active_tab_is_studio_workspace(ui.ctx()) || scene.is_studio_workspace();
+    if !is_studio_ws && scene.active_mode == AppMode::Pixel {
+        if let Some(canvas) = scene
+            .active_pixel_node()
+            .and_then(|id| scene.pixel_canvases.get(&id))
+        {
+            let layers = canvas.current_frame().map_or(0, |f| f.layers.len());
+            ui.label(
+                RichText::new(format!(
+                    "Canvas: {}×{} px · Frames: {} · Layers: {}",
+                    canvas.width,
+                    canvas.height,
+                    canvas.frames.len(),
+                    layers
+                ))
+                .monospace()
+                .size(10.5)
+                .color(tokens::ON_SURFACE),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "Active Frame: {} · FPS: {} · Palette: {} colors",
+                    canvas.active_frame + 1,
+                    canvas.fps,
+                    scene.palette.iter().count()
+                ))
+                .monospace()
+                .size(10.5)
+                .color(tokens::ON_SURFACE_VARIANT),
+            );
+        } else {
+            ui.label(
+                RichText::new("No active pixel canvas.")
+                    .size(10.5)
+                    .color(tokens::ON_SURFACE_VARIANT),
+            );
+        }
+        return;
+    }
     let active_tier = scene.active_type_file();
     let max_triangles = active_tier.preflight_default_max_triangles();
     let report = tessel_core::preflight_check_scene(scene, max_triangles);

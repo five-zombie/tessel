@@ -483,6 +483,13 @@ pub fn dispatch_mcp_message_with_options(
                     "arguments": [
                         { "name": "animation_style", "description": "Desired animation (e.g. wave, attack, run, idle)", "required": false }
                     ]
+                },
+                {
+                    "name": "create-pixel-sprite",
+                    "description": "Skill: Create a 2D pixel art sprite or frame-by-frame animation with layers, symmetry, onion skinning, pixel inspection, and PNG/GIF sprite sheet export.",
+                    "arguments": [
+                        { "name": "sprite_concept", "description": "Sprite theme and animation style (e.g. 32x32 knight idle/walk cycle, glowing potion icon)", "required": false }
+                    ]
                 }
             ]
         })),
@@ -610,6 +617,29 @@ pub fn dispatch_mcp_message_with_options(
                                      3. Use `character_set_bone_pose` to verify joint angles in degrees `[pitch, yaw, roll]`.\n\
                                      4. Author custom keyframes with `character_set_keyframe` (`clip_name`, `duration_secs`, `bone_id`, `time_secs`, `rotation_deg`).\n\
                                      5. Inspect `tessel://viewport/preview` and export via `project_export` (`format: \"glb\"`), which automatically embeds smooth auto-weight skinning (`skins`, `JOINTS_0`, `WEIGHTS_0`, `inverseBindMatrices`) and animation clips."
+                                )
+                            }
+                        }]
+                    }))
+                }
+                "create-pixel-sprite" => {
+                    let concept = args
+                        .get("sprite_concept")
+                        .and_then(Value::as_str)
+                        .unwrap_or("32x32 pixel art character sprite with idle animation");
+                    Ok(json!({
+                        "description": "Tessel 2D Pixel Art & Sprite Animation Skill",
+                        "messages": [{
+                            "role": "user",
+                            "content": {
+                                "type": "text",
+                                "text": format!(
+                                    "Create a 2D pixel sprite for '{concept}' in Tessel (Top-Left origin (0, 0), +X Right, +Y Down).\n\
+                                     1. Call `palette` (`action: \"set_color\"`) to set up a cohesive ramp of palette indices 1..=255 (outline, shadow, midtone, highlight, accent).\n\
+                                     2. Call `pixel` (`action: \"create_canvas\"`, e.g. `width: 32, height: 32`) and organize details across layers with `pixel` (`action: \"add_layer\"`, `action: \"set_layer\"` with `visible`/`opacity`).\n\
+                                     3. Block silhouettes and details with `pixel` (`action: \"draw\"`, `action: \"draw_line\"` using `start: [x, y]` & `end: [x, y]`, `action: \"draw_rect\"` using `min: [x, y]` & `max: [x, y]` & `filled`, and `action: \"flood_fill\"`); use `mirror_x: true` for symmetrical front sprites and `palette_index: null` to erase.\n\
+                                     4. For animation, add frames with `pixel` (`action: \"add_frame\"`, `action: \"set_active_frame\"`, `action: \"set_fps\"`) and enable reference ghosting with `pixel` (`action: \"set_onion_skin\"`, `enabled: true`).\n\
+                                     5. Verify pixel placement via `pixel` (`action: \"inspect\"`, `include_pixels: true`, optional `min`/`max` crop) and export with `pixel` (`action: \"export_sprite_sheet\"`, `padding_px`, `columns`) or `project` (`action: \"export\"`, `format: \"png\"` or `\"gif\"`)."
                                 )
                             }
                         }]
@@ -1387,7 +1417,7 @@ mod tests {
         assert!(instructions.contains("512"));
 
         let prompts = list["result"]["prompts"].as_array().unwrap();
-        assert_eq!(prompts.len(), 6);
+        assert_eq!(prompts.len(), 7);
 
         let lp_skill = server
             .handle_message(&json!({

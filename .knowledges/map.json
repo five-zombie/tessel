@@ -63,6 +63,7 @@
         "post-v5-9-pixel-2d-preview-and-voxel-view-renderer-plan.md": { "title": "Dedicated 2D Pixel Preview & Voxel-Native View Renderer (PV1–PV2: DONE, PV3–PV4: PENDING)", "order": 38 },
         "post-v5-9-domain-purity-and-parity-plan.md": { "title": "Post-v5.9 Domain Purity, Tier Enforcement & GUI-MCP Parity Plan (DP1–DP6: DONE)", "order": 39 },
         "post-v5-9-poly-tier-entity-security-and-dedup-plan.md": { "title": "Poly Tier Entity Separation, Issue #7, Security & Dedup Plan (TE1–TE5: PENDING)", "order": 40 },
+        "post-v5-9-pixel-mode-gui-mcp-ai-parity-plan.md": { "title": "Pixel Mode GUI, MCP & Direct AI Parity Plan (PX1–PX2: DONE, PX3: PENDING)", "order": 41 },
         "post-v5-9-tesselstudio-modular-format-plan.md": { "title": "[URGENT P0] Modular .tessel & .tesselstudio, type_file, Two-Tier tessel_change, View Renderer & Perf", "order": 0 }
       }
     },

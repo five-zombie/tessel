@@ -12,5 +12,5 @@
 - `estimate_scene_animation_bytes` (function, line 157) calls 1 linked, 10 skipped (local-receiver 10)
 - `estimate_scene_state_bytes` (function, line 169) calls 9 linked, 28 skipped (local-receiver 28)
 - `estimate_pixel_tiles_bytes` (function, line 209) calls 0 linked, 6 skipped (local-receiver 6)
-- `estimate_undo_delta_bytes` (function, line 217) calls 14 linked, 86 skipped (local-receiver 85, self-call 1)
-- `estimate_command_bytes` (function, line 377) calls 11 linked, 34 skipped (local-receiver 32, self-call 2)
+- `estimate_undo_delta_bytes` (function, line 217) calls 14 linked, 101 skipped (local-receiver 100, self-call 1)
+- `estimate_command_bytes` (function, line 392) calls 11 linked, 34 skipped (local-receiver 32, self-call 2)

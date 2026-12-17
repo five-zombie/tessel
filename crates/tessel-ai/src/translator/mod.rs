@@ -497,10 +497,14 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
                             .map_or(0, |m| m.triangle_count()));
                     }
                     tessel_core::NodeKind::PixelCanvas => {
-                        obj["frames"] = json!(scene
-                            .pixel_canvases
-                            .get(&n.id)
-                            .map_or(0, |c| c.frames.len()));
+                        if let Some(c) = scene.pixel_canvases.get(&n.id) {
+                            obj["width"] = json!(c.width);
+                            obj["height"] = json!(c.height);
+                            obj["active_frame"] = json!(c.active_frame);
+                            obj["frames"] = json!(c.frames.len());
+                        } else {
+                            obj["frames"] = json!(0);
+                        }
                     }
                     tessel_core::NodeKind::Light => {
                         if let Some(light) = scene.scene_lights.get(&n.id) {
@@ -549,11 +553,16 @@ pub fn scene_summary_json_with_options(scene: &SceneState, opts: SceneInspectOpt
                     }
                 }
                 tessel_core::NodeKind::PixelCanvas => {
-                    let frames = scene
-                        .pixel_canvases
-                        .get(&n.id)
-                        .map_or(0, |c| c.frames.len());
-                    json!({ "frames": frames })
+                    if let Some(c) = scene.pixel_canvases.get(&n.id) {
+                        json!({
+                            "width": c.width,
+                            "height": c.height,
+                            "active_frame": c.active_frame,
+                            "frames": c.frames.len()
+                        })
+                    } else {
+                        json!({ "width": 0, "height": 0, "active_frame": 0, "frames": 0 })
+                    }
                 }
                 tessel_core::NodeKind::Light => {
                     if let Some(light) = scene.scene_lights.get(&n.id) {

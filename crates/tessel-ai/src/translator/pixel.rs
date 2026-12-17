@@ -750,6 +750,8 @@ pub(super) fn execute(
             Ok(json!({ "ok": true, "node_id": node_id.0, "fps": fps }))
         }
         "pixel_inspect" => {
+            const DEFAULT_INSPECT_PIXEL_LIMIT: usize = 4_096;
+            const MAX_INSPECT_PIXEL_LIMIT: usize = 16_384;
             let node_id = find_pixel_node(args, scene)?;
             let canvas = scene
                 .pixel_canvases
@@ -762,20 +764,135 @@ pub(super) fn execute(
                 ),
                 None => None,
             };
+            let only_layer_id = match args.get("layer_id").filter(|v| !v.is_null()) {
+                Some(v) => {
+                    let raw = v.as_u64().ok_or_else(|| {
+                        AiError::InvalidArguments("'layer_id' must be a positive integer".into())
+                    })?;
+                    Some(LayerId(u32::try_from(raw).map_err(|_| {
+                        AiError::InvalidArguments("layer_id out of range".into())
+                    })?))
+                }
+                None => None,
+            };
+            let parse_opt_pt = |key: &str| -> Result<Option<(u32, u32)>, AiError> {
+                let Some(val) = args.get(key).filter(|v| !v.is_null()) else {
+                    return Ok(None);
+                };
+                let arr = val
+                    .as_array()
+                    .filter(|a| a.len() == 2)
+                    .ok_or_else(|| AiError::InvalidArguments(format!("'{key}' must be [x, y]")))?;
+                let px = arr[0]
+                    .as_u64()
+                    .ok_or_else(|| AiError::InvalidArguments(format!("'{key}[0]' must be int")))?;
+                let py = arr[1]
+                    .as_u64()
+                    .ok_or_else(|| AiError::InvalidArguments(format!("'{key}[1]' must be int")))?;
+                if px >= u64::from(canvas.width) || py >= u64::from(canvas.height) {
+                    return Err(AiError::InvalidArguments(format!(
+                        "'{key}' ({px},{py}) outside {}x{} canvas",
+                        canvas.width, canvas.height
+                    )));
+                }
+                Ok(Some((px as u32, py as u32)))
+            };
+            let crop_min = parse_opt_pt("min")?;
+            let crop_max = parse_opt_pt("max")?;
+            let has_crop = crop_min.is_some() || crop_max.is_some();
+            let include_pixels = match args.get("include_pixels").filter(|v| !v.is_null()) {
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'include_pixels' must be a boolean".into(),
+                    ))
+                }
+                None => has_crop,
+            };
+            let limit = match args.get("limit").filter(|v| !v.is_null()) {
+                Some(v) => {
+                    let raw = v.as_u64().ok_or_else(|| {
+                        AiError::InvalidArguments(format!(
+                            "'limit' must be an integer 1..={MAX_INSPECT_PIXEL_LIMIT}"
+                        ))
+                    })?;
+                    if raw == 0 || raw > MAX_INSPECT_PIXEL_LIMIT as u64 {
+                        return Err(AiError::InvalidArguments(format!(
+                            "'limit' must be in 1..={MAX_INSPECT_PIXEL_LIMIT}"
+                        )));
+                    }
+                    raw as usize
+                }
+                None => DEFAULT_INSPECT_PIXEL_LIMIT,
+            };
+            let (x0, y0, x1, y1) = if include_pixels {
+                let p0 = crop_min.unwrap_or((0, 0));
+                let p1 = crop_max.unwrap_or((
+                    canvas.width.saturating_sub(1),
+                    canvas.height.saturating_sub(1),
+                ));
+                (
+                    p0.0.min(p1.0),
+                    p0.1.min(p1.1),
+                    p0.0.max(p1.0),
+                    p0.1.max(p1.1),
+                )
+            } else {
+                (0, 0, 0, 0)
+            };
             let mut frames = Vec::with_capacity(canvas.frames.len());
             for (idx, frame) in canvas.frames.iter().enumerate() {
                 if only_frame.is_some_and(|f| f != idx) {
                     continue;
                 }
+                let layers_val = if include_pixels {
+                    let mut out_layers = Vec::with_capacity(frame.layers.len());
+                    for (layer_idx, layer) in frame.layers.iter().enumerate() {
+                        if only_layer_id.is_some_and(|lid| lid != layer.id) {
+                            continue;
+                        }
+                        let painted = layer.pixels().iter().filter(|p| p.is_some()).count();
+                        let mut sparse = Vec::new();
+                        let mut truncated = false;
+                        'scan: for y in y0..=y1 {
+                            for x in x0..=x1 {
+                                if let Some(col) = layer.get(PixelCoord::new(x, y)) {
+                                    if sparse.len() >= limit {
+                                        truncated = true;
+                                        break 'scan;
+                                    }
+                                    sparse.push(json!({
+                                        "x": x,
+                                        "y": y,
+                                        "palette_index": col.get()
+                                    }));
+                                }
+                            }
+                        }
+                        out_layers.push(json!({
+                            "id": layer.id.0,
+                            "name": layer.name,
+                            "visible": layer.visible,
+                            "opacity": layer.opacity,
+                            "active": layer_idx == frame.active_layer,
+                            "painted_pixels": painted,
+                            "pixels": sparse,
+                            "pixels_truncated": truncated,
+                        }));
+                    }
+                    out_layers
+                } else {
+                    pixel_frame_summary(frame)
+                };
                 frames.push(json!({
                     "index": idx,
-                    "layers": pixel_frame_summary(frame),
+                    "layers": layers_val,
                 }));
             }
             if frames.is_empty() {
                 return Err(AiError::InvalidArguments("pixel frame not found".into()));
             }
-            Ok(json!({
+            let mut resp = json!({
                 "ok": true,
                 "node_id": node_id.0,
                 "width": canvas.width,
@@ -786,7 +903,11 @@ pub(super) fn execute(
                 "active_frame": canvas.active_frame,
                 "frame_count": canvas.frames.len(),
                 "frames": frames,
-            }))
+            });
+            if include_pixels {
+                resp["crop"] = json!({ "min": [x0, y0], "max": [x1, y1] });
+            }
+            Ok(resp)
         }
         "pixel_export_sprite_sheet" => {
             let node_id = find_pixel_node(args, scene)?;
