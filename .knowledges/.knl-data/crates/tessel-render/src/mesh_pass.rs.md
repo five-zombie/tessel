@@ -8,7 +8,7 @@
 - `culling_allows_visible` (function, line 97) calls 0 linked, 1 skipped (local-receiver 1)
 - `culling_allows_shadow` (function, line 108) calls 0 linked, 1 skipped (local-receiver 1)
 - `is_valid_aabb_arr` (function, line 119) calls 0 linked, 6 skipped (local-receiver 6)
-- `aabbs_overlap` (function, line 128) calls 2 linked, 0 skipped
+- `aabbs_overlap` (function, line 128) calls 2 linked, 5 skipped (local-receiver 5)
 - `shadow_hash_u64` (function, line 141) calls 0 linked, 3 skipped (local-receiver 3)
 - `CustomMeshUpload` (struct, line 149)
 - `TexturedMeshDraw` (struct, line 190)

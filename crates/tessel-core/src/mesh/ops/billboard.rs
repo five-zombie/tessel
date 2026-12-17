@@ -139,9 +139,7 @@ impl BillboardTexturePreset {
     }
 }
 
-fn default_one() -> f32 {
-    1.0
-}
+use crate::math::default_one_f32 as default_one;
 
 fn default_planes() -> u32 {
     2
@@ -322,42 +320,24 @@ pub fn create_billboard_mesh(
 
 #[inline]
 fn hash2(ix: i32, iy: i32, seed: u32) -> f32 {
-    let mut h = (ix.wrapping_mul(374_761_393) as u32)
-        ^ (iy.wrapping_mul(668_265_263) as u32)
-        ^ seed.wrapping_mul(2_246_822_519);
-    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
-    h ^= h >> 16;
-    (h & 0x00FF_FFFF) as f32 / 16_777_215.0
-}
-
-fn value_noise_2d(x: f32, y: f32, seed: u32) -> f32 {
-    let ix = x.floor() as i32;
-    let iy = y.floor() as i32;
-    let fx = x - ix as f32;
-    let fy = y - iy as f32;
-    let ux = fx * fx * (3.0 - 2.0 * fx);
-    let uy = fy * fy * (3.0 - 2.0 * fy);
-    let a = hash2(ix, iy, seed);
-    let b = hash2(ix + 1, iy, seed);
-    let c = hash2(ix, iy + 1, seed);
-    let d = hash2(ix + 1, iy + 1, seed);
-    let x0 = a + (b - a) * ux;
-    let x1 = c + (d - c) * ux;
-    x0 + (x1 - x0) * uy
+    (crate::math::procedural::hash_2d(ix, iy, seed) & 0x00FF_FFFF) as f32 / 16_777_215.0
 }
 
 fn fbm_2d(x: f32, y: f32, seed: u32) -> f32 {
-    let mut sum = 0.0_f32;
-    let mut amp = 0.5_f32;
-    let mut freq = 1.0_f32;
-    let mut norm = 0.0_f32;
-    for oct in 0..4u32 {
-        sum += value_noise_2d(x * freq, y * freq, seed.wrapping_add(oct * 1013)) * amp;
-        norm += amp;
-        amp *= 0.5;
-        freq *= 2.05;
-    }
-    sum / norm.max(1e-6)
+    let params = crate::math::procedural::FbmParams {
+        octaves: 4,
+        frequency: 1.0,
+        lacunarity: 2.05,
+        persistence: 0.5,
+        seed,
+    };
+    (crate::math::procedural::fbm_2d(
+        glam::Vec2::new(x, y),
+        params,
+        crate::math::procedural::NoiseKind::Value,
+    ) * 0.5
+        + 0.5)
+        .clamp(0.0, 1.0)
 }
 
 #[inline]

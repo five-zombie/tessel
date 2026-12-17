@@ -2746,30 +2746,8 @@ pub fn intersect_ray_aabb(
     min: glam::Vec3,
     max: glam::Vec3,
 ) -> Option<f32> {
-    let mut tmin = 0.0_f32;
-    let mut tmax = f32::INFINITY;
-    for i in 0..3 {
-        let o = orig[i];
-        let d = dir[i];
-        if d.abs() < 1e-8 {
-            if o < min[i] || o > max[i] {
-                return None;
-            }
-        } else {
-            let inv_d = 1.0 / d;
-            let mut t1 = (min[i] - o) * inv_d;
-            let mut t2 = (max[i] - o) * inv_d;
-            if t1 > t2 {
-                std::mem::swap(&mut t1, &mut t2);
-            }
-            tmin = tmin.max(t1);
-            tmax = tmax.min(t2);
-            if tmin > tmax {
-                return None;
-            }
-        }
-    }
-    (tmax >= 0.0 && tmin.is_finite()).then_some(tmin)
+    tessel_core::math::ray_aabb_distance(orig, dir, min, max, f32::INFINITY)
+        .filter(|t| t.is_finite())
 }
 
 const VIEWPORT_BADGE_HIT_RADIUS_PX: f32 = 14.0;
@@ -7492,7 +7470,7 @@ fn handle_pixel_viewport_input(
 
 const VOXEL_STROKE_SESSION_ID: &str = "tessel_dp3_voxel_stroke_session";
 const VOXEL_BOX_DRAG_SESSION_ID: &str = "tessel_dp3_voxel_box_drag_session";
-const MAX_VOXEL_SCULPT_COORD_ABS: i32 = 512;
+const MAX_VOXEL_SCULPT_COORD_ABS: i32 = tessel_core::MAX_VOXEL_COORD_ABS;
 
 #[derive(Clone)]
 struct VoxelDragStrokeSession {
@@ -8548,18 +8526,10 @@ pub fn selected_node_world_bounds(
 }
 
 fn transform_aabb(mat: glam::Mat4, min: glam::Vec3, max: glam::Vec3) -> (glam::Vec3, glam::Vec3) {
-    let mut wmin = glam::Vec3::splat(f32::INFINITY);
-    let mut wmax = glam::Vec3::splat(f32::NEG_INFINITY);
-    for dx in [min.x, max.x] {
-        for dy in [min.y, max.y] {
-            for dz in [min.z, max.z] {
-                let p = mat.transform_point3(glam::Vec3::new(dx, dy, dz));
-                wmin = wmin.min(p);
-                wmax = wmax.max(p);
-            }
-        }
-    }
-    (wmin, wmax)
+    tessel_core::math::transform_aabb_finite(mat, min, max).unwrap_or((
+        glam::Vec3::splat(f32::INFINITY),
+        glam::Vec3::splat(f32::NEG_INFINITY),
+    ))
 }
 
 fn rig_bounds_cache_key(scene: &SceneState) -> (usize, u32, u32) {

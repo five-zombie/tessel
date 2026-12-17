@@ -1800,7 +1800,7 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
     },
 ];
 
-/// Returns `true` when `name` is one of the 16 public grouped domain tool names.
+/// Returns `true` when `name` is one of the 17 public grouped domain tool names.
 pub fn is_grouped_tool_name(name: &str) -> bool {
     GROUPED_TOOL_NAMES.contains(&name)
 }

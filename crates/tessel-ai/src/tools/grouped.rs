@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use super::ToolMode;
 use crate::translator::dispatch::actions_for_group;
 
-/// Maps each of the 16 public grouped domain tools to its owning [`ToolMode`].
+/// Maps each of the 17 public grouped domain tools to its owning [`ToolMode`].
 pub fn grouped_tool_mode(name: &str) -> Option<ToolMode> {
     match name {
         "project" | "workspace" => Some(ToolMode::Project),
@@ -67,7 +67,7 @@ fn grouped_tool(
     })
 }
 
-/// Returns the 16 public action-dispatched domain tool definitions shared by MCP `tools/list`
+/// Returns the 17 public action-dispatched domain tool definitions shared by MCP `tools/list`
 /// and Direct AI.
 pub fn grouped_tool_definitions() -> Vec<Value> {
     vec![

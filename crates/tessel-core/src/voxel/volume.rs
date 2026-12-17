@@ -91,12 +91,12 @@ struct VoxelVolumeRaw {
     #[serde(with = "chunks_serde")]
     chunks: BTreeMap<ChunkCoord, Arc<VoxelChunk>>,
     #[serde(default)]
-    #[allow(dead_code)]
     voxel_count: usize,
 }
 
 impl From<VoxelVolumeRaw> for VoxelVolume {
     fn from(raw: VoxelVolumeRaw) -> Self {
+        let _ = raw.voxel_count;
         let voxel_count = raw
             .chunks
             .values()

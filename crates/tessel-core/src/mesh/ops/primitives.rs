@@ -223,50 +223,25 @@ fn orthogonal_right(candidate: Vec3, tangent: Vec3) -> Vec3 {
     right
 }
 
-fn terrain_hash_2d(ix: i32, iz: i32, seed: u64) -> f32 {
-    let mut h = seed ^ ((ix as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    h ^= (iz as i64 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    h ^= h >> 31;
-    ((h >> 40) as f32) / ((1u32 << 24) as f32)
-}
-
-fn terrain_value_noise_2d(x: f32, z: f32, seed: u64) -> f32 {
-    let ix = x.floor() as i32;
-    let iz = z.floor() as i32;
-    let fx = x - ix as f32;
-    let fz = z - iz as f32;
-    let ux = fx * fx * (3.0 - 2.0 * fx);
-    let uz = fz * fz * (3.0 - 2.0 * fz);
-
-    let a = terrain_hash_2d(ix, iz, seed);
-    let b = terrain_hash_2d(ix.wrapping_add(1), iz, seed);
-    let c = terrain_hash_2d(ix, iz.wrapping_add(1), seed);
-    let d = terrain_hash_2d(ix.wrapping_add(1), iz.wrapping_add(1), seed);
-
-    let ab = a + (b - a) * ux;
-    let cd = c + (d - c) * ux;
-    ab + (cd - ab) * uz
-}
-
 fn terrain_fbm_2d(x: f32, z: f32, seed: u64, octaves: u32) -> f32 {
-    let mut sum = 0.0f32;
-    let mut amp = 0.5f32;
-    let mut freq = 1.0f32;
-    let mut norm = 0.0f32;
-    for o in 0..octaves {
-        let s = seed.wrapping_add((o as u64).wrapping_mul(0x517C_C1B7_2722_0A95));
-        sum += terrain_value_noise_2d(x * freq, z * freq, s) * amp;
-        norm += amp;
-        amp *= 0.5;
-        freq *= 2.0;
+    if octaves == 0 {
+        return 0.0;
     }
-    if norm > 0.0 {
-        sum / norm
-    } else {
-        0.0
-    }
+    let seed32 = (seed as u32) ^ ((seed >> 32) as u32);
+    let params = crate::math::procedural::FbmParams {
+        octaves,
+        frequency: 1.0,
+        lacunarity: 2.0,
+        persistence: 0.5,
+        seed: seed32,
+    };
+    (crate::math::procedural::fbm_2d(
+        glam::Vec2::new(x, z),
+        params,
+        crate::math::procedural::NoiseKind::Value,
+    ) * 0.5
+        + 0.5)
+        .clamp(0.0, 1.0)
 }
 
 /// Shifts `mesh` vertices vertically so its local `Y = 0` pivot matches `anchor` (`Bottom`, `Center`, or `Top`).

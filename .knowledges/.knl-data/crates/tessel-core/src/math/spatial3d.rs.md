@@ -63,3 +63,5 @@
 - `signed_mesh_volume_and_com` (function, line 771) calls 3 linked, 18 skipped (local-receiver 16, external-callee 2)
 - `screen_projected_coverage` (function, line 831) calls 0 linked, 8 skipped (local-receiver 8)
 - `select_lod_by_coverage` (function, line 846) calls 0 linked, 3 skipped (local-receiver 3)
+- `aabbs_overlap` (function, line 857)
+- `transform_aabb_finite` (function, line 867) calls 0 linked, 10 skipped (external-callee 3, local-receiver 7)

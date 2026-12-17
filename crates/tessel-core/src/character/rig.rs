@@ -9,6 +9,17 @@ use super::anim::AnimationClip;
 use super::bone::Bone;
 use super::nano::BoneId;
 
+pub const MAX_RIG_BONES: usize = 1024;
+pub const MAX_RIG_CLIPS: usize = 256;
+pub const MAX_KEYFRAMES_PER_CHANNEL: usize = 16_384;
+pub const MAX_TRACKS_PER_CLIP: usize = 512;
+pub const MAX_CLIP_LAYERS: usize = 64;
+pub const MAX_CONSTRAINTS: usize = 256;
+pub const MAX_SOCKETS: usize = 256;
+pub const MAX_BONE_GROUPS: usize = 256;
+pub const MAX_EVENTS_PER_CLIP: usize = 1024;
+pub const MAX_EVENT_PAYLOAD_LEN: usize = 1024;
+
 /// Rigid binding of a scene part node to a single skeletal bone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkinBinding {
@@ -636,7 +647,6 @@ impl CharacterRig {
     /// references, and acyclicity, then stably reorders `self.bones` in topological
     /// parent-before-child order so single-pass forward kinematics always resolve parents first.
     pub fn validate_and_sort_bones(&mut self) -> Result<(), crate::CoreError> {
-        const MAX_RIG_BONES: usize = 1024;
         if self.bones.len() > MAX_RIG_BONES {
             return Err(crate::CoreError::OutOfBounds);
         }

@@ -175,3 +175,45 @@ pub fn wrap_angle_rad(angle_rad: f32) -> f32 {
     }
     a
 }
+
+/// Converts a single sRGB channel (`0.0..=1.0`) to linear radiance.
+#[inline]
+pub fn srgb_to_linear_channel(c: f32) -> f32 {
+    let s = if c.is_finite() {
+        c.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Converts a single linear radiance channel (`0.0..=1.0`) to sRGB.
+#[inline]
+pub fn linear_to_srgb_channel(c: f32) -> f32 {
+    let l = if c.is_finite() {
+        c.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if l <= 0.003_130_8 {
+        l * 12.92
+    } else {
+        1.055 * l.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Serde default helper returning `true`.
+#[inline]
+pub const fn default_true() -> bool {
+    true
+}
+
+/// Serde default helper returning `1.0_f32`.
+#[inline]
+pub const fn default_one_f32() -> f32 {
+    1.0
+}

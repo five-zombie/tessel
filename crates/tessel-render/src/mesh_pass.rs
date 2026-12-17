@@ -129,12 +129,12 @@ fn aabbs_overlap(a: ([f32; 3], [f32; 3]), b: ([f32; 3], [f32; 3])) -> bool {
     if !is_valid_aabb_arr(a) || !is_valid_aabb_arr(b) {
         return true;
     }
-    a.0[0] <= b.1[0]
-        && a.1[0] >= b.0[0]
-        && a.0[1] <= b.1[1]
-        && a.1[1] >= b.0[1]
-        && a.0[2] <= b.1[2]
-        && a.1[2] >= b.0[2]
+    tessel_core::math::aabbs_overlap(
+        glam::Vec3::from_array(a.0),
+        glam::Vec3::from_array(a.1),
+        glam::Vec3::from_array(b.0),
+        glam::Vec3::from_array(b.1),
+    )
 }
 
 #[inline]

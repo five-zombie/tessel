@@ -60,9 +60,7 @@ pub struct ModularExportOptions {
     pub manifest_file_name: String,
 }
 
-fn default_true() -> bool {
-    true
-}
+use tessel_core::math::default_true;
 
 fn default_manifest_filename() -> String {
     DEFAULT_GODOT_MANIFEST_FILENAME.to_string()

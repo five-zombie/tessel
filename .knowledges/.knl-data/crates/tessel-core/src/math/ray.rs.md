@@ -28,3 +28,5 @@
 - `cast_ray_primitives_multi` (function, line 823) calls 1 linked, 5 skipped (local-receiver 5)
 - `line_of_sight_clear` (function, line 837) calls 1 linked, 2 skipped (local-receiver 2)
 - `sample_sky_visibility` (function, line 851) calls 1 linked, 10 skipped (local-receiver 10)
+- `ray_aabb_entry` (function, line 894) calls 0 linked, 5 skipped (local-receiver 5)
+- `ray_aabb_distance` (function, line 927) calls 0 linked, 5 skipped (local-receiver 5)

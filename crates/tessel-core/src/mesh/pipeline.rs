@@ -51,9 +51,7 @@ pub enum MeshModifier {
     },
 }
 
-fn default_true() -> bool {
-    true
-}
+use crate::math::default_true;
 
 /// Target engine texture VRAM budget preset for `mesh_preflight` (`AR4.1`, `au-028`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

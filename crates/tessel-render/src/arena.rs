@@ -965,27 +965,13 @@ pub(crate) fn transform_aabb(
     {
         return ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
     }
-    let mut wmin = [f32::INFINITY; 3];
-    let mut wmax = [f32::NEG_INFINITY; 3];
-    for ix in 0..2 {
-        let x = if ix == 0 { lmin[0] } else { lmax[0] };
-        for iy in 0..2 {
-            let y = if iy == 0 { lmin[1] } else { lmax[1] };
-            for iz in 0..2 {
-                let z = if iz == 0 { lmin[2] } else { lmax[2] };
-                let p = mat.transform_point3(glam::Vec3::new(x, y, z));
-                if p.is_finite() {
-                    wmin[0] = wmin[0].min(p.x);
-                    wmin[1] = wmin[1].min(p.y);
-                    wmin[2] = wmin[2].min(p.z);
-                    wmax[0] = wmax[0].max(p.x);
-                    wmax[1] = wmax[1].max(p.y);
-                    wmax[2] = wmax[2].max(p.z);
-                }
-            }
-        }
-    }
-    (wmin, wmax)
+    tessel_core::math::transform_aabb_finite(
+        mat,
+        glam::Vec3::from_array(lmin),
+        glam::Vec3::from_array(lmax),
+    )
+    .map(|(wmin, wmax)| (wmin.to_array(), wmax.to_array()))
+    .unwrap_or(([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]))
 }
 
 #[cfg(test)]

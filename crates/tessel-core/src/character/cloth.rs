@@ -41,9 +41,7 @@ fn default_axis_v() -> Vec3 {
     -Vec3::Y
 }
 
-fn default_true() -> bool {
-    true
-}
+use crate::math::default_true;
 
 impl Default for BoneGridSpec {
     fn default() -> Self {
@@ -153,7 +151,7 @@ pub fn create_bone_grid(
     rig: &mut CharacterRig,
     spec: &BoneGridSpec,
 ) -> Result<BoneGridResult, CoreError> {
-    const MAX_RIG_BONES: usize = 1024;
+    use super::rig::MAX_RIG_BONES;
     if !spec.origin.is_finite()
         || !spec.width.is_finite()
         || !spec.height.is_finite()

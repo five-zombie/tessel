@@ -20,9 +20,7 @@ use super::quantize::{
     quantize_positions_u16x4, try_quantize_uvs_u16x2, CustomMorphBuffers, CustomPrimitiveBuffers,
 };
 
-fn default_true() -> bool {
-    true
-}
+use tessel_core::math::default_true;
 
 fn default_lod_normal_resolution() -> u32 {
     256

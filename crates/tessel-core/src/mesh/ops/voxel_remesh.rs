@@ -55,9 +55,7 @@ fn default_smooth_strength() -> f32 {
     0.5
 }
 
-fn default_true() -> bool {
-    true
-}
+use crate::math::default_true;
 
 fn default_qef_threshold() -> f32 {
     0.1

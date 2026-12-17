@@ -1,6 +1,6 @@
 # Post-v5.9 Poly Tier Entity Separation, Issue #7, Security & Deduplication Plan
 
-**Status:** `IN_PROGRESS` (`TE1–TE3: DONE`; `TE4–TE5: PENDING`)
+**Status:** `DONE` (`TE1–TE5: DONE`)
 
 ## Model Routing
 
@@ -38,8 +38,8 @@ Plan ini mengangkat seluruh temuan dari 3 artefak audit di `.knowledges/roasted/
 | **TE1** | **Security, RUSTSEC & Guard Hardening**: `GH-04`..`GH-06`, `RA-01`, `RA-02`, `RA-09`, `RA-10` | 3 (`io`, `ai`, `app`) | `false` | `low` | `medium` | **`hydrogen`** | Low | `DONE` |
 | **TE2** | **Poly 4-Tier Entity, Report & Triangle-Cap Separation**: `PE-01`, `PE-02`, `PE-04`, `PE-05`, `RA-04` | 3 (`core`, `ai`, `app`) | `true` | `medium` | `medium` | **`neon`** | Medium | `DONE` |
 | **TE3** | **Tier-Aware Primitives, Sub-5mm Precision & `beveled_cube` Fix**: `GH-07`, `PE-03` | 2 (`core`, `ai`) | `true` | `medium` | `medium` | **`neon`** | Medium | `DONE` |
-| **TE4** | **Cross-Crate Constant & Helper Deduplication**: `RA-03`, `RA-05`..`RA-08` | 5 (`core`, `render`, `io`, `ai`, `app`) | `false` | `medium` | `low` | **`hydrogen`** | Medium | `PENDING` |
-| **TE5** | **Docs Hygiene, Dead Code & Workspace Quality Gates**: `RA-11`, `RA-12` | 5 (`core`, `render`, `io`, `ai`, `app`) | `false` | `low` | `low` | **`hydrogen`** | Low | `PENDING` |
+| **TE4** | **Cross-Crate Constant & Helper Deduplication**: `RA-03`, `RA-05`..`RA-08` | 5 (`core`, `render`, `io`, `ai`, `app`) | `false` | `medium` | `low` | **`hydrogen`** | Medium | `DONE` |
+| **TE5** | **Docs Hygiene, Dead Code & Workspace Quality Gates**: `RA-11`, `RA-12` | 5 (`core`, `render`, `io`, `ai`, `app`) | `false` | `low` | `low` | **`hydrogen`** | Low | `DONE` |
 
 ---
 
@@ -75,7 +75,7 @@ Plan ini mengangkat seluruh temuan dari 3 artefak audit di `.knowledges/roasted/
    - Perbaiki kalkulasi normal/vertex pada `surface_deform(kind="beveled_cube")` untuk dimensi tipis/memanjang sehingga `validate_topology` lulus dengan `is_clean: true`, `degenerate_normals: 0`, dan `sliver_triangles: 0`.
    - Tambahkan warning di `mesh_preflight` saat primitif kasar (`segments <= 8`) dipakai di tier `mid-poly` / `mid-high-poly`.
 
-### Fase TE4 — Cross-Crate Constant & Helper Deduplication (`hydrogen`) — `PENDING`
+### Fase TE4 — Cross-Crate Constant & Helper Deduplication (`hydrogen`) — `DONE`
 - **Targets:** `RA-03`, `RA-05`, `RA-06`, `RA-07`, `RA-08`.
 1. **`crates/tessel-core/` & `tessel-io/` / `tessel-ai/` / `tessel-app/`**:
    - Satukan batas koordinat voxel GUI vs MCP (`RA-03`), konstanta batas rig/animasi (`MAX_RIG_BONES`, `MAX_RIG_CLIPS`, `MAX_KEYFRAMES_PER_CHANNEL`, `MAX_EVENTS_PER_CLIP`), dan `CHUNK_SIZE = 16` (`RA-07`) ke single source of truth di `tessel-core`.
@@ -84,12 +84,12 @@ Plan ini mengangkat seluruh temuan dari 3 artefak audit di `.knowledges/roasted/
    - Konsolidasikan helper BVH/AABB/raycast (`aabbs_overlap`, `transform_aabb_finite`, `ray_aabb_hit`, `MAX_LEAF_TRIS`) (`RA-06`).
    - Konsolidasikan `count_boundary_edges`, `face_centroid_and_normal`, `safe_quat_normalize`, `sRGB <-> Linear`, `default_true`/`default_one`, dan konstanta ganda di `scene.rs` (`RA-08`).
 
-### Fase TE5 — Docs Hygiene, Dead Code & Workspace Quality Gates (`hydrogen`) — `PENDING`
+### Fase TE5 — Docs Hygiene, Dead Code & Workspace Quality Gates (`hydrogen`) — `DONE`
 - **Targets:** `RA-11`, `RA-12`.
 1. Perbarui komentar jumlah grouped domain tools `16` → `17` di `grouped.rs` & `dispatch.rs` (`RA-11`) serta evaluasi/bersihkan `#[allow(dead_code)]` di `volume.rs` & `optimize.rs` (`RA-12`).
-2. **Quality Gates**:
-   - `cargo fmt --check`
-   - `cargo clippy --workspace --all-targets -- -D warnings`
-   - `cargo test --workspace -- --test-threads=1` (termasuk `gpu_smoke`)
-   - `cargo tree -p tessel-core --depth 1`
-   - `knl-view sources sync`
+2. **Quality Gates (Verified):**
+   - `cargo fmt --check` — `PASS`
+   - `cargo clippy --workspace --all-targets -- -D warnings` — `PASS`
+   - `cargo test --workspace -- --test-threads=1` — `PASS` (`787 passed`, termasuk `36/36 gpu_smoke`)
+   - `cargo tree -p tessel-core --depth 1` — `PASS` (`glam`, `serde`, `thiserror`)
+   - `knl-view sources sync` — `PASS`

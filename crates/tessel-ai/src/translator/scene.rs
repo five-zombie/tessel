@@ -3218,6 +3218,12 @@ fn total_scene_triangles(scene: &SceneState) -> usize {
         .sum()
 }
 
+const MAX_BATCH_WARNINGS: usize = 32;
+const SCENE_WARN_EXTENT_METERS: f32 = 500.0;
+const MAX_ZFIGHT_NODES: usize = 256;
+const COPLANAR_EPS: f32 = 1e-3;
+const OVERLAP_EPS: f32 = 1e-3;
+
 /// Scans only `touched_nodes` (plus pairwise overlap within touched nodes) for lightweight
 /// geometric hazards after a paginated `tessel_change`, avoiding O(N^2) full-scene scans (`F1`).
 pub(super) fn collect_scoped_batch_warnings(
@@ -3227,11 +3233,7 @@ pub(super) fn collect_scoped_batch_warnings(
     if touched_nodes.is_empty() {
         return Vec::new();
     }
-    const MAX_WARNINGS: usize = 32;
-    const SCENE_WARN_EXTENT_METERS: f32 = 500.0;
-    const MAX_ZFIGHT_NODES: usize = 256;
-    const COPLANAR_EPS: f32 = 1e-3;
-    const OVERLAP_EPS: f32 = 1e-3;
+    const MAX_WARNINGS: usize = MAX_BATCH_WARNINGS;
 
     let table = scene.cached_world_matrices();
     let mut warnings = Vec::new();
@@ -3323,11 +3325,7 @@ pub(super) fn collect_scoped_batch_warnings(
 /// - `out_of_bounds`: any node extending beyond `±500m` recommended scene extent
 /// - `z_fighting`: pairs of visible 3D nodes sharing a coplanar overlapping boundary plane
 fn collect_scene_batch_warnings(scene: &SceneState) -> Vec<Value> {
-    const MAX_WARNINGS: usize = 32;
-    const SCENE_WARN_EXTENT_METERS: f32 = 500.0;
-    const MAX_ZFIGHT_NODES: usize = 256;
-    const COPLANAR_EPS: f32 = 1e-3;
-    const OVERLAP_EPS: f32 = 1e-3;
+    const MAX_WARNINGS: usize = MAX_BATCH_WARNINGS;
 
     let mut warnings = Vec::new();
     let mut visible_bounds: Vec<(NodeId, &str, glam::Vec3, glam::Vec3)> = Vec::new();

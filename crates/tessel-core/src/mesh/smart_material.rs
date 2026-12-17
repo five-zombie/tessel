@@ -483,51 +483,31 @@ pub(super) fn triplanar_weights(normal: Vec3, sharpness: f32) -> Vec3 {
 /// Deterministic integer hash in `[0.0, 1.0]`.
 #[inline]
 pub(super) fn hash_u32_to_unit(x: i32, y: i32, seed: u32) -> f32 {
-    let mut h = (x as u32).wrapping_mul(0x27d4_eb2d)
-        ^ (y as u32).wrapping_mul(0x1656_67b1)
-        ^ seed.wrapping_mul(0x9e37_79b9);
-    h ^= h >> 15;
-    h = h.wrapping_mul(0x85eb_ca6b);
-    h ^= h >> 13;
-    h = h.wrapping_mul(0xc2b2_ae35);
-    h ^= h >> 16;
-    (h & 0x00ff_ffff) as f32 / 16_777_215.0
+    (crate::math::procedural::hash_2d(x, y, seed) & 0x00ff_ffff) as f32 / 16_777_215.0
 }
 
 /// Deterministic bilinear smoothstep 2D value noise in `[0.0, 1.0]`.
 pub(super) fn value_noise_2d(x: f32, y: f32, seed: u32) -> f32 {
-    let xi = x.floor() as i32;
-    let yi = y.floor() as i32;
-    let fx = x - xi as f32;
-    let fy = y - yi as f32;
-    let ux = fx * fx * (3.0 - 2.0 * fx);
-    let uy = fy * fy * (3.0 - 2.0 * fy);
-    let n00 = hash_u32_to_unit(xi, yi, seed);
-    let n10 = hash_u32_to_unit(xi + 1, yi, seed);
-    let n01 = hash_u32_to_unit(xi, yi + 1, seed);
-    let n11 = hash_u32_to_unit(xi + 1, yi + 1, seed);
-    let nx0 = n00 + (n10 - n00) * ux;
-    let nx1 = n01 + (n11 - n01) * ux;
-    nx0 + (nx1 - nx0) * uy
+    (crate::math::procedural::value_noise_2d(glam::Vec2::new(x, y), seed) * 0.5 + 0.5)
+        .clamp(0.0, 1.0)
 }
 
 /// Deterministic multi-octave 2D fractal Brownian motion in `[0.0, 1.0]`.
 pub(super) fn fbm_2d(x: f32, y: f32, octaves: u32, seed: u32) -> f32 {
-    let mut total = 0.0f32;
-    let mut amp = 0.5f32;
-    let mut freq = 1.0f32;
-    let mut norm = 0.0f32;
-    for oct in 0..octaves.clamp(1, 6) {
-        total += value_noise_2d(x * freq, y * freq, seed.wrapping_add(oct.wrapping_mul(97))) * amp;
-        norm += amp;
-        amp *= 0.5;
-        freq *= 2.03;
-    }
-    if norm > 1e-6 {
-        total / norm
-    } else {
-        0.5
-    }
+    let params = crate::math::procedural::FbmParams {
+        octaves: octaves.clamp(1, 6),
+        frequency: 1.0,
+        lacunarity: 2.03,
+        persistence: 0.5,
+        seed,
+    };
+    (crate::math::procedural::fbm_2d(
+        glam::Vec2::new(x, y),
+        params,
+        crate::math::procedural::NoiseKind::Value,
+    ) * 0.5
+        + 0.5)
+        .clamp(0.0, 1.0)
 }
 
 /// Rasterizes mesh-local positions and normals into UV space (`res × res`) with automatic `[0, 1]` UV clamping.

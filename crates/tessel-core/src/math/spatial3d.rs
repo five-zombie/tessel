@@ -851,3 +851,33 @@ pub fn select_lod_by_coverage(coverage: f32, min_coverage_per_lod_desc: &[f32]) 
     }
     min_coverage_per_lod_desc.len()
 }
+
+/// Returns `true` if two axis-aligned bounding boxes `(a_min, a_max)` and `(b_min, b_max)` overlap.
+#[inline]
+pub fn aabbs_overlap(a_min: Vec3, a_max: Vec3, b_min: Vec3, b_max: Vec3) -> bool {
+    a_min.x <= b_max.x
+        && a_max.x >= b_min.x
+        && a_min.y <= b_max.y
+        && a_max.y >= b_min.y
+        && a_min.z <= b_max.z
+        && a_max.z >= b_min.z
+}
+
+/// Transforms a local-space AABB `(min, max)` by `mat`, returning `None` if any corner is non-finite.
+pub fn transform_aabb_finite(mat: Mat4, min: Vec3, max: Vec3) -> Option<(Vec3, Vec3)> {
+    let mut wmin = Vec3::splat(f32::INFINITY);
+    let mut wmax = Vec3::splat(f32::NEG_INFINITY);
+    for dx in [min.x, max.x] {
+        for dy in [min.y, max.y] {
+            for dz in [min.z, max.z] {
+                let p = mat.transform_point3(Vec3::new(dx, dy, dz));
+                if !p.is_finite() {
+                    return None;
+                }
+                wmin = wmin.min(p);
+                wmax = wmax.max(p);
+            }
+        }
+    }
+    (wmin.is_finite() && wmax.is_finite()).then_some((wmin, wmax))
+}

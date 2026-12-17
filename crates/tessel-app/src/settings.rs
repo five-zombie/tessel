@@ -214,9 +214,7 @@ impl UiWorkspacePreset {
     }
 }
 
-fn default_true() -> bool {
-    true
-}
+use tessel_core::math::default_true;
 
 /// Persistent panel, sidebar, and viewport overlay visibility settings (`UL1`–`UL4`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -569,3 +569,23 @@
 - raw audit & no knl-view: 0
 - notes: **Fase TE3 — Tier-Aware Primitive Defaults, Sub-mm Scale & Sliver/Degenerate Geometry Fixes** (`GH-07`, `PE-03`) telah diimplementasikan (`PrimitiveOptions` + `create_primitive_with_options` dengan default tier-aware `segments`, `smooth_shading`, `auto_smooth_angle_deg` untuk `Cylinder`/`Cone`/`Sphere`/`Torus`/`Capsule`; `MIN_PRIMITIVE_SIZE` diturunkan dari `0.005 m` ke `0.0005 m`; `LowPolyMesh::primitive_segments` + peringatan preflight `COARSE_PRIMITIVE_FOR_TIER` untuk `segments <= 8` pada `mid-poly`/`mid-high-poly`; ambang luas degeneratif relatif-skala pada `validate_mesh_topology` + ambang normal sub-mm `1e-20` di `lowpoly.rs`; serta subdivisi memanjang berbasis rasio aspek pada `generate_beveled_cube_mesh` yang menghasilkan `is_clean: true`, `degenerate_normals: 0`, `sliver_triangles: 0` pada bagian tipis/memanjang). All 5 gates passed (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`: **787/787** termasuk **36/36** `gpu_smoke`, `cargo tree -p tessel-core --depth 1`, `knl-view sources sync`). Belum diaudit formal.
 - potensi: Wiring panel pembuatan primitif GUI untuk mengekspos override `segments` / `auto_smooth_angle_deg` sejajar dengan MCP; jalankan audit formal dua jalur (`rules <root>/audit.md` dan `raw audit & no knl-view`) untuk `TE3` serta lanjutkan implementasi `TE4–TE5`.
+
+-------------
+- audit code: au-058
+- audit wave version: v5.9
+- audit plan ref: .knowledges/roadmap/post-v5-9-poly-tier-entity-security-and-dedup-plan.md
+- phase/wave: TE4 (tessel-core, tessel-render, tessel-io, tessel-ai, tessel-app)
+- rules <root>/audit.md : 0
+- raw audit & no knl-view: 0
+- notes: **Fase TE4 — Cross-Crate Constant & Helper Deduplication** (`RA-03`, `RA-05`, `RA-06`, `RA-07`, `RA-08`) telah diimplementasikan lintas 5 crate (konsolidasi batas koordinat voxel GUI vs MCP, procedural noise 2D/3D ke `tessel_core::math::procedural`, helper BVH/AABB/raycast, konstanta batas rig/animasi & `CHUNK_SIZE = 16`, fungsi geometri `count_boundary_edges`/`face_centroid_and_normal`/`safe_quat_normalize`/`sRGB <-> Linear`/`default_true`/`default_one`, dan konstanta ganda di `scene.rs`) dan lulus workspace tests (**787/787** passed, termasuk **36/36** `gpu_smoke`), namun **belum menjalani audit formal pasca-implementasi** di `.knowledges/roasted/` (`PENDING`).
+- potensi: Jalankan audit formal dua jalur (`rules <root>/audit.md` dan `raw audit & no knl-view`) untuk `TE4` dan catat laporannya di `.knowledges/roasted/`.
+
+-------------
+- audit code: au-059
+- audit wave version: v5.9
+- audit plan ref: .knowledges/roadmap/post-v5-9-poly-tier-entity-security-and-dedup-plan.md
+- phase/wave: TE5 (tessel-core, tessel-render, tessel-io, tessel-ai, tessel-app)
+- rules <root>/audit.md : 0
+- raw audit & no knl-view: 0
+- notes: **Fase TE5 — Docs Hygiene, Dead Code & Workspace Quality Gates** (`RA-11`, `RA-12` in-scope) telah diimplementasikan (pembaruan doc comment jumlah grouped tool `16` -> `17` di `grouped.rs` & `dispatch.rs`, pembersihan `#[allow(dead_code)]`, serta workspace quality gates) dan lulus workspace tests (**787/787** passed, termasuk **36/36** `gpu_smoke`), namun **belum menjalani audit formal pasca-implementasi** di `.knowledges/roasted/` (`PENDING`). Item `RA-12` dari `.knowledges/roasted/raw-workspace-audit_v2.md` yang ditangguhkan di luar cakupan `TE5`: (1) pemecahan god-files (`crates/tessel-app/src/ui/viewport.rs`, `crates/tessel-app/src/ui/inspector.rs`, `crates/tessel-app/src/app.rs`, `crates/tessel-render/src/viewport.rs`, `crates/tessel-ai/src/translator/mesh.rs`), dan (2) `94x #[allow(clippy::too_many_arguments)]`.
+- potensi: Jalankan audit formal dua jalur (`rules <root>/audit.md` dan `raw audit & no knl-view`) untuk `TE5` dan catat laporannya di `.knowledges/roasted/`; jadwalkan wave refactoring terpisah untuk pemecahan god-files (`viewport.rs`, `inspector.rs`, `app.rs`, `tessel-render/src/viewport.rs`, `mesh.rs`) dan pengurangan `94x #[allow(clippy::too_many_arguments)]` (`RA-12`).

@@ -38,12 +38,7 @@ pub(crate) fn f32_to_f16_bits(val: f32) -> u16 {
 
 /// Converts a single sRGB channel (`0.0..=1.0`) to linear radiance for HDR `Rgba16Float` passes.
 pub(crate) fn srgb_to_linear_f32(c: f32) -> f32 {
-    let s = finite_or(c, 0.0).clamp(0.0, 1.0);
-    if s <= 0.04045 {
-        s / 12.92
-    } else {
-        ((s + 0.055) / 1.055).powf(2.4)
-    }
+    tessel_core::math::srgb_to_linear_channel(c)
 }
 
 /// Converts an sRGB `[r, g, b]` color (`0.0..=1.0`) with finite fallback into linear `[r, g, b]`.

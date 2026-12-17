@@ -17,6 +17,6 @@ pub use mesher::{
 pub use nano::{ChunkCoord, Symmetry3D, VoxelCoord, VoxelEdit, VoxelHit, VoxelTool};
 pub use ops::{
     split_voxel_volume_by_rig, VoxelAxis, VoxelBoneRegion, VoxelSliceCell, VoxelSplitPart,
-    GREEDY_MESH_MAX_SPAN, MAX_VOXEL_OP_EDITS, VOX_MAX_DIM,
+    GREEDY_MESH_MAX_SPAN, MAX_VOXEL_COORD_ABS, MAX_VOXEL_OP_EDITS, VOX_MAX_DIM,
 };
 pub use volume::VoxelVolume;

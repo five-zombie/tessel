@@ -444,9 +444,7 @@ impl From<GroupPath> for String {
     }
 }
 
-fn default_true() -> bool {
-    true
-}
+use crate::math::default_true;
 fn default_near_max_m() -> f32 {
     15.0
 }

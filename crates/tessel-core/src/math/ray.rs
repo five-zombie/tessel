@@ -888,3 +888,70 @@ pub fn sample_sky_visibility(
         1.0
     }
 }
+
+/// Fast Ray-AABB slab test using precomputed `inv_dir = 1.0 / dir`, returning entry distance `t`.
+#[inline]
+pub fn ray_aabb_entry(
+    origin: Vec3,
+    inv_dir: Vec3,
+    bmin: Vec3,
+    bmax: Vec3,
+    max_t: f32,
+) -> Option<f32> {
+    let mut tmin = 0.0_f32;
+    let mut tmax = max_t;
+    for axis in 0..3 {
+        let inv = inv_dir[axis];
+        if inv.is_infinite() {
+            if origin[axis] < bmin[axis] || origin[axis] > bmax[axis] {
+                return None;
+            }
+            continue;
+        }
+        let mut t0 = (bmin[axis] - origin[axis]) * inv;
+        let mut t1 = (bmax[axis] - origin[axis]) * inv;
+        if t0 > t1 {
+            std::mem::swap(&mut t0, &mut t1);
+        }
+        tmin = tmin.max(t0);
+        tmax = tmax.min(t1);
+        if tmax < tmin {
+            return None;
+        }
+    }
+    (tmax >= 0.0).then_some(tmin)
+}
+
+/// Ray-AABB slab test from `origin` and `dir`, returning entry distance `t`.
+#[inline]
+pub fn ray_aabb_distance(
+    origin: Vec3,
+    dir: Vec3,
+    bmin: Vec3,
+    bmax: Vec3,
+    max_t: f32,
+) -> Option<f32> {
+    let mut tmin = 0.0_f32;
+    let mut tmax = max_t;
+    for axis in 0..3 {
+        let d = dir[axis];
+        if d.abs() <= 1e-12 {
+            if origin[axis] < bmin[axis] || origin[axis] > bmax[axis] {
+                return None;
+            }
+            continue;
+        }
+        let inv = 1.0 / d;
+        let mut t0 = (bmin[axis] - origin[axis]) * inv;
+        let mut t1 = (bmax[axis] - origin[axis]) * inv;
+        if t0 > t1 {
+            std::mem::swap(&mut t0, &mut t1);
+        }
+        tmin = tmin.max(t0);
+        tmax = tmax.min(t1);
+        if tmax < tmin {
+            return None;
+        }
+    }
+    (tmax >= 0.0).then_some(tmin)
+}

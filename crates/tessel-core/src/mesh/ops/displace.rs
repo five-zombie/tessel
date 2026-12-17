@@ -185,62 +185,7 @@ pub fn perlin_noise_3d(p: Vec3, seed: u32) -> f32 {
 }
 
 /// Evaluates 3D Gustavson Simplex noise in approximately `[-1.0, 1.0]`.
-pub fn simplex_noise_3d(p: Vec3, seed: u32) -> f32 {
-    const F3: f32 = 1.0 / 3.0;
-    const G3: f32 = 1.0 / 6.0;
-
-    let s = (p.x + p.y + p.z) * F3;
-    let i = (p.x + s).floor() as i32;
-    let j = (p.y + s).floor() as i32;
-    let k = (p.z + s).floor() as i32;
-
-    let t = ((i + j + k) as f32) * G3;
-    let x0 = p.x - ((i as f32) - t);
-    let y0 = p.y - ((j as f32) - t);
-    let z0 = p.z - ((k as f32) - t);
-
-    let (i1, j1, k1, i2, j2, k2) = if x0 >= y0 {
-        if y0 >= z0 {
-            (1, 0, 0, 1, 1, 0)
-        } else if x0 >= z0 {
-            (1, 0, 0, 1, 0, 1)
-        } else {
-            (0, 0, 1, 1, 0, 1)
-        }
-    } else if y0 < z0 {
-        (0, 0, 1, 0, 1, 1)
-    } else if x0 < z0 {
-        (0, 1, 0, 0, 1, 1)
-    } else {
-        (0, 1, 0, 1, 1, 0)
-    };
-
-    let x1 = x0 - (i1 as f32) + G3;
-    let y1 = y0 - (j1 as f32) + G3;
-    let z1 = z0 - (k1 as f32) + G3;
-    let x2 = x0 - (i2 as f32) + 2.0 * G3;
-    let y2 = y0 - (j2 as f32) + 2.0 * G3;
-    let z2 = z0 - (k2 as f32) + 2.0 * G3;
-    let x3 = x0 - 1.0 + 3.0 * G3;
-    let y3 = y0 - 1.0 + 3.0 * G3;
-    let z3 = z0 - 1.0 + 3.0 * G3;
-
-    let contrib = |gx: i32, gy: i32, gz: i32, x: f32, y: f32, z: f32| -> f32 {
-        let mut t0 = 0.6 - x * x - y * y - z * z;
-        if t0 < 0.0 {
-            0.0
-        } else {
-            t0 *= t0;
-            t0 * t0 * grad_dot(gx, gy, gz, x, y, z, seed)
-        }
-    };
-
-    let n0 = contrib(i, j, k, x0, y0, z0);
-    let n1 = contrib(i + i1, j + j1, k + k1, x1, y1, z1);
-    let n2 = contrib(i + i2, j + j2, k + k2, x2, y2, z2);
-    let n3 = contrib(i + 1, j + 1, k + 1, x3, y3, z3);
-    (32.0 * (n0 + n1 + n2 + n3)).clamp(-1.0, 1.0)
-}
+pub use crate::math::procedural::simplex_noise_3d;
 
 fn eval_fbm_3d(
     p: Vec3,

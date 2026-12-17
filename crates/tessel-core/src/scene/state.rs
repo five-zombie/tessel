@@ -2579,27 +2579,7 @@ impl SceneState {
     }
 }
 
-fn transform_aabb_finite(
-    mat: glam::Mat4,
-    min: glam::Vec3,
-    max: glam::Vec3,
-) -> Option<(glam::Vec3, glam::Vec3)> {
-    let mut wmin = glam::Vec3::splat(f32::INFINITY);
-    let mut wmax = glam::Vec3::splat(f32::NEG_INFINITY);
-    for dx in [min.x, max.x] {
-        for dy in [min.y, max.y] {
-            for dz in [min.z, max.z] {
-                let p = mat.transform_point3(glam::Vec3::new(dx, dy, dz));
-                if !p.is_finite() {
-                    return None;
-                }
-                wmin = wmin.min(p);
-                wmax = wmax.max(p);
-            }
-        }
-    }
-    (wmin.is_finite() && wmax.is_finite()).then_some((wmin, wmax))
-}
+use crate::math::transform_aabb_finite;
 
 impl Default for SceneState {
     fn default() -> Self {

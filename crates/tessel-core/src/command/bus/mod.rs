@@ -59,9 +59,7 @@ fn default_paint_falloff() -> crate::mesh::SculptFalloff {
     crate::mesh::SculptFalloff::Constant
 }
 
-fn default_one_f32() -> f32 {
-    1.0
-}
+use crate::math::default_one_f32;
 
 /// Single Command Bus: every mutation from UI, Direct AI, or MCP flows through this enum.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

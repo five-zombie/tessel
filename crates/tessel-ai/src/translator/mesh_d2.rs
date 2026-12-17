@@ -1,16 +1,13 @@
-use std::collections::BTreeMap;
-
 use serde_json::{json, Value};
 use tessel_core::{
     audit_mesh_uvs, evaluate_bridge_remesh_guard, expand_faces_mirror_x, validate_mesh_topology,
     AlphaMode, AutoUnwrapParams, BillboardParams, BillboardStyle, BillboardTexturePreset, Command,
-    CsgOperation, HistoryStack, LowPolyMesh, MeshBridgeMode, MeshBridgeParams, NodeId,
-    PaletteIndex, PolyGuardReport, PrimitiveAnchor, SceneState, Transform,
-    ABSOLUTE_POLYGUARD_MAX_TRIANGLES, DEFAULT_AUTO_UNWRAP_ANGLE_DEG, DEFAULT_AUTO_UNWRAP_MARGIN,
-    DEFAULT_BILLBOARD_TEX_SIZE, MAX_AUTO_UNWRAP_ANGLE_DEG, MAX_AUTO_UNWRAP_MARGIN,
-    MAX_BILLBOARD_TEX_SIZE, MAX_BRIDGE_REMESH_RESOLUTION, MAX_BRIDGE_SEGMENTS,
-    MAX_BRIDGE_SMOOTH_ITERATIONS, MIN_AUTO_UNWRAP_ANGLE_DEG, MIN_BILLBOARD_TEX_SIZE,
-    MIN_BRIDGE_REMESH_RESOLUTION,
+    CsgOperation, HistoryStack, MeshBridgeMode, MeshBridgeParams, NodeId, PaletteIndex,
+    PolyGuardReport, PrimitiveAnchor, SceneState, Transform, ABSOLUTE_POLYGUARD_MAX_TRIANGLES,
+    DEFAULT_AUTO_UNWRAP_ANGLE_DEG, DEFAULT_AUTO_UNWRAP_MARGIN, DEFAULT_BILLBOARD_TEX_SIZE,
+    MAX_AUTO_UNWRAP_ANGLE_DEG, MAX_AUTO_UNWRAP_MARGIN, MAX_BILLBOARD_TEX_SIZE,
+    MAX_BRIDGE_REMESH_RESOLUTION, MAX_BRIDGE_SEGMENTS, MAX_BRIDGE_SMOOTH_ITERATIONS,
+    MIN_AUTO_UNWRAP_ANGLE_DEG, MIN_BILLBOARD_TEX_SIZE, MIN_BRIDGE_REMESH_RESOLUTION,
 };
 
 use super::helpers::{
@@ -84,22 +81,7 @@ pub(super) fn polyguard_summary_json(report: &PolyGuardReport) -> Value {
     obj
 }
 
-fn count_mesh_boundary_edges(mesh: &LowPolyMesh) -> usize {
-    let mut counts: BTreeMap<(usize, usize), u32> = BTreeMap::new();
-    for face in &mesh.faces {
-        let n = face.vertices.len();
-        if n < 3 {
-            continue;
-        }
-        for i in 0..n {
-            let a = face.vertices[i];
-            let b = face.vertices[(i + 1) % n];
-            let key = if a < b { (a, b) } else { (b, a) };
-            *counts.entry(key).or_insert(0) += 1;
-        }
-    }
-    counts.values().filter(|&&c| c == 1).count()
-}
+use tessel_core::count_mesh_boundary_edges;
 
 fn parse_opt_vertex_loop(args: &Value, field: &str) -> Result<Option<Vec<usize>>, AiError> {
     match args.get(field) {

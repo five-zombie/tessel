@@ -67,33 +67,7 @@ pub fn parse_facing_direction(raw: &str) -> Option<Vec3> {
     }
 }
 
-fn face_centroid_and_normal(mesh: &LowPolyMesh, face_idx: usize) -> Option<(Vec3, Vec3)> {
-    let face = mesh.faces.get(face_idx)?;
-    if face.vertices.len() < 3 {
-        return None;
-    }
-    let mut centroid = Vec3::ZERO;
-    let mut count = 0usize;
-    for &vi in &face.vertices {
-        let p = *mesh.vertices.get(vi)?;
-        centroid += p;
-        count += 1;
-    }
-    if count == 0 {
-        return None;
-    }
-    centroid /= count as f32;
-
-    let p0 = *mesh.vertices.get(face.vertices[0])?;
-    let mut area_n = Vec3::ZERO;
-    for fan in 1..(face.vertices.len() - 1) {
-        let p1 = *mesh.vertices.get(face.vertices[fan])?;
-        let p2 = *mesh.vertices.get(face.vertices[fan + 1])?;
-        area_n += (p1 - p0).cross(p2 - p0);
-    }
-    let normal = area_n.normalize_or_zero();
-    Some((centroid, normal))
-}
+use super::topology::face_centroid_and_normal;
 
 /// Selects all `FaceId`s in `mesh` matching `filter` (`normal_dir`/`facing` and/or `y_range`) (`D1d`).
 pub fn select_faces_by_filter(

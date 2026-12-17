@@ -88,13 +88,7 @@ pub struct TriangulatedMesh {
     pub source_indices: Vec<usize>,
 }
 
-fn default_true() -> bool {
-    true
-}
-
-fn default_one() -> f32 {
-    1.0
-}
+use crate::math::{default_one_f32 as default_one, default_true};
 
 fn default_ior() -> f32 {
     1.5

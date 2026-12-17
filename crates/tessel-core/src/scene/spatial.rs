@@ -914,60 +914,14 @@ pub fn check_scene_overlaps(
     Ok(pairs)
 }
 
-fn transform_aabb_finite(mat: Mat4, min: Vec3, max: Vec3) -> Option<(Vec3, Vec3)> {
-    let mut wmin = Vec3::splat(f32::INFINITY);
-    let mut wmax = Vec3::splat(f32::NEG_INFINITY);
-    for dx in [min.x, max.x] {
-        for dy in [min.y, max.y] {
-            for dz in [min.z, max.z] {
-                let p = mat.transform_point3(Vec3::new(dx, dy, dz));
-                if !p.is_finite() {
-                    return None;
-                }
-                wmin = wmin.min(p);
-                wmax = wmax.max(p);
-            }
-        }
-    }
-    (wmin.is_finite() && wmax.is_finite()).then_some((wmin, wmax))
-}
+use crate::math::transform_aabb_finite;
 
 fn extract_world_rotation(mat: Mat4) -> Quat {
     let (_s, rot, _t) = crate::character::safe_decompose_trs(mat);
     safe_quat_normalize(rot)
 }
 
-pub(crate) fn ray_aabb_distance(
-    origin: Vec3,
-    dir: Vec3,
-    bmin: Vec3,
-    bmax: Vec3,
-    max_t: f32,
-) -> Option<f32> {
-    let mut tmin = 0.0_f32;
-    let mut tmax = max_t;
-    for axis in 0..3 {
-        let d = dir[axis];
-        if d.abs() <= 1e-12 {
-            if origin[axis] < bmin[axis] || origin[axis] > bmax[axis] {
-                return None;
-            }
-            continue;
-        }
-        let inv = 1.0 / d;
-        let mut t0 = (bmin[axis] - origin[axis]) * inv;
-        let mut t1 = (bmax[axis] - origin[axis]) * inv;
-        if t0 > t1 {
-            std::mem::swap(&mut t0, &mut t1);
-        }
-        tmin = tmin.max(t0);
-        tmax = tmax.min(t1);
-        if tmax < tmin {
-            return None;
-        }
-    }
-    (tmax >= 0.0).then_some(tmin)
-}
+pub(crate) use crate::math::ray_aabb_distance;
 
 fn ray_aabb_hit_with_normal(
     origin: Vec3,

@@ -18,3 +18,7 @@
 - `snap_angle_deg` (function, line 148) calls 1 linked, 0 skipped
 - `wrap_angle_deg` (function, line 154) calls 0 linked, 2 skipped (local-receiver 2)
 - `wrap_angle_rad` (function, line 167) calls 0 linked, 2 skipped (local-receiver 2)
+- `srgb_to_linear_channel` (function, line 181) calls 0 linked, 3 skipped (local-receiver 3)
+- `linear_to_srgb_channel` (function, line 196) calls 0 linked, 3 skipped (local-receiver 3)
+- `default_true` (function, line 211)
+- `default_one_f32` (function, line 217)

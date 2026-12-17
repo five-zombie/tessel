@@ -6,9 +6,7 @@ use crate::scene::Transform;
 use super::constraints::BoneColliderMeta;
 use super::nano::BoneId;
 
-fn default_true() -> bool {
-    true
-}
+use crate::math::default_true;
 
 fn default_damping() -> f32 {
     0.5

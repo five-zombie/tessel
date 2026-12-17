@@ -1,6 +1,6 @@
 # crates/tessel-io/src/bundle/converter.rs
 
-- imports: 2 exact, 0 lazy (27 specifiers unresolved)
+- imports: 2 exact, 0 lazy (28 specifiers unresolved)
 - `LegacyConversionOptions` (struct, line 26)
 - `LegacyConversionOptions.default` (method, line 41)
 - `LegacyConversionReport` (struct, line 54)

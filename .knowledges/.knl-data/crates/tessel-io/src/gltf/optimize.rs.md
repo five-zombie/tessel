@@ -9,5 +9,4 @@
 - `AtlasCompatKey.from_mesh` (method, line 123) calls 0 linked, 23 skipped (local-receiver 23)
 - `apply_texture_atlas_merging` (function, line 176) calls 9 linked, 100 skipped (local-receiver 76, external-callee 24)
 - `voxel_volume_to_temp_lowpoly` (function, line 356) calls 3 linked, 29 skipped (local-receiver 26, external-callee 3)
-- `build_lod_scene` (function, line 410) calls 1 linked, 0 skipped
-- `build_lod_scene_with_options` (function, line 416) calls 7 linked, 33 skipped (external-callee 12, local-receiver 21)
+- `build_lod_scene_with_options` (function, line 409) calls 7 linked, 33 skipped (external-callee 12, local-receiver 21)

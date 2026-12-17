@@ -36,9 +36,7 @@ fn default_island_margin() -> f32 {
     DEFAULT_AUTO_UNWRAP_MARGIN
 }
 
-fn default_true() -> bool {
-    true
-}
+use crate::math::default_true;
 
 /// Parameters controlling angle-based automatic UV unwrapping and island packing (`D2c`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

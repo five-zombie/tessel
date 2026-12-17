@@ -12,7 +12,7 @@
 - `CachedVoxelBounds.eq` (method, line 66)
 - `VoxelVolume` (struct, line 77)
 - `VoxelVolumeRaw` (struct, line 90)
-- `VoxelVolume.from` (method, line 99) calls 1 linked, 7 skipped (local-receiver 5, external-callee 2)
+- `VoxelVolume.from` (method, line 98) calls 1 linked, 7 skipped (local-receiver 5, external-callee 2)
 - `serialize` (function, line 123) calls 0 linked, 5 skipped (local-receiver 5)
 - `deserialize` (function, line 135) calls 0 linked, 6 skipped (local-receiver 4, external-callee 2)
 - `VoxelVolume.new` (method, line 147) calls 2 linked, 2 skipped (external-callee 2)

@@ -421,14 +421,7 @@ fn edge_fn(a: Vec2, b: Vec2, c: Vec2) -> f32 {
     (c.x - a.x) * (b.y - a.y) - (c.y - a.y) * (b.x - a.x)
 }
 
-fn aabb_overlaps(a_min: Vec3, a_max: Vec3, b_min: Vec3, b_max: Vec3) -> bool {
-    a_min.x <= b_max.x
-        && a_max.x >= b_min.x
-        && a_min.y <= b_max.y
-        && a_max.y >= b_min.y
-        && a_min.z <= b_max.z
-        && a_max.z >= b_min.z
-}
+use crate::math::aabbs_overlap as aabb_overlaps;
 
 fn ray_occluded(
     origin: Vec3,
@@ -458,7 +451,9 @@ fn ray_occluded(
         if idx == self_tri {
             continue;
         }
-        if !ray_aabb_hit(origin, inv_dir, tri.aabb_min, tri.aabb_max, max_dist) {
+        if crate::math::ray_aabb_entry(origin, inv_dir, tri.aabb_min, tri.aabb_max, max_dist)
+            .is_none()
+        {
             continue;
         }
         if let Some(t) = ray_triangle_t(origin, dir, tri.p0, tri.p1, tri.p2) {
@@ -468,25 +463,6 @@ fn ray_occluded(
         }
     }
     false
-}
-
-fn ray_aabb_hit(origin: Vec3, inv_dir: Vec3, min: Vec3, max: Vec3, max_t: f32) -> bool {
-    let t1 = (min.x - origin.x) * inv_dir.x;
-    let t2 = (max.x - origin.x) * inv_dir.x;
-    let mut tmin = t1.min(t2);
-    let mut tmax = t1.max(t2);
-
-    let ty1 = (min.y - origin.y) * inv_dir.y;
-    let ty2 = (max.y - origin.y) * inv_dir.y;
-    tmin = tmin.max(ty1.min(ty2));
-    tmax = tmax.min(ty1.max(ty2));
-
-    let tz1 = (min.z - origin.z) * inv_dir.z;
-    let tz2 = (max.z - origin.z) * inv_dir.z;
-    tmin = tmin.max(tz1.min(tz2));
-    tmax = tmax.min(tz1.max(tz2));
-
-    tmax >= tmin.max(0.0) && tmin <= max_t
 }
 
 fn ray_triangle_t(orig: Vec3, dir: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> Option<f32> {

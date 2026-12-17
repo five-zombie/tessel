@@ -844,3 +844,47 @@ fn ray_triangle_intersect(orig: Vec3, dir: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -
     let t = f * e2.dot(q);
     (t > eps).then_some(t)
 }
+
+/// Counts boundary (unshared) edges across all faces with at least 3 vertices.
+pub fn count_mesh_boundary_edges(mesh: &LowPolyMesh) -> usize {
+    let mut counts: BTreeMap<(usize, usize), u32> = BTreeMap::new();
+    for face in &mesh.faces {
+        let len = face.vertices.len();
+        if len < 3 {
+            continue;
+        }
+        for i in 0..len {
+            let a = face.vertices[i];
+            let b = face.vertices[(i + 1) % len];
+            let key = if a < b { (a, b) } else { (b, a) };
+            *counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    counts.values().filter(|&&c| c == 1).count()
+}
+
+/// Computes `(centroid, area_weighted_unit_normal)` for face `fi` if all vertex indices are valid.
+pub(crate) fn face_centroid_and_normal(mesh: &LowPolyMesh, fi: usize) -> Option<(Vec3, Vec3)> {
+    let f = mesh.faces.get(fi)?;
+    let n = f.vertices.len();
+    if n < 3 {
+        return None;
+    }
+    let mut c = Vec3::ZERO;
+    for &vi in &f.vertices {
+        let p = *mesh.vertices.get(vi)?;
+        if !p.is_finite() {
+            return None;
+        }
+        c += p;
+    }
+    c /= n as f32;
+    let p0 = *mesh.vertices.get(f.vertices[0])?;
+    let mut area = Vec3::ZERO;
+    for k in 1..(n - 1) {
+        let p1 = *mesh.vertices.get(f.vertices[k])?;
+        let p2 = *mesh.vertices.get(f.vertices[k + 1])?;
+        area += (p1 - p0).cross(p2 - p0);
+    }
+    Some((c, area.normalize_or_zero()))
+}

@@ -92,31 +92,7 @@ pub fn find_mirror_x_vertex(mesh: &LowPolyMesh, vertex_id: usize) -> Option<usiz
     find_mirror_x_vertex_in_slice(&mesh.vertices, vertex_id, symmetry_tolerance(mesh))
 }
 
-fn face_centroid_and_normal(mesh: &LowPolyMesh, fi: usize) -> Option<(Vec3, Vec3)> {
-    let f = mesh.faces.get(fi)?;
-    let n = f.vertices.len();
-    if n < 3 {
-        return None;
-    }
-    let mut c = Vec3::ZERO;
-    for &vi in &f.vertices {
-        let p = *mesh.vertices.get(vi)?;
-        if !p.is_finite() {
-            return None;
-        }
-        c += p;
-    }
-    c /= n as f32;
-    let p0 = *mesh.vertices.get(f.vertices[0])?;
-    let mut area = Vec3::ZERO;
-    for k in 1..(n - 1) {
-        let p1 = *mesh.vertices.get(f.vertices[k])?;
-        let p2 = *mesh.vertices.get(f.vertices[k + 1])?;
-        area += (p1 - p0).cross(p2 - p0);
-    }
-    let nrm = area.normalize_or_zero();
-    Some((c, nrm))
-}
+use super::topology::face_centroid_and_normal;
 
 /// Finds the X-mirrored counterpart face of `face_id` in `mesh` (returns `Some(face_id)` when
 /// the face straddles the `x = 0` symmetry plane).

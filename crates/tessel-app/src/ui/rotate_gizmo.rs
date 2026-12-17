@@ -89,14 +89,7 @@ pub const ROTATE_DISC_RADIUS_PX: f32 = 58.0;
 const ROTATE_DEG_PER_PX: f32 = 0.75;
 const ROTATE_SNAP_STEP_DEG: f32 = 15.0;
 
-pub fn safe_quat_normalize(q: glam::Quat) -> glam::Quat {
-    let len_sq = q.length_squared();
-    if len_sq.is_finite() && len_sq > 1e-8 {
-        q.normalize()
-    } else {
-        glam::Quat::IDENTITY
-    }
-}
+pub use tessel_core::math::safe_quat_normalize;
 
 /// Composes the world-space rotation of `parent_id` by walking the scene hierarchy directly.
 /// Unlike matrix decomposition (`to_scale_rotation_translation`), this remains exact under

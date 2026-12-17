@@ -5,8 +5,6 @@
 //! - `mesh_create_surface_relief` (`veins` | `creeping_roots` | `weld_seam` | `emboss`)
 //! - `mesh_create_blade` (`flat` | `saber` | `hollow` | `convex` | `dagger` + tip + guard + handle)
 
-use std::collections::BTreeMap;
-
 use glam::{Vec2, Vec3};
 use serde_json::{json, Value};
 use tessel_core::math::{
@@ -34,22 +32,7 @@ use super::helpers::{
 use super::mesh_d2::{effective_node_max_triangles, parse_opt_max_triangles};
 use crate::error::AiError;
 
-fn count_boundary_edges(mesh: &LowPolyMesh) -> usize {
-    let mut counts: BTreeMap<(usize, usize), u32> = BTreeMap::new();
-    for face in &mesh.faces {
-        let n = face.vertices.len();
-        if n < 3 {
-            continue;
-        }
-        for i in 0..n {
-            let a = face.vertices[i];
-            let b = face.vertices[(i + 1) % n];
-            let key = if a < b { (a, b) } else { (b, a) };
-            *counts.entry(key).or_insert(0) += 1;
-        }
-    }
-    counts.values().filter(|&&c| c == 1).count()
-}
+use tessel_core::count_mesh_boundary_edges as count_boundary_edges;
 
 fn parse_anchor(args: &Value, default: PrimitiveAnchor) -> Result<PrimitiveAnchor, AiError> {
     match args.get("anchor") {

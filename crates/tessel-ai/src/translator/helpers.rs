@@ -6,8 +6,8 @@ use tessel_core::{BoneId, Command, HistoryStack, NodeId, PaletteIndex, SceneStat
 
 use crate::error::AiError;
 
-pub(super) const MAX_COORD_ABS: i32 = 256;
-pub(super) const MAX_BATCH_VOXELS: usize = 50_000;
+pub(super) const MAX_COORD_ABS: i32 = tessel_core::MAX_VOXEL_COORD_ABS;
+pub(super) const MAX_BATCH_VOXELS: usize = tessel_core::MAX_VOXEL_OP_EDITS;
 pub(super) const MAX_RAW_VERTICES: usize = 65_536;
 pub(super) const MAX_RAW_FACES: usize = 65_536;
 pub(super) const MAX_VERTEX_EDIT_BATCH: usize = 65_536;

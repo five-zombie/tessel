@@ -73,16 +73,11 @@ fn validate_keyframe_fields(keyframe: &Keyframe) -> Result<Keyframe, CoreError> 
 }
 
 pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, CoreError> {
-    const MAX_RIG_BONES: usize = 1024;
-    const MAX_RIG_CLIPS: usize = 256;
-    const MAX_KEYFRAMES_PER_CHANNEL: usize = 16_384;
-    const MAX_TRACKS_PER_CLIP: usize = 512;
-    const MAX_CLIP_LAYERS: usize = 64;
-    const MAX_CONSTRAINTS: usize = 256;
-    const MAX_SOCKETS: usize = 256;
-    const MAX_BONE_GROUPS: usize = 256;
-    const MAX_EVENTS_PER_CLIP: usize = 1024;
-    const MAX_EVENT_PAYLOAD_LEN: usize = 1024;
+    use crate::character::{
+        MAX_BONE_GROUPS, MAX_CLIP_LAYERS, MAX_CONSTRAINTS, MAX_EVENTS_PER_CLIP,
+        MAX_EVENT_PAYLOAD_LEN, MAX_KEYFRAMES_PER_CHANNEL, MAX_RIG_BONES, MAX_RIG_CLIPS,
+        MAX_SOCKETS, MAX_TRACKS_PER_CLIP,
+    };
 
     let delta = match cmd {
         Command::UpdateAnimationClipMeta {

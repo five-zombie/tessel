@@ -3,6 +3,7 @@ use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
+use tessel_core::voxel::CHUNK_SIZE;
 use tessel_core::{
     AppMode, GroupPath, GroupTypeFile, NodeId, NodeKind, Palette, PaletteEntry, PaletteIndex,
     Rgba8, SceneState, Transform,
@@ -16,7 +17,6 @@ use crate::write_file_bytes_atomic;
 use super::codec::{read_legacy_zip_archive_bytes, DEFAULT_ZSTD_LEVEL, MAX_THUMBNAIL_BYTES};
 use super::{save_modular_bundle, BundleKind, BundleSaveReport, SaveBundleOptions};
 
-const CHUNK_SIZE: usize = 16;
 const MAX_THUMBNAIL_DIM: u32 = 4096;
 const MAX_BACKUP_SEQUENCE: u32 = 10_000;
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];

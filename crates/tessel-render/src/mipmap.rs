@@ -22,12 +22,7 @@ fn srgb_u8_to_linear_lut() -> &'static [f32; 256] {
     LUT.get_or_init(|| {
         let mut table = [0.0f32; 256];
         for (i, slot) in table.iter_mut().enumerate() {
-            let s = i as f32 / 255.0;
-            *slot = if s <= 0.04045 {
-                s / 12.92
-            } else {
-                ((s + 0.055) / 1.055).powf(2.4)
-            };
+            *slot = tessel_core::math::srgb_to_linear_channel(i as f32 / 255.0);
         }
         table
     })
@@ -35,12 +30,7 @@ fn srgb_u8_to_linear_lut() -> &'static [f32; 256] {
 
 #[inline]
 fn linear_to_srgb_u8(linear: f32) -> u8 {
-    let l = linear.clamp(0.0, 1.0);
-    let s = if l <= 0.003_130_8 {
-        l * 12.92
-    } else {
-        1.055 * l.powf(1.0 / 2.4) - 0.055
-    };
+    let s = tessel_core::math::linear_to_srgb_channel(linear);
     (s.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 

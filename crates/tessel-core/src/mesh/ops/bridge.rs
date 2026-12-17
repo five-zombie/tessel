@@ -174,18 +174,7 @@ fn canon_edge(a: usize, b: usize) -> (usize, usize) {
 }
 
 fn count_boundary_edges(mesh: &LowPolyMesh) -> usize {
-    let mut counts: BTreeMap<(usize, usize), u32> = BTreeMap::new();
-    for face in &mesh.faces {
-        let len = face.vertices.len();
-        if len < 3 {
-            continue;
-        }
-        for i in 0..len {
-            let ce = canon_edge(face.vertices[i], face.vertices[(i + 1) % len]);
-            *counts.entry(ce).or_insert(0) += 1;
-        }
-    }
-    counts.values().filter(|&&c| c == 1).count()
+    super::topology::count_mesh_boundary_edges(mesh)
 }
 
 fn transform_mesh_copy(mesh: &LowPolyMesh, rel: Mat4) -> Result<LowPolyMesh, CoreError> {
@@ -308,25 +297,8 @@ fn loop_normal(verts: &[Vec3], loop_ids: &[usize]) -> Vec3 {
 }
 
 fn face_centroid_and_normal(mesh: &LowPolyMesh, fi: usize) -> Option<(Vec3, Vec3)> {
-    let f = mesh.faces.get(fi)?;
-    let n = f.vertices.len();
-    if n < 3 {
-        return None;
-    }
-    let mut center = Vec3::ZERO;
-    for &vi in &f.vertices {
-        center += *mesh.vertices.get(vi)?;
-    }
-    center /= n as f32;
-    let p0 = *mesh.vertices.get(f.vertices[0])?;
-    let mut area = Vec3::ZERO;
-    for k in 1..(n - 1) {
-        let p1 = *mesh.vertices.get(f.vertices[k])?;
-        let p2 = *mesh.vertices.get(f.vertices[k + 1])?;
-        area += (p1 - p0).cross(p2 - p0);
-    }
-    let nrm = area.normalize_or_zero();
-    (nrm.length_squared() > 1e-8).then_some((center, nrm))
+    super::topology::face_centroid_and_normal(mesh, fi)
+        .filter(|(_, nrm)| nrm.length_squared() > 1e-8)
 }
 
 /// Opens a facing cap on a closed mesh toward `target_center` and returns the newly opened boundary loop.
@@ -1011,16 +983,9 @@ struct SdfTri {
     material: PaletteIndex,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct SdfBvhNode {
-    aabb_min: Vec3,
-    aabb_max: Vec3,
-    left_or_first: u32,
-    count: u32,
-}
-
+#[derive(Debug, Clone)]
 struct SdfMeshBvh {
-    nodes: Vec<SdfBvhNode>,
+    nodes: Vec<crate::mesh::bvh::BvhNode>,
     tris: Vec<SdfTri>,
 }
 
@@ -1067,98 +1032,15 @@ impl SdfMeshBvh {
                 tris,
             };
         }
-        let nodes = vec![SdfBvhNode {
-            aabb_min: Vec3::splat(f32::INFINITY),
-            aabb_max: Vec3::splat(f32::NEG_INFINITY),
-            left_or_first: 0,
-            count: tris.len() as u32,
-        }];
-        let mut bvh = Self { nodes, tris };
-        bvh.update_bounds(0);
-        bvh.subdivide(0, 0);
-        bvh
-    }
-
-    fn update_bounds(&mut self, idx: usize) {
-        let Some(node) = self.nodes.get(idx).copied() else {
-            return;
-        };
-        let start = node.left_or_first as usize;
-        let end = (start + node.count as usize).min(self.tris.len());
-        let mut mn = Vec3::splat(f32::INFINITY);
-        let mut mx = Vec3::splat(f32::NEG_INFINITY);
-        for t in &self.tris[start..end] {
-            mn = mn.min(t.aabb_min);
-            mx = mx.max(t.aabb_max);
-        }
-        if let Some(n) = self.nodes.get_mut(idx) {
-            n.aabb_min = mn;
-            n.aabb_max = mx;
-        }
-    }
-
-    fn subdivide(&mut self, idx: usize, depth: usize) {
-        if depth >= 28 {
-            return;
-        }
-        let Some(node) = self.nodes.get(idx).copied() else {
-            return;
-        };
-        let count = node.count as usize;
-        if count <= 8 {
-            return;
-        }
-        let start = node.left_or_first as usize;
-        let end = (start + count).min(self.tris.len());
-        let ext = node.aabb_max - node.aabb_min;
-        let axis = if ext.y > ext.x && ext.y >= ext.z {
-            1
-        } else if ext.z > ext.x && ext.z > ext.y {
-            2
-        } else {
-            0
-        };
-        let split = 0.5 * (node.aabb_min[axis] + node.aabb_max[axis]);
-        let mut i = start;
-        let mut j = end;
-        while i < j {
-            if self.tris[i].centroid[axis] < split {
-                i += 1;
-            } else {
-                j -= 1;
-                self.tris.swap(i, j);
-            }
-        }
-        let mut left_count = i - start;
-        if left_count == 0 || left_count == count {
-            left_count = count / 2;
-        }
-        let right_count = count - left_count;
-        if left_count == 0 || right_count == 0 {
-            return;
-        }
-        let left_idx = self.nodes.len();
-        let right_idx = left_idx + 1;
-        self.nodes.push(SdfBvhNode {
-            aabb_min: Vec3::splat(f32::INFINITY),
-            aabb_max: Vec3::splat(f32::NEG_INFINITY),
-            left_or_first: start as u32,
-            count: left_count as u32,
-        });
-        self.nodes.push(SdfBvhNode {
-            aabb_min: Vec3::splat(f32::INFINITY),
-            aabb_max: Vec3::splat(f32::NEG_INFINITY),
-            left_or_first: (start + left_count) as u32,
-            count: right_count as u32,
-        });
-        if let Some(n) = self.nodes.get_mut(idx) {
-            n.left_or_first = left_idx as u32;
-            n.count = 0;
-        }
-        self.update_bounds(left_idx);
-        self.update_bounds(right_idx);
-        self.subdivide(left_idx, depth + 1);
-        self.subdivide(right_idx, depth + 1);
+        let nodes = crate::mesh::bvh::build_flat_bvh(
+            &mut tris,
+            crate::mesh::bvh::BVH_MAX_LEAF_TRIS,
+            28,
+            131_072,
+            |t| (t.aabb_min, t.aabb_max),
+            |t| t.centroid,
+        );
+        Self { nodes, tris }
     }
 
     /// Returns `(unsigned_distance, nearest_material)` from `p` to this mesh surface.

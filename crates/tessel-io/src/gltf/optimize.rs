@@ -404,13 +404,6 @@ fn voxel_volume_to_temp_lowpoly(
     Some(LowPolyMesh::from_geometry(vertices, faces))
 }
 
-/// Builds a decimated clone of `scene` at triangle `ratio` (`0.05..=1.0`), preserving shared
-/// `Arc<LowPolyMesh>` links and converting visible `VoxelVolume`s for LOD simplification (`D3b`).
-#[allow(dead_code)]
-pub(crate) fn build_lod_scene(scene: &SceneState, ratio: f32) -> Result<SceneState, IoError> {
-    build_lod_scene_with_options(scene, ratio, false, 256)
-}
-
 /// Builds a decimated clone of `scene` at triangle `ratio` (`0.05..=1.0`) with optional tangent-space
 /// normal-map re-baking from the LOD0 high-poly surface onto the decimated LOD mesh (`AR4.1`, `au-028`).
 pub(crate) fn build_lod_scene_with_options(

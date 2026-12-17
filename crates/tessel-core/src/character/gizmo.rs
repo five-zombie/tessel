@@ -43,9 +43,7 @@ pub struct StickGizmoSettings {
     pub twist_chain_len: usize,
 }
 
-fn default_true() -> bool {
-    true
-}
+use crate::math::default_true;
 
 fn default_chain_len() -> usize {
     3

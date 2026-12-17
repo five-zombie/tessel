@@ -1473,30 +1473,11 @@ fn is_axis_aligned_positive_scale(mat: Mat4) -> bool {
 
 #[inline]
 fn aabbs_overlap(a_min: Vec3, a_max: Vec3, b_min: Vec3, b_max: Vec3) -> bool {
-    a_min.x <= b_max.x
-        && a_max.x >= b_min.x
-        && a_min.y <= b_max.y
-        && a_max.y >= b_min.y
-        && a_min.z <= b_max.z
-        && a_max.z >= b_min.z
+    crate::math::aabbs_overlap(a_min, a_max, b_min, b_max)
 }
 
 fn transform_aabb_bounds(mat: Mat4, min: Vec3, max: Vec3) -> Option<(Vec3, Vec3)> {
-    let mut out_min = Vec3::splat(f32::INFINITY);
-    let mut out_max = Vec3::splat(f32::NEG_INFINITY);
-    for dx in [min.x, max.x] {
-        for dy in [min.y, max.y] {
-            for dz in [min.z, max.z] {
-                let p = mat.transform_point3(Vec3::new(dx, dy, dz));
-                if !p.is_finite() {
-                    return None;
-                }
-                out_min = out_min.min(p);
-                out_max = out_max.max(p);
-            }
-        }
-    }
-    (out_min.is_finite() && out_max.is_finite()).then_some((out_min, out_max))
+    crate::math::transform_aabb_finite(mat, min, max)
 }
 
 #[cfg(test)]

@@ -110,129 +110,23 @@ impl BakeTri {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct BakeBvhNode {
-    aabb_min: Vec3,
-    aabb_max: Vec3,
-    left_or_first: u32,
-    count: u32,
-}
-
 /// Flat-array BVH over `BakeTri` for `O(log T)` AO and Thickness ray queries.
 struct BakeBvh {
-    nodes: Vec<BakeBvhNode>,
+    nodes: Vec<crate::mesh::bvh::BvhNode>,
     tris: Vec<BakeTri>,
 }
 
 impl BakeBvh {
-    const MAX_LEAF_TRIS: usize = 4;
-
-    fn build(tris: Vec<BakeTri>) -> Self {
-        if tris.is_empty() {
-            return Self {
-                nodes: Vec::new(),
-                tris,
-            };
-        }
-        let mut nodes = Vec::with_capacity(tris.len().saturating_mul(2).min(131_072));
-        let root_count = tris.len() as u32;
-        nodes.push(BakeBvhNode {
-            aabb_min: Vec3::splat(f32::INFINITY),
-            aabb_max: Vec3::splat(f32::NEG_INFINITY),
-            left_or_first: 0,
-            count: root_count,
-        });
-        let mut bvh = Self { nodes, tris };
-        bvh.update_bounds(0);
-        bvh.subdivide(0, 0);
-        bvh
-    }
-
-    fn update_bounds(&mut self, node_idx: usize) {
-        let Some(node) = self.nodes.get(node_idx).copied() else {
-            return;
-        };
-        let start = node.left_or_first as usize;
-        let end = start
-            .saturating_add(node.count as usize)
-            .min(self.tris.len());
-        let mut bmin = Vec3::splat(f32::INFINITY);
-        let mut bmax = Vec3::splat(f32::NEG_INFINITY);
-        for tri in &self.tris[start..end] {
-            bmin = bmin.min(tri.aabb_min);
-            bmax = bmax.max(tri.aabb_max);
-        }
-        if let Some(n) = self.nodes.get_mut(node_idx) {
-            n.aabb_min = bmin;
-            n.aabb_max = bmax;
-        }
-    }
-
-    fn subdivide(&mut self, node_idx: usize, depth: usize) {
-        if depth >= 32 {
-            return;
-        }
-        let Some(node) = self.nodes.get(node_idx).copied() else {
-            return;
-        };
-        let count = node.count as usize;
-        if count <= Self::MAX_LEAF_TRIS {
-            return;
-        }
-        let start = node.left_or_first as usize;
-        let end = start.saturating_add(count).min(self.tris.len());
-        if end <= start + Self::MAX_LEAF_TRIS {
-            return;
-        }
-        let extent = node.aabb_max - node.aabb_min;
-        let axis = if extent.y > extent.x && extent.y >= extent.z {
-            1
-        } else if extent.z > extent.x && extent.z > extent.y {
-            2
-        } else {
-            0
-        };
-        let split_pos = (node.aabb_min[axis] + node.aabb_max[axis]) * 0.5;
-        let mut i = start;
-        let mut j = end;
-        while i < j {
-            if self.tris[i].centroid[axis] < split_pos {
-                i += 1;
-            } else {
-                j -= 1;
-                self.tris.swap(i, j);
-            }
-        }
-        let mut left_count = i - start;
-        if left_count == 0 || left_count == count {
-            left_count = count / 2;
-        }
-        let right_count = count - left_count;
-        if left_count == 0 || right_count == 0 {
-            return;
-        }
-        let left_idx = self.nodes.len();
-        let right_idx = left_idx + 1;
-        self.nodes.push(BakeBvhNode {
-            aabb_min: Vec3::splat(f32::INFINITY),
-            aabb_max: Vec3::splat(f32::NEG_INFINITY),
-            left_or_first: start as u32,
-            count: left_count as u32,
-        });
-        self.nodes.push(BakeBvhNode {
-            aabb_min: Vec3::splat(f32::INFINITY),
-            aabb_max: Vec3::splat(f32::NEG_INFINITY),
-            left_or_first: (start + left_count) as u32,
-            count: right_count as u32,
-        });
-        if let Some(n) = self.nodes.get_mut(node_idx) {
-            n.left_or_first = left_idx as u32;
-            n.count = 0;
-        }
-        self.update_bounds(left_idx);
-        self.update_bounds(right_idx);
-        self.subdivide(left_idx, depth + 1);
-        self.subdivide(right_idx, depth + 1);
+    fn build(mut tris: Vec<BakeTri>) -> Self {
+        let nodes = crate::mesh::bvh::build_flat_bvh(
+            &mut tris,
+            crate::mesh::bvh::BVH_MAX_LEAF_TRIS,
+            32,
+            131_072,
+            |tri| (tri.aabb_min, tri.aabb_max),
+            |tri| tri.centroid,
+        );
+        Self { nodes, tris }
     }
 
     fn inv_dir(dir: Vec3) -> Vec3 {
@@ -911,30 +805,13 @@ fn sample_thickness(
 /// when an axis-aligned ray lies directly on an AABB slab face (`origin[axis] == min/max`).
 pub(super) fn ray_aabb_hit(
     origin: Vec3,
-    dir: Vec3,
+    _dir: Vec3,
     inv_dir: Vec3,
     min: Vec3,
     max: Vec3,
     max_t: f32,
 ) -> bool {
-    let mut tmin = 0.0_f32;
-    let mut tmax = max_t;
-    for axis in 0..3 {
-        if dir[axis].abs() <= 1e-8 {
-            if origin[axis] < min[axis] || origin[axis] > max[axis] {
-                return false;
-            }
-        } else {
-            let t1 = (min[axis] - origin[axis]) * inv_dir[axis];
-            let t2 = (max[axis] - origin[axis]) * inv_dir[axis];
-            tmin = tmin.max(t1.min(t2));
-            tmax = tmax.min(t1.max(t2));
-            if tmax < tmin {
-                return false;
-            }
-        }
-    }
-    tmax >= tmin
+    crate::math::ray_aabb_entry(origin, inv_dir, min, max, max_t).is_some()
 }
 
 fn ray_triangle_t(orig: Vec3, dir: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> Option<f32> {

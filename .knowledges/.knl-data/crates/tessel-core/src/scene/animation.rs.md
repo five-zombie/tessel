@@ -14,7 +14,7 @@
 - `SceneClip.effective_time` (method, line 205) calls 0 linked, 4 skipped (local-receiver 4)
 - `SceneClip.upsert_node_transform_key` (method, line 217) calls 0 linked, 16 skipped (local-receiver 16)
 - `SceneClip.remove_node_transform_key` (method, line 261) calls 0 linked, 9 skipped (local-receiver 8, external-callee 1)
-- `SceneClip.sample_node_transforms` (method, line 277) calls 1 linked, 20 skipped (local-receiver 18, ambiguous-callee 1, external-callee 1)
+- `SceneClip.sample_node_transforms` (method, line 277) calls 2 linked, 19 skipped (local-receiver 18, external-callee 1)
 - `SceneClip.upsert_visibility_key` (method, line 315) calls 0 linked, 16 skipped (local-receiver 16)
 - `SceneClip.remove_visibility_key` (method, line 360) calls 0 linked, 9 skipped (local-receiver 8, external-callee 1)
 - `SceneClip.sample_node_visibility` (method, line 373) calls 1 linked, 4 skipped (local-receiver 4)

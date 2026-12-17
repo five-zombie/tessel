@@ -6,7 +6,7 @@
 - `parse_mesh_spatial_filter` (function, line 47) calls 7 linked, 55 skipped (local-receiver 38, external-callee 17)
 - `resolve_single_or_filtered_faces` (function, line 127) calls 6 linked, 19 skipped (local-receiver 11, external-callee 8)
 - `resolve_multi_or_filtered_faces` (function, line 166) calls 8 linked, 30 skipped (local-receiver 17, external-callee 13)
-- `transform_to_mat4` (function, line 225) calls 0 linked, 2 skipped (local-receiver 1, ambiguous-callee 1)
+- `transform_to_mat4` (function, line 225) calls 1 linked, 1 skipped (local-receiver 1)
 - `execute_array_linear` (function, line 233) calls 13 linked, 53 skipped (local-receiver 40, external-callee 13)
 - `execute_array_radial` (function, line 356) calls 17 linked, 59 skipped (local-receiver 44, external-callee 15)
 - `execute_loop_cut` (function, line 506) calls 12 linked, 65 skipped (local-receiver 49, external-callee 16)

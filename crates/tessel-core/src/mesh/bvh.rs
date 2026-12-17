@@ -1,9 +1,10 @@
 use glam::Vec3;
 
+use crate::math::{aabbs_overlap, ray_aabb_entry};
 use crate::mesh::ops::MeshRayHit;
 use crate::mesh::{FaceId, LowPolyMesh};
 
-const MAX_LEAF_TRIS: usize = 8;
+pub const BVH_MAX_LEAF_TRIS: usize = 8;
 
 /// Triangle primitive returned by [`MeshBvh::query_aabb_triangles`] for local-space collision queries.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -26,13 +27,167 @@ struct BvhTri {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct BvhNode {
-    aabb_min: Vec3,
-    aabb_max: Vec3,
+pub(crate) struct BvhNode {
+    pub(crate) aabb_min: Vec3,
+    pub(crate) aabb_max: Vec3,
     /// If `count > 0`, index of first triangle in `tris`; otherwise index of left child (`right = left + 1`).
-    left_or_first: u32,
+    pub(crate) left_or_first: u32,
     /// Number of triangles in leaf, or `0` for internal node.
-    count: u32,
+    pub(crate) count: u32,
+}
+
+pub(crate) fn build_flat_bvh<T>(
+    tris: &mut [T],
+    max_leaf_tris: usize,
+    max_depth: usize,
+    max_nodes_cap: usize,
+    aabb_of: impl Fn(&T) -> (Vec3, Vec3),
+    centroid_of: impl Fn(&T) -> Vec3,
+) -> Vec<BvhNode> {
+    if tris.is_empty() {
+        return Vec::new();
+    }
+    let mut nodes = Vec::with_capacity(tris.len().saturating_mul(2).min(max_nodes_cap));
+    nodes.push(BvhNode {
+        aabb_min: Vec3::splat(f32::INFINITY),
+        aabb_max: Vec3::splat(f32::NEG_INFINITY),
+        left_or_first: 0,
+        count: tris.len() as u32,
+    });
+    update_bvh_bounds(&mut nodes, tris, 0, &aabb_of);
+    subdivide_bvh(
+        &mut nodes,
+        tris,
+        0,
+        0,
+        max_leaf_tris.max(1),
+        max_depth,
+        &aabb_of,
+        &centroid_of,
+    );
+    nodes
+}
+
+fn update_bvh_bounds<T>(
+    nodes: &mut [BvhNode],
+    tris: &[T],
+    node_idx: usize,
+    aabb_of: &impl Fn(&T) -> (Vec3, Vec3),
+) {
+    let Some(node) = nodes.get(node_idx).copied() else {
+        return;
+    };
+    let start = node.left_or_first as usize;
+    let end = start.saturating_add(node.count as usize).min(tris.len());
+    let mut bmin = Vec3::splat(f32::INFINITY);
+    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+    for tri in &tris[start..end] {
+        let (tmin, tmax) = aabb_of(tri);
+        bmin = bmin.min(tmin);
+        bmax = bmax.max(tmax);
+    }
+    if let Some(n) = nodes.get_mut(node_idx) {
+        n.aabb_min = bmin;
+        n.aabb_max = bmax;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn subdivide_bvh<T>(
+    nodes: &mut Vec<BvhNode>,
+    tris: &mut [T],
+    node_idx: usize,
+    depth: usize,
+    max_leaf_tris: usize,
+    max_depth: usize,
+    aabb_of: &impl Fn(&T) -> (Vec3, Vec3),
+    centroid_of: &impl Fn(&T) -> Vec3,
+) {
+    if depth >= max_depth {
+        return;
+    }
+    let Some(node) = nodes.get(node_idx).copied() else {
+        return;
+    };
+    if (node.count as usize) <= max_leaf_tris {
+        return;
+    }
+    let start = node.left_or_first as usize;
+    let count = node.count as usize;
+    let end = start.saturating_add(count).min(tris.len());
+    if end <= start + max_leaf_tris {
+        return;
+    }
+
+    let extent = node.aabb_max - node.aabb_min;
+    let axis = if extent.y > extent.x && extent.y >= extent.z {
+        1
+    } else if extent.z > extent.x && extent.z > extent.y {
+        2
+    } else {
+        0
+    };
+    let split_pos = (node.aabb_min[axis] + node.aabb_max[axis]) * 0.5;
+
+    let mut i = start;
+    let mut j = end;
+    while i < j {
+        if centroid_of(&tris[i])[axis] < split_pos {
+            i += 1;
+        } else {
+            j -= 1;
+            tris.swap(i, j);
+        }
+    }
+    let mut left_count = i - start;
+    if left_count == 0 || left_count == count {
+        left_count = count / 2;
+    }
+    let right_count = count - left_count;
+    if left_count == 0 || right_count == 0 {
+        return;
+    }
+
+    let left_idx = nodes.len();
+    let right_idx = left_idx + 1;
+    nodes.push(BvhNode {
+        aabb_min: Vec3::splat(f32::INFINITY),
+        aabb_max: Vec3::splat(f32::NEG_INFINITY),
+        left_or_first: start as u32,
+        count: left_count as u32,
+    });
+    nodes.push(BvhNode {
+        aabb_min: Vec3::splat(f32::INFINITY),
+        aabb_max: Vec3::splat(f32::NEG_INFINITY),
+        left_or_first: (start + left_count) as u32,
+        count: right_count as u32,
+    });
+    if let Some(n) = nodes.get_mut(node_idx) {
+        n.left_or_first = left_idx as u32;
+        n.count = 0;
+    }
+    update_bvh_bounds(nodes, tris, left_idx, aabb_of);
+    update_bvh_bounds(nodes, tris, right_idx, aabb_of);
+    subdivide_bvh(
+        nodes,
+        tris,
+        left_idx,
+        depth + 1,
+        max_leaf_tris,
+        max_depth,
+        aabb_of,
+        centroid_of,
+    );
+    subdivide_bvh(
+        nodes,
+        tris,
+        right_idx,
+        depth + 1,
+        max_leaf_tris,
+        max_depth,
+        aabb_of,
+        centroid_of,
+    );
 }
 
 /// Flat-array Bounding Volume Hierarchy for fast `O(log N)` raycast queries on `LowPolyMesh`.
@@ -89,18 +244,20 @@ impl MeshBvh {
         if tris.is_empty() {
             return Self::default();
         }
-        let mut nodes = Vec::with_capacity(tris.len().saturating_mul(2).min(131_072));
-        let root_count = tris.len() as u32;
-        nodes.push(BvhNode {
-            aabb_min: Vec3::splat(f32::INFINITY),
-            aabb_max: Vec3::splat(f32::NEG_INFINITY),
-            left_or_first: 0,
-            count: root_count,
-        });
-        let mut bvh = Self { nodes, tris };
-        bvh.update_bounds(0);
-        bvh.subdivide(0, 0);
-        bvh
+        let nodes = build_flat_bvh(
+            &mut tris,
+            BVH_MAX_LEAF_TRIS,
+            32,
+            131_072,
+            |tri| {
+                (
+                    tri.v0.min(tri.v1).min(tri.v2),
+                    tri.v0.max(tri.v1).max(tri.v2),
+                )
+            },
+            |tri| tri.centroid,
+        );
+        Self { nodes, tris }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -169,97 +326,6 @@ impl MeshBvh {
                 }
             }
         }
-    }
-
-    fn update_bounds(&mut self, node_idx: usize) {
-        let Some(node) = self.nodes.get(node_idx).copied() else {
-            return;
-        };
-        let start = node.left_or_first as usize;
-        let end = start
-            .saturating_add(node.count as usize)
-            .min(self.tris.len());
-        let mut bmin = Vec3::splat(f32::INFINITY);
-        let mut bmax = Vec3::splat(f32::NEG_INFINITY);
-        for tri in &self.tris[start..end] {
-            bmin = bmin.min(tri.v0).min(tri.v1).min(tri.v2);
-            bmax = bmax.max(tri.v0).max(tri.v1).max(tri.v2);
-        }
-        if let Some(n) = self.nodes.get_mut(node_idx) {
-            n.aabb_min = bmin;
-            n.aabb_max = bmax;
-        }
-    }
-
-    fn subdivide(&mut self, node_idx: usize, depth: usize) {
-        if depth >= 32 {
-            return;
-        }
-        let Some(node) = self.nodes.get(node_idx).copied() else {
-            return;
-        };
-        if (node.count as usize) <= MAX_LEAF_TRIS {
-            return;
-        }
-        let start = node.left_or_first as usize;
-        let count = node.count as usize;
-        let end = start.saturating_add(count).min(self.tris.len());
-        if end <= start + MAX_LEAF_TRIS {
-            return;
-        }
-
-        let extent = node.aabb_max - node.aabb_min;
-        let axis = if extent.y > extent.x && extent.y >= extent.z {
-            1
-        } else if extent.z > extent.x && extent.z > extent.y {
-            2
-        } else {
-            0
-        };
-        let split_pos = (node.aabb_min[axis] + node.aabb_max[axis]) * 0.5;
-
-        let mut i = start;
-        let mut j = end;
-        while i < j {
-            if self.tris[i].centroid[axis] < split_pos {
-                i += 1;
-            } else {
-                j -= 1;
-                self.tris.swap(i, j);
-            }
-        }
-        let mut left_count = i - start;
-        if left_count == 0 || left_count == count {
-            // Degenerate midpoint split: fall back to median partition.
-            left_count = count / 2;
-        }
-        let right_count = count - left_count;
-        if left_count == 0 || right_count == 0 {
-            return;
-        }
-
-        let left_idx = self.nodes.len();
-        let right_idx = left_idx + 1;
-        self.nodes.push(BvhNode {
-            aabb_min: Vec3::splat(f32::INFINITY),
-            aabb_max: Vec3::splat(f32::NEG_INFINITY),
-            left_or_first: start as u32,
-            count: left_count as u32,
-        });
-        self.nodes.push(BvhNode {
-            aabb_min: Vec3::splat(f32::INFINITY),
-            aabb_max: Vec3::splat(f32::NEG_INFINITY),
-            left_or_first: (start + left_count) as u32,
-            count: right_count as u32,
-        });
-        if let Some(n) = self.nodes.get_mut(node_idx) {
-            n.left_or_first = left_idx as u32;
-            n.count = 0;
-        }
-        self.update_bounds(left_idx);
-        self.update_bounds(right_idx);
-        self.subdivide(left_idx, depth + 1);
-        self.subdivide(right_idx, depth + 1);
     }
 
     /// Casts a ray `(origin, dir)` and returns the closest hit with `t > 1e-5`.
@@ -373,42 +439,6 @@ impl MeshBvh {
         }
         best_hit
     }
-}
-
-#[inline]
-fn aabbs_overlap(a_min: Vec3, a_max: Vec3, b_min: Vec3, b_max: Vec3) -> bool {
-    a_min.x <= b_max.x
-        && a_max.x >= b_min.x
-        && a_min.y <= b_max.y
-        && a_max.y >= b_min.y
-        && a_min.z <= b_max.z
-        && a_max.z >= b_min.z
-}
-
-#[inline]
-fn ray_aabb_entry(origin: Vec3, inv_dir: Vec3, bmin: Vec3, bmax: Vec3, max_t: f32) -> Option<f32> {
-    let mut tmin = 0.0_f32;
-    let mut tmax = max_t;
-    for axis in 0..3 {
-        let inv = inv_dir[axis];
-        if inv.is_infinite() {
-            if origin[axis] < bmin[axis] || origin[axis] > bmax[axis] {
-                return None;
-            }
-            continue;
-        }
-        let mut t0 = (bmin[axis] - origin[axis]) * inv;
-        let mut t1 = (bmax[axis] - origin[axis]) * inv;
-        if t0 > t1 {
-            std::mem::swap(&mut t0, &mut t1);
-        }
-        tmin = tmin.max(t0);
-        tmax = tmax.min(t1);
-        if tmax < tmin {
-            return None;
-        }
-    }
-    (tmax >= 0.0).then_some(tmin)
 }
 
 #[inline]

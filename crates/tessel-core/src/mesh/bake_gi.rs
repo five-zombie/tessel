@@ -203,14 +203,6 @@ struct GiTri {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct GiBvhNode {
-    aabb_min: Vec3,
-    aabb_max: Vec3,
-    left_or_first: u32,
-    count: u32,
-}
-
-#[derive(Debug, Clone, Copy)]
 struct GiRayHit {
     tri_index: usize,
     t: f32,
@@ -220,16 +212,14 @@ struct GiRayHit {
 }
 
 struct GiBvh {
-    nodes: Vec<GiBvhNode>,
+    nodes: Vec<crate::mesh::bvh::BvhNode>,
     tris: Vec<GiTri>,
     scene_min: Vec3,
     scene_max: Vec3,
 }
 
 impl GiBvh {
-    const MAX_LEAF_TRIS: usize = 4;
-
-    fn build(tris: Vec<GiTri>) -> Self {
+    fn build(mut tris: Vec<GiTri>) -> Self {
         if tris.is_empty() {
             return Self {
                 nodes: Vec::new(),
@@ -238,114 +228,24 @@ impl GiBvh {
                 scene_max: Vec3::ONE,
             };
         }
-        let mut nodes = Vec::with_capacity(tris.len().saturating_mul(2).min(262_144));
-        let root_count = tris.len() as u32;
-        nodes.push(GiBvhNode {
-            aabb_min: Vec3::splat(f32::INFINITY),
-            aabb_max: Vec3::splat(f32::NEG_INFINITY),
-            left_or_first: 0,
-            count: root_count,
-        });
-        let mut bvh = Self {
+        let nodes = crate::mesh::bvh::build_flat_bvh(
+            &mut tris,
+            crate::mesh::bvh::BVH_MAX_LEAF_TRIS,
+            32,
+            262_144,
+            |tri| (tri.aabb_min, tri.aabb_max),
+            |tri| tri.centroid,
+        );
+        let (scene_min, scene_max) = nodes
+            .first()
+            .map(|r| (r.aabb_min, r.aabb_max))
+            .unwrap_or((Vec3::ZERO, Vec3::ONE));
+        Self {
             nodes,
             tris,
-            scene_min: Vec3::ZERO,
-            scene_max: Vec3::ONE,
-        };
-        bvh.update_bounds(0);
-        if let Some(root) = bvh.nodes.first() {
-            bvh.scene_min = root.aabb_min;
-            bvh.scene_max = root.aabb_max;
+            scene_min,
+            scene_max,
         }
-        bvh.subdivide(0, 0);
-        bvh
-    }
-
-    fn update_bounds(&mut self, node_idx: usize) {
-        let Some(node) = self.nodes.get(node_idx).copied() else {
-            return;
-        };
-        let start = node.left_or_first as usize;
-        let end = start
-            .saturating_add(node.count as usize)
-            .min(self.tris.len());
-        let mut bmin = Vec3::splat(f32::INFINITY);
-        let mut bmax = Vec3::splat(f32::NEG_INFINITY);
-        for tri in &self.tris[start..end] {
-            bmin = bmin.min(tri.aabb_min);
-            bmax = bmax.max(tri.aabb_max);
-        }
-        if let Some(n) = self.nodes.get_mut(node_idx) {
-            n.aabb_min = bmin;
-            n.aabb_max = bmax;
-        }
-    }
-
-    fn subdivide(&mut self, node_idx: usize, depth: usize) {
-        if depth >= 32 {
-            return;
-        }
-        let Some(node) = self.nodes.get(node_idx).copied() else {
-            return;
-        };
-        let count = node.count as usize;
-        if count <= Self::MAX_LEAF_TRIS {
-            return;
-        }
-        let start = node.left_or_first as usize;
-        let end = start.saturating_add(count).min(self.tris.len());
-        if end <= start + Self::MAX_LEAF_TRIS {
-            return;
-        }
-        let extent = node.aabb_max - node.aabb_min;
-        let axis = if extent.y > extent.x && extent.y >= extent.z {
-            1
-        } else if extent.z > extent.x && extent.z > extent.y {
-            2
-        } else {
-            0
-        };
-        let split_pos = (node.aabb_min[axis] + node.aabb_max[axis]) * 0.5;
-        let mut i = start;
-        let mut j = end;
-        while i < j {
-            if self.tris[i].centroid[axis] < split_pos {
-                i += 1;
-            } else {
-                j -= 1;
-                self.tris.swap(i, j);
-            }
-        }
-        let mut left_count = i - start;
-        if left_count == 0 || left_count == count {
-            left_count = count / 2;
-        }
-        let right_count = count - left_count;
-        if left_count == 0 || right_count == 0 {
-            return;
-        }
-        let left_idx = self.nodes.len();
-        let right_idx = left_idx + 1;
-        self.nodes.push(GiBvhNode {
-            aabb_min: Vec3::splat(f32::INFINITY),
-            aabb_max: Vec3::splat(f32::NEG_INFINITY),
-            left_or_first: start as u32,
-            count: left_count as u32,
-        });
-        self.nodes.push(GiBvhNode {
-            aabb_min: Vec3::splat(f32::INFINITY),
-            aabb_max: Vec3::splat(f32::NEG_INFINITY),
-            left_or_first: (start + left_count) as u32,
-            count: right_count as u32,
-        });
-        if let Some(n) = self.nodes.get_mut(node_idx) {
-            n.left_or_first = left_idx as u32;
-            n.count = 0;
-        }
-        self.update_bounds(left_idx);
-        self.update_bounds(right_idx);
-        self.subdivide(left_idx, depth + 1);
-        self.subdivide(right_idx, depth + 1);
     }
 
     #[inline]
@@ -536,33 +436,7 @@ fn ray_triangle_bary(
     (t > eps).then_some((t, u, v))
 }
 
-#[inline]
-fn srgb_to_linear_channel(c: f32) -> f32 {
-    let s = if c.is_finite() {
-        c.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    if s <= 0.04045 {
-        s / 12.92
-    } else {
-        ((s + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-#[inline]
-fn linear_to_srgb_channel(c: f32) -> f32 {
-    let l = if c.is_finite() {
-        c.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    if l <= 0.003_130_8 {
-        l * 12.92
-    } else {
-        1.055 * l.powf(1.0 / 2.4) - 0.055
-    }
-}
+use crate::math::{linear_to_srgb_channel, srgb_to_linear_channel};
 
 #[inline]
 fn srgb_rgb_to_linear(rgb: [f32; 3]) -> Vec3 {

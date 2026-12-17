@@ -216,7 +216,6 @@ impl TriBvh {
     }
 
     fn subdivide(&mut self, node_idx: usize, depth: usize, tris: &[InputTri]) {
-        const MAX_LEAF: usize = 8;
         if depth >= 32 {
             return;
         }
@@ -224,7 +223,7 @@ impl TriBvh {
             return;
         };
         let count = node.count as usize;
-        if count <= MAX_LEAF {
+        if count <= crate::mesh::bvh::BVH_MAX_LEAF_TRIS {
             return;
         }
         let start = node.left_or_first as usize;
@@ -1524,18 +1523,7 @@ fn subdivide_constrained_triangle(
 }
 
 fn count_boundary_edges(mesh: &LowPolyMesh) -> usize {
-    let mut counts: BTreeMap<(usize, usize), u32> = BTreeMap::new();
-    for face in &mesh.faces {
-        let len = face.vertices.len();
-        if len < 3 {
-            continue;
-        }
-        for i in 0..len {
-            let ce = canon_edge(face.vertices[i], face.vertices[(i + 1) % len]);
-            *counts.entry(ce).or_insert(0) += 1;
-        }
-    }
-    counts.values().filter(|&&c| c == 1).count()
+    super::topology::count_mesh_boundary_edges(mesh)
 }
 
 fn run_csg_pass(

@@ -15,3 +15,5 @@
 - `raycast_mesh_hit` (function, line 775) calls 2 linked, 14 skipped (local-receiver 13, external-callee 1)
 - `raycast_mesh_face` (function, line 820) calls 1 linked, 1 skipped (local-receiver 1)
 - `ray_triangle_intersect` (function, line 824) calls 0 linked, 9 skipped (local-receiver 9)
+- `count_mesh_boundary_edges` (function, line 849) calls 0 linked, 7 skipped (external-callee 1, local-receiver 6)
+- `face_centroid_and_normal` (function, line 867) calls 0 linked, 10 skipped (local-receiver 9, external-callee 1)

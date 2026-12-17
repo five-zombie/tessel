@@ -2241,8 +2241,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             UndoDelta::RestoreSceneAnimation(prev)
         }
         Command::AddSceneClipEvent { clip_index, event } => {
-            const MAX_EVENTS_PER_CLIP: usize = 1024;
-            const MAX_EVENT_PAYLOAD_LEN: usize = 1024;
+            use crate::character::{MAX_EVENTS_PER_CLIP, MAX_EVENT_PAYLOAD_LEN};
             let validated_name = crate::scene::validate_node_name(&event.name)?;
             if !event.time_secs.is_finite()
                 || !(0.0..=600.0).contains(&event.time_secs)

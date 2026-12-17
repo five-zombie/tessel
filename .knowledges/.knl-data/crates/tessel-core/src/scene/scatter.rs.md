@@ -18,7 +18,7 @@
 - `CurveSampler` (struct, line 186)
 - `CurveSampler<'a>.new` (method, line 193) calls 0 linked, 6 skipped (local-receiver 6)
 - `CurveSampler<'a>.sample` (method, line 208) calls 0 linked, 15 skipped (local-receiver 15)
-- `generate_scatter_transforms` (function, line 234) calls 5 linked, 86 skipped (local-receiver 65, external-callee 19, ambiguous-callee 2)
+- `generate_scatter_transforms` (function, line 234) calls 7 linked, 84 skipped (local-receiver 65, external-callee 19)
 - `scatter_disc_enforces_min_spacing_scale_jitter_and_determinism` (function, line 432) calls 4 linked, 13 skipped (local-receiver 10, external-callee 3)
 - `scatter_along_curve_places_within_width_and_snaps_to_surface` (function, line 480) calls 4 linked, 14 skipped (local-receiver 12, external-callee 2)
 - `ar4_2_spatial_grid_poisson_disc_scales_above_512_with_color_tint_jitter` (function, line 543) calls 4 linked, 10 skipped (local-receiver 10)

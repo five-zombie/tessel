@@ -4,6 +4,7 @@ use std::sync::Arc;
 use glam::{Mat4, Vec3};
 
 use crate::error::CoreError;
+use crate::math::{aabbs_overlap, transform_aabb_finite};
 use crate::mesh::MeshBvh;
 use crate::scene::{
     CollisionProfile, GroupPath, NodeId, NodeKind, OccluderRole, RenderRefEntry, SceneRayHit,
@@ -747,34 +748,6 @@ fn orient_world_normal(normal_mat: Mat4, local_normal: Vec3, ray_dir: Vec3) -> V
         world_normal = -world_normal;
     }
     world_normal
-}
-
-#[inline]
-fn aabbs_overlap(a_min: Vec3, a_max: Vec3, b_min: Vec3, b_max: Vec3) -> bool {
-    a_min.x <= b_max.x
-        && a_max.x >= b_min.x
-        && a_min.y <= b_max.y
-        && a_max.y >= b_min.y
-        && a_min.z <= b_max.z
-        && a_max.z >= b_min.z
-}
-
-fn transform_aabb_finite(mat: Mat4, min: Vec3, max: Vec3) -> Option<(Vec3, Vec3)> {
-    let mut wmin = Vec3::splat(f32::INFINITY);
-    let mut wmax = Vec3::splat(f32::NEG_INFINITY);
-    for dx in [min.x, max.x] {
-        for dy in [min.y, max.y] {
-            for dz in [min.z, max.z] {
-                let p = mat.transform_point3(Vec3::new(dx, dy, dz));
-                if !p.is_finite() {
-                    return None;
-                }
-                wmin = wmin.min(p);
-                wmax = wmax.max(p);
-            }
-        }
-    }
-    (wmin.is_finite() && wmax.is_finite()).then_some((wmin, wmax))
 }
 
 #[cfg(test)]

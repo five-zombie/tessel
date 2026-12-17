@@ -4,7 +4,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use tessel_core::scene::MAX_NODE_NAME_LEN;
-use tessel_core::CharacterRig;
+use tessel_core::{CharacterRig, MAX_KEYFRAMES_PER_CHANNEL, MAX_RIG_BONES, MAX_RIG_CLIPS};
 
 use crate::error::IoError;
 use crate::mesh_io::import_glb_rig_bytes;
@@ -14,9 +14,6 @@ pub const RIG_TEMPLATE_SCHEMA_VERSION: u32 = 1;
 
 const MAX_RIG_JSON_BYTES: usize = 8 * 1024 * 1024;
 const MAX_GLB_RIG_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_RIG_BONES: usize = 1024;
-const MAX_RIG_CLIPS: usize = 256;
-const MAX_KEYFRAMES_PER_CHANNEL: usize = 16_384;
 
 /// Standalone portable character rig template (`.tesselrig.json`, schema v1).
 /// Scene-specific `NodeId` bindings, masks, opt-outs, and per-node animation tracks
