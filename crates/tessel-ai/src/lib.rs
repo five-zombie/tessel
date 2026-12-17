@@ -25,7 +25,7 @@ pub use mcp::{
 };
 pub use observability::{redact_header_value, redact_sensitive_text, LogDecision, LogRateLimiter};
 pub use tools::{
-    legacy_tool_definitions, parse_tool_modes, tool_definitions, tool_definitions_for_modes,
-    ToolMode,
+    apply_tier_constraints, legacy_tool_definitions, parse_tool_modes, tool_definitions,
+    tool_definitions_for_modes, tool_definitions_for_modes_and_tier, ToolMode,
 };
 pub use translator::resolve_grouped_tool_call;

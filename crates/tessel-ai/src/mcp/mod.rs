@@ -9,13 +9,13 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use serde_json::{json, Value};
-use tessel_core::{HistoryStack, SceneState};
+use tessel_core::{GroupTypeFile, HistoryStack, SceneState};
 use tessel_io::WorkspaceEntry;
 
 use crate::change_session_store::TesselChangeSessionStore;
 use crate::chunk_store::ScreenshotChunkStore;
 use crate::tools::{
-    parse_tool_modes, tool_definitions, tool_definitions_for_modes, tool_mode_for_name, ToolMode,
+    parse_tool_modes, tool_definitions_for_modes_and_tier, tool_mode_for_name, ToolMode,
 };
 use crate::translator::{
     canonical_export_dir_string, execute_tool_call_with_runtime, palette_summary_json,
@@ -245,28 +245,34 @@ pub fn dispatch_mcp_message_with_options(
                     "'modes' must be a comma-separated string or array of strings".into(),
                 )),
             };
-            match requested_modes {
-                Ok(Some(mut modes)) => {
+            let requested_tier: Result<Option<GroupTypeFile>, (i64, String)> =
+                match params.get("tier").or_else(|| params.get("type_file")) {
+                    None | Some(Value::Null) => Ok(scene.standalone_asset_type_file_lock()),
+                    Some(Value::String(s)) => GroupTypeFile::parse(s)
+                        .map(Some)
+                        .map_err(|e| (-32602, e.to_string())),
+                    Some(_) => Err((-32602, "'tier' must be a GroupTypeFile string".into())),
+                };
+            match (requested_modes, requested_tier) {
+                (Ok(Some(mut modes)), Ok(tier)) => {
                     if !options.tool_modes.is_empty() {
                         modes.retain(|m| options.tool_modes.contains(m));
                         let tools = if modes.is_empty() {
                             Vec::new()
                         } else {
-                            tool_definitions_for_modes(&modes)
+                            tool_definitions_for_modes_and_tier(&modes, tier)
                         };
                         Ok(json!({ "tools": tools }))
                     } else {
-                        Ok(json!({ "tools": tool_definitions_for_modes(&modes) }))
+                        Ok(json!({
+                            "tools": tool_definitions_for_modes_and_tier(&modes, tier)
+                        }))
                     }
                 }
-                Ok(None) => Ok(json!({
-                    "tools": if options.tool_modes.is_empty() {
-                        tool_definitions()
-                    } else {
-                        tool_definitions_for_modes(options.tool_modes)
-                    }
+                (Ok(None), Ok(tier)) => Ok(json!({
+                    "tools": tool_definitions_for_modes_and_tier(options.tool_modes, tier)
                 })),
-                Err(e) => Err(e),
+                (Err(e), _) | (_, Err(e)) => Err(e),
             }
         }
         "tools/call" => {

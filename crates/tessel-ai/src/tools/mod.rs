@@ -6,7 +6,8 @@ mod project;
 mod scene;
 mod voxel;
 
-use serde_json::Value;
+use serde_json::{json, Value};
+use tessel_core::GroupTypeFile;
 
 use crate::error::AiError;
 
@@ -199,10 +200,10 @@ fn enrich_workspace_id_schemas(tools: &mut [Value]) {
     }
 }
 
-/// Returns all 267 flat legacy tool schemas (retained internally for backward-compatibility
+/// Returns all 285 flat legacy tool schemas (retained internally for backward-compatibility
 /// validation and parity testing).
 pub fn legacy_tool_definitions() -> Vec<Value> {
-    let mut tools = Vec::with_capacity(267);
+    let mut tools = Vec::with_capacity(285);
     tools.extend(scene::scene_tools());
     tools.extend(voxel::voxel_tools());
     tools.extend(pixel::pixel_tools());
@@ -215,7 +216,7 @@ pub fn legacy_tool_definitions() -> Vec<Value> {
 }
 
 /// Single source of truth for public tool schemas shared by both Direct AI and MCP `tools/list`.
-/// Exposes the 16 action-dispatched domain tools while all 267 legacy tool names remain
+/// Exposes the 17 action-dispatched domain tools while all 285 legacy tool names remain
 /// transparently callable via `tools/call`, `tessel_change`, and `scene_batch`.
 pub fn tool_definitions() -> Vec<Value> {
     let mut tools = grouped::grouped_tool_definitions();
@@ -237,6 +238,151 @@ pub fn tool_definitions_for_modes(modes: &[ToolMode]) -> Vec<Value> {
                 .is_some_and(|n| modes.contains(&tool_mode_for_name(n)))
         })
         .collect()
+}
+
+/// Applies active [`GroupTypeFile`] polygon-tier constraints and annotations to grouped tool
+/// schemas (`PL-08`):
+/// - Removes prohibited actions from `mesh_edit`'s `action` enum (e.g. `sculpt_stroke`,
+///   `smooth_subdivide`, and morph actions on `low-poly`).
+/// - Removes `voxel_remesh` from `mesh_edit`'s `mode` enum when volumetric SDF remeshing is
+///   disabled on the active tier.
+/// - Clamps `max_triangles` and `levels` schema maxima to the active tier's ceilings.
+/// - Annotates `mesh_create`, `mesh_edit`, and `mesh_material` descriptions with active tier caps.
+pub fn apply_tier_constraints(tools: &mut [Value], tier: GroupTypeFile) {
+    if !tier.is_poly() {
+        return;
+    }
+    let max_tris = tier.max_triangles_per_mesh();
+    let max_subdiv = tier.max_smooth_subdivide_levels();
+    let allow_dense = tier.allows_dense_sculpt_or_smooth_subdivide();
+    let allow_morphs = tier.allows_morph_targets();
+    let allow_sdf = tier.allows_volumetric_sdf_remesh();
+    let tier_label = tier.as_str();
+
+    for tool in tools {
+        let Some(name) = tool.get("name").and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        if !matches!(name.as_str(), "mesh_create" | "mesh_edit" | "mesh_material") {
+            continue;
+        }
+
+        let note = match name.as_str() {
+            "mesh_create" => {
+                format!(" [Active tier: {tier_label} | max_triangles_per_mesh: {max_tris}]")
+            }
+            "mesh_edit" => {
+                if allow_dense {
+                    format!(
+                        " [Active tier: {tier_label} | max_triangles_per_mesh: {max_tris} | max_smooth_subdivide_levels: {max_subdiv}]"
+                    )
+                } else {
+                    format!(
+                        " [Active tier: {tier_label} | max_triangles_per_mesh: {max_tris} | sculpt_stroke/smooth_subdivide/morph/voxel_remesh: disabled]"
+                    )
+                }
+            }
+            "mesh_material" => {
+                if allow_dense {
+                    format!(
+                        " [Active tier: {tier_label} | max_triangles_per_mesh: {max_tris} | smooth shading & map baking enabled]"
+                    )
+                } else {
+                    format!(
+                        " [Active tier: {tier_label} | max_triangles_per_mesh: {max_tris} | crisp flat/faceted shading recommended]"
+                    )
+                }
+            }
+            _ => continue,
+        };
+
+        if let Some(desc) = tool
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        {
+            tool["description"] = Value::String(format!("{desc}{note}"));
+        }
+
+        let Some(props) = tool
+            .get_mut("inputSchema")
+            .and_then(Value::as_object_mut)
+            .and_then(|s| s.get_mut("properties"))
+            .and_then(Value::as_object_mut)
+        else {
+            continue;
+        };
+
+        if let Some(max_tri_prop) = props
+            .get_mut("max_triangles")
+            .and_then(Value::as_object_mut)
+        {
+            max_tri_prop.insert("maximum".to_string(), json!(max_tris));
+        }
+
+        if name == "mesh_edit" {
+            if let Some(action_enum) = props
+                .get_mut("action")
+                .and_then(Value::as_object_mut)
+                .and_then(|a| a.get_mut("enum"))
+                .and_then(Value::as_array_mut)
+            {
+                action_enum.retain(|v| {
+                    let Some(act) = v.as_str() else {
+                        return true;
+                    };
+                    if !allow_dense && matches!(act, "sculpt_stroke" | "smooth_subdivide") {
+                        return false;
+                    }
+                    if !allow_morphs
+                        && matches!(
+                            act,
+                            "morph_delta" | "morph_clear" | "morph_set_deltas" | "morph_set_weight"
+                        )
+                    {
+                        return false;
+                    }
+                    true
+                });
+            }
+
+            if !allow_sdf {
+                if let Some(mode_obj) = props.get_mut("mode").and_then(Value::as_object_mut) {
+                    if let Some(mode_enum) = mode_obj.get_mut("enum").and_then(Value::as_array_mut)
+                    {
+                        mode_enum.retain(|v| v.as_str() != Some("voxel_remesh"));
+                    }
+                    if let Some(desc) = mode_obj.get("description").and_then(Value::as_str) {
+                        mode_obj.insert(
+                            "description".to_string(),
+                            Value::String(format!(
+                                "{desc} (voxel_remesh disabled on {tier_label})"
+                            )),
+                        );
+                    }
+                }
+            }
+
+            if max_subdiv > 0 {
+                if let Some(levels_prop) = props.get_mut("levels").and_then(Value::as_object_mut) {
+                    levels_prop.insert("maximum".to_string(), json!(max_subdiv));
+                }
+            }
+        }
+    }
+}
+
+/// Returns tool definitions filtered by `modes` and optionally constrained/annotated for an
+/// active standalone [`GroupTypeFile`] tier (`PL-08`).
+pub fn tool_definitions_for_modes_and_tier(
+    modes: &[ToolMode],
+    tier: Option<GroupTypeFile>,
+) -> Vec<Value> {
+    let mut tools = tool_definitions_for_modes(modes);
+    if let Some(t) = tier {
+        apply_tier_constraints(&mut tools, t);
+    }
+    tools
 }
 
 #[cfg(test)]
@@ -3997,5 +4143,195 @@ mod tests {
             .expect("tessel_change default")
             .expect("Some");
         assert_eq!(tc.0, "tessel_change");
+    }
+
+    #[test]
+    fn dp6_pl04_grouped_mesh_create_and_mesh_edit_schemas_include_specific_params() {
+        let defs = tool_definitions();
+        let mesh_create = defs
+            .iter()
+            .find(|t| t["name"] == "mesh_create")
+            .expect("mesh_create schema");
+        let mc_props = mesh_create["inputSchema"]["properties"]
+            .as_object()
+            .expect("mesh_create properties");
+        for required_key in [
+            "subdiv_x",
+            "subdiv_z",
+            "cap_ends",
+            "path",
+            "style",
+            "preset",
+            "half_extents",
+            "bevel_radius",
+            "profile_k",
+            "grind",
+            "tip",
+            "total_rise_m",
+            "target_blondel_m",
+            "max_triangles",
+        ] {
+            assert!(
+                mc_props.contains_key(required_key),
+                "mesh_create inputSchema missing '{required_key}'"
+            );
+        }
+
+        let mesh_edit = defs
+            .iter()
+            .find(|t| t["name"] == "mesh_edit")
+            .expect("mesh_edit schema");
+        let me_props = mesh_edit["inputSchema"]["properties"]
+            .as_object()
+            .expect("mesh_edit properties");
+        for required_key in [
+            "mode",
+            "resolution",
+            "blend_radius",
+            "smooth_iterations",
+            "kind",
+            "angle_deg",
+            "curve_axis",
+            "lattice_dims",
+            "control_offsets",
+            "thickness",
+            "miter_limit",
+            "rim_bridge",
+            "points_2d",
+            "profile",
+            "max_depth",
+            "blade_angle_deg",
+            "time_s",
+            "wind_dir",
+            "seed",
+            "seed_count",
+            "impact_point",
+            "explode_offset",
+            "levels",
+            "max_triangles",
+        ] {
+            assert!(
+                me_props.contains_key(required_key),
+                "mesh_edit inputSchema missing '{required_key}'"
+            );
+        }
+    }
+
+    #[test]
+    fn dp6_pl08_tier_aware_tool_filtering_and_annotations() {
+        use tessel_core::{GroupPath, GroupTypeFile, RenderRefEntry};
+
+        // Low-Poly tier filters out sculpt_stroke, smooth_subdivide, morph_*, and voxel_remesh.
+        let low_poly_tools =
+            super::tool_definitions_for_modes_and_tier(&[], Some(GroupTypeFile::LowPoly));
+        let lp_edit = low_poly_tools
+            .iter()
+            .find(|t| t["name"] == "mesh_edit")
+            .expect("mesh_edit");
+        let lp_actions: Vec<&str> = lp_edit["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .expect("action enum")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(!lp_actions.contains(&"sculpt_stroke"));
+        assert!(!lp_actions.contains(&"smooth_subdivide"));
+        assert!(!lp_actions.contains(&"morph_delta"));
+        assert!(lp_actions.contains(&"extrude_face"));
+        assert!(lp_actions.contains(&"bridge"));
+
+        let lp_modes: Vec<&str> = lp_edit["inputSchema"]["properties"]["mode"]["enum"]
+            .as_array()
+            .expect("mode enum")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(!lp_modes.contains(&"voxel_remesh"));
+        assert!(lp_modes.contains(&"edge_loop"));
+        assert_eq!(
+            lp_edit["inputSchema"]["properties"]["max_triangles"]["maximum"],
+            json!(10_000)
+        );
+        assert!(lp_edit["description"]
+            .as_str()
+            .unwrap()
+            .contains("Active tier: low-poly"));
+
+        // Low-Mid-Poly tier keeps sculpt/smooth and clamps levels to 1 and max_triangles to 30_000.
+        let lmp_tools =
+            super::tool_definitions_for_modes_and_tier(&[], Some(GroupTypeFile::LowMidPoly));
+        let lmp_edit = lmp_tools
+            .iter()
+            .find(|t| t["name"] == "mesh_edit")
+            .expect("mesh_edit");
+        let lmp_actions: Vec<&str> = lmp_edit["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .expect("action enum")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(lmp_actions.contains(&"sculpt_stroke"));
+        assert!(lmp_actions.contains(&"smooth_subdivide"));
+        assert_eq!(
+            lmp_edit["inputSchema"]["properties"]["levels"]["maximum"],
+            json!(1)
+        );
+        assert_eq!(
+            lmp_edit["inputSchema"]["properties"]["max_triangles"]["maximum"],
+            json!(30_000)
+        );
+
+        // MCP tools/list automatically reflects a standalone LowPoly-locked scene.
+        let mut scene = SceneState::new();
+        scene.render_refs.insert(
+            GroupPath::single_asset_root(),
+            RenderRefEntry::new(GroupPath::single_asset_root(), GroupTypeFile::LowPoly),
+        );
+        let mut history = HistoryStack::new();
+        let export_dir = std::env::temp_dir().join("tessel_dp6_pl08_mcp_test");
+        let resp = dispatch_mcp_message(
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("tools/list reply");
+        let tools = resp["result"]["tools"].as_array().expect("tools");
+        let mcp_edit = tools
+            .iter()
+            .find(|t| t["name"] == "mesh_edit")
+            .expect("mcp mesh_edit");
+        let mcp_actions: Vec<&str> = mcp_edit["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .expect("enum")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(!mcp_actions.contains(&"sculpt_stroke"));
+        assert!(!mcp_actions.contains(&"smooth_subdivide"));
+
+        // Explicit `tier` parameter override in MCP tools/list.
+        let mut unlocked_scene = SceneState::new();
+        let resp_override = dispatch_mcp_message(
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": { "tier": "mid-high-poly" }}),
+            &mut unlocked_scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("tools/list override reply");
+        let mhp_edit = resp_override["result"]["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .find(|t| t["name"] == "mesh_edit")
+            .expect("mesh_edit");
+        assert_eq!(
+            mhp_edit["inputSchema"]["properties"]["max_triangles"]["maximum"],
+            json!(250_000)
+        );
+        assert_eq!(
+            mhp_edit["inputSchema"]["properties"]["levels"]["maximum"],
+            json!(2)
+        );
     }
 }

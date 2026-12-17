@@ -1,6 +1,6 @@
 # Post-v5.9 Domain Purity, Tier Enforcement & GUI-MCP Parity Plan
 
-**Status:** `IN PROGRESS` (`DP1–DP5: DONE`, `DP6: PENDING`)
+**Status:** `DONE` (`DP1–DP6: DONE`)
 
 ## Model Routing
 
@@ -42,7 +42,7 @@ Plan ini disusun langsung dari 4 artefak audit di `.knowledges/roasted/`:
 | **DP3** | **Voxel GUI Ergonomics & MCP Tools**: `VX-04`..`VX-08` | 3 (`core`, `app`, `ai`) | `true` | `medium` | `low` | **`neon`** | High | `DONE` |
 | **DP4** | **Rig Voxel vs Poly Separation & SDF Re-homing**: `PL-06`, `RV-01`..`RV-04` | 4 (`core`, `render`, `io`, `app`) | `true` | `high` | `high` | **`neon`** | High | `DONE` |
 | **DP5** | **Character Parity & Scene Timeline NLE**: `CH-01`, `CH-03`..`CH-07` | 5 (`core`, `render`, `io`, `ai`, `app`) | `true` | `high` | `high` | **`neon`** | High | `DONE` |
-| **DP6** | **Grouped Schema Polish & Workspace Quality Gates**: `PL-04`, `PL-08` | 3 (`core`, `app`, `ai`) | `false` | `low` | `low` | **`neon`** | Low | `PENDING` |
+| **DP6** | **Grouped Schema Polish & Workspace Quality Gates**: `PL-04`, `PL-08` | 3 (`core`, `app`, `ai`) | `false` | `low` | `low` | **`neon`** | Low | `DONE` |
 
 ---
 
@@ -100,7 +100,8 @@ Plan ini disusun langsung dari 4 artefak audit di `.knowledges/roasted/`:
    - Ekspos ke GUI: `generate_gait_clip`, `generate_action_clip`, `apply_anatomical_limits`, `evaluate_balance`, `create_bone_grid`, `stick_gizmo_pose`, serta `retarget_clip_from_mixamo` (GUI + MCP).
    - Tambahkan viewport IK handle drag, 3D onion skinning, multi-rig management UI, dan perbaiki tombol `+` Outliner pada `AppMode::Character`.
 
-### Fase DP6 — Schema Polish & Workspace Quality Gates (`neon`)
+### Fase DP6 — Schema Polish & Workspace Quality Gates (`neon`) — `DONE`
+- **Status:** `DONE` (verified: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace -- --test-threads=1`: `781/781` passed, `36/36` `gpu_smoke`, `cargo tree -p tessel-core --depth 1` headless, `knl-view sources sync`; 17 grouped domain tools / 285 legacy tools).
 - **Targets:** `PL-04`, `PL-08`.
 1. **`crates/tessel-ai/src/tools/grouped.rs`, `tools/mod.rs`, `direct/mod.rs`**:
    - Lengkapi parameter spesifik pada `inputSchema` `mesh_edit` & `mesh_create`; tambahkan dukungan tier-aware filtering/annotations untuk Direct AI dan MCP `tools/list`.

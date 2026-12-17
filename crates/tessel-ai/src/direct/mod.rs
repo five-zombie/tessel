@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use tessel_core::SceneState;
 
 use crate::error::AiError;
-use crate::tools::tool_definitions;
+use crate::tools::tool_definitions_for_modes_and_tier;
 use crate::translator::{palette_summary_json, scene_summary_json};
 
 pub const MAX_TOOL_TURNS: usize = 8;
@@ -213,8 +213,10 @@ pub fn build_system_prompt(scene: &SceneState) -> String {
     )
 }
 
-fn direct_ai_tool_definitions() -> Vec<Value> {
-    tool_definitions()
+/// Returns Direct AI tool schemas filtered for the active scene's standalone poly tier lock
+/// (`PL-08`) and excluding MCP-only workspace management tools.
+pub fn direct_ai_tool_definitions_for_scene(scene: &SceneState) -> Vec<Value> {
+    tool_definitions_for_modes_and_tier(&[], scene.standalone_asset_type_file_lock())
         .into_iter()
         .filter(|t| {
             t.get("name")
@@ -224,8 +226,8 @@ fn direct_ai_tool_definitions() -> Vec<Value> {
         .collect()
 }
 
-fn openai_tools_payload() -> Vec<Value> {
-    direct_ai_tool_definitions()
+fn openai_tools_payload(scene: &SceneState) -> Vec<Value> {
+    direct_ai_tool_definitions_for_scene(scene)
         .into_iter()
         .map(|t| {
             json!({
@@ -240,8 +242,8 @@ fn openai_tools_payload() -> Vec<Value> {
         .collect()
 }
 
-fn gemini_tools_payload() -> Vec<Value> {
-    direct_ai_tool_definitions()
+fn gemini_tools_payload(scene: &SceneState) -> Vec<Value> {
+    direct_ai_tool_definitions_for_scene(scene)
         .into_iter()
         .map(|t| {
             json!({
@@ -253,8 +255,8 @@ fn gemini_tools_payload() -> Vec<Value> {
         .collect()
 }
 
-fn anthropic_tools_payload() -> Vec<Value> {
-    direct_ai_tool_definitions()
+fn anthropic_tools_payload(scene: &SceneState) -> Vec<Value> {
+    direct_ai_tool_definitions_for_scene(scene)
         .into_iter()
         .map(|t| {
             json!({
@@ -576,7 +578,7 @@ pub async fn send_prompt(
                     { "role": "system", "content": system_prompt },
                     { "role": "user", "content": user_prompt }
                 ],
-                "tools": openai_tools_payload()
+                "tools": openai_tools_payload(scene)
             }));
             if !config.api_key.trim().is_empty() {
                 req = req.bearer_auth(config.api_key.trim());
@@ -590,7 +592,7 @@ pub async fn send_prompt(
                 .json(&json!({
                     "system_instruction": { "parts": [{ "text": system_prompt }] },
                     "contents": [{ "parts": [{ "text": user_prompt }] }],
-                    "tools": [{ "function_declarations": gemini_tools_payload() }]
+                    "tools": [{ "function_declarations": gemini_tools_payload(scene) }]
                 }))
                 .send()
                 .await?
@@ -605,7 +607,7 @@ pub async fn send_prompt(
                     "max_tokens": 1024,
                     "system": system_prompt,
                     "messages": [{ "role": "user", "content": user_prompt }],
-                    "tools": anthropic_tools_payload()
+                    "tools": anthropic_tools_payload(scene)
                 }))
                 .send()
                 .await?
@@ -911,5 +913,53 @@ mod tests {
                 "calls": [{ "name": "project_checkpoint", "arguments": { "action": "delete", "name": "base" } }]
             }),
         }));
+    }
+
+    #[test]
+    fn dp6_pl08_direct_ai_tools_respect_standalone_poly_tier() {
+        use tessel_core::{GroupPath, GroupTypeFile, RenderRefEntry};
+
+        let mut lp_scene = SceneState::new();
+        lp_scene.render_refs.insert(
+            GroupPath::single_asset_root(),
+            RenderRefEntry::new(GroupPath::single_asset_root(), GroupTypeFile::LowPoly),
+        );
+        let lp_tools = direct_ai_tool_definitions_for_scene(&lp_scene);
+        assert!(lp_tools.iter().all(|t| t["name"] != "workspace"));
+        let lp_edit = lp_tools
+            .iter()
+            .find(|t| t["name"] == "mesh_edit")
+            .expect("mesh_edit");
+        let lp_actions: Vec<&str> = lp_edit["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .expect("enum")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(!lp_actions.contains(&"sculpt_stroke"));
+        assert!(!lp_actions.contains(&"smooth_subdivide"));
+
+        let mut mp_scene = SceneState::new();
+        mp_scene.render_refs.insert(
+            GroupPath::single_asset_root(),
+            RenderRefEntry::new(GroupPath::single_asset_root(), GroupTypeFile::MidPoly),
+        );
+        let mp_tools = direct_ai_tool_definitions_for_scene(&mp_scene);
+        let mp_edit = mp_tools
+            .iter()
+            .find(|t| t["name"] == "mesh_edit")
+            .expect("mesh_edit");
+        let mp_actions: Vec<&str> = mp_edit["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .expect("enum")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(mp_actions.contains(&"sculpt_stroke"));
+        assert!(mp_actions.contains(&"smooth_subdivide"));
+        assert_eq!(
+            mp_edit["inputSchema"]["properties"]["max_triangles"]["maximum"],
+            json!(100_000)
+        );
     }
 }
