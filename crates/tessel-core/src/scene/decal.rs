@@ -358,7 +358,6 @@ pub fn quat_from_decal_normal(surface_normal: Vec3) -> Result<Quat, CoreError> {
 /// Evaluates whether a scene decal node (and every ancestor up to root) is visible,
 /// honoring animated `character_rig.node_visibility` overrides (`C2e`).
 pub fn is_decal_node_effectively_visible(scene: &SceneState, id: NodeId) -> bool {
-    let rig = scene.character_rig.as_ref();
     let mut curr = Some(id);
     let mut hops = 0usize;
     while let Some(nid) = curr {
@@ -368,8 +367,8 @@ pub fn is_decal_node_effectively_visible(scene: &SceneState, id: NodeId) -> bool
         let Some(node) = scene.nodes.get(&nid) else {
             return false;
         };
-        let eff_vis = rig
-            .and_then(|r| r.node_visibility.get(&nid).copied())
+        let eff_vis = scene
+            .effective_node_visibility_override(nid)
             .unwrap_or(node.visible);
         if !eff_vis {
             return false;

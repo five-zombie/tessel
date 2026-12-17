@@ -23,7 +23,8 @@ use crate::grid_pass::GridPass;
 use crate::human_clay::WalkthroughHelperVisual;
 use crate::mesh_pass::{MeshPass, ReflectionFrameParams};
 use crate::overlay_pass::{
-    OverlayPass, PlacementGhost, PolyFaceHandleOverlay, WalkthroughCapsuleOverlay,
+    CharacterViewportOverlay, OverlayPass, PlacementGhost, PolyFaceHandleOverlay,
+    WalkthroughCapsuleOverlay,
 };
 use crate::pixel_pass::{PixelCamera2D, PixelPass};
 use crate::post_process_pass::PostProcessPass;
@@ -239,18 +240,15 @@ fn hash_node_skin_binding(rig: Option<&tessel_core::CharacterRig>, node_id: Node
 
 fn hash_morph_weights(scene: &SceneState, node_id: NodeId, mesh: &tessel_core::LowPolyMesh) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let rig_weights = scene
-        .character_rig
-        .as_ref()
-        .filter(|r| !r.morph_weights.is_empty());
+    let has_live = scene.has_live_morph_weights();
     for morph in &mesh.morphs {
-        let w = rig_weights
-            .and_then(|rig| {
-                rig.morph_weights
-                    .get(&(node_id, morph.name.clone()))
-                    .copied()
-            })
-            .unwrap_or(morph.default_weight);
+        let w = if has_live {
+            scene
+                .effective_morph_weight(node_id, &morph.name)
+                .unwrap_or(morph.default_weight)
+        } else {
+            morph.default_weight
+        };
         h = fnv1a_f32(h, w);
     }
     h
@@ -863,6 +861,8 @@ pub struct ViewportRenderer {
     last_placement_ghost: Option<PlacementGhost>,
     poly_face_handle: Option<PolyFaceHandleOverlay>,
     last_poly_face_handle: Option<PolyFaceHandleOverlay>,
+    character_overlay: CharacterViewportOverlay,
+    last_character_overlay: CharacterViewportOverlay,
     walkthrough_capsule: Option<WalkthroughCapsuleOverlay>,
     last_walkthrough_capsule: Option<WalkthroughCapsuleOverlay>,
     last_light_angles: (f32, f32),
@@ -1014,6 +1014,8 @@ impl ViewportRenderer {
             last_placement_ghost: None,
             poly_face_handle: None,
             last_poly_face_handle: None,
+            character_overlay: CharacterViewportOverlay::default(),
+            last_character_overlay: CharacterViewportOverlay::default(),
             walkthrough_capsule: None,
             last_walkthrough_capsule: None,
             last_light_angles: (f32::NAN, f32::NAN),
@@ -1469,6 +1471,10 @@ impl ViewportRenderer {
         self.poly_face_handle = handle;
     }
 
+    pub fn set_character_overlay(&mut self, overlay: CharacterViewportOverlay) {
+        self.character_overlay = overlay;
+    }
+
     /// Sets or clears the 3D test character capsule overlay rendered during `View Renderer`
     /// `Spawn Character Helper` walkthroughs (`§5.1`).
     pub fn set_walkthrough_capsule(&mut self, capsule: Option<WalkthroughCapsuleOverlay>) {
@@ -1557,10 +1563,20 @@ impl ViewportRenderer {
         } else {
             self.set_sample_count(device, requested_msaa)
         };
-        let playback_time_bits = scene
+        let rig_bits = scene
             .character_rig
             .as_ref()
             .map(|r| r.playback_time.to_bits());
+        let scene_anim_bits = scene
+            .scene_animation
+            .has_clips()
+            .then(|| scene.scene_animation.playback_time.to_bits());
+        let playback_time_bits = match (rig_bits, scene_anim_bits) {
+            (Some(a), Some(b)) => Some(a ^ b.rotate_left(16)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         let shading_needs_outline_changed = (self.last_uploaded_shading_mode
             == ViewportShadingMode::NprSumie)
             != (scene.shading_mode == ViewportShadingMode::NprSumie);
@@ -1592,18 +1608,23 @@ impl ViewportRenderer {
                 || self.last_poly_face_handle != self.poly_face_handle;
             let ghost_changed = self.last_placement_ghost != self.placement_ghost;
             let capsule_changed = self.last_walkthrough_capsule != self.walkthrough_capsule;
+            let char_overlay_changed = self.last_character_overlay != self.character_overlay;
             let light_angles = (scene.light_azimuth, scene.light_elevation);
             let light_changed = self.last_light_angles != light_angles;
             let edit_overlay_hash = hash_edit_overlay_state(scene);
             let edit_overlay_changed = self.last_edit_overlay_hash != edit_overlay_hash;
             let overlay_camera_hash = hash_camera_3d(&self.overlay_camera);
-            let overlay_camera_changed = (self.show_gizmo || self.poly_face_handle.is_some())
+            let overlay_camera_changed = (self.show_gizmo
+                || self.poly_face_handle.is_some()
+                || self.character_overlay.ik_target.is_some()
+                || self.character_overlay.ik_pole.is_some())
                 && self.last_overlay_camera_hash != overlay_camera_hash;
             if scene_changed
                 || hover_changed
                 || gizmo_changed
                 || ghost_changed
                 || capsule_changed
+                || char_overlay_changed
                 || light_changed
                 || edit_overlay_changed
                 || overlay_camera_changed
@@ -1622,6 +1643,7 @@ impl ViewportRenderer {
                     self.placement_ghost,
                     self.poly_face_handle,
                     self.walkthrough_capsule,
+                    self.character_overlay,
                 );
                 self.last_hover_voxel = hover_voxel;
                 self.last_gizmo_axis = active_gizmo_axis;
@@ -1632,6 +1654,7 @@ impl ViewportRenderer {
                 self.last_placement_ghost = self.placement_ghost;
                 self.last_poly_face_handle = self.poly_face_handle;
                 self.last_walkthrough_capsule = self.walkthrough_capsule;
+                self.last_character_overlay = self.character_overlay;
                 self.last_light_angles = light_angles;
                 self.last_edit_overlay_hash = edit_overlay_hash;
                 self.last_overlay_camera_hash = overlay_camera_hash;
@@ -1860,9 +1883,7 @@ impl ViewportRenderer {
                 }
                 visited += 1;
                 let vis = scene
-                    .character_rig
-                    .as_ref()
-                    .and_then(|r| r.node_visibility.get(&nid).copied())
+                    .effective_node_visibility_override(nid)
                     .unwrap_or_else(|| scene.nodes.get(&nid).map(|n| n.visible).unwrap_or(true));
                 if !vis {
                     return false;
@@ -2999,11 +3020,7 @@ impl ViewportRenderer {
             let morphed_mesh = {
                 let has_active_morph = mesh.morphs.iter().any(|m| {
                     let w = scene
-                        .character_rig
-                        .as_ref()
-                        .and_then(|rig| {
-                            rig.morph_weights.get(&(leader_id, m.name.clone())).copied()
-                        })
+                        .effective_morph_weight(leader_id, &m.name)
                         .unwrap_or(m.default_weight);
                     w.abs() > 1e-5
                 });
@@ -3055,13 +3072,7 @@ impl ViewportRenderer {
                     };
                     for morph in &mesh.morphs {
                         let w = scene
-                            .character_rig
-                            .as_ref()
-                            .and_then(|rig| {
-                                rig.morph_weights
-                                    .get(&(leader_id, morph.name.clone()))
-                                    .copied()
-                            })
+                            .effective_morph_weight(leader_id, &morph.name)
                             .unwrap_or(morph.default_weight);
                         if w.abs() <= 1e-5 {
                             continue;

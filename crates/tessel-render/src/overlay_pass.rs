@@ -46,6 +46,21 @@ pub struct PlacementGhost {
     pub half_extents: [f32; 3],
 }
 
+/// 3D viewport overlays for Character mode (`CH-06`): interactive IK target/pole handles,
+/// 3D onion skinning ghost poses, and selected-bone motion trail.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CharacterViewportOverlay {
+    pub ik_target: Option<[f32; 3]>,
+    pub ik_pole: Option<[f32; 3]>,
+    pub ik_mid_joint: Option<[f32; 3]>,
+    pub ik_end_joint: Option<[f32; 3]>,
+    /// `0` = none, `1` = target active/hovered, `2` = pole active/hovered.
+    pub ik_active_handle: u8,
+    pub onion_skin_enabled: bool,
+    pub onion_frames: u8,
+    pub motion_trail_enabled: bool,
+}
+
 /// 3D visual normal drag handle overlay for interactive Low-Poly `Extrude` / `Inset` (`ARP3`, `au-034`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PolyFaceHandleOverlay {
@@ -192,6 +207,7 @@ impl OverlayPass {
         placement_ghost: Option<PlacementGhost>,
         poly_face_handle: Option<PolyFaceHandleOverlay>,
         walkthrough_capsule: Option<WalkthroughCapsuleOverlay>,
+        character_overlay: CharacterViewportOverlay,
     ) {
         let mut lines = Vec::new();
         let amber = [0.90, 0.54, 0.24, 0.95];
@@ -311,6 +327,22 @@ impl OverlayPass {
                                 }
                             }
                         }
+                        if character_overlay.onion_skin_enabled && !rig.animations.is_empty() {
+                            append_character_onion_skin_lines(
+                                rig,
+                                character_overlay.onion_frames.clamp(1, 3),
+                                &mut lines,
+                            );
+                        }
+                        if character_overlay.motion_trail_enabled && !rig.animations.is_empty() {
+                            if let Some(sel_bone) = scene
+                                .selected_bone
+                                .or_else(|| rig.bones.first().map(|b| b.id))
+                            {
+                                append_character_motion_trail_lines(rig, sel_bone, &mut lines);
+                            }
+                        }
+                        append_character_ik_handle_lines(camera, character_overlay, &mut lines);
                     }
                 }
                 AppMode::Pixel => {}
@@ -578,6 +610,186 @@ fn push_line(out: &mut Vec<OverlayVertex>, a: Vec3, b: Vec3, color: [f32; 4]) {
         position: b.to_array(),
         color,
     });
+}
+
+fn push_diamond_marker(out: &mut Vec<OverlayVertex>, center: Vec3, r: f32, color: [f32; 4]) {
+    let px = center + Vec3::X * r;
+    let nx = center - Vec3::X * r;
+    let py = center + Vec3::Y * r;
+    let ny = center - Vec3::Y * r;
+    let pz = center + Vec3::Z * r;
+    let nz = center - Vec3::Z * r;
+    for (a, b) in [
+        (py, px),
+        (py, nx),
+        (py, pz),
+        (py, nz),
+        (ny, px),
+        (ny, nx),
+        (ny, pz),
+        (ny, nz),
+        (px, pz),
+        (pz, nx),
+        (nx, nz),
+        (nz, px),
+    ] {
+        push_line(out, a, b, color);
+    }
+}
+
+fn append_character_ik_handle_lines(
+    camera: &OrbitCamera,
+    ov: CharacterViewportOverlay,
+    out: &mut Vec<OverlayVertex>,
+) {
+    if let Some(target_arr) = ov.ik_target {
+        let target = Vec3::from_array(target_arr);
+        if target.is_finite() {
+            let scale = (gizmo_world_axis_len(camera, target) / GIZMO_AXIS_LEN).max(0.05);
+            let r = 0.095 * scale;
+            let color = if ov.ik_active_handle == 1 {
+                [1.0, 0.94, 0.35, 1.0]
+            } else {
+                [0.24, 0.92, 0.98, 0.98]
+            };
+            push_diamond_marker(out, target, r, color);
+            let cross = r * 1.45;
+            push_line(
+                out,
+                target - Vec3::X * cross,
+                target + Vec3::X * cross,
+                color,
+            );
+            push_line(
+                out,
+                target - Vec3::Y * cross,
+                target + Vec3::Y * cross,
+                color,
+            );
+            push_line(
+                out,
+                target - Vec3::Z * cross,
+                target + Vec3::Z * cross,
+                color,
+            );
+            if let Some(end_arr) = ov.ik_end_joint {
+                let end_p = Vec3::from_array(end_arr);
+                if end_p.is_finite() {
+                    push_line(out, end_p, target, [0.24, 0.92, 0.98, 0.55]);
+                }
+            }
+        }
+    }
+    if let Some(pole_arr) = ov.ik_pole {
+        let pole = Vec3::from_array(pole_arr);
+        if pole.is_finite() {
+            let scale = (gizmo_world_axis_len(camera, pole) / GIZMO_AXIS_LEN).max(0.05);
+            let r = 0.075 * scale;
+            let color = if ov.ik_active_handle == 2 {
+                [1.0, 0.94, 0.35, 1.0]
+            } else {
+                [0.96, 0.38, 0.92, 0.98]
+            };
+            push_diamond_marker(out, pole, r, color);
+            if let Some(mid_arr) = ov.ik_mid_joint {
+                let mid_p = Vec3::from_array(mid_arr);
+                if mid_p.is_finite() {
+                    push_line(out, mid_p, pole, [0.96, 0.38, 0.92, 0.55]);
+                }
+            }
+        }
+    }
+}
+
+fn append_character_onion_skin_lines(
+    rig: &tessel_core::CharacterRig,
+    frames_each_side: u8,
+    out: &mut Vec<OverlayVertex>,
+) {
+    let Some(clip) = rig.animations.get(rig.active_animation) else {
+        return;
+    };
+    let dur = clip.duration_secs.max(0.05);
+    let step_dt = clip
+        .stepped_fps
+        .filter(|fps| fps.is_finite() && *fps >= 1.0)
+        .map(|fps| 1.0 / fps)
+        .unwrap_or(1.0 / 12.0)
+        .min(dur * 0.25);
+    let cur_t = rig.active_clip_time();
+    let count = i32::from(frames_each_side.clamp(1, 3));
+
+    for offset in -count..=count {
+        if offset == 0 {
+            continue;
+        }
+        let sample_t = (cur_t + offset as f32 * step_dt).rem_euclid(dur);
+        let Some(poses) = rig.sample_clip_pose(rig.active_animation, sample_t) else {
+            continue;
+        };
+        let pos_map: std::collections::HashMap<tessel_core::BoneId, Vec3> = poses
+            .into_iter()
+            .map(|p| (p.bone_id, p.world_position))
+            .collect();
+        let alpha = (0.52 / offset.unsigned_abs() as f32).clamp(0.16, 0.55);
+        let color = if offset < 0 {
+            [1.0, 0.38, 0.38, alpha]
+        } else {
+            [0.28, 0.92, 0.68, alpha]
+        };
+        for bone in &rig.bones {
+            let (Some(pid), Some(&child_pos)) = (bone.parent, pos_map.get(&bone.id)) else {
+                continue;
+            };
+            if let Some(&parent_pos) = pos_map.get(&pid) {
+                push_line(out, parent_pos, child_pos, color);
+            }
+        }
+    }
+}
+
+fn append_character_motion_trail_lines(
+    rig: &tessel_core::CharacterRig,
+    bone_id: tessel_core::BoneId,
+    out: &mut Vec<OverlayVertex>,
+) {
+    let Some(clip) = rig.animations.get(rig.active_animation) else {
+        return;
+    };
+    let dur = clip.duration_secs.max(0.05);
+    const SAMPLES: usize = 24;
+    let mut prev: Option<Vec3> = None;
+    for i in 0..=SAMPLES {
+        let t = (i as f32 / SAMPLES as f32) * dur;
+        let Some(poses) = rig.sample_clip_pose(rig.active_animation, t) else {
+            continue;
+        };
+        let Some(pos) = poses
+            .iter()
+            .find(|p| p.bone_id == bone_id)
+            .map(|p| p.world_position)
+        else {
+            continue;
+        };
+        if !pos.is_finite() {
+            continue;
+        }
+        if let Some(p0) = prev {
+            let frac = i as f32 / SAMPLES as f32;
+            let color = [0.25 + 0.70 * frac, 0.85 - 0.35 * frac, 0.98, 0.85];
+            push_line(out, p0, pos, color);
+        }
+        if i % 4 == 0 {
+            let r = 0.025;
+            push_line(
+                out,
+                pos - Vec3::Y * r,
+                pos + Vec3::Y * r,
+                [1.0, 0.92, 0.40, 0.9],
+            );
+        }
+        prev = Some(pos);
+    }
 }
 
 fn push_walkthrough_wall_ring(out: &mut Vec<OverlayVertex>, capsule: WalkthroughCapsuleOverlay) {
@@ -987,9 +1199,7 @@ fn is_lowpoly_node_effectively_visible(scene: &SceneState, node_id: NodeId) -> b
             break;
         }
         let vis = scene
-            .character_rig
-            .as_ref()
-            .and_then(|r| r.node_visibility.get(&id).copied())
+            .effective_node_visibility_override(id)
             .unwrap_or_else(|| scene.nodes.get(&id).map(|n| n.visible).unwrap_or(true));
         if !vis {
             return false;
@@ -1091,13 +1301,7 @@ fn append_lowpoly_wireframe_lines(
             let mut lv = v;
             for morph in &mesh.morphs {
                 let w = scene
-                    .character_rig
-                    .as_ref()
-                    .and_then(|rig| {
-                        rig.morph_weights
-                            .get(&(node_id, morph.name.clone()))
-                            .copied()
-                    })
+                    .effective_morph_weight(node_id, &morph.name)
                     .unwrap_or(morph.default_weight);
                 if w.abs() > 1e-5 {
                     if let Some(&delta) = morph.deltas.get(&vi) {

@@ -230,7 +230,6 @@ fn light_outranks(candidate: &ActiveSceneLight, existing: &ActiveSceneLight) -> 
 /// Evaluates whether a scene light node (and every ancestor up to root) is visible,
 /// honoring animated `character_rig.node_visibility` overrides (`C1b` / F-02).
 pub fn is_light_node_effectively_visible(scene: &SceneState, id: NodeId) -> bool {
-    let rig = scene.character_rig.as_ref();
     let mut curr = Some(id);
     let mut hops = 0usize;
     while let Some(nid) = curr {
@@ -240,8 +239,8 @@ pub fn is_light_node_effectively_visible(scene: &SceneState, id: NodeId) -> bool
         let Some(node) = scene.nodes.get(&nid) else {
             return false;
         };
-        let eff_vis = rig
-            .and_then(|r| r.node_visibility.get(&nid).copied())
+        let eff_vis = scene
+            .effective_node_visibility_override(nid)
             .unwrap_or(node.visible);
         if !eff_vis {
             return false;

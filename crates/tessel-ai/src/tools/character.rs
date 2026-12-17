@@ -839,5 +839,34 @@ pub(super) fn character_tools() -> Vec<Value> {
                 "required": ["action"]
             }
         }),
+        json!({
+            "name": "character_retarget_mixamo",
+            "description": "Retarget a Mixamo-named animation clip (from inline 'tracks', an existing clip via 'source_clip_name'/'source_clip_index', or a '.glb'/'.tesselrig.json' 'filename') onto the active Tessel CharacterRig using MIXAMO_TO_TESSEL_MAP (undoable, CH-04).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_name": { "type": "string", "description": "Output clip name on the target rig (default 'MixamoRetargeted')" },
+                    "duration_secs": { "type": "number", "minimum": 0.05, "maximum": 600.0 },
+                    "height_scale": { "type": "number", "minimum": 0.01, "maximum": 100.0, "description": "Hip/root translation height scale multiplier (default 1.0; alias: hip_scale)" },
+                    "hip_scale": { "type": "number", "minimum": 0.01, "maximum": 100.0 },
+                    "activate": { "type": "boolean", "description": "Activate retargeted clip (default true)" },
+                    "filename": { "type": "string", "description": "Optional relative .glb or .tesselrig.json file containing a Mixamo skeleton + animation" },
+                    "source_clip_name": { "type": "string" },
+                    "source_clip_index": { "type": "integer", "minimum": 0 },
+                    "tracks": {
+                        "type": "array",
+                        "description": "Inline Mixamo bone tracks [{bone, keyframes}]",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "bone": { "type": "string" },
+                                "keyframes": { "type": "array", "items": { "type": "object" } }
+                            },
+                            "required": ["bone", "keyframes"]
+                        }
+                    }
+                }
+            }
+        }),
     ]
 }

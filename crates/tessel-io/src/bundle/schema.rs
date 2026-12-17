@@ -87,6 +87,11 @@ pub struct SceneSettingsSnapshot {
     pub studio_render_config: StudioRenderConfig,
     #[serde(default)]
     pub view_renderer: ViewRendererState,
+    #[serde(
+        default,
+        skip_serializing_if = "tessel_core::SceneAnimationState::is_empty"
+    )]
+    pub scene_animation: tessel_core::SceneAnimationState,
 }
 
 fn default_unit_scale() -> f32 {
@@ -170,6 +175,7 @@ impl SceneSettingsSnapshot {
             lighting: scene.lighting,
             studio_render_config: scene.studio_render_config,
             view_renderer: scene.view_renderer,
+            scene_animation: scene.scene_animation.clone(),
         }
     }
 
@@ -209,6 +215,7 @@ impl SceneSettingsSnapshot {
         scene.lighting = self.lighting;
         scene.studio_render_config = self.studio_render_config;
         scene.view_renderer = self.view_renderer;
+        scene.scene_animation = self.scene_animation;
     }
 }
 

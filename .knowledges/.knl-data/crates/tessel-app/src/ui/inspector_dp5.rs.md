@@ -1,0 +1,16 @@
+# crates/tessel-app/src/ui/inspector_dp5.rs
+
+- imports: 0 exact, 0 lazy (30 specifiers unresolved)
+- `ActionKindChoice` (enum, line 25)
+- `ActionKindChoice.label` (method, line 44)
+- `ActionKindChoice.default_clip_name` (method, line 55)
+- `MultiRigPresetChoice` (enum, line 68)
+- `BalanceReportUi` (struct, line 74)
+- `CharacterDp5UiState` (struct, line 83)
+- `CharacterDp5UiState.default` (method, line 128) calls 0 linked, 5 skipped (local-receiver 5)
+- `species_combo` (function, line 170) calls 0 linked, 12 skipped (local-receiver 11, external-callee 1)
+- `evaluate_rig_balance` (function, line 192) calls 4 linked, 42 skipped (local-receiver 39, external-callee 3)
+- `build_append_multi_rig_commands` (function, line 268) calls 3 linked, 36 skipped (local-receiver 32, external-callee 4)
+- `detect_rig_prefixes` (function, line 340) calls 0 linked, 10 skipped (external-callee 1, local-receiver 9)
+- `show_dp5_character_parity_sections` (function, line 360) calls 9 linked, 363 skipped (local-receiver 322, external-callee 41)
+- `dp5_character_gui_parity_sections_balance_and_multi_rig_append` (function, line 942) calls 6 linked, 21 skipped (local-receiver 19, external-callee 2)

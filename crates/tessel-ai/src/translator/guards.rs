@@ -17,6 +17,7 @@ pub(super) fn is_allowed_in_view_renderer(name: &str, args: &Value) -> bool {
         "viewport_set_view_renderer"
         // Read-only scene, geometry, voxel, pixel, and character inspection tools.
         | "scene_inspect"
+        | "scene_inspect_clip"
         | "scene_list_nodes"
         | "scene_list_lights"
         | "scene_raycast"

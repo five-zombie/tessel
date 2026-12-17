@@ -1,6 +1,6 @@
 # Post-v5.9 Domain Purity, Tier Enforcement & GUI-MCP Parity Plan
 
-**Status:** `IN PROGRESS` (`DP1–DP4: DONE`, `DP5–DP6: PENDING`)
+**Status:** `IN PROGRESS` (`DP1–DP5: DONE`, `DP6: PENDING`)
 
 ## Model Routing
 
@@ -41,7 +41,7 @@ Plan ini disusun langsung dari 4 artefak audit di `.knowledges/roasted/`:
 | **DP2** | **Poly 4-Tier GUI Enforcement & Purity**: `PL-01`, `PL-05`, `PL-07` | 1 (`app`) | `false` | `medium` | `low` | **`hydrogen`** | Medium | `DONE` |
 | **DP3** | **Voxel GUI Ergonomics & MCP Tools**: `VX-04`..`VX-08` | 3 (`core`, `app`, `ai`) | `true` | `medium` | `low` | **`neon`** | High | `DONE` |
 | **DP4** | **Rig Voxel vs Poly Separation & SDF Re-homing**: `PL-06`, `RV-01`..`RV-04` | 4 (`core`, `render`, `io`, `app`) | `true` | `high` | `high` | **`neon`** | High | `DONE` |
-| **DP5** | **Character Parity & Scene Timeline NLE**: `CH-01`, `CH-03`..`CH-07` | 3 (`core`, `app`, `ai`) | `true` | `high` | `high` | **`neon`** | High | `PENDING` |
+| **DP5** | **Character Parity & Scene Timeline NLE**: `CH-01`, `CH-03`..`CH-07` | 5 (`core`, `render`, `io`, `ai`, `app`) | `true` | `high` | `high` | **`neon`** | High | `DONE` |
 | **DP6** | **Grouped Schema Polish & Workspace Quality Gates**: `PL-04`, `PL-08` | 3 (`core`, `app`, `ai`) | `false` | `low` | `low` | **`neon`** | Low | `PENDING` |
 
 ---
@@ -89,7 +89,8 @@ Plan ini disusun langsung dari 4 artefak audit di `.knowledges/roasted/`:
 2. **`crates/tessel-core/` & `crates/tessel-ai/`**:
    - Re-home atau kelompokkan ulang operasi volumetrik SDF (`MeshBridgeMode::VoxelRemesh`, `sdf_cutout`) dan simulasi (`simulate_rope_whip`) agar batas domain Poly vs Voxel/Physics bersih.
 
-### Fase DP5 — Character GUI Parity & Multi-Track Scene Timeline NLE (`neon`)
+### Fase DP5 — Character GUI Parity & Multi-Track Scene Timeline NLE (`neon`) — `DONE`
+- **Status:** `DONE` (verified: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace -- --test-threads=1`: `778/778` passed, `36/36` `gpu_smoke`, `cargo tree -p tessel-core --depth 1` headless, `knl-view sources sync`; 17 grouped domain tools / 285 legacy tools including dedicated `scene_anim` domain tool and `character_anim::retarget_mixamo`).
 - **Targets:** `CH-01`, `CH-03`, `CH-04`, `CH-05`, `CH-06`, `CH-07`.
 1. **`crates/tessel-core/src/scene/` & `tessel-ai/`**:
    - Pisahkan `SceneClip` (`NodeTransformTrack`, `VisibilityTrack`, `CameraTrack`, `Events`) ke level `SceneState` (independen dari `CharacterRig`) dan pisahkan tool `scene_anim` dari `character_anim`.

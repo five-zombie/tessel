@@ -2321,6 +2321,7 @@ impl GpuState {
         let mut active_gizmo_axis = None;
         let mut placement_ghost = None;
         let mut poly_face_handle = None;
+        let mut character_overlay = tessel_render::CharacterViewportOverlay::default();
         let mut quick_action = ui::quick_start::QuickStartAction::None;
         let mut top_actions = ui::top_bar::TopBarActions::default();
         let mut toggle_mcp_server = false;
@@ -3002,6 +3003,7 @@ impl GpuState {
             active_gizmo_axis = vp_out.active_gizmo_axis;
             placement_ghost = vp_out.placement_ghost;
             poly_face_handle = vp_out.poly_face_handle;
+            character_overlay = vp_out.character_overlay;
             export_action = ui::export_dialog::show_export_dialog(
                 ctx,
                 &studio.tabs.active().scene,
@@ -4861,6 +4863,8 @@ impl GpuState {
         self.viewport_renderer.set_placement_ghost(placement_ghost);
         self.viewport_renderer
             .set_poly_face_handle(poly_face_handle);
+        self.viewport_renderer
+            .set_character_overlay(character_overlay);
         self.viewport_renderer
             .set_walkthrough_capsule(walkthrough_capsule);
         self.sync_cursor_lock(studio);

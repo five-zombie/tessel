@@ -1021,6 +1021,109 @@ pub enum Command {
         parent_node: Option<NodeId>,
         command: Box<Command>,
     },
+    /// Swaps Left <-> Right bone poses simultaneously across X (`CH-06`).
+    SwapRigPoseLR,
+    /// Retargets Mixamo-named bone channels onto the active `CharacterRig` (`CH-04`).
+    RetargetClipFromMixamo {
+        tracks: Vec<(String, Vec<Keyframe>)>,
+        clip_name: String,
+        duration_secs: f32,
+        height_scale: f32,
+        activate: bool,
+    },
+    /// Creates a standalone [`crate::scene::SceneClip`] on `SceneState::scene_animation` without creating a rig (`CH-01`).
+    AddSceneClip {
+        name: String,
+        duration_secs: f32,
+        activate: bool,
+    },
+    /// Updates metadata (`name`, `duration_secs`, `looping`, `stepped_fps`) of a standalone [`crate::scene::SceneClip`] (`CH-01`).
+    UpdateSceneClipMeta {
+        clip_index: usize,
+        name: Option<String>,
+        duration_secs: Option<f32>,
+        looping: Option<bool>,
+        stepped_fps: Option<Option<f32>>,
+    },
+    /// Replaces a standalone [`crate::scene::SceneClip`] wholesale (e.g. after Dope Sheet keyframe drag/paste) (`CH-01`, `CH-05`).
+    ReplaceSceneClip {
+        clip_index: usize,
+        clip: crate::scene::SceneClip,
+        activate: bool,
+    },
+    /// Removes a standalone [`crate::scene::SceneClip`] by index (`CH-01`).
+    RemoveSceneClip {
+        clip_index: usize,
+    },
+    /// Selects the active standalone [`crate::scene::SceneClip`] (`CH-01`).
+    SetActiveSceneClip {
+        clip_index: usize,
+    },
+    /// Scrubs or toggles playback on `SceneState::scene_animation` (`CH-01`).
+    SetScenePlayback {
+        time_secs: f32,
+        playing: Option<bool>,
+    },
+    /// Upserts a node transform keyframe on a standalone [`crate::scene::SceneClip`] (`CH-01`).
+    SetSceneNodeTransformKeyframe {
+        clip_index: usize,
+        node_id: NodeId,
+        keyframe: Keyframe,
+    },
+    /// Removes a node transform keyframe from a standalone [`crate::scene::SceneClip`] (`CH-01`).
+    RemoveSceneNodeTransformKeyframe {
+        clip_index: usize,
+        node_id: NodeId,
+        time_secs: f32,
+    },
+    /// Upserts a visibility keyframe on a standalone [`crate::scene::SceneClip`] (`CH-01`).
+    SetSceneVisibilityKeyframe {
+        clip_index: usize,
+        node_id: NodeId,
+        time_secs: f32,
+        visible: bool,
+    },
+    /// Removes a visibility keyframe from a standalone [`crate::scene::SceneClip`] (`CH-01`).
+    RemoveSceneVisibilityKeyframe {
+        clip_index: usize,
+        node_id: NodeId,
+        time_secs: f32,
+    },
+    /// Upserts a morph target weight keyframe on a standalone [`crate::scene::SceneClip`] (`CH-01`).
+    SetSceneMorphWeightKeyframe {
+        clip_index: usize,
+        node_id: NodeId,
+        target: String,
+        time_secs: f32,
+        weight: f32,
+    },
+    /// Removes a morph target weight keyframe from a standalone [`crate::scene::SceneClip`] (`CH-01`).
+    RemoveSceneMorphWeightKeyframe {
+        clip_index: usize,
+        node_id: NodeId,
+        target: String,
+        time_secs: f32,
+    },
+    /// Upserts a camera pose keyframe on a standalone [`crate::scene::SceneClip`] (`CH-01`).
+    SetSceneCameraKeyframe {
+        clip_index: usize,
+        keyframe: crate::scene::CameraKeyframe,
+    },
+    /// Removes a camera pose keyframe from a standalone [`crate::scene::SceneClip`] (`CH-01`).
+    RemoveSceneCameraKeyframe {
+        clip_index: usize,
+        time_secs: f32,
+    },
+    /// Appends an event marker on a standalone [`crate::scene::SceneClip`] (`CH-01`).
+    AddSceneClipEvent {
+        clip_index: usize,
+        event: crate::character::AnimationEventKey,
+    },
+    /// Removes an event marker from a standalone [`crate::scene::SceneClip`] (`CH-01`).
+    RemoveSceneClipEvent {
+        clip_index: usize,
+        event_index: usize,
+    },
     Transaction(Vec<Command>),
 }
 
@@ -1392,6 +1495,7 @@ pub enum UndoDelta {
         previous_selection: Option<NodeId>,
         previous_studio_workspace: bool,
     },
+    RestoreSceneAnimation(Box<crate::scene::SceneAnimationState>),
     Transaction(Vec<UndoDelta>),
 }
 
@@ -1526,7 +1630,23 @@ impl Command {
             | Self::ImportModuleGroup { .. }
             | Self::SetStudioWorkspace(..)
             | Self::CreateStudioGroup { .. }
-            | Self::CreateInStudioChildGroup { .. } => scene_cmd::apply(self, scene),
+            | Self::CreateInStudioChildGroup { .. }
+            | Self::AddSceneClip { .. }
+            | Self::UpdateSceneClipMeta { .. }
+            | Self::ReplaceSceneClip { .. }
+            | Self::RemoveSceneClip { .. }
+            | Self::SetActiveSceneClip { .. }
+            | Self::SetScenePlayback { .. }
+            | Self::SetSceneNodeTransformKeyframe { .. }
+            | Self::RemoveSceneNodeTransformKeyframe { .. }
+            | Self::SetSceneVisibilityKeyframe { .. }
+            | Self::RemoveSceneVisibilityKeyframe { .. }
+            | Self::SetSceneMorphWeightKeyframe { .. }
+            | Self::RemoveSceneMorphWeightKeyframe { .. }
+            | Self::SetSceneCameraKeyframe { .. }
+            | Self::RemoveSceneCameraKeyframe { .. }
+            | Self::AddSceneClipEvent { .. }
+            | Self::RemoveSceneClipEvent { .. } => scene_cmd::apply(self, scene),
             Self::CreateVoxelVolume { .. }
             | Self::ImportVoxelVolume { .. }
             | Self::SetVoxels { .. }
@@ -1678,6 +1798,8 @@ impl Command {
             | Self::ApplyPosePreset { .. }
             | Self::DeletePosePreset { .. }
             | Self::MirrorRigPose { .. }
+            | Self::SwapRigPoseLR
+            | Self::RetargetClipFromMixamo { .. }
             | Self::AddAnimationEvent { .. }
             | Self::RemoveAnimationEvent { .. }
             | Self::ApplyFootRoll { .. } => character_cmd::apply(self, scene),
@@ -1782,7 +1904,8 @@ pub(super) fn bump_generation_counters_for_delta(delta: &UndoDelta, scene: &mut 
         | UndoDelta::RestoreDecalNode { .. }
         | UndoDelta::RestoreDecalTexture { .. }
         | UndoDelta::RestoreNodeVisibility { .. }
-        | UndoDelta::RestoreAnimationPlayback { .. } => {
+        | UndoDelta::RestoreAnimationPlayback { .. }
+        | UndoDelta::RestoreSceneAnimation(..) => {
             scene.bump_lighting_gen();
             scene.bump_render_settings_gen();
             scene.bump_transform_gen();

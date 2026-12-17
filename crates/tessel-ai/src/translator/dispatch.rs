@@ -14,8 +14,8 @@ pub struct GroupedActionEntry {
     pub inner_action_key: Option<&'static str>,
 }
 
-/// The 16 public grouped MCP & Direct AI domain tools.
-pub const GROUPED_TOOL_NAMES: [&str; 16] = [
+/// The 17 public grouped MCP & Direct AI domain tools.
+pub const GROUPED_TOOL_NAMES: [&str; 17] = [
     "project",
     "workspace",
     "camera",
@@ -24,6 +24,7 @@ pub const GROUPED_TOOL_NAMES: [&str; 16] = [
     "scene_node",
     "scene_lighting",
     "scene_spatial",
+    "scene_anim",
     "tessel_change",
     "pixel",
     "voxel",
@@ -34,7 +35,7 @@ pub const GROUPED_TOOL_NAMES: [&str; 16] = [
     "character_anim",
 ];
 
-/// Complete 1:1 canonical dispatch table covering all 271 legacy tools across the 16 domain tools.
+/// Complete 1:1 canonical dispatch table covering all 285 legacy tools across the 17 domain tools.
 pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
     // -------------------------------------------------------------------------
     // 1. project (13) — ToolMode::Project
@@ -1498,18 +1499,111 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         inner_action_key: None,
     },
     // -------------------------------------------------------------------------
-    // 16. character_anim (35) — ToolMode::Character
+    // 16. scene_anim (16) — ToolMode::Scene (`CH-01`)
+    // -------------------------------------------------------------------------
+    GroupedActionEntry {
+        group: "scene_anim",
+        action: "create_clip",
+        legacy_name: "scene_create_clip",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_anim",
+        action: "update_clip",
+        legacy_name: "scene_update_clip",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_anim",
+        action: "remove_clip",
+        legacy_name: "scene_remove_clip",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_anim",
+        action: "inspect_clip",
+        legacy_name: "scene_inspect_clip",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_anim",
+        action: "set_active_clip",
+        legacy_name: "scene_set_active_clip",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_anim",
+        action: "set_playback_time",
+        legacy_name: "scene_set_playback_time",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_anim",
+        action: "set_node_keyframe",
+        legacy_name: "scene_set_node_keyframe",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_anim",
+        action: "remove_node_keyframe",
+        legacy_name: "scene_remove_node_keyframe",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_anim",
+        action: "set_visibility_keyframe",
+        legacy_name: "scene_set_visibility_keyframe",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_anim",
+        action: "remove_visibility_keyframe",
+        legacy_name: "scene_remove_visibility_keyframe",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_anim",
+        action: "set_morph_weight",
+        legacy_name: "scene_set_morph_weight",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_anim",
+        action: "remove_morph_weight",
+        legacy_name: "scene_remove_morph_weight",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_anim",
+        action: "set_camera_keyframe",
+        legacy_name: "scene_set_camera_keyframe",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_anim",
+        action: "remove_camera_keyframe",
+        legacy_name: "scene_remove_camera_keyframe",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_anim",
+        action: "add_event",
+        legacy_name: "scene_add_event",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_anim",
+        action: "remove_event",
+        legacy_name: "scene_remove_event",
+        inner_action_key: None,
+    },
+    // -------------------------------------------------------------------------
+    // 17. character_anim (33) — ToolMode::Character
     // -------------------------------------------------------------------------
     GroupedActionEntry {
         group: "character_anim",
         action: "create_clip",
         legacy_name: "character_create_clip",
-        inner_action_key: None,
-    },
-    GroupedActionEntry {
-        group: "character_anim",
-        action: "scene_create_clip",
-        legacy_name: "scene_create_clip",
         inner_action_key: None,
     },
     GroupedActionEntry {
@@ -1582,18 +1676,6 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         group: "character_anim",
         action: "remove_keyframe",
         legacy_name: "character_remove_keyframe",
-        inner_action_key: None,
-    },
-    GroupedActionEntry {
-        group: "character_anim",
-        action: "set_node_keyframe",
-        legacy_name: "scene_set_node_keyframe",
-        inner_action_key: None,
-    },
-    GroupedActionEntry {
-        group: "character_anim",
-        action: "remove_node_keyframe",
-        legacy_name: "scene_remove_node_keyframe",
         inner_action_key: None,
     },
     GroupedActionEntry {
@@ -1706,6 +1788,12 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
     },
     GroupedActionEntry {
         group: "character_anim",
+        action: "retarget_mixamo",
+        legacy_name: "character_retarget_mixamo",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "character_anim",
         action: "set_playback_time",
         legacy_name: "character_set_playback_time",
         inner_action_key: None,
@@ -1785,7 +1873,7 @@ pub fn resolve_grouped_tool_call(
         }
     };
 
-    // Backward-compatible hidden aliases for domain-rehomed actions (`PL-06`).
+    // Backward-compatible hidden aliases for domain-rehomed actions (`PL-06`, `CH-01`).
     let entry_opt = GROUPED_TOOL_DISPATCH
         .iter()
         .find(|e| e.group == name && e.action == action)
@@ -1796,6 +1884,15 @@ pub fn resolve_grouped_tool_call(
             ("mesh_create", "simulate_rope_whip") => GROUPED_TOOL_DISPATCH
                 .iter()
                 .find(|e| e.legacy_name == "mesh_simulate_rope_whip"),
+            ("character_anim", "scene_create_clip") => GROUPED_TOOL_DISPATCH
+                .iter()
+                .find(|e| e.legacy_name == "scene_create_clip"),
+            ("character_anim", "set_node_keyframe") => GROUPED_TOOL_DISPATCH
+                .iter()
+                .find(|e| e.legacy_name == "scene_set_node_keyframe"),
+            ("character_anim", "remove_node_keyframe") => GROUPED_TOOL_DISPATCH
+                .iter()
+                .find(|e| e.legacy_name == "scene_remove_node_keyframe"),
             _ => None,
         });
     let Some(entry) = entry_opt else {

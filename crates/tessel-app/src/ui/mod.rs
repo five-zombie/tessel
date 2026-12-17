@@ -3,6 +3,7 @@ pub mod converter_dialog;
 pub mod export_dialog;
 pub mod icons;
 pub mod inspector;
+pub mod inspector_dp5;
 pub mod inspector_s4;
 pub mod inspector_s5;
 pub mod mcp_dialog;
@@ -16,6 +17,7 @@ pub mod studio_panel;
 pub mod tab_bar;
 pub mod theme;
 pub mod timeline;
+pub mod timeline_curve;
 pub mod toolbar;
 pub mod top_bar;
 pub mod view_renderer_bar;
@@ -89,6 +91,64 @@ const UI_VIRTUAL_STUDIO_REQ_ID: &str = "tessel_virtual_studio_open_req";
 const UI_ACTIVE_TAB_IS_VS_ID: &str = "tessel_active_tab_is_virtual_studio";
 const UI_ACTIVE_TAB_IS_STUDIO_ID: &str = "tessel_active_tab_is_studio_workspace";
 const UI_CONVERTER_DIALOG_OPEN_ID: &str = "tessel_converter_dialog_open";
+const UI_CHAR_VIEWPORT_GIZMO_PREFS_ID: &str = "tessel_char_viewport_gizmo_prefs";
+
+/// Shared Character viewport gizmo & overlay state synchronized between `toolbar.rs`,
+/// `inspector_s5.rs`, and `viewport.rs` (`CH-06`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CharacterViewportGizmoPrefs {
+    pub ik_handles_enabled: bool,
+    pub onion_skin_enabled: bool,
+    pub onion_frames: u8,
+    pub motion_trail_enabled: bool,
+    pub ik_root: Option<tessel_core::BoneId>,
+    pub ik_mid: Option<tessel_core::BoneId>,
+    pub ik_end: Option<tessel_core::BoneId>,
+    pub ik_target: [f32; 3],
+    pub ik_pole: [f32; 3],
+}
+
+impl Default for CharacterViewportGizmoPrefs {
+    fn default() -> Self {
+        Self {
+            ik_handles_enabled: false,
+            onion_skin_enabled: false,
+            onion_frames: 1,
+            motion_trail_enabled: false,
+            ik_root: None,
+            ik_mid: None,
+            ik_end: None,
+            ik_target: [0.11, 0.25, 0.25],
+            ik_pole: [0.0, 0.0, 1.0],
+        }
+    }
+}
+
+pub fn character_viewport_gizmo_prefs(
+    ctx: &egui::Context,
+    scene_uid: u64,
+) -> CharacterViewportGizmoPrefs {
+    ctx.data(|d| {
+        d.get_temp::<CharacterViewportGizmoPrefs>(egui::Id::new((
+            UI_CHAR_VIEWPORT_GIZMO_PREFS_ID,
+            scene_uid,
+        )))
+    })
+    .unwrap_or_default()
+}
+
+pub fn set_character_viewport_gizmo_prefs(
+    ctx: &egui::Context,
+    scene_uid: u64,
+    prefs: CharacterViewportGizmoPrefs,
+) {
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            egui::Id::new((UI_CHAR_VIEWPORT_GIZMO_PREFS_ID, scene_uid)),
+            prefs,
+        );
+    });
+}
 
 /// Shared label lookup for optional `BoneId` combos.
 pub(crate) fn bone_label_or(

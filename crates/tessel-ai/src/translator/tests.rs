@@ -3076,7 +3076,8 @@ fn scene_group_and_per_node_transform_animation_without_bones_exports_valid_glb(
     .unwrap();
     assert_eq!(kf_res["ok"], true);
     assert_eq!(kf_res["count"], 4);
-    assert!(scene.character_rig.as_ref().unwrap().bones.is_empty());
+    assert!(scene.character_rig.is_none());
+    assert_eq!(scene.scene_animation.clips.len(), 1);
 
     // 4. Scrub to t=1.0: Pine world Y lifts by +0.5 from parent Group; Rock stays at Y=0
     execute_tool_call(
@@ -10059,6 +10060,208 @@ fn dp4_pl06_sdf_and_rope_rehoming_aliases_and_lowpoly_guards() {
     )
     .expect("split_by_rig");
     assert!(!split["created_parts"].as_array().unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dp5_scene_anim_domain_separation_and_mixamo_retarget_roundtrip() {
+    let dir = std::env::temp_dir().join("tessel_dp5_scene_anim_mixamo");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // 1. Create a mesh and animate it using `scene_anim` without ever creating a CharacterRig (`CH-01`)
+    let mesh = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "primitive", "name": "PropBox", "kind": "cube", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("create mesh");
+    let nid = mesh["node_id"].as_u64().unwrap();
+
+    execute_tool_call(
+        "scene_anim",
+        &json!({ "action": "create_clip", "name": "ShotA", "duration_secs": 2.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("scene_anim create_clip");
+    assert!(
+        scene.character_rig.is_none(),
+        "scene_anim must never initialize CharacterRig"
+    );
+
+    execute_tool_call(
+        "scene_anim",
+        &json!({
+            "action": "set_node_keyframe",
+            "clip_name": "ShotA",
+            "node_id": nid,
+            "time_secs": 1.0,
+            "translation": [0.0, 2.5, 0.0]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("set_node_keyframe");
+    execute_tool_call(
+        "scene_anim",
+        &json!({
+            "action": "set_visibility_keyframe",
+            "clip_name": "ShotA",
+            "node_id": nid,
+            "time_secs": 1.0,
+            "visible": false
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("set_visibility_keyframe");
+    execute_tool_call(
+        "scene_anim",
+        &json!({
+            "action": "set_camera_keyframe",
+            "clip_name": "ShotA",
+            "time_secs": 0.0,
+            "target": [0.0, 0.0, 0.0],
+            "yaw_deg": 0.0,
+            "pitch_deg": 15.0,
+            "distance": 4.0
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("set_camera_keyframe 0");
+    execute_tool_call(
+        "scene_anim",
+        &json!({
+            "action": "set_camera_keyframe",
+            "clip_name": "ShotA",
+            "time_secs": 2.0,
+            "target": [0.0, 2.0, 0.0],
+            "yaw_deg": 90.0,
+            "pitch_deg": 25.0,
+            "distance": 6.0
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("set_camera_keyframe 2");
+    execute_tool_call(
+        "scene_anim",
+        &json!({
+            "action": "add_event",
+            "clip_name": "ShotA",
+            "time_secs": 0.5,
+            "name": "DoorOpen",
+            "payload": "sfx=creak"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("add_event");
+
+    let play = execute_tool_call(
+        "scene_anim",
+        &json!({ "action": "set_playback_time", "clip_name": "ShotA", "time_secs": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("set_playback_time");
+    assert_eq!(play["scope"], json!("scene"));
+    assert!(scene.character_rig.is_none());
+    assert_eq!(
+        scene.effective_node_visibility_override(NodeId(nid)),
+        Some(false)
+    );
+    let cam_pose = scene
+        .scene_animation
+        .active_camera_pose
+        .expect("camera pose sampled");
+    assert!((cam_pose.distance - 5.0).abs() < 1e-4);
+
+    let inspected = execute_tool_call(
+        "scene_anim",
+        &json!({ "action": "inspect_clip", "clip_name": "ShotA" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("inspect_clip");
+    assert_eq!(inspected["events"].as_array().unwrap().len(), 1);
+    assert_eq!(inspected["camera_keys"].as_array().unwrap().len(), 2);
+
+    // 2. Mixamo retarget via grouped `character_anim(action="retarget_mixamo")` (`CH-04`)
+    execute_tool_call(
+        "character_rig",
+        &json!({ "action": "apply_biped_rig", "preset": "humanoid" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("apply humanoid");
+
+    let ret = execute_tool_call(
+        "character_anim",
+        &json!({
+            "action": "retarget_mixamo",
+            "clip_name": "MixamoSprint",
+            "duration_secs": 1.0,
+            "height_scale": 1.25,
+            "tracks": [
+                {
+                    "bone": "mixamorig:Hips",
+                    "keyframes": [
+                        { "time_secs": 0.0, "translation": [0.0, 0.0, 0.0], "rotation_deg": [0.0, 0.0, 0.0] },
+                        { "time_secs": 0.5, "translation": [0.0, 0.2, 0.0], "rotation_deg": [5.0, 0.0, 0.0] }
+                    ]
+                },
+                {
+                    "bone": "mixamorig:LeftArm",
+                    "keyframes": [
+                        { "time_secs": 0.0, "rotation_deg": [0.0, 0.0, 0.0] },
+                        { "time_secs": 0.5, "rotation_deg": [35.0, 0.0, 0.0] }
+                    ]
+                }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("retarget_mixamo");
+    assert_eq!(ret["ok"], json!(true));
+    assert_eq!(ret["mapped_channels"], json!(2));
+    assert_eq!(ret["name"], json!("MixamoSprint"));
+    let ret_clip = scene
+        .character_rig
+        .as_ref()
+        .unwrap()
+        .animations
+        .iter()
+        .find(|c| c.name == "MixamoSprint")
+        .expect("MixamoSprint clip stored");
+    assert_eq!(ret_clip.channels.len(), 2);
+    history.undo(&mut scene).unwrap();
+    assert!(!scene
+        .character_rig
+        .as_ref()
+        .unwrap()
+        .animations
+        .iter()
+        .any(|c| c.name == "MixamoSprint"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

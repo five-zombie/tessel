@@ -1759,6 +1759,72 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             }
             UndoDelta::RestoreCharacterRig(prev)
         }
+        Command::SwapRigPoseLR => {
+            let prev = scene.character_rig.clone();
+            let rig = scene
+                .character_rig
+                .as_mut()
+                .ok_or(CoreError::CharacterRigNotFound)?;
+            let _ = crate::character::swap_rig_pose_lr(rig);
+            UndoDelta::RestoreCharacterRig(prev)
+        }
+        Command::RetargetClipFromMixamo {
+            tracks,
+            clip_name,
+            duration_secs,
+            height_scale,
+            activate,
+        } => {
+            let validated_name = crate::scene::validate_node_name(clip_name)?;
+            if !duration_secs.is_finite()
+                || !(0.05..=600.0).contains(duration_secs)
+                || !height_scale.is_finite()
+                || !(0.01..=100.0).contains(height_scale)
+            {
+                return Err(CoreError::OutOfBounds);
+            }
+            let mut validated_tracks = Vec::with_capacity(tracks.len());
+            for (src_name, kfs) in tracks {
+                let mut clean_kfs = Vec::with_capacity(kfs.len());
+                for kf in kfs {
+                    clean_kfs.push(validate_keyframe_fields(kf)?);
+                }
+                clean_kfs.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+                validated_tracks.push((src_name.clone(), clean_kfs));
+            }
+            let prev = scene.character_rig.clone();
+            let rig = scene
+                .character_rig
+                .as_mut()
+                .ok_or(CoreError::CharacterRigNotFound)?;
+            let retargeted = crate::character::retarget_clip_from_mixamo(
+                rig,
+                &validated_tracks,
+                validated_name.clone(),
+                *duration_secs,
+                *height_scale,
+            );
+            if retargeted.channels.is_empty() {
+                return Err(CoreError::OutOfBounds);
+            }
+            let clip_idx =
+                if let Some(pos) = rig.animations.iter().position(|c| c.name == validated_name) {
+                    rig.animations[pos] = retargeted;
+                    pos
+                } else {
+                    if rig.animations.len() >= MAX_RIG_CLIPS {
+                        return Err(CoreError::OutOfBounds);
+                    }
+                    rig.animations.push(retargeted);
+                    rig.animations.len() - 1
+                };
+            if *activate {
+                rig.active_animation = clip_idx;
+                rig.playback_time = 0.0;
+                rig.apply_active_animation();
+            }
+            UndoDelta::RestoreCharacterRig(prev)
+        }
         _ => return Err(CoreError::OutOfBounds),
     };
     super::bump_mesh_versions_for_delta(&delta, scene);

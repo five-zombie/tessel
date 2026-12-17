@@ -1170,6 +1170,9 @@ impl UndoDelta {
                 scene.studio_workspace = *previous_studio_workspace;
                 scene.prune_mesh_selection();
             }
+            Self::RestoreSceneAnimation(prev) => {
+                scene.scene_animation = (**prev).clone();
+            }
             Self::Transaction(deltas) => {
                 for delta in deltas.iter().rev() {
                     delta.revert(scene)?;

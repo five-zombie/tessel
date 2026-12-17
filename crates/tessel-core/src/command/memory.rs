@@ -135,6 +135,36 @@ pub fn estimate_character_rig_bytes(rig: &CharacterRig) -> usize {
     bytes
 }
 
+fn estimate_scene_clip_bytes(clip: &crate::scene::SceneClip) -> usize {
+    let mut bytes = size_of::<crate::scene::SceneClip>().saturating_add(clip.name.len());
+    for tr in &clip.node_transform_tracks {
+        bytes = bytes.saturating_add(tr.keyframes.len().saturating_mul(48));
+    }
+    for tr in &clip.visibility_tracks {
+        bytes = bytes.saturating_add(tr.keys.len().saturating_mul(16));
+    }
+    for tr in &clip.morph_tracks {
+        bytes = bytes
+            .saturating_add(tr.target.len())
+            .saturating_add(tr.keys.len().saturating_mul(16));
+    }
+    if let Some(cam) = &clip.camera_track {
+        bytes = bytes.saturating_add(cam.keys.len().saturating_mul(48));
+    }
+    bytes.saturating_add(clip.events.len().saturating_mul(48))
+}
+
+fn estimate_scene_animation_bytes(anim: &crate::scene::SceneAnimationState) -> usize {
+    let mut bytes = size_of::<crate::scene::SceneAnimationState>()
+        .saturating_add(anim.node_transform_overrides.len().saturating_mul(64))
+        .saturating_add(anim.node_visibility.len().saturating_mul(24))
+        .saturating_add(anim.morph_weights.len().saturating_mul(48));
+    for clip in &anim.clips {
+        bytes = bytes.saturating_add(estimate_scene_clip_bytes(clip));
+    }
+    bytes
+}
+
 /// Estimates heap memory retained by a full [`SceneState`] snapshot in bytes.
 pub fn estimate_scene_state_bytes(scene: &SceneState) -> usize {
     let mut bytes = size_of::<SceneState>()
@@ -334,6 +364,7 @@ pub fn estimate_undo_delta_bytes(delta: &UndoDelta) -> usize {
                     .map_or(0, estimate_character_rig_bytes),
             ),
         UndoDelta::RestoreSceneState(scene) => estimate_scene_state_bytes(scene),
+        UndoDelta::RestoreSceneAnimation(anim) => estimate_scene_animation_bytes(anim),
         UndoDelta::Transaction(deltas) => deltas.iter().fold(0usize, |acc, d| {
             acc.saturating_add(estimate_undo_delta_bytes(d))
         }),
@@ -382,6 +413,7 @@ pub fn estimate_command_bytes(cmd: &Command) -> usize {
         Command::UpsertAnimationClip { clip, .. } | Command::ReplaceAnimationClip { clip, .. } => {
             estimate_animation_clip_bytes(clip)
         }
+        Command::ReplaceSceneClip { clip, .. } => estimate_scene_clip_bytes(clip),
         Command::ReplaceSceneState(scene) => estimate_scene_state_bytes(scene),
         Command::InsertPrefabSubtree { nodes, .. } => nodes.iter().fold(0usize, |acc, n| {
             let mut e = acc.saturating_add(128);

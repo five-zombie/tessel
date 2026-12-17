@@ -103,7 +103,7 @@ pub fn tool_mode_for_name(name: &str) -> ToolMode {
         ToolMode::Voxel
     } else if name.starts_with("mesh_") {
         ToolMode::Poly
-    } else if name.starts_with("character_") || name == "scene_create_clip" {
+    } else if name.starts_with("character_") {
         ToolMode::Character
     } else if name.starts_with("camera_") {
         ToolMode::Camera
@@ -252,9 +252,9 @@ mod tests {
     use crate::translator::execute_tool_call;
 
     #[test]
-    fn tool_definitions_has_16_grouped_and_271_legacy_unique_tools() {
+    fn tool_definitions_has_17_grouped_and_285_legacy_unique_tools() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 16);
+        assert_eq!(defs.len(), 17);
         let names: HashSet<&str> = defs
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
@@ -264,7 +264,7 @@ mod tests {
         assert!(!names.contains("workspace_list"));
 
         let legacy_defs = super::legacy_tool_definitions();
-        assert_eq!(legacy_defs.len(), 271);
+        assert_eq!(legacy_defs.len(), 285);
         let legacy_names: HashSet<&str> = legacy_defs
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
@@ -2069,8 +2069,22 @@ mod tests {
         .expect("inspect clip with S5 tracks");
         assert_eq!(insp["visibility_tracks"].as_array().unwrap().len(), 1);
         assert_eq!(insp["parent_switch_tracks"].as_array().unwrap().len(), 1);
-        assert_eq!(insp["node_transform_tracks"].as_array().unwrap().len(), 1);
         assert_eq!(insp["events"].as_array().unwrap().len(), 1);
+        let scene_insp = execute_tool_call(
+            "scene_inspect_clip",
+            &json!({ "clip_index": 0 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("inspect standalone SceneClip with node_transform_tracks");
+        assert_eq!(
+            scene_insp["node_transform_tracks"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
 
         // Backward-compatible serde deserialization of legacy S5 structs missing new fields.
         let legacy_cloth: tessel_core::ClothWindParams = serde_json::from_str(
@@ -2207,7 +2221,7 @@ mod tests {
         )
         .unwrap();
         let insp = execute_tool_call(
-            "character_inspect_clip",
+            "scene_inspect_clip",
             &json!({ "clip_index": 0 }),
             &mut scene,
             &mut history,
@@ -2225,7 +2239,7 @@ mod tests {
             &export_dir,
         )
         .unwrap();
-        assert!(scene.character_rig.as_ref().unwrap().animations[0]
+        assert!(scene.scene_animation.clips[0]
             .node_transform_tracks
             .is_empty());
 
@@ -3882,8 +3896,8 @@ mod tests {
         let grouped = tool_definitions();
         let legacy = super::legacy_tool_definitions();
 
-        assert_eq!(grouped.len(), 16);
-        assert_eq!(legacy.len(), 271);
+        assert_eq!(grouped.len(), 17);
+        assert_eq!(legacy.len(), 285);
 
         let grouped_bytes = serde_json::to_vec(&grouped)
             .expect("serialize grouped tools")
@@ -3905,7 +3919,7 @@ mod tests {
                 mode_filtered_names.insert(name.to_string());
             }
         }
-        assert_eq!(mode_filtered_names.len(), 16);
+        assert_eq!(mode_filtered_names.len(), 17);
     }
 
     #[test]
@@ -3920,8 +3934,8 @@ mod tests {
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
             .collect();
-        assert_eq!(legacy_names.len(), 271);
-        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 271);
+        assert_eq!(legacy_names.len(), 285);
+        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 285);
 
         let mut seen_group_actions = HashSet::new();
         let mut seen_legacy = HashSet::new();

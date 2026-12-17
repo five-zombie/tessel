@@ -1041,6 +1041,121 @@ pub fn show_toolbar(
                                 free_view,
                             ));
                         }
+                        if scene.character_rig.is_some() {
+                            ui.separator();
+                            let mut pose_cmds: Vec<Command> = Vec::new();
+                            let pose_names: Vec<String> = scene
+                                .character_rig
+                                .as_ref()
+                                .map(|r| r.pose_library.keys().cloned().collect())
+                                .unwrap_or_default();
+                            ui.label(
+                                RichText::new("POSE")
+                                    .size(9.5)
+                                    .color(tokens::ON_SURFACE_VARIANT),
+                            );
+                            if ui
+                                .small_button("Mir L→R")
+                                .on_hover_text("Mirror left bone poses onto right side across X=0")
+                                .clicked()
+                            {
+                                pose_cmds.push(Command::MirrorRigPose {
+                                    left_to_right: true,
+                                });
+                            }
+                            if ui
+                                .small_button("Mir R→L")
+                                .on_hover_text("Mirror right bone poses onto left side across X=0")
+                                .clicked()
+                            {
+                                pose_cmds.push(Command::MirrorRigPose {
+                                    left_to_right: false,
+                                });
+                            }
+                            if ui
+                                .small_button("Swap L↔R")
+                                .on_hover_text("Swap left and right bone poses simultaneously across X=0")
+                                .clicked()
+                            {
+                                pose_cmds.push(Command::SwapRigPoseLR);
+                            }
+                            if ui
+                                .small_button("Reset")
+                                .on_hover_text("Reset all bone poses to rest pose")
+                                .clicked()
+                            {
+                                pose_cmds.push(Command::ResetCharacterPose);
+                            }
+                            if !pose_names.is_empty() {
+                                egui::ComboBox::from_id_salt("dp5_toolbar_pose_preset")
+                                    .width(84.0)
+                                    .selected_text("Presets")
+                                    .show_ui(ui, |ui| {
+                                        for pname in &pose_names {
+                                            ui.horizontal(|ui| {
+                                                if ui.selectable_label(false, pname).clicked() {
+                                                    pose_cmds.push(Command::ApplyPosePreset {
+                                                        name: pname.clone(),
+                                                        flipped: false,
+                                                    });
+                                                }
+                                                if ui.small_button("Flip").clicked() {
+                                                    pose_cmds.push(Command::ApplyPosePreset {
+                                                        name: pname.clone(),
+                                                        flipped: true,
+                                                    });
+                                                }
+                                            });
+                                        }
+                                    });
+                            }
+                            for cmd in pose_cmds {
+                                super::exec_history(ui.ctx(), history, scene, cmd);
+                            }
+
+                            ui.separator();
+                            let mut char_prefs =
+                                super::character_viewport_gizmo_prefs(ui.ctx(), scene.scene_uid());
+                            let mut prefs_changed = false;
+                            if ui
+                                .selectable_label(char_prefs.ik_handles_enabled, "IK Drag")
+                                .on_hover_text(
+                                    "Show & drag 3D 2-Bone IK Target and Pole handles directly in the viewport",
+                                )
+                                .clicked()
+                            {
+                                char_prefs.ik_handles_enabled = !char_prefs.ik_handles_enabled;
+                                prefs_changed = true;
+                            }
+                            if ui
+                                .selectable_label(char_prefs.onion_skin_enabled, "Onion")
+                                .on_hover_text(
+                                    "Toggle 3D Onion Skinning ghost poses (prev=red, next=mint) in viewport",
+                                )
+                                .clicked()
+                            {
+                                char_prefs.onion_skin_enabled = !char_prefs.onion_skin_enabled;
+                                prefs_changed = true;
+                            }
+                            if ui
+                                .selectable_label(char_prefs.motion_trail_enabled, "Trail")
+                                .on_hover_text(
+                                    "Toggle 3D Motion Trail trajectory for the selected bone across the active clip",
+                                )
+                                .clicked()
+                            {
+                                char_prefs.motion_trail_enabled = !char_prefs.motion_trail_enabled;
+                                prefs_changed = true;
+                            }
+                            if prefs_changed {
+                                super::set_character_viewport_gizmo_prefs(
+                                    ui.ctx(),
+                                    scene.scene_uid(),
+                                    char_prefs,
+                                );
+                                scene.dirty_viewport = true;
+                            }
+                        }
                         if scene.character_rig.is_some() && scene.active_lowpoly_node().is_some() {
                             let lp_id = scene.active_lowpoly_node();
                             let poly_tier = active_poly_tier(scene);

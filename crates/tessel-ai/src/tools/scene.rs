@@ -1086,5 +1086,188 @@ pub(super) fn scene_tools() -> Vec<Value> {
                 "required": ["type_file"]
             }
         }),
+        json!({
+            "name": "scene_update_clip",
+            "description": "Update metadata (name, duration_secs, looping, stepped_fps) of a standalone SceneClip without creating a CharacterRig (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" },
+                    "name": { "type": "string" },
+                    "duration_secs": { "type": "number", "minimum": 0.05, "maximum": 600.0 },
+                    "looping": { "type": "boolean" },
+                    "stepped_fps": { "type": ["number", "null"], "minimum": 1.0, "maximum": 60.0 }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_remove_clip",
+            "description": "Remove a standalone SceneClip by clip_index or clip_name (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_inspect_clip",
+            "description": "Inspect a standalone SceneClip (node transform tracks, visibility tracks, morph tracks, camera keys, events, playback time).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_set_active_clip",
+            "description": "Select the active standalone SceneClip by clip_index or clip_name (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_set_playback_time",
+            "description": "Scrub standalone SceneClip playback time and/or toggle live playing state without touching CharacterRig (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" },
+                    "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 },
+                    "playing": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_set_visibility_keyframe",
+            "description": "Insert or update a step visibility keyframe on a standalone SceneClip (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" },
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 },
+                    "visible": { "type": "boolean" }
+                },
+                "required": ["time_secs", "visible"]
+            }
+        }),
+        json!({
+            "name": "scene_remove_visibility_keyframe",
+            "description": "Remove a visibility keyframe from a standalone SceneClip (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" },
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 }
+                },
+                "required": ["time_secs"]
+            }
+        }),
+        json!({
+            "name": "scene_set_morph_weight",
+            "description": "Insert or update a mesh morph target weight keyframe on a standalone SceneClip (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" },
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "target": { "type": "string" },
+                    "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 },
+                    "weight": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+                },
+                "required": ["target", "time_secs", "weight"]
+            }
+        }),
+        json!({
+            "name": "scene_remove_morph_weight",
+            "description": "Remove a morph target weight keyframe from a standalone SceneClip (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" },
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "target": { "type": "string" },
+                    "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 }
+                },
+                "required": ["target", "time_secs"]
+            }
+        }),
+        json!({
+            "name": "scene_set_camera_keyframe",
+            "description": "Insert or update a camera orbit pose keyframe on a standalone SceneClip CameraTrack (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" },
+                    "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 },
+                    "target": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "yaw_deg": { "type": "number" },
+                    "pitch_deg": { "type": "number" },
+                    "yaw": { "type": "number" },
+                    "pitch": { "type": "number" },
+                    "distance": { "type": "number", "minimum": 0.05 },
+                    "interpolation": { "type": "string", "enum": ["linear", "step", "ease_in", "ease_out", "ease_in_out", "cubic_bezier"] },
+                    "bezier": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 }
+                },
+                "required": ["time_secs"]
+            }
+        }),
+        json!({
+            "name": "scene_remove_camera_keyframe",
+            "description": "Remove a camera pose keyframe from a standalone SceneClip CameraTrack (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" },
+                    "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 }
+                },
+                "required": ["time_secs"]
+            }
+        }),
+        json!({
+            "name": "scene_add_event",
+            "description": "Add a named timeline event marker to a standalone SceneClip (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" },
+                    "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 },
+                    "name": { "type": "string" },
+                    "payload": { "type": "string" }
+                },
+                "required": ["time_secs", "name"]
+            }
+        }),
+        json!({
+            "name": "scene_remove_event",
+            "description": "Remove an event marker by index from a standalone SceneClip (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" },
+                    "event_index": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["event_index"]
+            }
+        }),
     ]
 }

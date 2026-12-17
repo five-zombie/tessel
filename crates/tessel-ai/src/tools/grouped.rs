@@ -9,9 +9,8 @@ pub fn grouped_tool_mode(name: &str) -> Option<ToolMode> {
         "project" | "workspace" => Some(ToolMode::Project),
         "camera" => Some(ToolMode::Camera),
         "viewport" => Some(ToolMode::Viewport),
-        "palette" | "scene_node" | "scene_lighting" | "scene_spatial" | "tessel_change" => {
-            Some(ToolMode::Scene)
-        }
+        "palette" | "scene_node" | "scene_lighting" | "scene_spatial" | "scene_anim"
+        | "tessel_change" => Some(ToolMode::Scene),
         "pixel" => Some(ToolMode::Pixel),
         "voxel" => Some(ToolMode::Voxel),
         "mesh_create" | "mesh_edit" | "mesh_material" => Some(ToolMode::Poly),
@@ -456,6 +455,42 @@ pub fn grouped_tool_definitions() -> Vec<Value> {
             }),
         ),
         // ---------------------------------------------------------------------
+        // DP5 (CH-01): Dedicated Scene Animation Domain Tool (scene_anim)
+        // ---------------------------------------------------------------------
+        grouped_tool(
+            "scene_anim",
+            "Standalone non-rig scene animation clips (`SceneClip`) independent of `CharacterRig`: node TRS keyframes, visibility toggles, morph target weights, camera keyframes, event markers, and playback (`create_clip`, `update_clip`, `remove_clip`, `inspect_clip`, `set_active_clip`, `set_playback_time`, `set_node_keyframe`, `remove_node_keyframe`, `set_visibility_keyframe`, `remove_visibility_keyframe`, `set_morph_weight`, `remove_morph_weight`, `set_camera_keyframe`, `remove_camera_keyframe`, `add_event`, `remove_event`).",
+            "Standalone scene animation clip, track keyframe, camera track, event, or playback operation.",
+            true,
+            json!({
+                "clip_index": { "type": "integer", "minimum": 0, "description": "0-based scene clip index" },
+                "clip_name": { "type": "string", "description": "Target scene clip name" },
+                "name": { "type": "string", "description": "Clip or event name" },
+                "duration_secs": { "type": "number", "minimum": 0.05, "maximum": 600.0, "description": "Clip duration in seconds" },
+                "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0, "description": "Keyframe or playback timestamp in seconds" },
+                "node_id": { "type": "integer", "minimum": 1, "description": "Target scene node ID" },
+                "translation": { "type": "array", "items": { "type": "number" }, "description": "Local delta translation [dx,dy,dz]" },
+                "rotation_deg": { "type": "array", "items": { "type": "number" }, "description": "Local delta Euler rotation [rx,ry,rz] degrees" },
+                "scale": { "type": "array", "items": { "type": "number" }, "description": "Local scale multiplier [sx,sy,sz]" },
+                "keyframes": { "type": "array", "items": { "type": "object" }, "description": "Bulk node transform keyframes for set_node_keyframe" },
+                "interpolation": { "type": "string", "enum": ["linear", "step", "ease_in", "ease_out", "ease_in_out", "cubic_bezier"], "description": "Keyframe easing curve" },
+                "bezier": { "type": "array", "items": { "type": "number" }, "description": "Cubic bezier [p1x,p1y,p2x,p2y]" },
+                "visible": { "type": "boolean", "description": "Visibility state for set_visibility_keyframe" },
+                "target": { "description": "Morph target name (string) or camera orbit target [x,y,z] (array)" },
+                "weight": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Morph target weight" },
+                "yaw_deg": { "type": "number", "description": "Camera yaw angle in degrees (set_camera_keyframe)" },
+                "pitch_deg": { "type": "number", "description": "Camera pitch angle in degrees (set_camera_keyframe)" },
+                "distance": { "type": "number", "minimum": 0.05, "description": "Camera orbit distance (set_camera_keyframe)" },
+                "payload": { "type": "string", "description": "Optional event payload string" },
+                "event_index": { "type": "integer", "minimum": 0, "description": "0-based event index (remove_event)" },
+                "looping": { "type": "boolean", "description": "Loop clip playback" },
+                "stepped_fps": { "type": ["number", "null"], "description": "Optional stepped quantization FPS (null to disable)" },
+                "playing": { "type": "boolean", "description": "Toggle live playback (set_playback_time)" },
+                "activate": { "type": "boolean", "description": "Activate created clip" },
+                "overwrite": { "type": "boolean", "description": "Overwrite existing clip with same name" }
+            }),
+        ),
+        // ---------------------------------------------------------------------
         // MG4: 2 Domain Tools (character_rig, character_anim)
         // ---------------------------------------------------------------------
         grouped_tool(
@@ -482,8 +517,8 @@ pub fn grouped_tool_definitions() -> Vec<Value> {
         ),
         grouped_tool(
             "character_anim",
-            "Character & scene animation clips, keyframes, pose/IK solving, pose presets, procedural gait/action clips, floor clamping, clip layers, events, morph weights, and playback (`create_clip`, `scene_create_clip`, `update_clip`, `remove_clip`, `inspect_clip`, `set_active_clip`, `set_clip_layer`, `bake_clip_layers`, `set_clip_stepped_fps`, `clamp_clip_to_floor`, `generate_gait_clip`, `generate_action_clip` [pass `clip_action`], `set_keyframe`, `remove_keyframe`, `set_node_keyframe`, `remove_node_keyframe`, `set_parent_switch_keyframe`, `remove_parent_switch_keyframe`, `set_visibility_keyframe`, `remove_visibility_keyframe`, `set_morph_weight`, `remove_morph_weight`, `add_event`, `remove_event`, `set_bone_pose`, `reset_pose`, `sample_pose`, `pose_preset` [pass `preset_action`: save|apply|mirror|delete], `stick_gizmo_pose`, `snapshot_pose_to_keyframe`, `solve_ik`, `solve_chain_ik`, `clamp_to_floor`, `apply_foot_roll`, `set_playback_time`).",
-            "Animation clip, keyframe, pose, IK, or playback operation.",
+            "Character skeleton animation clips, bone keyframes, pose/IK solving, pose presets, procedural gait/action clips, Mixamo retargeting, floor clamping, clip layers, parent switches, events, morph weights, and playback (`create_clip`, `update_clip`, `remove_clip`, `inspect_clip`, `set_active_clip`, `set_clip_layer`, `bake_clip_layers`, `set_clip_stepped_fps`, `clamp_clip_to_floor`, `generate_gait_clip`, `generate_action_clip` [pass `clip_action`], `retarget_mixamo`, `set_keyframe`, `remove_keyframe`, `set_parent_switch_keyframe`, `remove_parent_switch_keyframe`, `set_visibility_keyframe`, `remove_visibility_keyframe`, `set_morph_weight`, `remove_morph_weight`, `add_event`, `remove_event`, `set_bone_pose`, `reset_pose`, `sample_pose`, `pose_preset` [pass `preset_action`: save|apply|mirror|delete], `stick_gizmo_pose`, `snapshot_pose_to_keyframe`, `solve_ik`, `solve_chain_ik`, `clamp_to_floor`, `apply_foot_roll`, `set_playback_time`).",
+            "Character animation clip, keyframe, Mixamo retarget, pose, IK, or playback operation.",
             true,
             json!({
                 "clip_name": { "type": "string", "description": "Animation clip name" },
@@ -491,15 +526,20 @@ pub fn grouped_tool_definitions() -> Vec<Value> {
                 "duration_secs": { "type": "number", "description": "Clip duration in seconds" },
                 "time_secs": { "type": "number", "description": "Keyframe or playback timestamp in seconds" },
                 "bone_id": { "type": "integer", "description": "Target bone index" },
-                "node_id": { "type": "integer", "description": "Target scene/mesh node ID (node keyframes, visibility, morph)" },
-                "rotation_deg": { "type": "array", "items": { "type": "number" }, "description": "Bone/node rotation [pitch, yaw, roll] in degrees" },
-                "translation": { "type": "array", "items": { "type": "number" }, "description": "Bone/node translation [x,y,z]" },
+                "node_id": { "type": "integer", "description": "Target scene/mesh node ID (parent switch, visibility, morph)" },
+                "rotation_deg": { "type": "array", "items": { "type": "number" }, "description": "Bone rotation [pitch, yaw, roll] in degrees" },
+                "translation": { "type": "array", "items": { "type": "number" }, "description": "Bone translation [x,y,z]" },
                 "scale": { "type": "array", "items": { "type": "number" }, "description": "Scale [sx,sy,sz]" },
                 "target": { "type": "array", "items": { "type": "number" }, "description": "IK end-effector target [x,y,z]" },
                 "pole_target": { "type": "array", "items": { "type": "number" }, "description": "2-bone IK pole vector target [x,y,z]" },
                 "interpolation": { "type": "string", "description": "Keyframe interpolation (linear, step, cubic_bezier)" },
                 "preset_action": { "type": "string", "enum": ["save", "apply", "mirror", "delete"], "description": "Sub-action when action='pose_preset'" },
                 "clip_action": { "type": "string", "enum": ["jump", "side_hop", "power_slide", "kinetic_strike", "landing_roll", "vault_mantle"], "description": "Dynamic action type when action='generate_action_clip'" },
+                "tracks": { "type": "array", "items": { "type": "object" }, "description": "Mixamo bone tracks [{bone, keyframes}] for retarget_mixamo" },
+                "source_clip_name": { "type": "string", "description": "Source clip name for retarget_mixamo" },
+                "source_clip_index": { "type": "integer", "minimum": 0, "description": "Source clip index for retarget_mixamo" },
+                "filename": { "type": "string", "description": "Relative .glb or .tesselrig.json Mixamo animation file for retarget_mixamo" },
+                "height_scale": { "type": "number", "minimum": 0.01, "maximum": 100.0, "description": "Hip/root translation scale multiplier for retarget_mixamo (alias: hip_scale)" },
                 "fps": { "type": "integer", "description": "Stepped or baked clip FPS" },
                 "weight": { "type": "number", "description": "Morph target or clip layer weight" },
                 "visible": { "type": "boolean", "description": "Visibility keyframe value" },

@@ -1,0 +1,15 @@
+# crates/tessel-app/src/ui/timeline_curve.rs
+
+- imports: 0 exact, 0 lazy (12 specifiers unresolved)
+- `DopeKeyRef` (enum, line 10)
+- `DopeKeyRef.approx_eq` (method, line 34) calls 0 linked, 5 skipped (local-receiver 5)
+- `DopeKeyRef.time_secs` (method, line 85)
+- `DopeClipboard` (struct, line 98)
+- `DopeClipboard.is_empty` (method, line 107) calls 0 linked, 4 skipped (local-receiver 4)
+- `DopeClipboard.total_count` (method, line 114) calls 0 linked, 4 skipped (local-receiver 4)
+- `show_mini_bezier_curve_editor` (function, line 121) calls 0 linked, 89 skipped (local-receiver 63, external-callee 26)
+- `retime_animation_clip_keys` (function, line 265) calls 0 linked, 22 skipped (local-receiver 22)
+- `retime_scene_clip_keys` (function, line 334) calls 0 linked, 22 skipped (local-receiver 22)
+- `copy_animation_clip_keys` (function, line 400) calls 0 linked, 35 skipped (external-callee 1, local-receiver 34)
+- `paste_animation_clip_keys` (function, line 481) calls 0 linked, 12 skipped (local-receiver 11, external-callee 1)
+- `delete_animation_clip_keys` (function, line 511) calls 0 linked, 11 skipped (local-receiver 11)

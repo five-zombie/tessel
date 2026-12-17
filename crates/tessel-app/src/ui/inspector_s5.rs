@@ -1613,6 +1613,13 @@ pub fn show_rigging_and_solvers_section(
         .data(|d| d.get_temp::<RiggingSolversUiState>(state_id))
         .unwrap_or_default();
 
+    // Sync any live viewport IK handle drags back into the Inspector solver fields (`CH-06`).
+    let mut char_prefs = super::character_viewport_gizmo_prefs(ui.ctx(), scene.scene_uid());
+    if char_prefs.ik_handles_enabled && char_prefs.ik_root.is_some() {
+        st.ik2_target = char_prefs.ik_target;
+        st.ik2_pole = char_prefs.ik_pole;
+    }
+
     sanitize_solver_state(&mut st, rig_check, scene.selected_bone);
     let active_bone_id = scene
         .selected_bone
@@ -1636,6 +1643,16 @@ pub fn show_rigging_and_solvers_section(
         show_pose_presets_sub(ui, rig, &mut st, &mut pending_cmds);
         show_foot_roll_sub(ui, rig, &mut st, &mut pending_cmds);
     }
+
+    super::inspector_dp5::show_dp5_character_parity_sections(ui, scene, &mut pending_cmds);
+
+    // Push resolved 2-Bone IK chain + target/pole into shared viewport gizmo prefs (`CH-06`).
+    char_prefs.ik_root = st.ik2_root;
+    char_prefs.ik_mid = st.ik2_mid;
+    char_prefs.ik_end = st.ik2_end;
+    char_prefs.ik_target = st.ik2_target;
+    char_prefs.ik_pole = st.ik2_pole;
+    super::set_character_viewport_gizmo_prefs(ui.ctx(), scene.scene_uid(), char_prefs);
 
     ui.ctx().data_mut(|d| d.insert_temp(state_id, st));
 

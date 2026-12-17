@@ -138,11 +138,7 @@ pub fn node_is_effectively_visible(scene: &SceneState, node_id: NodeId) -> bool 
         }
         visited[visited_len] = id;
         visited_len += 1;
-        let rig_visible = scene
-            .character_rig
-            .as_ref()
-            .and_then(|r| r.node_visibility.get(&id).copied())
-            .unwrap_or(true);
+        let rig_visible = scene.effective_node_visibility_override(id).unwrap_or(true);
         let Some(node) = scene.nodes.get(&id) else {
             return false;
         };

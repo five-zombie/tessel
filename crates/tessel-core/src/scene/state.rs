@@ -1351,6 +1351,13 @@ pub struct SceneState {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub decal_normal_maps: BTreeMap<String, crate::mesh::MeshTexture>,
     pub character_rig: Option<CharacterRig>,
+    /// Standalone scene-level animation clips (node transforms, visibility, morphs, camera, events)
+    /// independent of [`CharacterRig`] (`CH-01`).
+    #[serde(
+        default,
+        skip_serializing_if = "super::animation::SceneAnimationState::is_empty"
+    )]
+    pub scene_animation: super::animation::SceneAnimationState,
     pub selected_node: Option<NodeId>,
     pub selected_face: Option<FaceId>,
     pub selected_bone: Option<BoneId>,
@@ -1543,6 +1550,7 @@ impl SceneState {
             decal_textures: BTreeMap::new(),
             decal_normal_maps: BTreeMap::new(),
             character_rig: None,
+            scene_animation: super::animation::SceneAnimationState::default(),
             selected_node: None,
             selected_face: None,
             selected_bone: None,
@@ -2149,32 +2157,80 @@ impl SceneState {
     }
 
     /// Ephemeral live-playback tick (non-undoable by design): advances `playback_time`
-    /// wrapped within the active clip duration and evaluates the rig pose without
-    /// bumping `revision` or polluting `HistoryStack`. Returns `true` when the viewport
-    /// needs a repaint.
+    /// wrapped within the active clip duration and evaluates both rig and standalone
+    /// [`SceneAnimationState`] clips without bumping `revision` or polluting `HistoryStack`.
+    /// Returns `true` when the viewport needs a repaint.
     pub fn advance_animation_playback(&mut self, dt_secs: f32) -> bool {
-        let Some(rig) = self.character_rig.as_mut() else {
-            return false;
-        };
-        if rig.animations.is_empty() {
-            rig.playing = false;
+        let mut updated = false;
+        if let Some(rig) = self.character_rig.as_mut() {
+            if rig.animations.is_empty() {
+                rig.playing = false;
+            } else if rig.playing && dt_secs.is_finite() && dt_secs >= 0.0 {
+                let dur = rig
+                    .animations
+                    .get(rig.active_animation)
+                    .map_or(1.0, |c| c.duration_secs.max(0.05));
+                rig.playback_time = (rig.playback_time + dt_secs).rem_euclid(dur);
+                rig.apply_active_animation();
+                updated = true;
+            }
+        }
+        if self.scene_animation.advance_playback(dt_secs) {
+            updated = true;
+        }
+        if !updated {
             return false;
         }
-        if !rig.playing || !dt_secs.is_finite() || dt_secs < 0.0 {
-            return false;
-        }
-        let dur = rig
-            .animations
-            .get(rig.active_animation)
-            .map_or(1.0, |c| c.duration_secs.max(0.05));
-        rig.playback_time = (rig.playback_time + dt_secs).rem_euclid(dur);
-        rig.apply_active_animation();
         self.bump_geometry_gen();
         self.bump_transform_gen();
         self.bump_lighting_gen();
         self.bump_render_settings_gen();
         self.dirty_viewport = true;
         true
+    }
+
+    /// Returns the live per-node transform delta override from either the active `CharacterRig`
+    /// or standalone [`SceneAnimationState`] (`CH-01`).
+    pub fn effective_node_transform_override(
+        &self,
+        id: NodeId,
+    ) -> Option<crate::character::Keyframe> {
+        self.character_rig
+            .as_ref()
+            .and_then(|r| r.node_transform_overrides.get(&id).copied())
+            .or_else(|| {
+                self.scene_animation
+                    .node_transform_overrides
+                    .get(&id)
+                    .copied()
+            })
+    }
+
+    /// Returns the live per-node visibility override from either the active `CharacterRig`
+    /// or standalone [`SceneAnimationState`] (`CH-01`).
+    pub fn effective_node_visibility_override(&self, id: NodeId) -> Option<bool> {
+        self.character_rig
+            .as_ref()
+            .and_then(|r| r.node_visibility.get(&id).copied())
+            .or_else(|| self.scene_animation.node_visibility.get(&id).copied())
+    }
+
+    /// Returns the live morph target weight override from either the active `CharacterRig`
+    /// or standalone [`SceneAnimationState`] (`CH-01`).
+    pub fn effective_morph_weight(&self, node_id: NodeId, target: &str) -> Option<f32> {
+        let key = (node_id, target.to_string());
+        self.character_rig
+            .as_ref()
+            .and_then(|r| r.morph_weights.get(&key).copied())
+            .or_else(|| self.scene_animation.morph_weights.get(&key).copied())
+    }
+
+    /// Returns `true` when either the active `CharacterRig` or [`SceneAnimationState`] has live morph weights.
+    pub fn has_live_morph_weights(&self) -> bool {
+        self.character_rig
+            .as_ref()
+            .is_some_and(|r| !r.morph_weights.is_empty())
+            || !self.scene_animation.morph_weights.is_empty()
     }
 
     pub fn active_pixel_node(&self) -> Option<NodeId> {

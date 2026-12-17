@@ -13,6 +13,7 @@ mod mesh_m4;
 mod pixel;
 mod project;
 mod scene;
+mod scene_anim;
 mod spatial;
 mod tessel_change;
 #[cfg(test)]
@@ -278,7 +279,9 @@ pub(crate) fn execute_tool_call_with_runtime(
             active_workspace,
             target_group.as_ref(),
         )
-    } else if name.starts_with("character_") || name == "scene_create_clip" {
+    } else if scene_anim::is_scene_anim_tool(name) {
+        scene_anim::execute(name, args, scene, history)
+    } else if name.starts_with("character_") {
         character::execute(name, args, scene, history, effective_dir, active_workspace)
     } else if name.starts_with("project_") {
         project::execute(

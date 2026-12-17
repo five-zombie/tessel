@@ -39,8 +39,8 @@ pub use image_encode::{
     compose_rgba_grid_2x2, encode_rgba_image, resize_rgba_image, ImageOutputFormat,
 };
 pub use overlay_pass::{
-    gizmo_world_origin_for_node, PlacementGhost, PolyFaceHandleOverlay, WalkthroughCapsuleOverlay,
-    GIZMO_AXIS_LEN,
+    gizmo_world_origin_for_node, CharacterViewportOverlay, PlacementGhost, PolyFaceHandleOverlay,
+    WalkthroughCapsuleOverlay, GIZMO_AXIS_LEN,
 };
 pub use pixel_pass::PixelCamera2D;
 pub use reflection_pass::{

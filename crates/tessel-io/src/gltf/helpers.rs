@@ -193,7 +193,7 @@ pub(super) fn has_group_ancestor(scene: &SceneState, node_id: tessel_core::NodeI
 pub(super) fn collect_node_transform_animated(
     scene: &SceneState,
 ) -> std::collections::BTreeSet<tessel_core::NodeId> {
-    scene
+    let mut set: std::collections::BTreeSet<tessel_core::NodeId> = scene
         .character_rig
         .as_ref()
         .map(|rig| {
@@ -202,7 +202,13 @@ pub(super) fn collect_node_transform_animated(
                 .flat_map(|c| c.node_transform_tracks.iter().map(|t| t.node))
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    for clip in &scene.scene_animation.clips {
+        for tr in &clip.node_transform_tracks {
+            set.insert(tr.node);
+        }
+    }
+    set
 }
 
 /// Single source of truth for "this low-poly node gets a dedicated morphed
@@ -231,7 +237,7 @@ pub(super) fn is_morphed_export_node(
 
 /// Collects all `NodeId`s targeted by visibility or parent-switch animation tracks.
 pub(super) fn collect_visibility_animated_nodes(scene: &SceneState) -> BTreeSet<NodeId> {
-    scene
+    let mut set: BTreeSet<NodeId> = scene
         .character_rig
         .as_ref()
         .map(|rig| {
@@ -245,7 +251,13 @@ pub(super) fn collect_visibility_animated_nodes(scene: &SceneState) -> BTreeSet<
                 })
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    for clip in &scene.scene_animation.clips {
+        for tr in &clip.visibility_tracks {
+            set.insert(tr.node);
+        }
+    }
+    set
 }
 
 /// Returns `true` when a `LowPolyMesh` requires a dedicated glTF primitive/node

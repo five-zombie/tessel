@@ -1023,7 +1023,28 @@ fn export_glb_bytes_inner(
     }
 
     let mut bone_to_node: BTreeMap<tessel_core::BoneId, usize> = BTreeMap::new();
-    if let Some(rig) = &scene.character_rig {
+    let export_rig: Option<tessel_core::CharacterRig> = match (
+        scene.character_rig.as_ref(),
+        scene.scene_animation.clips.is_empty(),
+    ) {
+        (Some(r), true) => Some(r.clone()),
+        (Some(r), false) => {
+            let mut merged = r.clone();
+            for sc in &scene.scene_animation.clips {
+                merged.animations.push(sc.to_animation_clip());
+            }
+            Some(merged)
+        }
+        (None, false) => {
+            let mut synth = tessel_core::CharacterRig::default();
+            for sc in &scene.scene_animation.clips {
+                synth.animations.push(sc.to_animation_clip());
+            }
+            Some(synth)
+        }
+        (None, true) => None,
+    };
+    if let Some(rig) = &export_rig {
         for bone in &rig.bones {
             let node_idx = nodes.len();
             bone_to_node.insert(bone.id, node_idx);

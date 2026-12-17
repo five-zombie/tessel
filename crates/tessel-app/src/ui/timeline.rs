@@ -9,6 +9,11 @@ use tessel_core::{
 use super::icons::{self, ToolIcon};
 use super::inspector_s5::InterpChoice;
 use super::theme::tokens;
+use super::timeline_curve::{
+    copy_animation_clip_keys, delete_animation_clip_keys, paste_animation_clip_keys,
+    retime_animation_clip_keys, retime_scene_clip_keys, show_mini_bezier_curve_editor,
+    DopeClipboard, DopeKeyRef,
+};
 
 #[derive(Debug, Clone, Copy)]
 struct TimelineViewPrefs {
@@ -35,9 +40,31 @@ enum TimelineDrawerTab {
     NodeTransform,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TimelineSourceTab {
+    #[default]
+    CharacterRig,
+    SceneClips,
+}
+
 #[derive(Clone)]
 struct TimelineS5State {
+    source_tab: TimelineSourceTab,
     open_tab: Option<TimelineDrawerTab>,
+    selected_keys: Vec<DopeKeyRef>,
+    drag_key_anchor_time: Option<f32>,
+    drag_key_delta_secs: f32,
+    drag_layer_idx: Option<usize>,
+    drag_layer_orig_offset: f32,
+    drag_layer_start_time: f32,
+    drag_trim_active: bool,
+    clipboard: DopeClipboard,
+    scene_ev_name: String,
+    scene_ev_payload: String,
+    scene_cam_target: [f32; 3],
+    scene_cam_yaw_deg: f32,
+    scene_cam_pitch_deg: f32,
+    scene_cam_distance: f32,
     // Row 1 bone keyframe interpolation & inline clip rename
     bone_interp: InterpChoice,
     bone_bezier: [f32; 4],
@@ -93,7 +120,22 @@ struct TimelineS5State {
 impl Default for TimelineS5State {
     fn default() -> Self {
         Self {
+            source_tab: TimelineSourceTab::CharacterRig,
             open_tab: None,
+            selected_keys: Vec::new(),
+            drag_key_anchor_time: None,
+            drag_key_delta_secs: 0.0,
+            drag_layer_idx: None,
+            drag_layer_orig_offset: 0.0,
+            drag_layer_start_time: 0.0,
+            drag_trim_active: false,
+            clipboard: DopeClipboard::default(),
+            scene_ev_name: "Cue".into(),
+            scene_ev_payload: String::new(),
+            scene_cam_target: [0.0, 0.5, 0.0],
+            scene_cam_yaw_deg: 25.0,
+            scene_cam_pitch_deg: 18.0,
+            scene_cam_distance: 4.5,
             bone_interp: InterpChoice::Linear,
             bone_bezier: [0.25, 0.1, 0.25, 1.0],
             rename_clip_synced: None,
@@ -215,12 +257,17 @@ pub fn show_timeline(ctx: &egui::Context, scene: &mut SceneState, history: &mut 
     match scene.active_mode {
         AppMode::Pixel => show_pixel_timeline(ctx, scene, history),
         AppMode::Character => show_character_timeline(ctx, scene, history),
-        AppMode::Voxel => {}
+        AppMode::Voxel => {
+            if scene.scene_animation.has_clips() {
+                show_character_timeline(ctx, scene, history);
+            }
+        }
         AppMode::LowPoly => {
-            if scene
-                .character_rig
-                .as_ref()
-                .is_some_and(|r| r.bones.is_empty() && !r.animations.is_empty())
+            if scene.scene_animation.has_clips()
+                || scene
+                    .character_rig
+                    .as_ref()
+                    .is_some_and(|r| r.bones.is_empty() && !r.animations.is_empty())
             {
                 show_character_timeline(ctx, scene, history);
             }
@@ -691,6 +738,14 @@ fn show_timeline_row1b(
         .unwrap_or(0);
 
     ui.horizontal(|ui| {
+        if ui
+            .selectable_label(false, RichText::new("Scene").size(10.0))
+            .on_hover_text("Switch to standalone SceneClip timeline (independent of CharacterRig)")
+            .clicked()
+        {
+            s5.source_tab = TimelineSourceTab::SceneClips;
+        }
+        ui.separator();
         ui.label(
             RichText::new("Tracks:")
                 .size(10.0)
@@ -1584,6 +1639,8 @@ fn show_timeline_drawer(
                                 .range(-1.0..=2.0)
                                 .prefix("y2 "),
                         );
+                        ui.separator();
+                        show_mini_bezier_curve_editor(ui, "nt_mini_bezier", &mut s5.nt_bezier);
                     });
                 }
                 if let Some(clip) = rig.animations.get(active_idx) {
@@ -1623,11 +1680,14 @@ fn show_timeline_drawer(
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_timeline_canvas(
     ui: &mut egui::Ui,
+    scene: &SceneState,
     rig: &CharacterRig,
     selected_bone: Option<BoneId>,
     prefs: TimelineViewPrefs,
+    s5: &mut TimelineS5State,
     actions: &mut TimelineFrameActions,
 ) {
     let duration = rig
@@ -1635,36 +1695,409 @@ fn show_timeline_canvas(
         .get(rig.active_animation)
         .map(|c| c.duration_secs.max(0.05))
         .unwrap_or(1.0);
+    let cur_time = rig.active_clip_time();
+    let active_clip = rig.animations.get(rig.active_animation);
 
-    let desired = egui::vec2(ui.available_width().max(120.0), 54.0);
-    let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click_and_drag());
-    let pad_x = 10.0;
-    let track_left = rect.left() + pad_x;
-    let track_right = (rect.right() - pad_x).max(track_left + 1.0);
-    let track_w = track_right - track_left;
-
-    let interacted = response.clicked() || response.dragged();
-    let scrubbed_time = if interacted {
-        response
-            .interact_pointer_pos()
-            .map(|pos| scrub_x_to_time(pos.x, track_left, track_w, duration))
-    } else if response.drag_stopped() {
-        response
-            .interact_pointer_pos()
-            .map(|pos| scrub_x_to_time(pos.x, track_left, track_w, duration))
-            .or(Some(rig.playback_time))
-    } else {
-        None
-    };
-    if let Some(target_time) = scrubbed_time {
-        actions.pending_scrub = Some((
-            target_time,
-            interacted,
-            response.dragged(),
-            response.drag_stopped(),
-        ));
+    // Build ordered multi-track rows (Bones, NodeTransform, Visibility, ParentSwitch, Morph, Events).
+    #[derive(Clone)]
+    struct TrackRow {
+        label: String,
+        color: Color32,
+        keys: Vec<(f32, DopeKeyRef)>,
+        is_event: bool,
+        event_labels: Vec<(f32, String)>,
+        is_parent_switch: bool,
+        ps_times: Vec<f32>,
     }
 
+    let mut rows: Vec<TrackRow> = Vec::new();
+    if let Some(clip) = active_clip {
+        let mut bone_ids: Vec<BoneId> = clip.channels.iter().map(|c| c.bone_id).collect();
+        if let Some(sb) = selected_bone {
+            if !bone_ids.contains(&sb) && rig.bone(sb).is_some() {
+                bone_ids.insert(0, sb);
+            }
+        }
+        for bid in bone_ids {
+            let bname = bone_name_or(rig, Some(bid), "Bone");
+            let keys = clip
+                .channels
+                .iter()
+                .find(|c| c.bone_id == bid)
+                .map(|ch| {
+                    ch.keyframes
+                        .iter()
+                        .map(|k| {
+                            (
+                                k.time_secs,
+                                DopeKeyRef::Bone {
+                                    bone_id: bid,
+                                    time_secs: k.time_secs,
+                                },
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let is_sel_bone = selected_bone == Some(bid);
+            rows.push(TrackRow {
+                label: format!("Bone: {bname}"),
+                color: if is_sel_bone {
+                    tokens::PRIMARY
+                } else {
+                    Color32::from_rgb(220, 178, 128)
+                },
+                keys,
+                is_event: false,
+                event_labels: Vec::new(),
+                is_parent_switch: false,
+                ps_times: Vec::new(),
+            });
+        }
+        for tr in &clip.node_transform_tracks {
+            let nname = node_name_or(scene, Some(tr.node), "Node");
+            rows.push(TrackRow {
+                label: format!("Node: {nname}"),
+                color: Color32::from_rgb(76, 201, 240),
+                keys: tr
+                    .keyframes
+                    .iter()
+                    .map(|k| {
+                        (
+                            k.time_secs,
+                            DopeKeyRef::NodeTransform {
+                                node_id: tr.node,
+                                time_secs: k.time_secs,
+                            },
+                        )
+                    })
+                    .collect(),
+                is_event: false,
+                event_labels: Vec::new(),
+                is_parent_switch: false,
+                ps_times: Vec::new(),
+            });
+        }
+        for tr in &clip.visibility_tracks {
+            let nname = node_name_or(scene, Some(tr.node), "Node");
+            rows.push(TrackRow {
+                label: format!("Vis: {nname}"),
+                color: Color32::from_rgb(245, 183, 59),
+                keys: tr
+                    .keys
+                    .iter()
+                    .map(|k| {
+                        (
+                            k.time_secs,
+                            DopeKeyRef::Visibility {
+                                node_id: tr.node,
+                                time_secs: k.time_secs,
+                            },
+                        )
+                    })
+                    .collect(),
+                is_event: false,
+                event_labels: Vec::new(),
+                is_parent_switch: false,
+                ps_times: Vec::new(),
+            });
+        }
+        for tr in &clip.parent_switch_tracks {
+            let nname = node_name_or(scene, Some(tr.node), "Node");
+            rows.push(TrackRow {
+                label: format!("Parent: {nname}"),
+                color: Color32::from_rgb(186, 128, 255),
+                keys: Vec::new(),
+                is_event: false,
+                event_labels: Vec::new(),
+                is_parent_switch: true,
+                ps_times: tr.keys.iter().map(|k| k.time_secs).collect(),
+            });
+        }
+        for tr in &clip.morph_tracks {
+            let nname = node_name_or(scene, Some(tr.node), "Node");
+            rows.push(TrackRow {
+                label: format!("Morph: {nname}.{}", tr.target),
+                color: Color32::from_rgb(82, 232, 168),
+                keys: tr
+                    .keys
+                    .iter()
+                    .map(|k| {
+                        (
+                            k.time_secs,
+                            DopeKeyRef::Morph {
+                                node_id: tr.node,
+                                target: tr.target.clone(),
+                                time_secs: k.time_secs,
+                            },
+                        )
+                    })
+                    .collect(),
+                is_event: false,
+                event_labels: Vec::new(),
+                is_parent_switch: false,
+                ps_times: Vec::new(),
+            });
+        }
+        if !clip.events.is_empty() {
+            rows.push(TrackRow {
+                label: format!("Events ({})", clip.events.len()),
+                color: Color32::from_rgb(255, 209, 102),
+                keys: Vec::new(),
+                is_event: true,
+                event_labels: clip
+                    .events
+                    .iter()
+                    .map(|e| (e.time_secs, e.name.clone()))
+                    .collect(),
+                is_parent_switch: false,
+                ps_times: Vec::new(),
+            });
+        }
+    }
+    if rows.is_empty() {
+        rows.push(TrackRow {
+            label: "Active Track".into(),
+            color: tokens::ON_SURFACE_VARIANT,
+            keys: Vec::new(),
+            is_event: false,
+            event_labels: Vec::new(),
+            is_parent_switch: false,
+            ps_times: Vec::new(),
+        });
+    }
+
+    // Compact Dope Sheet selection action bar when keys are selected or copied
+    if !s5.selected_keys.is_empty() || !s5.clipboard.is_empty() {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Dope Sheet: {} key(s) selected",
+                    s5.selected_keys.len()
+                ))
+                .size(10.0)
+                .color(tokens::PRIMARY),
+            );
+            if !s5.selected_keys.is_empty() {
+                if ui.small_button("Copy").clicked() {
+                    if let Some(clip) = active_clip {
+                        s5.clipboard = copy_animation_clip_keys(clip, &s5.selected_keys);
+                    }
+                }
+                if ui.small_button("Del Sel").clicked() {
+                    if let Some(clip) = active_clip {
+                        if let Some(updated) = delete_animation_clip_keys(clip, &s5.selected_keys) {
+                            actions.pending_cmds.push(Command::ReplaceAnimationClip {
+                                clip_index: rig.active_animation,
+                                clip: updated,
+                                activate: true,
+                            });
+                            s5.selected_keys.clear();
+                        }
+                    }
+                }
+                if ui.small_button("Clear Sel").clicked() {
+                    s5.selected_keys.clear();
+                }
+            }
+            if !s5.clipboard.is_empty()
+                && ui
+                    .small_button(format!(
+                        "Paste {} @ {cur_time:.2}s",
+                        s5.clipboard.total_count()
+                    ))
+                    .clicked()
+            {
+                if let Some(clip) = active_clip {
+                    if let Some(updated) = paste_animation_clip_keys(clip, &s5.clipboard, cur_time)
+                    {
+                        actions.pending_cmds.push(Command::ReplaceAnimationClip {
+                            clip_index: rig.active_animation,
+                            clip: updated,
+                            activate: true,
+                        });
+                    }
+                }
+            }
+        });
+    }
+
+    let gutter_w = 132.0;
+    let ruler_h = 20.0;
+    let nle_h = 22.0;
+    let row_h = 18.0;
+    let visible_rows = rows.len().clamp(2, 5);
+    let total_h = ruler_h + nle_h + visible_rows as f32 * row_h + 6.0;
+
+    let desired = egui::vec2(ui.available_width().max(260.0), total_h);
+    let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click_and_drag());
+    let track_left = rect.left() + gutter_w + 8.0;
+    let track_right = (rect.right() - 10.0).max(track_left + 1.0);
+    let track_w = track_right - track_left;
+
+    let ruler_y = rect.top() + ruler_h;
+    let nle_bottom = ruler_y + nle_h;
+
+    let pointer_pos = response.interact_pointer_pos();
+    let shift_held = ui.input(|i| i.modifiers.shift);
+
+    // Hit-test NLE clip blocks, right trim handle, and multi-track keyframe markers.
+    let mut hit_key: Option<DopeKeyRef> = None;
+    let mut hit_nle_layer: Option<(usize, bool)> = None; // (layer_idx, clicked_badge)
+    let mut hit_trim_edge = false;
+
+    if let Some(pos) = pointer_pos {
+        if pos.x >= track_left - 6.0 && pos.y >= ruler_y && pos.y <= nle_bottom {
+            // Check right trim handle of base clip
+            if (pos.x - track_right).abs() <= 7.0 {
+                hit_trim_edge = true;
+            } else {
+                // Check NLE ClipLayer blocks
+                for (li, layer) in rig.clip_layers.iter().enumerate().rev() {
+                    let layer_dur = rig
+                        .animations
+                        .get(layer.clip_index)
+                        .map(|c| c.duration_secs.max(0.05))
+                        .unwrap_or(duration);
+                    let x0 = track_left + (layer.time_offset / duration).clamp(0.0, 0.95) * track_w;
+                    let x1 = track_left
+                        + ((layer.time_offset + layer_dur) / duration).clamp(0.05, 1.0) * track_w;
+                    if pos.x >= x0 && pos.x <= x1.max(x0 + 28.0) {
+                        let on_badge = pos.x <= x0 + 28.0;
+                        hit_nle_layer = Some((li, on_badge));
+                        break;
+                    }
+                }
+            }
+        } else if pos.x >= track_left - 6.0 && pos.y > nle_bottom {
+            let row_idx = ((pos.y - nle_bottom) / row_h).floor() as usize;
+            if let Some(row) = rows.get(row_idx) {
+                for (kt, kref) in &row.keys {
+                    let kx = track_left + (*kt / duration).clamp(0.0, 1.0) * track_w;
+                    if (pos.x - kx).abs() <= 7.0 {
+                        hit_key = Some(kref.clone());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Handle click / drag interactions across Ruler, NLE blocks, and Dope Sheet keys.
+    if response.clicked() {
+        if let Some((li, on_badge)) = hit_nle_layer {
+            if on_badge {
+                let mut next_layers = rig.clip_layers.clone();
+                if let Some(l) = next_layers.get_mut(li) {
+                    l.blend_mode = match l.blend_mode {
+                        ClipLayerBlendMode::Override => ClipLayerBlendMode::Additive,
+                        ClipLayerBlendMode::Additive => ClipLayerBlendMode::Override,
+                    };
+                    actions.pending_cmds.push(Command::SetClipLayers {
+                        layers: next_layers,
+                    });
+                }
+            }
+        } else if let Some(kref) = hit_key.clone() {
+            if shift_held {
+                if let Some(pos) = s5.selected_keys.iter().position(|k| k.approx_eq(&kref)) {
+                    s5.selected_keys.remove(pos);
+                } else {
+                    s5.selected_keys.push(kref);
+                }
+            } else {
+                s5.selected_keys = vec![kref];
+            }
+        } else if let Some(pos) = pointer_pos {
+            if pos.x >= track_left - 4.0 {
+                let t = scrub_x_to_time(pos.x, track_left, track_w, duration);
+                actions.pending_scrub = Some((t, true, false, false));
+            }
+        }
+    }
+
+    if response.drag_started() {
+        if hit_trim_edge {
+            s5.drag_trim_active = true;
+        } else if let Some((li, _)) = hit_nle_layer {
+            if let (Some(layer), Some(pos)) = (rig.clip_layers.get(li), pointer_pos) {
+                s5.drag_layer_idx = Some(li);
+                s5.drag_layer_orig_offset = layer.time_offset;
+                s5.drag_layer_start_time = scrub_x_to_time(pos.x, track_left, track_w, duration);
+            }
+        } else if let Some(kref) = hit_key {
+            if !s5.selected_keys.iter().any(|k| k.approx_eq(&kref)) {
+                if shift_held {
+                    s5.selected_keys.push(kref.clone());
+                } else {
+                    s5.selected_keys = vec![kref.clone()];
+                }
+            }
+            if let Some(pos) = pointer_pos {
+                s5.drag_key_anchor_time =
+                    Some(scrub_x_to_time(pos.x, track_left, track_w, duration));
+                s5.drag_key_delta_secs = 0.0;
+            }
+        }
+    }
+
+    if response.dragged() {
+        if s5.drag_trim_active {
+            if let Some(pos) = pointer_pos {
+                let next_dur =
+                    (((pos.x - track_left) / track_w.max(1.0)) * duration).clamp(0.1, 600.0);
+                actions.pending_dur_edit =
+                    Some((rig.active_animation, next_dur, true, true, false));
+            }
+        } else if let (Some(li), Some(pos)) = (s5.drag_layer_idx, pointer_pos) {
+            if let Some(layer) = rig.clip_layers.get(li) {
+                let now_t = scrub_x_to_time(pos.x, track_left, track_w, duration);
+                let next_off = (s5.drag_layer_orig_offset + (now_t - s5.drag_layer_start_time))
+                    .clamp(-60.0, 60.0);
+                actions.pending_layer_edit = Some((li, layer.weight, next_off, true, true, false));
+            }
+        } else if let (Some(anchor_t), Some(pos)) = (s5.drag_key_anchor_time, pointer_pos) {
+            let now_t = scrub_x_to_time(pos.x, track_left, track_w, duration);
+            s5.drag_key_delta_secs = now_t - anchor_t;
+        } else if let Some(pos) = pointer_pos {
+            let t = scrub_x_to_time(pos.x, track_left, track_w, duration);
+            actions.pending_scrub = Some((t, true, true, false));
+        }
+    }
+
+    if response.drag_stopped() {
+        if s5.drag_trim_active {
+            s5.drag_trim_active = false;
+            actions.pending_dur_edit = Some((rig.active_animation, duration, false, false, true));
+        } else if let Some(li) = s5.drag_layer_idx.take() {
+            if let Some(layer) = rig.clip_layers.get(li) {
+                actions.pending_layer_edit =
+                    Some((li, layer.weight, layer.time_offset, false, false, true));
+            }
+        } else if s5.drag_key_anchor_time.take().is_some() {
+            let dt = s5.drag_key_delta_secs;
+            s5.drag_key_delta_secs = 0.0;
+            if let Some(clip) = active_clip {
+                if let Some((updated, next_sel)) =
+                    retime_animation_clip_keys(clip, &s5.selected_keys, dt)
+                {
+                    s5.selected_keys = next_sel;
+                    actions.pending_cmds.push(Command::ReplaceAnimationClip {
+                        clip_index: rig.active_animation,
+                        clip: updated,
+                        activate: true,
+                    });
+                }
+            }
+        } else {
+            let target_time = pointer_pos
+                .map(|pos| scrub_x_to_time(pos.x, track_left, track_w, duration))
+                .unwrap_or(rig.playback_time);
+            actions.pending_scrub = Some((target_time, false, false, true));
+        }
+    }
+
+    // Paint Multi-Track Dope Sheet & NLE Clip Blocks
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::same(4), tokens::SURFACE_LOW);
     painter.rect_stroke(
@@ -1674,11 +2107,37 @@ fn show_timeline_canvas(
         egui::StrokeKind::Inside,
     );
 
-    let ruler_y = rect.top() + 20.0;
+    // Left track gutter background + separator
+    let gutter_rect =
+        egui::Rect::from_min_max(rect.min, egui::pos2(rect.left() + gutter_w, rect.bottom()));
+    painter.rect_filled(gutter_rect, CornerRadius::ZERO, tokens::SURFACE_CONTAINER);
+    painter.line_segment(
+        [
+            egui::pos2(rect.left() + gutter_w, rect.top()),
+            egui::pos2(rect.left() + gutter_w, rect.bottom()),
+        ],
+        Stroke::new(1.0_f32, tokens::OUTLINE_VARIANT),
+    );
+    painter.text(
+        egui::pos2(rect.left() + 6.0, rect.top() + 4.0),
+        egui::Align2::LEFT_TOP,
+        "TRACKS (NLE)",
+        egui::FontId::monospace(9.0),
+        tokens::ON_SURFACE_VARIANT,
+    );
+
+    // Ruler & NLE horizontal dividers
     painter.line_segment(
         [
             egui::pos2(rect.left(), ruler_y),
             egui::pos2(rect.right(), ruler_y),
+        ],
+        Stroke::new(1.0_f32, tokens::OUTLINE_VARIANT),
+    );
+    painter.line_segment(
+        [
+            egui::pos2(rect.left(), nle_bottom),
+            egui::pos2(rect.right(), nle_bottom),
         ],
         Stroke::new(1.0_f32, tokens::OUTLINE_VARIANT),
     );
@@ -1718,114 +2177,198 @@ fn show_timeline_canvas(
         t += step;
     }
 
-    let track_mid_y = (ruler_y + rect.bottom()) * 0.5;
-    let cur_time = rig.active_clip_time();
+    // NLE Clip Blocks lane: Base clip block + ClipLayer blocks
+    painter.text(
+        egui::pos2(rect.left() + 6.0, ruler_y + 5.0),
+        egui::Align2::LEFT_TOP,
+        "NLE Clips",
+        egui::FontId::proportional(10.0),
+        tokens::PRIMARY,
+    );
+    if let Some(clip) = active_clip {
+        let base_rect = egui::Rect::from_min_max(
+            egui::pos2(track_left, ruler_y + 2.0),
+            egui::pos2(track_right, nle_bottom - 2.0),
+        );
+        painter.rect_filled(
+            base_rect,
+            CornerRadius::same(3),
+            Color32::from_rgba_unmultiplied(46, 118, 152, 130),
+        );
+        painter.rect_stroke(
+            base_rect,
+            CornerRadius::same(3),
+            Stroke::new(1.0_f32, Color32::from_rgb(76, 178, 218)),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            egui::pos2(base_rect.left() + 5.0, base_rect.top() + 3.0),
+            egui::Align2::LEFT_TOP,
+            format!("{} ({:.2}s)", clip.name, clip.duration_secs),
+            egui::FontId::proportional(9.5),
+            Color32::WHITE,
+        );
+        // Trim right handle bar
+        let trim_rect = egui::Rect::from_min_max(
+            egui::pos2(track_right - 4.0, ruler_y + 3.0),
+            egui::pos2(track_right, nle_bottom - 3.0),
+        );
+        painter.rect_filled(trim_rect, CornerRadius::same(1), tokens::PRIMARY);
+    }
+    for (li, layer) in rig.clip_layers.iter().enumerate() {
+        let lname = rig
+            .animations
+            .get(layer.clip_index)
+            .map(|c| c.name.as_str())
+            .unwrap_or("Layer");
+        let layer_dur = rig
+            .animations
+            .get(layer.clip_index)
+            .map(|c| c.duration_secs.max(0.05))
+            .unwrap_or(duration);
+        let x0 = track_left + (layer.time_offset / duration).clamp(0.0, 0.92) * track_w;
+        let x1 = (track_left
+            + ((layer.time_offset + layer_dur) / duration).clamp(0.08, 1.0) * track_w)
+            .max(x0 + 44.0)
+            .min(track_right);
+        let block_rect = egui::Rect::from_min_max(
+            egui::pos2(x0, ruler_y + 3.0 + (li % 2) as f32 * 2.0),
+            egui::pos2(x1, nle_bottom - 2.0),
+        );
+        let (fill, stroke, badge) = match layer.blend_mode {
+            ClipLayerBlendMode::Override => (
+                Color32::from_rgba_unmultiplied(44, 152, 168, 195),
+                Color32::from_rgb(90, 220, 235),
+                "OVR",
+            ),
+            ClipLayerBlendMode::Additive => (
+                Color32::from_rgba_unmultiplied(166, 102, 206, 195),
+                Color32::from_rgb(225, 168, 255),
+                "ADD",
+            ),
+        };
+        painter.rect_filled(block_rect, CornerRadius::same(3), fill);
+        painter.rect_stroke(
+            block_rect,
+            CornerRadius::same(3),
+            Stroke::new(1.0_f32, stroke),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            egui::pos2(block_rect.left() + 4.0, block_rect.top() + 2.0),
+            egui::Align2::LEFT_TOP,
+            format!("[{badge}] {lname} {:.0}%", layer.weight * 100.0),
+            egui::FontId::monospace(8.5),
+            Color32::WHITE,
+        );
+    }
 
-    if let Some(clip) = rig.animations.get(rig.active_animation) {
-        // Bone keyframe diamonds
-        for kt in clip.keyframe_times(selected_bone) {
-            let frac = (kt / duration).clamp(0.0, 1.0);
-            let x = track_left + frac * track_w;
-            let active = (cur_time - kt).abs() <= 0.025;
-            let r = if active { 6.0 } else { 4.5 };
-            let diamond = vec![
-                egui::pos2(x, track_mid_y - r),
-                egui::pos2(x + r, track_mid_y),
-                egui::pos2(x, track_mid_y + r),
-                egui::pos2(x - r, track_mid_y),
-            ];
-            let fill = if active {
+    // Paint multi-track Dope Sheet rows
+    for (idx, row) in rows.iter().take(visible_rows).enumerate() {
+        let y0 = nle_bottom + idx as f32 * row_h;
+        let y_mid = y0 + row_h * 0.5;
+        if idx % 2 == 1 {
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + gutter_w + 1.0, y0),
+                    egui::pos2(rect.right(), y0 + row_h),
+                ),
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 7),
+            );
+        }
+        painter.line_segment(
+            [
+                egui::pos2(rect.left(), y0 + row_h),
+                egui::pos2(rect.right(), y0 + row_h),
+            ],
+            Stroke::new(0.5_f32, tokens::SURFACE_HIGH),
+        );
+        let short_lbl: String = row.label.chars().take(18).collect();
+        painter.text(
+            egui::pos2(rect.left() + 6.0, y_mid),
+            egui::Align2::LEFT_CENTER,
+            short_lbl,
+            egui::FontId::proportional(9.5),
+            row.color,
+        );
+
+        for (kt, kref) in &row.keys {
+            let is_sel = s5.selected_keys.iter().any(|k| k.approx_eq(kref));
+            let display_t = if is_sel && s5.drag_key_anchor_time.is_some() {
+                (*kt + s5.drag_key_delta_secs).clamp(0.0, duration)
+            } else {
+                *kt
+            };
+            let x = track_left + (display_t / duration).clamp(0.0, 1.0) * track_w;
+            let active = is_sel || (cur_time - display_t).abs() <= 0.025;
+            let fill = if is_sel {
+                Color32::from_rgb(255, 232, 92)
+            } else if active {
                 tokens::PRIMARY
             } else {
-                tokens::ON_SURFACE_VARIANT
+                row.color
             };
-            painter.add(egui::Shape::convex_polygon(
-                diamond,
-                fill,
-                Stroke::new(1.0_f32, tokens::SURFACE_LOW),
-            ));
-        }
-
-        // Node transform keyframe markers (teal squares)
-        for tr in &clip.node_transform_tracks {
-            for k in &tr.keyframes {
-                let x = track_left + (k.time_secs / duration).clamp(0.0, 1.0) * track_w;
-                let marker = egui::Rect::from_center_size(
-                    egui::pos2(x, track_mid_y + 9.0),
-                    egui::vec2(6.0, 6.0),
-                );
-                painter.rect_filled(
-                    marker,
-                    CornerRadius::same(1),
-                    Color32::from_rgb(76, 201, 240),
-                );
+            match kref {
+                DopeKeyRef::NodeTransform { .. } => {
+                    let s = if active { 6.5 } else { 5.2 };
+                    painter.rect_filled(
+                        egui::Rect::from_center_size(egui::pos2(x, y_mid), egui::vec2(s, s)),
+                        CornerRadius::same(1),
+                        fill,
+                    );
+                }
+                DopeKeyRef::Visibility { .. } => {
+                    painter.circle_filled(
+                        egui::pos2(x, y_mid),
+                        if active { 4.2 } else { 3.3 },
+                        fill,
+                    );
+                }
+                _ => {
+                    let r = if active { 5.2 } else { 4.0 };
+                    let diamond = vec![
+                        egui::pos2(x, y_mid - r),
+                        egui::pos2(x + r, y_mid),
+                        egui::pos2(x, y_mid + r),
+                        egui::pos2(x - r, y_mid),
+                    ];
+                    painter.add(egui::Shape::convex_polygon(
+                        diamond,
+                        fill,
+                        Stroke::new(0.8_f32, tokens::SURFACE_LOW),
+                    ));
+                }
             }
         }
 
-        // Visibility keyframe markers (amber dots)
-        for tr in &clip.visibility_tracks {
-            for k in &tr.keys {
-                let x = track_left + (k.time_secs / duration).clamp(0.0, 1.0) * track_w;
-                painter.circle_filled(
-                    egui::pos2(x, track_mid_y - 9.0),
-                    3.2,
-                    Color32::from_rgb(245, 183, 59),
-                );
-            }
-        }
-
-        // Morph weight keyframe markers (mint diamonds)
-        for tr in &clip.morph_tracks {
-            for k in &tr.keys {
-                let x = track_left + (k.time_secs / duration).clamp(0.0, 1.0) * track_w;
-                let y = track_mid_y + 15.0;
-                let r = 3.5;
-                let diamond = vec![
-                    egui::pos2(x, y - r),
-                    egui::pos2(x + r, y),
-                    egui::pos2(x, y + r),
-                    egui::pos2(x - r, y),
-                ];
-                painter.add(egui::Shape::convex_polygon(
-                    diamond,
-                    Color32::from_rgb(82, 232, 168),
-                    Stroke::NONE,
-                ));
-            }
-        }
-
-        // Parent-switch keyframe markers (violet triangles)
-        for tr in &clip.parent_switch_tracks {
-            for k in &tr.keys {
-                let x = track_left + (k.time_secs / duration).clamp(0.0, 1.0) * track_w;
+        if row.is_parent_switch {
+            for pt in &row.ps_times {
+                let x = track_left + (*pt / duration).clamp(0.0, 1.0) * track_w;
                 let tri = vec![
-                    egui::pos2(x, track_mid_y - 12.0),
-                    egui::pos2(x + 4.0, track_mid_y - 5.0),
-                    egui::pos2(x - 4.0, track_mid_y - 5.0),
+                    egui::pos2(x, y_mid - 4.5),
+                    egui::pos2(x + 4.0, y_mid + 3.5),
+                    egui::pos2(x - 4.0, y_mid + 3.5),
                 ];
-                painter.add(egui::Shape::convex_polygon(
-                    tri,
-                    Color32::from_rgb(186, 128, 255),
-                    Stroke::NONE,
-                ));
+                painter.add(egui::Shape::convex_polygon(tri, row.color, Stroke::NONE));
             }
         }
 
-        // Animation event flags (gold vertical tick + label)
-        for ev in &clip.events {
-            let x = track_left + (ev.time_secs / duration).clamp(0.0, 1.0) * track_w;
-            let gold = Color32::from_rgb(255, 209, 102);
-            painter.line_segment(
-                [egui::pos2(x, ruler_y), egui::pos2(x, rect.bottom() - 2.0)],
-                Stroke::new(1.5_f32, gold),
-            );
-            painter.text(
-                egui::pos2(x + 2.0, ruler_y + 1.0),
-                egui::Align2::LEFT_TOP,
-                &ev.name,
-                egui::FontId::proportional(9.0),
-                gold,
-            );
+        if row.is_event {
+            for (et, ename) in &row.event_labels {
+                let x = track_left + (*et / duration).clamp(0.0, 1.0) * track_w;
+                painter.line_segment(
+                    [egui::pos2(x, y0 + 2.0), egui::pos2(x, y0 + row_h - 2.0)],
+                    Stroke::new(1.5_f32, row.color),
+                );
+                painter.text(
+                    egui::pos2(x + 3.0, y_mid),
+                    egui::Align2::LEFT_CENTER,
+                    ename,
+                    egui::FontId::proportional(9.0),
+                    row.color,
+                );
+            }
         }
     }
 
@@ -2058,7 +2601,7 @@ fn show_character_timeline(
         .inner_margin(Margin::symmetric(12, 6))
         .stroke(Stroke::new(1.0_f32, tokens::OUTLINE_VARIANT));
 
-    if scene.character_rig.is_none() {
+    if scene.character_rig.is_none() && !scene.scene_animation.has_clips() {
         let mut pending_cmds: Vec<Command> = Vec::new();
         egui::TopBottomPanel::bottom("tessel_character_timeline")
             .exact_height(44.0)
@@ -2066,7 +2609,7 @@ fn show_character_timeline(
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.label(
-                        RichText::new("Animation Timeline")
+                        RichText::new("Scene & Character Timeline")
                             .strong()
                             .size(11.5)
                             .color(tokens::ON_SURFACE),
@@ -2074,7 +2617,7 @@ fn show_character_timeline(
                     ui.separator();
                     ui.label(
                         RichText::new(
-                            "No rig applied yet — apply a skeleton or create a non-rig scene clip:",
+                            "Apply a character skeleton or create a standalone Scene Clip (no rig required):",
                         )
                         .size(11.0)
                         .color(tokens::ON_SURFACE_VARIANT),
@@ -2088,13 +2631,14 @@ fn show_character_timeline(
                     if ui
                         .button("+ Scene Clip (No Rig)")
                         .on_hover_text(
-                            "Initialize an empty animation clip for non-rig node transform & visibility keyframes",
+                            "Create a standalone SceneClip on SceneState (node transform, visibility, morph, camera, events — zero bones)",
                         )
                         .clicked()
                     {
-                        pending_cmds.push(Command::AddAnimationClip {
+                        pending_cmds.push(Command::AddSceneClip {
                             name: "SceneAnim".into(),
                             duration_secs: 2.0,
+                            activate: true,
                         });
                     }
                 });
@@ -2116,13 +2660,35 @@ fn show_character_timeline(
         .data(|d| d.get_temp::<TimelineS5State>(s5_id))
         .unwrap_or_default();
 
+    // Auto-select SceneClips tab when there is no CharacterRig or user explicitly selected it
+    if scene.character_rig.is_none() {
+        s5.source_tab = TimelineSourceTab::SceneClips;
+    } else if !scene.scene_animation.has_clips() && s5.source_tab == TimelineSourceTab::SceneClips {
+        // Allow staying on SceneClips if user just switched, or default to CharacterRig if empty & mode is Character
+    }
+
+    if s5.source_tab == TimelineSourceTab::SceneClips {
+        show_standalone_scene_timeline(ctx, scene, history, frame, &mut prefs, &mut s5);
+        ctx.data_mut(|d| {
+            d.insert_temp(prefs_id, prefs);
+            d.insert_temp(s5_id, s5);
+        });
+        return;
+    }
+
     let mut actions = TimelineFrameActions::default();
     let bezier_extra = if s5.bone_interp == InterpChoice::CubicBezier {
+        64.0
+    } else {
+        0.0
+    };
+    let sel_bar_extra = if !s5.selected_keys.is_empty() || !s5.clipboard.is_empty() {
         22.0
     } else {
         0.0
     };
-    let panel_height = if s5.open_tab.is_some() { 264.0 } else { 126.0 } + bezier_extra;
+    let panel_height =
+        if s5.open_tab.is_some() { 324.0 } else { 196.0 } + bezier_extra + sel_bar_extra;
 
     egui::TopBottomPanel::bottom("tessel_character_timeline")
         .exact_height(panel_height)
@@ -2172,12 +2738,14 @@ fn show_character_timeline(
                                 .range(-1.0..=2.0)
                                 .prefix("y2 "),
                         );
+                        ui.separator();
+                        show_mini_bezier_curve_editor(ui, "bone_mini_bezier", &mut s5.bone_bezier);
                     });
                 }
                 show_timeline_row1b(ui, rig, &mut prefs, &mut s5, &mut actions);
                 show_timeline_drawer(ui, scene, rig, &mut s5, &mut actions);
                 ui.add_space(4.0);
-                show_timeline_canvas(ui, rig, selected_bone, prefs, &mut actions);
+                show_timeline_canvas(ui, scene, rig, selected_bone, prefs, &mut s5, &mut actions);
             }
         });
 
@@ -2187,6 +2755,510 @@ fn show_character_timeline(
         d.insert_temp(prefs_id, prefs);
         d.insert_temp(s5_id, s5);
     });
+}
+
+fn show_standalone_scene_timeline(
+    ctx: &egui::Context,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+    frame: Frame,
+    prefs: &mut TimelineViewPrefs,
+    s5: &mut TimelineS5State,
+) {
+    let mut pending_cmds: Vec<Command> = Vec::new();
+    let mut pending_scrub: Option<(f32, bool, bool, bool)> = None;
+    let active_idx = scene.scene_animation.active_clip;
+    let clip_opt = scene.scene_animation.clips.get(active_idx).cloned();
+    let duration = clip_opt
+        .as_ref()
+        .map(|c| c.duration_secs.max(0.05))
+        .unwrap_or(2.0);
+    let cur_time = scene.scene_animation.active_clip_time();
+    let playing = scene.scene_animation.playing;
+
+    egui::TopBottomPanel::bottom("tessel_character_timeline")
+        .exact_height(198.0)
+        .frame(frame)
+        .show(ctx, |ui| {
+            // Top bar: source switcher + playback + clip selector + quick key buttons
+            ui.horizontal(|ui| {
+                if scene.character_rig.is_some() {
+                    if ui
+                        .selectable_label(false, RichText::new("Rig").size(10.5))
+                        .clicked()
+                    {
+                        s5.source_tab = TimelineSourceTab::CharacterRig;
+                    }
+                    let _ = ui.selectable_label(true, RichText::new("Scene").strong().size(10.5));
+                    ui.separator();
+                } else {
+                    ui.label(
+                        RichText::new("Scene Timeline (No Rig)")
+                            .strong()
+                            .size(11.0)
+                            .color(tokens::PRIMARY),
+                    );
+                    ui.separator();
+                }
+
+                let (play_icon, play_tip) = if playing {
+                    (ToolIcon::Pause, "Pause Scene Clip")
+                } else {
+                    (ToolIcon::Play, "Play Scene Clip")
+                };
+                ui.add_enabled_ui(clip_opt.is_some(), |ui| {
+                    if icons::hud_icon_button(ui, play_icon, play_tip, playing) {
+                        pending_cmds.push(Command::SetScenePlayback {
+                            time_secs: scene.scene_animation.playback_time,
+                            playing: Some(!playing),
+                        });
+                    }
+                });
+                if icons::hud_icon_button(ui, ToolIcon::Stop, "Stop & Rewind", false) {
+                    pending_cmds.push(Command::SetScenePlayback {
+                        time_secs: 0.0,
+                        playing: Some(false),
+                    });
+                }
+
+                let active_label = clip_opt
+                    .as_ref()
+                    .map(|c| c.name.as_str())
+                    .unwrap_or("No Scene Clip");
+                egui::ComboBox::from_id_salt("dp5_scene_clip_combo")
+                    .width(105.0)
+                    .selected_text(active_label)
+                    .show_ui(ui, |ui| {
+                        for (idx, c) in scene.scene_animation.clips.iter().enumerate() {
+                            if ui.selectable_label(idx == active_idx, &c.name).clicked()
+                                && idx != active_idx
+                            {
+                                pending_cmds.push(Command::SetActiveSceneClip { clip_index: idx });
+                            }
+                        }
+                    });
+                if ui.small_button("+ Clip").clicked() {
+                    let next_n = format!("SceneAnim {}", scene.scene_animation.clips.len() + 1);
+                    pending_cmds.push(Command::AddSceneClip {
+                        name: next_n,
+                        duration_secs: 2.0,
+                        activate: true,
+                    });
+                }
+                if let Some(clip) = &clip_opt {
+                    if ui.small_button("- Clip").clicked() {
+                        pending_cmds.push(Command::RemoveSceneClip {
+                            clip_index: active_idx,
+                        });
+                    }
+                    let mut dur = clip.duration_secs;
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut dur)
+                                .speed(0.05)
+                                .range(0.05..=600.0)
+                                .suffix("s"),
+                        )
+                        .changed()
+                    {
+                        pending_cmds.push(Command::UpdateSceneClipMeta {
+                            clip_index: active_idx,
+                            name: None,
+                            duration_secs: Some(dur),
+                            looping: None,
+                            stepped_fps: None,
+                        });
+                    }
+                    let mut looping = clip.looping;
+                    if ui.checkbox(&mut looping, "Loop").changed() {
+                        pending_cmds.push(Command::UpdateSceneClipMeta {
+                            clip_index: active_idx,
+                            name: None,
+                            duration_secs: None,
+                            looping: Some(looping),
+                            stepped_fps: None,
+                        });
+                    }
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "{cur_time:.2}s / {duration:.2}s (f{})",
+                        time_to_frame(cur_time, prefs.fps)
+                    ))
+                    .monospace()
+                    .size(10.5)
+                    .color(tokens::ON_SURFACE_VARIANT),
+                );
+            });
+
+            // Quick track authoring row for SceneClip (Node TRS, Visibility, Camera, Event)
+            if clip_opt.is_some() {
+                ui.horizontal(|ui| {
+                    if let Some(sel_nid) = scene.selected_node {
+                        if ui.small_button("+ Node Key").clicked() {
+                            let kf = scene
+                                .effective_node_transform_override(sel_nid)
+                                .map(|mut cur| {
+                                    cur.time_secs = cur_time;
+                                    cur
+                                })
+                                .unwrap_or(Keyframe {
+                                    time_secs: cur_time,
+                                    translation: Vec3::ZERO,
+                                    rotation: Quat::IDENTITY,
+                                    scale: Vec3::ONE,
+                                    interpolation: s5.bone_interp.to_core(s5.bone_bezier),
+                                });
+                            pending_cmds.push(Command::SetSceneNodeTransformKeyframe {
+                                clip_index: active_idx,
+                                node_id: sel_nid,
+                                keyframe: kf,
+                            });
+                        }
+                        if ui.small_button("+ Vis Key").clicked() {
+                            let vis = scene
+                                .effective_node_visibility_override(sel_nid)
+                                .unwrap_or_else(|| {
+                                    scene.nodes.get(&sel_nid).is_none_or(|n| n.visible)
+                                });
+                            pending_cmds.push(Command::SetSceneVisibilityKeyframe {
+                                clip_index: active_idx,
+                                node_id: sel_nid,
+                                time_secs: cur_time,
+                                visible: !vis,
+                            });
+                        }
+                    }
+                    if ui.small_button("+ Camera Key").clicked() {
+                        pending_cmds.push(Command::SetSceneCameraKeyframe {
+                            clip_index: active_idx,
+                            keyframe: tessel_core::CameraKeyframe {
+                                time_secs: cur_time,
+                                target: s5.scene_cam_target,
+                                yaw: s5.scene_cam_yaw_deg.to_radians(),
+                                pitch: s5.scene_cam_pitch_deg.to_radians(),
+                                distance: s5.scene_cam_distance,
+                                interpolation: s5.bone_interp.to_core(s5.bone_bezier),
+                            },
+                        });
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut s5.scene_ev_name)
+                            .desired_width(68.0)
+                            .hint_text("Event"),
+                    );
+                    if ui.small_button("+ Event").clicked() && !s5.scene_ev_name.trim().is_empty() {
+                        pending_cmds.push(Command::AddSceneClipEvent {
+                            clip_index: active_idx,
+                            event: AnimationEventKey {
+                                time_secs: cur_time,
+                                name: s5.scene_ev_name.trim().to_string(),
+                                payload: s5.scene_ev_payload.trim().to_string(),
+                            },
+                        });
+                    }
+                    ui.separator();
+                    for spd in TIMESCALE_PRESETS {
+                        if ui
+                            .selectable_label(
+                                (prefs.timescale - spd).abs() < 1e-3,
+                                format!("{spd}x"),
+                            )
+                            .clicked()
+                        {
+                            prefs.timescale = spd;
+                        }
+                    }
+                });
+            }
+
+            // Multi-track Scene Dope Sheet Canvas
+            if let Some(clip) = &clip_opt {
+                let gutter_w = 132.0;
+                let ruler_h = 20.0;
+                let row_h = 18.0;
+                type SceneDopeTrack = (String, Color32, Vec<(f32, DopeKeyRef)>);
+                let mut rows: Vec<SceneDopeTrack> = Vec::new();
+                for tr in &clip.node_transform_tracks {
+                    rows.push((
+                        format!("Node: {}", node_name_or(scene, Some(tr.node), "Node")),
+                        Color32::from_rgb(76, 201, 240),
+                        tr.keyframes
+                            .iter()
+                            .map(|k| {
+                                (
+                                    k.time_secs,
+                                    DopeKeyRef::NodeTransform {
+                                        node_id: tr.node,
+                                        time_secs: k.time_secs,
+                                    },
+                                )
+                            })
+                            .collect(),
+                    ));
+                }
+                for tr in &clip.visibility_tracks {
+                    rows.push((
+                        format!("Vis: {}", node_name_or(scene, Some(tr.node), "Node")),
+                        Color32::from_rgb(245, 183, 59),
+                        tr.keys
+                            .iter()
+                            .map(|k| {
+                                (
+                                    k.time_secs,
+                                    DopeKeyRef::Visibility {
+                                        node_id: tr.node,
+                                        time_secs: k.time_secs,
+                                    },
+                                )
+                            })
+                            .collect(),
+                    ));
+                }
+                for tr in &clip.morph_tracks {
+                    rows.push((
+                        format!(
+                            "Morph: {}.{}",
+                            node_name_or(scene, Some(tr.node), "Node"),
+                            tr.target
+                        ),
+                        Color32::from_rgb(82, 232, 168),
+                        tr.keys
+                            .iter()
+                            .map(|k| {
+                                (
+                                    k.time_secs,
+                                    DopeKeyRef::Morph {
+                                        node_id: tr.node,
+                                        target: tr.target.clone(),
+                                        time_secs: k.time_secs,
+                                    },
+                                )
+                            })
+                            .collect(),
+                    ));
+                }
+                if let Some(cam) = &clip.camera_track {
+                    rows.push((
+                        "Camera Track".into(),
+                        Color32::from_rgb(130, 195, 255),
+                        cam.keys
+                            .iter()
+                            .map(|k| {
+                                (
+                                    k.time_secs,
+                                    DopeKeyRef::Camera {
+                                        time_secs: k.time_secs,
+                                    },
+                                )
+                            })
+                            .collect(),
+                    ));
+                }
+                if rows.is_empty() {
+                    rows.push((
+                        "Scene Tracks".into(),
+                        tokens::ON_SURFACE_VARIANT,
+                        Vec::new(),
+                    ));
+                }
+                let vis_rows = rows.len().clamp(2, 5);
+                let desired = egui::vec2(
+                    ui.available_width().max(260.0),
+                    ruler_h + vis_rows as f32 * row_h + 6.0,
+                );
+                let (rect, response) =
+                    ui.allocate_exact_size(desired, egui::Sense::click_and_drag());
+                let track_left = rect.left() + gutter_w + 8.0;
+                let track_right = (rect.right() - 10.0).max(track_left + 1.0);
+                let track_w = track_right - track_left;
+                let ruler_y = rect.top() + ruler_h;
+                let pointer_pos = response.interact_pointer_pos();
+                let shift_held = ui.input(|i| i.modifiers.shift);
+
+                let mut hit_key: Option<DopeKeyRef> = None;
+                if let Some(pos) = pointer_pos {
+                    if pos.x >= track_left - 6.0 && pos.y > ruler_y {
+                        let r_idx = ((pos.y - ruler_y) / row_h).floor() as usize;
+                        if let Some((_, _, keys)) = rows.get(r_idx) {
+                            for (kt, kref) in keys {
+                                let kx = track_left + (*kt / duration).clamp(0.0, 1.0) * track_w;
+                                if (pos.x - kx).abs() <= 7.0 {
+                                    hit_key = Some(kref.clone());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if response.clicked() {
+                    if let Some(kref) = hit_key.clone() {
+                        if shift_held {
+                            if let Some(p) =
+                                s5.selected_keys.iter().position(|k| k.approx_eq(&kref))
+                            {
+                                s5.selected_keys.remove(p);
+                            } else {
+                                s5.selected_keys.push(kref);
+                            }
+                        } else {
+                            s5.selected_keys = vec![kref];
+                        }
+                    } else if let Some(pos) = pointer_pos {
+                        let t = scrub_x_to_time(pos.x, track_left, track_w, duration);
+                        pending_scrub = Some((t, true, false, false));
+                    }
+                }
+                if response.drag_started() {
+                    if let Some(kref) = hit_key {
+                        if !s5.selected_keys.iter().any(|k| k.approx_eq(&kref)) {
+                            s5.selected_keys = vec![kref];
+                        }
+                        if let Some(pos) = pointer_pos {
+                            s5.drag_key_anchor_time =
+                                Some(scrub_x_to_time(pos.x, track_left, track_w, duration));
+                            s5.drag_key_delta_secs = 0.0;
+                        }
+                    }
+                }
+                if response.dragged() {
+                    if let (Some(anchor_t), Some(pos)) = (s5.drag_key_anchor_time, pointer_pos) {
+                        s5.drag_key_delta_secs =
+                            scrub_x_to_time(pos.x, track_left, track_w, duration) - anchor_t;
+                    } else if let Some(pos) = pointer_pos {
+                        let t = scrub_x_to_time(pos.x, track_left, track_w, duration);
+                        pending_scrub = Some((t, true, true, false));
+                    }
+                }
+                if response.drag_stopped() {
+                    if s5.drag_key_anchor_time.take().is_some() {
+                        let dt = s5.drag_key_delta_secs;
+                        s5.drag_key_delta_secs = 0.0;
+                        if let Some((updated, next_sel)) =
+                            retime_scene_clip_keys(clip, &s5.selected_keys, dt)
+                        {
+                            s5.selected_keys = next_sel;
+                            pending_cmds.push(Command::ReplaceSceneClip {
+                                clip_index: active_idx,
+                                clip: updated,
+                                activate: true,
+                            });
+                        }
+                    } else {
+                        let t = pointer_pos
+                            .map(|pos| scrub_x_to_time(pos.x, track_left, track_w, duration))
+                            .unwrap_or(cur_time);
+                        pending_scrub = Some((t, false, false, true));
+                    }
+                }
+
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, CornerRadius::same(4), tokens::SURFACE_LOW);
+                painter.rect_stroke(
+                    rect,
+                    CornerRadius::same(4),
+                    Stroke::new(1.0_f32, tokens::OUTLINE_VARIANT),
+                    egui::StrokeKind::Inside,
+                );
+                painter.line_segment(
+                    [
+                        egui::pos2(rect.left() + gutter_w, rect.top()),
+                        egui::pos2(rect.left() + gutter_w, rect.bottom()),
+                    ],
+                    Stroke::new(1.0_f32, tokens::OUTLINE_VARIANT),
+                );
+                painter.line_segment(
+                    [
+                        egui::pos2(rect.left(), ruler_y),
+                        egui::pos2(rect.right(), ruler_y),
+                    ],
+                    Stroke::new(1.0_f32, tokens::OUTLINE_VARIANT),
+                );
+                let step = nice_tick_step(duration);
+                let mut t = 0.0f32;
+                while t <= duration + 1e-4 {
+                    let x = track_left + (t / duration).clamp(0.0, 1.0) * track_w;
+                    painter.text(
+                        egui::pos2(x + 2.0, rect.top() + 3.0),
+                        egui::Align2::LEFT_TOP,
+                        format!("{t:.2}s"),
+                        egui::FontId::monospace(9.5),
+                        tokens::ON_SURFACE_VARIANT,
+                    );
+                    t += step;
+                }
+                for (r_i, (label, color, keys)) in rows.iter().take(vis_rows).enumerate() {
+                    let y0 = ruler_y + r_i as f32 * row_h;
+                    let y_mid = y0 + row_h * 0.5;
+                    let short: String = label.chars().take(18).collect();
+                    painter.text(
+                        egui::pos2(rect.left() + 6.0, y_mid),
+                        egui::Align2::LEFT_CENTER,
+                        short,
+                        egui::FontId::proportional(9.5),
+                        *color,
+                    );
+                    for (kt, kref) in keys {
+                        let is_sel = s5.selected_keys.iter().any(|k| k.approx_eq(kref));
+                        let dt = if is_sel && s5.drag_key_anchor_time.is_some() {
+                            (*kt + s5.drag_key_delta_secs).clamp(0.0, duration)
+                        } else {
+                            *kt
+                        };
+                        let x = track_left + (dt / duration).clamp(0.0, 1.0) * track_w;
+                        let fill = if is_sel {
+                            Color32::from_rgb(255, 232, 92)
+                        } else {
+                            *color
+                        };
+                        painter.rect_filled(
+                            egui::Rect::from_center_size(
+                                egui::pos2(x, y_mid),
+                                egui::vec2(6.0, 6.0),
+                            ),
+                            CornerRadius::same(1),
+                            fill,
+                        );
+                    }
+                }
+                for ev in &clip.events {
+                    let x = track_left + (ev.time_secs / duration).clamp(0.0, 1.0) * track_w;
+                    let gold = Color32::from_rgb(255, 209, 102);
+                    painter.line_segment(
+                        [egui::pos2(x, ruler_y), egui::pos2(x, rect.bottom() - 2.0)],
+                        Stroke::new(1.5_f32, gold),
+                    );
+                }
+                let play_x = track_left + (cur_time / duration).clamp(0.0, 1.0) * track_w;
+                painter.line_segment(
+                    [
+                        egui::pos2(play_x, rect.top()),
+                        egui::pos2(play_x, rect.bottom()),
+                    ],
+                    Stroke::new(2.0_f32, tokens::PRIMARY),
+                );
+            }
+        });
+
+    if let Some((target_time, changed, dragged, stopped)) = pending_scrub {
+        super::commit_debounced_command(
+            ctx,
+            egui::Id::new("scene_timeline_scrub_debounce"),
+            history,
+            scene,
+            changed,
+            dragged,
+            stopped,
+            |_| None,
+            Command::SetScenePlayback {
+                time_secs: target_time.max(0.0),
+                playing: Some(false),
+            },
+        );
+    }
+    for cmd in pending_cmds {
+        super::exec_history(ctx, history, scene, cmd);
+    }
 }
 
 #[cfg(test)]
@@ -2775,5 +3847,113 @@ mod tests {
             .is_some()),
             "CubicBezier mode must render the Bone Bezier control row"
         );
+    }
+
+    #[test]
+    fn dp5_standalone_scene_timeline_dope_sheet_retime_and_copy_paste() {
+        let ctx = egui::Context::default();
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        history
+            .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+            .unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::CreatePrimitiveMesh {
+                    name: "Door".into(),
+                    kind: tessel_core::PrimitiveKind::Cube,
+                    size: 1.0,
+                    material: tessel_core::PaletteIndex::new(1).unwrap(),
+                },
+            )
+            .unwrap();
+        let nid = scene.selected_node.unwrap();
+
+        // CH-01: Create standalone SceneClip without creating CharacterRig
+        history
+            .execute(
+                &mut scene,
+                Command::AddSceneClip {
+                    name: "DoorShot".into(),
+                    duration_secs: 2.0,
+                    activate: true,
+                },
+            )
+            .unwrap();
+        assert!(scene.character_rig.is_none());
+        history
+            .execute(
+                &mut scene,
+                Command::SetSceneNodeTransformKeyframe {
+                    clip_index: 0,
+                    node_id: nid,
+                    keyframe: Keyframe {
+                        time_secs: 0.5,
+                        translation: Vec3::new(0.0, 1.0, 0.0),
+                        rotation: Quat::IDENTITY,
+                        scale: Vec3::ONE,
+                        interpolation: tessel_core::KeyframeInterpolation::Linear,
+                    },
+                },
+            )
+            .unwrap();
+        assert!(scene.character_rig.is_none());
+
+        // Renders Scene Timeline in LowPoly mode without CharacterRig
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run(raw_input, |c| show_timeline(c, &mut scene, &mut history));
+        assert!(
+            out.shapes.iter().any(|cs| find_text_center_after_x(
+                &cs.shape,
+                "Scene Timeline (No Rig)",
+                f32::NEG_INFINITY
+            )
+            .is_some()),
+            "Standalone Scene Timeline must render without CharacterRig"
+        );
+
+        // CH-05: Dope Sheet keyframe retime on standalone SceneClip
+        let clip = &scene.scene_animation.clips[0];
+        let sel = vec![DopeKeyRef::NodeTransform {
+            node_id: nid,
+            time_secs: 0.5,
+        }];
+        let (retimed, next_sel) = retime_scene_clip_keys(clip, &sel, 0.4).expect("retime ok");
+        assert!((retimed.node_transform_tracks[0].keyframes[0].time_secs - 0.9).abs() < 1e-4);
+        assert!((next_sel[0].time_secs() - 0.9).abs() < 1e-4);
+
+        // CH-05: Copy/Paste/Delete on AnimationClip Dope Sheet
+        let mut char_clip = tessel_core::AnimationClip::humanoid_idle();
+        let b_sel = vec![DopeKeyRef::Bone {
+            bone_id: BoneId(1),
+            time_secs: 1.0,
+        }];
+        let cb = copy_animation_clip_keys(&char_clip, &b_sel);
+        assert_eq!(cb.total_count(), 1);
+        char_clip = paste_animation_clip_keys(&char_clip, &cb, 1.5).expect("paste ok");
+        assert!(char_clip
+            .channels
+            .iter()
+            .find(|c| c.bone_id == BoneId(1))
+            .unwrap()
+            .keyframes
+            .iter()
+            .any(|k| (k.time_secs - 1.5).abs() < 1e-3));
+        let deleted = delete_animation_clip_keys(&char_clip, &b_sel).expect("delete ok");
+        assert!(!deleted
+            .channels
+            .iter()
+            .find(|c| c.bone_id == BoneId(1))
+            .unwrap()
+            .keyframes
+            .iter()
+            .any(|k| (k.time_secs - 1.0).abs() < 1e-3));
     }
 }

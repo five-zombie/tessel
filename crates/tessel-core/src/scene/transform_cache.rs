@@ -13,11 +13,7 @@ pub(crate) fn compute_node_local_matrix(
     let node = scene.nodes.get(&id)?;
     let mut tr = node.transform;
     if apply_anim_overrides {
-        if let Some(delta) = scene
-            .character_rig
-            .as_ref()
-            .and_then(|r| r.node_transform_overrides.get(&id))
-        {
+        if let Some(delta) = scene.effective_node_transform_override(id) {
             tr.translation += delta.translation;
             tr.rotation = crate::character::safe_quat_normalize(tr.rotation * delta.rotation);
             tr.scale *= delta.scale;

@@ -23,6 +23,6 @@
 - `export_glb_bytes_with_options` (function, line 472) calls 2 linked, 0 skipped
 - `export_glb_bytes_with_glb_options` (function, line 486) calls 1 linked, 1 skipped (external-callee 1)
 - `export_glb_with_metadata` (function, line 496) calls 3 linked, 0 skipped
-- `export_glb_bytes_inner` (function, line 507) calls 94 linked, 1323 skipped (local-receiver 1190, external-callee 133)
-- `MaterialKey` (struct, line 2175)
-- `DedicatedMeshPayload` (enum, line 2211)
+- `export_glb_bytes_inner` (function, line 507) calls 94 linked, 1335 skipped (local-receiver 1199, external-callee 136)
+- `MaterialKey` (struct, line 2196)
+- `DedicatedMeshPayload` (enum, line 2232)

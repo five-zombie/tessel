@@ -1,3 +1,4 @@
+pub mod animation;
 pub mod bvh;
 pub mod character_physics;
 pub mod culling;
@@ -13,6 +14,7 @@ pub mod studio_hierarchy;
 pub mod transform_cache;
 pub mod virtual_studio;
 
+pub use animation::{CameraKeyframe, CameraTrack, SceneAnimationState, SceneClip};
 pub use bvh::{BvhColliderCandidate, TwoLevelBvh};
 pub use character_physics::{
     spawn_walkthrough_character, step_walkthrough_character, WalkthroughCharacterConfig,

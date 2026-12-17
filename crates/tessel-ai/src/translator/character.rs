@@ -30,7 +30,7 @@ pub(super) fn execute(
 ) -> Result<Value, AiError> {
     let is_ws = active_workspace.is_some();
     match name {
-        "character_create_clip" | "scene_create_clip" => {
+        "character_create_clip" => {
             let name = args
                 .get("name")
                 .and_then(Value::as_str)
@@ -2145,6 +2145,15 @@ pub(super) fn execute(
             Ok(json!({ "ok": true, "clip_index": clip_index }))
         }
         "character_set_playback_time" => {
+            let requested_clip_name = parse_opt_str(args, "clip_name")?;
+            let rig_has_requested = match (scene.character_rig.as_ref(), requested_clip_name) {
+                (Some(r), Some(cn)) => r.animations.iter().any(|c| c.name == cn.trim()),
+                (Some(r), None) => !r.animations.is_empty(),
+                (None, _) => false,
+            };
+            if !rig_has_requested && scene.scene_animation.has_clips() {
+                return super::scene_anim::execute("scene_set_playback_time", args, scene, history);
+            }
             let clip_index = if args.get("clip_index").is_some_and(|v| !v.is_null())
                 || args.get("clip_name").is_some_and(|v| !v.is_null())
             {
@@ -2909,6 +2918,196 @@ pub(super) fn execute(
         }
         "character_generate_action_clip" => {
             super::character_m5::execute_generate_action_clip(args, scene, history)
+        }
+        "character_retarget_mixamo" => {
+            let target_rig = scene.character_rig.as_ref().ok_or_else(|| {
+                AiError::InvalidArguments("scene has no active character rig".into())
+            })?;
+            if target_rig.bones.is_empty() {
+                return Err(AiError::InvalidArguments(
+                    "active character rig has no bones".into(),
+                ));
+            }
+            let clip_name = parse_opt_str(args, "clip_name")?
+                .or(parse_opt_str(args, "name")?)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("MixamoRetargeted")
+                .to_string();
+            let height_scale = if args.get("height_scale").is_some_and(|v| !v.is_null()) {
+                parse_opt_f32_finite(args, "height_scale", 1.0)?
+            } else {
+                parse_opt_f32_finite(args, "hip_scale", 1.0)?
+            };
+            if !(0.01..=100.0).contains(&height_scale) {
+                return Err(AiError::InvalidArguments(
+                    "'height_scale' must be finite in 0.01..=100.0".into(),
+                ));
+            }
+            let activate = parse_opt_bool_default(args, "activate", true)?;
+
+            let mut tracks: Vec<(String, Vec<Keyframe>)> = Vec::new();
+            let mut inferred_duration: f32 = 1.0;
+
+            if let Some(raw_tracks) = args.get("tracks").and_then(Value::as_array) {
+                if raw_tracks.is_empty() || raw_tracks.len() > 256 {
+                    return Err(AiError::InvalidArguments(
+                        "'tracks' must contain between 1 and 256 bone entries".into(),
+                    ));
+                }
+                for entry in raw_tracks {
+                    let bone_name = entry
+                        .get("bone")
+                        .or_else(|| entry.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            AiError::InvalidArguments(
+                                "each entry in 'tracks' requires a non-empty 'bone' name".into(),
+                            )
+                        })?
+                        .to_string();
+                    let raw_kfs = entry
+                        .get("keyframes")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| {
+                            AiError::InvalidArguments(format!(
+                                "track '{bone_name}' missing 'keyframes' array"
+                            ))
+                        })?;
+                    let mut parsed_kfs = Vec::with_capacity(raw_kfs.len());
+                    for kf_val in raw_kfs {
+                        let time_secs =
+                            kf_val
+                                .get("time_secs")
+                                .and_then(Value::as_f64)
+                                .ok_or_else(|| {
+                                    AiError::InvalidArguments(
+                                        "keyframe missing numeric 'time_secs'".into(),
+                                    )
+                                })? as f32;
+                        if !time_secs.is_finite() || !(0.0..=600.0).contains(&time_secs) {
+                            return Err(AiError::InvalidArguments(
+                                "keyframe 'time_secs' must be finite in 0.0..=600.0".into(),
+                            ));
+                        }
+                        inferred_duration = inferred_duration.max(time_secs);
+                        let translation =
+                            parse_opt_vec3(kf_val, "translation")?.unwrap_or(glam::Vec3::ZERO);
+                        let rotation = if kf_val.get("rotation_deg").is_some_and(|v| !v.is_null()) {
+                            parse_rotation_deg(kf_val)?
+                        } else {
+                            glam::Quat::IDENTITY
+                        };
+                        let scale = parse_opt_vec3(kf_val, "scale")?.unwrap_or(glam::Vec3::ONE);
+                        let interpolation = parse_interpolation_strict(kf_val)?;
+                        parsed_kfs.push(Keyframe {
+                            time_secs,
+                            translation,
+                            rotation,
+                            scale,
+                            interpolation,
+                        });
+                    }
+                    tracks.push((bone_name, parsed_kfs));
+                }
+            } else if let Some(filename) = parse_opt_str(args, "filename")? {
+                let target_path =
+                    tessel_io::resolve_sandbox_file_path(allowed_export_dir, filename, is_ws)?;
+                let imported = tessel_io::import_rig_from_path(&target_path)?;
+                let src_clip_idx = if let Some(scn) = parse_opt_str(args, "source_clip_name")? {
+                    imported
+                        .animations
+                        .iter()
+                        .position(|c| c.name == scn.trim())
+                        .ok_or_else(|| {
+                            AiError::InvalidArguments(format!(
+                                "clip '{scn}' not found in '{filename}'"
+                            ))
+                        })?
+                } else {
+                    parse_opt_usize(args, "source_clip_index", 0)?
+                };
+                let src_clip = imported.animations.get(src_clip_idx).ok_or_else(|| {
+                    AiError::InvalidArguments(format!(
+                        "imported rig '{filename}' has no animation clip at index {src_clip_idx}"
+                    ))
+                })?;
+                inferred_duration = src_clip.duration_secs.max(0.05);
+                for ch in &src_clip.channels {
+                    if let Some(src_bone) = imported.bone(ch.bone_id) {
+                        tracks.push((src_bone.name.clone(), ch.keyframes.clone()));
+                    }
+                }
+            } else {
+                let src_clip_idx = if let Some(scn) = parse_opt_str(args, "source_clip_name")? {
+                    target_rig
+                        .animations
+                        .iter()
+                        .position(|c| c.name == scn.trim())
+                        .ok_or_else(|| {
+                            AiError::InvalidArguments(format!("source clip '{scn}' not found"))
+                        })?
+                } else if args.get("source_clip_index").is_some_and(|v| !v.is_null()) {
+                    parse_opt_usize(args, "source_clip_index", 0)?
+                } else {
+                    return Err(AiError::InvalidArguments(
+                        "character_retarget_mixamo requires 'tracks', 'filename', or 'source_clip_name'/'source_clip_index'"
+                            .into(),
+                    ));
+                };
+                let src_clip = target_rig.animations.get(src_clip_idx).ok_or_else(|| {
+                    AiError::InvalidArguments("source_clip_index out of range".into())
+                })?;
+                inferred_duration = src_clip.duration_secs.max(0.05);
+                for ch in &src_clip.channels {
+                    if let Some(src_bone) = target_rig.bone(ch.bone_id) {
+                        tracks.push((src_bone.name.clone(), ch.keyframes.clone()));
+                    }
+                }
+            }
+
+            let duration_secs = parse_opt_f32_finite(args, "duration_secs", inferred_duration)?;
+            if !(0.05..=600.0).contains(&duration_secs) {
+                return Err(AiError::InvalidArguments(
+                    "'duration_secs' must be finite in 0.05..=600.0".into(),
+                ));
+            }
+            if tracks.is_empty() {
+                return Err(AiError::InvalidArguments(
+                    "no Mixamo bone channels found to retarget".into(),
+                ));
+            }
+            history.execute(
+                scene,
+                Command::RetargetClipFromMixamo {
+                    tracks,
+                    clip_name: clip_name.clone(),
+                    duration_secs,
+                    height_scale,
+                    activate,
+                },
+            )?;
+            let (clip_index, channels) = scene
+                .character_rig
+                .as_ref()
+                .and_then(|r| {
+                    r.animations
+                        .iter()
+                        .enumerate()
+                        .find(|(_, c)| c.name == clip_name)
+                        .map(|(i, c)| (i, c.channels.len()))
+                })
+                .unwrap_or((0, 0));
+            Ok(json!({
+                "ok": true,
+                "clip_index": clip_index,
+                "name": clip_name,
+                "duration_secs": duration_secs,
+                "height_scale": height_scale,
+                "mapped_channels": channels
+            }))
         }
         other => Err(AiError::UnknownTool(other.to_string())),
     }

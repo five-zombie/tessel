@@ -2665,16 +2665,38 @@ fn next_outliner_node_name(scene: &SceneState, base: &str) -> String {
     }
 }
 
+fn next_rig_bone_name(rig: &tessel_core::CharacterRig, base: &str) -> String {
+    let mut idx = rig.bones.len().saturating_add(1);
+    loop {
+        let candidate = format!("{base}_{idx}");
+        if !rig.bones.iter().any(|b| b.name == candidate) {
+            return candidate;
+        }
+        idx = idx.saturating_add(1);
+    }
+}
+
+fn next_rig_socket_name(rig: &tessel_core::CharacterRig, base: &str) -> String {
+    let mut idx = rig.sockets.len().saturating_add(1);
+    loop {
+        let candidate = format!("{base}_{idx}");
+        if !rig.sockets.iter().any(|s| s.name == candidate) {
+            return candidate;
+        }
+        idx = idx.saturating_add(1);
+    }
+}
+
 fn outliner_add_tooltip(scene: &SceneState) -> &'static str {
     match scene.active_mode {
         AppMode::Pixel => "Add Pixel Canvas",
         AppMode::Voxel => "Add Voxel Volume",
         AppMode::LowPoly => "Add Low-Poly Mesh",
         AppMode::Character => {
-            if !scene.voxel_volumes.is_empty() && scene.lowpoly_meshes.is_empty() {
-                "Add Voxel Volume"
+            if scene.character_rig.is_some() {
+                "Add Child Bone to Active Rig"
             } else {
-                "Add Low-Poly Mesh"
+                "Apply Humanoid Rig (19 Bones)"
             }
         }
     }
@@ -2745,17 +2767,18 @@ fn create_outliner_node_command(scene: &SceneState) -> Command {
             material: scene.active_color,
         },
         AppMode::Character => {
-            if !scene.voxel_volumes.is_empty() && scene.lowpoly_meshes.is_empty() {
-                Command::CreateVoxelVolume {
-                    name: next_outliner_node_name(scene, "Voxel Volume"),
+            if let Some(rig) = scene.character_rig.as_ref() {
+                let parent = scene
+                    .selected_bone
+                    .filter(|bid| rig.bone(*bid).is_some())
+                    .or_else(|| rig.bones.first().map(|b| b.id));
+                Command::AddBone {
+                    name: next_rig_bone_name(rig, "Bone"),
+                    parent,
+                    position: glam::Vec3::new(0.0, 0.25, 0.0),
                 }
             } else {
-                Command::CreatePrimitiveMesh {
-                    name: next_outliner_node_name(scene, "Mesh"),
-                    kind: tessel_core::PrimitiveKind::Cube,
-                    size: 0.8,
-                    material: scene.active_color,
-                }
+                Command::ApplyHumanoidRig
             }
         }
     }
@@ -3170,6 +3193,35 @@ fn show_outliner_section(
                 if outliner_icon_button(ui, ToolIcon::Add, add_tooltip, false, false) {
                     let add_cmd = create_outliner_node_command(scene);
                     super::exec_history(ui.ctx(), history, scene, add_cmd);
+                }
+                if scene.active_mode == AppMode::Character {
+                    if let Some(rig) = scene.character_rig.as_ref() {
+                        if let Some(bone_id) = scene
+                            .selected_bone
+                            .filter(|bid| rig.bone(*bid).is_some())
+                            .or_else(|| rig.bones.first().map(|b| b.id))
+                        {
+                            if outliner_text_button(
+                                ui,
+                                "+ Socket",
+                                "Add Rig Socket on selected bone",
+                            ) {
+                                let sock_name = next_rig_socket_name(rig, "Socket");
+                                super::exec_history(
+                                    ui.ctx(),
+                                    history,
+                                    scene,
+                                    Command::UpsertRigSocket {
+                                        socket: tessel_core::RigSocket {
+                                            name: sock_name,
+                                            bone_id,
+                                            local_offset: tessel_core::Transform::default(),
+                                        },
+                                    },
+                                );
+                            }
+                        }
+                    }
                 }
                 if scene.active_mode != AppMode::Pixel {
                     let at_light_cap =
@@ -7998,11 +8050,22 @@ mod tests {
         assert!(names.contains(&"Voxel Volume"));
         assert!(names.contains(&"Voxel Volume 2"));
 
-        // Character mode on a Voxel project adds a VoxelVolume.
+        // Character mode (`CH-07`): applies Humanoid rig when none exists, then adds child bones (never raw Mesh/Voxel).
         scene.active_mode = AppMode::Character;
-        let cmd_ch_vox = create_outliner_node_command(&scene);
-        history.execute(&mut scene, cmd_ch_vox).unwrap();
-        assert_eq!(scene.voxel_volumes.len(), 3);
+        assert!(scene.character_rig.is_none());
+        let cmd_ch_rig = create_outliner_node_command(&scene);
+        assert!(matches!(cmd_ch_rig, Command::ApplyHumanoidRig));
+        history.execute(&mut scene, cmd_ch_rig).unwrap();
+        assert_eq!(scene.voxel_volumes.len(), 2);
+        let bone_count_before = scene.character_rig.as_ref().unwrap().bones.len();
+
+        let cmd_ch_bone = create_outliner_node_command(&scene);
+        assert!(matches!(cmd_ch_bone, Command::AddBone { .. }));
+        history.execute(&mut scene, cmd_ch_bone).unwrap();
+        assert_eq!(
+            scene.character_rig.as_ref().unwrap().bones.len(),
+            bone_count_before + 1
+        );
 
         // Pixel mode: adds PixelCanvas.
         scene.active_mode = AppMode::Pixel;
@@ -8010,14 +8073,11 @@ mod tests {
         history.execute(&mut scene, cmd_px).unwrap();
         assert_eq!(scene.pixel_canvases.len(), 1);
 
-        // LowPoly & Character modes (with LowPoly meshes): add LowPolyMesh.
+        // LowPoly mode: adds LowPolyMesh.
         scene.active_mode = AppMode::LowPoly;
         let cmd_lp = create_outliner_node_command(&scene);
         history.execute(&mut scene, cmd_lp).unwrap();
-        scene.active_mode = AppMode::Character;
-        let cmd_ch = create_outliner_node_command(&scene);
-        history.execute(&mut scene, cmd_ch).unwrap();
-        assert_eq!(scene.lowpoly_meshes.len(), 2);
+        assert_eq!(scene.lowpoly_meshes.len(), 1);
     }
 
     #[test]
