@@ -393,19 +393,23 @@ pub fn generate_knife_cut_mesh(params: &KnifeCutParams) -> Result<KnifeCutResult
         return Err(CoreError::OutOfBounds);
     }
 
-    // Clamp groove path comfortably within host face margins so ribbon stays strictly inside the face.
-    let margin = half_w * 0.1 + 1e-4;
+    // Clamp groove path and mitered ribbon vertices strictly inside the host face boundary so
+    // the ribbon loop forms a clean interior hole inside the top-face rectangle.
+    let edge_pad = (face_u_ext.min(face_v_ext) * 0.02).clamp(1e-4, 0.02);
+    let max_u_inner = (face_u_ext - edge_pad).max(0.0);
+    let max_v_inner = (face_v_ext - edge_pad).max(0.0);
+    let path_margin = (half_w + edge_pad).min(face_u_ext.min(face_v_ext) * 0.45);
     let clamped_path: Vec<Vec2> = path
         .iter()
         .map(|&p| {
             Vec2::new(
                 p.x.clamp(
-                    -(face_u_ext - margin).max(0.0),
-                    (face_u_ext - margin).max(0.0),
+                    -(face_u_ext - path_margin).max(0.0),
+                    (face_u_ext - path_margin).max(0.0),
                 ),
                 p.y.clamp(
-                    -(face_v_ext - margin).max(0.0),
-                    (face_v_ext - margin).max(0.0),
+                    -(face_v_ext - path_margin).max(0.0),
+                    (face_v_ext - path_margin).max(0.0),
                 ),
             )
         })
@@ -439,8 +443,8 @@ pub fn generate_knife_cut_mesh(params: &KnifeCutParams) -> Result<KnifeCutResult
         let u_arc = (cum_len[row_i] / total_len).clamp(0.0, 1.0);
         for &s in stations {
             let uv = Vec2::new(
-                (center_uv.x + miter_off.x * s).clamp(-face_u_ext, face_u_ext),
-                (center_uv.y + miter_off.y * s).clamp(-face_v_ext, face_v_ext),
+                (center_uv.x + miter_off.x * s).clamp(-max_u_inner, max_u_inner),
+                (center_uv.y + miter_off.y * s).clamp(-max_v_inner, max_v_inner),
             );
             let dh = eval_groove_displacement(
                 s.abs() * half_w,
@@ -542,60 +546,58 @@ pub fn generate_knife_cut_mesh(params: &KnifeCutParams) -> Result<KnifeCutResult
         ribbon_loop.push(r * cols);
     }
 
-    // Assign each ribbon loop vertex to its nearest top-face corner (projected in UV) and stitch
-    // triangles between consecutive loop vertices and corner transitions.
+    // Stitch the outer top-face rectangle `[t0, t1, t2, t3]` (CCW) around the interior groove hole
+    // `ribbon_loop` via exact rightmost-vertex hole bridging + 2D ear-clipping triangulation so
+    // arbitrary S-curves stay 100% manifold, non-overlapping, and watertight (`IM-09`).
     if ribbon_loop.len() >= 3 {
-        let corner_ids = [t0, t1, t2, t3];
         let project_uv = |vi: usize| -> Vec2 {
             let rel = vertices[vi] - params.host_center;
             Vec2::new(rel.dot(u_ax), rel.dot(v_ax))
         };
-        let corner_angle = |p: Vec2| -> f32 { p.y.atan2(p.x) };
-        let loop_center = ribbon_loop
-            .iter()
-            .fold(Vec2::ZERO, |acc, &vi| acc + project_uv(vi))
-            / (ribbon_loop.len() as f32);
 
-        // Ensure loop runs CCW around `loop_center` in (u, v) space so perimeter triangles face +n_ax.
-        let mut signed_area = 0.0f32;
+        // Orient `ribbon_loop` clockwise (negative signed area in 2D `(u, v)`) as an interior hole.
+        let mut signed_area2 = 0.0_f64;
         for i in 0..ribbon_loop.len() {
-            let a = project_uv(ribbon_loop[i]) - loop_center;
-            let b = project_uv(ribbon_loop[(i + 1) % ribbon_loop.len()]) - loop_center;
-            signed_area += a.x * b.y - a.y * b.x;
+            let a = project_uv(ribbon_loop[i]);
+            let b = project_uv(ribbon_loop[(i + 1) % ribbon_loop.len()]);
+            signed_area2 += (a.x as f64) * (b.y as f64) - (b.x as f64) * (a.y as f64);
         }
-        if signed_area < 0.0 {
+        if signed_area2 > 0.0 {
             ribbon_loop.reverse();
         }
 
-        // Order corners CCW by angle around `loop_center`: t0 (-,-), t1 (+,-), t2 (+,+), t3 (-,+).
-        let corner_angles: [f32; 4] = [
-            corner_angle(corners_uv[0] - loop_center),
-            corner_angle(corners_uv[1] - loop_center),
-            corner_angle(corners_uv[2] - loop_center),
-            corner_angle(corners_uv[3] - loop_center),
-        ];
-
-        let nearest_corner = |p: Vec2| -> usize {
-            let ang = corner_angle(p - loop_center);
-            let mut best_k = 0usize;
-            let mut best_diff = f32::INFINITY;
-            for (k, &ca) in corner_angles.iter().enumerate() {
-                let mut diff = (ang - ca).abs();
-                if diff > std::f32::consts::PI {
-                    diff = std::f32::consts::TAU - diff;
-                }
-                if diff < best_diff {
-                    best_diff = diff;
-                    best_k = k;
-                }
+        // Rightmost hole vertex `M` (max u, tie-break max v) has open segment `(M, t2)` strictly
+        // in the half-plane `u > M.u`, guaranteeing zero intersection with any hole edge.
+        let mut right_pos = 0usize;
+        let mut best_uv = project_uv(ribbon_loop[0]);
+        for (idx, &vi) in ribbon_loop.iter().enumerate().skip(1) {
+            let uv = project_uv(vi);
+            if uv.x > best_uv.x || ((uv.x - best_uv.x).abs() <= 1e-7 && uv.y > best_uv.y) {
+                best_uv = uv;
+                right_pos = idx;
             }
-            best_k
-        };
+        }
 
-        let loop_corners: Vec<usize> = ribbon_loop
-            .iter()
-            .map(|&vi| nearest_corner(project_uv(vi)))
-            .collect();
+        let m = ribbon_loop.len();
+        let mut poly: Vec<usize> = Vec::with_capacity(m + 6);
+        poly.extend_from_slice(&[t2, t3, t0, t1, t2]);
+        for k in 0..=m {
+            poly.push(ribbon_loop[(right_pos + k) % m]);
+        }
+
+        let uv_of = |vi: usize| -> [f64; 2] {
+            let p = project_uv(vi);
+            [p.x as f64, p.y as f64]
+        };
+        let orient2d = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| -> f64 {
+            (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        };
+        let point_in_tri = |p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]| -> bool {
+            let c1 = orient2d(a, b, p);
+            let c2 = orient2d(b, c, p);
+            let c3 = orient2d(c, a, p);
+            c1 >= -1e-12 && c2 >= -1e-12 && c3 >= -1e-12
+        };
 
         let mut push_top_tri = |mut tri: [usize; 3]| {
             if tri[0] == tri[1] || tri[1] == tri[2] || tri[2] == tri[0] {
@@ -603,31 +605,96 @@ pub fn generate_knife_cut_mesh(params: &KnifeCutParams) -> Result<KnifeCutResult
             }
             let n =
                 (vertices[tri[1]] - vertices[tri[0]]).cross(vertices[tri[2]] - vertices[tri[0]]);
-            if n.length_squared() <= 1e-12 {
-                return;
-            }
             if n.dot(n_ax) < 0.0 {
                 tri.swap(1, 2);
             }
             faces.push(Face::new(tri.to_vec(), mat));
         };
 
-        let m = ribbon_loop.len();
-        for i in 0..m {
-            let next = (i + 1) % m;
-            let vi = ribbon_loop[i];
-            let vj = ribbon_loop[next];
-            let ci = loop_corners[i];
-            let cj = loop_corners[next];
-            push_top_tri([vi, corner_ids[ci], vj]);
-            let mut cur = ci;
-            let mut guard = 0;
-            while cur != cj && guard < 4 {
-                let next_c = (cur + 1) % 4;
-                push_top_tri([vj, corner_ids[cur], corner_ids[next_c]]);
-                cur = next_c;
-                guard += 1;
+        let mut max_iters = poly.len() * poly.len() + 16;
+        while poly.len() > 3 && max_iters > 0 {
+            max_iters -= 1;
+            let n = poly.len();
+            let mut best_ear: Option<(usize, f64)> = None;
+
+            for i in 0..n {
+                let prev = poly[(i + n - 1) % n];
+                let curr = poly[i];
+                let next = poly[(i + 1) % n];
+                if prev == curr || curr == next || next == prev {
+                    continue;
+                }
+                let pa = uv_of(prev);
+                let pb = uv_of(curr);
+                let pc = uv_of(next);
+                let area2 = orient2d(pa, pb, pc);
+                if area2 <= 1e-14 {
+                    continue;
+                }
+                let mut blocked = false;
+                for &cand in &poly {
+                    if cand == prev || cand == curr || cand == next {
+                        continue;
+                    }
+                    let pp = uv_of(cand);
+                    if (pp[0] - pa[0]).hypot(pp[1] - pa[1]) <= 1e-9
+                        || (pp[0] - pb[0]).hypot(pp[1] - pb[1]) <= 1e-9
+                        || (pp[0] - pc[0]).hypot(pp[1] - pc[1]) <= 1e-9
+                    {
+                        continue;
+                    }
+                    if point_in_tri(pp, pa, pb, pc) {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if !blocked {
+                    // Prefer well-shaped ears (`area2 / perimeter^2`) to avoid thin slivers.
+                    let e0 = (pb[0] - pa[0]).hypot(pb[1] - pa[1]);
+                    let e1 = (pc[0] - pb[0]).hypot(pc[1] - pb[1]);
+                    let e2 = (pa[0] - pc[0]).hypot(pa[1] - pc[1]);
+                    let perim = (e0 + e1 + e2).max(1e-9);
+                    let score = area2 / (perim * perim);
+                    if best_ear.is_none_or(|(_, bs)| score > bs) {
+                        best_ear = Some((i, score));
+                    }
+                }
             }
+
+            if let Some((ear_idx, _)) = best_ear {
+                let prev = poly[(ear_idx + n - 1) % n];
+                let curr = poly[ear_idx];
+                let next = poly[(ear_idx + 1) % n];
+                push_top_tri([prev, curr, next]);
+                poly.remove(ear_idx);
+            } else {
+                // Fallback for nearly collinear vertices: clip the smallest non-negative corner.
+                let mut fallback_idx: Option<(usize, f64)> = None;
+                for i in 0..n {
+                    let prev = poly[(i + n - 1) % n];
+                    let curr = poly[i];
+                    let next = poly[(i + 1) % n];
+                    if prev == curr || curr == next || next == prev {
+                        continue;
+                    }
+                    let area2 = orient2d(uv_of(prev), uv_of(curr), uv_of(next));
+                    if area2 >= -1e-12 && fallback_idx.is_none_or(|(_, ba)| area2 < ba) {
+                        fallback_idx = Some((i, area2));
+                    }
+                }
+                if let Some((fi, _)) = fallback_idx {
+                    let prev = poly[(fi + n - 1) % n];
+                    let curr = poly[fi];
+                    let next = poly[(fi + 1) % n];
+                    push_top_tri([prev, curr, next]);
+                    poly.remove(fi);
+                } else {
+                    break;
+                }
+            }
+        }
+        if poly.len() == 3 {
+            push_top_tri([poly[0], poly[1], poly[2]]);
         }
     }
 

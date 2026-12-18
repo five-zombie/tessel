@@ -14,6 +14,62 @@ pub struct GroupedActionEntry {
     pub inner_action_key: Option<&'static str>,
 }
 
+/// Canonical parameter-name remap for grouped domain tool actions whose underlying legacy key
+/// collides in JSON type or naming with another action in the same grouped tool (`R0` / `SP-01`–`SP-04`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupedParamAlias {
+    pub legacy_name: &'static str,
+    pub grouped_key: &'static str,
+    pub legacy_key: &'static str,
+}
+
+/// Parameter alias table applied when resolving grouped tool calls to legacy handlers.
+pub const GROUPED_PARAM_ALIASES: &[GroupedParamAlias] = &[
+    // SP-01 backward-compat alias (`voxel(sdf_cutout)` historically advertised `kind`).
+    GroupedParamAlias {
+        legacy_name: "mesh_sdf_cutout",
+        grouped_key: "kind",
+        legacy_key: "cutout_kind",
+    },
+    // SP-03: avoid JSON type conflict with `voxel(flood_fill).seed` ([x,y,z] array).
+    GroupedParamAlias {
+        legacy_name: "mesh_sdf_cutout",
+        grouped_key: "rng_seed",
+        legacy_key: "seed",
+    },
+    // SP-03: avoid JSON type conflict with `scene_spatial(raycast).direction` ([dx,dy,dz] array).
+    GroupedParamAlias {
+        legacy_name: "scene_causal_trace",
+        grouped_key: "traversal_direction",
+        legacy_key: "direction",
+    },
+    // SP-03: avoid JSON type conflict with `mesh_edit(displace_noise).scale` (number).
+    GroupedParamAlias {
+        legacy_name: "mesh_engrave_knife_cut",
+        grouped_key: "transform_scale",
+        legacy_key: "scale",
+    },
+    // SP-04 backward-compat alias (`mesh_material.texture_size` -> `texture_resolution`).
+    GroupedParamAlias {
+        legacy_name: "mesh_analyze_curvature_uv",
+        grouped_key: "texture_size",
+        legacy_key: "texture_resolution",
+    },
+];
+
+/// Returns the canonical grouped schema property name for `(legacy_name, legacy_key)` when a
+/// type-conflict disambiguation alias is registered (`R0` / `SP-03`).
+pub fn grouped_key_for_legacy_param(legacy_name: &str, legacy_key: &str) -> Option<&'static str> {
+    GROUPED_PARAM_ALIASES
+        .iter()
+        .find(|a| {
+            a.legacy_name == legacy_name
+                && a.legacy_key == legacy_key
+                && !matches!(a.grouped_key, "kind" | "texture_size")
+        })
+        .map(|a| a.grouped_key)
+}
+
 /// The 17 public grouped MCP & Direct AI domain tools.
 pub const GROUPED_TOOL_NAMES: [&str; 17] = [
     "project",
@@ -1965,6 +2021,17 @@ pub fn resolve_grouped_tool_call(
             .or_else(|| patched.remove("sub_action").filter(|v| !v.is_null()));
         if let Some(val) = forwarded {
             patched.insert("action".to_string(), val);
+        }
+    }
+
+    for alias in GROUPED_PARAM_ALIASES {
+        if alias.legacy_name == entry.legacy_name {
+            let has_canonical = patched.get(alias.legacy_key).is_some_and(|v| !v.is_null());
+            if !has_canonical {
+                if let Some(val) = patched.remove(alias.grouped_key).filter(|v| !v.is_null()) {
+                    patched.insert(alias.legacy_key.to_string(), val);
+                }
+            }
         }
     }
 

@@ -289,16 +289,23 @@ pub fn evaluate_gait_frame(
         } else {
             eval_swing_foot_arc_height(swing_progress, step_h)
         };
+        // Anatomically asymmetric hip flexion (+forward) vs extension (-backward <= 20° humanoid)
+        // prevents sprint/jog backswing from flat-clipping against anatomical hip limits (`IM-26`).
+        let hip_ext_amp: f32 = match species {
+            AnatomySpecies::Humanoid => (hip_amp * 0.35_f32).min(19.0),
+            AnatomySpecies::Quadruped => (hip_amp * 0.75_f32).min(50.0),
+            AnatomySpecies::Avian => (hip_amp * 0.40_f32).min(18.0),
+        };
         let (hip_pitch_deg, knee_flex_deg) = if mode == GaitMode::Idle {
             (0.0, 0.0)
         } else if in_stance {
             let u = (lp / beta.max(1e-4)).clamp(0.0, 1.0);
-            // Stance sweeps leg from front (+hip_amp) to back (-hip_amp).
-            let hip = hip_amp * (1.0 - 2.0 * u);
+            // Stance sweeps leg from front (+hip_amp) to rear (-hip_ext_amp).
+            let hip = hip_amp + (-hip_ext_amp - hip_amp) * u;
             let knee = (PI * u).sin() * (knee_amp * 0.22);
             (hip, knee)
         } else {
-            let hip = hip_amp * (-1.0 + 2.0 * swing_progress);
+            let hip = -hip_ext_amp + (hip_amp + hip_ext_amp) * swing_progress;
             let knee = (PI * swing_progress).sin() * knee_amp;
             (hip, knee)
         };
@@ -568,13 +575,23 @@ pub struct JumpPoseSample {
     pub torso_pitch_deg: f32,
 }
 
-/// Evaluates the 4-phase jump pose (`Anticipation Crouch` -> `Take-Off` -> `Apex/Descent` -> `Landing Absorption`).
+/// Evaluates the 4-phase jump pose (`Anticipation Crouch` -> `Take-Off` -> `Apex/Descent` -> `Landing Absorption`)
+/// using relative ballistic elevation `y_rel(tau) = v_y0 * tau - 0.5 * g * tau^2` so takeoff/landing
+/// stay continuous and invariant to arbitrary world `start_y` elevations (`IM-27`).
 pub fn sample_jump_pose(t_norm: f32, report: &JumpTrajectoryReport) -> JumpPoseSample {
     let t = if t_norm.is_finite() {
         t_norm.clamp(0.0, 1.0)
     } else {
         0.0
     };
+    let g_eff = if report.flat_air_time_s > 1e-4 {
+        (2.0 * report.takeoff_vy_mps / report.flat_air_time_s).max(0.1)
+    } else {
+        DEFAULT_GRAVITY_MPS2
+    };
+    let t_land = report.landing_time_s.max(0.0);
+    let landing_delta_y = report.takeoff_vy_mps * t_land - 0.5 * g_eff * t_land * t_land;
+
     if t < 0.20 {
         let u = t / 0.20;
         let s = (PI * u * 0.5).sin();
@@ -586,20 +603,23 @@ pub fn sample_jump_pose(t_norm: f32, report: &JumpTrajectoryReport) -> JumpPoseS
         }
     } else if t < 0.35 {
         let u = (t - 0.20) / 0.15;
+        // Rise smoothly from crouch (`-0.20m`) back to `0.0m` at liftoff (`t = 0.35`).
         JumpPoseSample {
             phase: JumpPhase::TakeOff,
-            pelvis_offset_y_m: -0.20 * (1.0 - u) + 0.15 * u,
+            pelvis_offset_y_m: -0.20 * (1.0 - u),
             knee_flex_deg: 70.0 * (1.0 - u),
             torso_pitch_deg: 18.0 * (1.0 - u) - 6.0 * u,
         }
     } else if t < 0.80 {
         let u = (t - 0.35) / 0.45;
+        let tau = u * t_land;
+        let rel_y = report.takeoff_vy_mps * tau - 0.5 * g_eff * tau * tau;
         let arc = 4.0 * u * (1.0 - u);
         JumpPoseSample {
             phase: JumpPhase::ApexDescent,
-            pelvis_offset_y_m: (report.apex_y * arc).max(0.0),
+            pelvis_offset_y_m: rel_y,
             knee_flex_deg: 55.0 * arc,
-            torso_pitch_deg: 10.0 * (1.0 - arc),
+            torso_pitch_deg: 10.0 * (1.0 - arc) - 6.0 * (1.0 - u),
         }
     } else {
         let u = (t - 0.80) / 0.20;
@@ -607,7 +627,7 @@ pub fn sample_jump_pose(t_norm: f32, report: &JumpTrajectoryReport) -> JumpPoseS
         let absorb = (PI * u).sin();
         JumpPoseSample {
             phase: JumpPhase::LandingAbsorption,
-            pelvis_offset_y_m: -0.22 * impact_scale * absorb,
+            pelvis_offset_y_m: landing_delta_y - 0.22 * impact_scale * absorb,
             knee_flex_deg: (75.0 * impact_scale * absorb).clamp(0.0, 130.0),
             torso_pitch_deg: 20.0 * impact_scale * absorb,
         }
@@ -903,6 +923,32 @@ pub fn bake_rational_gait_clip(
     let profiles = anatomical_joint_profiles(species);
     let summary_frame = evaluate_gait_frame(species, speed, leg, 0.0, None, DEFAULT_GRAVITY_MPS2);
 
+    let has_upper_arm_bones = rig.bones.iter().any(|b| {
+        let l = b.name.to_ascii_lowercase();
+        l.contains("upperarm") || l.contains("upper_arm")
+    });
+    let select_limb_idx = |lower: &str, is_right: bool, limbs: &[LimbPhaseSample]| -> usize {
+        if limbs.len() >= 4 {
+            let is_front = lower.contains("front")
+                || lower.contains("fore")
+                || lower.contains("fl")
+                || lower.contains("fr")
+                || lower.contains("scapula")
+                || lower.contains("humerus");
+            let want = match (is_front, is_right) {
+                (true, false) => "FL",
+                (true, true) => "FR",
+                (false, false) => "BL",
+                (false, true) => "BR",
+            };
+            limbs.iter().position(|l| l.limb_name == want).unwrap_or(0)
+        } else if is_right && limbs.len() > 1 {
+            1
+        } else {
+            0
+        }
+    };
+
     let mut channels: Vec<BoneChannel> = Vec::with_capacity(rig.bones.len());
     for bone in &rig.bones {
         let lower = bone.name.to_ascii_lowercase();
@@ -928,36 +974,54 @@ pub fn bake_rational_gait_clip(
             if lower.contains("hips") || lower.contains("pelvis") || lower == "root" {
                 tr.y += gf.pelvis_bob_m;
                 delta_rot = Quat::from_rotation_x(gf.forward_lean_deg.to_radians());
-            } else if lower.contains("spine") || lower.contains("chest") {
+            } else if lower.contains("spine") || lower.contains("chest") || lower.contains("torso")
+            {
                 delta_rot = Quat::from_rotation_y(gf.shoulder_counter_yaw_deg.to_radians())
                     * Quat::from_rotation_x(
                         (gf.forward_lean_deg * 0.4 + gf.spine_flex_deg * 0.3).to_radians(),
                     );
+            } else if lower.contains("head") && species == AnatomySpecies::Avian {
+                tr.z += gf.avian_head_offset_m;
             } else if lower.contains("thigh")
                 || lower.contains("upperleg")
                 || lower.contains("upper_leg")
                 || lower.contains("femur")
+                || lower == "leftleg"
+                || lower == "rightleg"
             {
-                let limb_idx = if is_right && gf.limbs.len() > 1 { 1 } else { 0 };
+                let limb_idx = select_limb_idx(&lower, is_right, &gf.limbs);
                 let deg = gf.limbs.get(limb_idx).map_or(0.0, |l| l.hip_pitch_deg);
                 delta_rot = Quat::from_rotation_x(deg.to_radians());
-            } else if lower.contains("shin")
+            } else if lower.contains("calf")
+                || lower.contains("shin")
                 || lower.contains("knee")
                 || lower.contains("lowerleg")
                 || lower.contains("lower_leg")
                 || lower.contains("tibia")
+                || lower.contains("tibiotars")
             {
-                let limb_idx = if is_right && gf.limbs.len() > 1 { 1 } else { 0 };
+                let limb_idx = select_limb_idx(&lower, is_right, &gf.limbs);
                 let deg = gf.limbs.get(limb_idx).map_or(0.0, |l| l.knee_flex_deg);
                 delta_rot = Quat::from_rotation_x(deg.to_radians());
-            } else if lower.contains("shoulder")
-                || lower.contains("upperarm")
+            } else if lower.contains("upperarm")
                 || lower.contains("upper_arm")
+                || (!has_upper_arm_bones
+                    && (lower.contains("shoulder") || lower == "leftarm" || lower == "rightarm"))
             {
                 let deg = if is_right {
                     gf.right_arm_swing_deg
                 } else if is_left {
                     gf.left_arm_swing_deg
+                } else {
+                    0.0
+                };
+                delta_rot = Quat::from_rotation_x(deg.to_radians());
+            } else if has_upper_arm_bones && lower.contains("shoulder") {
+                // Subtle clavicle/shoulder follow when dedicated UpperArm bones exist (prevents double-swing, `IM-26`).
+                let deg = if is_right {
+                    gf.right_arm_swing_deg * 0.15
+                } else if is_left {
+                    gf.left_arm_swing_deg * 0.15
                 } else {
                     0.0
                 };
@@ -1030,6 +1094,24 @@ pub fn bake_dynamic_action_clip(
     let frame_count = ((dur * fps as f32).round() as usize).clamp(4, 240);
     let profiles = anatomical_joint_profiles(AnatomySpecies::Humanoid);
 
+    let has_upper_arm_bones = rig.bones.iter().any(|b| {
+        let l = b.name.to_ascii_lowercase();
+        l.contains("upperarm") || l.contains("upper_arm")
+    });
+    let is_knee_bone = |l: &str| {
+        l.contains("calf")
+            || l.contains("knee")
+            || l.contains("shin")
+            || l.contains("lowerleg")
+            || l.contains("lower_leg")
+    };
+    let is_primary_arm_bone = |l: &str| {
+        l.contains("upperarm")
+            || l.contains("upper_arm")
+            || (!has_upper_arm_bones
+                && (l.contains("shoulder") || l == "leftarm" || l == "rightarm"))
+    };
+
     let mut channels = Vec::with_capacity(rig.bones.len());
     for bone in &rig.bones {
         let lower = bone.name.to_ascii_lowercase();
@@ -1050,11 +1132,7 @@ pub fn bake_dynamic_action_clip(
                     if lower.contains("hips") || lower.contains("pelvis") || lower == "root" {
                         tr.y += jp.pelvis_offset_y_m;
                         delta_rot = Quat::from_rotation_x(jp.torso_pitch_deg.to_radians());
-                    } else if lower.contains("knee")
-                        || lower.contains("shin")
-                        || lower.contains("lowerleg")
-                        || lower.contains("lower_leg")
-                    {
+                    } else if is_knee_bone(&lower) {
                         delta_rot = Quat::from_rotation_x(jp.knee_flex_deg.to_radians());
                     }
                 }
@@ -1066,6 +1144,8 @@ pub fn bake_dynamic_action_clip(
                     } else if lower.contains("thigh")
                         || lower.contains("hip")
                         || lower.contains("upperleg")
+                        || lower == "leftleg"
+                        || lower == "rightleg"
                     {
                         delta_rot = Quat::from_rotation_z(sh.push_hip_abduction_deg.to_radians());
                     }
@@ -1074,23 +1154,27 @@ pub fn bake_dynamic_action_clip(
                     let ps = evaluate_power_slide(t, &p)?;
                     let env = (PI * u).sin();
                     if lower.contains("hips") || lower.contains("pelvis") || lower == "root" {
-                        tr.y -= (0.60 * env).min(0.65);
-                        tr.z -= ps.distance_m * 0.25;
+                        let drop_to_slide = (tr.y - ps.pelvis_height_m).max(0.0);
+                        tr.y -= drop_to_slide * env;
+                        // Slide forward along Tessel's `+Z` front axis (`IM-27`).
+                        tr.z += ps.distance_m * 0.25;
                         delta_rot =
                             Quat::from_rotation_x((ps.torso_lean_back_deg * env).to_radians());
-                    } else if lower.contains("knee") || lower.contains("shin") {
+                    } else if is_knee_bone(&lower) {
                         let flex = if is_right { 115.0 * env } else { 10.0 * env };
                         delta_rot = Quat::from_rotation_x(flex.to_radians());
                     }
                 }
                 DynamicActionBakeKind::KineticStrike(p) => {
                     let ks = evaluate_kinetic_strike_chain(u, &p);
-                    if lower.contains("hips") || lower.contains("pelvis") {
+                    if lower.contains("hips") || lower.contains("pelvis") || lower == "root" {
                         delta_rot = Quat::from_rotation_y(ks.hip_yaw_deg.to_radians());
-                    } else if lower.contains("spine") || lower.contains("chest") {
-                        delta_rot = Quat::from_rotation_y(ks.torso_yaw_deg.to_radians());
-                    } else if is_right && (lower.contains("shoulder") || lower.contains("upperarm"))
+                    } else if lower.contains("spine")
+                        || lower.contains("chest")
+                        || lower.contains("torso")
                     {
+                        delta_rot = Quat::from_rotation_y(ks.torso_yaw_deg.to_radians());
+                    } else if is_right && is_primary_arm_bone(&lower) {
                         delta_rot = Quat::from_rotation_x(ks.shoulder_swing_deg.to_radians());
                     } else if is_right
                         && (lower.contains("elbow")
@@ -1105,7 +1189,7 @@ pub fn bake_dynamic_action_clip(
                 DynamicActionBakeKind::LandingRoll { .. } => {
                     if lower.contains("hips") || lower.contains("pelvis") || lower == "root" {
                         delta_rot = Quat::from_rotation_x(TAU * u);
-                    } else if lower.contains("knee") || lower.contains("shin") {
+                    } else if is_knee_bone(&lower) {
                         delta_rot = Quat::from_rotation_x((115.0 * (PI * u).sin()).to_radians());
                     }
                 }
@@ -1123,7 +1207,7 @@ pub fn bake_dynamic_action_clip(
                     if lower.contains("hips") || lower.contains("pelvis") || lower == "root" {
                         tr.y += lift * (PI * u).sin();
                         delta_rot = Quat::from_rotation_x((35.0 * (PI * u).sin()).to_radians());
-                    } else if lower.contains("shoulder") || lower.contains("upperarm") {
+                    } else if is_primary_arm_bone(&lower) {
                         delta_rot = Quat::from_rotation_x((95.0 * (PI * u).sin()).to_radians());
                     }
                 }

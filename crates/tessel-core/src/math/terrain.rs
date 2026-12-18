@@ -239,7 +239,8 @@ impl TerrainGrid {
         cubic(rows_val[0], rows_val[1], rows_val[2], rows_val[3], tz)
     }
 
-    /// Samples unit surface normal (`+Y` up) at `(x, z)` via central finite differences.
+    /// Samples unit surface normal (`+Y` up) at `(x, z)` via central finite differences in the
+    /// interior and exact one-sided differences along grid boundaries.
     pub fn sample_normal(&self, x: f32, z: f32) -> Vec3 {
         if !x.is_finite() || !z.is_finite() {
             return Vec3::Y;
@@ -247,12 +248,26 @@ impl TerrainGrid {
         let spacing = self.cell_spacing();
         let dx = spacing.x.max(1e-3) * 0.5;
         let dz = spacing.y.max(1e-3) * 0.5;
-        let hl = self.sample_height_bilinear(x - dx, z);
-        let hr = self.sample_height_bilinear(x + dx, z);
-        let hd = self.sample_height_bilinear(x, z - dz);
-        let hu = self.sample_height_bilinear(x, z + dz);
-        let dh_dx = (hr - hl) / (2.0 * dx);
-        let dh_dz = (hu - hd) / (2.0 * dz);
+        let x_min = self.origin_xz.x;
+        let x_max = self.origin_xz.x + self.size_xz.x;
+        let z_min = self.origin_xz.y;
+        let z_max = self.origin_xz.y + self.size_xz.y;
+        let xc = x.clamp(x_min, x_max);
+        let zc = z.clamp(z_min, z_max);
+
+        let xl = (xc - dx).max(x_min);
+        let xr = (xc + dx).min(x_max);
+        let zd = (zc - dz).max(z_min);
+        let zu = (zc + dz).min(z_max);
+
+        let span_x = (xr - xl).max(1e-5);
+        let span_z = (zu - zd).max(1e-5);
+        let hl = self.sample_height_bilinear(xl, zc);
+        let hr = self.sample_height_bilinear(xr, zc);
+        let hd = self.sample_height_bilinear(xc, zd);
+        let hu = self.sample_height_bilinear(xc, zu);
+        let dh_dx = (hr - hl) / span_x;
+        let dh_dz = (hu - hd) / span_z;
         Vec3::new(-dh_dx, 1.0, -dh_dz).normalize_or_zero()
     }
 
@@ -270,7 +285,8 @@ impl TerrainGrid {
         }
     }
 
-    /// Evaluates walkability and cliff/step-up rules between `from_xz` and `to_xz`.
+    /// Evaluates walkability and cliff/step-up rules along the segment from `from_xz` to `to_xz`,
+    /// checking intermediate terrain obstacles as well as steep vertical drops.
     pub fn check_walkability(
         &self,
         from_xz: Vec2,
@@ -288,11 +304,42 @@ impl TerrainGrid {
         let h_from = self.sample_height_bilinear(from_xz.x, from_xz.y);
         let to_sample = self.sample_surface_frame(to_xz.x, to_xz.y);
         let step_delta_y = to_sample.height - h_from;
-        let is_cliff = to_sample.slope_deg > max_slope_deg;
-        let walkable = !is_cliff && step_delta_y <= max_step_up;
+
+        let horiz_dist = from_xz.distance(to_xz);
+        let spacing = self.cell_spacing();
+        let min_step = (spacing.x.min(spacing.y) * 0.5).max(1e-3);
+        let sub_steps = if horiz_dist > min_step {
+            ((horiz_dist / min_step).ceil() as usize).clamp(1, 64)
+        } else {
+            1
+        };
+
+        let mut max_slope_seen = to_sample.slope_deg;
+        let mut exceeds_step_up = step_delta_y > max_step_up;
+        let mut prev_h = h_from;
+        let sub_horiz = horiz_dist / sub_steps as f32;
+
+        for s in 1..=sub_steps {
+            let t = s as f32 / sub_steps as f32;
+            let p = from_xz.lerp(to_xz, t);
+            let sample = self.sample_surface_frame(p.x, p.y);
+            let dh = sample.height - prev_h;
+            if dh > max_step_up {
+                exceeds_step_up = true;
+            }
+            max_slope_seen = max_slope_seen.max(sample.slope_deg);
+            if sub_horiz > MATH_EPSILON {
+                let seg_slope_deg = dh.abs().atan2(sub_horiz).to_degrees();
+                max_slope_seen = max_slope_seen.max(seg_slope_deg);
+            }
+            prev_h = sample.height;
+        }
+
+        let is_cliff = max_slope_seen > max_slope_deg;
+        let walkable = !is_cliff && !exceeds_step_up;
         Ok(WalkabilityResult {
             walkable,
-            slope_deg: to_sample.slope_deg,
+            slope_deg: max_slope_seen,
             step_delta_y,
             is_cliff,
         })
@@ -312,6 +359,23 @@ impl TerrainGrid {
         ensure_finite_f32(strength)?;
         if radius <= MATH_EPSILON {
             return Err(CoreError::OutOfBounds);
+        }
+        match kind {
+            TerrainBrushKind::Flatten { target_height } => {
+                ensure_finite_f32(target_height)?;
+            }
+            TerrainBrushKind::Ramp {
+                start_xz,
+                start_h,
+                end_xz,
+                end_h,
+            } => {
+                ensure_finite_vec2(start_xz)?;
+                ensure_finite_vec2(end_xz)?;
+                ensure_finite_f32(start_h)?;
+                ensure_finite_f32(end_h)?;
+            }
+            TerrainBrushKind::Raise | TerrainBrushKind::Lower | TerrainBrushKind::Smooth => {}
         }
         let snapshot = matches!(kind, TerrainBrushKind::Smooth).then(|| self.heights.clone());
         let spacing = self.cell_spacing();
@@ -567,8 +631,9 @@ impl TerrainGrid {
                     break;
                 }
                 dir = dir.normalize();
-                gx += dir.x;
-                gz += dir.y;
+                let step_world = spacing.x.min(spacing.y).max(1e-3);
+                gx += (dir.x * step_world) / spacing.x.max(1e-3);
+                gz += (dir.y * step_world) / spacing.y.max(1e-3);
                 if gx < 0.0
                     || gz < 0.0
                     || gx > (self.cols - 1) as f32

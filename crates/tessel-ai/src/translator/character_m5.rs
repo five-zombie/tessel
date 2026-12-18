@@ -93,7 +93,12 @@ pub(super) fn execute_evaluate_balance(args: &Value, scene: &SceneState) -> Resu
             5.0
         } else if lower.contains("thigh") || lower.contains("femur") || lower.contains("upperleg") {
             7.0
-        } else if lower.contains("shin") || lower.contains("tibia") || lower.contains("lowerleg") {
+        } else if lower.contains("calf")
+            || lower.contains("shin")
+            || lower.contains("tibia")
+            || lower.contains("lowerleg")
+            || lower.contains("lower_leg")
+        {
             3.5
         } else {
             1.5
@@ -191,6 +196,7 @@ pub(super) fn execute_generate_gait_clip(
         fps,
         &clip_name,
     )?;
+    let actual_duration_secs = clip.duration_secs;
     let channels = clip.channels.len();
 
     history.execute(scene, Command::UpsertAnimationClip { clip, activate })?;
@@ -209,7 +215,7 @@ pub(super) fn execute_generate_gait_clip(
         "froude_number": summary.froude_number,
         "stride_length_m": summary.stride_length_m,
         "duty_factor": summary.duty_factor,
-        "duration_secs": duration_secs,
+        "duration_secs": actual_duration_secs,
         "channels": channels
     }))
 }
@@ -260,8 +266,11 @@ pub(super) fn execute_generate_action_clip(
             )
         }
         "side_hop" => {
-            let dir = match parse_opt_str(args, "direction")? {
-                Some("left") | Some("-x") => -1.0,
+            let dir = match parse_opt_str(args, "direction")?
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("left") | Some("-x") | Some("l") => -1.0,
                 _ => 1.0,
             };
             let params = SideHopParams {

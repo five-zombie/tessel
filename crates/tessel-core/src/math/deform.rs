@@ -204,6 +204,8 @@ pub fn deform_mesh_bend(
     for v in &mut out.vertices {
         *v = deform_point_bend(*v, bmin, bmax, params)?;
     }
+    out.proxy_normals.clear();
+    out.mark_dirty();
     Ok(out)
 }
 
@@ -251,6 +253,8 @@ pub fn deform_mesh_twist(
     for v in &mut out.vertices {
         *v = deform_point_twist(*v, bmin, bmax, params)?;
     }
+    out.proxy_normals.clear();
+    out.mark_dirty();
     Ok(out)
 }
 
@@ -301,6 +305,8 @@ pub fn deform_mesh_taper(
     for v in &mut out.vertices {
         *v = deform_point_taper(*v, bmin, bmax, params)?;
     }
+    out.proxy_normals.clear();
+    out.mark_dirty();
     Ok(out)
 }
 
@@ -345,6 +351,9 @@ impl FfdLattice3D {
     ) -> Result<Self, CoreError> {
         let bmin = ensure_finite_vec3(bounds_min)?;
         let bmax = ensure_finite_vec3(bounds_max)?;
+        if bmin.x > bmax.x || bmin.y > bmax.y || bmin.z > bmax.z {
+            return Err(CoreError::OutOfBounds);
+        }
         for &d in &dims {
             if !(MIN_FFD_AXIS_POINTS..=MAX_FFD_AXIS_POINTS).contains(&d) {
                 return Err(CoreError::OutOfBounds);
@@ -472,6 +481,8 @@ pub fn deform_mesh_ffd(
     for v in &mut out.vertices {
         *v = lattice.deform_point(*v)?;
     }
+    out.proxy_normals.clear();
+    out.mark_dirty();
     Ok(out)
 }
 
@@ -527,7 +538,19 @@ pub fn compute_angle_weighted_miter_offsets(
         if len < 3 {
             continue;
         }
-        // Newell normal for robust n-gon orientation.
+        // Centroid-relative Newell normal for robust n-gon orientation far from origin (`IM-28`).
+        let mut centroid = Vec3::ZERO;
+        let mut valid_c = 0usize;
+        for &vi in &face.vertices {
+            if let Some(&v) = mesh.vertices.get(vi) {
+                centroid += v;
+                valid_c += 1;
+            }
+        }
+        if valid_c < 3 {
+            continue;
+        }
+        centroid /= valid_c as f32;
         let mut fn_acc = Vec3::ZERO;
         for i in 0..len {
             let (Some(&a), Some(&b)) = (
@@ -536,7 +559,7 @@ pub fn compute_angle_weighted_miter_offsets(
             ) else {
                 continue;
             };
-            fn_acc += a.cross(b);
+            fn_acc += (a - centroid).cross(b - centroid);
         }
         let fn_unit = fn_acc.normalize_or_zero();
         if fn_unit.length_squared() < 1e-10 {
@@ -570,15 +593,23 @@ pub fn compute_angle_weighted_miter_offsets(
             offsets[i] = Vec3::ZERO;
             continue;
         }
-        // Compute exact miter length factor so perpendicular distance to adjacent faces equals thickness.
+        // Compute miter length factor so perpendicular distance to adjacent faces equals thickness,
+        // clamping sharp creases (`dot <= 1e-3`) directly to `miter_limit` instead of skipping them.
         let mut min_cos = 1.0f32;
+        let mut hit_sharp_crease = false;
         for &fn_unit in &face_normals[i] {
             let d = n.dot(fn_unit);
-            if d > 1e-3 {
+            if d <= 1e-3 {
+                hit_sharp_crease = true;
+            } else {
                 min_cos = min_cos.min(d);
             }
         }
-        let raw_miter = 1.0 / min_cos.max(1e-3);
+        let raw_miter = if hit_sharp_crease {
+            miter_limit + 1.0
+        } else {
+            1.0 / min_cos.max(1e-3)
+        };
         let miter = if raw_miter > miter_limit {
             clamped_count += 1;
             miter_limit
@@ -694,6 +725,8 @@ pub fn solidify_mesh_shell(
         }
     }
 
+    out.proxy_normals.clear();
+    out.mark_dirty();
     Ok(ShellSolidifyResult {
         mesh: out,
         outer_face_count,

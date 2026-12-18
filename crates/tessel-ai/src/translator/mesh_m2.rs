@@ -10,17 +10,19 @@ use serde_json::{json, Value};
 use tessel_core::math::{
     apply_height_emboss_to_mesh, generate_beveled_cube_mesh, generate_blade_mesh,
     generate_creeping_roots_mesh, generate_half_cylinder_mesh, generate_knife_cut_mesh,
-    generate_quad_sphere_mesh, generate_sdf_cutout_mesh, generate_weld_seam_mesh,
-    ridged_vein_noise_3d, BeveledCubeParams, BladeFullerParams, BladeGrindKind, BladeParams,
-    BladeSerrationParams, BladeTipKind, CreepingRootParams, CutoutFaceAxis, GrooveProfileKind,
-    HalfCylinderParams, KnifeCutParams, OrganicCutoutBase, QuadSphereParams, SdfCutoutKind,
-    SdfCutoutParams, WeldSeamParams, MAX_BEVEL_EDGE_SEGMENTS, MAX_CRAWL_STEPS,
-    MAX_KNIFE_CUT_POINTS, MAX_RELIEF_BRANCH_DEPTH, MAX_SDF_LOCAL_AXIS_RES, MAX_SUPERELLIPSE_K,
-    MAX_SURFACE_DEFORM_SUBDIVISIONS, MIN_SUPERELLIPSE_K,
+    generate_quad_sphere_mesh, generate_sdf_cutout_mesh, generate_surface_veins_mesh,
+    generate_weld_seam_mesh, ridged_vein_noise_3d, BeveledCubeParams, BladeFullerParams,
+    BladeGrindKind, BladeParams, BladeSerrationParams, BladeTipKind, CreepingRootParams,
+    CutoutFaceAxis, GrooveProfileKind, HalfCylinderParams, KnifeCutParams, OrganicCutoutBase,
+    QuadSphereParams, SdfCutoutKind, SdfCutoutParams, VeinProfileKind, WeldSeamParams,
+    MAX_BEVEL_EDGE_SEGMENTS, MAX_CRAWL_STEPS, MAX_KNIFE_CUT_POINTS, MAX_RELIEF_BRANCH_DEPTH,
+    MAX_SDF_LOCAL_AXIS_RES, MAX_SUPERELLIPSE_K, MAX_SURFACE_DEFORM_SUBDIVISIONS,
+    MIN_SUPERELLIPSE_K,
 };
 use tessel_core::{
-    apply_primitive_anchor, validate_mesh_topology, Command, GroupPath, HistoryStack, LowPolyMesh,
-    NodeId, PaletteIndex, PrimitiveAnchor, SceneState,
+    apply_primitive_anchor, check_generated_triangle_limit, validate_mesh_topology, Command,
+    GroupPath, HistoryStack, LowPolyMesh, NodeId, PaletteIndex, PrimitiveAnchor, SceneState,
+    Transform,
 };
 
 use super::guards::execute_node_creation;
@@ -196,12 +198,49 @@ fn parse_palette_field(args: &Value, field: &str, default: u8) -> Result<Palette
     }
 }
 
-fn apply_optional_transform(
+/// Returns `true` when `mesh` is an axis-aligned rectangular box whose faces are axis-aligned
+/// and whose vertices lie on the 6 planes of its own AABB (`IM-10` non-destructive host guard).
+fn is_axis_aligned_box_mesh(mesh: &LowPolyMesh) -> bool {
+    if mesh.vertices.len() < 8 || mesh.faces.len() < 6 || mesh.triangle_count() > 12 {
+        return false;
+    }
+    let (lo, hi) = mesh.bounds();
+    let ext = hi - lo;
+    if ext.min_element() <= 1e-5 {
+        return false;
+    }
+    let tol = ext.max_element() * 1e-3 + 1e-4;
+    for &v in &mesh.vertices {
+        let on_x = (v.x - lo.x).abs() <= tol || (v.x - hi.x).abs() <= tol;
+        let on_y = (v.y - lo.y).abs() <= tol || (v.y - hi.y).abs() <= tol;
+        let on_z = (v.z - lo.z).abs() <= tol || (v.z - hi.z).abs() <= tol;
+        if !(on_x && on_y && on_z) {
+            return false;
+        }
+    }
+    for face in &mesh.faces {
+        if face.vertices.len() < 3 {
+            return false;
+        }
+        let (Some(&p0), Some(&p1), Some(&p2)) = (
+            mesh.vertices.get(face.vertices[0]),
+            mesh.vertices.get(face.vertices[1]),
+            mesh.vertices.get(face.vertices[2]),
+        ) else {
+            return false;
+        };
+        let n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
+        if n.length_squared() < 1e-6 || n.abs().max_element() < 0.995 {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_optional_transform_patch(
     args: &Value,
-    node_id: NodeId,
-    scene: &mut SceneState,
-    history: &mut HistoryStack,
-) -> Result<(), AiError> {
+    base: Transform,
+) -> Result<Option<Transform>, AiError> {
     let pos = parse_opt_vec3(args, "position")?;
     let rot = if args.get("rotation_deg").is_some_and(|v| !v.is_null()) {
         Some(parse_rotation_deg(args)?)
@@ -210,13 +249,9 @@ fn apply_optional_transform(
     };
     let sc = parse_opt_vec3(args, "scale")?;
     if pos.is_none() && rot.is_none() && sc.is_none() {
-        return Ok(());
+        return Ok(None);
     }
-    let mut transform = scene
-        .nodes
-        .get(&node_id)
-        .map(|n| n.transform)
-        .unwrap_or_default();
+    let mut transform = base;
     if let Some(p) = pos {
         transform.translation = p;
     }
@@ -226,8 +261,7 @@ fn apply_optional_transform(
     if let Some(s) = sc {
         transform.scale = s;
     }
-    history.execute(scene, Command::SetNodeTransform { node_id, transform })?;
-    Ok(())
+    Ok(Some(transform))
 }
 
 fn commit_new_or_replaced_mesh(
@@ -240,14 +274,29 @@ fn commit_new_or_replaced_mesh(
     target_group: Option<&GroupPath>,
 ) -> Result<NodeId, AiError> {
     if let Some(nid) = replace_node_id {
-        history.execute(
-            scene,
-            Command::ReplaceLowPolyMesh {
-                node_id: nid,
-                mesh: Box::new(mesh),
-            },
-        )?;
-        apply_optional_transform(args, nid, scene, history)?;
+        let base_tr = scene
+            .nodes
+            .get(&nid)
+            .map(|n| n.transform)
+            .unwrap_or_default();
+        let replace_cmd = Command::ReplaceLowPolyMesh {
+            node_id: nid,
+            mesh: Box::new(mesh),
+        };
+        if let Some(transform) = parse_optional_transform_patch(args, base_tr)? {
+            history.execute(
+                scene,
+                Command::Transaction(vec![
+                    replace_cmd,
+                    Command::SetNodeTransform {
+                        node_id: nid,
+                        transform,
+                    },
+                ]),
+            )?;
+        } else {
+            history.execute(scene, replace_cmd)?;
+        }
         Ok(nid)
     } else {
         let name = parse_opt_str(args, "name")?
@@ -255,21 +304,52 @@ fn commit_new_or_replaced_mesh(
             .filter(|s| !s.is_empty())
             .unwrap_or(default_name)
             .to_string();
-        execute_node_creation(
-            history,
-            scene,
-            Command::ImportLowPolyMesh {
-                name,
-                mesh: Box::new(mesh),
-            },
-            target_group,
-            None,
-        )?;
-        let nid = scene
-            .selected_node
-            .ok_or_else(|| AiError::InvalidArguments("failed to create low-poly mesh".into()))?;
-        apply_optional_transform(args, nid, scene, history)?;
-        Ok(nid)
+        let import_cmd = Command::ImportLowPolyMesh {
+            name,
+            mesh: Box::new(mesh),
+        };
+        let transform_opt = parse_optional_transform_patch(args, Transform::default())?;
+        if let Some(transform) = transform_opt {
+            let predicted_id = NodeId(scene.next_node_id());
+            let create_cmd = if scene.is_studio_workspace() {
+                let resolved_child = target_group
+                    .filter(|gp| gp.is_studio_direct_child_group())
+                    .cloned()
+                    .or_else(|| {
+                        scene.selected_node.and_then(|nid| {
+                            tessel_core::resolve_studio_child_group_for_node(scene, nid)
+                        })
+                    })
+                    .ok_or_else(|| {
+                        AiError::Core(tessel_core::CoreError::StudioHierarchyViolation(
+                            "TesselStudio requires creating objects inside a registered Child Group ('group-scenes/<main>/<child>'); select a Child Group or pass group_path via tessel_change".into(),
+                        ))
+                    })?;
+                Command::CreateInStudioChildGroup {
+                    child_group_path: resolved_child,
+                    parent_node: None,
+                    command: Box::new(import_cmd),
+                }
+            } else {
+                import_cmd
+            };
+            history.execute(
+                scene,
+                Command::Transaction(vec![
+                    create_cmd,
+                    Command::SetNodeTransform {
+                        node_id: predicted_id,
+                        transform,
+                    },
+                ]),
+            )?;
+            Ok(predicted_id)
+        } else {
+            execute_node_creation(history, scene, import_cmd, target_group, None)?;
+            scene
+                .selected_node
+                .ok_or_else(|| AiError::InvalidArguments("failed to create low-poly mesh".into()))
+        }
     }
 }
 
@@ -426,9 +506,15 @@ pub(super) fn execute_sdf_cutout(
 ) -> Result<Value, AiError> {
     let replace_node_id = resolve_optional_single_node_id(args, "node_id", "node_name", scene)?;
     if let Some(nid) = replace_node_id {
-        if !scene.lowpoly_meshes.contains_key(&nid) {
+        let Some(existing) = scene.lowpoly_meshes.get(&nid) else {
             return Err(AiError::InvalidArguments(format!(
                 "node {} is not a Low-Poly mesh",
+                nid.0
+            )));
+        };
+        if !is_axis_aligned_box_mesh(existing) {
+            return Err(AiError::InvalidArguments(format!(
+                "node {} is not an axis-aligned box host; refusing destructive overwrite of existing geometry with a regenerated cutout box (omit 'node_id' to create a new cutout box or use CSG boolean)",
                 nid.0
             )));
         }
@@ -627,9 +713,15 @@ pub(super) fn execute_engrave_knife_cut(
 ) -> Result<Value, AiError> {
     let replace_node_id = resolve_optional_single_node_id(args, "node_id", "node_name", scene)?;
     if let Some(nid) = replace_node_id {
-        if !scene.lowpoly_meshes.contains_key(&nid) {
+        let Some(existing) = scene.lowpoly_meshes.get(&nid) else {
             return Err(AiError::InvalidArguments(format!(
                 "node {} is not a Low-Poly mesh",
+                nid.0
+            )));
+        };
+        if !is_axis_aligned_box_mesh(existing) {
+            return Err(AiError::InvalidArguments(format!(
+                "node {} is not an axis-aligned box host; refusing destructive overwrite of existing geometry with a regenerated cutout box (omit 'node_id' to create a new cutout box or use CSG boolean)",
                 nid.0
             )));
         }
@@ -778,26 +870,32 @@ pub(super) fn execute_create_surface_relief(
             let curl_strength = parse_opt_f32_finite(args, "curl_strength", 0.18)?;
             let seed = args.get("seed").and_then(Value::as_u64).unwrap_or(42);
 
-            let res = generate_creeping_roots_mesh(
-                host_mesh.as_deref(),
-                &CreepingRootParams {
-                    start_point,
-                    start_direction,
-                    base_radius,
-                    taper_exponent,
-                    step_size,
-                    steps,
-                    branch_depth,
-                    branch_angle_deg,
-                    branch_ratio,
-                    embed_fraction,
-                    radial_sides,
-                    curl_strength,
-                    seed,
-                    material,
-                    max_triangles,
-                },
-            )?;
+            let crawl_params = CreepingRootParams {
+                start_point,
+                start_direction,
+                base_radius,
+                taper_exponent,
+                step_size,
+                steps,
+                branch_depth,
+                branch_angle_deg,
+                branch_ratio,
+                embed_fraction,
+                radial_sides,
+                curl_strength,
+                seed,
+                material,
+                max_triangles,
+            };
+            let res = if kind == "veins" {
+                generate_surface_veins_mesh(
+                    host_mesh.as_deref(),
+                    &crawl_params,
+                    VeinProfileKind::Cosine,
+                )?
+            } else {
+                generate_creeping_roots_mesh(host_mesh.as_deref(), &crawl_params)?
+            };
             let default_name = if kind == "veins" {
                 "SurfaceVeins"
             } else {
@@ -886,6 +984,18 @@ pub(super) fn execute_create_surface_relief(
                 ridged_vein_noise_3d(Vec3::new(uv.x, uv.y, 0.0), freq, power, seed)
             })?;
             let replace_in_place = parse_opt_bool_default(args, "in_place", false)?;
+            let hard_limit = if replace_in_place {
+                target_id
+                    .map(|tid| effective_node_max_triangles(scene, tid, max_triangles))
+                    .unwrap_or(max_triangles)
+            } else {
+                max_triangles
+            };
+            check_generated_triangle_limit(
+                "surface_relief_emboss",
+                embossed.triangle_count(),
+                hard_limit,
+            )?;
             let replace_id = if replace_in_place { target_id } else { None };
             let node_id = commit_new_or_replaced_mesh(
                 args,

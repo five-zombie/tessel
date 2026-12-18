@@ -69,24 +69,46 @@ pub fn look_at_quat(eye: Vec3, target: Vec3, up: Vec3) -> Result<Quat, CoreError
     quat_from_direction(target - eye, Some(up))
 }
 
-/// Converts Euler angles in degrees to a normalized quaternion using the specified `EulerRot` order.
+/// Converts Euler angles `[rx_deg, ry_deg, rz_deg]` (always indexed as X, Y, Z axes) to a
+/// normalized quaternion using the specified `EulerRot` rotation order.
 pub fn euler_deg_to_quat(deg: Vec3, order: EulerRot) -> Result<Quat, CoreError> {
     ensure_finite_vec3(deg)?;
-    let rad = Vec3::new(deg.x.to_radians(), deg.y.to_radians(), deg.z.to_radians());
-    let q = Quat::from_euler(order, rad.x, rad.y, rad.z);
+    let rx = deg.x.to_radians();
+    let ry = deg.y.to_radians();
+    let rz = deg.z.to_radians();
+    let (a, b, c) = match order {
+        EulerRot::XYZ | EulerRot::XYZEx => (rx, ry, rz),
+        EulerRot::XZY | EulerRot::XZYEx => (rx, rz, ry),
+        EulerRot::YXZ | EulerRot::YXZEx => (ry, rx, rz),
+        EulerRot::YZX | EulerRot::YZXEx => (ry, rz, rx),
+        EulerRot::ZXY | EulerRot::ZXYEx => (rz, rx, ry),
+        EulerRot::ZYX | EulerRot::ZYXEx => (rz, ry, rx),
+        _ => (rx, ry, rz),
+    };
+    let q = Quat::from_euler(order, a, b, c);
     if !q.is_finite() || q.length_squared() <= DET_EPSILON {
         return Err(CoreError::OutOfBounds);
     }
     Ok(q.normalize())
 }
 
-/// Converts a quaternion to Euler angles in degrees using the specified `EulerRot` order.
+/// Converts a quaternion to Euler angles `[rx_deg, ry_deg, rz_deg]` (always indexed as X, Y, Z
+/// axes) using the specified `EulerRot` rotation order.
 pub fn quat_to_euler_deg(q: Quat, order: EulerRot) -> Result<Vec3, CoreError> {
     if !q.is_finite() || q.length_squared() <= DET_EPSILON {
         return Err(CoreError::OutOfBounds);
     }
     let (a, b, c) = q.normalize().to_euler(order);
-    let deg = Vec3::new(a.to_degrees(), b.to_degrees(), c.to_degrees());
+    let (rx, ry, rz) = match order {
+        EulerRot::XYZ | EulerRot::XYZEx => (a, b, c),
+        EulerRot::XZY | EulerRot::XZYEx => (a, c, b),
+        EulerRot::YXZ | EulerRot::YXZEx => (b, a, c),
+        EulerRot::YZX | EulerRot::YZXEx => (c, a, b),
+        EulerRot::ZXY | EulerRot::ZXYEx => (b, c, a),
+        EulerRot::ZYX | EulerRot::ZYXEx => (c, b, a),
+        _ => (a, b, c),
+    };
+    let deg = Vec3::new(rx.to_degrees(), ry.to_degrees(), rz.to_degrees());
     ensure_finite_vec3(deg)
 }
 
@@ -133,15 +155,26 @@ pub fn local_to_world_point(world_matrix: Mat4, local_point: Vec3) -> Result<Vec
     ensure_finite_vec3(world_matrix.transform_point3(local_point))
 }
 
+/// Minimum 4x4/3x3 determinant floor aligned with [`MIN_SCALE`] (`MIN_SCALE^3 = 1e-15`).
+const MIN_SCALE_DET: f32 = MIN_SCALE * MIN_SCALE * MIN_SCALE;
+
+#[inline]
+fn safe_invert_mat4(m: Mat4) -> Result<Mat4, CoreError> {
+    ensure_finite_mat4(m)?;
+    let det = m.determinant();
+    if !det.is_finite() || det.abs() <= MIN_SCALE_DET {
+        return Err(CoreError::OutOfBounds);
+    }
+    let inv = m.inverse();
+    ensure_finite_mat4(inv)
+}
+
 /// Transforms a world-space point into local space via `world_matrix.inverse()`.
 #[inline]
 pub fn world_to_local_point(world_matrix: Mat4, world_point: Vec3) -> Result<Vec3, CoreError> {
-    ensure_finite_mat4(world_matrix)?;
     ensure_finite_vec3(world_point)?;
-    if world_matrix.determinant().abs() <= DET_EPSILON {
-        return Err(CoreError::OutOfBounds);
-    }
-    ensure_finite_vec3(world_matrix.inverse().transform_point3(world_point))
+    let inv = safe_invert_mat4(world_matrix)?;
+    ensure_finite_vec3(inv.transform_point3(world_point))
 }
 
 /// Transforms a local-space direction vector into world space (ignores translation).
@@ -155,12 +188,9 @@ pub fn local_to_world_dir(world_matrix: Mat4, local_dir: Vec3) -> Result<Vec3, C
 /// Transforms a world-space direction vector into local space (ignores translation).
 #[inline]
 pub fn world_to_local_dir(world_matrix: Mat4, world_dir: Vec3) -> Result<Vec3, CoreError> {
-    ensure_finite_mat4(world_matrix)?;
     ensure_finite_vec3(world_dir)?;
-    if world_matrix.determinant().abs() <= DET_EPSILON {
-        return Err(CoreError::OutOfBounds);
-    }
-    ensure_finite_vec3(world_matrix.inverse().transform_vector3(world_dir))
+    let inv = safe_invert_mat4(world_matrix)?;
+    ensure_finite_vec3(inv.transform_vector3(world_dir))
 }
 
 /// Computes `child_local` from `child_world` and `new_parent_world` (`new_parent_world^-1 * child_world`).
@@ -169,11 +199,8 @@ pub fn world_to_parent_local_matrix(
     new_parent_world: Mat4,
 ) -> Result<Mat4, CoreError> {
     ensure_finite_mat4(child_world)?;
-    ensure_finite_mat4(new_parent_world)?;
-    if new_parent_world.determinant().abs() <= DET_EPSILON {
-        return Err(CoreError::OutOfBounds);
-    }
-    ensure_finite_mat4(new_parent_world.inverse() * child_world)
+    let inv_parent = safe_invert_mat4(new_parent_world)?;
+    ensure_finite_mat4(inv_parent * child_world)
 }
 
 /// Computes `child_world = parent_world * local`.
@@ -187,23 +214,26 @@ pub fn parent_local_to_world_matrix(
     ensure_finite_mat4(parent_world * local_matrix)
 }
 
-/// Computes the 3×3 normal matrix `(M_3x3^-1)^T`, safe under non-uniform scale and reflection.
+/// Computes the 3×3 normal matrix `(M_3x3^-1)^T`, safe under non-uniform/sub-5mm scale and reflection.
 ///
-/// Rejects singular/zero-scale matrices where any axis collapses below [`MIN_SCALE`].
+/// Rejects singular/zero-scale matrices where any axis collapses below [`MIN_SCALE`] or axes become
+/// coplanar (scale-normalized determinant `<= MATH_EPSILON`).
 pub fn safe_normal_matrix(model_matrix: Mat4) -> Result<Mat3, CoreError> {
     ensure_finite_mat4(model_matrix)?;
     let m3 = Mat3::from_mat4(model_matrix);
-    if m3.x_axis.length() < MIN_SCALE
-        || m3.y_axis.length() < MIN_SCALE
-        || m3.z_axis.length() < MIN_SCALE
-    {
+    let lx = m3.x_axis.length();
+    let ly = m3.y_axis.length();
+    let lz = m3.z_axis.length();
+    if lx < MIN_SCALE || ly < MIN_SCALE || lz < MIN_SCALE {
         return Err(CoreError::OutOfBounds);
     }
-    let det = m3.determinant();
-    if !det.is_finite() || det.abs() <= DET_EPSILON {
+    let unit_basis = Mat3::from_cols(m3.x_axis / lx, m3.y_axis / ly, m3.z_axis / lz);
+    let unit_det = unit_basis.determinant();
+    if !unit_det.is_finite() || unit_det.abs() <= MATH_EPSILON {
         return Err(CoreError::OutOfBounds);
     }
-    let nmat = m3.inverse().transpose();
+    let u_inv = unit_basis.inverse();
+    let nmat = Mat3::from_cols(u_inv.row(0) / lx, u_inv.row(1) / ly, u_inv.row(2) / lz);
     if !nmat.is_finite() {
         return Err(CoreError::OutOfBounds);
     }

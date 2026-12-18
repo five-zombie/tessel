@@ -418,14 +418,78 @@ pub fn obb_clearance_and_penetration(a: &Obb3, b: &Obb3) -> ClearanceReport {
         };
     }
 
-    // Converge Euclidean closest points between two convex OBBs via alternating projection.
-    let mut pa = a.center;
-    let mut pb = b.center;
-    for _ in 0..16 {
-        pb = b.closest_point(pa);
-        pa = a.closest_point(pb);
+    // Exact Euclidean closest pair between two separated OBBs:
+    // check all 8 vertices of each OBB against the opposite OBB plus all 12x12 edge pairs.
+    let corners_of = |obb: &Obb3, axes: [Vec3; 3]| -> [Vec3; 8] {
+        let ex = axes[0] * obb.half_extents.x;
+        let ey = axes[1] * obb.half_extents.y;
+        let ez = axes[2] * obb.half_extents.z;
+        [
+            obb.center - ex - ey - ez,
+            obb.center + ex - ey - ez,
+            obb.center - ex + ey - ez,
+            obb.center + ex + ey - ez,
+            obb.center - ex - ey + ez,
+            obb.center + ex - ey + ez,
+            obb.center - ex + ey + ez,
+            obb.center + ex + ey + ez,
+        ]
+    };
+    const EDGES: [(usize, usize); 12] = [
+        (0, 1),
+        (2, 3),
+        (4, 5),
+        (6, 7),
+        (0, 2),
+        (1, 3),
+        (4, 6),
+        (5, 7),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+    ];
+
+    let ca = corners_of(a, axes_a);
+    let cb = corners_of(b, axes_b);
+
+    let mut best_pa = a.center;
+    let mut best_pb = b.center;
+    let mut best_dist_sq = f32::INFINITY;
+
+    for &va in &ca {
+        let pb = b.closest_point(va);
+        let d_sq = va.distance_squared(pb);
+        if d_sq < best_dist_sq {
+            best_dist_sq = d_sq;
+            best_pa = va;
+            best_pb = pb;
+        }
     }
-    let diff = pb - pa;
+    for &vb in &cb {
+        let pa = a.closest_point(vb);
+        let d_sq = pa.distance_squared(vb);
+        if d_sq < best_dist_sq {
+            best_dist_sq = d_sq;
+            best_pa = pa;
+            best_pb = vb;
+        }
+    }
+    for &(ea0, ea1) in &EDGES {
+        let p1 = ca[ea0];
+        let q1 = ca[ea1];
+        for &(eb0, eb1) in &EDGES {
+            let (pa, pb) = closest_points_segments_3d(p1, q1, cb[eb0], cb[eb1]);
+            let d_sq = pa.distance_squared(pb);
+            if d_sq < best_dist_sq {
+                best_dist_sq = d_sq;
+                best_pa = pa;
+                best_pb = pb;
+            }
+        }
+    }
+
+    let diff = best_pb - best_pa;
     let clearance = diff.length();
     let axis = if clearance > MATH_EPSILON {
         diff / clearance
@@ -438,6 +502,48 @@ pub fn obb_clearance_and_penetration(a: &Obb3, b: &Obb3) -> ClearanceReport {
         penetration_depth: 0.0,
         axis,
     }
+}
+
+/// Exact closest points `(c1, c2)` between two 3D line segments `[p1, q1]` and `[p2, q2]`
+/// (Christer Ericson, Real-Time Collision Detection §5.1.9).
+fn closest_points_segments_3d(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (Vec3, Vec3) {
+    const EPS: f32 = 1e-10;
+    let d1 = q1 - p1;
+    let d2 = q2 - p2;
+    let r = p1 - p2;
+    let a = d1.dot(d1);
+    let e = d2.dot(d2);
+    let f = d2.dot(r);
+
+    let (s, t) = if a <= EPS && e <= EPS {
+        (0.0, 0.0)
+    } else if a <= EPS {
+        (0.0, (f / e).clamp(0.0, 1.0))
+    } else {
+        let c = d1.dot(r);
+        if e <= EPS {
+            ((-c / a).clamp(0.0, 1.0), 0.0)
+        } else {
+            let b = d1.dot(d2);
+            let denom = a * e - b * b;
+            let mut s = if denom.abs() > EPS {
+                ((b * f - c * e) / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let mut t = (b * s + f) / e;
+            if t < 0.0 {
+                t = 0.0;
+                s = (-c / a).clamp(0.0, 1.0);
+            } else if t > 1.0 {
+                t = 1.0;
+                s = ((b - c) / a).clamp(0.0, 1.0);
+            }
+            (s, t)
+        }
+    };
+
+    (p1 + d1 * s, p2 + d2 * t)
 }
 
 /// Computes the vertical Y translation delta required to rest `object_min_y` on `surface_y + margin`.
@@ -535,13 +641,39 @@ impl<T> SpatialHashGrid3D<T> {
     }
 
     pub fn query_radius(&self, center: Vec3, radius: f32) -> Vec<&T> {
-        if !center.is_finite() || !radius.is_finite() || radius < 0.0 {
+        if !center.is_finite() || !radius.is_finite() || radius < 0.0 || self.cells.is_empty() {
             return Vec::new();
         }
-        let min_c = self.cell_key(center - Vec3::splat(radius));
-        let max_c = self.cell_key(center + Vec3::splat(radius));
         let r_sq = radius * radius;
         let mut out = Vec::new();
+        let min_p = center - Vec3::splat(radius);
+        let max_p = center + Vec3::splat(radius);
+        if !min_p.is_finite() || !max_p.is_finite() {
+            for bucket in self.cells.values() {
+                for (pos, item) in bucket {
+                    if pos.distance_squared(center) <= r_sq {
+                        out.push(item);
+                    }
+                }
+            }
+            return out;
+        }
+        let min_c = self.cell_key(min_p);
+        let max_c = self.cell_key(max_p);
+        let dx = (max_c.0 as i64 - min_c.0 as i64 + 1).max(0) as u64;
+        let dy = (max_c.1 as i64 - min_c.1 as i64 + 1).max(0) as u64;
+        let dz = (max_c.2 as i64 - min_c.2 as i64 + 1).max(0) as u64;
+        let span_cells = dx.saturating_mul(dy).saturating_mul(dz);
+        if span_cells > (self.cells.len() as u64).max(64) {
+            for bucket in self.cells.values() {
+                for (pos, item) in bucket {
+                    if pos.distance_squared(center) <= r_sq {
+                        out.push(item);
+                    }
+                }
+            }
+            return out;
+        }
         for z in min_c.2..=max_c.2 {
             for y in min_c.1..=max_c.1 {
                 for x in min_c.0..=max_c.0 {
@@ -559,9 +691,26 @@ impl<T> SpatialHashGrid3D<T> {
     }
 
     pub fn query_aabb(&self, bounds: &Aabb3) -> Vec<&T> {
+        if self.cells.is_empty() {
+            return Vec::new();
+        }
         let min_c = self.cell_key(bounds.min);
         let max_c = self.cell_key(bounds.max);
+        let dx = (max_c.0 as i64 - min_c.0 as i64 + 1).max(0) as u64;
+        let dy = (max_c.1 as i64 - min_c.1 as i64 + 1).max(0) as u64;
+        let dz = (max_c.2 as i64 - min_c.2 as i64 + 1).max(0) as u64;
+        let span_cells = dx.saturating_mul(dy).saturating_mul(dz);
         let mut out = Vec::new();
+        if span_cells > (self.cells.len() as u64).max(64) {
+            for bucket in self.cells.values() {
+                for (pos, item) in bucket {
+                    if bounds.contains_point(*pos) {
+                        out.push(item);
+                    }
+                }
+            }
+            return out;
+        }
         for z in min_c.2..=max_c.2 {
             for y in min_c.1..=max_c.1 {
                 for x in min_c.0..=max_c.0 {
@@ -684,13 +833,65 @@ pub fn voxel_occupancy_ratio(filled_voxels: usize, dims: [u32; 3]) -> f32 {
     (filled_voxels as f64 / total as f64) as f32
 }
 
-/// Footprint coverage ratio XZ (`sum(footprint_area) / region_area`) (`§2.2`).
+/// Footprint coverage ratio XZ (`union_area(footprints) / region_area`, deduplicating overlaps) (`§2.2`).
 pub fn footprint_coverage_ratio_xz(footprints: &[Aabb2], region_area: f32) -> f32 {
-    if !region_area.is_finite() || region_area <= MATH_EPSILON {
+    if !region_area.is_finite() || region_area <= MATH_EPSILON || footprints.is_empty() {
         return 0.0;
     }
-    let sum_area: f32 = footprints.iter().map(Aabb2::area).sum();
-    sum_area / region_area
+    let valid: Vec<Aabb2> = footprints
+        .iter()
+        .copied()
+        .filter(|b| {
+            b.min.is_finite() && b.max.is_finite() && b.max.x > b.min.x && b.max.y > b.min.y
+        })
+        .collect();
+    if valid.is_empty() {
+        return 0.0;
+    }
+    let mut xs: Vec<f32> = Vec::with_capacity(valid.len() * 2);
+    for b in &valid {
+        xs.push(b.min.x);
+        xs.push(b.max.x);
+    }
+    xs.sort_by(f32::total_cmp);
+    xs.dedup_by(|a, b| (*a - *b).abs() <= MATH_EPSILON);
+
+    let mut union_area = 0.0_f32;
+    let mut intervals: Vec<(f32, f32)> = Vec::new();
+    for pair in xs.windows(2) {
+        let x0 = pair[0];
+        let x1 = pair[1];
+        let dx = x1 - x0;
+        if dx <= MATH_EPSILON {
+            continue;
+        }
+        let x_mid = 0.5 * (x0 + x1);
+        intervals.clear();
+        for b in &valid {
+            if b.min.x <= x_mid && b.max.x >= x_mid {
+                intervals.push((b.min.y, b.max.y));
+            }
+        }
+        if intervals.is_empty() {
+            continue;
+        }
+        intervals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        let mut cur_lo = intervals[0].0;
+        let mut cur_hi = intervals[0].1;
+        let mut covered_y = 0.0_f32;
+        for &(lo, hi) in intervals.iter().skip(1) {
+            if lo <= cur_hi {
+                cur_hi = cur_hi.max(hi);
+            } else {
+                covered_y += cur_hi - cur_lo;
+                cur_lo = lo;
+                cur_hi = hi;
+            }
+        }
+        covered_y += cur_hi - cur_lo;
+        union_area += dx * covered_y;
+    }
+    union_area / region_area
 }
 
 /// Spatial pattern classification derived from Nearest-Neighbor Index `R_NN` (`§2.2`).

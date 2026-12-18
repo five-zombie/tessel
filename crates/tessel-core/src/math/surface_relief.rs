@@ -5,7 +5,7 @@ use glam::{Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::mesh::{check_generated_triangle_limit, Face, LowPolyMesh};
+use crate::mesh::{check_generated_triangle_limit, Face, LowPolyMesh, MeshBvh};
 use crate::palette::PaletteIndex;
 
 use super::nano::{ensure_finite_f32, ensure_finite_vec3, MATH_EPSILON};
@@ -227,7 +227,11 @@ fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
 }
 
 /// Projects `query` onto the closest surface point and outward normal on `host` (`LowPolyMesh`).
+/// Uses BVH branch-and-bound pruning for larger meshes (`IM-12`).
 pub fn closest_point_on_mesh(host: &LowPolyMesh, query: Vec3) -> Option<(Vec3, Vec3)> {
+    if host.faces.len() > 24 {
+        return MeshBvh::from_mesh(host).closest_point(query);
+    }
     let mut best_dist_sq = f32::INFINITY;
     let mut best: Option<(Vec3, Vec3)> = None;
 
@@ -286,9 +290,10 @@ pub fn crawl_surface_branches(
         return Err(CoreError::OutOfBounds);
     }
 
+    let host_bvh = host.map(MeshBvh::from_mesh);
     let project = |p: Vec3, fallback_n: Vec3| -> (Vec3, Vec3) {
-        if let Some(mesh) = host {
-            if let Some((cp, cn)) = closest_point_on_mesh(mesh, p) {
+        if let Some(ref bvh) = host_bvh {
+            if let Some((cp, cn)) = bvh.closest_point(p) {
                 return (cp, cn);
             }
         }
@@ -391,14 +396,18 @@ pub fn crawl_surface_branches(
     Ok(branches)
 }
 
-/// Sweeps a tapered closed tube mesh along `points` embedded by `-embed_fraction * R(u) * normal`
-/// into the host surface (`§2.1`).
+/// Sweeps a tapered closed tube mesh along `points` using twist-free parallel-transport framing
+/// embedded by `-embed_fraction * R(u) * normal` into the host surface (`§2.1` / `IM-12`).
+///
+/// When `vein_profile` is `Some(kind)`, the cross-section top arch is shaped with
+/// [`eval_vein_profile`] so raised surface veins stay distinct from circular root tubes.
 fn append_swept_relief_tube(
     vertices: &mut Vec<Vec3>,
     faces: &mut Vec<Face>,
     points: &[SurfaceCrawlPoint],
     radial_sides: usize,
     embed_fraction: f32,
+    vein_profile: Option<VeinProfileKind>,
     material: PaletteIndex,
 ) {
     if points.len() < 2 || radial_sides < 3 {
@@ -407,6 +416,21 @@ fn append_swept_relief_tube(
     let sides = radial_sides.clamp(3, 16);
     let base_v = vertices.len();
     let ring_count = points.len();
+
+    let mut prev_t = (points[1].position - points[0].position).normalize_or_zero();
+    if prev_t.length_squared() <= MATH_EPSILON {
+        prev_t = Vec3::Y;
+    }
+    let mut frame_n = points[0].normal - prev_t * points[0].normal.dot(prev_t);
+    if frame_n.length_squared() <= 1e-8 {
+        let aux = if prev_t.y.abs() < 0.9 {
+            Vec3::Y
+        } else {
+            Vec3::X
+        };
+        frame_n = aux.cross(prev_t);
+    }
+    frame_n = frame_n.normalize_or_zero();
 
     for (i, pt) in points.iter().enumerate() {
         let tangent = if i == 0 {
@@ -419,21 +443,49 @@ fn append_swept_relief_tube(
         let t = if tangent.length_squared() > MATH_EPSILON {
             tangent
         } else {
-            Vec3::Y
+            prev_t
         };
-        let mut n = pt.normal - t * pt.normal.dot(t);
-        if n.length_squared() <= 1e-8 {
-            let aux = if t.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
-            n = aux.cross(t);
+        if i > 0 {
+            let dot_t = prev_t.dot(t).clamp(-1.0, 1.0);
+            if dot_t > -0.999 {
+                let rot = Quat::from_rotation_arc(prev_t, t);
+                if rot.is_finite() {
+                    frame_n = rot * frame_n;
+                }
+            }
+            // Re-orthogonalize against `t` while keeping continuous orientation across sharp corners.
+            frame_n = (frame_n - t * frame_n.dot(t)).normalize_or_zero();
+            if frame_n.length_squared() <= 1e-8 {
+                let aux = if t.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+                frame_n = aux.cross(t).normalize();
+            }
+            // Gently align toward surface normal only when already in the same hemisphere.
+            let surf_n = (pt.normal - t * pt.normal.dot(t)).normalize_or_zero();
+            if surf_n.length_squared() > 1e-6 && surf_n.dot(frame_n) > 0.2 {
+                frame_n = (frame_n * 0.65 + surf_n * 0.35).normalize_or_zero();
+                frame_n = (frame_n - t * frame_n.dot(t)).normalize();
+            }
         }
-        n = n.normalize_or_zero();
-        let b = t.cross(n).normalize_or_zero();
+        prev_t = t;
+        let b = t.cross(frame_n).normalize_or_zero();
 
-        // Embed tube slightly into host surface (`-0.25 * R * normal`) so it grips tightly.
+        // Embed tube slightly into host surface (`-embed_fraction * R * normal`) so it grips tightly.
         let center = pt.position - pt.normal * (embed_fraction * pt.radius);
         for s in 0..sides {
             let theta = (s as f32 / sides as f32) * std::f32::consts::TAU;
-            let offset = (b * theta.cos() + n * theta.sin()) * pt.radius;
+            let cos_th = theta.cos();
+            let sin_th = theta.sin();
+            let offset = if let Some(kind) = vein_profile {
+                let lateral = cos_th * pt.radius;
+                let radial_h = if sin_th >= 0.0 {
+                    eval_vein_profile(cos_th.abs(), pt.radius * 1.15, kind)
+                } else {
+                    sin_th * pt.radius * 0.55
+                };
+                b * lateral + frame_n * radial_h
+            } else {
+                (b * cos_th + frame_n * sin_th) * pt.radius
+            };
             vertices.push(center + offset);
         }
     }
@@ -526,6 +578,47 @@ pub fn generate_creeping_roots_mesh(
             &branch.points,
             sides,
             params.embed_fraction.clamp(0.0, 0.75),
+            None,
+            params.material,
+        );
+    }
+
+    let mut mesh = LowPolyMesh::from_geometry(vertices, faces);
+    mesh.smooth_shading = true;
+    mesh.auto_smooth_angle_deg = Some(60.0);
+    Ok(SurfaceReliefResult {
+        mesh,
+        branch_count: branches.len(),
+        point_count: total_pts,
+    })
+}
+
+/// Generates branching raised surface veins whose arch cross-section is shaped by
+/// [`eval_vein_profile`] (`Cosine` or `Semicircle`) (`§2.1` / `IM-12`).
+pub fn generate_surface_veins_mesh(
+    host: Option<&LowPolyMesh>,
+    params: &CreepingRootParams,
+    profile: VeinProfileKind,
+) -> Result<SurfaceReliefResult, CoreError> {
+    let branches = crawl_surface_branches(host, params)?;
+    let sides = params.radial_sides.clamp(4, 12);
+    let total_pts: usize = branches.iter().map(|b| b.points.len()).sum();
+    let est_tris: usize = branches
+        .iter()
+        .map(|b| b.points.len().saturating_sub(1) * sides * 2 + sides * 2)
+        .sum();
+    check_generated_triangle_limit("surface_veins", est_tris, params.max_triangles)?;
+
+    let mut vertices = Vec::with_capacity(total_pts * sides + branches.len() * 2);
+    let mut faces = Vec::with_capacity(est_tris);
+    for branch in &branches {
+        append_swept_relief_tube(
+            &mut vertices,
+            &mut faces,
+            &branch.points,
+            sides,
+            params.embed_fraction.clamp(0.0, 0.75),
+            Some(profile),
             params.material,
         );
     }
@@ -612,6 +705,7 @@ pub fn generate_weld_seam_mesh(params: &WeldSeamParams) -> Result<SurfaceReliefR
         &crawl_pts,
         sides,
         params.embed_fraction.clamp(0.0, 0.75),
+        None,
         params.material,
     );
 
@@ -715,21 +809,50 @@ where
         }
     }
 
+    // Collect authored per-vertex UVs if present on mesh faces; otherwise fall back to triplanar
+    // dominant-normal projection so ±X/±Y faces do not streak along XY (`IM-12`).
+    let mut authored_uvs: Vec<Option<Vec2>> = vec![None; mesh.vertices.len()];
+    for face in &mesh.faces {
+        if face.uvs.len() == face.vertices.len() {
+            for (&vi, &uv) in face.vertices.iter().zip(face.uvs.iter()) {
+                if vi < authored_uvs.len()
+                    && authored_uvs[vi].is_none()
+                    && uv[0].is_finite()
+                    && uv[1].is_finite()
+                {
+                    authored_uvs[vi] = Some(Vec2::new(uv[0], uv[1]));
+                }
+            }
+        }
+    }
+
     let mut out = mesh.clone();
     for (vi, v) in out.vertices.iter_mut().enumerate() {
         let n = normals[vi].normalize_or_zero();
         if n.length_squared() <= MATH_EPSILON {
             continue;
         }
-        let uv = Vec2::new(
-            ((v.x - bmin.x) / span.x).clamp(0.0, 1.0),
-            ((v.y - bmin.y) / span.y).clamp(0.0, 1.0),
-        );
+        let uv = if let Some(authored) = authored_uvs[vi] {
+            authored
+        } else {
+            let nx = ((v.x - bmin.x) / span.x).clamp(0.0, 1.0);
+            let ny = ((v.y - bmin.y) / span.y).clamp(0.0, 1.0);
+            let nz = ((v.z - bmin.z) / span.z).clamp(0.0, 1.0);
+            let na = n.abs();
+            if na.x >= na.y && na.x >= na.z {
+                Vec2::new(nz, ny)
+            } else if na.y >= na.z {
+                Vec2::new(nx, nz)
+            } else {
+                Vec2::new(nx, ny)
+            }
+        };
         let m = mask_fn(uv);
         if m.is_finite() && m.abs() > MATH_EPSILON {
             *v += n * (max_height * m);
         }
     }
+    out.proxy_normals.clear();
     out.mark_dirty();
     Ok(out)
 }

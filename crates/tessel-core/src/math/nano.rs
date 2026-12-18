@@ -93,9 +93,12 @@ pub fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-/// Normalized position of `v` within `[a, b]`, returning `0.0` when degenerate.
+/// Normalized position of `v` within `[a, b]`, returning `0.0` when degenerate or non-finite.
 #[inline]
 pub fn inverse_lerp(a: f32, b: f32, v: f32) -> f32 {
+    if !a.is_finite() || !b.is_finite() || !v.is_finite() {
+        return 0.0;
+    }
     let span = b - a;
     if !span.is_finite() || span.abs() <= MATH_EPSILON {
         return 0.0;

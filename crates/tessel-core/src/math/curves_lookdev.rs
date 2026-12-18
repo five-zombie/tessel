@@ -45,34 +45,62 @@ impl Default for CatenaryParams {
     }
 }
 
-/// Solves for the catenary parameter `a > 0` satisfying `a * (cosh(half_span / a) - 1) = sag`
-/// using Newton–Raphson with a safe fallback when `sag` is very small.
-pub fn solve_catenary_parameter_a(half_span: f32, sag: f32) -> f32 {
-    if !half_span.is_finite() || !sag.is_finite() || half_span <= 1e-5 || sag <= 1e-5 {
-        return f32::INFINITY;
+/// Evaluates exact midpoint drop below the straight chord for a general sloped catenary
+/// `y(x) = y0 + a * (cosh((x - x0) / a) - cosh(-x0 / a))` with horizontal span `2 * half_span`
+/// and vertical rise `dh`.
+#[inline]
+fn catenary_midpoint_drop(a: f64, half_span: f64, dh: f64) -> f64 {
+    let v = half_span / a;
+    if v > 40.0 {
+        return f64::INFINITY;
     }
-    // Parabolic initial guess: sag ≈ half_span^2 / (2a) -> a ≈ half_span^2 / (2 * sag).
-    let mut a = (half_span * half_span / (2.0 * sag)).max(half_span * 0.05);
-    for _ in 0..24 {
-        let u = (half_span / a).min(20.0);
-        let ch = u.cosh();
-        let sh = u.sinh();
-        let f = a * (ch - 1.0) - sag;
-        let df = (ch - 1.0) - u * sh;
-        if df.abs() < 1e-7 {
-            break;
-        }
-        let next = (a - f / df).max(half_span * 0.02);
-        if (next - a).abs() < 1e-5 * a.max(1.0) {
-            a = next;
-            break;
-        }
-        a = next;
-    }
-    a
+    let sh_v = v.sinh();
+    let ch_v = v.cosh();
+    let denom = (2.0 * a * sh_v).max(1e-12);
+    let sh_u = dh / denom;
+    let ch_u = (1.0 + sh_u * sh_u).sqrt();
+    a * ch_u * (ch_v - 1.0)
 }
 
-/// Samples a gravitational `Catenary` curve (`y = a * cosh(x / a)`) between `start` and `end`.
+/// Solves for the exact catenary parameter `a > 0` satisfying `catenary_midpoint_drop(a, half_span, dh) = sag`
+/// using monotonic bisection in `f64` (overflow-free for arbitrary sag/slope, `IM-29`).
+fn solve_sloped_catenary_a(half_span: f64, dh: f64, sag: f64) -> f64 {
+    if !half_span.is_finite() || !sag.is_finite() || half_span <= 1e-6 || sag <= 1e-6 {
+        return f64::INFINITY;
+    }
+    let mut lo = (half_span / 30.0).max(1e-6);
+    while catenary_midpoint_drop(lo, half_span, dh) < sag && lo > 1e-9 {
+        lo *= 0.5;
+    }
+    let mut hi = (half_span * half_span / (2.0 * sag)).max(half_span) * 2.0 + dh.abs();
+    while catenary_midpoint_drop(hi, half_span, dh) > sag && hi < 1e9 {
+        hi *= 2.0;
+    }
+    for _ in 0..64 {
+        let mid = 0.5 * (lo + hi);
+        let drop = catenary_midpoint_drop(mid, half_span, dh);
+        if drop > sag {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+/// Solves for the horizontal catenary parameter `a > 0` satisfying `a * (cosh(half_span / a) - 1) = sag`.
+pub fn solve_catenary_parameter_a(half_span: f32, sag: f32) -> f32 {
+    let a = solve_sloped_catenary_a(f64::from(half_span), 0.0, f64::from(sag));
+    if a.is_finite() {
+        a as f32
+    } else {
+        f32::INFINITY
+    }
+}
+
+/// Samples a true gravitational `Catenary` curve `y(x) = y0 + a * (cosh((x - x0)/a) - cosh(-x0/a))`
+/// between `start` and `end`, accurately shifting the lowest point toward the lower anchor when
+/// `start.y != end.y` (`IM-29`).
 pub fn sample_catenary_curve(params: &CatenaryParams) -> Result<Vec<Vec3>, CoreError> {
     let p0 = ensure_finite_vec3(params.start)?;
     let p1 = ensure_finite_vec3(params.end)?;
@@ -81,25 +109,38 @@ pub fn sample_catenary_curve(params: &CatenaryParams) -> Result<Vec<Vec3>, CoreE
 
     let delta = p1 - p0;
     let horiz = Vec3::new(delta.x, 0.0, delta.z);
-    let span = horiz.length();
+    let span = f64::from(horiz.length());
     let half_span = span * 0.5;
-    let a = solve_catenary_parameter_a(half_span, sag);
+    let dh = f64::from(delta.y);
+    let a = solve_sloped_catenary_a(half_span, dh, f64::from(sag));
+
+    let x0_shift = if a.is_finite() && half_span > 1e-6 {
+        let v = (half_span / a).min(35.0);
+        let sh_u = dh / (2.0 * a * v.sinh()).max(1e-12);
+        half_span - a * sh_u.asinh()
+    } else {
+        half_span
+    };
+    let y_base_cosh = if a.is_finite() && half_span > 1e-6 {
+        ((-x0_shift) / a).clamp(-35.0, 35.0).cosh()
+    } else {
+        1.0
+    };
 
     let mut out = Vec::with_capacity(segments + 1);
     for i in 0..=segments {
         let t = i as f32 / segments as f32;
         let mut pt = p0.lerp(p1, t);
         if sag > 1e-5 {
-            let drop = if a.is_finite() && half_span > 1e-5 {
-                let x = (t - 0.5) * span;
-                let max_val = a * ((half_span / a).min(20.0).cosh() - 1.0);
-                let cur_val = a * ((x / a).clamp(-20.0, 20.0).cosh() - 1.0);
-                (max_val - cur_val).max(0.0)
+            if a.is_finite() && half_span > 1e-6 {
+                let x = f64::from(t) * span;
+                let y_val = f64::from(p0.y)
+                    + a * (((x - x0_shift) / a).clamp(-35.0, 35.0).cosh() - y_base_cosh);
+                pt.y = y_val as f32;
             } else {
                 // Degenerate vertical span fallback: smooth symmetric sag.
-                4.0 * sag * t * (1.0 - t)
-            };
-            pt.y -= drop;
+                pt.y -= 4.0 * sag * t * (1.0 - t);
+            }
         }
         out.push(pt);
     }
@@ -310,9 +351,15 @@ pub fn generate_curve_tube_mesh_from_points(
             tangent
         };
         if idx > 0 {
-            let rot = Quat::from_rotation_arc(prev_tangent, tangent);
-            if rot.is_finite() {
-                frame_n = (rot * frame_n).normalize_or_zero();
+            let dot_t = prev_tangent.dot(tangent).clamp(-1.0, 1.0);
+            if dot_t > -0.999 {
+                let rot = Quat::from_rotation_arc(prev_tangent, tangent);
+                if rot.is_finite() {
+                    frame_n = (rot * frame_n).normalize_or_zero();
+                }
+            } else {
+                // 180° hairpin reversal: flip around current frame_n to avoid rotation_arc singularity.
+                frame_n = -frame_n;
             }
             // Re-orthogonalize against tangent.
             frame_n = (frame_n - tangent * frame_n.dot(tangent)).normalize_or_zero();
@@ -351,13 +398,23 @@ pub fn generate_curve_tube_mesh_from_points(
     }
 
     if cap_ends {
+        let cap_uvs: Vec<[f32; 2]> = (0..sides)
+            .map(|s| {
+                let theta = TAU * (s as f32 / sides as f32);
+                [0.5 + 0.5 * theta.cos(), 0.5 + 0.5 * theta.sin()]
+            })
+            .collect();
         let start_cap: Vec<usize> = (0..sides).rev().collect();
-        mesh.faces.push(Face::new(start_cap, material));
+        let start_uvs: Vec<[f32; 2]> = cap_uvs.iter().rev().copied().collect();
+        mesh.faces
+            .push(Face::with_uvs(start_cap, material, start_uvs));
         let last_base = (n_pts - 1) * sides;
         let end_cap: Vec<usize> = (0..sides).map(|s| last_base + s).collect();
-        mesh.faces.push(Face::new(end_cap, material));
+        mesh.faces.push(Face::with_uvs(end_cap, material, cap_uvs));
     }
 
+    mesh.smooth_shading = true;
+    mesh.auto_smooth_angle_deg = Some(60.0);
     Ok(mesh)
 }
 
@@ -445,29 +502,32 @@ pub fn compute_mesh_mean_curvature(mesh: &LowPolyMesh) -> MeshCurvatureReport {
         } else {
             unit_n
         };
+        // Exact dimensional discrete mean curvature (`1/meter`):
+        // On a sphere of radius R, every neighbor chord satisfies `-(p_j - p) · n / |p_j - p|^2 = 1 / (2R)`,
+        // so `H = (2 / k) * sum( -(p_j - p) · n / |p_j - p|^2 ) = 1 / R` independent of edge length (`IM-24`).
         let p = mesh.vertices[i];
-        let mut lap = Vec3::ZERO;
-        let mut w_sum = 0.0f32;
+        let mut h_sum = 0.0f32;
+        let mut nb_count = 0usize;
         for &nb in adj[i].keys() {
             let diff = mesh.vertices[nb] - p;
-            let len = diff.length();
-            if len > MATH_EPSILON {
-                let w = 1.0 / len;
-                lap += diff * w;
-                w_sum += w;
+            let len_sq = diff.length_squared();
+            if len_sq > MATH_EPSILON * MATH_EPSILON {
+                h_sum += -(diff.dot(unit_n)) / len_sq;
+                nb_count += 1;
             }
         }
-        // For a convex corner, neighbor centroid lies inward (along -normal), so -(lap · n) > 0.
-        let mean_h = if w_sum > MATH_EPSILON {
-            let avg_disp = lap / w_sum;
-            -(avg_disp.dot(unit_n)) * (char_scale * 0.5)
+        let mean_h = if nb_count > 0 {
+            2.0 * h_sum / (nb_count as f32)
         } else {
             0.0
         };
         let mean_h = if mean_h.is_finite() { mean_h } else { 0.0 };
 
-        let convexity_mask = (mean_h / (mean_h.abs() + 0.35)).clamp(0.0, 1.0);
-        let cavity_mask = ((-mean_h) / (mean_h.abs() + 0.35)).clamp(0.0, 1.0);
+        // Dimensionless object-scale-invariant curvature `H * (char_scale * 0.5)` drives the
+        // `[0, 1]` wear & cavity masks consistently across tiny props (cm) and large buildings (m).
+        let norm_h = mean_h * (char_scale * 0.5);
+        let convexity_mask = (norm_h / (norm_h.abs() + 0.35)).clamp(0.0, 1.0);
+        let cavity_mask = ((-norm_h) / (norm_h.abs() + 0.35)).clamp(0.0, 1.0);
 
         if mean_h > 1e-3 {
             convex_count += 1;
@@ -539,7 +599,7 @@ pub fn analyze_mesh_uv_texel_density(
     let mut densities = Vec::with_capacity(mesh.faces.len());
     let mut min_td = f32::INFINITY;
     let mut max_td = 0.0f32;
-    let mut max_stretch = 1.0f32;
+    let mut max_stretch = 0.0f32;
     let mut flipped_count = 0usize;
     let mut oob_count = 0usize;
 
@@ -555,7 +615,7 @@ pub fn analyze_mesh_uv_texel_density(
 
         let mut world_area = 0.0f32;
         let mut uv_signed_area = 0.0f32;
-        let mut face_stretch = 1.0f32;
+        let mut face_stretch = 0.0f32;
         let mut oob = false;
 
         if has_uvs {
@@ -669,7 +729,7 @@ pub fn analyze_mesh_uv_texel_density(
     let uniformity_ratio = if max_td > 1e-6 {
         (min_td / max_td).clamp(0.0, 1.0)
     } else {
-        1.0
+        0.0
     };
 
     MeshUvTexelReport {

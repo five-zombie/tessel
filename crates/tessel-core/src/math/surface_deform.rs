@@ -423,19 +423,27 @@ pub fn generate_half_cylinder_mesh(params: &HalfCylinderParams) -> Result<LowPol
     }
 
     let mut mesh = LowPolyMesh::from_geometry(vertices, faces);
-    // Smooth shading with 55° auto-smooth splits normals cleanly across 90° hard edges
-    // (top/bottom caps and flat cut plane) while keeping curved wall radial normals smooth
-    // and preserving watertight manifold topology.
+    // Adaptive auto-smooth keeps curved wall smooth even at coarse radial subdivisions (e.g. n=2,
+    // where adjacent curved wall dihedral reaches ~67.5°) while still splitting 90° caps & cut plane.
+    let smooth_threshold = (90.0_f32 / (n as f32) + 25.0).clamp(55.0, 82.0);
     mesh.smooth_shading = true;
-    mesh.auto_smooth_angle_deg = Some(55.0);
+    mesh.auto_smooth_angle_deg = Some(smooth_threshold);
     Ok(mesh)
+}
+
+/// Unified safe bevel radius clamp shared by [`bevel_cube_point`], [`bevel_cube_normal_with_k`],
+/// and [`generate_beveled_cube_mesh`].
+#[inline]
+fn clamp_bevel_radius(half_extents: Vec3, bevel_radius: f32) -> f32 {
+    let min_ext = half_extents.min_element().max(0.0);
+    let max_bevel = (min_ext * 0.92).min((min_ext - 1e-4).max(0.0));
+    bevel_radius.clamp(0.0, max_bevel)
 }
 
 /// Projects local point `p` onto a beveled box with `half_extents`, `bevel_radius`, and
 /// $L_k$ Superellipse profile exponent `profile_k` via Inner-Core Clamp Projection (`§2.1`).
 pub fn bevel_cube_point(p: Vec3, half_extents: Vec3, bevel_radius: f32, profile_k: f32) -> Vec3 {
-    let min_ext = half_extents.min_element();
-    let r_safe = bevel_radius.clamp(0.0, (min_ext - 1e-4).max(0.0));
+    let r_safe = clamp_bevel_radius(half_extents, bevel_radius);
     if r_safe <= MATH_EPSILON {
         return p.clamp(-half_extents, half_extents);
     }
@@ -453,26 +461,50 @@ pub fn bevel_cube_point(p: Vec3, half_extents: Vec3, bevel_radius: f32, profile_
     q + d * (r_safe / lk)
 }
 
-/// Evaluates the analytic outward surface normal for a local point on a beveled cube (`§2.1`).
+/// Evaluates the exact analytic outward surface normal for a local point on an $L_k$ superellipse
+/// beveled cube (`∇(||d||_k^k) ∝ (sign(d_i) * |d_i|^(k-1))`, `§2.1` / `IM-14`).
+pub fn bevel_cube_normal_with_k(
+    p: Vec3,
+    half_extents: Vec3,
+    bevel_radius: f32,
+    profile_k: f32,
+    fallback_axis_normal: Vec3,
+) -> Vec3 {
+    let r_safe = clamp_bevel_radius(half_extents, bevel_radius);
+    if r_safe <= MATH_EPSILON {
+        return fallback_axis_normal.normalize_or_zero();
+    }
+    let k = profile_k.clamp(MIN_SUPERELLIPSE_K, MAX_SUPERELLIPSE_K);
+    let core = (half_extents - Vec3::splat(r_safe)).max(Vec3::ZERO);
+    let q = p.clamp(-core, core);
+    let d = p - q;
+    if d.length_squared() <= 1e-10 {
+        return fallback_axis_normal.normalize_or_zero();
+    }
+    let comp = |c: f32| -> f32 {
+        let a = c.abs();
+        if a <= 1e-7 {
+            0.0
+        } else {
+            c.signum() * a.powf(k - 1.0)
+        }
+    };
+    let grad = Vec3::new(comp(d.x), comp(d.y), comp(d.z));
+    if grad.is_finite() && grad.length_squared() > 1e-12 {
+        grad.normalize()
+    } else {
+        d.normalize()
+    }
+}
+
+/// Evaluates the analytic outward surface normal for a round-fillet (`profile_k = 2.0`) beveled cube (`§2.1`).
 pub fn bevel_cube_normal(
     p: Vec3,
     half_extents: Vec3,
     bevel_radius: f32,
     fallback_axis_normal: Vec3,
 ) -> Vec3 {
-    let min_ext = half_extents.min_element();
-    let r_safe = bevel_radius.clamp(0.0, (min_ext - 1e-4).max(0.0));
-    if r_safe <= MATH_EPSILON {
-        return fallback_axis_normal.normalize_or_zero();
-    }
-    let core = (half_extents - Vec3::splat(r_safe)).max(Vec3::ZERO);
-    let q = p.clamp(-core, core);
-    let d = p - q;
-    if d.length_squared() > 1e-10 {
-        d.normalize()
-    } else {
-        fallback_axis_normal.normalize_or_zero()
-    }
+    bevel_cube_normal_with_k(p, half_extents, bevel_radius, 2.0, fallback_axis_normal)
 }
 
 fn push_oriented_quad(
@@ -529,11 +561,10 @@ pub fn generate_beveled_cube_mesh(params: &BeveledCubeParams) -> Result<LowPolyM
         return Err(CoreError::OutOfBounds);
     }
 
-    let min_ext = params.half_extents.min_element();
-    let max_bevel = (min_ext * 0.92).min((min_ext - 1e-4).max(0.0));
-    let r_safe = params.bevel_radius.clamp(0.0, max_bevel);
+    let r_safe = clamp_bevel_radius(params.half_extents, params.bevel_radius);
     if r_safe <= MATH_EPSILON || params.edge_segments == 0 {
         // Degenerate zero-bevel: standard 6-quad watertight box.
+        check_generated_triangle_limit("beveled_cube", 12, params.max_triangles)?;
         let e = params.half_extents;
         let c = params.center;
         let verts = vec![
@@ -547,13 +578,14 @@ pub fn generate_beveled_cube_mesh(params: &BeveledCubeParams) -> Result<LowPolyM
             c + Vec3::new(-e.x, e.y, e.z),
         ];
         let m = params.material;
+        let unit_uv = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
         let faces = vec![
-            Face::new(vec![4, 5, 6, 7], m),
-            Face::new(vec![1, 0, 3, 2], m),
-            Face::new(vec![5, 1, 2, 6], m),
-            Face::new(vec![0, 4, 7, 3], m),
-            Face::new(vec![7, 6, 2, 3], m),
-            Face::new(vec![0, 1, 5, 4], m),
+            Face::with_uvs(vec![4, 5, 6, 7], m, unit_uv.clone()),
+            Face::with_uvs(vec![1, 0, 3, 2], m, unit_uv.clone()),
+            Face::with_uvs(vec![5, 1, 2, 6], m, unit_uv.clone()),
+            Face::with_uvs(vec![0, 4, 7, 3], m, unit_uv.clone()),
+            Face::with_uvs(vec![7, 6, 2, 3], m, unit_uv.clone()),
+            Face::with_uvs(vec![0, 1, 5, 4], m, unit_uv),
         ];
         return Ok(LowPolyMesh::from_geometry(verts, faces));
     }
@@ -806,6 +838,37 @@ pub fn generate_beveled_cube_mesh(params: &BeveledCubeParams) -> Result<LowPolyM
                 }
             }
         }
+    }
+
+    // Assign clean box-projected UVs in `[0, 1]` on every face so beveled cubes pass UV diagnostics.
+    let inv_ext = Vec3::new(
+        0.5 / params.half_extents.x.max(MATH_EPSILON),
+        0.5 / params.half_extents.y.max(MATH_EPSILON),
+        0.5 / params.half_extents.z.max(MATH_EPSILON),
+    );
+    for face in &mut faces {
+        if face.vertices.len() < 3 {
+            continue;
+        }
+        let p0 = vertices[face.vertices[0]];
+        let p1 = vertices[face.vertices[1]];
+        let p2 = vertices[face.vertices[2]];
+        let fn_abs = (p1 - p0).cross(p2 - p0).abs();
+        face.uvs = face
+            .vertices
+            .iter()
+            .map(|&vi| {
+                let rel = vertices[vi] - params.center;
+                let (u, v) = if fn_abs.x >= fn_abs.y && fn_abs.x >= fn_abs.z {
+                    (rel.z * inv_ext.z + 0.5, rel.y * inv_ext.y + 0.5)
+                } else if fn_abs.y >= fn_abs.z {
+                    (rel.x * inv_ext.x + 0.5, rel.z * inv_ext.z + 0.5)
+                } else {
+                    (rel.x * inv_ext.x + 0.5, rel.y * inv_ext.y + 0.5)
+                };
+                [u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)]
+            })
+            .collect();
     }
 
     let mut mesh = LowPolyMesh::from_geometry(vertices, faces);

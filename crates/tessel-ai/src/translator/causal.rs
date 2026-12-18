@@ -4,8 +4,8 @@
 
 use serde_json::{json, Value};
 use tessel_core::math::{
-    extract_command_lineage, CausalEntityId, CausalGraph, CausalRelation, TraversalDirection,
-    MAX_CAUSAL_HOPS,
+    extract_command_lineage_for_entities, CausalEntityId, CausalGraph, CausalRelation,
+    TraversalDirection, MAX_CAUSAL_HOPS,
 };
 use tessel_core::{HistoryStack, NodeId, SceneState};
 
@@ -228,12 +228,7 @@ pub(super) fn execute_causal_impact(
 
     let report = graph.propagate_dirty(&sources, Some(max_hops), Some(scene))?;
     let lineage_json: Vec<Value> = if include_lineage {
-        let filter = if sources.len() == 1 {
-            Some(&sources[0])
-        } else {
-            None
-        };
-        extract_command_lineage(history, filter)
+        extract_command_lineage_for_entities(history, Some(&sources))
             .into_iter()
             .map(|entry| {
                 json!({

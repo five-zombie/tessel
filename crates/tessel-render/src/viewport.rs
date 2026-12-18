@@ -18,6 +18,10 @@ use crate::arena::{transform_aabb, ArenaSubDraw, GroupArenaKey};
 use crate::background_pass::BackgroundPass;
 use crate::camera::{GizmoAxis, OrbitCamera, TransformGizmoMode};
 use crate::decal_pass::DecalPass;
+use crate::dynamic_visuals::{
+    apply_foliage_wind_to_gpu_vertices, build_dynamic_rope_gpu_vertices,
+    build_gerstner_water_patch_gpu_vertices, recompute_dynamic_gpu_normals, DynamicGpuMeshBuffer,
+};
 use crate::error::RenderError;
 use crate::grid_pass::GridPass;
 use crate::human_clay::WalkthroughHelperVisual;
@@ -865,6 +869,10 @@ pub struct ViewportRenderer {
     last_character_overlay: CharacterViewportOverlay,
     walkthrough_capsule: Option<WalkthroughCapsuleOverlay>,
     last_walkthrough_capsule: Option<WalkthroughCapsuleOverlay>,
+    /// Opt-in live dynamic preview meshes (rope swept tubes, Gerstner water patches, foliage sway, `IM-21`).
+    dynamic_previews: Vec<(u64, DynamicGpuMeshBuffer, tessel_core::MeshMaterial)>,
+    dynamic_preview_generation: u64,
+    last_uploaded_dynamic_preview_gen: u64,
     last_light_angles: (f32, f32),
     last_edit_overlay_hash: u64,
     scene_bounds: ([f32; 3], [f32; 3]),
@@ -1018,6 +1026,9 @@ impl ViewportRenderer {
             last_character_overlay: CharacterViewportOverlay::default(),
             walkthrough_capsule: None,
             last_walkthrough_capsule: None,
+            dynamic_previews: Vec::new(),
+            dynamic_preview_generation: 0,
+            last_uploaded_dynamic_preview_gen: 0,
             last_light_angles: (f32::NAN, f32::NAN),
             last_edit_overlay_hash: 0,
             scene_bounds: ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]),
@@ -1481,6 +1492,99 @@ impl ViewportRenderer {
         self.walkthrough_capsule = capsule;
     }
 
+    /// Uploads or replaces a live dynamic swept-tube rope preview mesh (`IM-21`).
+    pub fn set_dynamic_rope_preview(
+        &mut self,
+        slot_id: u64,
+        rope: &tessel_core::math::VerletRopeState,
+        radius: f32,
+        radial_sides: usize,
+        material: tessel_core::PaletteIndex,
+    ) {
+        let buf = build_dynamic_rope_gpu_vertices(rope, radius, radial_sides, material);
+        self.upsert_dynamic_preview(slot_id, buf, tessel_core::MeshMaterial::default());
+    }
+
+    /// Uploads or replaces a live dynamic Gerstner water patch preview mesh (`IM-21`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_dynamic_water_preview(
+        &mut self,
+        slot_id: u64,
+        center_xz: glam::Vec2,
+        size_xz: glam::Vec2,
+        grid_x: usize,
+        grid_z: usize,
+        time_s: f32,
+        waves: &[tessel_core::math::GerstnerWaveComponent],
+        material: tessel_core::PaletteIndex,
+    ) {
+        let buf = build_gerstner_water_patch_gpu_vertices(
+            center_xz, size_xz, grid_x, grid_z, time_s, waves, material,
+        );
+        let water_mat = tessel_core::MeshMaterial {
+            roughness: 0.14,
+            transmission: 0.35,
+            ior: 1.333,
+            double_sided: true,
+            ..tessel_core::MeshMaterial::default()
+        };
+        self.upsert_dynamic_preview(slot_id, buf, water_mat);
+    }
+
+    /// Applies multi-harmonic foliage wind displacement and refreshes vertex normals on an active
+    /// dynamic preview buffer (`IM-21`).
+    pub fn apply_dynamic_foliage_wind_preview(
+        &mut self,
+        slot_id: u64,
+        time_s: f32,
+        params: &tessel_core::math::FoliageWindParams,
+    ) -> bool {
+        if let Some((_, buf, _)) = self
+            .dynamic_previews
+            .iter_mut()
+            .find(|(id, _, _)| *id == slot_id)
+        {
+            apply_foliage_wind_to_gpu_vertices(&mut buf.vertices, time_s, params);
+            recompute_dynamic_gpu_normals(buf);
+            self.dynamic_preview_generation = self.dynamic_preview_generation.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clears all opt-in dynamic preview buffers (zero cost when unused).
+    pub fn clear_dynamic_previews(&mut self) {
+        if !self.dynamic_previews.is_empty() {
+            self.dynamic_previews.clear();
+            self.dynamic_preview_generation = self.dynamic_preview_generation.wrapping_add(1);
+        }
+    }
+
+    /// Number of active opt-in dynamic preview meshes registered on this viewport.
+    pub fn dynamic_preview_count(&self) -> usize {
+        self.dynamic_previews.len()
+    }
+
+    fn upsert_dynamic_preview(
+        &mut self,
+        slot_id: u64,
+        buf: DynamicGpuMeshBuffer,
+        mat: tessel_core::MeshMaterial,
+    ) {
+        if let Some(entry) = self
+            .dynamic_previews
+            .iter_mut()
+            .find(|(id, _, _)| *id == slot_id)
+        {
+            entry.1 = buf;
+            entry.2 = mat;
+        } else {
+            self.dynamic_previews.push((slot_id, buf, mat));
+        }
+        self.dynamic_preview_generation = self.dynamic_preview_generation.wrapping_add(1);
+    }
+
     pub fn sync_scene(
         &mut self,
         device: &wgpu::Device,
@@ -1582,9 +1686,12 @@ impl ViewportRenderer {
             != (scene.shading_mode == ViewportShadingMode::NprSumie);
         let view_renderer_changed =
             self.last_uploaded_view_renderer_active != scene.view_renderer.active;
+        let dynamic_preview_changed =
+            self.last_uploaded_dynamic_preview_gen != self.dynamic_preview_generation;
         let scene_changed = msaa_changed
             || shading_needs_outline_changed
             || view_renderer_changed
+            || dynamic_preview_changed
             || self.last_uploaded_scene_uid != scene.scene_uid()
             || self.last_uploaded_revision != scene.revision
             || self.last_playback_time_bits != playback_time_bits
@@ -1593,6 +1700,7 @@ impl ViewportRenderer {
         let geometry_sync_needed = msaa_changed
             || shading_needs_outline_changed
             || view_renderer_changed
+            || dynamic_preview_changed
             || self.last_uploaded_scene_uid != scene.scene_uid()
             || self.last_uploaded_geometry_gen != scene.geometry_gen()
             || self.last_uploaded_transform_gen != scene.transform_gen()
@@ -4363,6 +4471,73 @@ impl ViewportRenderer {
         self.skinning_pool.retain_ids(&live_skin_ids);
         self.mesh_pass
             .retain_group_arenas(device, queue, &live_arena_keys);
+        // Append opt-in dynamic preview buffers (rope/water/foliage, `IM-21`); zero cost when empty.
+        if !self.dynamic_previews.is_empty() {
+            for (slot_id, buf, mat) in &self.dynamic_previews {
+                if buf.vertices.is_empty() || buf.indices.is_empty() {
+                    continue;
+                }
+                let mut bmin = [f32::INFINITY; 3];
+                let mut bmax = [f32::NEG_INFINITY; 3];
+                for v in &buf.vertices {
+                    for axis in 0..3 {
+                        bmin[axis] = bmin[axis].min(v.position[axis]);
+                        bmax[axis] = bmax[axis].max(v.position[axis]);
+                    }
+                }
+                for axis in 0..3 {
+                    scene_bounds.0[axis] = scene_bounds.0[axis].min(bmin[axis]);
+                    scene_bounds.1[axis] = scene_bounds.1[axis].max(bmax[axis]);
+                }
+                let centroid = [
+                    (bmin[0] + bmax[0]) * 0.5,
+                    (bmin[1] + bmax[1]) * 0.5,
+                    (bmin[2] + bmax[2]) * 0.5,
+                ];
+                let model_idx = self.scratch_model_matrices.len() as u32;
+                self.scratch_model_matrices
+                    .push(GpuModelMatrix::from_mat4(glam::Mat4::IDENTITY));
+                let inst_start = self.scratch_instances.len() as u32;
+                self.scratch_instances.push(InstanceRaw::from_matrix(
+                    glam::Mat4::IDENTITY,
+                    model_idx,
+                    [1.0, 1.0, 1.0, 1.0],
+                ));
+                let cache_id = 0xD1A0_0000_0000_0000u64 ^ (*slot_id & 0x0000_FFFF_FFFF_FFFF);
+                let cache_fp = self
+                    .dynamic_preview_generation
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ *slot_id;
+                custom_items.push(crate::mesh_pass::CustomMeshUpload {
+                    cache_id,
+                    cache_fingerprint: cache_fp,
+                    arena_key: GroupArenaKey::Root,
+                    world_aabb: (bmin, bmax),
+                    texture: None,
+                    normal_map: None,
+                    ao_map: None,
+                    lightmap: None,
+                    matcap_map: None,
+                    face_sdf_map: None,
+                    hatching_ramp_map: None,
+                    material: *mat,
+                    node_override: tessel_core::NodeMaterialOverride::default(),
+                    force_palette_lut: false,
+                    pixel_art_nearest: false,
+                    instance_start: inst_start,
+                    instance_count: 1,
+                    world_centroid: centroid,
+                    flipped_winding: false,
+                    structural_tint: CLAY_TINT_POLY,
+                    structural_flags: STRUCTURAL_FLAG_POLY,
+                    preallocated_buffers: None,
+                    vertices: buf.vertices.clone(),
+                    indices: buf.indices.clone(),
+                });
+            }
+        }
+        self.last_uploaded_dynamic_preview_gen = self.dynamic_preview_generation;
+
         self.mesh_pass.ensure_indirect_capacity(device);
         self.mesh_pass.upload_transforms(
             device,

@@ -1450,3 +1450,1144 @@ fn te3_beveled_cube_thin_elongated_parts_pass_validate_topology() {
         );
     }
 }
+
+#[test]
+fn r1_im01_to_im07_m1_math_regressions() {
+    use std::f32::consts::FRAC_PI_2;
+
+    // IM-01: ray_aabb & ray_obb must NOT produce phantom hits when starting inside with short max_t.
+    let big_box = Aabb3::new(Vec3::splat(-10.0), Vec3::splat(10.0)).unwrap();
+    let inside_ray = Ray3::new(Vec3::ZERO, Vec3::Z).unwrap();
+    assert!(
+        ray_aabb(inside_ray, &big_box, 1.0).is_none(),
+        "interior ray with max_t < exit distance must not report a phantom hit"
+    );
+    let (t_exit, n_exit) = ray_aabb(inside_ray, &big_box, 15.0).expect("must hit exit face");
+    assert!((t_exit - 10.0).abs() < 1e-4);
+    assert!((n_exit - Vec3::NEG_Z).length() < 1e-4);
+
+    let big_obb = Obb3::new(Vec3::ZERO, Vec3::splat(10.0), Quat::from_rotation_y(0.4)).unwrap();
+    assert!(ray_obb(inside_ray, &big_obb, 1.0).is_none());
+    assert!(line_of_sight_clear(
+        Vec3::ZERO,
+        Vec3::new(0.0, 0.0, 1.0),
+        &[RayPrimitive::Aabb {
+            aabb: big_box,
+            tag: 1,
+        }]
+    ));
+
+    // IM-02: ray_capsule must ignore interior endcap dome and detect outer cylinder/cap exits.
+    let cap_a = Vec3::new(0.0, 0.0, 0.0);
+    let cap_b = Vec3::new(0.0, 1.0, 0.0);
+    let cap_r = 0.5;
+    let from_cap_a = Ray3::new(Vec3::new(0.0, -0.1, 0.0), Vec3::Y).unwrap();
+    assert!(
+        ray_capsule(from_cap_a, cap_a, cap_b, cap_r, 1.0).is_none(),
+        "ray inside cap A toward cylinder must not hit pa's internal dome"
+    );
+    let (t_cap_exit, n_cap_exit) =
+        ray_capsule(from_cap_a, cap_a, cap_b, cap_r, 10.0).expect("must exit outer cap B");
+    assert!((t_cap_exit - 1.6).abs() < 1e-4, "got t={t_cap_exit}");
+    assert!((n_cap_exit - Vec3::Y).length() < 1e-4);
+
+    let from_cyl_body = Ray3::new(Vec3::new(0.0, 0.5, 0.0), Vec3::X).unwrap();
+    assert!(ray_capsule(from_cyl_body, cap_a, cap_b, cap_r, 0.2).is_none());
+    let (t_wall, n_wall) =
+        ray_capsule(from_cyl_body, cap_a, cap_b, cap_r, 10.0).expect("must exit cylinder wall");
+    assert!((t_wall - 0.5).abs() < 1e-4);
+    assert!((n_wall - Vec3::X).length() < 1e-4);
+
+    // IM-03: dda_3d_voxel_traverse never probes is_solid outside bounds; nearest matches any at max_t.
+    let mut oob_probed = false;
+    let bounds = ([0, 0, 0], [4, 4, 4]);
+    let _ = dda_3d_voxel_traverse(
+        Ray3::new(Vec3::new(5.0, 2.5, 2.5), Vec3::X).unwrap(),
+        1.0,
+        Some(bounds),
+        32,
+        |x, y, z| {
+            if !(0..=4).contains(&x) || !(0..=4).contains(&y) || !(0..=4).contains(&z) {
+                oob_probed = true;
+            }
+            true
+        },
+    );
+    assert!(!oob_probed, "DDA must never call is_solid outside bounds");
+
+    let exact_plane = [RayPrimitive::Plane {
+        point: Vec3::new(0.0, 0.0, 0.0),
+        normal: Vec3::Z,
+        tag: 7,
+    }];
+    let r_exact = Ray3::new(Vec3::new(0.0, 0.0, 5.0), Vec3::NEG_Z).unwrap();
+    assert!(cast_ray_primitives_any(r_exact, &exact_plane, 5.0));
+    let near_exact =
+        cast_ray_primitives_nearest(r_exact, &exact_plane, 5.0).expect("must hit at exact max_t");
+    assert_eq!(near_exact.tag, 7);
+    assert!((near_exact.distance - 5.0).abs() < 1e-5);
+
+    // IM-04: sub-millimeter perpendicular segments intersect accurately.
+    let hit_submm = segments_intersect_2d(
+        Vec2::new(0.0, 0.0),
+        Vec2::new(8e-4, 0.0),
+        Vec2::new(4e-4, -4e-4),
+        Vec2::new(4e-4, 4e-4),
+    )
+    .expect("sub-mm perpendicular segments must intersect");
+    assert!(hit_submm.distance(Vec2::new(4e-4, 0.0)) < 1e-6);
+    assert!(segments_intersect_2d(
+        Vec2::new(0.0, 0.0),
+        Vec2::new(8e-4, 0.0),
+        Vec2::new(0.0, 2e-4),
+        Vec2::new(8e-4, 2e-4),
+    )
+    .is_none());
+
+    // IM-05: safe_normal_matrix & world_to_local_point support sub-5mm uniform scale (2mm),
+    // and euler_deg_to_quat maps [rx, ry, rz] to the requested EulerRot axes properly.
+    let tiny_scale = Mat4::from_scale(Vec3::splat(0.002));
+    let tiny_nmat = safe_normal_matrix(tiny_scale).expect("2mm uniform scale must succeed");
+    let n_up = transform_normal_safe(tiny_nmat, Vec3::Y).unwrap();
+    assert!((n_up - Vec3::Y).length() < 1e-5);
+    let lp_tiny = world_to_local_point(tiny_scale, Vec3::new(0.002, 0.004, 0.006)).unwrap();
+    assert!((lp_tiny - Vec3::new(1.0, 2.0, 3.0)).length() < 1e-3);
+
+    for order in [
+        EulerRot::XYZ,
+        EulerRot::YXZ,
+        EulerRot::ZXY,
+        EulerRot::ZYX,
+        EulerRot::XZY,
+        EulerRot::YZX,
+    ] {
+        let q_y90 = euler_deg_to_quat(Vec3::new(0.0, 90.0, 0.0), order).unwrap();
+        assert!(
+            q_y90.angle_between(Quat::from_rotation_y(FRAC_PI_2)) < 1e-4,
+            "90 deg Y rotation failed for {order:?}"
+        );
+        let back = quat_to_euler_deg(q_y90, order).unwrap();
+        assert!(
+            (back - Vec3::new(0.0, 90.0, 0.0)).length() < 1e-3,
+            "quat_to_euler_deg failed for {order:?}: got {back:?}"
+        );
+    }
+
+    // IM-06: terrain edge normal, cliff drop / mid-segment obstacle walkability, Ramp NaN guard,
+    // and anisotropic hydraulic erosion.
+    let mut ramp = TerrainGrid::new(Vec2::ZERO, Vec2::new(10.0, 10.0), 11, 11, 0.0).unwrap();
+    for r in 0..ramp.rows {
+        for c in 0..ramp.cols {
+            ramp.heights[r * ramp.cols + c] = r as f32 * 0.5;
+        }
+    }
+    let edge_frame = ramp.sample_surface_frame(5.0, 0.0);
+    assert!(
+        (edge_frame.slope_deg - 26.565).abs() < 0.2,
+        "edge slope was halved: {}",
+        edge_frame.slope_deg
+    );
+
+    // Mid-segment wall between two flat endpoints must fail walkability.
+    let mut walled = TerrainGrid::new(Vec2::ZERO, Vec2::new(10.0, 10.0), 11, 11, 0.0).unwrap();
+    for c in 0..walled.cols {
+        walled.heights[5 * walled.cols + c] = 4.0;
+    }
+    let cross_wall = walled
+        .check_walkability(Vec2::new(5.0, 2.0), Vec2::new(5.0, 8.0), 35.0, 0.4)
+        .unwrap();
+    assert!(!cross_wall.walkable && cross_wall.is_cliff);
+
+    // Sheer downward drop must also be flagged as cliff/unwalkable.
+    let mut cliff = TerrainGrid::new(Vec2::ZERO, Vec2::new(10.0, 10.0), 11, 11, 0.0).unwrap();
+    for r in 0..5 {
+        for c in 0..cliff.cols {
+            cliff.heights[r * cliff.cols + c] = 5.0;
+        }
+    }
+    let drop_res = cliff
+        .check_walkability(Vec2::new(5.0, 4.0), Vec2::new(5.0, 5.0), 35.0, 0.4)
+        .unwrap();
+    assert!(!drop_res.walkable && drop_res.is_cliff);
+
+    // Ramp brush rejects NaN endpoints.
+    assert!(cliff
+        .apply_brush(
+            Vec2::new(5.0, 5.0),
+            2.0,
+            1.0,
+            EasingKind::Linear,
+            TerrainBrushKind::Ramp {
+                start_xz: Vec2::new(f32::NAN, 0.0),
+                start_h: 0.0,
+                end_xz: Vec2::new(1.0, 1.0),
+                end_h: 1.0,
+            },
+        )
+        .is_err());
+
+    // Anisotropic grid hydraulic erosion stays finite and moves sediment downhill.
+    let mut aniso = TerrainGrid::new(Vec2::ZERO, Vec2::new(20.0, 5.0), 11, 11, 0.0).unwrap();
+    let sp = aniso.cell_spacing();
+    for r in 0..aniso.rows {
+        for c in 0..aniso.cols {
+            let x = c as f32 * sp.x;
+            let z = r as f32 * sp.y;
+            aniso.heights[r * aniso.cols + c] = x * 0.25 + z * 0.5;
+        }
+    }
+    let before_aniso = aniso.heights.clone();
+    aniso
+        .apply_hydraulic_erosion(120, 7, 0.2, 4.0, 0.3, 0.3)
+        .unwrap();
+    assert!(aniso.heights.iter().all(|h| h.is_finite()));
+    assert!(aniso
+        .heights
+        .iter()
+        .zip(before_aniso.iter())
+        .any(|(a, b)| (a - b).abs() > 1e-4));
+
+    // IM-07: inverse_lerp NaN guard, unbounded SpatialHashGrid3D query, exact OBB skew clearance,
+    // and deduplicated footprint_coverage_ratio_xz.
+    assert_eq!(inverse_lerp(0.0, 10.0, f32::NAN), 0.0);
+    assert_eq!(smoothstep(0.0, 10.0, f32::NAN), 0.0);
+
+    let mut hash_grid = SpatialHashGrid3D::new(0.1).unwrap();
+    hash_grid
+        .insert_point(Vec3::new(1.0, 2.0, 3.0), 42usize)
+        .unwrap();
+    assert_eq!(hash_grid.query_radius(Vec3::ZERO, 1e6), vec![&42usize]);
+    let huge_aabb = Aabb3::new(Vec3::splat(-1e6), Vec3::splat(1e6)).unwrap();
+    assert_eq!(hash_grid.query_aabb(&huge_aabb), vec![&42usize]);
+
+    // Skew edge-to-edge OBB pair: exact separation between two bars rotated 45° & -45° in XZ,
+    // separated vertically by 1.0 along Y (half-extents [2.0, 0.25, 0.25] => vertical gap = 0.5).
+    let bar_a = Obb3::new(
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(2.0, 0.25, 0.25),
+        Quat::from_rotation_y(std::f32::consts::FRAC_PI_4),
+    )
+    .unwrap();
+    let bar_b = Obb3::new(
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(2.0, 0.25, 0.25),
+        Quat::from_rotation_y(-std::f32::consts::FRAC_PI_4),
+    )
+    .unwrap();
+    let skew_rep = obb_clearance_and_penetration(&bar_a, &bar_b);
+    assert!(!skew_rep.overlaps);
+    assert!(
+        (skew_rep.clearance - 0.5).abs() < 1e-4,
+        "skew OBB clearance mismatch: {}",
+        skew_rep.clearance
+    );
+
+    // Overlapping footprints must be deduplicated in footprint_coverage_ratio_xz.
+    let fp_a = Aabb2::new(Vec2::new(0.0, 0.0), Vec2::new(2.0, 2.0)).unwrap();
+    let fp_b = Aabb2::new(Vec2::new(1.0, 0.0), Vec2::new(3.0, 2.0)).unwrap();
+    let cov_overlap = footprint_coverage_ratio_xz(&[fp_a, fp_b], 10.0);
+    assert!((cov_overlap - 0.6).abs() < 1e-5, "got {cov_overlap}");
+    let cov_dup = footprint_coverage_ratio_xz(&[fp_a, fp_a], 10.0);
+    assert!((cov_dup - 0.4).abs() < 1e-5, "got {cov_dup}");
+}
+
+#[test]
+fn r2_im08_to_im15_m2_m3_math_regressions() {
+    use crate::command::{Command, HistoryStack};
+    use crate::mesh::{validate_mesh_topology, MeshBvh, PrimitiveKind};
+    use crate::palette::PaletteIndex;
+    use crate::scene::{
+        GroupPath, GroupTypeFile, SceneLight, SceneLightKind, SceneState, Transform,
+    };
+
+    // IM-08: ThinSlit SDF must carve a true narrow slot (width=0.08, depth=0.50) without a
+    // concentric outer pipe or floating solid core, and local_cell_size must reflect actual spacing.
+    let slit_cutout = SdfCutoutKind::ThinSlit {
+        curve_points: vec![Vec3::new(-0.5, 0.0, 5.0), Vec3::new(0.5, 0.0, 5.0)],
+        slit_width: 0.08,
+        depth: 0.50,
+    };
+    let host_ext = Vec3::splat(5.0);
+    // Inside slit centerline at depth 0.25 below face (+Z=5.0 -> z=4.75): negative (carved).
+    assert!(eval_sdf_cutout(Vec3::new(0.0, 0.0, 4.75), host_ext, &slit_cutout) < 0.0);
+    // Outside slit laterally by y=0.20 (well outside half_w=0.04, even at old pipe radius ~0.21): positive!
+    assert!(
+        eval_sdf_cutout(Vec3::new(0.0, 0.20, 4.95), host_ext, &slit_cutout) > 0.10,
+        "ThinSlit must not carve a concentric pipe at lateral offset 0.20"
+    );
+    // Below depth (z=4.35, depth=0.65 > 0.50): positive (not carved).
+    assert!(eval_sdf_cutout(Vec3::new(0.0, 0.0, 4.35), host_ext, &slit_cutout) > 0.10);
+
+    // Long thin slit hits MAX_SDF_LOCAL_AXIS_RES=48; local_cell_size must report actual spacing (> target).
+    let long_slit = generate_sdf_cutout_mesh(&SdfCutoutParams {
+        host_center: Vec3::ZERO,
+        host_half_extents: Vec3::splat(5.0),
+        cutout: SdfCutoutKind::ThinSlit {
+            curve_points: vec![Vec3::new(-4.0, 0.0, 5.0), Vec3::new(4.0, 0.0, 5.0)],
+            slit_width: 0.04,
+            depth: 0.20,
+        },
+        smooth_k: 0.0,
+        local_resolution: 24,
+        material: PaletteIndex::DEFAULT_ACTIVE,
+        max_triangles: None,
+    })
+    .unwrap();
+    assert!(
+        long_slit.local_cell_size > 0.15,
+        "expected actual achieved spacing after MAX_SDF_LOCAL_AXIS_RES clamp, got {}",
+        long_slit.local_cell_size
+    );
+
+    // IM-09: S-curve knife cut must be 100% watertight, manifold, and free of overlapping top-face wrap triangles.
+    let knife_s = generate_knife_cut_mesh(&KnifeCutParams {
+        host_half_extents: Vec3::splat(1.0),
+        points_2d: vec![
+            Vec2::new(-0.55, -0.35),
+            Vec2::new(-0.18, 0.30),
+            Vec2::new(0.18, -0.30),
+            Vec2::new(0.55, 0.35),
+        ],
+        profile: GrooveProfileKind::VGroove,
+        max_depth: 0.08,
+        blade_angle_deg: 60.0,
+        tip_taper: 0.15,
+        lip_ridge_height: 0.004,
+        subdivisions_per_segment: 3,
+        ..KnifeCutParams::default()
+    })
+    .unwrap();
+    assert_eq!(
+        count_boundary_and_non_manifold(&knife_s.mesh),
+        (0, 0),
+        "S-curve knife cut must be strictly watertight & manifold"
+    );
+    let topo = validate_mesh_topology(&knife_s.mesh);
+    assert_eq!(topo.non_manifold_edges, 0);
+    // Projected top-face area (+Z faces) must closely match host top face area (4.0 m^2) — no wrap-around overlap!
+    let top_proj_area: f32 = knife_s
+        .mesh
+        .faces
+        .iter()
+        .map(|f| {
+            let mut area = 0.0_f32;
+            let p0 = knife_s.mesh.vertices[f.vertices[0]];
+            for k in 1..(f.vertices.len() - 1) {
+                let p1 = knife_s.mesh.vertices[f.vertices[k]];
+                let p2 = knife_s.mesh.vertices[f.vertices[k + 1]];
+                let c = (p1 - p0).cross(p2 - p0);
+                if c.z > 0.0 {
+                    area += 0.5 * c.z;
+                }
+            }
+            area
+        })
+        .sum();
+    assert!(
+        (top_proj_area - 4.0).abs() < 0.08,
+        "S-curve top-face projected area {top_proj_area} indicates self-overlapping triangles (expected ~4.0)"
+    );
+
+    // IM-12: Surface veins use eval_vein_profile, BVH closest_point matches brute force, and
+    // triplanar emboss varies across Z on +/-X faces (no XY streaking).
+    let host_box = generate_beveled_cube_mesh(&BeveledCubeParams {
+        half_extents: Vec3::splat(0.6),
+        bevel_radius: 0.06,
+        edge_segments: 2,
+        ..BeveledCubeParams::default()
+    })
+    .unwrap();
+    let bvh = MeshBvh::from_mesh(&host_box);
+    let q_pt = Vec3::new(1.2, 0.15, -0.2);
+    let (cp_bvh, _) = bvh.closest_point(q_pt).unwrap();
+    let (cp_pub, _) = closest_point_on_mesh(&host_box, q_pt).unwrap();
+    assert!(cp_bvh.distance(cp_pub) < 1e-4);
+
+    let root_params = CreepingRootParams {
+        start_point: Vec3::new(0.0, 0.0, 0.6),
+        start_direction: Vec3::Y,
+        steps: 8,
+        branch_depth: 1,
+        ..CreepingRootParams::default()
+    };
+    let roots_mesh = generate_creeping_roots_mesh(Some(&host_box), &root_params).unwrap();
+    let veins_mesh =
+        generate_surface_veins_mesh(Some(&host_box), &root_params, VeinProfileKind::Cosine)
+            .unwrap();
+    assert_eq!(count_boundary_and_non_manifold(&veins_mesh.mesh), (0, 0));
+    assert!(
+        roots_mesh
+            .mesh
+            .vertices
+            .iter()
+            .zip(veins_mesh.mesh.vertices.iter())
+            .any(|(a, b)| a.distance(*b) > 1e-4),
+        "veins mesh must differ from circular roots via eval_vein_profile"
+    );
+
+    // Emboss on a mesh without authored UVs: two vertices on +X face with same (x, y) and different z
+    // must receive different displacements when mask depends on u (mapped to z via triplanar).
+    let side_plane = crate::mesh::LowPolyMesh::from_geometry(
+        vec![
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 1.0),
+            Vec3::new(1.0, 1.0, 1.0),
+            Vec3::new(1.0, 1.0, 0.0),
+        ],
+        vec![crate::mesh::Face::new(
+            vec![0, 1, 2, 3],
+            PaletteIndex::DEFAULT_ACTIVE,
+        )],
+    );
+    let embossed = apply_height_emboss_to_mesh(&side_plane, 0.2, |uv| uv.x).unwrap();
+    assert!(
+        (embossed.vertices[1].x - embossed.vertices[0].x).abs() > 0.15,
+        "triplanar emboss on +X face must vary with Z instead of streaking along XY"
+    );
+
+    // IM-13: Blade validates guard/handle finiteness, resolves Nyquist serration & fuller depth,
+    // and enforces exact final max_triangles.
+    assert!(generate_blade_mesh(&BladeParams {
+        handle_length: f32::NAN,
+        ..BladeParams::default()
+    })
+    .is_err());
+    assert!(generate_blade_mesh(&BladeParams {
+        guard_half_extents: Vec3::new(f32::INFINITY, 0.02, 0.01),
+        ..BladeParams::default()
+    })
+    .is_err());
+    let blade_plain = generate_blade_mesh(&BladeParams {
+        include_guard: false,
+        include_handle: false,
+        fuller: None,
+        serration: None,
+        ..BladeParams::default()
+    })
+    .unwrap();
+    let blade_feat = generate_blade_mesh(&BladeParams {
+        include_guard: false,
+        include_handle: false,
+        fuller: Some(BladeFullerParams::default()),
+        serration: Some(BladeSerrationParams::default()),
+        ..BladeParams::default()
+    })
+    .unwrap();
+    assert!(
+        blade_feat.vertices.len() > blade_plain.vertices.len(),
+        "Nyquist serration + fuller stops must enrich blade stations at default segments"
+    );
+    assert!(generate_blade_mesh(&BladeParams {
+        max_triangles: Some(50),
+        ..BladeParams::default()
+    })
+    .is_err());
+
+    // IM-14: bevel_cube_normal_with_k varies with profile_k, beveled_cube has UVs, half_cylinder n=2 adapts smooth angle.
+    let p_edge = bevel_cube_point(Vec3::new(1.0, 0.96, 0.0), Vec3::ONE, 0.2, 2.0);
+    let n_k1 = bevel_cube_normal_with_k(p_edge, Vec3::ONE, 0.2, 1.0, Vec3::X);
+    let n_k4 = bevel_cube_normal_with_k(p_edge, Vec3::ONE, 0.2, 4.0, Vec3::X);
+    assert!(
+        n_k1.angle_between(n_k4) > 0.15,
+        "bevel_cube_normal_with_k must depend on profile_k"
+    );
+    assert!(
+        host_box
+            .faces
+            .iter()
+            .all(|f| f.uvs.len() == f.vertices.len()),
+        "beveled_cube faces must carry UVs"
+    );
+    let hc_n2 = generate_half_cylinder_mesh(&HalfCylinderParams {
+        radial_subdivisions: 2,
+        ..HalfCylinderParams::default()
+    })
+    .unwrap();
+    assert!(hc_n2.auto_smooth_angle_deg.unwrap_or(0.0) >= 70.0);
+
+    // IM-11 & IM-15: CausalGraph downward group propagation, exhaustive Command lineage,
+    // overlapping elementary cycles, and Spot light hitting a large wall.
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let main_gp = GroupPath::studio_group("castle").unwrap();
+    let child_gp = main_gp.join("walls").unwrap();
+    history
+        .execute(&mut scene, Command::SetStudioWorkspace(true))
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::CreateStudioGroup {
+                group_path: main_gp.clone(),
+                name: "Castle".into(),
+                type_file: GroupTypeFile::LowPoly,
+                transform: Transform::default(),
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::CreateStudioGroup {
+                group_path: child_gp.clone(),
+                name: "Walls".into(),
+                type_file: GroupTypeFile::LowPoly,
+                transform: Transform::default(),
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::CreateInStudioChildGroup {
+                child_group_path: child_gp.clone(),
+                parent_node: None,
+                command: Box::new(Command::CreatePrimitiveMesh {
+                    name: "BigWall".into(),
+                    kind: PrimitiveKind::Cube,
+                    size: 20.0,
+                    material: PaletteIndex::new(4).unwrap(),
+                }),
+            },
+        )
+        .unwrap();
+    let wall_id = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::SetNodeVisibility {
+                node_id: wall_id,
+                visible: true,
+            },
+        )
+        .unwrap();
+    // Place narrow Spot light pointing directly into BigWall's face near an edge while center & closest corner sit outside cone.
+    history
+        .execute(
+            &mut scene,
+            Command::CreateInStudioChildGroup {
+                child_group_path: child_gp.clone(),
+                parent_node: None,
+                command: Box::new(Command::AddLightNode {
+                    name: "NarrowSpot".into(),
+                    light: SceneLight {
+                        kind: SceneLightKind::Spot,
+                        range: 12.0,
+                        inner_cone_deg: 5.0,
+                        outer_cone_deg: 8.0,
+                        ..SceneLight::default()
+                    },
+                    transform: Transform {
+                        translation: Vec3::new(6.0, 6.0, 14.0),
+                        rotation: Quat::IDENTITY, // glTF spot forward = -Z -> hits BigWall at (6, 6, 10)
+                        scale: Vec3::ONE,
+                    },
+                    parent: None,
+                }),
+            },
+        )
+        .unwrap();
+    let spot_id = scene.selected_node.unwrap();
+
+    let graph = CausalGraph::from_scene(&scene);
+    // Downward impact from MainGroup & ChildGroup must include member nodes!
+    let main_dirty = graph
+        .propagate_dirty(
+            &[CausalEntityId::MainGroup(main_gp.as_str().to_string())],
+            None,
+            Some(&scene),
+        )
+        .unwrap();
+    assert!(
+        main_dirty.dirty_nodes.contains(&wall_id),
+        "MainGroup mutation must impact member node BigWall"
+    );
+    assert!(main_dirty
+        .dirty_groups
+        .contains(&child_gp.as_str().to_string()));
+
+    // Spot light must illuminate BigWall even when center & closest corner lie outside narrow 8° cone.
+    let spot_dirty = graph
+        .propagate_dirty(&[CausalEntityId::Node(spot_id)], None, Some(&scene))
+        .unwrap();
+    assert!(
+        spot_dirty.dirty_nodes.contains(&wall_id),
+        "Narrow Spot light hitting BigWall face must create Illuminates edge"
+    );
+
+    // Exhaustive command lineage captures SetNodeVisibility and CreateStudioGroup (not "Command").
+    let wall_lineage =
+        extract_command_lineage_for_entities(&history, Some(&[CausalEntityId::Node(wall_id)]));
+    assert!(wall_lineage
+        .iter()
+        .any(|e| e.command_kind == "SetNodeVisibility"));
+    assert!(wall_lineage.iter().all(|e| e.command_kind != "Command"));
+
+    // Overlapping elementary cycles sharing node A: A->B->A and A->C->A must both be detected.
+    let mut multi_cyc = CausalGraph::new();
+    let a = CausalEntityId::Prefab("A".into());
+    let b = CausalEntityId::Prefab("B".into());
+    let c = CausalEntityId::Prefab("C".into());
+    multi_cyc.add_edge(a.clone(), CausalRelation::DependsOn, b.clone());
+    multi_cyc.add_edge(b.clone(), CausalRelation::DependsOn, a.clone());
+    multi_cyc.add_edge(a.clone(), CausalRelation::DependsOn, c.clone());
+    multi_cyc.add_edge(c.clone(), CausalRelation::DependsOn, a.clone());
+    let cycles = multi_cyc.detect_cycles();
+    assert_eq!(
+        cycles.len(),
+        2,
+        "expected 2 overlapping elementary cycles, got {cycles:?}"
+    );
+}
+
+#[test]
+fn r3_im24_to_im29_m4_m5_math_regressions() {
+    use crate::character::CharacterRig;
+    use crate::mesh::ops::create_primitive;
+    use crate::mesh::PrimitiveKind;
+    use crate::palette::PaletteIndex;
+
+    // IM-24a: Mean Curvature must scale as 1/R (sphere R=2 has 0.5x curvature of sphere R=1, not 4x!).
+    let sph_r1 = generate_quad_sphere_mesh(&QuadSphereParams {
+        radius: 1.0,
+        subdivisions: 4,
+        ..QuadSphereParams::default()
+    })
+    .unwrap();
+    let sph_r2 = generate_quad_sphere_mesh(&QuadSphereParams {
+        radius: 2.0,
+        subdivisions: 4,
+        ..QuadSphereParams::default()
+    })
+    .unwrap();
+    let c1 = compute_mesh_mean_curvature(&sph_r1);
+    let c2 = compute_mesh_mean_curvature(&sph_r2);
+    assert!(
+        (c1.mean_abs_curvature - 1.0).abs() < 0.15,
+        "unit sphere curvature should be ~1.0 (1/m), got {}",
+        c1.mean_abs_curvature
+    );
+    assert!(
+        (c2.mean_abs_curvature - 0.5).abs() < 0.10,
+        "R=2 sphere curvature should be ~0.5 (1/m), got {}",
+        c2.mean_abs_curvature
+    );
+    assert!(
+        ((c1.mean_abs_curvature / c2.mean_abs_curvature) - 2.0).abs() < 0.05,
+        "curvature must scale strictly inversely with radius"
+    );
+    // Tiny 2cm beveled prop must still produce visible [0,1] edge-wear convexity_mask.
+    let tiny_prop = generate_beveled_cube_mesh(&BeveledCubeParams {
+        half_extents: Vec3::splat(0.01),
+        bevel_radius: 0.002,
+        edge_segments: 2,
+        ..BeveledCubeParams::default()
+    })
+    .unwrap();
+    let c_tiny = compute_mesh_mean_curvature(&tiny_prop);
+    assert!(
+        c_tiny.samples.iter().any(|s| s.convexity_mask > 0.2),
+        "tiny 2cm prop convexity_mask must remain scale-invariant"
+    );
+
+    // IM-24b: Mesh without UVs must report uniformity_ratio == 0.0 and stretch_ratio == 0.0 (not 1.0).
+    let no_uv_cube = create_primitive(PrimitiveKind::Cube, 1.0, PaletteIndex::DEFAULT_ACTIVE);
+    let mut stripped = no_uv_cube.clone();
+    for f in &mut stripped.faces {
+        f.uvs.clear();
+    }
+    let uv_missing = analyze_mesh_uv_texel_density(&stripped, 512);
+    assert_eq!(uv_missing.uniformity_ratio, 0.0);
+    assert_eq!(uv_missing.max_stretch_ratio, 0.0);
+    assert_eq!(uv_missing.out_of_bounds_face_count, stripped.faces.len());
+
+    // IM-25a: Balanced CoM strictly inside support polygon must have signed_margin_m > 0.0.
+    let bal = evaluate_center_of_mass_balance(
+        &[MassPoint {
+            position: Vec3::new(0.0, 1.0, 0.0),
+            mass: 60.0,
+        }],
+        &[Vec2::new(-0.2, 0.0), Vec2::new(0.2, 0.0)],
+    )
+    .unwrap();
+    assert!(bal.is_balanced);
+    assert!(
+        (bal.signed_margin_m - 0.06).abs() < 1e-4,
+        "expected positive margin ~0.06m inside bipedal corridor, got {}",
+        bal.signed_margin_m
+    );
+
+    // IM-25b: swing_basis_for_axis(Y) aligns +Z with EulerRot::XYZ so asymmetric Z limits match!
+    let profiles = anatomical_joint_profiles(AnatomySpecies::Humanoid);
+    let shoulder = match_anatomical_profile("LeftUpperArm", &profiles).unwrap();
+    let q_pos_z = Quat::from_rotation_z(60.0f32.to_radians());
+    let cl_pos_z = apply_soft_joint_limit(q_pos_z, shoulder.twist_axis, &shoulder.limit).unwrap();
+    assert!(
+        !cl_pos_z.was_clamped,
+        "positive +60 deg Z must lie inside +150 deg limit"
+    );
+
+    // Forearm profile is reachable and locks sideways Y swing without halving valid X flexion!
+    let forearm = match_anatomical_profile("LeftForearm", &profiles).unwrap();
+    assert_eq!(forearm.joint_key, "forearm");
+    let q_forearm = Quat::from_euler(
+        glam::EulerRot::XYZ,
+        60.0f32.to_radians(),
+        0.0,
+        20.0f32.to_radians(),
+    );
+    let cl_fa = apply_soft_joint_limit(q_forearm, forearm.twist_axis, &forearm.limit).unwrap();
+    assert!(cl_fa.was_clamped);
+    let d_fa = decompose_swing_twist(cl_fa.clamped_quat, forearm.twist_axis).unwrap();
+    assert!(
+        (d_fa.swing_x_rad.to_degrees() - 60.0).abs() < 4.0,
+        "locking swing_y=0 must not halve valid 60 deg flexion: got {} deg",
+        d_fa.swing_x_rad.to_degrees()
+    );
+    assert!(d_fa.swing_y_rad.abs() < 1e-3);
+
+    // IM-26: humanoid_template LeftCalf/RightCalf bend in gait & jump; 7-bone biped_template animates!
+    let hum = CharacterRig::humanoid_template();
+    let (hum_gait, _) =
+        bake_rational_gait_clip(&hum, AnatomySpecies::Humanoid, 3.2, 0.9, 1.0, 12, "HumJog")
+            .unwrap();
+    let left_calf_id = hum.bones.iter().find(|b| b.name == "LeftCalf").unwrap().id;
+    let calf_ch = hum_gait
+        .channels
+        .iter()
+        .find(|c| c.bone_id == left_calf_id)
+        .unwrap();
+    assert!(
+        calf_ch
+            .keyframes
+            .iter()
+            .any(|k| k.rotation.angle_between(Quat::IDENTITY) > 0.25),
+        "LeftCalf must flex during humanoid gait clip"
+    );
+
+    let biped = CharacterRig::biped_template();
+    let (biped_gait, _) = bake_rational_gait_clip(
+        &biped,
+        AnatomySpecies::Humanoid,
+        1.5,
+        0.9,
+        1.0,
+        12,
+        "BipWalk",
+    )
+    .unwrap();
+    let left_leg_id = biped.bones.iter().find(|b| b.name == "LeftLeg").unwrap().id;
+    let left_arm_id = biped.bones.iter().find(|b| b.name == "LeftArm").unwrap().id;
+    assert!(biped_gait
+        .channels
+        .iter()
+        .find(|c| c.bone_id == left_leg_id)
+        .unwrap()
+        .keyframes
+        .iter()
+        .any(|k| k.rotation.angle_between(Quat::IDENTITY) > 0.1));
+    assert!(biped_gait
+        .channels
+        .iter()
+        .find(|c| c.bone_id == left_arm_id)
+        .unwrap()
+        .keyframes
+        .iter()
+        .any(|k| k.rotation.angle_between(Quat::IDENTITY) > 0.1));
+
+    // IM-27: sample_jump_pose uses relative elevation (invariant to start_y=10.0 or start_y=-2.0)
+    // and PowerSlide slides forward along +Z.
+    let jump_high = solve_jump_ballistics(&JumpBallisticsParams {
+        apex_height_m: 0.6,
+        horizontal_speed_mps: 3.0,
+        start_y: 10.0,
+        landing_y: 10.0,
+        gravity: 9.81,
+    })
+    .unwrap();
+    let jump_low = solve_jump_ballistics(&JumpBallisticsParams {
+        apex_height_m: 0.6,
+        horizontal_speed_mps: 3.0,
+        start_y: -2.0,
+        landing_y: -2.0,
+        gravity: 9.81,
+    })
+    .unwrap();
+    let mid_high = sample_jump_pose(0.575, &jump_high);
+    let mid_low = sample_jump_pose(0.575, &jump_low);
+    assert!(
+        (mid_high.pelvis_offset_y_m - 0.6).abs() < 0.03,
+        "start_y=10.0 jump must rise +0.6m relative, got {}",
+        mid_high.pelvis_offset_y_m
+    );
+    assert!(
+        (mid_low.pelvis_offset_y_m - 0.6).abs() < 0.03,
+        "start_y=-2.0 jump must rise +0.6m relative, got {}",
+        mid_low.pelvis_offset_y_m
+    );
+    let pre_liftoff = sample_jump_pose(0.3499, &jump_high);
+    let post_liftoff = sample_jump_pose(0.3501, &jump_high);
+    assert!((pre_liftoff.pelvis_offset_y_m - post_liftoff.pelvis_offset_y_m).abs() < 0.02);
+
+    let slide_clip = bake_dynamic_action_clip(
+        &hum,
+        DynamicActionBakeKind::PowerSlide(PowerSlideParams::default()),
+        12,
+        "SlideFwd",
+    )
+    .unwrap();
+    let root_ch = slide_clip
+        .channels
+        .iter()
+        .find(|c| c.bone_id == hum.bones[0].id)
+        .unwrap();
+    assert!(
+        root_ch.keyframes.last().unwrap().translation.z > root_ch.keyframes[0].translation.z + 0.1,
+        "PowerSlide must advance forward along +Z"
+    );
+
+    // IM-28: deformers & solidify clear stale proxy_normals, and FfdLattice3D rejects inverted bounds.
+    let sph_proxy = sph_r1.clone();
+    assert!(!sph_proxy.proxy_normals.is_empty());
+    let bent = deform_mesh_bend(&sph_proxy, &BendDeformParams::default()).unwrap();
+    assert!(bent.proxy_normals.is_empty());
+    let solid = solidify_mesh_shell(&sph_proxy, &ShellSolidifyParams::default()).unwrap();
+    assert!(solid.mesh.proxy_normals.is_empty());
+    assert!(FfdLattice3D::from_bounds_identity(Vec3::ONE, Vec3::ZERO, [2, 2, 2]).is_err());
+
+    // IM-29: Sloped catenary shifts lowest point toward the lower anchor, and tube caps have UVs.
+    let sloped = sample_catenary_curve(&CatenaryParams {
+        start: Vec3::new(0.0, 0.0, 0.0),
+        end: Vec3::new(4.0, 2.0, 0.0),
+        sag: 0.8,
+        segments: 40,
+    })
+    .unwrap();
+    let (min_idx, _) = sloped
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| a.y.total_cmp(&b.y))
+        .unwrap();
+    assert!(
+        min_idx < 20,
+        "sloped catenary lowest point must shift toward lower anchor x=0, got idx={min_idx}"
+    );
+    let tube =
+        generate_curve_tube_mesh_from_points(&sloped, 0.03, 6, PaletteIndex::DEFAULT_ACTIVE, true)
+            .unwrap();
+    assert!(tube.faces.iter().all(|f| f.uvs.len() == f.vertices.len()));
+    assert!(tube.smooth_shading);
+}
+
+#[test]
+fn r4_im16_to_im22_m6_dynamics_and_fracture_regressions() {
+    use crate::error::CoreError;
+    use crate::palette::PaletteIndex;
+
+    // IM-16: Real 3D Voronoi mesh fracture on a convex QuadSphere preserves spherical volume
+    // and outer silhouette (instead of slicing its 2x2x2 AABB cube), and rejects non-convex meshes.
+    let sphere = generate_quad_sphere_mesh(&QuadSphereParams {
+        radius: 1.0,
+        subdivisions: 2,
+        morph: 1.0,
+        material: PaletteIndex::new(3).unwrap(),
+        ..QuadSphereParams::default()
+    })
+    .unwrap();
+    let mut sph_tris = Vec::new();
+    for f in &sphere.faces {
+        for k in 1..f.vertices.len().saturating_sub(1) {
+            sph_tris.push([f.vertices[0], f.vertices[k], f.vertices[k + 1]]);
+        }
+    }
+    let sph_vol = signed_mesh_volume_and_com(&sphere.vertices, &sph_tris)
+        .unwrap()
+        .signed_volume
+        .abs();
+    assert!(
+        sph_vol > 3.0 && sph_vol < 4.3,
+        "expected subdivisions=2 QuadSphere polyhedral vol (~3.21), got {sph_vol}"
+    );
+
+    let frac = fracture_mesh_voronoi(
+        &sphere,
+        &VoronoiFractureParams {
+            seed_count: 8,
+            impact_point: Some(Vec3::new(0.25, 0.2, 0.1)),
+            impact_concentration: 0.6,
+            explode_offset: 0.0,
+            seed: 404,
+            interior_material: PaletteIndex::new(2).unwrap(),
+        },
+    )
+    .unwrap();
+    assert_eq!(frac.shards.len(), 8);
+    assert_eq!(frac.watertight_shard_count, 8);
+    let sum_vol: f32 = frac.shards.iter().map(|s| s.volume).sum();
+    assert!(
+        (sum_vol - sph_vol).abs() < 0.08,
+        "QuadSphere Voronoi shards must conserve actual sphere volume ({sph_vol}), not AABB box 8.0; got {sum_vol}"
+    );
+    for shard in &frac.shards {
+        for &v in &shard.mesh.vertices {
+            assert!(
+                v.length() <= 1.03,
+                "QuadSphere shard vertex escaped sphere envelope: len={}",
+                v.length()
+            );
+        }
+    }
+
+    // Non-convex staircase must fail fast with InvalidGeometry rather than falling back to AABB box.
+    let (_, stairs_mesh) = generate_blondel_stair_mesh(&BlondelStairParams::default()).unwrap();
+    assert!(matches!(
+        fracture_mesh_voronoi(&stairs_mesh, &VoronoiFractureParams::default()),
+        Err(CoreError::InvalidGeometry { .. })
+    ));
+
+    // IM-22: Blondel stair cheeks must have zero degenerate (area == 0) triangles and stay watertight.
+    let mut stair_edge_counts = std::collections::BTreeMap::<(usize, usize), u32>::new();
+    for face in &stairs_mesh.faces {
+        let m = face.vertices.len();
+        assert!(m >= 3);
+        for i in 0..m {
+            let a = face.vertices[i];
+            let b = face.vertices[(i + 1) % m];
+            let key = if a < b { (a, b) } else { (b, a) };
+            *stair_edge_counts.entry(key).or_insert(0) += 1;
+        }
+        for k in 1..(m - 1) {
+            let p0 = stairs_mesh.vertices[face.vertices[0]];
+            let p1 = stairs_mesh.vertices[face.vertices[k]];
+            let p2 = stairs_mesh.vertices[face.vertices[k + 1]];
+            let area = 0.5 * (p1 - p0).cross(p2 - p0).length();
+            assert!(
+                area > 1e-5,
+                "degenerate Blondel stair triangle detected: area={area}"
+            );
+        }
+    }
+    assert!(
+        stair_edge_counts.values().all(|&c| c == 2),
+        "Blondel staircase mesh must be 100% watertight"
+    );
+
+    // IM-17: Continuous blink schedule across t = 4.49..4.51s and 0..20s without jumps/double-blinks.
+    let f_params = FacialMicroMotionParams::default();
+    let dt = 0.005f32;
+    let max_step_delta = (dt / f_params.blink_close_s) + 0.025;
+    let mut prev_w =
+        evaluate_facial_micro_motion(0.0, VisemeKind::Neutral, 0.0, &f_params).blink_weight;
+    let mut blink_peaks = Vec::new();
+    let mut was_above = false;
+    for step in 1..=4000 {
+        let t = step as f32 * dt;
+        let w = evaluate_facial_micro_motion(t, VisemeKind::Neutral, 0.0, &f_params).blink_weight;
+        assert!(
+            (w - prev_w).abs() <= max_step_delta,
+            "discontinuous blink jump at t={t:.3}s: prev={prev_w:.4}, cur={w:.4}"
+        );
+        if w > 0.85 && !was_above {
+            blink_peaks.push(t);
+            was_above = true;
+        } else if w < 0.05 {
+            was_above = false;
+        }
+        prev_w = w;
+    }
+    assert!(
+        blink_peaks.len() >= 3,
+        "expected >=3 blinks in 20s, got {}",
+        blink_peaks.len()
+    );
+    for pair in blink_peaks.windows(2) {
+        let gap = pair[1] - pair[0];
+        assert!(
+            (f_params.blink_min_interval_s - 0.15..=f_params.blink_max_interval_s + 0.15)
+                .contains(&gap),
+            "blink interval {gap:.3}s outside [3.0, 6.0]s"
+        );
+    }
+
+    // IM-18: Real Archimedes buoyancy (overweight body sinks, local_pt.y honored, Gerstner inversion accurate).
+    let waves = [GerstnerWaveComponent::default()];
+    let target_xz = Vec2::new(2.3, -1.7);
+    let inv_sample = sample_gerstner_wave_at_world_xz(target_xz, 1.2, &waves);
+    assert!(
+        Vec2::new(inv_sample.position.x, inv_sample.position.z).distance(target_xz) < 1e-3,
+        "Gerstner inverse XZ error too large: {:?} vs {:?}",
+        inv_sample.position,
+        target_xz
+    );
+
+    let heavy_body = BuoyancyBodyParams {
+        body_mass_kg: 1200.0, // > 4 * 0.12 * 1025 = 492 kg capacity
+        ..BuoyancyBodyParams::default()
+    };
+    let sunk =
+        evaluate_archimedes_buoyancy(Vec3::ZERO, Quat::IDENTITY, 0.5, &[], &heavy_body).unwrap();
+    assert!(!sunk.is_floating);
+    assert!(sunk.net_vertical_force_n < 0.0);
+    assert!(
+        sunk.equilibrium_position.y < -heavy_body.full_submerge_depth_m - 0.25,
+        "negatively buoyant body must sink below full submergence depth, got eq_y={}",
+        sunk.equilibrium_position.y
+    );
+
+    let base_body = BuoyancyBodyParams::default();
+    let mut shifted_body = base_body.clone();
+    for pt in &mut shifted_body.sample_points_local {
+        pt.y -= 0.5;
+    }
+    let eq_base =
+        evaluate_archimedes_buoyancy(Vec3::ZERO, Quat::IDENTITY, 0.0, &[], &base_body).unwrap();
+    let eq_shift =
+        evaluate_archimedes_buoyancy(Vec3::ZERO, Quat::IDENTITY, 0.0, &[], &shifted_body).unwrap();
+    assert!(
+        ((eq_shift.equilibrium_position.y - eq_base.equilibrium_position.y) - 0.5).abs() < 1e-4,
+        "lowering pontoon local_pt.y by 0.5m must raise equilibrium hull origin by +0.5m"
+    );
+    let extreme = evaluate_archimedes_buoyancy(
+        Vec3::ZERO,
+        Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
+        0.5,
+        &waves,
+        &base_body,
+    )
+    .unwrap();
+    assert!(extreme.aligned_rotation.is_finite());
+    assert!((extreme.aligned_rotation.length() - 1.0).abs() < 1e-4);
+
+    // IM-19: Continuous foliage wind across integer boundary (0.999 vs 1.001) + dirty flag/proxy_normals clear.
+    let wind = FoliageWindParams::default();
+    let off_l = eval_foliage_sway_offset(Vec3::new(0.999, 1.0, 0.25), 1.0, 1.3, &wind);
+    let off_r = eval_foliage_sway_offset(Vec3::new(1.001, 1.0, 0.25), 1.0, 1.3, &wind);
+    assert!(
+        off_l.distance(off_r) < 0.005,
+        "foliage sway tore across x=1.0 boundary: left={off_l:?}, right={off_r:?}"
+    );
+    let mut bush_with_proxy = sphere.clone();
+    assert!(!bush_with_proxy.proxy_normals.is_empty());
+    let ver_before = bush_with_proxy.version();
+    let swayed_bush = apply_foliage_sway_to_mesh(&bush_with_proxy, 1.3, &wind).unwrap();
+    assert!(swayed_bush.proxy_normals.is_empty());
+    assert_ne!(swayed_bush.version(), ver_before);
+    bush_with_proxy.mark_dirty();
+
+    // IM-20: XPBD compliance stretches measurably, cross-cylinder wrap_angle does not bleed,
+    // and hanging Vec3::NEG_Y rope bakes without 180-deg quaternion singularity.
+    let rigid_p = VerletRopeParams {
+        compliance: 0.0,
+        ..VerletRopeParams::default()
+    };
+    let soft_p = VerletRopeParams {
+        compliance: 0.08,
+        ..VerletRopeParams::default()
+    };
+    let mut rope_rigid =
+        VerletRopeState::new_chain(Vec3::new(0.0, 4.0, 0.0), Vec3::NEG_Y, &rigid_p).unwrap();
+    let mut rope_soft =
+        VerletRopeState::new_chain(Vec3::new(0.0, 4.0, 0.0), Vec3::NEG_Y, &soft_p).unwrap();
+    for _ in 0..12 {
+        step_verlet_rope(
+            &mut rope_rigid,
+            1.0 / 30.0,
+            Vec3::new(0.0, 4.0, 0.0),
+            Vec3::ZERO,
+            &[],
+            &[],
+            &rigid_p,
+        )
+        .unwrap();
+        step_verlet_rope(
+            &mut rope_soft,
+            1.0 / 30.0,
+            Vec3::new(0.0, 4.0, 0.0),
+            Vec3::ZERO,
+            &[],
+            &[],
+            &soft_p,
+        )
+        .unwrap();
+    }
+    let rigid_len: f32 = rope_rigid
+        .positions
+        .windows(2)
+        .map(|w| w[0].distance(w[1]))
+        .sum();
+    let soft_len: f32 = rope_soft
+        .positions
+        .windows(2)
+        .map(|w| w[0].distance(w[1]))
+        .sum();
+    assert!(
+        soft_len > rigid_len + 0.02,
+        "XPBD compliance must increase physical stretch under gravity: soft={soft_len}, rigid={rigid_len}"
+    );
+
+    // Two separate cylinders grazed by adjacent particles must NOT accumulate cross-cylinder wrap_angle.
+    let mut split_rope = VerletRopeState::new_chain(
+        Vec3::new(0.0, 2.0, 0.0),
+        Vec3::X,
+        &VerletRopeParams {
+            particle_count: 6,
+            total_length: 1.0,
+            gravity: Vec3::ZERO,
+            ..VerletRopeParams::default()
+        },
+    )
+    .unwrap();
+    let two_cyls = [
+        CylinderCollider {
+            a: Vec3::new(0.2, 0.0, -0.05),
+            b: Vec3::new(0.2, 4.0, -0.05),
+            radius: 0.08,
+        },
+        CylinderCollider {
+            a: Vec3::new(0.4, 0.0, 0.05),
+            b: Vec3::new(0.4, 4.0, 0.05),
+            radius: 0.08,
+        },
+    ];
+    step_verlet_rope(
+        &mut split_rope,
+        1.0 / 60.0,
+        Vec3::new(0.0, 2.0, 0.0),
+        Vec3::ZERO,
+        &[],
+        &two_cyls,
+        &VerletRopeParams {
+            particle_count: 6,
+            total_length: 1.0,
+            gravity: Vec3::ZERO,
+            ..VerletRopeParams::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        split_rope.wrap_angle_rad < 1e-4,
+        "grazing two different cylinders must not fabricate cross-cylinder wrap_angle, got {}",
+        split_rope.wrap_angle_rad
+    );
+
+    // Hanging rope pointing straight down along Vec3::NEG_Y must bake with finite unit rotations.
+    let hanging_pts: Vec<Vec3> = (0..6)
+        .map(|i| Vec3::new(0.0, 3.0 - i as f32 * 0.3, 0.0))
+        .collect();
+    let (hang_bones, hang_clip) =
+        bake_rope_frames_to_bone_chain(&[hanging_pts.clone(), hanging_pts], 30.0, "HangDown")
+            .unwrap();
+    assert_eq!(hang_bones.len(), 5);
+    assert!(hang_bones[0].rest_local.rotation.is_finite());
+    assert!((hang_bones[0].rest_local.rotation.length() - 1.0).abs() < 1e-4);
+    assert!(
+        (hang_bones[0].rest_local.rotation * Vec3::Y).distance(Vec3::NEG_Y) < 1e-4,
+        "Rope_0 rest rotation must map +Y onto -Y without 180-deg singularity"
+    );
+    for ch in &hang_clip.channels {
+        for kf in &ch.keyframes {
+            assert!(kf.rotation.is_finite());
+            assert!((kf.rotation.length() - 1.0).abs() < 1e-4);
+        }
+    }
+}

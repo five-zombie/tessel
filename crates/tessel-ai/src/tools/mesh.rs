@@ -1465,6 +1465,8 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                     "resolution": { "type": "integer", "minimum": 8, "maximum": 48, "description": "Local cutout grid subdivisions along longest cutout axis (default 16)" },
                     "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
                     "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000 }
                 },
                 "required": ["cutout_kind"]
@@ -1491,6 +1493,8 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                     "subdivisions_per_segment": { "type": "integer", "minimum": 1, "maximum": 16, "description": "Catmull-Rom subdivisions per segment for S-curve smoothing (default 4)" },
                     "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
                     "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000 }
                 },
                 "required": ["points_2d"]
@@ -1529,6 +1533,8 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                     "seed": { "type": "integer", "minimum": 0 },
                     "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
                     "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000 }
                 }
             }

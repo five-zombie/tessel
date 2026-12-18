@@ -192,20 +192,40 @@ pub fn point_in_polygon_2d(p: Vec2, poly: &[Vec2]) -> bool {
 }
 
 /// Computes the intersection point of two closed 2D segments `[a0, a1]` and `[b0, b1]`, if any.
+///
+/// Scale-normalized so sub-millimeter segments do not falsely degenerate into parallel/point cases.
 pub fn segments_intersect_2d(a0: Vec2, a1: Vec2, b0: Vec2, b1: Vec2) -> Option<Vec2> {
+    if !a0.is_finite() || !a1.is_finite() || !b0.is_finite() || !b1.is_finite() {
+        return None;
+    }
+    const PT_EPS: f32 = 1e-6;
+    const PT_EPS_SQ: f32 = PT_EPS * PT_EPS;
+
     let r = a1 - a0;
     let s = b1 - b0;
+    let r_len_sq = r.length_squared();
+    let s_len_sq = s.length_squared();
+
+    if r_len_sq <= PT_EPS_SQ && s_len_sq <= PT_EPS_SQ {
+        return (a0.distance_squared(b0) <= PT_EPS_SQ).then_some(a0);
+    }
+    if r_len_sq <= PT_EPS_SQ {
+        return (distance_to_segment_2d(a0, b0, b1) <= PT_EPS).then_some(a0);
+    }
+    if s_len_sq <= PT_EPS_SQ {
+        return (distance_to_segment_2d(b0, a0, a1) <= PT_EPS).then_some(b0);
+    }
+
     let denom = r.perp_dot(s);
     let qmp = b0 - a0;
+    let cross_scale = (r_len_sq * s_len_sq).sqrt();
 
-    if denom.abs() <= MATH_EPSILON {
-        // Parallel or collinear: check overlap if collinear.
-        if qmp.perp_dot(r).abs() > MATH_EPSILON {
+    if denom.abs() <= MATH_EPSILON * cross_scale {
+        // Parallel or collinear: check perpendicular distance from `b0` to line `a`.
+        let r_len = r_len_sq.sqrt();
+        let col_tol = MATH_EPSILON * r_len.min(1.0);
+        if (qmp.perp_dot(r).abs() / r_len) > col_tol {
             return None;
-        }
-        let r_len_sq = r.length_squared();
-        if r_len_sq <= MATH_EPSILON {
-            return (distance_to_segment_2d(a0, b0, b1) <= MATH_EPSILON).then_some(a0);
         }
         let t0 = qmp.dot(r) / r_len_sq;
         let t1 = (b1 - a0).dot(r) / r_len_sq;

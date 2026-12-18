@@ -15,7 +15,7 @@ use crate::error::CoreError;
 use crate::mesh::{check_generated_triangle_limit, Face, LowPolyMesh};
 use crate::palette::PaletteIndex;
 
-use super::nano::{ensure_finite_f32, lerp_f32, smoothstep, MATH_EPSILON};
+use super::nano::{ensure_finite_f32, ensure_finite_vec3, lerp_f32, smoothstep, MATH_EPSILON};
 use super::surface_deform::{generate_beveled_cube_mesh, BeveledCubeParams};
 
 /// Blade cross-section grind profile (`§2.1`).
@@ -417,6 +417,25 @@ pub fn generate_blade_mesh(params: &BladeParams) -> Result<LowPolyMesh, CoreErro
     ensure_finite_f32(params.spine_thickness)?;
     ensure_finite_f32(params.distal_taper_beta)?;
     ensure_finite_f32(params.bevel_ratio)?;
+    if params.include_guard {
+        ensure_finite_vec3(params.guard_half_extents)?;
+        ensure_finite_f32(params.guard_bevel_radius)?;
+        if params.guard_half_extents.min_element() <= 0.0 || params.guard_bevel_radius < 0.0 {
+            return Err(CoreError::OutOfBounds);
+        }
+    }
+    if params.include_handle {
+        ensure_finite_f32(params.handle_length)?;
+        ensure_finite_f32(params.handle_half_height)?;
+        ensure_finite_f32(params.handle_half_width)?;
+        ensure_finite_f32(params.handle_superellipse_k)?;
+        if params.handle_length <= 0.0
+            || params.handle_half_height <= 0.0
+            || params.handle_half_width <= 0.0
+        {
+            return Err(CoreError::OutOfBounds);
+        }
+    }
     if params.length <= MATH_EPSILON
         || params.width <= MATH_EPSILON
         || params.spine_thickness <= MATH_EPSILON
@@ -428,9 +447,66 @@ pub fn generate_blade_mesh(params: &BladeParams) -> Result<LowPolyMesh, CoreErro
         return Err(CoreError::OutOfBounds);
     }
 
-    let u_segs = params.length_segments as usize;
+    let base_u_segs = params.length_segments as usize;
     let v_segs = params.width_segments as usize;
-    let est_blade_tris = u_segs * v_segs * 4 + v_segs * 4;
+
+    // Build longitudinal u-stations in `[0, 1)`, replacing coarse uniform stations inside
+    // `[serr.u_start, serr.u_end]` with exact Nyquist peak/trough stations so serrated teeth
+    // never alias while preserving the Low/Mid-Poly triangle budget (`IM-13`).
+    let mut u_stops: Vec<f32> = (0..base_u_segs)
+        .map(|i| i as f32 / base_u_segs as f32)
+        .collect();
+    if let Some(serr) = params.serration {
+        if serr.tooth_count > 0 && serr.u_end > serr.u_start {
+            let u0 = serr.u_start.clamp(0.0, 0.96);
+            let u1 = serr.u_end.clamp(u0 + 1e-3, 0.96);
+            u_stops.retain(|&ex| ex <= u0 - 0.015 || ex >= u1 + 0.015);
+            let n_samples = (serr.tooth_count.min(24) as usize) * 2;
+            for k in 0..=n_samples {
+                let u = lerp_f32(u0, u1, k as f32 / n_samples as f32);
+                if u_stops.iter().all(|&ex| (ex - u).abs() > 0.004) {
+                    u_stops.push(u);
+                }
+            }
+            u_stops.sort_by(f32::total_cmp);
+        }
+    }
+    let u_segs = u_stops.len();
+
+    // Build cross-section v-stations including the exact bevel grind-line `v_bevel` AND fuller
+    // groove bounds/center (snapping nearby uniform stations to avoid thin slivers, `IM-13`).
+    let mut v_stops: Vec<f32> = (0..=v_segs).map(|j| j as f32 / v_segs as f32).collect();
+    let v_bevel = params.bevel_ratio.clamp(0.15, 0.98);
+    let mut push_v_stop = |val: f32| {
+        let clamped = val.clamp(0.03, 0.97);
+        if let Some(nearest) = v_stops
+            .iter_mut()
+            .filter(|&&mut v| v > 0.01 && v < 0.99 && (v - clamped).abs() <= 0.05)
+            .min_by(|a, b| ((**a - clamped).abs()).total_cmp(&((**b - clamped).abs())))
+        {
+            *nearest = clamped;
+        } else if v_stops.iter().all(|&v| (v - clamped).abs() > 0.02) {
+            v_stops.push(clamped);
+        }
+    };
+    if !matches!(
+        params.grind,
+        BladeGrindKind::Flat | BladeGrindKind::DoubleEdgeDagger
+    ) {
+        push_v_stop(v_bevel);
+    }
+    if let Some(fuller) = params.fuller {
+        if fuller.v_half_width > MATH_EPSILON {
+            push_v_stop(fuller.v_center - fuller.v_half_width);
+            push_v_stop(fuller.v_center);
+            push_v_stop(fuller.v_center + fuller.v_half_width);
+        }
+    }
+    v_stops.sort_by(f32::total_cmp);
+    v_stops.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
+    let cols = v_stops.len();
+
+    let est_blade_tris = u_segs * cols * 4 + cols * 4;
     let est_extra = (if params.include_guard { 120 } else { 0 })
         + (if params.include_handle { 320 } else { 0 });
     check_generated_triangle_limit(
@@ -439,30 +515,11 @@ pub fn generate_blade_mesh(params: &BladeParams) -> Result<LowPolyMesh, CoreErro
         params.max_triangles,
     )?;
 
-    // Build cross-section v-stations including the exact bevel grind-line `v_bevel` so hard-edge
-    // split normals land cleanly on the grind line!
-    let mut v_stops: Vec<f32> = (0..=v_segs).map(|j| j as f32 / v_segs as f32).collect();
-    let v_bevel = params.bevel_ratio.clamp(0.15, 0.98);
-    if !matches!(
-        params.grind,
-        BladeGrindKind::Flat | BladeGrindKind::DoubleEdgeDagger
-    ) && v_stops.iter().all(|&v| (v - v_bevel).abs() > 0.03)
-    {
-        v_stops.push(v_bevel);
-        v_stops.sort_by(|a, b| a.total_cmp(b));
-    }
-    let cols = v_stops.len();
-
     let mut vertices: Vec<Vec3> = Vec::new();
     let mut faces: Vec<Face> = Vec::new();
     let mut crease_edges: Vec<(usize, usize)> = Vec::new();
 
     // Stations 0..u_segs have full cross-sections; final station u = 1.0 converges cleanly to 1 sharp tip vertex!
-    // Each station stores:
-    //   - `edge_idx`: shared sharp cutting edge at v = 0 (z = 0)
-    //   - `pos_z[1..cols-1]`: +Z side vertices
-    //   - `neg_z[1..cols-1]`: -Z side vertices
-    //   - `spine_pos`, `spine_neg`: spine corners at v = 1 (merged into 1 vertex for DoubleEdgeDagger!)
     let is_double_edge = matches!(params.grind, BladeGrindKind::DoubleEdgeDagger);
 
     struct Station {
@@ -472,8 +529,7 @@ pub fn generate_blade_mesh(params: &BladeParams) -> Result<LowPolyMesh, CoreErro
     }
 
     let mut stations: Vec<Station> = Vec::with_capacity(u_segs);
-    for i in 0..u_segs {
-        let u = i as f32 / u_segs as f32;
+    for &u in &u_stops {
         let x = u * params.length;
         let (y_edge, y_spine, _) = eval_blade_profile_u(params, u);
 
@@ -662,6 +718,11 @@ pub fn generate_blade_mesh(params: &BladeParams) -> Result<LowPolyMesh, CoreErro
         append_mesh_into(&mut mesh, &handle);
     }
 
+    check_generated_triangle_limit(
+        "parametric_blade",
+        mesh.triangle_count(),
+        params.max_triangles,
+    )?;
     mesh.mark_dirty();
     Ok(mesh)
 }

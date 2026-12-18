@@ -401,17 +401,34 @@ impl CausalGraph {
                 register_material(&mut graph, nid, idx);
             }
         }
+        let max_palette_slots = scene.palette.len().clamp(1, 255);
         for (&nid, canvas) in &scene.pixel_canvases {
-            let mut used: BTreeSet<PaletteIndex> = BTreeSet::new();
-            for frame in &canvas.frames {
+            let mut seen_bits = [0u64; 4];
+            let mut seen_count = 0usize;
+            'canvas_scan: for frame in &canvas.frames {
                 for layer in &frame.layers {
                     for idx in layer.pixels().iter().flatten() {
-                        used.insert(*idx);
+                        let raw = idx.get() as usize;
+                        let word = raw >> 6;
+                        let bit = 1u64 << (raw & 63);
+                        if (seen_bits[word] & bit) == 0 {
+                            seen_bits[word] |= bit;
+                            seen_count += 1;
+                            if seen_count >= max_palette_slots {
+                                break 'canvas_scan;
+                            }
+                        }
                     }
                 }
             }
-            for idx in used {
-                register_material(&mut graph, nid, idx);
+            for raw in 1u8..=255u8 {
+                let word = (raw as usize) >> 6;
+                let bit = 1u64 << ((raw as usize) & 63);
+                if (seen_bits[word] & bit) != 0 {
+                    if let Ok(idx) = PaletteIndex::new(raw) {
+                        register_material(&mut graph, nid, idx);
+                    }
+                }
             }
         }
 
@@ -575,8 +592,45 @@ impl CausalGraph {
                         } else {
                             let center_dir = ((gmin + gmax) * 0.5 - light_pos).normalize_or_zero();
                             let closest_dir = delta / dist_sq.sqrt();
-                            closest_dir.dot(light_dir) >= cos_outer
+                            if closest_dir.dot(light_dir) >= cos_outer
                                 || center_dir.dot(light_dir) >= cos_outer
+                            {
+                                true
+                            } else {
+                                // Check whether the spotlight center axis ray hits the AABB within
+                                // range (handles large walls/floors whose center & closest corner
+                                // sit outside the cone) or any AABB corner lies inside the cone.
+                                let axis_hit = super::ray::ray_aabb_distance(
+                                    light_pos,
+                                    light_dir,
+                                    gmin,
+                                    gmax,
+                                    light.range,
+                                )
+                                .is_some();
+                                if axis_hit {
+                                    true
+                                } else {
+                                    let mut corner_hit = false;
+                                    'corners: for cx in [gmin.x, gmax.x] {
+                                        for cy in [gmin.y, gmax.y] {
+                                            for cz in [gmin.z, gmax.z] {
+                                                let cd = Vec3::new(cx, cy, cz) - light_pos;
+                                                let cd_sq = cd.length_squared();
+                                                if cd_sq <= range_sq
+                                                    && cd_sq > 1e-8
+                                                    && (cd / cd_sq.sqrt()).dot(light_dir)
+                                                        >= cos_outer
+                                                {
+                                                    corner_hit = true;
+                                                    break 'corners;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    corner_hit
+                                }
+                            }
                         }
                     }
                 };
@@ -710,7 +764,11 @@ impl CausalGraph {
     }
 
     /// Builds the directed causal-impact adjacency (`source -> directly_impacted`) used for
-    /// topological sorting, cycle detection, and dirty propagation (`§2.4`).
+    /// topological sorting, cycle detection, and dirty propagation (`§2.4` / `IM-11`).
+    ///
+    /// Structural containment (`MainGroup -> ChildGroup -> Node -> ChildNode`), lighting, and
+    /// decals propagate downward; dependencies (`UsesMaterial`, `InstancesPrefab`,
+    /// `AttachedToBone`, `DependsOn`) propagate from dependency to dependent.
     fn build_impact_adjacency(&self) -> BTreeMap<CausalEntityId, BTreeSet<CausalEntityId>> {
         let mut adj: BTreeMap<CausalEntityId, BTreeSet<CausalEntityId>> = BTreeMap::new();
         for id in self.labels.keys() {
@@ -719,28 +777,24 @@ impl CausalGraph {
         for (from, targets) in &self.outgoing {
             for (rel, to) in targets {
                 match rel {
-                    // Forward impact: parent node -> child node, light -> illuminated, decal -> projected.
-                    CausalRelation::ContainsObject
-                        if matches!(from, CausalEntityId::Node(_))
-                            && matches!(to, CausalEntityId::Node(_)) =>
-                    {
+                    // Forward impact:
+                    // - MainGroup -> ChildGroup -> Member Node -> Child Node
+                    // - Light -> illuminated Node
+                    // - Decal -> projected Node
+                    CausalRelation::ContainsGroup
+                    | CausalRelation::ContainsObject
+                    | CausalRelation::Illuminates
+                    | CausalRelation::ProjectsOnto => {
                         adj.entry(from.clone()).or_default().insert(to.clone());
                     }
-                    CausalRelation::Illuminates | CausalRelation::ProjectsOnto => {
-                        adj.entry(from.clone()).or_default().insert(to.clone());
-                    }
-                    // Reverse impact:
+                    // Reverse impact (dependency -> dependent):
                     // - MaterialSlot/DecalTexture -> Node
                     // - Prefab -> Node
                     // - Bone -> attached Node or child Bone
-                    // - Member Node -> owning Group cache (`render_refs`)
-                    // - ChildGroup -> owning MainGroup cache
                     // - Dependency -> Dependent (`DependsOn`)
                     CausalRelation::UsesMaterial
                     | CausalRelation::InstancesPrefab
                     | CausalRelation::AttachedToBone
-                    | CausalRelation::ContainsGroup
-                    | CausalRelation::ContainsObject
                     | CausalRelation::DependsOn => {
                         adj.entry(to.clone()).or_default().insert(from.clone());
                     }
@@ -864,12 +918,42 @@ impl CausalGraph {
             }
         };
 
+        // Collect owning modular groups (`ChildGroup -> MainGroup`) whose render-ref caches are
+        // invalidated whenever any member node or child group is impacted (without introducing
+        // upward edges into the acyclic impact DAG, `IM-11`).
+        let mut owning_groups: BTreeSet<CausalEntityId> = BTreeSet::new();
+        let mut up_queue: VecDeque<CausalEntityId> = visited.iter().cloned().collect();
+        while let Some(cur) = up_queue.pop_front() {
+            if let Some(ins) = self.incoming.get(&cur) {
+                for (rel, parent) in ins {
+                    if matches!(
+                        (rel, parent),
+                        (
+                            CausalRelation::ContainsObject | CausalRelation::ContainsGroup,
+                            CausalEntityId::ChildGroup(_) | CausalEntityId::MainGroup(_)
+                        )
+                    ) && !visited.contains(parent)
+                        && owning_groups.insert(parent.clone())
+                    {
+                        up_queue.push_back(parent.clone());
+                    }
+                }
+            }
+        }
+
+        let mut all_impacted = visited;
+        let mut final_order = topological_order;
+        for grp in &owning_groups {
+            all_impacted.insert(grp.clone());
+            final_order.push(grp.clone());
+        }
+
         let mut dirty_nodes = Vec::new();
         let mut dirty_groups = Vec::new();
         let mut dirty_lights = Vec::new();
         let mut dirty_decals = Vec::new();
 
-        for ent in &topological_order {
+        for ent in &final_order {
             match ent {
                 CausalEntityId::Node(nid) => {
                     dirty_nodes.push(*nid);
@@ -891,12 +975,12 @@ impl CausalGraph {
 
         Ok(DirtyPropagationReport {
             sources: unique_sources.into_iter().collect(),
-            impacted_entities: visited.into_iter().collect(),
+            impacted_entities: all_impacted.into_iter().collect(),
             dirty_nodes,
             dirty_groups,
             dirty_lights,
             dirty_decals,
-            topological_order,
+            topological_order: final_order,
             has_cycles,
             cycles,
         })
@@ -948,62 +1032,91 @@ fn kahn_topological_sort(
     }
 }
 
+/// Enumerates elementary directed cycles deterministically up to a bounded cap (`64`) using
+/// ordered-start backtracking so overlapping cycles sharing nodes are not missed (`IM-15`).
 fn detect_cycles_in_adj(
     adj: &BTreeMap<CausalEntityId, BTreeSet<CausalEntityId>>,
 ) -> Vec<Vec<CausalEntityId>> {
-    // 0 = unvisited, 1 = on recursion stack, 2 = completed.
-    let mut state: BTreeMap<CausalEntityId, u8> = BTreeMap::new();
-    let mut stack: Vec<CausalEntityId> = Vec::new();
+    const MAX_REPORTED_CYCLES: usize = 64;
+    let nodes: Vec<CausalEntityId> = adj.keys().cloned().collect();
     let mut seen_cycles: BTreeSet<Vec<CausalEntityId>> = BTreeSet::new();
 
-    fn dfs(
-        node: &CausalEntityId,
+    fn backtrack(
+        start: &CausalEntityId,
+        curr: &CausalEntityId,
         adj: &BTreeMap<CausalEntityId, BTreeSet<CausalEntityId>>,
-        state: &mut BTreeMap<CausalEntityId, u8>,
-        stack: &mut Vec<CausalEntityId>,
+        path: &mut Vec<CausalEntityId>,
+        in_path: &mut BTreeSet<CausalEntityId>,
         seen_cycles: &mut BTreeSet<Vec<CausalEntityId>>,
     ) {
-        state.insert(node.clone(), 1);
-        stack.push(node.clone());
-
-        if let Some(targets) = adj.get(node) {
-            for next in targets {
-                match state.get(next).copied().unwrap_or(0) {
-                    0 => dfs(next, adj, state, stack, seen_cycles),
-                    1 => {
-                        if let Some(pos) = stack.iter().position(|e| e == next) {
-                            let mut cycle = stack[pos..].to_vec();
-                            // Canonicalize cycle rotation to smallest entity first so duplicates merge.
-                            if let Some((min_pos, _)) =
-                                cycle.iter().enumerate().min_by(|(_, a), (_, b)| a.cmp(b))
-                            {
-                                cycle.rotate_left(min_pos);
-                            }
-                            seen_cycles.insert(cycle);
-                        }
-                    }
-                    _ => {}
-                }
+        if seen_cycles.len() >= MAX_REPORTED_CYCLES {
+            return;
+        }
+        let Some(targets) = adj.get(curr) else {
+            return;
+        };
+        for next in targets {
+            if seen_cycles.len() >= MAX_REPORTED_CYCLES {
+                return;
+            }
+            if next < start {
+                // Only traverse subgraph >= start so each elementary cycle is found once from its min node.
+                continue;
+            }
+            if next == start {
+                seen_cycles.insert(path.clone());
+            } else if !in_path.contains(next) && path.len() < MAX_CAUSAL_HOPS {
+                in_path.insert(next.clone());
+                path.push(next.clone());
+                backtrack(start, next, adj, path, in_path, seen_cycles);
+                path.pop();
+                in_path.remove(next);
             }
         }
-
-        stack.pop();
-        state.insert(node.clone(), 2);
     }
 
-    for node in adj.keys() {
-        if state.get(node).copied().unwrap_or(0) == 0 {
-            dfs(node, adj, &mut state, &mut stack, &mut seen_cycles);
+    for start in &nodes {
+        if seen_cycles.len() >= MAX_REPORTED_CYCLES {
+            break;
         }
+        let mut path = vec![start.clone()];
+        let mut in_path = BTreeSet::new();
+        in_path.insert(start.clone());
+        backtrack(start, start, adj, &mut path, &mut in_path, &mut seen_cycles);
     }
 
     seen_cycles.into_iter().collect()
 }
 
-/// Extracts affected [`CausalEntityId`]s and a concise deterministic label from a [`Command`] (`§2.4`).
+/// Extracts affected [`CausalEntityId`]s and a concise deterministic label from any [`Command`] (`§2.4` / `IM-11`).
+///
+/// Exhaustive across all [`Command`] variants so newly added commands are never silently dropped into
+/// an unlabeled `"Command"` bucket with empty lineage.
 pub fn command_affected_entities(cmd: &Command) -> (&'static str, Vec<CausalEntityId>) {
     let mut out = Vec::new();
+    let push_group = |out: &mut Vec<CausalEntityId>, gp: &crate::scene::GroupPath| {
+        let s = gp.as_str().to_string();
+        if gp.is_studio_direct_child_group() {
+            out.push(CausalEntityId::ChildGroup(s));
+        } else {
+            out.push(CausalEntityId::MainGroup(s));
+        }
+    };
+
     let kind: &'static str = match cmd {
+        // Scene & hierarchy mutations
+        Command::SetMode(_) => "SetMode",
+        Command::CreateNode { .. } => "CreateNode",
+        Command::DeleteNode(node_id) => {
+            out.push(CausalEntityId::Node(*node_id));
+            "DeleteNode"
+        }
+        Command::SelectNode(opt) => {
+            if let Some(nid) = opt {
+                out.push(CausalEntityId::Node(*nid));
+            }
+            "SelectNode"
+        }
         Command::SetNodeTransform { node_id, .. } => {
             out.push(CausalEntityId::Node(*node_id));
             "SetNodeTransform"
@@ -1015,10 +1128,164 @@ pub fn command_affected_entities(cmd: &Command) -> (&'static str, Vec<CausalEnti
             }
             "SetNodeParent"
         }
-        Command::DeleteNode(node_id) => {
-            out.push(CausalEntityId::Node(*node_id));
-            "DeleteNode"
+        Command::CreateGroupNode { parent, .. } => {
+            if let Some(pid) = parent {
+                out.push(CausalEntityId::Node(*pid));
+            }
+            "CreateGroupNode"
         }
+        Command::DuplicateNode { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "DuplicateNode"
+        }
+        Command::SetNodeVisibility { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetNodeVisibility"
+        }
+        Command::RenameNode { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "RenameNode"
+        }
+        Command::SetNodeExtras { node_id, extras } => {
+            out.push(CausalEntityId::Node(*node_id));
+            for key in ["prefab", "prefab_id", "prefab_name", "source_prefab"] {
+                if let Some(val) = extras.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    out.push(CausalEntityId::Prefab(val.to_string()));
+                }
+            }
+            "SetNodeExtras"
+        }
+        Command::SetCollisionHull { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetCollisionHull"
+        }
+        Command::SetMeshInstances { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetMeshInstances"
+        }
+        Command::SetMeshInstanceTints { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetMeshInstanceTints"
+        }
+        Command::SetNodeMaterialOverride { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetNodeMaterialOverride"
+        }
+        Command::ClearScene => "ClearScene",
+        Command::ReplaceSceneState(_) => "ReplaceSceneState",
+        Command::SetViewRenderer { .. } => "SetViewRenderer",
+        Command::InsertPrefabSubtree {
+            palette_entries, ..
+        } => {
+            for (idx, _) in palette_entries {
+                out.push(CausalEntityId::MaterialSlot(*idx));
+            }
+            "InsertPrefabSubtree"
+        }
+
+        // Studio groups & render refs
+        Command::SetStudioWorkspace(_) => "SetStudioWorkspace",
+        Command::SetStudioRenderConfig(_) => "SetStudioRenderConfig",
+        Command::UpsertRenderRef(entry) => {
+            push_group(&mut out, &entry.group_path);
+            "UpsertRenderRef"
+        }
+        Command::RemoveRenderRef(gp) => {
+            push_group(&mut out, gp);
+            "RemoveRenderRef"
+        }
+        Command::SetGroupTypeFile { group_path, .. } => {
+            push_group(&mut out, group_path);
+            "SetGroupTypeFile"
+        }
+        Command::CreateStudioGroup { group_path, .. } => {
+            push_group(&mut out, group_path);
+            "CreateStudioGroup"
+        }
+        Command::ImportModuleGroup {
+            group_path,
+            palette_entries,
+            root_parent,
+            ..
+        } => {
+            push_group(&mut out, group_path);
+            if let Some(pid) = root_parent {
+                out.push(CausalEntityId::Node(*pid));
+            }
+            for (idx, _) in palette_entries {
+                out.push(CausalEntityId::MaterialSlot(*idx));
+            }
+            "ImportModuleGroup"
+        }
+        Command::CreateInStudioChildGroup {
+            child_group_path,
+            parent_node,
+            command,
+        } => {
+            push_group(&mut out, child_group_path);
+            if let Some(pid) = parent_node {
+                out.push(CausalEntityId::Node(*pid));
+            }
+            let (_, inner) = command_affected_entities(command);
+            out.extend(inner);
+            "CreateInStudioChildGroup"
+        }
+
+        // Lighting, decals, environment, lookdev & camera
+        Command::SetLightDirection { .. } => "SetLightDirection",
+        Command::SetShadingMode(_) => "SetShadingMode",
+        Command::SetDraftMode(_) => "SetDraftMode",
+        Command::SetLookDevPreset { .. } => "SetLookDevPreset",
+        Command::SaveCameraBookmark { .. } => "SaveCameraBookmark",
+        Command::DeleteCameraBookmark { .. } => "DeleteCameraBookmark",
+        Command::AddReferenceImagePlane { .. } => "AddReferenceImagePlane",
+        Command::SetNprLookParams { .. } => "SetNprLookParams",
+        Command::SetPostProcess(_) => "SetPostProcess",
+        Command::SetSumieSettings(_) => "SetSumieSettings",
+        Command::SetEnvironmentSettings(_) => "SetEnvironmentSettings",
+        Command::SetLightingSettings(_) => "SetLightingSettings",
+        Command::AddLightNode { parent, .. } => {
+            if let Some(pid) = parent {
+                out.push(CausalEntityId::Node(*pid));
+            }
+            "AddLightNode"
+        }
+        Command::UpdateLightNode { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "UpdateLightNode"
+        }
+        Command::AddDecalNode { decal, parent, .. } => {
+            if let Some(pid) = parent {
+                out.push(CausalEntityId::Node(*pid));
+            }
+            if let Some(tex) = decal
+                .texture_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.push(CausalEntityId::DecalTexture(tex.to_string()));
+            }
+            "AddDecalNode"
+        }
+        Command::UpdateDecalNode { node_id, decal } => {
+            out.push(CausalEntityId::Node(*node_id));
+            if let Some(tex) = decal
+                .texture_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.push(CausalEntityId::DecalTexture(tex.to_string()));
+            }
+            "UpdateDecalNode"
+        }
+        Command::SetDecalTexture { texture_id, .. } => {
+            out.push(CausalEntityId::DecalTexture(texture_id.clone()));
+            "SetDecalTexture"
+        }
+
+        // Palette
         Command::SetPaletteEntry { index, .. } => {
             out.push(CausalEntityId::MaterialSlot(*index));
             "SetPaletteEntry"
@@ -1028,18 +1295,216 @@ pub fn command_affected_entities(cmd: &Command) -> (&'static str, Vec<CausalEnti
             out.push(CausalEntityId::MaterialSlot(*to));
             "RemapPaletteIndex"
         }
-        Command::ReplaceLowPolyMesh { node_id, .. } => {
+        Command::PruneUnusedPalette => "PruneUnusedPalette",
+
+        // Pixel canvas
+        Command::CreatePixelCanvas { .. } => "CreatePixelCanvas",
+        Command::ResizePixelCanvas { node_id, .. } => {
             out.push(CausalEntityId::Node(*node_id));
-            "ReplaceLowPolyMesh"
+            "ResizePixelCanvas"
         }
-        Command::ImportLowPolyMesh { .. } => "ImportLowPolyMesh",
+        Command::DrawPixels { node_id, edits, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            for edit in edits {
+                if let Some(idx) = edit.color {
+                    out.push(CausalEntityId::MaterialSlot(idx));
+                }
+            }
+            "DrawPixels"
+        }
+        Command::FloodFillPixels { node_id, color, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            if let Some(idx) = color {
+                out.push(CausalEntityId::MaterialSlot(*idx));
+            }
+            "FloodFillPixels"
+        }
+        Command::AddPixelLayer { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "AddPixelLayer"
+        }
+        Command::SetPixelLayerVisible { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetPixelLayerVisible"
+        }
+        Command::SetPixelLayerOpacity { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetPixelLayerOpacity"
+        }
+        Command::SetPixelOnionSkin { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetPixelOnionSkin"
+        }
+        Command::SetPixelOnionSkinSettings { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetPixelOnionSkinSettings"
+        }
+        Command::DeletePixelLayer { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "DeletePixelLayer"
+        }
+        Command::RenamePixelLayer { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "RenamePixelLayer"
+        }
+        Command::ReorderPixelLayer { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "ReorderPixelLayer"
+        }
+        Command::MergePixelLayerDown { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "MergePixelLayerDown"
+        }
+        Command::AddPixelFrame { node_id } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "AddPixelFrame"
+        }
+        Command::SetActivePixelFrame { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetActivePixelFrame"
+        }
+        Command::SetActivePixelLayer { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetActivePixelLayer"
+        }
+        Command::SetPixelFps { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetPixelFps"
+        }
+        Command::DeletePixelFrame { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "DeletePixelFrame"
+        }
+        Command::DuplicatePixelFrame { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "DuplicatePixelFrame"
+        }
+        Command::ReorderPixelFrame { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "ReorderPixelFrame"
+        }
+        Command::ClearPixelRect { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "ClearPixelRect"
+        }
+        Command::MovePixelRect { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "MovePixelRect"
+        }
+        Command::FlipPixelRect { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "FlipPixelRect"
+        }
+        Command::PastePixelClipboard {
+            node_id, pixels, ..
+        } => {
+            out.push(CausalEntityId::Node(*node_id));
+            for idx in pixels.iter().flatten() {
+                out.push(CausalEntityId::MaterialSlot(*idx));
+            }
+            "PastePixelClipboard"
+        }
+
+        // Voxel volume
+        Command::CreateVoxelVolume { .. } => "CreateVoxelVolume",
+        Command::ImportVoxelVolume { .. } => "ImportVoxelVolume",
+        Command::SetVoxels { node_id, edits } => {
+            out.push(CausalEntityId::Node(*node_id));
+            for edit in edits {
+                if let Some(idx) = edit.color {
+                    out.push(CausalEntityId::MaterialSlot(idx));
+                }
+            }
+            "SetVoxels"
+        }
+        Command::FillVoxelBox { node_id, color, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            if let Some(idx) = color {
+                out.push(CausalEntityId::MaterialSlot(*idx));
+            }
+            "FillVoxelBox"
+        }
+        Command::ConvertPixelToVoxel { pixel_node_id, .. } => {
+            out.push(CausalEntityId::Node(*pixel_node_id));
+            "ConvertPixelToVoxel"
+        }
+        Command::SplitVoxelVolumeByRig { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SplitVoxelVolumeByRig"
+        }
+        Command::AddVoxelFlipbookFrame { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "AddVoxelFlipbookFrame"
+        }
+        Command::RemoveVoxelFlipbookFrame { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "RemoveVoxelFlipbookFrame"
+        }
+        Command::SetVoxelFlipbookFrame { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetVoxelFlipbookFrame"
+        }
+        Command::SetVoxelFlipbookFps { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetVoxelFlipbookFps"
+        }
+
+        // Low-Poly mesh creation & editing
         Command::CreatePrimitiveMesh { material, .. } => {
             out.push(CausalEntityId::MaterialSlot(*material));
             "CreatePrimitiveMesh"
         }
-        Command::SetMeshMaterial { node_id, .. } => {
+        Command::CreateTerrainMesh { .. } => "CreateTerrainMesh",
+        Command::CreateCurveTubeMesh { material, .. } => {
+            out.push(CausalEntityId::MaterialSlot(*material));
+            "CreateCurveTubeMesh"
+        }
+        Command::CreateSweepMesh { material, .. } => {
+            out.push(CausalEntityId::MaterialSlot(*material));
+            "CreateSweepMesh"
+        }
+        Command::ImportLowPolyMesh { .. } => "ImportLowPolyMesh",
+        Command::ReplaceLowPolyMesh { node_id, .. } => {
             out.push(CausalEntityId::Node(*node_id));
-            "SetMeshMaterial"
+            "ReplaceLowPolyMesh"
+        }
+        Command::CreateBillboardMesh { .. } => "CreateBillboardMesh",
+        Command::BakeProceduralRibbon { .. } => "BakeProceduralRibbon",
+        Command::ConvertVoxelToLowPoly { voxel_node_id, .. } => {
+            out.push(CausalEntityId::Node(*voxel_node_id));
+            "ConvertVoxelToLowPoly"
+        }
+        Command::ExtrudeMeshFace { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "ExtrudeMeshFace"
+        }
+        Command::ExtrudeMeshFaces { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "ExtrudeMeshFaces"
+        }
+        Command::InsetMeshFace { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "InsetMeshFace"
+        }
+        Command::InsetMeshFaces { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "InsetMeshFaces"
+        }
+        Command::TranslateMeshFace { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "TranslateMeshFace"
+        }
+        Command::MoveMeshVertices { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "MoveMeshVertices"
+        }
+        Command::SetMeshVertex { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetMeshVertex"
+        }
+        Command::SetMeshVerticesBatch { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetMeshVerticesBatch"
         }
         Command::SetMeshFaceMaterials {
             node_id, material, ..
@@ -1048,21 +1513,246 @@ pub fn command_affected_entities(cmd: &Command) -> (&'static str, Vec<CausalEnti
             out.push(CausalEntityId::MaterialSlot(*material));
             "SetMeshFaceMaterials"
         }
-        Command::SetNodeMaterialOverride { node_id, .. } => {
+        Command::MirrorLowPolyMesh { node_id, .. } => {
             out.push(CausalEntityId::Node(*node_id));
-            "SetNodeMaterialOverride"
+            "MirrorLowPolyMesh"
         }
-        Command::UpdateLightNode { node_id, .. } => {
+        Command::TaperLowPolyMesh { node_id, .. } => {
             out.push(CausalEntityId::Node(*node_id));
-            "UpdateLightNode"
+            "TaperLowPolyMesh"
         }
-        Command::UpdateDecalNode { node_id, .. } => {
+        Command::BendLowPolyMesh { node_id, .. } => {
             out.push(CausalEntityId::Node(*node_id));
-            "UpdateDecalNode"
+            "BendLowPolyMesh"
         }
-        Command::SetDecalTexture { texture_id, .. } => {
-            out.push(CausalEntityId::DecalTexture(texture_id.clone()));
-            "SetDecalTexture"
+        Command::SetMeshOrigin { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetMeshOrigin"
+        }
+        Command::ApplyMeshTransform { node_id } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "ApplyMeshTransform"
+        }
+        Command::WeldMeshVertices { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "WeldMeshVertices"
+        }
+        Command::FlipMeshNormals { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "FlipMeshNormals"
+        }
+        Command::JoinLowPolyMeshes {
+            target_node_id,
+            source_node_ids,
+        } => {
+            out.push(CausalEntityId::Node(*target_node_id));
+            for sid in source_node_ids {
+                out.push(CausalEntityId::Node(*sid));
+            }
+            "JoinLowPolyMeshes"
+        }
+        Command::SetMeshFaceUvs { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetMeshFaceUvs"
+        }
+        Command::SetMeshVertexWeights { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetMeshVertexWeights"
+        }
+        Command::PaintMeshWeights {
+            node_id, bone_id, ..
+        } => {
+            out.push(CausalEntityId::Node(*node_id));
+            out.push(CausalEntityId::Bone(*bone_id));
+            "PaintMeshWeights"
+        }
+        Command::ClearMeshVertexWeights { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "ClearMeshVertexWeights"
+        }
+        Command::ProcessMeshSkinWeights { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "ProcessMeshSkinWeights"
+        }
+        Command::AddMorphDelta { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "AddMorphDelta"
+        }
+        Command::ClearMorphs { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "ClearMorphs"
+        }
+        Command::SetMorphTargetDeltas { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetMorphTargetDeltas"
+        }
+        Command::SetMorphDefaultWeight { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetMorphDefaultWeight"
+        }
+        Command::ApplyProxyCageDeform { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "ApplyProxyCageDeform"
+        }
+        Command::SmoothSubdivideMesh { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SmoothSubdivideMesh"
+        }
+        Command::BevelMesh { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "BevelMesh"
+        }
+        Command::DecimateMesh { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "DecimateMesh"
+        }
+        Command::SetMeshSmoothShading { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetMeshSmoothShading"
+        }
+        Command::SetMeshMaterial { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetMeshMaterial"
+        }
+        Command::PaintMeshTexture { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "PaintMeshTexture"
+        }
+        Command::PaintMeshSpot3D { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "PaintMeshSpot3D"
+        }
+        Command::PaintMeshLine { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "PaintMeshLine"
+        }
+        Command::PaintMeshRect { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "PaintMeshRect"
+        }
+        Command::PaintMeshGradient { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "PaintMeshGradient"
+        }
+        Command::ProjectMeshUvs { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "ProjectMeshUvs"
+        }
+        Command::AutoUnwrapMesh { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "AutoUnwrapMesh"
+        }
+        Command::SubdivideMeshFace { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SubdivideMeshFace"
+        }
+        Command::FillMeshTexture { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "FillMeshTexture"
+        }
+        Command::ClearMeshTexture { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "ClearMeshTexture"
+        }
+        Command::SetMeshTexture { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetMeshTexture"
+        }
+        Command::SetMeshNormalMap { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetMeshNormalMap"
+        }
+        Command::SetMeshAoMap { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetMeshAoMap"
+        }
+        Command::SetMeshRoughnessMap { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetMeshRoughnessMap"
+        }
+        Command::SetMeshLightmap { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetMeshLightmap"
+        }
+        Command::SetMeshNprSlot { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetMeshNprSlot"
+        }
+        Command::SetMeshUvSeams { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetMeshUvSeams"
+        }
+        Command::NormalizeMeshTexelDensity { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "NormalizeMeshTexelDensity"
+        }
+        Command::SculptMeshStroke { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SculptMeshStroke"
+        }
+        Command::AddMeshPaintLayer { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "AddMeshPaintLayer"
+        }
+        Command::SetMeshPaintLayer { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetMeshPaintLayer"
+        }
+        Command::DeleteMeshPaintLayer { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "DeleteMeshPaintLayer"
+        }
+        Command::SetMeshVertexColors { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetMeshVertexColors"
+        }
+        Command::ClearMeshVertexColors { node_id } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "ClearMeshVertexColors"
+        }
+        Command::SetMeshCreaseEdges { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetMeshCreaseEdges"
+        }
+        Command::SetMeshProxyNormals { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetMeshProxyNormals"
+        }
+        Command::CleanupMesh { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "CleanupMesh"
+        }
+        Command::AddMeshModifier { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "AddMeshModifier"
+        }
+        Command::RemoveMeshModifier { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "RemoveMeshModifier"
+        }
+        Command::MoveMeshModifier { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "MoveMeshModifier"
+        }
+        Command::ApplyMeshModifiers { node_id } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "ApplyMeshModifiers"
+        }
+        Command::ArrayLinearMesh { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "ArrayLinearMesh"
+        }
+        Command::ArrayRadialMesh { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "ArrayRadialMesh"
+        }
+        Command::LoopCutMesh { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "LoopCutMesh"
+        }
+        Command::DisplaceMeshNoise { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "DisplaceMeshNoise"
         }
         Command::BooleanLowPolyMesh {
             target_node_id,
@@ -1073,6 +1763,61 @@ pub fn command_affected_entities(cmd: &Command) -> (&'static str, Vec<CausalEnti
             out.push(CausalEntityId::Node(*operand_node_id));
             "BooleanLowPolyMesh"
         }
+        Command::BridgeLowPolyMeshes {
+            target_node_id,
+            other_node_id,
+            ..
+        } => {
+            out.push(CausalEntityId::Node(*target_node_id));
+            if let Some(oid) = other_node_id {
+                out.push(CausalEntityId::Node(*oid));
+            }
+            "BridgeLowPolyMeshes"
+        }
+
+        // Character rig, bones & animation
+        Command::ApplyBipedRig => "ApplyBipedRig",
+        Command::ApplyHumanoidRig => "ApplyHumanoidRig",
+        Command::SetCharacterRig { rig } => {
+            if let Some(r) = rig {
+                for b in &r.bones {
+                    out.push(CausalEntityId::Bone(b.id));
+                }
+                for bind in &r.bindings {
+                    out.push(CausalEntityId::Node(bind.node_id));
+                }
+            }
+            "SetCharacterRig"
+        }
+        Command::AddBone { parent, .. } => {
+            if let Some(pid) = parent {
+                out.push(CausalEntityId::Bone(*pid));
+            }
+            "AddBone"
+        }
+        Command::RemoveBone { bone_id } => {
+            out.push(CausalEntityId::Bone(*bone_id));
+            "RemoveBone"
+        }
+        Command::RenameBone { bone_id, .. } => {
+            out.push(CausalEntityId::Bone(*bone_id));
+            "RenameBone"
+        }
+        Command::ReparentBone { bone_id, parent } => {
+            out.push(CausalEntityId::Bone(*bone_id));
+            if let Some(pid) = parent {
+                out.push(CausalEntityId::Bone(*pid));
+            }
+            "ReparentBone"
+        }
+        Command::SetBoneRestPosition { bone_id, .. } => {
+            out.push(CausalEntityId::Bone(*bone_id));
+            "SetBoneRestPosition"
+        }
+        Command::SetBoneRestRotation { bone_id, .. } => {
+            out.push(CausalEntityId::Bone(*bone_id));
+            "SetBoneRestRotation"
+        }
         Command::SetBoneRotation { bone_id, .. } => {
             out.push(CausalEntityId::Bone(*bone_id));
             "SetBoneRotation"
@@ -1081,6 +1826,46 @@ pub fn command_affected_entities(cmd: &Command) -> (&'static str, Vec<CausalEnti
             out.push(CausalEntityId::Bone(*bone_id));
             "SetBoneTranslation"
         }
+        Command::SetBoneScale { bone_id, .. } => {
+            out.push(CausalEntityId::Bone(*bone_id));
+            "SetBoneScale"
+        }
+        Command::SetBoneProperties { bone_id, .. } => {
+            out.push(CausalEntityId::Bone(*bone_id));
+            "SetBoneProperties"
+        }
+        Command::SetChainPole { end_bone_id, .. } => {
+            out.push(CausalEntityId::Bone(*end_bone_id));
+            "SetChainPole"
+        }
+        Command::SolveTwoBoneIk {
+            root_bone,
+            mid_bone,
+            end_bone,
+            ..
+        } => {
+            out.push(CausalEntityId::Bone(*root_bone));
+            out.push(CausalEntityId::Bone(*mid_bone));
+            out.push(CausalEntityId::Bone(*end_bone));
+            "SolveTwoBoneIk"
+        }
+        Command::SolveChainIk { bone_ids, .. } => {
+            for bid in bone_ids {
+                out.push(CausalEntityId::Bone(*bid));
+            }
+            "SolveChainIk"
+        }
+        Command::ApplyFootRoll {
+            heel_id,
+            ball_id,
+            toe_id,
+            ..
+        } => {
+            out.push(CausalEntityId::Bone(*heel_id));
+            out.push(CausalEntityId::Bone(*ball_id));
+            out.push(CausalEntityId::Bone(*toe_id));
+            "ApplyFootRoll"
+        }
         Command::BindNodeToBone { node_id, bone_id } => {
             out.push(CausalEntityId::Node(*node_id));
             if let Some(bid) = bone_id {
@@ -1088,27 +1873,127 @@ pub fn command_affected_entities(cmd: &Command) -> (&'static str, Vec<CausalEnti
             }
             "BindNodeToBone"
         }
-        Command::UpsertRenderRef(entry) => {
-            let gp = entry.group_path.as_str().to_string();
-            if entry.group_path.is_studio_direct_child_group() {
-                out.push(CausalEntityId::ChildGroup(gp));
-            } else {
-                out.push(CausalEntityId::MainGroup(gp));
+        Command::SetNodeBoneMask { node_id, bone_ids } => {
+            out.push(CausalEntityId::Node(*node_id));
+            if let Some(bids) = bone_ids {
+                for bid in bids {
+                    out.push(CausalEntityId::Bone(*bid));
+                }
             }
-            "UpsertRenderRef"
+            "SetNodeBoneMask"
         }
-        Command::CreateInStudioChildGroup {
-            child_group_path,
-            command,
-            ..
-        } => {
-            out.push(CausalEntityId::ChildGroup(
-                child_group_path.as_str().to_string(),
-            ));
-            let (_, inner) = command_affected_entities(command);
-            out.extend(inner);
-            "CreateInStudioChildGroup"
+        Command::SetNodeRigSkinned { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetNodeRigSkinned"
         }
+        Command::CreateBoneGrid { bind_node, .. } => {
+            if let Some(nid) = bind_node {
+                out.push(CausalEntityId::Node(*nid));
+            }
+            "CreateBoneGrid"
+        }
+        Command::BakeClothGridAnimation { .. } => "BakeClothGridAnimation",
+        Command::ApplyStickGizmoPose { .. } => "ApplyStickGizmoPose",
+        Command::ResetCharacterPose => "ResetCharacterPose",
+        Command::MirrorRigPose { .. } => "MirrorRigPose",
+        Command::SwapRigPoseLR => "SwapRigPoseLR",
+        Command::UpsertRigConstraint { .. } => "UpsertRigConstraint",
+        Command::RemoveRigConstraint { .. } => "RemoveRigConstraint",
+        Command::UpsertRigSocket { .. } => "UpsertRigSocket",
+        Command::RemoveRigSocket { .. } => "RemoveRigSocket",
+        Command::UpsertBoneGroup { .. } => "UpsertBoneGroup",
+        Command::SavePosePreset { .. } => "SavePosePreset",
+        Command::ApplyPosePreset { .. } => "ApplyPosePreset",
+        Command::DeletePosePreset { .. } => "DeletePosePreset",
+        Command::AddAnimationClip { .. } => "AddAnimationClip",
+        Command::UpdateAnimationClipMeta { .. } => "UpdateAnimationClipMeta",
+        Command::UpsertAnimationClip { .. } => "UpsertAnimationClip",
+        Command::ReplaceAnimationClip { .. } => "ReplaceAnimationClip",
+        Command::SetActiveAnimationClip { .. } => "SetActiveAnimationClip",
+        Command::RemoveAnimationClip { .. } => "RemoveAnimationClip",
+        Command::SetAnimationPlaybackTime { .. } => "SetAnimationPlaybackTime",
+        Command::SetClipLayers { .. } => "SetClipLayers",
+        Command::AddAnimationEvent { .. } => "AddAnimationEvent",
+        Command::RemoveAnimationEvent { .. } => "RemoveAnimationEvent",
+        Command::RetargetClipFromMixamo { .. } => "RetargetClipFromMixamo",
+        Command::SetAnimationKeyframe { bone_id, .. } => {
+            out.push(CausalEntityId::Bone(*bone_id));
+            "SetAnimationKeyframe"
+        }
+        Command::RemoveAnimationKeyframe { bone_id, .. } => {
+            out.push(CausalEntityId::Bone(*bone_id));
+            "RemoveAnimationKeyframe"
+        }
+        Command::SetMorphWeightKeyframe { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetMorphWeightKeyframe"
+        }
+        Command::RemoveMorphWeightKeyframe { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "RemoveMorphWeightKeyframe"
+        }
+        Command::SetVisibilityKeyframe { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetVisibilityKeyframe"
+        }
+        Command::RemoveVisibilityKeyframe { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "RemoveVisibilityKeyframe"
+        }
+        Command::SetParentSwitchKeyframe { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetParentSwitchKeyframe"
+        }
+        Command::RemoveParentSwitchKeyframe { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "RemoveParentSwitchKeyframe"
+        }
+        Command::SetNodeTransformKeyframe { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetNodeTransformKeyframe"
+        }
+        Command::RemoveNodeTransformKeyframe { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "RemoveNodeTransformKeyframe"
+        }
+
+        // Standalone scene animation clips
+        Command::AddSceneClip { .. } => "AddSceneClip",
+        Command::UpdateSceneClipMeta { .. } => "UpdateSceneClipMeta",
+        Command::ReplaceSceneClip { .. } => "ReplaceSceneClip",
+        Command::RemoveSceneClip { .. } => "RemoveSceneClip",
+        Command::SetActiveSceneClip { .. } => "SetActiveSceneClip",
+        Command::SetScenePlayback { .. } => "SetScenePlayback",
+        Command::SetSceneNodeTransformKeyframe { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetSceneNodeTransformKeyframe"
+        }
+        Command::RemoveSceneNodeTransformKeyframe { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "RemoveSceneNodeTransformKeyframe"
+        }
+        Command::SetSceneVisibilityKeyframe { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetSceneVisibilityKeyframe"
+        }
+        Command::RemoveSceneVisibilityKeyframe { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "RemoveSceneVisibilityKeyframe"
+        }
+        Command::SetSceneMorphWeightKeyframe { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "SetSceneMorphWeightKeyframe"
+        }
+        Command::RemoveSceneMorphWeightKeyframe { node_id, .. } => {
+            out.push(CausalEntityId::Node(*node_id));
+            "RemoveSceneMorphWeightKeyframe"
+        }
+        Command::SetSceneCameraKeyframe { .. } => "SetSceneCameraKeyframe",
+        Command::RemoveSceneCameraKeyframe { .. } => "RemoveSceneCameraKeyframe",
+        Command::AddSceneClipEvent { .. } => "AddSceneClipEvent",
+        Command::RemoveSceneClipEvent { .. } => "RemoveSceneClipEvent",
+
+        // Transactions
         Command::Transaction(cmds) => {
             for sub in cmds {
                 let (_, inner) = command_affected_entities(sub);
@@ -1116,7 +2001,6 @@ pub fn command_affected_entities(cmd: &Command) -> (&'static str, Vec<CausalEnti
             }
             "Transaction"
         }
-        _ => "Command",
     };
     out.sort();
     out.dedup();
@@ -1124,16 +2008,16 @@ pub fn command_affected_entities(cmd: &Command) -> (&'static str, Vec<CausalEnti
 }
 
 /// Extracts deterministic command lineage from `history`, optionally filtered to entries touching
-/// `filter_entity` (`§2.4`).
-pub fn extract_command_lineage(
+/// any entity in `filter_entities` (`§2.4` / `IM-11`).
+pub fn extract_command_lineage_for_entities(
     history: &HistoryStack,
-    filter_entity: Option<&CausalEntityId>,
+    filter_entities: Option<&[CausalEntityId]>,
 ) -> Vec<CausalLineageEntry> {
     let mut entries = Vec::new();
     for (idx, cmd) in history.undo_commands().enumerate() {
         let (kind, entities) = command_affected_entities(cmd);
-        if let Some(target) = filter_entity {
-            if !entities.contains(target) {
+        if let Some(targets) = filter_entities {
+            if !targets.is_empty() && !targets.iter().any(|t| entities.contains(t)) {
                 continue;
             }
         }
@@ -1144,4 +2028,16 @@ pub fn extract_command_lineage(
         });
     }
     entries
+}
+
+/// Extracts deterministic command lineage from `history`, optionally filtered to entries touching
+/// `filter_entity` (`§2.4`).
+pub fn extract_command_lineage(
+    history: &HistoryStack,
+    filter_entity: Option<&CausalEntityId>,
+) -> Vec<CausalLineageEntry> {
+    match filter_entity {
+        Some(ent) => extract_command_lineage_for_entities(history, Some(std::slice::from_ref(ent))),
+        None => extract_command_lineage_for_entities(history, None),
+    }
 }

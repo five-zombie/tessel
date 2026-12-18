@@ -16,7 +16,7 @@ use crate::character::CharacterRig;
 use crate::error::CoreError;
 
 use super::nano::{ensure_finite_f32, ensure_finite_quat, ensure_finite_vec3, MATH_EPSILON};
-use super::spatial2d::{convex_hull_2d, distance_to_polygon_2d, point_in_polygon_2d};
+use super::spatial2d::{convex_hull_2d, distance_to_segment_2d, point_in_polygon_2d};
 use super::transform::safe_quat_normalize;
 
 /// Default soft-limit damping band (last 15% before hard anatomical boundary, `§2.7`).
@@ -78,6 +78,8 @@ pub struct SwingTwistDecomposition {
 }
 
 /// Builds an orthonormal swing basis `(swing_x, swing_y)` perpendicular to unit `twist_axis`.
+/// For the canonical bone axis `twist_axis = +Y`, returns `(+X, +Z)` so positive swing angles
+/// match `EulerRot::XYZ` (`Bone::clamp_rotation_quat`) without Z-axis sign inversion (`IM-25`).
 fn swing_basis_for_axis(twist_axis: Vec3) -> (Vec3, Vec3) {
     let t = twist_axis.normalize_or_zero();
     let t = if t.length_squared() < 1e-8 {
@@ -87,7 +89,7 @@ fn swing_basis_for_axis(twist_axis: Vec3) -> (Vec3, Vec3) {
     };
     let ref_v = if t.x.abs() < 0.9 { Vec3::X } else { Vec3::Z };
     let sx = (ref_v - t * ref_v.dot(t)).normalize();
-    let sy = t.cross(sx).normalize();
+    let sy = sx.cross(t).normalize();
     (sx, sy)
 }
 
@@ -306,24 +308,35 @@ pub fn apply_soft_joint_limit(
                 limit.swing_neg_y_deg.abs().to_radians()
             };
 
+            // Zero-limit axes are locked to 0.0 independently so locking one axis never scales
+            // down a valid angle on the perpendicular enabled axis (`IM-25`).
+            let x_locked_violated = ax <= 1e-5 && decomp.swing_x_rad.abs() > 1e-4;
+            let y_locked_violated = ay <= 1e-5 && decomp.swing_y_rad.abs() > 1e-4;
             let nx = if ax > 1e-5 {
                 decomp.swing_x_rad / ax
-            } else if decomp.swing_x_rad.abs() > 1e-5 {
-                2.0 * decomp.swing_x_rad.signum()
             } else {
                 0.0
             };
             let ny = if ay > 1e-5 {
                 decomp.swing_y_rad / ay
-            } else if decomp.swing_y_rad.abs() > 1e-5 {
-                2.0 * decomp.swing_y_rad.signum()
             } else {
                 0.0
             };
 
             let r = (nx * nx + ny * ny).sqrt();
+            let raw_ratio = r.max(if x_locked_violated || y_locked_violated {
+                2.0
+            } else {
+                0.0
+            });
             if r <= 1e-6 {
-                (0.0, 0.0, 0.0, false, false)
+                (
+                    0.0,
+                    0.0,
+                    raw_ratio,
+                    false,
+                    x_locked_violated || y_locked_violated,
+                )
             } else {
                 let (damped_r, in_soft, cl) = apply_soft_knee(r, soft);
                 let scale = damped_r / r;
@@ -337,7 +350,13 @@ pub fn apply_soft_joint_limit(
                 } else {
                     0.0
                 };
-                (cx, cy, r, in_soft, cl)
+                (
+                    cx,
+                    cy,
+                    raw_ratio,
+                    in_soft,
+                    cl || x_locked_violated || y_locked_violated,
+                )
             }
         }
     };
@@ -462,7 +481,7 @@ pub fn anatomical_joint_profiles(species: AnatomySpecies) -> Vec<AnatomicalJoint
                 -85.0,
                 85.0,
                 0.0,
-                0.0,
+                145.0,
                 0.0,
                 0.0,
                 None,
@@ -789,18 +808,21 @@ pub fn match_anatomical_profile<'a>(
     profiles: &'a [AnatomicalJointProfile],
 ) -> Option<&'a AnatomicalJointProfile> {
     let lower = bone_name.trim().to_ascii_lowercase();
-    // Specific aliases first so `forearm`/`lowerarm` don't match `arm`.
+    // Specific aliases first so `forearm`/`lowerarm` don't match `arm`, and `forearm` reaches
+    // its dedicated pronation/supination + flexion profile distinct from pure hinge `elbow` (`IM-25`).
     let key = if lower.contains("clavicle") || lower.contains("collar") {
         "clavicle"
-    } else if lower.contains("forearm")
-        || lower.contains("lowerarm")
-        || lower.contains("lower_arm")
-        || lower.contains("elbow")
-    {
+    } else if lower.contains("elbow") {
         "elbow"
+    } else if lower.contains("forearm") || lower.contains("lowerarm") || lower.contains("lower_arm")
+    {
+        "forearm"
     } else if lower.contains("shoulder")
         || lower.contains("upperarm")
         || lower.contains("upper_arm")
+        || lower == "leftarm"
+        || lower == "rightarm"
+        || lower.ends_with("_arm")
     {
         "shoulder"
     } else if lower.contains("wrist") || lower.contains("hand") {
@@ -844,6 +866,8 @@ pub fn match_anatomical_profile<'a>(
         || lower.contains("upperleg")
         || lower.contains("upper_leg")
         || lower.contains("hip")
+        || lower == "leftleg"
+        || lower == "rightleg"
     {
         "hip"
     } else if lower.contains("ankle") || lower.contains("foot") {
@@ -1068,7 +1092,17 @@ pub fn evaluate_center_of_mass_balance(
 
     let (is_balanced, signed_margin_m) = if hull.len() >= 3 {
         let inside = point_in_polygon_2d(com_xz, &hull);
-        let edge_dist = distance_to_polygon_2d(com_xz, &hull);
+        let mut edge_dist = f32::INFINITY;
+        for i in 0..hull.len() {
+            let a = hull[i];
+            let b = hull[(i + 1) % hull.len()];
+            edge_dist = edge_dist.min(distance_to_segment_2d(com_xz, a, b));
+        }
+        let edge_dist = if edge_dist.is_finite() {
+            edge_dist
+        } else {
+            0.0
+        };
         (inside, if inside { edge_dist } else { -edge_dist })
     } else {
         (false, -1.0)

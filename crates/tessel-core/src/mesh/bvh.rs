@@ -328,6 +328,82 @@ impl MeshBvh {
         }
     }
 
+    /// Returns the closest surface `(point, outward_normal)` on this mesh to `query` using
+    /// branch-and-bound AABB distance pruning (`O(log F)` average complexity).
+    pub fn closest_point(&self, query: Vec3) -> Option<(Vec3, Vec3)> {
+        if self.nodes.is_empty() || !query.is_finite() {
+            return None;
+        }
+        let aabb_dist_sq = |min: Vec3, max: Vec3| -> f32 {
+            let clamped = query.clamp(min, max);
+            (query - clamped).length_squared()
+        };
+
+        let mut stack = [(0u32, 0.0_f32); 64];
+        let mut sp: usize = 1;
+        let root = self.nodes.first()?;
+        stack[0] = (0, aabb_dist_sq(root.aabb_min, root.aabb_max));
+
+        let mut best_dist_sq = f32::INFINITY;
+        let mut best: Option<(Vec3, Vec3)> = None;
+
+        while sp > 0 {
+            sp -= 1;
+            let (node_idx, box_d_sq) = stack[sp];
+            if box_d_sq >= best_dist_sq {
+                continue;
+            }
+            let Some(node) = self.nodes.get(node_idx as usize) else {
+                continue;
+            };
+            if node.count > 0 {
+                let start = node.left_or_first as usize;
+                let end = start
+                    .saturating_add(node.count as usize)
+                    .min(self.tris.len());
+                for tri in &self.tris[start..end] {
+                    let cp = closest_point_on_tri_bvh(query, tri.v0, tri.v1, tri.v2);
+                    let d_sq = (query - cp).length_squared();
+                    if d_sq < best_dist_sq {
+                        best_dist_sq = d_sq;
+                        best = Some((cp, tri.normal));
+                    }
+                }
+            } else {
+                let left_idx = node.left_or_first;
+                let right_idx = left_idx.saturating_add(1);
+                let left_d = self
+                    .nodes
+                    .get(left_idx as usize)
+                    .map_or(f32::INFINITY, |n| aabb_dist_sq(n.aabb_min, n.aabb_max));
+                let right_d = self
+                    .nodes
+                    .get(right_idx as usize)
+                    .map_or(f32::INFINITY, |n| aabb_dist_sq(n.aabb_min, n.aabb_max));
+                if left_d < right_d {
+                    if right_d < best_dist_sq && sp < stack.len() {
+                        stack[sp] = (right_idx, right_d);
+                        sp += 1;
+                    }
+                    if left_d < best_dist_sq && sp < stack.len() {
+                        stack[sp] = (left_idx, left_d);
+                        sp += 1;
+                    }
+                } else {
+                    if left_d < best_dist_sq && sp < stack.len() {
+                        stack[sp] = (left_idx, left_d);
+                        sp += 1;
+                    }
+                    if right_d < best_dist_sq && sp < stack.len() {
+                        stack[sp] = (right_idx, right_d);
+                        sp += 1;
+                    }
+                }
+            }
+        }
+        best
+    }
+
     /// Casts a ray `(origin, dir)` and returns the closest hit with `t > 1e-5`.
     pub fn raycast(&self, origin: Vec3, dir: Vec3) -> Option<MeshRayHit> {
         self.raycast_max_t(origin, dir, f32::INFINITY)
@@ -442,6 +518,49 @@ impl MeshBvh {
 }
 
 #[inline]
+fn closest_point_on_tri_bvh(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    const EPS: f32 = 1e-6;
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3).max(EPS);
+        return a + ab * v;
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6).max(EPS);
+        return a + ac * w;
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6)).max(EPS);
+        return b + (c - b) * w;
+    }
+    let denom = 1.0 / (va + vb + vc).max(EPS);
+    let v = vb * denom;
+    let w = vc * denom;
+    a + ab * v + ac * w
+}
+
 fn intersect_triangle(origin: Vec3, dir: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> Option<f32> {
     let e1 = v1 - v0;
     let e2 = v2 - v0;

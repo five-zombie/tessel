@@ -79,4 +79,7 @@ pub enum CoreError {
         limit: u64,
         reason: String,
     },
+
+    #[error("invalid geometry for '{operation}': {reason}")]
+    InvalidGeometry { operation: String, reason: String },
 }

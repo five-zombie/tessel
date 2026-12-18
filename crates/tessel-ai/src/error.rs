@@ -74,6 +74,7 @@ impl AiError {
             Self::Core(CoreError::RenderRefNotFound(_)) => "RENDER_REF_NOT_FOUND",
             Self::Core(CoreError::StudioHierarchyViolation(_)) => "STUDIO_HIERARCHY_VIOLATION",
             Self::Core(CoreError::PolycountGuardExceeded { .. }) => "POLYCOUNT_LIMIT_EXCEEDED",
+            Self::Core(CoreError::InvalidGeometry { .. }) => "INVALID_ARGUMENTS",
             Self::Io(IoError::UnsupportedNestedStudioImport(_)) => {
                 "UNSUPPORTED_NESTED_STUDIO_IMPORT"
             }

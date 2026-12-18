@@ -83,6 +83,7 @@ struct StudioState {
     view_renderer_look_dev: ui::view_renderer_bar::ViewRendererLookDev,
     walkthrough_walk_phase: f32,
     walkthrough_walk_blend: f32,
+    walkthrough_gait_mode: tessel_core::math::GaitMode,
     walkthrough_third_person_distance: f32,
     walkthrough_character_preset: ui::view_renderer_bar::WalkthroughCharacterPreset,
     walkthrough_character_config: WalkthroughCharacterConfig,
@@ -1840,6 +1841,7 @@ impl StudioState {
         self.walkthrough_character = Some(spawned);
         self.walkthrough_walk_phase = 0.0;
         self.walkthrough_walk_blend = 0.0;
+        self.walkthrough_gait_mode = tessel_core::math::GaitMode::Idle;
     }
 
     fn open_virtual_studio_for_node(
@@ -2039,6 +2041,7 @@ impl Default for StudioState {
             view_renderer_look_dev: ui::view_renderer_bar::ViewRendererLookDev::default(),
             walkthrough_walk_phase: 0.0,
             walkthrough_walk_blend: 0.0,
+            walkthrough_gait_mode: tessel_core::math::GaitMode::Idle,
             walkthrough_third_person_distance: 4.5,
             walkthrough_character_preset:
                 ui::view_renderer_bar::WalkthroughCharacterPreset::HumanStandard,
@@ -2549,18 +2552,20 @@ impl GpuState {
                                     let next_xz =
                                         glam::Vec2::new(ch.feet_position.x, ch.feet_position.z);
                                     let moved_dist = (next_xz - prev_xz).length();
-                                    let (new_phase, new_blend, _) = advance_walkthrough_gait_state(
-                                        studio.walkthrough_walk_phase,
-                                        studio.walkthrough_walk_blend,
-                                        moved_dist,
-                                        step_dt,
-                                        ch.grounded,
-                                        ch.config.height,
-                                        ch.config.walk_speed,
-                                        ch.config.gravity,
-                                    );
+                                    let (new_phase, new_blend, gait_mode) =
+                                        advance_walkthrough_gait_state(
+                                            studio.walkthrough_walk_phase,
+                                            studio.walkthrough_walk_blend,
+                                            moved_dist,
+                                            step_dt,
+                                            ch.grounded,
+                                            ch.config.height,
+                                            ch.config.walk_speed,
+                                            ch.config.gravity,
+                                        );
                                     studio.walkthrough_walk_phase = new_phase;
                                     studio.walkthrough_walk_blend = new_blend;
+                                    studio.walkthrough_gait_mode = gait_mode;
                                     tab.camera_3d_target = None;
                                     ui::view_renderer_bar::apply_walkthrough_camera_pose(
                                         &mut tab.camera_3d,
@@ -2573,6 +2578,8 @@ impl GpuState {
                                         || !ch.grounded
                                         || ch.velocity.length_squared() > 1e-4
                                         || studio.walkthrough_walk_blend > 0.005
+                                        || studio.walkthrough_gait_mode
+                                            != tessel_core::math::GaitMode::Idle
                                     {
                                         ctx.request_repaint();
                                     }
@@ -5504,7 +5511,8 @@ fn advance_walkthrough_gait_state(
         tessel_core::math::GaitMode::Idle
     };
 
-    let next_phase_rad = if grounded && moved_dist > 1e-4 {
+    let is_moving = grounded && moved_dist > 1e-4 && mode != tessel_core::math::GaitMode::Idle;
+    let next_phase_rad = if is_moving {
         let stride = tessel_core::math::rational_stride_length_m(
             tessel_core::math::AnatomySpecies::Humanoid,
             mode,
@@ -5518,7 +5526,7 @@ fn advance_walkthrough_gait_state(
         current_phase_rad
     };
 
-    let target_blend = if grounded && moved_dist > 1e-4 {
+    let target_blend = if is_moving {
         let mode_gain = match mode {
             tessel_core::math::GaitMode::Idle => 0.0,
             tessel_core::math::GaitMode::Walk => 0.65,
@@ -6886,6 +6894,14 @@ mod tests {
         assert_eq!(m_air, tessel_core::math::GaitMode::Idle);
         assert!((p_air - 1.2).abs() < 1e-6);
         assert!(b_air < 0.8);
+
+        // IM-30: Grounded micro-drift (moved_dist > 1e-4 but speed < 0.05 -> Idle) must NOT lock
+        // target_blend to 0.30 or advance gait phase.
+        let (p_idle, b_idle, m_idle) =
+            advance_walkthrough_gait_state(0.5, 0.0, 0.001, dt, true, h, walk_speed, g);
+        assert_eq!(m_idle, tessel_core::math::GaitMode::Idle);
+        assert!((p_idle - 0.5).abs() < 1e-6);
+        assert_eq!(b_idle, 0.0);
     }
 
     #[test]

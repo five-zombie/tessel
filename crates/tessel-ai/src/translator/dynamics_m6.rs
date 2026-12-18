@@ -18,8 +18,8 @@ use tessel_core::math::{
     MIN_VORONOI_SHARDS,
 };
 use tessel_core::{
-    check_generated_triangle_limit, CharacterRig, Command, GroupPath, HistoryStack, NodeId,
-    SceneState, DEFAULT_GRAVITY_MPS2, DEFAULT_STEP_UP_HEIGHT_M,
+    check_generated_triangle_limit, BoneId, CharacterRig, Command, GroupPath, HistoryStack, NodeId,
+    SceneState, Transform, DEFAULT_GRAVITY_MPS2, DEFAULT_STEP_UP_HEIGHT_M,
 };
 
 use super::guards::execute_node_creation;
@@ -30,6 +30,35 @@ use super::helpers::{
 use super::mesh_d2::{effective_node_max_triangles, parse_opt_max_triangles};
 use super::mesh_m4::effective_creation_max_triangles;
 use crate::error::AiError;
+
+fn wrap_creation_for_studio(
+    scene: &SceneState,
+    target_group: Option<&GroupPath>,
+    cmd: Command,
+) -> Result<Command, AiError> {
+    if scene.is_studio_workspace() {
+        let resolved_child = target_group
+            .filter(|gp| gp.is_studio_direct_child_group())
+            .cloned()
+            .or_else(|| {
+                scene
+                    .selected_node
+                    .and_then(|nid| tessel_core::resolve_studio_child_group_for_node(scene, nid))
+            })
+            .ok_or_else(|| {
+                AiError::Core(tessel_core::CoreError::StudioHierarchyViolation(
+                    "TesselStudio requires creating objects inside a registered Child Group ('group-scenes/<main>/<child>'); select a Child Group or pass group_path via tessel_change".into(),
+                ))
+            })?;
+        Ok(Command::CreateInStudioChildGroup {
+            child_group_path: resolved_child,
+            parent_node: None,
+            command: Box::new(cmd),
+        })
+    } else {
+        Ok(cmd)
+    }
+}
 
 fn resolve_lowpoly_node_id(args: &Value, scene: &SceneState) -> Result<NodeId, AiError> {
     let id = resolve_optional_single_node_id(args, "node_id", "node_name", scene)?
@@ -151,31 +180,64 @@ pub(super) fn execute_simulate_rope_whip(
 
     let vertices = mesh.vertices.len();
     let triangles = mesh.triangle_count();
-    execute_node_creation(
-        history,
-        scene,
-        Command::ImportLowPolyMesh {
-            name: name.clone(),
-            mesh: Box::new(mesh),
-        },
-        target_group,
-        None,
-    )?;
-    let created_id = scene.selected_node.unwrap_or(NodeId(1));
+    let import_cmd = Command::ImportLowPolyMesh {
+        name: name.clone(),
+        mesh: Box::new(mesh),
+    };
 
     let mut baked_bone_count = 0usize;
-    if bake_rig {
-        let (bones, clip) =
+    let created_id = if bake_rig {
+        let (mut rope_bones, mut rope_clip) =
             bake_rope_frames_to_bone_chain(&frames, 1.0 / dt, &format!("{name}_Anim"))?;
-        baked_bone_count = bones.len();
-        let rig = CharacterRig {
-            bones,
-            animations: vec![clip],
-            active_animation: 0,
-            ..CharacterRig::default()
+        baked_bone_count = rope_bones.len();
+
+        // Merge rope bones & clip into existing CharacterRig instead of overwriting it (`IM-22`).
+        let merged_rig = if let Some(existing) = &scene.character_rig {
+            let mut merged = existing.clone();
+            let id_offset = merged
+                .bones
+                .iter()
+                .map(|b| b.id.0.saturating_add(1))
+                .max()
+                .unwrap_or(0);
+            for b in &mut rope_bones {
+                b.id = BoneId(b.id.0.saturating_add(id_offset));
+                b.parent = b.parent.map(|p| BoneId(p.0.saturating_add(id_offset)));
+            }
+            for ch in &mut rope_clip.channels {
+                ch.bone_id = BoneId(ch.bone_id.0.saturating_add(id_offset));
+            }
+            merged.bones.extend(rope_bones);
+            merged.animations.push(rope_clip);
+            merged.active_animation = merged.animations.len().saturating_sub(1);
+            merged
+        } else {
+            CharacterRig {
+                bones: rope_bones,
+                animations: vec![rope_clip],
+                active_animation: 0,
+                ..CharacterRig::default()
+            }
         };
-        history.execute(scene, Command::SetCharacterRig { rig: Some(rig) })?;
-    }
+
+        let predicted_id = NodeId(scene.next_node_id());
+        let create_cmd = wrap_creation_for_studio(scene, target_group, import_cmd)?;
+        history.execute(
+            scene,
+            Command::Transaction(vec![
+                create_cmd,
+                Command::SetCharacterRig {
+                    rig: Some(merged_rig),
+                },
+            ]),
+        )?;
+        predicted_id
+    } else {
+        execute_node_creation(history, scene, import_cmd, target_group, None)?;
+        scene.selected_node.ok_or_else(|| {
+            AiError::InvalidArguments("failed to create simulated rope mesh node".into())
+        })?
+    };
 
     Ok(json!({
         "ok": true,
@@ -295,14 +357,17 @@ pub(super) fn execute_fracture_voronoi(
         None
     };
 
-    let mut cmds = Vec::with_capacity(res.shards.len() + 1);
+    let apply_xform = source_transform != Transform::default();
+    let first_new_id = scene.next_node_id();
+    let mut created_ids = Vec::with_capacity(res.shards.len());
+    let mut cmds = Vec::with_capacity(res.shards.len() * if apply_xform { 2 } else { 1 } + 1);
     for (idx, shard) in res.shards.iter().enumerate() {
-        let mut s_mesh = shard.mesh.clone();
-        // Bake source scale/translation offset cleanly into spawned shard transforms.
+        let predicted_id = NodeId(first_new_id.saturating_add(idx as u64));
+        created_ids.push(predicted_id);
         let shard_name = format!("{source_name}_Shard_{}", idx + 1);
         let base_cmd = Command::ImportLowPolyMesh {
             name: shard_name,
-            mesh: Box::new(std::mem::take(&mut s_mesh)),
+            mesh: Box::new(shard.mesh.clone()),
         };
         if let Some(gp) = &resolved_child {
             cmds.push(Command::CreateInStudioChildGroup {
@@ -313,6 +378,12 @@ pub(super) fn execute_fracture_voronoi(
         } else {
             cmds.push(base_cmd);
         }
+        if apply_xform {
+            cmds.push(Command::SetNodeTransform {
+                node_id: predicted_id,
+                transform: source_transform,
+            });
+        }
     }
     if hide_source {
         cmds.push(Command::SetNodeVisibility {
@@ -321,25 +392,8 @@ pub(super) fn execute_fracture_voronoi(
         });
     }
 
-    let before_ids: std::collections::BTreeSet<NodeId> = scene.nodes.keys().copied().collect();
+    // Single atomic Command::Transaction so 1x Undo reverts all shards, transforms & visibility (`IM-22`).
     history.execute(scene, Command::Transaction(cmds))?;
-
-    let created_ids: Vec<NodeId> = scene
-        .nodes
-        .keys()
-        .copied()
-        .filter(|id| !before_ids.contains(id))
-        .collect();
-    if source_transform != tessel_core::Transform::default() && !created_ids.is_empty() {
-        let xform_cmds: Vec<Command> = created_ids
-            .iter()
-            .map(|&cid| Command::SetNodeTransform {
-                node_id: cid,
-                transform: source_transform,
-            })
-            .collect();
-        history.execute(scene, Command::Transaction(xform_cmds))?;
-    }
 
     Ok(json!({
         "ok": true,
@@ -389,32 +443,33 @@ pub(super) fn execute_create_blondel_stairs(
 
     let vertices = mesh.vertices.len();
     let triangles = mesh.triangle_count();
-    execute_node_creation(
-        history,
-        scene,
-        Command::ImportLowPolyMesh {
-            name: name.clone(),
-            mesh: Box::new(mesh),
-        },
-        target_group,
-        None,
-    )?;
-    let created_id = scene.selected_node.unwrap_or(NodeId(1));
-    if let Some(pos) = position {
-        let mut tr = scene
-            .nodes
-            .get(&created_id)
-            .map(|n| n.transform)
-            .unwrap_or_default();
-        tr.translation = pos;
+    let import_cmd = Command::ImportLowPolyMesh {
+        name: name.clone(),
+        mesh: Box::new(mesh),
+    };
+    let created_id = if let Some(pos) = position {
+        let predicted_id = NodeId(scene.next_node_id());
+        let create_cmd = wrap_creation_for_studio(scene, target_group, import_cmd)?;
         history.execute(
             scene,
-            Command::SetNodeTransform {
-                node_id: created_id,
-                transform: tr,
-            },
+            Command::Transaction(vec![
+                create_cmd,
+                Command::SetNodeTransform {
+                    node_id: predicted_id,
+                    transform: Transform {
+                        translation: pos,
+                        ..Transform::default()
+                    },
+                },
+            ]),
         )?;
-    }
+        predicted_id
+    } else {
+        execute_node_creation(history, scene, import_cmd, target_group, None)?;
+        scene.selected_node.ok_or_else(|| {
+            AiError::InvalidArguments("failed to create Blondel stairs mesh node".into())
+        })?
+    };
 
     Ok(json!({
         "ok": true,
@@ -503,8 +558,21 @@ pub(super) fn execute_snap_modular_socket(
         .get(&node_id)
         .map(|n| n.transform.scale)
         .unwrap_or(Vec3::ONE);
-    let mut applied = snap.transform;
-    applied.scale = existing_scale;
+    // Recompute translation with existing non-uniform scale so the scaled source socket lands flush (`IM-22`).
+    let applied = Transform {
+        translation: target_socket.position
+            - snap.transform.rotation * (source_socket.position * existing_scale),
+        rotation: snap.transform.rotation,
+        scale: existing_scale,
+    };
+    let applied_mat = glam::Mat4::from_scale_rotation_translation(
+        applied.scale,
+        applied.rotation,
+        applied.translation,
+    );
+    let actual_gap_m = applied_mat
+        .transform_point3(source_socket.position)
+        .distance(target_socket.position);
 
     history.execute(
         scene,
@@ -520,7 +588,7 @@ pub(super) fn execute_snap_modular_socket(
         "position": applied.translation.to_array(),
         "rotation_xyzw": applied.rotation.to_array(),
         "alignment_error_deg": snap.alignment_error_rad.to_degrees(),
-        "gap_distance_m": snap.gap_distance_m
+        "gap_distance_m": actual_gap_m
     }))
 }
 

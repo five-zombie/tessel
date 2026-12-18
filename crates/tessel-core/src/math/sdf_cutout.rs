@@ -398,15 +398,70 @@ pub fn eval_sdf_cutout(p: Vec3, host_half_extents: Vec3, cutout: &SdfCutoutKind)
             slit_width,
             depth,
         } => {
-            // Shell/onioning SDF around the curve + depth slab so the slit stays localized.
+            // True thin-slit SDF: lateral slot of exact width `slit_width` extruded inward from
+            // the nearest host box face by `depth` along the face normal (no concentric pipe or
+            // floating solid core).
+            if curve_points.is_empty() {
+                return f32::INFINITY;
+            }
             let half_w = (*slit_width * 0.5).max(MATH_EPSILON);
-            let d_curve = distance_to_polyline_3d(p, curve_points);
-            // Onion shell of thickness slit_width around the curve surface offset by depth/2.
-            let half_d = (*depth * 0.5).max(half_w);
-            let d_tube = d_curve - half_w;
-            // Also expose pure shell/onioning when depth >= slit_width:
-            let d_shell = (d_curve - (half_d - half_w).max(0.0)).abs() - half_w;
-            d_tube.min(d_shell)
+            let slit_depth = depth.max(MATH_EPSILON);
+
+            // Identify dominant host face normal from curve centroid relative to host_half_extents.
+            let c_avg = curve_points.iter().copied().sum::<Vec3>() / (curve_points.len() as f32);
+            let rx = c_avg.x.abs() / host_half_extents.x.max(MATH_EPSILON);
+            let ry = c_avg.y.abs() / host_half_extents.y.max(MATH_EPSILON);
+            let rz = c_avg.z.abs() / host_half_extents.z.max(MATH_EPSILON);
+            let n_face = if rx >= ry && rx >= rz {
+                Vec3::new(if c_avg.x >= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0)
+            } else if ry >= rz {
+                Vec3::new(0.0, if c_avg.y >= 0.0 { 1.0 } else { -1.0 }, 0.0)
+            } else {
+                Vec3::new(0.0, 0.0, if c_avg.z >= 0.0 { 1.0 } else { -1.0 })
+            };
+            let face_h = n_face.abs().dot(host_half_extents);
+
+            // Compute tangential distance to the projected slit centerline and local curve elevation.
+            let p_n = p.dot(n_face);
+            let p_tan = p - n_face * p_n;
+            let mut best_lat_sq = f32::INFINITY;
+            let mut best_curve_n = face_h;
+            if curve_points.len() == 1 {
+                let c0 = curve_points[0];
+                let c0_n = c0.dot(n_face);
+                let c0_tan = c0 - n_face * c0_n;
+                best_lat_sq = (p_tan - c0_tan).length_squared();
+                best_curve_n = c0_n;
+            } else {
+                for seg in curve_points.windows(2) {
+                    let a_n = seg[0].dot(n_face);
+                    let b_n = seg[1].dot(n_face);
+                    let a_t = seg[0] - n_face * a_n;
+                    let b_t = seg[1] - n_face * b_n;
+                    let ab = b_t - a_t;
+                    let len_sq = ab.length_squared();
+                    let t = if len_sq > 1e-12 {
+                        ((p_tan - a_t).dot(ab) / len_sq).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let closest_t = a_t + ab * t;
+                    let d_sq = (p_tan - closest_t).length_squared();
+                    if d_sq < best_lat_sq {
+                        best_lat_sq = d_sq;
+                        best_curve_n = lerp_f32(a_n, b_n, t);
+                    }
+                }
+            }
+            let d_lateral = best_lat_sq.sqrt();
+            let z_top = best_curve_n.max(face_h) + half_w;
+            let z_bot = best_curve_n.min(face_h) - slit_depth;
+            let z_mid = 0.5 * (z_top + z_bot);
+            let z_half = 0.5 * (z_top - z_bot);
+
+            let dx = d_lateral - half_w;
+            let dz = (p_n - z_mid).abs() - z_half;
+            glam::Vec2::new(dx.max(0.0), dz.max(0.0)).length() + dx.max(dz).min(0.0)
         }
     }
 }
@@ -704,6 +759,21 @@ pub fn generate_sdf_cutout_mesh(params: &SdfCutoutParams) -> Result<SdfCutoutRes
     let ny = ys.len();
     let nz = zs.len();
     let total_cells = (nx - 1) * (ny - 1) * (nz - 1);
+
+    // Measure actual achieved cell spacing inside `[cut_min, cut_max]` after axis-budget clamping.
+    let axis_local_max_step = |coords: &[f32], lo: f32, hi: f32| -> f32 {
+        let mut max_step = 0.0_f32;
+        for w in coords.windows(2) {
+            if w[1] > lo + 1e-5 && w[0] < hi - 1e-5 {
+                max_step = max_step.max(w[1] - w[0]);
+            }
+        }
+        max_step
+    };
+    let actual_cell_size = axis_local_max_step(&xs, cut_min.x, cut_max.x)
+        .max(axis_local_max_step(&ys, cut_min.y, cut_max.y))
+        .max(axis_local_max_step(&zs, cut_min.z, cut_max.z))
+        .max(MATH_EPSILON);
     if total_cells > MAX_SDF_LOCAL_CELLS {
         return Err(CoreError::OutOfBounds);
     }
@@ -927,7 +997,7 @@ pub fn generate_sdf_cutout_mesh(params: &SdfCutoutParams) -> Result<SdfCutoutRes
     Ok(SdfCutoutResult {
         mesh,
         opening_metric,
-        local_cell_size: cell_size,
+        local_cell_size: actual_cell_size,
         grid_dims: [nx - 1, ny - 1, nz - 1],
     })
 }

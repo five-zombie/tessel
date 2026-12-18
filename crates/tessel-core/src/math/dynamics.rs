@@ -21,7 +21,7 @@ use crate::scene::{Transform, DEFAULT_GRAVITY_MPS2};
 
 use super::curves_lookdev::generate_curve_tube_mesh_from_points;
 use super::nano::{ensure_finite_f32, ensure_finite_quat, ensure_finite_vec3, MATH_EPSILON};
-use super::procedural::hash_3d;
+use super::procedural::{hash_3d, simplex_noise_3d};
 
 /// Maximum particle count permitted in a Verlet rope/whip chain (`§2.10`).
 pub const MAX_ROPE_PARTICLES: usize = 64;
@@ -75,8 +75,8 @@ pub fn eval_foliage_sway_offset(
         return Vec3::ZERO;
     }
     let w_pin = pin_weight.clamp(0.0, 1.0);
-    let cell = pos.floor();
-    let phi_noise = hash_unit_f32(cell.x as i32, cell.y as i32, cell.z as i32, params.seed) * TAU;
+    // Continuous 3D simplex phase noise prevents mesh tearing across integer cell boundaries (`IM-19`).
+    let phi_noise = simplex_noise_3d(pos * 0.65, params.seed) * std::f32::consts::PI;
     let primary =
         params.amp_primary * (params.freq_primary * time_s + params.wave_vector.dot(pos)).sin();
     let secondary = params.amp_secondary * (params.freq_secondary * time_s + phi_noise).sin();
@@ -103,6 +103,9 @@ pub fn apply_foliage_sway_to_mesh(
         let eff_pin = (w_pin.clamp(0.0, 1.0)).powi(2);
         *v += eval_foliage_sway_offset(*v, eff_pin, time_s, params);
     }
+    // Clear stale custom normals and bump mesh version/bounds so normals & GPU caches rebuild (`IM-19`).
+    out.proxy_normals.clear();
+    out.mark_dirty();
     Ok(out)
 }
 
@@ -215,6 +218,13 @@ pub struct VerletRopeParams {
     pub rope_radius: f32,
     /// Capstan friction coefficient `mu` against wrapped tree/cylinder colliders.
     pub capstan_mu: f32,
+    /// XPBD inverse-stiffness distance compliance `alpha` in m/N (`0.0` = inextensible, default `1e-6`).
+    #[serde(default = "default_rope_compliance")]
+    pub compliance: f32,
+}
+
+fn default_rope_compliance() -> f32 {
+    1e-6
 }
 
 impl Default for VerletRopeParams {
@@ -230,6 +240,7 @@ impl Default for VerletRopeParams {
             gravity: Vec3::new(0.0, -DEFAULT_GRAVITY_MPS2, 0.0),
             rope_radius: 0.018,
             capstan_mu: 0.45,
+            compliance: default_rope_compliance(),
         }
     }
 }
@@ -320,9 +331,17 @@ pub fn step_verlet_rope(
     let bend_k = params.bending_stiffness.clamp(0.0, 0.5);
     let rest_len = state.rest_segment_len;
     let rest_bend_len = rest_len * 2.0;
+    let compliance = if params.compliance.is_finite() {
+        params.compliance.clamp(0.0, 1.0)
+    } else {
+        default_rope_compliance()
+    };
+    let alpha_tilde = compliance / sub_dt_sq.max(1e-10);
 
     let mut total_contacts = 0usize;
     let mut wrap_angle = 0.0f32;
+    let mut lambda_dist = vec![0.0f32; n.saturating_sub(1)];
+    let mut cyl_wraps = vec![0.0f32; cylinders.len()];
 
     for _ in 0..substeps {
         state.positions[0] = pin;
@@ -340,7 +359,8 @@ pub fn step_verlet_rope(
             state.positions[i] = cur + vel + accel * sub_dt_sq;
         }
 
-        // 2. XPBD distance constraints (||p_{i+1} - p_i|| = L_0)
+        // 2. XPBD distance constraints (||p_{i+1} - p_i|| = L_0) with Lagrange multipliers (`IM-20`)
+        lambda_dist.fill(0.0);
         for _iter in 0..3 {
             state.positions[0] = pin;
             for i in 0..(n - 1) {
@@ -355,9 +375,17 @@ pub fn step_verlet_rope(
                 if len <= MATH_EPSILON {
                     continue;
                 }
-                let corr = diff * ((len - rest_len) / len);
-                state.positions[i] += corr * (w1 / w_sum);
-                state.positions[i + 1] -= corr * (w2 / w_sum);
+                let c = len - rest_len;
+                let denom = w_sum + alpha_tilde;
+                if denom <= MATH_EPSILON {
+                    continue;
+                }
+                let delta_lambda = (-c - alpha_tilde * lambda_dist[i]) / denom;
+                lambda_dist[i] += delta_lambda;
+                let dir = diff / len;
+                let corr = dir * (-delta_lambda);
+                state.positions[i] += corr * w1;
+                state.positions[i + 1] -= corr * w2;
             }
 
             // 3. Bending constraints (p_i <-> p_{i+2})
@@ -380,10 +408,10 @@ pub fn step_verlet_rope(
             }
         }
 
-        // 4. Capsule & tree-cylinder collisions + Capstan wrap angle accumulation
+        // 4. Capsule & per-cylinder collisions + isolated Capstan wrap angle accumulation (`IM-20`)
         total_contacts = 0;
-        wrap_angle = 0.0;
-        let mut prev_cyl_normal: Option<Vec3> = None;
+        cyl_wraps.fill(0.0);
+        let mut prev_cyl_hit: Option<(usize, Vec3)> = None;
         for i in 1..n {
             for cap in capsules {
                 let (resolved, hit) =
@@ -393,32 +421,42 @@ pub fn step_verlet_rope(
                     total_contacts += 1;
                 }
             }
-            let mut hit_cyl_normal = None;
-            for cyl in cylinders {
+            let mut cur_cyl_hit: Option<(usize, Vec3)> = None;
+            for (c_idx, cyl) in cylinders.iter().enumerate() {
                 let (resolved, normal, hit) =
                     resolve_point_cylinder_collision(state.positions[i], params.rope_radius, cyl);
                 if hit {
                     state.positions[i] = resolved;
                     total_contacts += 1;
-                    hit_cyl_normal = Some(normal);
+                    cur_cyl_hit = Some((c_idx, normal));
                 }
             }
-            if let (Some(prev_n), Some(cur_n)) = (prev_cyl_normal, hit_cyl_normal) {
-                let ang = prev_n.dot(cur_n).clamp(-1.0, 1.0).acos();
-                if ang.is_finite() {
-                    wrap_angle += ang;
+            // Accumulate wrap angle only across consecutive particles contacting the SAME cylinder.
+            if let (Some((prev_idx, prev_n)), Some((cur_idx, cur_n))) = (prev_cyl_hit, cur_cyl_hit)
+            {
+                if prev_idx == cur_idx {
+                    let ang = prev_n.dot(cur_n).clamp(-1.0, 1.0).acos();
+                    if ang.is_finite() {
+                        cyl_wraps[cur_idx] += ang;
+                    }
                 }
             }
-            // Apply Capstan tangential friction damping when wrapped around a trunk.
-            if hit_cyl_normal.is_some() && params.capstan_mu > 0.0 {
-                let friction_keep = (-params.capstan_mu * (0.25 + wrap_angle))
-                    .exp()
-                    .clamp(0.05, 1.0);
-                let vel = state.positions[i] - state.prev_positions[i];
-                state.prev_positions[i] = state.positions[i] - vel * friction_keep;
+            // Apply Capstan tangential-only friction damping scaled by actual per-cylinder wrap angle.
+            if let Some((cur_idx, cur_n)) = cur_cyl_hit {
+                let theta_c = cyl_wraps[cur_idx];
+                if params.capstan_mu > 0.0 && theta_c > 1e-6 {
+                    let friction_keep = (-params.capstan_mu * theta_c * (sub_dt * 15.0))
+                        .exp()
+                        .clamp(0.15, 1.0);
+                    let vel = state.positions[i] - state.prev_positions[i];
+                    let v_n = cur_n * vel.dot(cur_n);
+                    let v_t = vel - v_n;
+                    state.prev_positions[i] = state.positions[i] - (v_n + v_t * friction_keep);
+                }
             }
-            prev_cyl_normal = hit_cyl_normal;
+            prev_cyl_hit = cur_cyl_hit;
         }
+        wrap_angle = cyl_wraps.iter().copied().sum();
     }
 
     state.contact_count = total_contacts;
@@ -436,6 +474,23 @@ pub fn build_rope_swept_tube_mesh(
 ) -> Result<LowPolyMesh, CoreError> {
     let sides = radial_sides.clamp(6, 12);
     generate_curve_tube_mesh_from_points(positions, radius, sides, material, true)
+}
+
+/// Singularity-free quaternion mapping `+Y` onto `dir`, using a deterministic `+X` 180° flip
+/// when `dir ≈ -Y` (default hanging rope direction, `IM-20`).
+fn quat_align_y_to_dir(dir: Vec3) -> Quat {
+    let d = dir.normalize_or_zero();
+    if d.length_squared() < 1e-8 {
+        return Quat::IDENTITY;
+    }
+    let dot = Vec3::Y.dot(d);
+    if dot >= 0.999_999 {
+        Quat::IDENTITY
+    } else if dot <= -0.999_999 {
+        Quat::from_axis_angle(Vec3::X, std::f32::consts::PI)
+    } else {
+        Quat::from_rotation_arc(Vec3::Y, d).normalize()
+    }
 }
 
 /// Bakes simulated rope particle frames into a `.glb`-exportable skeletal bone chain
@@ -456,9 +511,8 @@ pub fn bake_rope_frames_to_bone_chain(
 
     for i in 0..n_bones {
         let seg = frames[0][i + 1] - frames[0][i];
-        let seg_len = seg.length().max(1e-4);
-        let dir = seg / seg_len;
-        let world_rot = Quat::from_rotation_arc(Vec3::Y, dir);
+        let dir = seg.normalize_or_zero();
+        let world_rot = quat_align_y_to_dir(dir);
         let parent_rot = if i == 0 {
             Quat::IDENTITY
         } else {
@@ -487,28 +541,26 @@ pub fn bake_rope_frames_to_bone_chain(
     let mut channels = Vec::with_capacity(n_bones);
     for i in 0..n_bones {
         let mut keys = Vec::with_capacity(frames.len());
+        let mut prev_local_rot: Option<Quat> = None;
         for (fi, pts) in frames.iter().enumerate() {
             if pts.len() < n_pts {
                 continue;
             }
             let dir_i = (pts[i + 1] - pts[i]).normalize_or_zero();
-            let dir_i = if dir_i.length_squared() < 1e-8 {
-                Vec3::Y
-            } else {
-                dir_i
-            };
-            let world_rot = Quat::from_rotation_arc(Vec3::Y, dir_i);
+            let world_rot = quat_align_y_to_dir(dir_i);
             let parent_rot = if i == 0 {
                 Quat::IDENTITY
             } else {
                 let p_dir = (pts[i] - pts[i - 1]).normalize_or_zero();
-                if p_dir.length_squared() < 1e-8 {
-                    Quat::IDENTITY
-                } else {
-                    Quat::from_rotation_arc(Vec3::Y, p_dir)
-                }
+                quat_align_y_to_dir(p_dir)
             };
-            let local_rot = (parent_rot.conjugate() * world_rot).normalize();
+            let mut local_rot = (parent_rot.conjugate() * world_rot).normalize();
+            if let Some(prev_q) = prev_local_rot {
+                if prev_q.dot(local_rot) < 0.0 {
+                    local_rot = -local_rot;
+                }
+            }
+            prev_local_rot = Some(local_rot);
             let translation = if i == 0 {
                 pts[0]
             } else {
@@ -789,12 +841,29 @@ pub fn evaluate_facial_micro_motion(
     let close_s = params.blink_close_s.clamp(0.02, 0.3);
     let open_s = params.blink_open_s.clamp(0.03, 0.5);
 
-    // Deterministic blink cycle schedule.
-    let avg_iv = 0.5 * (min_iv + max_iv);
-    let cycle_idx = (t / avg_iv).floor() as i32;
-    let r_iv = hash_unit_f32(cycle_idx, 11, 3, params.seed);
-    let cycle_period = min_iv + (max_iv - min_iv) * r_iv;
-    let local_t = t.rem_euclid(cycle_period);
+    // Deterministic continuous cumulative blink schedule (`IM-17`):
+    // Fold large timestamps over a 256-cycle deterministic super-period so evaluation is O(1)
+    // while preserving strict C0 continuity across every cycle boundary.
+    const BLINK_EPOCH_CYCLES: i32 = 256;
+    let cycle_period_at = |idx: i32| -> f32 {
+        let r_iv = hash_unit_f32(idx, 11, 3, params.seed);
+        min_iv + (max_iv - min_iv) * r_iv
+    };
+    let epoch_duration: f32 = (0..BLINK_EPOCH_CYCLES)
+        .map(cycle_period_at)
+        .sum::<f32>()
+        .max(min_iv);
+    let t_epoch = t.rem_euclid(epoch_duration);
+    let mut cursor = 0.0f32;
+    let mut local_t = 0.0f32;
+    for idx in 0..BLINK_EPOCH_CYCLES {
+        let period = cycle_period_at(idx);
+        if t_epoch < cursor + period || idx + 1 == BLINK_EPOCH_CYCLES {
+            local_t = (t_epoch - cursor).max(0.0);
+            break;
+        }
+        cursor += period;
+    }
     let blink_weight = if local_t < close_s {
         (local_t / close_s).clamp(0.0, 1.0)
     } else if local_t < close_s + open_s {
@@ -889,17 +958,20 @@ pub struct WaterSurfaceSample {
 
 /// Evaluates the sum of directional Gerstner waves at horizontal coordinate `xz` and `time_s`,
 /// returning displaced position, vertical height, and exact analytic surface normal (`§2.10`).
-pub fn sample_gerstner_wave(
+fn eval_gerstner_with_jacobian(
     xz: Vec2,
     time_s: f32,
     waves: &[GerstnerWaveComponent],
-) -> WaterSurfaceSample {
+) -> (WaterSurfaceSample, [f32; 4]) {
     if !xz.is_finite() || !time_s.is_finite() || waves.is_empty() {
-        return WaterSurfaceSample {
-            position: Vec3::new(xz.x, 0.0, xz.y),
-            height: 0.0,
-            normal: Vec3::Y,
-        };
+        return (
+            WaterSurfaceSample {
+                position: Vec3::new(xz.x, 0.0, xz.y),
+                height: 0.0,
+                normal: Vec3::Y,
+            },
+            [1.0, 0.0, 0.0, 1.0],
+        );
     }
 
     let mut disp = Vec3::ZERO;
@@ -946,11 +1018,69 @@ pub fn sample_gerstner_wave(
         normal
     };
     let pos = Vec3::new(xz.x + disp.x, disp.y, xz.y + disp.z);
-    WaterSurfaceSample {
-        position: pos,
-        height: disp.y,
-        normal,
+    (
+        WaterSurfaceSample {
+            position: pos,
+            height: disp.y,
+            normal,
+        },
+        [tangent_x.x, tangent_z.x, tangent_x.z, tangent_z.z],
+    )
+}
+
+pub fn sample_gerstner_wave(
+    xz: Vec2,
+    time_s: f32,
+    waves: &[GerstnerWaveComponent],
+) -> WaterSurfaceSample {
+    eval_gerstner_with_jacobian(xz, time_s, waves).0
+}
+
+/// Evaluates Gerstner wave height and analytic normal at an exact world-space horizontal position
+/// `world_xz` using analytic 2D Newton-Raphson (up to 8 iterations) to invert the Gerstner
+/// horizontal displacement (`IM-18`).
+pub fn sample_gerstner_wave_at_world_xz(
+    world_xz: Vec2,
+    time_s: f32,
+    waves: &[GerstnerWaveComponent],
+) -> WaterSurfaceSample {
+    if !world_xz.is_finite() || !time_s.is_finite() || waves.is_empty() {
+        return WaterSurfaceSample {
+            position: Vec3::new(world_xz.x, 0.0, world_xz.y),
+            height: 0.0,
+            normal: Vec3::Y,
+        };
     }
+    let mut query_xz = world_xz;
+    let (mut sample, mut jac) = eval_gerstner_with_jacobian(query_xz, time_s, waves);
+    for _ in 0..8 {
+        let err = Vec2::new(
+            sample.position.x - world_xz.x,
+            sample.position.z - world_xz.y,
+        );
+        if err.length_squared() <= 1e-10 {
+            break;
+        }
+        let [j00, j01, j10, j11] = jac;
+        let det = j00 * j11 - j01 * j10;
+        let step = if det.is_finite() && det.abs() > 1e-4 {
+            let inv_det = 1.0 / det;
+            Vec2::new(
+                (j11 * err.x - j01 * err.y) * inv_det,
+                (-j10 * err.x + j00 * err.y) * inv_det,
+            )
+        } else {
+            err * 0.5
+        };
+        if !step.is_finite() {
+            break;
+        }
+        query_xz -= step;
+        let next = eval_gerstner_with_jacobian(query_xz, time_s, waves);
+        sample = next.0;
+        jac = next.1;
+    }
+    sample
 }
 
 /// Floating rigid-body hull configuration for Archimedes buoyancy (`§2.10`).
@@ -1023,20 +1153,28 @@ pub fn evaluate_archimedes_buoyancy(
 
     let mut submerged_vol = 0.0f32;
     let mut avg_water_y = 0.0f32;
+    let mut avg_local_y = 0.0f32;
     let mut avg_normal = Vec3::ZERO;
+    let mut pontoon_samples: Vec<(Vec3, f32)> = Vec::with_capacity(body.sample_points_local.len());
 
     for &local_pt in &body.sample_points_local {
-        let world_pt = pos + rot * local_pt;
-        let sample = sample_gerstner_wave(Vec2::new(world_pt.x, world_pt.z), time_s, waves);
+        let local_pt = ensure_finite_vec3(local_pt)?;
+        let rotated_local = rot * local_pt;
+        let world_pt = pos + rotated_local;
+        let sample =
+            sample_gerstner_wave_at_world_xz(Vec2::new(world_pt.x, world_pt.z), time_s, waves);
         avg_water_y += sample.height;
+        avg_local_y += rotated_local.y;
         avg_normal += sample.normal;
         let sub_depth = (sample.height - world_pt.y).max(0.0);
         let sub_frac = (sub_depth / depth_full).clamp(0.0, 1.0);
         submerged_vol += pt_vol * sub_frac;
+        pontoon_samples.push((rotated_local, sub_frac));
     }
 
     let inv_n = 1.0 / body.sample_points_local.len() as f32;
     avg_water_y *= inv_n;
+    avg_local_y *= inv_n;
     let avg_normal = avg_normal.normalize_or_zero();
     let avg_normal = if avg_normal.length_squared() < 1e-8 {
         Vec3::Y
@@ -1048,22 +1186,67 @@ pub fn evaluate_archimedes_buoyancy(
     let weight_force_n = mass * g;
     let net_vertical_force_n = buoyancy_force_n - weight_force_n;
 
-    // Equilibrium draft depth: V_eq = mass / rho.
+    // Equilibrium draft depth accounting for pontoon local_pt.y and true sinking when overweight (`IM-18`).
     let total_capacity_vol = pt_vol * body.sample_points_local.len() as f32;
-    let eq_sub_frac = (mass / (rho * total_capacity_vol)).clamp(0.0, 1.0);
-    let eq_y = avg_water_y - eq_sub_frac * depth_full;
-
-    // Preserve body's yaw while tilting its up axis to match the Gerstner wave normal.
-    let yaw_fwd = rot * Vec3::NEG_Z;
-    let proj_fwd = (yaw_fwd - avg_normal * yaw_fwd.dot(avg_normal)).normalize_or_zero();
-    let proj_fwd = if proj_fwd.length_squared() < 1e-6 {
-        Vec3::NEG_Z
+    let capacity_mass = (total_capacity_vol * rho).max(1e-6);
+    let is_floating = capacity_mass >= mass;
+    let eq_sub_frac = if is_floating {
+        (mass / capacity_mass).clamp(0.0, 1.0)
     } else {
-        proj_fwd
+        // Unclamped sink ratio (> 1.0) ensures negatively buoyant bodies sink below full submergence.
+        (mass / capacity_mass).clamp(1.001, 100.0)
     };
-    let right = proj_fwd.cross(avg_normal).normalize();
-    let ortho_fwd = avg_normal.cross(right).normalize();
-    let aligned_rotation = Quat::from_mat3(&glam::Mat3::from_cols(right, avg_normal, -ortho_fwd));
+    let eq_y = avg_water_y - avg_local_y - eq_sub_frac * depth_full;
+
+    // Compute hydrostatic pontoon tilt torque (higher submergence on one side lifts that side).
+    let mean_sub_frac = pontoon_samples.iter().map(|(_, s)| *s).sum::<f32>() * inv_n;
+    let mut torque_tilt_xz = Vec2::ZERO;
+    let mut span_sq_sum = 0.0f32;
+    for &(rel_pt, sub_frac) in &pontoon_samples {
+        let delta_sub = sub_frac - mean_sub_frac;
+        torque_tilt_xz.x -= rel_pt.x * delta_sub;
+        torque_tilt_xz.y -= rel_pt.z * delta_sub;
+        span_sq_sum += rel_pt.x * rel_pt.x + rel_pt.z * rel_pt.z;
+    }
+    let torque_up_bias = if span_sq_sum > 1e-4 {
+        let scale = (depth_full / span_sq_sum.sqrt()).clamp(0.0, 0.75);
+        Vec3::new(torque_tilt_xz.x * scale, 0.0, torque_tilt_xz.y * scale)
+    } else {
+        Vec3::ZERO
+    };
+    let target_up = (avg_normal + torque_up_bias).normalize_or_zero();
+    let target_up = if target_up.length_squared() < 1e-8 || target_up.y <= 0.1 {
+        avg_normal
+    } else {
+        target_up
+    };
+
+    // Preserve body's yaw while tilting its up axis safely with zero-safe normalization (`IM-18`).
+    let yaw_fwd = rot * Vec3::NEG_Z;
+    let mut proj_fwd = (yaw_fwd - target_up * yaw_fwd.dot(target_up)).normalize_or_zero();
+    if proj_fwd.length_squared() < 1e-6 {
+        let fallback_fwd = if target_up.z.abs() < 0.9 {
+            Vec3::NEG_Z
+        } else {
+            Vec3::X
+        };
+        proj_fwd = (fallback_fwd - target_up * fallback_fwd.dot(target_up)).normalize_or_zero();
+    }
+    let mut right = proj_fwd.cross(target_up).normalize_or_zero();
+    if right.length_squared() < 1e-6 {
+        let alt = if target_up.x.abs() < 0.9 {
+            Vec3::X
+        } else {
+            Vec3::Z
+        };
+        right = alt.cross(target_up).normalize_or_zero();
+    }
+    let ortho_fwd = target_up.cross(right).normalize_or_zero();
+    let aligned_rotation = if right.length_squared() > 1e-6 && ortho_fwd.length_squared() > 1e-6 {
+        Quat::from_mat3(&glam::Mat3::from_cols(right, target_up, -ortho_fwd)).normalize()
+    } else {
+        rot
+    };
 
     Ok(BuoyancyStepResult {
         equilibrium_position: Vec3::new(pos.x, eq_y, pos.z),
@@ -1073,6 +1256,6 @@ pub fn evaluate_archimedes_buoyancy(
         weight_force_n,
         net_vertical_force_n,
         average_water_normal: avg_normal,
-        is_floating: total_capacity_vol * rho >= mass,
+        is_floating,
     })
 }

@@ -63,6 +63,46 @@ pub fn build_dynamic_rope_gpu_vertices(
     }
 }
 
+/// Recomputes smooth area-weighted vertex normals and tangents in-place on a
+/// [`DynamicGpuMeshBuffer`] after dynamic vertex displacement (`IM-21`).
+pub fn recompute_dynamic_gpu_normals(buffer: &mut DynamicGpuMeshBuffer) {
+    if buffer.vertices.is_empty() || buffer.indices.len() < 3 {
+        return;
+    }
+    let mut accum = vec![Vec3::ZERO; buffer.vertices.len()];
+    for tri in buffer.indices.as_chunks::<3>().0 {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= buffer.vertices.len() || i1 >= buffer.vertices.len() || i2 >= buffer.vertices.len()
+        {
+            continue;
+        }
+        let p0 = Vec3::from_array(buffer.vertices[i0].position);
+        let p1 = Vec3::from_array(buffer.vertices[i1].position);
+        let p2 = Vec3::from_array(buffer.vertices[i2].position);
+        let fn_vec = (p1 - p0).cross(p2 - p0);
+        if fn_vec.is_finite() && fn_vec.length_squared() > 1e-12 {
+            accum[i0] += fn_vec;
+            accum[i1] += fn_vec;
+            accum[i2] += fn_vec;
+        }
+    }
+    for (v, n_sum) in buffer.vertices.iter_mut().zip(accum) {
+        let n = n_sum.normalize_or_zero();
+        if n.length_squared() > 1e-6 {
+            let seed = if n.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+            let t = (seed - n * seed.dot(n)).normalize_or_zero();
+            let t = if t.length_squared() > 1e-6 {
+                t
+            } else {
+                Vec3::X
+            };
+            v.normal_ao = pack_vec3_scalar_snorm8(n.to_array(), 1.0);
+            v.tangent = pack_vec3_scalar_snorm8(t.to_array(), 1.0);
+            v.outline_normal = pack_vec3_scalar_snorm8(n.to_array(), 0.0);
+        }
+    }
+}
+
 /// Applies multi-harmonic `FoliageWindParams` sway in-place to a `StudioVertex3D` buffer
 /// using normalized local height `(y - y_min) / height` as the quadratic pin weight (`§2.10`).
 pub fn apply_foliage_wind_to_gpu_vertices(
@@ -181,22 +221,42 @@ mod tests {
         assert!(!rope_gpu.indices.is_empty());
         assert_eq!(rope_gpu.indices.len() % 3, 0);
 
-        let mut foliage_gpu = rope_gpu.vertices.clone();
-        let before_tip = foliage_gpu.last().unwrap().position;
+        let mut foliage_gpu = rope_gpu.clone();
+        let y_min = foliage_gpu
+            .vertices
+            .iter()
+            .map(|v| v.position[1])
+            .fold(f32::INFINITY, f32::min);
+        let y_max = foliage_gpu
+            .vertices
+            .iter()
+            .map(|v| v.position[1])
+            .fold(f32::NEG_INFINITY, f32::max);
         let wind = FoliageWindParams::default();
-        apply_foliage_wind_to_gpu_vertices(&mut foliage_gpu, 1.35, &wind);
-        let after_tip = foliage_gpu.last().unwrap().position;
-        // At least some non-base vertex must displace under wind.
+        apply_foliage_wind_to_gpu_vertices(&mut foliage_gpu.vertices, 1.35, &wind);
+        recompute_dynamic_gpu_normals(&mut foliage_gpu);
+        // Non-tautological check (`IM-21`): elevated vertices MUST displace under wind,
+        // while base vertices at y_min stay strictly pinned.
+        let max_disp = foliage_gpu
+            .vertices
+            .iter()
+            .zip(rope_gpu.vertices.iter())
+            .map(|(a, b)| Vec3::from_array(a.position).distance(Vec3::from_array(b.position)))
+            .fold(0.0f32, f32::max);
         assert!(
-            foliage_gpu
-                .iter()
-                .zip(rope_gpu.vertices.iter())
-                .any(
-                    |(a, b)| Vec3::from_array(a.position).distance(Vec3::from_array(b.position))
-                        > 1e-4
-                )
-                || before_tip == after_tip
+            max_disp > 1e-3,
+            "foliage wind must strictly displace elevated vertices, got max_disp={max_disp}"
         );
+        for (after, before) in foliage_gpu.vertices.iter().zip(rope_gpu.vertices.iter()) {
+            let h_frac = (before.position[1] - y_min) / (y_max - y_min).max(1e-4);
+            if h_frac < 1e-4 {
+                assert!(
+                    Vec3::from_array(after.position).distance(Vec3::from_array(before.position))
+                        < 1e-6,
+                    "base foliage vertex at y_min must stay pinned"
+                );
+            }
+        }
 
         let waves = [GerstnerWaveComponent::default()];
         let water_gpu = build_gerstner_water_patch_gpu_vertices(

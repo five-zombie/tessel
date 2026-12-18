@@ -45,9 +45,9 @@ pub use blade::{
     BladeGrindKind, BladeParams, BladeSerrationParams, BladeTipKind,
 };
 pub use causal_graph::{
-    command_affected_entities, extract_command_lineage, CausalEdge, CausalEntityId, CausalGraph,
-    CausalLineageEntry, CausalRelation, CausalTraceNode, CausalTraceResult, DirtyPropagationReport,
-    TraceVia, TraversalDirection, MAX_CAUSAL_HOPS,
+    command_affected_entities, extract_command_lineage, extract_command_lineage_for_entities,
+    CausalEdge, CausalEntityId, CausalGraph, CausalLineageEntry, CausalRelation, CausalTraceNode,
+    CausalTraceResult, DirtyPropagationReport, TraceVia, TraversalDirection, MAX_CAUSAL_HOPS,
 };
 pub use curves_lookdev::{
     analyze_mesh_uv_texel_density, compute_mesh_mean_curvature,
@@ -71,11 +71,11 @@ pub use dynamics::{
     apply_foliage_sway_to_mesh, bake_rope_frames_to_bone_chain, build_rope_swept_tube_mesh,
     capstan_holding_tension, eval_foliage_sway_offset, evaluate_archimedes_buoyancy,
     evaluate_facial_micro_motion, resolve_point_capsule_collision,
-    resolve_point_cylinder_collision, sample_gerstner_wave, step_verlet_cloth_grid,
-    step_verlet_rope, BuoyancyBodyParams, BuoyancyStepResult, CapsuleCollider, CylinderCollider,
-    FacialMicroMotionParams, FacialRigSample, FoliageWindParams, GerstnerWaveComponent,
-    VerletClothGridParams, VerletClothGridState, VerletRopeParams, VerletRopeState, VisemeKind,
-    WaterSurfaceSample, MAX_ROPE_PARTICLES, MIN_ROPE_PARTICLES,
+    resolve_point_cylinder_collision, sample_gerstner_wave, sample_gerstner_wave_at_world_xz,
+    step_verlet_cloth_grid, step_verlet_rope, BuoyancyBodyParams, BuoyancyStepResult,
+    CapsuleCollider, CylinderCollider, FacialMicroMotionParams, FacialRigSample, FoliageWindParams,
+    GerstnerWaveComponent, VerletClothGridParams, VerletClothGridState, VerletRopeParams,
+    VerletRopeState, VisemeKind, WaterSurfaceSample, MAX_ROPE_PARTICLES, MIN_ROPE_PARTICLES,
 };
 pub use fracture_arch::{
     compute_socket_snap_transform, fracture_mesh_voronoi, generate_blondel_stair_mesh,
@@ -143,20 +143,20 @@ pub use spatial3d::{
     SpatialDistributionClass, SpatialHashGrid3D,
 };
 pub use surface_deform::{
-    bevel_cube_normal, bevel_cube_point, beveled_cube_triangle_count, eval_quad_sphere_point,
-    generate_beveled_cube_mesh, generate_half_cylinder_mesh, generate_quad_sphere_mesh,
-    half_cylinder_analytic_normal, half_cylinder_cube_point, quad_sphere_triangle_count,
-    spherify_cube_point, BeveledCubeParams, HalfCylinderParams, HalfCylinderRegion,
-    QuadSphereParams, MAX_BEVEL_EDGE_SEGMENTS, MAX_SUPERELLIPSE_K, MAX_SURFACE_DEFORM_SUBDIVISIONS,
-    MIN_SUPERELLIPSE_K,
+    bevel_cube_normal, bevel_cube_normal_with_k, bevel_cube_point, beveled_cube_triangle_count,
+    eval_quad_sphere_point, generate_beveled_cube_mesh, generate_half_cylinder_mesh,
+    generate_quad_sphere_mesh, half_cylinder_analytic_normal, half_cylinder_cube_point,
+    quad_sphere_triangle_count, spherify_cube_point, BeveledCubeParams, HalfCylinderParams,
+    HalfCylinderRegion, QuadSphereParams, MAX_BEVEL_EDGE_SEGMENTS, MAX_SUPERELLIPSE_K,
+    MAX_SURFACE_DEFORM_SUBDIVISIONS, MIN_SUPERELLIPSE_K,
 };
 pub use surface_relief::{
     apply_height_emboss_to_mesh, closest_point_on_mesh, crawl_surface_branches, eval_vein_profile,
-    evaluate_slope_lump_mask, generate_creeping_roots_mesh, generate_weld_seam_mesh,
-    murrays_law_child_radii, ridged_vein_noise_3d, scatter_surface_rivets_poisson,
-    sdf_root_smooth_union, CreepingRootParams, SurfaceAttachment, SurfaceCrawlPoint,
-    SurfaceReliefBranch, SurfaceReliefResult, VeinProfileKind, WeldSeamParams, MAX_CRAWL_STEPS,
-    MAX_RELIEF_BRANCH_DEPTH,
+    evaluate_slope_lump_mask, generate_creeping_roots_mesh, generate_surface_veins_mesh,
+    generate_weld_seam_mesh, murrays_law_child_radii, ridged_vein_noise_3d,
+    scatter_surface_rivets_poisson, sdf_root_smooth_union, CreepingRootParams, SurfaceAttachment,
+    SurfaceCrawlPoint, SurfaceReliefBranch, SurfaceReliefResult, VeinProfileKind, WeldSeamParams,
+    MAX_CRAWL_STEPS, MAX_RELIEF_BRANCH_DEPTH,
 };
 pub use terrain::{
     classify_height_band, TerrainBrushKind, TerrainGrid, TerrainHeightBand, TerrainHeightBands,

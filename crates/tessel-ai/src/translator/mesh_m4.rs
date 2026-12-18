@@ -409,8 +409,11 @@ pub(super) fn execute_create_math_curve(
                 height,
                 surface,
             })?;
-            // Build lightweight diamond/pyramid petals oriented along each phyllotaxis normal.
+            // Build lightweight diamond/pyramid petals oriented radially by `pt.angle_rad` and
+            // carrying valid `[0, 1]` UVs (`IM-30`).
             let mut mesh = LowPolyMesh::new();
+            let tri_uv = vec![[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]];
+            let quad_uv = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
             for pt in &pts {
                 let n = pt.normal.normalize_or_zero();
                 let up = if n.length_squared() > 1e-6 {
@@ -418,35 +421,46 @@ pub(super) fn execute_create_math_curve(
                 } else {
                     Vec3::Y
                 };
-                let seed = if up.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
-                let tangent = (seed - up * seed.dot(up)).normalize();
+                let radial_hint = Vec3::new(pt.angle_rad.cos(), 0.0, pt.angle_rad.sin());
+                let raw_tan = radial_hint - up * radial_hint.dot(up);
+                let tangent = if raw_tan.length_squared() > 1e-6 {
+                    raw_tan.normalize()
+                } else {
+                    let seed = if up.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+                    (seed - up * seed.dot(up)).normalize()
+                };
                 let bitangent = up.cross(tangent).normalize();
                 let base = mesh.vertices.len();
                 let s = petal_size;
-                mesh.vertices.push(pt.position + tangent * s);
-                mesh.vertices.push(pt.position + bitangent * s);
-                mesh.vertices.push(pt.position - tangent * s);
-                mesh.vertices.push(pt.position - bitangent * s);
+                mesh.vertices.push(pt.position + tangent * (s * 1.25));
+                mesh.vertices.push(pt.position + bitangent * (s * 0.8));
+                mesh.vertices.push(pt.position - tangent * (s * 0.85));
+                mesh.vertices.push(pt.position - bitangent * (s * 0.8));
                 mesh.vertices.push(pt.position + up * (s * 1.4));
-                mesh.faces.push(tessel_core::Face::new(
+                mesh.faces.push(tessel_core::Face::with_uvs(
                     vec![base, base + 1, base + 4],
                     material,
+                    tri_uv.clone(),
                 ));
-                mesh.faces.push(tessel_core::Face::new(
+                mesh.faces.push(tessel_core::Face::with_uvs(
                     vec![base + 1, base + 2, base + 4],
                     material,
+                    tri_uv.clone(),
                 ));
-                mesh.faces.push(tessel_core::Face::new(
+                mesh.faces.push(tessel_core::Face::with_uvs(
                     vec![base + 2, base + 3, base + 4],
                     material,
+                    tri_uv.clone(),
                 ));
-                mesh.faces.push(tessel_core::Face::new(
+                mesh.faces.push(tessel_core::Face::with_uvs(
                     vec![base + 3, base, base + 4],
                     material,
+                    tri_uv.clone(),
                 ));
-                mesh.faces.push(tessel_core::Face::new(
+                mesh.faces.push(tessel_core::Face::with_uvs(
                     vec![base + 3, base + 2, base + 1, base],
                     material,
+                    quad_uv.clone(),
                 ));
             }
             (
@@ -476,33 +490,54 @@ pub(super) fn execute_create_math_curve(
     let vertices = mesh.vertices.len();
     let triangles = mesh.triangle_count();
 
-    execute_node_creation(
-        history,
-        scene,
-        Command::ImportLowPolyMesh {
-            name: name.clone(),
-            mesh: Box::new(mesh),
-        },
-        target_group,
-        None,
-    )?;
-
-    let created_id = scene.selected_node.unwrap_or(NodeId(1));
-    if let Some(pos) = position {
-        let mut tr = scene
-            .nodes
-            .get(&created_id)
-            .map(|n| n.transform)
-            .unwrap_or_default();
-        tr.translation = pos;
+    let import_cmd = Command::ImportLowPolyMesh {
+        name: name.clone(),
+        mesh: Box::new(mesh),
+    };
+    let created_id = if let Some(pos) = position {
+        let predicted_id = NodeId(scene.next_node_id());
+        let create_cmd = if scene.is_studio_workspace() {
+            let resolved_child = target_group
+                .filter(|gp| gp.is_studio_direct_child_group())
+                .cloned()
+                .or_else(|| {
+                    scene
+                        .selected_node
+                        .and_then(|nid| tessel_core::resolve_studio_child_group_for_node(scene, nid))
+                })
+                .ok_or_else(|| {
+                    AiError::Core(tessel_core::CoreError::StudioHierarchyViolation(
+                        "TesselStudio requires creating objects inside a registered Child Group ('group-scenes/<main>/<child>'); select a Child Group or pass group_path via tessel_change".into(),
+                    ))
+                })?;
+            Command::CreateInStudioChildGroup {
+                child_group_path: resolved_child,
+                parent_node: None,
+                command: Box::new(import_cmd),
+            }
+        } else {
+            import_cmd
+        };
         history.execute(
             scene,
-            Command::SetNodeTransform {
-                node_id: created_id,
-                transform: tr,
-            },
+            Command::Transaction(vec![
+                create_cmd,
+                Command::SetNodeTransform {
+                    node_id: predicted_id,
+                    transform: Transform {
+                        translation: pos,
+                        ..Transform::default()
+                    },
+                },
+            ]),
         )?;
-    }
+        predicted_id
+    } else {
+        execute_node_creation(history, scene, import_cmd, target_group, None)?;
+        scene.selected_node.ok_or_else(|| {
+            AiError::InvalidArguments("failed to create math curve mesh node".into())
+        })?
+    };
 
     Ok(json!({
         "ok": true,
@@ -630,19 +665,25 @@ pub(super) fn execute_apply_three_point_lighting(
                     .filter(|gp| gp.is_studio_direct_child_group())
                     .cloned()
                     .or_else(|| {
+                        target_node.and_then(|nid| {
+                            tessel_core::resolve_studio_child_group_for_node(scene, nid)
+                        })
+                    })
+                    .or_else(|| {
                         scene.selected_node.and_then(|nid| {
                             tessel_core::resolve_studio_child_group_for_node(scene, nid)
                         })
-                    });
-                if let Some(gp) = child_gp {
-                    cmds.push(Command::CreateInStudioChildGroup {
-                        child_group_path: gp,
-                        parent_node: None,
-                        command: Box::new(add_cmd),
-                    });
-                } else {
-                    cmds.push(add_cmd);
-                }
+                    })
+                    .ok_or_else(|| {
+                        AiError::Core(tessel_core::CoreError::StudioHierarchyViolation(
+                            "TesselStudio requires creating 3-point lights inside a registered Child Group ('group-scenes/<main>/<child>'); select a Child Group, pass node_id, or pass group_path via tessel_change".into(),
+                        ))
+                    })?;
+                cmds.push(Command::CreateInStudioChildGroup {
+                    child_group_path: child_gp,
+                    parent_node: None,
+                    command: Box::new(add_cmd),
+                });
             } else {
                 cmds.push(add_cmd);
             }

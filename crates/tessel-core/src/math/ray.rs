@@ -378,12 +378,13 @@ pub fn ray_aabb(ray: Ray3, aabb: &Aabb3, max_t: f32) -> Option<(f32, Vec3)> {
     if max_t.is_nan() || max_t <= RAY_EPSILON {
         return None;
     }
-    let mut tmin = 0.0_f32;
-    let mut tmax = max_t;
+    let mut tmin = f32::NEG_INFINITY;
+    let mut tmax = f32::INFINITY;
     let mut hit_axis = 0usize;
     let mut hit_sign = -1.0_f32;
     let mut exit_axis = 0usize;
     let mut exit_sign = 1.0_f32;
+    let mut any_slab = false;
 
     for axis in 0..3 {
         let d = ray.dir[axis];
@@ -393,6 +394,7 @@ pub fn ray_aabb(ray: Ray3, aabb: &Aabb3, max_t: f32) -> Option<(f32, Vec3)> {
             }
             continue;
         }
+        any_slab = true;
         let inv = 1.0 / d;
         let (t0, t1, enter_s, exit_s) = if inv >= 0.0 {
             (
@@ -423,14 +425,14 @@ pub fn ray_aabb(ray: Ray3, aabb: &Aabb3, max_t: f32) -> Option<(f32, Vec3)> {
             return None;
         }
     }
-    if tmax < 0.0 || tmin > max_t {
+    if !any_slab || tmax <= RAY_EPSILON || tmin > max_t {
         return None;
     }
     if tmin > RAY_EPSILON {
         let mut normal = Vec3::ZERO;
         normal[hit_axis] = hit_sign;
         Some((tmin, normal))
-    } else if tmax > RAY_EPSILON && tmax <= max_t {
+    } else if tmax <= max_t {
         let mut normal = Vec3::ZERO;
         normal[exit_axis] = -exit_sign;
         Some((tmax, normal))
@@ -512,7 +514,11 @@ pub fn ray_plane(
     }
 }
 
-/// 3D Ray-Capsule intersection (Inigo Quilez analytic formulation) returning `(t, normal)` (`§2.5`).
+/// 3D Ray-Capsule intersection returning nearest outer-surface `(t, normal)` (`§2.5`).
+///
+/// Partitions the capsule boundary cleanly into the open cylinder body and two outer endcap
+/// hemispheres so rays starting inside an endcap or cylinder never report phantom interior hits
+/// and always detect the true outer exit surface.
 pub fn ray_capsule(ray: Ray3, pa: Vec3, pb: Vec3, radius: f32, max_t: f32) -> Option<(f32, Vec3)> {
     if max_t.is_nan()
         || max_t <= RAY_EPSILON
@@ -528,6 +534,15 @@ pub fn ray_capsule(ray: Ray3, pa: Vec3, pb: Vec3, radius: f32, max_t: f32) -> Op
     if baba <= DET_EPSILON {
         return ray_sphere(ray, &BoundingSphere { center: pa, radius }, max_t);
     }
+
+    let mut best: Option<(f32, Vec3)> = None;
+    let mut consider = |t: f32, n: Vec3| {
+        if t.is_finite() && t > RAY_EPSILON && t <= max_t && best.is_none_or(|(bt, _)| t < bt) {
+            best = Some((t, n));
+        }
+    };
+
+    // 1. Open finite cylinder body (`0 < (p - pa) · ba < baba`), testing both entry and exit roots.
     let oa = ray.origin - pa;
     let bard = ba.dot(ray.dir);
     let baoa = ba.dot(oa);
@@ -540,36 +555,44 @@ pub fn ray_capsule(ray: Ray3, pa: Vec3, pb: Vec3, radius: f32, max_t: f32) -> Op
     let h = b * b - a * c;
 
     if h >= 0.0 && a.abs() > DET_EPSILON {
-        let t = (-b - h.sqrt()) / a;
-        let y = baoa + t * bard;
-        if y > 0.0 && y < baba {
+        let sqrt_h = h.sqrt();
+        for t in [(-b - sqrt_h) / a, (-b + sqrt_h) / a] {
             if t > RAY_EPSILON && t <= max_t {
-                let p = ray.point_at(t);
-                let proj = pa + ba * (y / baba);
-                return Some((t, (p - proj).normalize_or_zero()));
+                let y = baoa + t * bard;
+                if y > 0.0 && y < baba {
+                    let p = ray.point_at(t);
+                    let proj = pa + ba * (y / baba);
+                    consider(t, (p - proj).normalize_or_zero());
+                }
             }
-        } else {
-            let cap_center = if y <= 0.0 { pa } else { pb };
-            return ray_sphere(
-                ray,
-                &BoundingSphere {
-                    center: cap_center,
-                    radius,
-                },
-                max_t,
-            );
         }
     }
 
-    // Fallback check against both endcap spheres (handles parallel rays along axis).
-    let ha = ray_sphere(ray, &BoundingSphere { center: pa, radius }, max_t);
-    let hb = ray_sphere(ray, &BoundingSphere { center: pb, radius }, max_t);
-    match (ha, hb) {
-        (Some(a_hit), Some(b_hit)) => Some(if a_hit.0 <= b_hit.0 { a_hit } else { b_hit }),
-        (Some(a_hit), None) => Some(a_hit),
-        (None, Some(b_hit)) => Some(b_hit),
-        (None, None) => None,
-    }
+    // 2. Outer hemispheres at `pa` (`(p - pa) · ba <= 0`) and `pb` (`(p - pb) · ba >= 0`).
+    let cap_eps = 1e-5 * baba;
+    let mut test_cap = |center: Vec3, sign: f32| {
+        let oc = ray.origin - center;
+        let bs = oc.dot(ray.dir);
+        let cs = oc.length_squared() - radius * radius;
+        let disc = bs * bs - cs;
+        if disc < 0.0 {
+            return;
+        }
+        let sqrt_d = disc.sqrt();
+        for t in [-bs - sqrt_d, -bs + sqrt_d] {
+            if t > RAY_EPSILON && t <= max_t {
+                let p = ray.point_at(t);
+                let axial = (p - center).dot(ba) * sign;
+                if axial >= -cap_eps {
+                    consider(t, (p - center).normalize_or_zero());
+                }
+            }
+        }
+    };
+    test_cap(pa, -1.0);
+    test_cap(pb, 1.0);
+
+    best
 }
 
 /// 3D Voxel DDA (Amanatides & Woo) traversal (`§2.5`).
@@ -674,18 +697,18 @@ pub fn dda_3d_voxel_traverse(
     let mut last_normal = entry_normal;
     let mut t_curr = 0.0_f32;
     for _ in 0..max_steps.min(16_384) {
-        if let Some((bmin_c, bmax_c)) = bounds {
-            let outside_bounds = voxel.x < bmin_c[0]
+        let outside_bounds = bounds.is_some_and(|(bmin_c, bmax_c)| {
+            voxel.x < bmin_c[0]
                 || voxel.x > bmax_c[0]
                 || voxel.y < bmin_c[1]
                 || voxel.y > bmax_c[1]
                 || voxel.z < bmin_c[2]
-                || voxel.z > bmax_c[2];
-            if outside_bounds && t_curr > 0.0 {
-                break;
-            }
+                || voxel.z > bmax_c[2]
+        });
+        if outside_bounds && t_curr > 0.0 {
+            break;
         }
-        if is_solid(voxel.x, voxel.y, voxel.z) {
+        if !outside_bounds && is_solid(voxel.x, voxel.y, voxel.z) {
             let world_dist = (t_offset + t_curr) * voxel_size;
             return Some(VoxelDdaHit {
                 voxel: [voxel.x, voxel.y, voxel.z],
@@ -803,7 +826,7 @@ pub fn cast_ray_primitives_nearest(
     let mut best: Option<RayHit3> = None;
     for prim in primitives {
         if let Some(hit) = intersect_primitive(ray, prim, best_t) {
-            if hit.distance < best_t {
+            if best.is_none() || hit.distance < best_t {
                 best_t = hit.distance;
                 best = Some(hit);
             }

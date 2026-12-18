@@ -263,7 +263,10 @@ pub fn apply_tier_constraints(tools: &mut [Value], tier: GroupTypeFile) {
         let Some(name) = tool.get("name").and_then(Value::as_str).map(str::to_string) else {
             continue;
         };
-        if !matches!(name.as_str(), "mesh_create" | "mesh_edit" | "mesh_material") {
+        if !matches!(
+            name.as_str(),
+            "mesh_create" | "mesh_edit" | "mesh_material" | "voxel"
+        ) {
             continue;
         }
 
@@ -291,6 +294,13 @@ pub fn apply_tier_constraints(tools: &mut [Value], tier: GroupTypeFile) {
                     format!(
                         " [Active tier: {tier_label} | max_triangles_per_mesh: {max_tris} | crisp flat/faceted shading recommended]"
                     )
+                }
+            }
+            "voxel" => {
+                if allow_sdf {
+                    format!(" [Active tier: {tier_label} | max_triangles_per_mesh: {max_tris}]")
+                } else {
+                    format!(" [Active tier: {tier_label} | sdf_cutout: disabled]")
                 }
             }
             _ => continue,
@@ -367,6 +377,15 @@ pub fn apply_tier_constraints(tools: &mut [Value], tier: GroupTypeFile) {
                 if let Some(levels_prop) = props.get_mut("levels").and_then(Value::as_object_mut) {
                     levels_prop.insert("maximum".to_string(), json!(max_subdiv));
                 }
+            }
+        } else if name == "voxel" && !allow_sdf {
+            if let Some(action_enum) = props
+                .get_mut("action")
+                .and_then(Value::as_object_mut)
+                .and_then(|a| a.get_mut("enum"))
+                .and_then(Value::as_array_mut)
+            {
+                action_enum.retain(|v| v.as_str() != Some("sdf_cutout"));
             }
         }
     }
@@ -3932,9 +3951,18 @@ mod tests {
         .expect("apply foliage sway");
         assert_eq!(sway["ok"], json!(true));
 
+        let convex_block = execute_tool_call(
+            "mesh_create_primitive",
+            &json!({ "name": "FractureCube", "kind": "cube", "size": 1.0 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("create convex cube for voronoi");
+        let convex_id = convex_block["node_id"].as_u64().unwrap();
         let shatter = execute_tool_call(
             "mesh_fracture_voronoi",
-            &json!({ "node_id": box_id, "seed_count": 6, "impact_point": [0.1, 0.5, 0.1] }),
+            &json!({ "node_id": convex_id, "seed_count": 6, "impact_point": [0.1, 0.5, 0.1] }),
             &mut scene,
             &mut history,
             &export_dir,
@@ -4489,5 +4517,669 @@ mod tests {
         )
         .expect("delete_frame");
         assert_eq!(del_frame["frame_count"], json!(1));
+    }
+
+    #[test]
+    fn r0_m2_to_m6_grouped_vs_legacy_schema_parity_and_tier_filter() {
+        use std::collections::BTreeMap;
+        use tessel_core::GroupTypeFile;
+
+        use crate::translator::dispatch::{
+            grouped_key_for_legacy_param, resolve_grouped_tool_call, GROUPED_TOOL_DISPATCH,
+        };
+
+        const M2_M6_TOOLS: [&str; 22] = [
+            "mesh_create_surface_deform",
+            "mesh_sdf_cutout",
+            "mesh_engrave_knife_cut",
+            "mesh_create_surface_relief",
+            "mesh_create_blade",
+            "scene_causal_trace",
+            "scene_causal_impact",
+            "mesh_deform_nonlinear",
+            "mesh_solidify_shell",
+            "mesh_create_math_curve",
+            "mesh_analyze_curvature_uv",
+            "scene_apply_three_point_lighting",
+            "character_apply_anatomical_limits",
+            "character_evaluate_balance",
+            "character_generate_gait_clip",
+            "character_generate_action_clip",
+            "mesh_simulate_rope_whip",
+            "mesh_apply_foliage_sway",
+            "mesh_fracture_voronoi",
+            "mesh_create_blondel_stairs",
+            "scene_snap_modular_socket",
+            "scene_evaluate_environment_dynamics",
+        ];
+
+        let grouped_defs = tool_definitions();
+        let grouped_map: BTreeMap<&str, &serde_json::Value> = grouped_defs
+            .iter()
+            .filter_map(|t| t.get("name").and_then(|n| n.as_str()).map(|n| (n, t)))
+            .collect();
+
+        let legacy_defs = super::legacy_tool_definitions();
+        let legacy_map: BTreeMap<&str, &serde_json::Value> = legacy_defs
+            .iter()
+            .filter_map(|t| t.get("name").and_then(|n| n.as_str()).map(|n| (n, t)))
+            .collect();
+
+        // SP-01 & SP-02 regression guards: removed phantom / wrong-named keys.
+        let spatial_props = grouped_map["scene_spatial"]["inputSchema"]["properties"]
+            .as_object()
+            .expect("scene_spatial properties");
+        assert!(
+            !spatial_props.contains_key("socket_name"),
+            "phantom key 'socket_name' must not exist in scene_spatial"
+        );
+        let voxel_props = grouped_map["voxel"]["inputSchema"]["properties"]
+            .as_object()
+            .expect("voxel properties");
+        assert!(
+            !voxel_props.contains_key("kind"),
+            "wrong key 'kind' must not exist in voxel (use 'cutout_kind')"
+        );
+
+        // Full field-by-field parity across all 22 M2-M6 tools (SP-01..SP-04).
+        for legacy_name in M2_M6_TOOLS {
+            let entry = GROUPED_TOOL_DISPATCH
+                .iter()
+                .find(|e| e.legacy_name == legacy_name)
+                .unwrap_or_else(|| panic!("missing dispatch entry for {legacy_name}"));
+            let grouped_schema = grouped_map[entry.group];
+            let g_props = grouped_schema["inputSchema"]["properties"]
+                .as_object()
+                .expect("grouped properties");
+            let l_props = legacy_map[legacy_name]["inputSchema"]["properties"]
+                .as_object()
+                .expect("legacy properties");
+
+            for (l_key, l_spec) in l_props {
+                let g_key: &str = if l_key == "action" {
+                    entry.inner_action_key.unwrap_or("action")
+                } else {
+                    grouped_key_for_legacy_param(legacy_name, l_key).unwrap_or(l_key.as_str())
+                };
+
+                let g_spec = g_props.get(g_key).unwrap_or_else(|| {
+                    panic!(
+                        "grouped tool '{}' (action='{}', legacy='{}') is missing property '{}' (legacy '{}')",
+                        entry.group, entry.action, legacy_name, g_key, l_key
+                    )
+                });
+
+                if let (Some(lt), Some(gt)) = (l_spec.get("type"), g_spec.get("type")) {
+                    let type_ok = lt == gt
+                        || gt
+                            .as_array()
+                            .is_some_and(|arr| arr.iter().any(|item| item == lt));
+                    assert!(
+                        type_ok,
+                        "JSON type conflict on {}.{} ({}): legacy={lt}, grouped={gt}",
+                        entry.group, g_key, legacy_name
+                    );
+                }
+
+                if let (Some(l_enum), Some(g_enum)) = (
+                    l_spec.get("enum").and_then(|v| v.as_array()),
+                    g_spec.get("enum").and_then(|v| v.as_array()),
+                ) {
+                    for val in l_enum {
+                        assert!(
+                            g_enum.contains(val),
+                            "enum value {val} from {}.{} missing in {}.{}",
+                            legacy_name,
+                            l_key,
+                            entry.group,
+                            g_key
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify alias remaps in resolve_grouped_tool_call (SP-01, SP-03, SP-04).
+        let (lname, largs) = resolve_grouped_tool_call(
+            "voxel",
+            &json!({ "action": "sdf_cutout", "kind": "box", "rng_seed": 7 }),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(lname, "mesh_sdf_cutout");
+        assert_eq!(largs["cutout_kind"], json!("box"));
+        assert_eq!(largs["seed"], json!(7));
+
+        let (lname, largs) = resolve_grouped_tool_call(
+            "scene_spatial",
+            &json!({ "action": "causal_trace", "traversal_direction": "in", "max_hops": 2 }),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(lname, "scene_causal_trace");
+        assert_eq!(largs["direction"], json!("in"));
+
+        let (lname, largs) = resolve_grouped_tool_call(
+            "mesh_edit",
+            &json!({ "action": "engrave_knife_cut", "points_2d": [[-0.2, 0.0], [0.2, 0.0]], "transform_scale": [1.0, 2.0, 1.0] }),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(lname, "mesh_engrave_knife_cut");
+        assert_eq!(largs["scale"], json!([1.0, 2.0, 1.0]));
+
+        let (lname, largs) = resolve_grouped_tool_call(
+            "mesh_material",
+            &json!({ "action": "analyze_curvature_uv", "texture_size": 1024 }),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(lname, "mesh_analyze_curvature_uv");
+        assert_eq!(largs["texture_resolution"], json!(1024));
+
+        // Live grouped roundtrip using exact schema-conformant keys for previously un-callable tools.
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        let export_dir = std::env::temp_dir().join("tessel_r0_schema_parity_test");
+
+        let sdf = execute_tool_call(
+            "voxel",
+            &json!({
+                "action": "sdf_cutout",
+                "name": "GroupedSdfBox",
+                "cutout_kind": "box",
+                "host_half_extents": [1.0, 1.0, 1.0],
+                "cutout_center": [0.0, 0.0, 0.9],
+                "cutout_half_extents": [0.25, 0.25, 0.25],
+                "resolution": 8
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("grouped voxel(sdf_cutout) with cutout_kind");
+        assert_eq!(sdf["ok"], json!(true));
+        let sdf_id = sdf["node_id"].as_u64().unwrap();
+
+        let snapped = execute_tool_call(
+            "scene_spatial",
+            &json!({
+                "action": "snap_modular_socket",
+                "node_id": sdf_id,
+                "oppose_forward": true,
+                "source_socket": { "position": [0.0, 0.0, -1.0], "forward": [0.0, 0.0, -1.0], "up": [0.0, 1.0, 0.0] },
+                "target_socket": { "position": [2.0, 0.0, 0.0], "forward": [1.0, 0.0, 0.0], "up": [0.0, 1.0, 0.0] }
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("grouped scene_spatial(snap_modular_socket)");
+        assert_eq!(snapped["ok"], json!(true));
+
+        let traced = execute_tool_call(
+            "scene_spatial",
+            &json!({
+                "action": "causal_trace",
+                "node_id": sdf_id,
+                "traversal_direction": "out",
+                "max_hops": 2
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("grouped scene_spatial(causal_trace) with traversal_direction");
+        assert_eq!(traced["ok"], json!(true));
+
+        let curv = execute_tool_call(
+            "mesh_material",
+            &json!({
+                "action": "analyze_curvature_uv",
+                "node_id": sdf_id,
+                "texture_resolution": 256,
+                "include_samples": false
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("grouped mesh_material(analyze_curvature_uv)");
+        assert_eq!(curv["ok"], json!(true));
+        assert_eq!(curv["uv_texel_density"]["texture_resolution"], json!(256));
+
+        // SP-05: LowPoly tier filters `sdf_cutout` out of `voxel`, while LowMidPoly keeps it.
+        let lp_tools =
+            super::tool_definitions_for_modes_and_tier(&[], Some(GroupTypeFile::LowPoly));
+        let lp_voxel = lp_tools
+            .iter()
+            .find(|t| t["name"] == "voxel")
+            .expect("voxel tool in LowPoly");
+        let lp_voxel_actions: Vec<&str> = lp_voxel["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .expect("voxel action enum")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(
+            !lp_voxel_actions.contains(&"sdf_cutout"),
+            "LowPoly tier must filter sdf_cutout from voxel action enum"
+        );
+
+        let lmp_tools =
+            super::tool_definitions_for_modes_and_tier(&[], Some(GroupTypeFile::LowMidPoly));
+        let lmp_voxel = lmp_tools
+            .iter()
+            .find(|t| t["name"] == "voxel")
+            .expect("voxel tool in LowMidPoly");
+        let lmp_voxel_actions: Vec<&str> = lmp_voxel["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .expect("voxel action enum")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(
+            lmp_voxel_actions.contains(&"sdf_cutout"),
+            "LowMidPoly tier must retain sdf_cutout in voxel action enum"
+        );
+    }
+
+    #[test]
+    fn r2_im10_im11_im12_m2_m3_mcp_regressions() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        let export_dir = std::env::temp_dir().join("tessel_r2_mcp_regressions");
+
+        // IM-10a: Atomic 1-step Undo when creating M2 mesh with position/rotation_deg/scale.
+        let sphere = execute_tool_call(
+            "mesh_create_surface_deform",
+            &json!({
+                "name": "MovedSphere",
+                "kind": "quad_sphere",
+                "radius": 0.5,
+                "subdivisions": 3,
+                "position": [2.0, 1.0, -3.0],
+                "rotation_deg": [0.0, 45.0, 0.0],
+                "scale": [1.0, 1.5, 1.0]
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("create moved quad_sphere");
+        let sphere_id = tessel_core::NodeId(sphere["node_id"].as_u64().unwrap());
+        assert!((scene.nodes[&sphere_id].transform.translation.x - 2.0).abs() < 1e-4);
+        history
+            .undo(&mut scene)
+            .expect("single undo must remove node + transform");
+        assert!(
+            !scene.nodes.contains_key(&sphere_id),
+            "1x Undo must revert create + transform atomically"
+        );
+        history
+            .redo(&mut scene)
+            .expect("redo restores node + transform");
+        assert!((scene.nodes[&sphere_id].transform.translation.x - 2.0).abs() < 1e-4);
+
+        // IM-10b: Non-destructive host guard refuses overwriting non-box geometry (QuadSphere).
+        let err_sdf = execute_tool_call(
+            "mesh_sdf_cutout",
+            &json!({
+                "node_id": sphere_id.0,
+                "cutout_kind": "box",
+                "cutout_half_extents": [0.2, 0.2, 0.2],
+                "resolution": 8
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        );
+        assert!(
+            err_sdf.is_err(),
+            "mesh_sdf_cutout must refuse destructive overwrite of a QuadSphere"
+        );
+        let err_knife = execute_tool_call(
+            "mesh_engrave_knife_cut",
+            &json!({
+                "node_id": sphere_id.0,
+                "points_2d": [[-0.2, 0.0], [0.2, 0.0]]
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        );
+        assert!(
+            err_knife.is_err(),
+            "mesh_engrave_knife_cut must refuse destructive overwrite of a QuadSphere"
+        );
+
+        // Replacing an axis-aligned Cube host IS allowed and atomic on Undo.
+        let cube = execute_tool_call(
+            "mesh_create_primitive",
+            &json!({ "name": "HostCube", "kind": "cube", "size": 2.0 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("create host cube");
+        let cube_id = cube["node_id"].as_u64().unwrap();
+        let cut_ok = execute_tool_call(
+            "mesh_sdf_cutout",
+            &json!({
+                "node_id": cube_id,
+                "cutout_kind": "box",
+                "cutout_center": [0.0, 0.0, 0.9],
+                "cutout_half_extents": [0.25, 0.25, 0.25],
+                "resolution": 8,
+                "position": [5.0, 0.0, 0.0]
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("mesh_sdf_cutout on box host succeeds");
+        assert_eq!(cut_ok["ok"], json!(true));
+        history
+            .undo(&mut scene)
+            .expect("single undo restores box + position");
+        assert!(
+            scene.nodes[&tessel_core::NodeId(cube_id)]
+                .transform
+                .translation
+                .x
+                .abs()
+                < 1e-4
+        );
+
+        // IM-12: Surface relief veins + emboss max_triangles guard.
+        let veins = execute_tool_call(
+            "mesh_create_surface_relief",
+            &json!({
+                "name": "StoneVeins",
+                "kind": "veins",
+                "target_node_id": cube_id,
+                "start_point": [0.0, 0.0, 1.0],
+                "direction": [0.0, 1.0, 0.0],
+                "steps": 8,
+                "branch_depth": 1
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("surface veins");
+        assert_eq!(veins["ok"], json!(true));
+        let emboss_over = execute_tool_call(
+            "mesh_create_surface_relief",
+            &json!({
+                "kind": "emboss",
+                "target_node_id": sphere_id.0,
+                "height": 0.02,
+                "max_triangles": 10
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        );
+        assert!(
+            emboss_over.is_err(),
+            "emboss must enforce max_triangles guard"
+        );
+
+        // IM-11: Multi-source scene_causal_impact filters lineage strictly to requested sources.
+        let extra = execute_tool_call(
+            "mesh_create_primitive",
+            &json!({ "name": "UnrelatedCube", "kind": "cube", "size": 1.0 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("unrelated cube");
+        let extra_id = extra["node_id"].as_u64().unwrap();
+        execute_tool_call(
+            "scene_set_node_visibility",
+            &json!({ "node_id": extra_id, "visible": false }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("hide unrelated cube");
+
+        let impact = execute_tool_call(
+            "scene_causal_impact",
+            &json!({ "node_ids": [sphere_id.0, cube_id], "include_lineage": true }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("multi-source causal impact");
+        let unrelated_key = format!("node:{extra_id}");
+        for entry in impact["lineage"].as_array().expect("lineage array") {
+            let ents = entry["entities"].as_array().expect("entities");
+            assert!(
+                !ents.iter().any(|v| v.as_str() == Some(&unrelated_key)),
+                "multi-source lineage must not leak unrelated node {unrelated_key}: {entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn r3_im26_im30_m4_m5_mcp_regressions() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        let export_dir = std::env::temp_dir().join("tessel_r3_mcp_regressions");
+
+        // IM-30a: mesh_create_math_curve with position is atomic (1x Undo removes node + transform)
+        // and phyllotaxis petals carry valid UVs.
+        let phyllo = execute_tool_call(
+            "mesh_create_math_curve",
+            &json!({
+                "name": "Sunflower",
+                "kind": "phyllotaxis",
+                "count": 12,
+                "position": [3.0, 0.5, -1.0]
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("phyllotaxis curve");
+        let pid = tessel_core::NodeId(phyllo["node_id"].as_u64().unwrap());
+        assert!((scene.nodes[&pid].transform.translation.x - 3.0).abs() < 1e-4);
+        let mesh = &scene.lowpoly_meshes[&pid];
+        assert!(mesh.faces.iter().all(|f| f.uvs.len() == f.vertices.len()));
+        history
+            .undo(&mut scene)
+            .expect("single undo must remove phyllotaxis + transform");
+        assert!(!scene.nodes.contains_key(&pid));
+
+        // IM-30b: character_generate_gait_clip reports clamped duration_secs & case-insensitive side_hop.
+        execute_tool_call(
+            "character_apply_biped_rig",
+            &json!({ "preset": "humanoid" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("apply humanoid rig");
+
+        let gait = execute_tool_call(
+            "character_generate_gait_clip",
+            &json!({ "name": "ClampedWalk", "speed_mps": 1.4, "duration_secs": 0.01 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("clamped gait");
+        assert!((gait["duration_secs"].as_f64().unwrap() - 0.2).abs() < 1e-5);
+
+        let hop_left = execute_tool_call(
+            "character_generate_action_clip",
+            &json!({ "action": "side_hop", "direction": "Left" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("case-insensitive Left side_hop");
+        assert_eq!(hop_left["telemetry"]["direction_sign"], json!(-1.0));
+
+        // IM-25 & IM-26: evaluate_balance reports non-zero signed_margin_m and valid CoM/hull telemetry.
+        let bal = execute_tool_call(
+            "character_evaluate_balance",
+            &json!({ "species": "humanoid" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("evaluate balance");
+        assert!(bal["support_polygon_vertices"].as_u64().unwrap() >= 3);
+        assert!(bal["signed_margin_m"].as_f64().unwrap().abs() > 0.0);
+    }
+
+    #[test]
+    fn r4_im16_im22_m6_mcp_regressions() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        let export_dir = std::env::temp_dir().join("tessel_r4_m6_mcp_test");
+
+        // IM-16 + IM-22a: Fracture translated QuadSphere -> inherits transform, single atomic Undo.
+        let sph = execute_tool_call(
+            "mesh_create_surface_deform",
+            &json!({ "name": "FragSphere", "kind": "quad_sphere", "radius": 1.0, "subdivisions": 2, "position": [3.0, 1.0, -2.0] }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("create quad sphere");
+        let sph_id = tessel_core::NodeId(sph["node_id"].as_u64().unwrap());
+        let frac = execute_tool_call(
+            "mesh_fracture_voronoi",
+            &json!({ "node_id": sph_id.0, "seed_count": 6, "explode_offset": 0.0 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("fracture quad sphere");
+        let shard_ids: Vec<tessel_core::NodeId> = frac["shard_node_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| tessel_core::NodeId(v.as_u64().unwrap()))
+            .collect();
+        assert_eq!(shard_ids.len(), 6);
+        assert!(!scene.nodes[&sph_id].visible);
+        for &sid in &shard_ids {
+            let tr = scene.nodes[&sid].transform;
+            assert!((tr.translation - glam::Vec3::new(3.0, 1.0, -2.0)).length() < 1e-4);
+        }
+        // Single Undo must remove ALL shards AND restore source visibility!
+        history.undo(&mut scene).expect("single undo for fracture");
+        assert!(scene.nodes[&sph_id].visible);
+        for &sid in &shard_ids {
+            assert!(!scene.nodes.contains_key(&sid));
+        }
+
+        // IM-16 + IM-22d: Blondel stairs with position -> single atomic Undo, and non-convex stairs rejected by Voronoi.
+        let stairs = execute_tool_call(
+            "mesh_create_blondel_stairs",
+            &json!({ "name": "PosStairs", "total_rise_m": 2.0, "position": [1.5, 0.0, 2.5] }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("create positioned stairs");
+        let stairs_id = tessel_core::NodeId(stairs["node_id"].as_u64().unwrap());
+        assert!((scene.nodes[&stairs_id].transform.translation.x - 1.5).abs() < 1e-4);
+        assert!(execute_tool_call(
+            "mesh_fracture_voronoi",
+            &json!({ "node_id": stairs_id.0, "seed_count": 4 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .is_err());
+        history
+            .undo(&mut scene)
+            .expect("single undo removes stairs + position");
+        assert!(!scene.nodes.contains_key(&stairs_id));
+
+        // IM-22b: Modular socket snap preserves non-uniform scale AND lands flush (gap < 1e-4).
+        let module = execute_tool_call(
+            "mesh_create_primitive",
+            &json!({ "name": "ScaledModule", "kind": "cube", "size": 1.0 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("create module");
+        let mod_id = tessel_core::NodeId(module["node_id"].as_u64().unwrap());
+        execute_tool_call(
+            "scene_set_node_transform",
+            &json!({ "node_id": mod_id.0, "scale": [2.0, 1.5, 3.0] }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("scale module");
+        let snap = execute_tool_call(
+            "scene_snap_modular_socket",
+            &json!({
+                "node_id": mod_id.0,
+                "oppose_forward": true,
+                "source_socket": { "position": [0.5, 0.2, -0.5], "forward": [0.0, 0.0, -1.0], "up": [0.0, 1.0, 0.0] },
+                "target_socket": { "position": [4.0, 1.0, 2.0], "forward": [1.0, 0.0, 0.0], "up": [0.0, 1.0, 0.0] }
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("snap scaled module");
+        assert!(snap["gap_distance_m"].as_f64().unwrap() < 1e-4);
+        let tr = scene.nodes[&mod_id].transform;
+        assert!((tr.scale - glam::Vec3::new(2.0, 1.5, 3.0)).length() < 1e-4);
+        let world_mat =
+            glam::Mat4::from_scale_rotation_translation(tr.scale, tr.rotation, tr.translation);
+        let snapped_pt = world_mat.transform_point3(glam::Vec3::new(0.5, 0.2, -0.5));
+        assert!(snapped_pt.distance(glam::Vec3::new(4.0, 1.0, 2.0)) < 1e-4);
+
+        // IM-22c: simulate_rope_whip(bake_to_rig=true) merges into existing CharacterRig & reverts in 1 Undo.
+        execute_tool_call(
+            "character_apply_biped_rig",
+            &json!({ "preset": "humanoid" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("apply humanoid rig");
+        let orig_bone_count = scene.character_rig.as_ref().unwrap().bones.len();
+        let orig_anim_count = scene.character_rig.as_ref().unwrap().animations.len();
+        let rope = execute_tool_call(
+            "mesh_simulate_rope_whip",
+            &json!({
+                "name": "MergedWhip",
+                "particle_count": 8,
+                "steps": 6,
+                "bake_to_rig": true
+            }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("simulate rope with rig merge");
+        let rope_id = tessel_core::NodeId(rope["node_id"].as_u64().unwrap());
+        let rig = scene.character_rig.as_ref().unwrap();
+        assert_eq!(rig.bones.len(), orig_bone_count + 7);
+        assert!(rig.bones.iter().any(|b| b.name == "LeftCalf"));
+        assert!(rig.bones.iter().any(|b| b.name == "Rope_0"));
+        assert_eq!(rig.animations.len(), orig_anim_count + 1);
+        // Single Undo removes rope mesh AND restores pre-merge CharacterRig!
+        history
+            .undo(&mut scene)
+            .expect("single undo for rope + rig merge");
+        assert!(!scene.nodes.contains_key(&rope_id));
+        assert_eq!(
+            scene.character_rig.as_ref().unwrap().bones.len(),
+            orig_bone_count
+        );
     }
 }
