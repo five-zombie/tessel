@@ -1,12 +1,23 @@
 # crates/tessel-core/src/pixel/ops.rs
 
-- imports: 2 exact, 0 lazy (9 specifiers unresolved)
-- `expand_symmetry` (function, line 11) calls 3 linked, 6 skipped (local-receiver 6)
-- `line_points` (function, line 42) calls 1 linked, 4 skipped (local-receiver 4)
-- `rect_outline_points` (function, line 76) calls 4 linked, 9 skipped (local-receiver 9)
-- `flood_fill_edits` (function, line 101) calls 4 linked, 23 skipped (local-receiver 22, external-callee 1)
-- `flood_fill_layer_with_tile_diff` (function, line 169) calls 5 linked, 38 skipped (local-receiver 35, external-callee 3)
-- `symmetry_expands_four_quadrants` (function, line 266) calls 2 linked, 0 skipped
-- `flood_fill_stays_within_enclosed_region` (function, line 280) calls 9 linked, 5 skipped (local-receiver 3, external-callee 2)
-- `flood_fill_non_square_crosses_u64_word_boundaries` (function, line 292) calls 15 linked, 8 skipped (local-receiver 6, external-callee 2)
-- `flood_fill_empty_when_target_equals_replacement_or_start_oob` (function, line 329) calls 4 linked, 3 skipped (local-receiver 2, external-callee 1)
+- imports: 2 exact, 0 lazy (12 specifiers unresolved)
+- `expand_symmetry` (function, line 12) calls 3 linked, 6 skipped (local-receiver 6)
+- `line_points` (function, line 43) calls 1 linked, 4 skipped (local-receiver 4)
+- `rect_outline_points` (function, line 77) calls 4 linked, 9 skipped (local-receiver 9)
+- `rect_filled_points` (function, line 100) calls 1 linked, 12 skipped (local-receiver 12)
+- `ellipse_points` (function, line 121) calls 3 linked, 26 skipped (local-receiver 17, external-callee 9)
+- `brush_stamp_points` (function, line 216) calls 1 linked, 17 skipped (local-receiver 17)
+- `copy_pixel_rect` (function, line 251) calls 1 linked, 8 skipped (local-receiver 7, external-callee 1)
+- `clear_pixel_rect_edits` (function, line 268) calls 1 linked, 5 skipped (local-receiver 5)
+- `flip_pixel_rect_edits` (function, line 286) calls 2 linked, 8 skipped (local-receiver 8)
+- `move_pixel_rect_edits` (function, line 320) calls 3 linked, 7 skipped (local-receiver 7)
+- `paste_pixel_clipboard_edits` (function, line 341) calls 1 linked, 9 skipped (local-receiver 8, external-callee 1)
+- `flood_fill_edits` (function, line 384) calls 4 linked, 23 skipped (local-receiver 22, external-callee 1)
+- `flood_fill_layer_with_tile_diff` (function, line 452) calls 5 linked, 38 skipped (local-receiver 35, external-callee 3)
+- `global_color_replace_layer_with_tile_diff` (function, line 546) calls 1 linked, 26 skipped (local-receiver 24, external-callee 2)
+- `symmetry_expands_four_quadrants` (function, line 625) calls 2 linked, 0 skipped
+- `flood_fill_stays_within_enclosed_region` (function, line 639) calls 9 linked, 5 skipped (local-receiver 3, external-callee 2)
+- `flood_fill_non_square_crosses_u64_word_boundaries` (function, line 651) calls 15 linked, 8 skipped (local-receiver 6, external-callee 2)
+- `flood_fill_empty_when_target_equals_replacement_or_start_oob` (function, line 688) calls 4 linked, 3 skipped (local-receiver 2, external-callee 1)
+- `px3_ellipse_outline_and_filled_are_symmetric_and_consistent` (function, line 701) calls 21 linked, 0 skipped
+- `px3_brush_stamp_global_replace_and_selection_ops` (function, line 735) calls 11 linked, 9 skipped (local-receiver 5, external-callee 4)

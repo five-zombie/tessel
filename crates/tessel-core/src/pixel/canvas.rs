@@ -1083,6 +1083,7 @@ mod tests {
                     layer_id: lid,
                     start: PixelCoord::new(15, 15),
                     color: Some(fill),
+                    global: false,
                 },
             )
             .unwrap();

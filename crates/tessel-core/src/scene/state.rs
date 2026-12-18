@@ -10,7 +10,9 @@ use crate::mesh::{
     VertexId,
 };
 use crate::palette::{Palette, PaletteIndex};
-use crate::pixel::{PixelCanvas, PixelTool, Symmetry2D};
+use crate::pixel::{
+    PixelCanvas, PixelClipboard, PixelRect, PixelTool, Symmetry2D, MAX_PIXEL_BRUSH_SIZE,
+};
 use crate::voxel::{Symmetry3D, VoxelTool, VoxelVolume};
 
 use super::nano::{AppMode, NodeId, NodeKind, Transform};
@@ -1242,6 +1244,16 @@ pub struct SceneState {
     pub active_color: PaletteIndex,
     pub pixel_tool: PixelTool,
     pub pixel_symmetry: Symmetry2D,
+    #[serde(default = "default_pixel_brush_size")]
+    pub pixel_brush_size: u8,
+    #[serde(default)]
+    pub pixel_shape_filled: bool,
+    #[serde(default)]
+    pub pixel_fill_global: bool,
+    #[serde(skip)]
+    pub pixel_selection: Option<PixelRect>,
+    #[serde(skip)]
+    pub pixel_clipboard: Option<PixelClipboard>,
     pub voxel_tool: VoxelTool,
     pub voxel_symmetry: Symmetry3D,
     #[serde(default = "default_voxel_ellipsoid_radius")]
@@ -1457,6 +1469,10 @@ fn default_light_elevation() -> f32 {
     0.92
 }
 
+fn default_pixel_brush_size() -> u8 {
+    1
+}
+
 fn default_voxel_ellipsoid_radius() -> u8 {
     2
 }
@@ -1499,6 +1515,11 @@ impl SceneState {
             active_color,
             pixel_tool: PixelTool::Pencil,
             pixel_symmetry: Symmetry2D::default(),
+            pixel_brush_size: default_pixel_brush_size(),
+            pixel_shape_filled: false,
+            pixel_fill_global: false,
+            pixel_selection: None,
+            pixel_clipboard: None,
             voxel_tool: VoxelTool::Place,
             voxel_symmetry: Symmetry3D::default(),
             voxel_ellipsoid_radius: default_voxel_ellipsoid_radius(),
@@ -1973,6 +1994,22 @@ impl SceneState {
 
     pub fn toggle_pixel_symmetry_y(&mut self) {
         self.pixel_symmetry.y = !self.pixel_symmetry.y;
+    }
+
+    pub fn set_pixel_brush_size(&mut self, size: u8) {
+        self.pixel_brush_size = size.clamp(1, MAX_PIXEL_BRUSH_SIZE);
+    }
+
+    pub fn set_pixel_shape_filled(&mut self, filled: bool) {
+        self.pixel_shape_filled = filled;
+    }
+
+    pub fn set_pixel_fill_global(&mut self, global: bool) {
+        self.pixel_fill_global = global;
+    }
+
+    pub fn set_pixel_selection(&mut self, rect: Option<PixelRect>) {
+        self.pixel_selection = rect.filter(|r| !r.is_empty());
     }
 
     pub fn set_active_color(&mut self, color: PaletteIndex) {

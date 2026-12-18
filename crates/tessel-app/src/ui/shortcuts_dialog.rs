@@ -251,7 +251,23 @@ const SECTIONS: &[ShortcutSection] = &[
             },
             ShortcutEntry {
                 keys: "B / E / G / I",
-                action: "Pencil / Eraser / Bucket Fill / Eyedropper tool",
+                action: "Pencil / Eraser / Paint Bucket / Eyedropper tool",
+            },
+            ShortcutEntry {
+                keys: "L / R / O / M",
+                action: "Line / Rectangle / Circle-Ellipse / Selection Marquee tool",
+            },
+            ShortcutEntry {
+                keys: "[ / ]",
+                action: "Decrease / increase Pixel Brush Size (1..=16 px)",
+            },
+            ShortcutEntry {
+                keys: "Cmd/Ctrl + C / V",
+                action: "Copy / Paste active pixel marquee selection",
+            },
+            ShortcutEntry {
+                keys: "Delete / Esc (Selection)",
+                action: "Clear pixels inside selection / clear marquee selection",
             },
             ShortcutEntry {
                 keys: "Alt + Click",

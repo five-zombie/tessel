@@ -35,7 +35,7 @@ pub const GROUPED_TOOL_NAMES: [&str; 17] = [
     "character_anim",
 ];
 
-/// Complete 1:1 canonical dispatch table covering all 285 legacy tools across the 17 domain tools.
+/// Complete 1:1 canonical dispatch table covering all 294 legacy tools across the 17 domain tools.
 pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
     // -------------------------------------------------------------------------
     // 1. project (13) — ToolMode::Project
@@ -575,7 +575,7 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         inner_action_key: None,
     },
     // -------------------------------------------------------------------------
-    // 10. pixel (15) — ToolMode::Pixel
+    // 10. pixel (24) — ToolMode::Pixel
     // -------------------------------------------------------------------------
     GroupedActionEntry {
         group: "pixel",
@@ -609,6 +609,30 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
     },
     GroupedActionEntry {
         group: "pixel",
+        action: "delete_layer",
+        legacy_name: "pixel_delete_layer",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "pixel",
+        action: "rename_layer",
+        legacy_name: "pixel_rename_layer",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "pixel",
+        action: "reorder_layer",
+        legacy_name: "pixel_reorder_layer",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "pixel",
+        action: "merge_layer_down",
+        legacy_name: "pixel_merge_layer_down",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "pixel",
         action: "set_onion_skin",
         legacy_name: "pixel_set_onion_skin",
         inner_action_key: None,
@@ -633,6 +657,18 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
     },
     GroupedActionEntry {
         group: "pixel",
+        action: "draw_circle",
+        legacy_name: "pixel_draw_circle",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "pixel",
+        action: "draw_ellipse",
+        legacy_name: "pixel_draw_ellipse",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "pixel",
         action: "convert_to_voxel",
         legacy_name: "pixel_convert_to_voxel",
         inner_action_key: None,
@@ -647,6 +683,24 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         group: "pixel",
         action: "set_active_frame",
         legacy_name: "pixel_set_active_frame",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "pixel",
+        action: "delete_frame",
+        legacy_name: "pixel_delete_frame",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "pixel",
+        action: "duplicate_frame",
+        legacy_name: "pixel_duplicate_frame",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "pixel",
+        action: "reorder_frame",
+        legacy_name: "pixel_reorder_frame",
         inner_action_key: None,
     },
     GroupedActionEntry {

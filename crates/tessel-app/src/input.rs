@@ -136,6 +136,10 @@ pub fn handle_global_shortcuts(
         focus_cam,
         reset_cam,
         delete_selected,
+        backspace_pressed,
+        escape_pressed,
+        copy_cmd,
+        paste_cmd,
         mode_switch,
         play_toggle,
         step_prev,
@@ -145,8 +149,14 @@ pub fn handle_global_shortcuts(
         key_e,
         key_g,
         key_i,
+        key_l,
+        key_r,
+        key_o,
+        key_m,
         key_x,
         key_y,
+        key_brush_dec,
+        key_brush_inc,
     ) = ctx.input(|i| {
         let cmd = i.modifiers.command;
         let shift = i.modifiers.shift;
@@ -158,9 +168,13 @@ pub fn handle_global_shortcuts(
             && !alt
             && ((shift && i.key_pressed(egui::Key::Z)) || (!shift && i.key_pressed(egui::Key::Y)));
         let duplicate = cmd && !shift && !alt && i.key_pressed(egui::Key::D);
+        let copy_cmd = cmd && !shift && !alt && i.key_pressed(egui::Key::C);
+        let paste_cmd = cmd && !shift && !alt && i.key_pressed(egui::Key::V);
         let focus_cam = plain && i.key_pressed(egui::Key::F);
         let reset_cam = !cmd && !alt && !i.modifiers.ctrl && shift && i.key_pressed(egui::Key::F);
         let delete_selected = plain && i.key_pressed(egui::Key::Delete);
+        let backspace_pressed = plain && i.key_pressed(egui::Key::Backspace);
+        let escape_pressed = plain && i.key_pressed(egui::Key::Escape);
         let play_toggle = plain && i.key_pressed(egui::Key::Space);
         let step_prev = plain && i.key_pressed(egui::Key::ArrowLeft);
         let step_next = plain && i.key_pressed(egui::Key::ArrowRight);
@@ -189,6 +203,10 @@ pub fn handle_global_shortcuts(
             focus_cam,
             reset_cam,
             delete_selected,
+            backspace_pressed,
+            escape_pressed,
+            copy_cmd,
+            paste_cmd,
             mode,
             play_toggle,
             step_prev,
@@ -198,8 +216,14 @@ pub fn handle_global_shortcuts(
             plain && i.key_pressed(egui::Key::E),
             plain && i.key_pressed(egui::Key::G),
             plain && i.key_pressed(egui::Key::I),
+            plain && i.key_pressed(egui::Key::L),
+            plain && i.key_pressed(egui::Key::R),
+            plain && i.key_pressed(egui::Key::O),
+            plain && i.key_pressed(egui::Key::M),
             plain && i.key_pressed(egui::Key::X),
             plain && i.key_pressed(egui::Key::Y),
+            plain && i.key_pressed(egui::Key::OpenBracket),
+            plain && i.key_pressed(egui::Key::CloseBracket),
         )
     });
 
@@ -242,7 +266,8 @@ pub fn handle_global_shortcuts(
         }
     }
 
-    if delete_selected && !scene.is_mesh_edit_active() {
+    let pixel_sel_active = scene.active_mode == AppMode::Pixel && scene.pixel_selection.is_some();
+    if delete_selected && !scene.is_mesh_edit_active() && !pixel_sel_active {
         if let Some(id) = scene.selected_node {
             if let Err(err) = history.execute(scene, Command::DeleteNode(id)) {
                 last_err = Some(format!("Delete failed: {err}"));
@@ -316,6 +341,14 @@ pub fn handle_global_shortcuts(
                 scene.set_pixel_tool(PixelTool::Eraser);
             } else if key_g {
                 scene.set_pixel_tool(PixelTool::Fill);
+            } else if key_l {
+                scene.set_pixel_tool(PixelTool::Line);
+            } else if key_r {
+                scene.set_pixel_tool(PixelTool::Rect);
+            } else if key_o {
+                scene.set_pixel_tool(PixelTool::Circle);
+            } else if key_m {
+                scene.set_pixel_tool(PixelTool::Select);
             } else if key_i {
                 scene.set_pixel_tool(PixelTool::Eyedropper);
             }
@@ -324,6 +357,98 @@ pub fn handle_global_shortcuts(
             }
             if key_y {
                 scene.toggle_pixel_symmetry_y();
+            }
+            if key_brush_dec {
+                scene.set_pixel_brush_size(scene.pixel_brush_size.saturating_sub(1));
+            }
+            if key_brush_inc {
+                scene.set_pixel_brush_size(scene.pixel_brush_size.saturating_add(1));
+            }
+            if escape_pressed && scene.pixel_selection.is_some() {
+                scene.set_pixel_selection(None);
+            }
+            if (delete_selected || backspace_pressed) && scene.pixel_selection.is_some() {
+                if let Some((node_id, frame, layer_id, sel)) =
+                    scene.pixel_selection.and_then(|sel| {
+                        scene.active_pixel_node().and_then(|nid| {
+                            scene.pixel_canvases.get(&nid).and_then(|c| {
+                                c.current_frame().and_then(|f| {
+                                    f.active_layer_id()
+                                        .map(|lid| (nid, FrameIndex(c.active_frame), lid, sel))
+                                })
+                            })
+                        })
+                    })
+                {
+                    if let Err(err) = history.execute(
+                        scene,
+                        Command::ClearPixelRect {
+                            node_id,
+                            frame,
+                            layer_id,
+                            rect: sel,
+                        },
+                    ) {
+                        last_err = Some(format!("Clear selection failed: {err}"));
+                    }
+                }
+            }
+            if copy_cmd {
+                if let Some(sel) = scene.pixel_selection {
+                    if let Some(clip) = scene.active_pixel_node().and_then(|nid| {
+                        scene.pixel_canvases.get(&nid).and_then(|c| {
+                            c.current_frame()
+                                .and_then(|f| f.layers.get(f.active_layer))
+                                .and_then(|l| tessel_core::pixel::ops::copy_pixel_rect(l, sel))
+                        })
+                    }) {
+                        scene.pixel_clipboard = Some(clip);
+                    }
+                }
+            }
+            if paste_cmd {
+                if let Some(clip) = scene.pixel_clipboard.clone() {
+                    if let Some((node_id, frame, layer_id, cw, ch)) =
+                        scene.active_pixel_node().and_then(|nid| {
+                            scene.pixel_canvases.get(&nid).and_then(|c| {
+                                c.current_frame().and_then(|f| {
+                                    f.active_layer_id().map(|lid| {
+                                        (nid, FrameIndex(c.active_frame), lid, c.width, c.height)
+                                    })
+                                })
+                            })
+                        })
+                    {
+                        let dest = scene
+                            .pixel_selection
+                            .map(|r| tessel_core::PixelCoord::new(r.x, r.y))
+                            .unwrap_or(tessel_core::PixelCoord::new(0, 0));
+                        if let Err(err) = history.execute(
+                            scene,
+                            Command::PastePixelClipboard {
+                                node_id,
+                                frame,
+                                layer_id,
+                                dest,
+                                width: clip.width,
+                                height: clip.height,
+                                pixels: clip.pixels,
+                            },
+                        ) {
+                            last_err = Some(format!("Paste selection failed: {err}"));
+                        } else {
+                            scene.set_pixel_selection(
+                                tessel_core::PixelRect::new(
+                                    dest.x,
+                                    dest.y,
+                                    clip.width,
+                                    clip.height,
+                                )
+                                .clamp_to(cw, ch),
+                            );
+                        }
+                    }
+                }
             }
         }
         AppMode::Voxel | AppMode::LowPoly => {}
@@ -853,5 +978,120 @@ mod tests {
             !scene.character_rig.as_ref().is_some_and(|r| r.playing),
             "Space in AppMode::Voxel must not toggle character rig playback"
         );
+    }
+
+    #[test]
+    fn px3_pixel_tool_and_selection_shortcuts_work_and_guard_node_delete() {
+        let ctx = egui::Context::default();
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        history
+            .execute(&mut scene, Command::SetMode(AppMode::Pixel))
+            .unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::CreatePixelCanvas {
+                    name: "PX3".into(),
+                    width: 8,
+                    height: 8,
+                },
+            )
+            .unwrap();
+        let nid = scene.active_pixel_node().unwrap();
+        let lid = scene.pixel_canvases[&nid].frames[0].layers[0].id;
+        let c1 = tessel_core::PaletteIndex::new(1).unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::DrawPixels {
+                    node_id: nid,
+                    frame: FrameIndex(0),
+                    layer_id: lid,
+                    edits: vec![tessel_core::PixelEdit {
+                        coord: tessel_core::PixelCoord::new(1, 1),
+                        color: Some(c1),
+                    }],
+                },
+            )
+            .unwrap();
+
+        let mut cam3d = OrbitCamera::new();
+        let mut cam_target = None;
+        let mut cam2d = PixelCamera2D::default();
+        let mut req_mode = None;
+
+        let mut fire =
+            |key: egui::Key, cmd: bool, scene: &mut SceneState, history: &mut HistoryStack| {
+                let mods = egui::Modifiers {
+                    command: cmd,
+                    ctrl: cmd,
+                    ..Default::default()
+                };
+                let raw = egui::RawInput {
+                    modifiers: mods,
+                    events: vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: mods,
+                    }],
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |c| {
+                    handle_global_shortcuts(
+                        c,
+                        GlobalShortcutContext {
+                            scene,
+                            history,
+                            camera_3d: &mut cam3d,
+                            camera_3d_target: &mut cam_target,
+                            camera_2d: &mut cam2d,
+                            viewport_logical_size: [800.0, 600.0],
+                            requested_mode: &mut req_mode,
+                        },
+                    );
+                });
+            };
+
+        for (key, expected) in [
+            (egui::Key::L, PixelTool::Line),
+            (egui::Key::R, PixelTool::Rect),
+            (egui::Key::O, PixelTool::Circle),
+            (egui::Key::M, PixelTool::Select),
+        ] {
+            fire(key, false, &mut scene, &mut history);
+            assert_eq!(scene.pixel_tool, expected);
+        }
+
+        // Brush size [ / ]
+        fire(egui::Key::CloseBracket, false, &mut scene, &mut history);
+        assert_eq!(scene.pixel_brush_size, 2);
+        fire(egui::Key::OpenBracket, false, &mut scene, &mut history);
+        assert_eq!(scene.pixel_brush_size, 1);
+
+        // Selection Copy -> Clear (Delete must NOT delete canvas node!) -> Paste -> Esc
+        scene.set_pixel_selection(Some(tessel_core::PixelRect::new(1, 1, 1, 1)));
+        fire(egui::Key::C, true, &mut scene, &mut history);
+        assert!(scene.pixel_clipboard.is_some());
+
+        let nodes_before = scene.nodes.len();
+        fire(egui::Key::Delete, false, &mut scene, &mut history);
+        assert_eq!(scene.nodes.len(), nodes_before);
+        assert_eq!(
+            scene.pixel_canvases[&nid].frames[0].layers[0].get(tessel_core::PixelCoord::new(1, 1)),
+            None
+        );
+
+        scene.set_pixel_selection(Some(tessel_core::PixelRect::new(4, 4, 1, 1)));
+        fire(egui::Key::V, true, &mut scene, &mut history);
+        assert_eq!(
+            scene.pixel_canvases[&nid].frames[0].layers[0].get(tessel_core::PixelCoord::new(4, 4)),
+            Some(c1)
+        );
+
+        fire(egui::Key::Escape, false, &mut scene, &mut history);
+        assert!(scene.pixel_selection.is_none());
     }
 }

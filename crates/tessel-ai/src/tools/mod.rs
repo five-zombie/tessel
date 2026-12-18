@@ -200,10 +200,10 @@ fn enrich_workspace_id_schemas(tools: &mut [Value]) {
     }
 }
 
-/// Returns all 285 flat legacy tool schemas (retained internally for backward-compatibility
+/// Returns all 294 flat legacy tool schemas (retained internally for backward-compatibility
 /// validation and parity testing).
 pub fn legacy_tool_definitions() -> Vec<Value> {
-    let mut tools = Vec::with_capacity(285);
+    let mut tools = Vec::with_capacity(294);
     tools.extend(scene::scene_tools());
     tools.extend(voxel::voxel_tools());
     tools.extend(pixel::pixel_tools());
@@ -216,7 +216,7 @@ pub fn legacy_tool_definitions() -> Vec<Value> {
 }
 
 /// Single source of truth for public tool schemas shared by both Direct AI and MCP `tools/list`.
-/// Exposes the 17 action-dispatched domain tools while all 285 legacy tool names remain
+/// Exposes the 17 action-dispatched domain tools while all 294 legacy tool names remain
 /// transparently callable via `tools/call`, `tessel_change`, and `scene_batch`.
 pub fn tool_definitions() -> Vec<Value> {
     let mut tools = grouped::grouped_tool_definitions();
@@ -398,7 +398,7 @@ mod tests {
     use crate::translator::execute_tool_call;
 
     #[test]
-    fn tool_definitions_has_17_grouped_and_285_legacy_unique_tools() {
+    fn tool_definitions_has_17_grouped_and_294_legacy_unique_tools() {
         let defs = tool_definitions();
         assert_eq!(defs.len(), 17);
         let names: HashSet<&str> = defs
@@ -410,7 +410,7 @@ mod tests {
         assert!(!names.contains("workspace_list"));
 
         let legacy_defs = super::legacy_tool_definitions();
-        assert_eq!(legacy_defs.len(), 285);
+        assert_eq!(legacy_defs.len(), 294);
         let legacy_names: HashSet<&str> = legacy_defs
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
@@ -4043,7 +4043,7 @@ mod tests {
         let legacy = super::legacy_tool_definitions();
 
         assert_eq!(grouped.len(), 17);
-        assert_eq!(legacy.len(), 285);
+        assert_eq!(legacy.len(), 294);
 
         let grouped_bytes = serde_json::to_vec(&grouped)
             .expect("serialize grouped tools")
@@ -4080,8 +4080,8 @@ mod tests {
             .iter()
             .filter_map(|d| d.get("name").and_then(|v| v.as_str()))
             .collect();
-        assert_eq!(legacy_names.len(), 285);
-        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 285);
+        assert_eq!(legacy_names.len(), 294);
+        assert_eq!(GROUPED_TOOL_DISPATCH.len(), 294);
 
         let mut seen_group_actions = HashSet::new();
         let mut seen_legacy = HashSet::new();
@@ -4333,5 +4333,161 @@ mod tests {
             mhp_edit["inputSchema"]["properties"]["levels"]["maximum"],
             json!(2)
         );
+    }
+
+    #[test]
+    fn px3_pixel_layer_frame_circle_ellipse_and_global_fill_mcp_parity() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        let export_dir = std::env::temp_dir().join("tessel_px3_mcp_parity_test");
+
+        let created = execute_tool_call(
+            "pixel",
+            &json!({ "action": "create_canvas", "name": "PX3Sprite", "width": 16, "height": 16 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("create_canvas");
+        let node_id = created["node_id"].as_u64().expect("node_id");
+        let l1 = created["layers"][0]["id"].as_u64().expect("l1");
+
+        // Add second layer, rename, reorder, draw circle & ellipse, merge down, delete
+        let added = execute_tool_call(
+            "pixel",
+            &json!({ "action": "add_layer", "node_id": node_id, "name": "Temp" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("add_layer");
+        let l2 = added["layer_id"].as_u64().expect("l2");
+
+        let renamed = execute_tool_call(
+            "pixel",
+            &json!({ "action": "rename_layer", "node_id": node_id, "layer_id": l2, "name": "FX" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("rename_layer");
+        assert_eq!(renamed["name"], json!("FX"));
+
+        execute_tool_call(
+            "pixel",
+            &json!({ "action": "reorder_layer", "node_id": node_id, "from_index": 1, "to_index": 0 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("reorder_layer");
+        execute_tool_call(
+            "pixel",
+            &json!({ "action": "reorder_layer", "node_id": node_id, "from_index": 0, "to_index": 1 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("reorder_layer back");
+
+        let circ = execute_tool_call(
+            "pixel",
+            &json!({ "action": "draw_circle", "node_id": node_id, "layer_id": l2, "center": [8, 8], "radius": 3, "palette_index": 2, "filled": false }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("draw_circle");
+        assert!(circ["pixels_painted"].as_u64().unwrap_or(0) >= 12);
+
+        let ell = execute_tool_call(
+            "pixel",
+            &json!({ "action": "draw_ellipse", "node_id": node_id, "layer_id": l1, "min": [0, 0], "max": [4, 2], "palette_index": 1, "filled": true }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("draw_ellipse");
+        assert!(ell["pixels_painted"].as_u64().unwrap_or(0) >= 9);
+
+        // Global flood fill replaces all disconnected slot-1 pixels on l1
+        execute_tool_call(
+            "pixel",
+            &json!({ "action": "draw", "node_id": node_id, "layer_id": l1, "pixels": [{ "x": 15, "y": 15, "palette_index": 1 }] }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("draw disconnected pixel");
+        let gfill = execute_tool_call(
+            "pixel",
+            &json!({ "action": "flood_fill", "node_id": node_id, "layer_id": l1, "x": 15, "y": 15, "palette_index": 4, "global": true }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("global flood_fill");
+        assert_eq!(gfill["global"], json!(true));
+        assert!(gfill["pixels_filled"].as_u64().unwrap_or(0) >= 10);
+
+        // Merge l2 down into l1
+        let merged = execute_tool_call(
+            "pixel",
+            &json!({ "action": "merge_layer_down", "node_id": node_id, "layer_id": l2 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("merge_layer_down");
+        assert_eq!(merged["layers"].as_array().map(Vec::len), Some(1));
+
+        // Add another layer and delete it
+        let added3 = execute_tool_call(
+            "pixel",
+            &json!({ "action": "add_layer", "node_id": node_id, "name": "Scratch" }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("add_layer 3");
+        let l3 = added3["layer_id"].as_u64().expect("l3");
+        let deleted = execute_tool_call(
+            "pixel",
+            &json!({ "action": "delete_layer", "node_id": node_id, "layer_id": l3 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("delete_layer");
+        assert_eq!(deleted["layers"].as_array().map(Vec::len), Some(1));
+
+        // Frame ops: duplicate, reorder, delete
+        let dup = execute_tool_call(
+            "pixel",
+            &json!({ "action": "duplicate_frame", "node_id": node_id, "frame": 0 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("duplicate_frame");
+        assert_eq!(dup["frame_count"], json!(2));
+        let reordered = execute_tool_call(
+            "pixel",
+            &json!({ "action": "reorder_frame", "node_id": node_id, "from_index": 1, "to_index": 0 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("reorder_frame");
+        assert_eq!(reordered["active_frame"], json!(0));
+        let del_frame = execute_tool_call(
+            "pixel",
+            &json!({ "action": "delete_frame", "node_id": node_id, "frame": 1 }),
+            &mut scene,
+            &mut history,
+            &export_dir,
+        )
+        .expect("delete_frame");
+        assert_eq!(del_frame["frame_count"], json!(1));
     }
 }

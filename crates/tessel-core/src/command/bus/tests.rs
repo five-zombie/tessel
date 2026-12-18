@@ -1244,6 +1244,7 @@ fn flood_fill_pixels_uses_compact_rle_undo_and_roundtrips_undo_redo() {
         layer_id,
         start: PixelCoord::new(0, 0),
         color: Some(fill_color),
+        global: false,
     })
     .apply(&mut scene)
     .unwrap();
@@ -1274,6 +1275,7 @@ fn flood_fill_pixels_uses_compact_rle_undo_and_roundtrips_undo_redo() {
                 layer_id,
                 start: PixelCoord::new(10, 10),
                 color: Some(fill_color),
+                global: false,
             },
         )
         .unwrap();
@@ -1300,6 +1302,7 @@ fn flood_fill_pixels_uses_compact_rle_undo_and_roundtrips_undo_redo() {
                 layer_id,
                 start: PixelCoord::new(64, 0),
                 color: Some(fill_color),
+                global: false,
             },
         ),
         Err(CoreError::OutOfBounds)

@@ -98,9 +98,10 @@ pub use mesh::{
 };
 pub use palette::{Palette, PaletteEntry, PaletteIndex, Rgba8};
 pub use pixel::{
-    FrameIndex, LayerId, OnionSkinSettings, PixelCanvas, PixelCoord, PixelDirtyQuery, PixelEdit,
-    PixelFrame, PixelLayer, PixelRect, PixelTileSnapshot, PixelTool, Symmetry2D,
-    MAX_PIXEL_CANVAS_DIM, PIXEL_TILE_SIZE,
+    FrameIndex, LayerId, OnionSkinSettings, PixelCanvas, PixelClipboard, PixelCoord,
+    PixelDirtyQuery, PixelEdit, PixelFlipAxis, PixelFrame, PixelLayer, PixelRect,
+    PixelTileSnapshot, PixelTool, Symmetry2D, MAX_PIXEL_BRUSH_SIZE, MAX_PIXEL_CANVAS_DIM,
+    PIXEL_TILE_SIZE,
 };
 pub use scene::{
     apply_virtual_studio_stage, check_scene_overlaps, collect_node_subtree_ids,

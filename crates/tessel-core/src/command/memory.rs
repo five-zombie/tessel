@@ -398,6 +398,7 @@ pub fn estimate_command_bytes(cmd: &Command) -> usize {
         }
         Command::SetVoxels { edits, .. } => edits.len().saturating_mul(16),
         Command::DrawPixels { edits, .. } => edits.len().saturating_mul(16),
+        Command::PastePixelClipboard { pixels, .. } => pixels.len().saturating_mul(2),
         Command::SetMeshTexture { texture, .. }
         | Command::SetMeshNormalMap {
             normal_map: texture,

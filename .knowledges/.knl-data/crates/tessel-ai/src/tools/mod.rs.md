@@ -14,7 +14,7 @@
 - `tool_definitions_for_modes` (function, line 229) calls 2 linked, 11 skipped (local-receiver 11)
 - `apply_tier_constraints` (function, line 251) calls 0 linked, 47 skipped (local-receiver 44, external-callee 3)
 - `tool_definitions_for_modes_and_tier` (function, line 377) calls 2 linked, 0 skipped
-- `tool_definitions_has_17_grouped_and_285_legacy_unique_tools` (function, line 401) calls 1 linked, 13 skipped (local-receiver 13)
+- `tool_definitions_has_17_grouped_and_294_legacy_unique_tools` (function, line 401) calls 1 linked, 13 skipped (local-receiver 13)
 - `mcp_schema_to_handler_parity_for_all_tools` (function, line 423) calls 7 linked, 16 skipped (local-receiver 16)
 - `phase_l_and_m_mcp_tools_roundtrip_and_undo` (function, line 492) calls 8 linked, 14 skipped (local-receiver 14)
 - `g1_character_set_node_skinned_roundtrip_and_inspect_weights` (function, line 592) calls 7 linked, 12 skipped (local-receiver 12)
@@ -37,3 +37,4 @@
 - `mg5_all_267_legacy_tools_have_unique_1_to_1_grouped_mapping` (function, line 4072) calls 4 linked, 15 skipped (local-receiver 13, external-callee 2)
 - `dp6_pl04_grouped_mesh_create_and_mesh_edit_schemas_include_specific_params` (function, line 4149) calls 1 linked, 10 skipped (local-receiver 10)
 - `dp6_pl08_tier_aware_tool_filtering_and_annotations` (function, line 4221) calls 8 linked, 49 skipped (local-receiver 47, external-callee 2)
+- `px3_pixel_layer_frame_circle_ellipse_and_global_fill_mcp_parity` (function, line 4339) calls 17 linked, 25 skipped (local-receiver 25)

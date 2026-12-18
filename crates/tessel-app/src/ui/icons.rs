@@ -13,6 +13,8 @@ pub enum ToolIcon {
     Fill,
     Line,
     Rect,
+    Circle,
+    Marquee,
     Eyedropper,
     Place,
     Brush,
@@ -97,6 +99,8 @@ impl ToolIcon {
             Self::Fill => r::PAINT_BUCKET,
             Self::Line => r::LINE_SEGMENT,
             Self::Rect => r::RECTANGLE,
+            Self::Circle => r::CIRCLE,
+            Self::Marquee => r::SELECTION,
             Self::Eyedropper => r::EYEDROPPER,
             Self::Place => r::CUBE,
             Self::Brush => r::PAINT_BRUSH,
@@ -174,12 +178,14 @@ impl ToolIcon {
 
 /// Every icon, for the headless paint smoke test below.
 #[cfg(test)]
-pub const ALL: [ToolIcon; 76] = [
+pub const ALL: [ToolIcon; 78] = [
     ToolIcon::Pencil,
     ToolIcon::Eraser,
     ToolIcon::Fill,
     ToolIcon::Line,
     ToolIcon::Rect,
+    ToolIcon::Circle,
+    ToolIcon::Marquee,
     ToolIcon::Eyedropper,
     ToolIcon::Place,
     ToolIcon::Brush,
@@ -442,12 +448,14 @@ pub fn icon_group(ui: &mut Ui, id: &str, title: &str, items: &[IconItem]) -> Opt
 /// a `PixelTool` variant without an icon fails the build.
 pub fn pixel_tool_icon(tool: tessel_core::PixelTool) -> (ToolIcon, &'static str) {
     match tool {
-        tessel_core::PixelTool::Pencil => (ToolIcon::Pencil, tool.label()),
-        tessel_core::PixelTool::Eraser => (ToolIcon::Eraser, tool.label()),
-        tessel_core::PixelTool::Fill => (ToolIcon::Fill, tool.label()),
-        tessel_core::PixelTool::Line => (ToolIcon::Line, tool.label()),
-        tessel_core::PixelTool::Rect => (ToolIcon::Rect, tool.label()),
-        tessel_core::PixelTool::Eyedropper => (ToolIcon::Eyedropper, tool.label()),
+        tessel_core::PixelTool::Pencil => (ToolIcon::Pencil, "Pencil (B)"),
+        tessel_core::PixelTool::Eraser => (ToolIcon::Eraser, "Eraser (E)"),
+        tessel_core::PixelTool::Fill => (ToolIcon::Fill, "Paint Bucket / Fill (G)"),
+        tessel_core::PixelTool::Line => (ToolIcon::Line, "Line (L)"),
+        tessel_core::PixelTool::Rect => (ToolIcon::Rect, "Rectangle (R)"),
+        tessel_core::PixelTool::Circle => (ToolIcon::Circle, "Circle / Ellipse (O)"),
+        tessel_core::PixelTool::Select => (ToolIcon::Marquee, "Selection Marquee (M)"),
+        tessel_core::PixelTool::Eyedropper => (ToolIcon::Eyedropper, "Eyedropper (I / Alt+Click)"),
     }
 }
 

@@ -112,6 +112,8 @@ pub enum Command {
         layer_id: LayerId,
         start: PixelCoord,
         color: Option<PaletteIndex>,
+        #[serde(default)]
+        global: bool,
     },
     AddPixelLayer {
         node_id: NodeId,
@@ -580,6 +582,35 @@ pub enum Command {
         node_id: NodeId,
         from_index: usize,
         to_index: usize,
+    },
+    ClearPixelRect {
+        node_id: NodeId,
+        frame: FrameIndex,
+        layer_id: LayerId,
+        rect: crate::pixel::PixelRect,
+    },
+    MovePixelRect {
+        node_id: NodeId,
+        frame: FrameIndex,
+        layer_id: LayerId,
+        src: crate::pixel::PixelRect,
+        dest: PixelCoord,
+    },
+    FlipPixelRect {
+        node_id: NodeId,
+        frame: FrameIndex,
+        layer_id: LayerId,
+        rect: crate::pixel::PixelRect,
+        axis: crate::pixel::PixelFlipAxis,
+    },
+    PastePixelClipboard {
+        node_id: NodeId,
+        frame: FrameIndex,
+        layer_id: LayerId,
+        dest: PixelCoord,
+        width: u32,
+        height: u32,
+        pixels: Vec<Option<PaletteIndex>>,
     },
     UpdateAnimationClipMeta {
         clip_index: usize,
@@ -1752,7 +1783,11 @@ impl Command {
             | Self::MergePixelLayerDown { .. }
             | Self::DeletePixelFrame { .. }
             | Self::DuplicatePixelFrame { .. }
-            | Self::ReorderPixelFrame { .. } => pixel_cmd::apply(self, scene),
+            | Self::ReorderPixelFrame { .. }
+            | Self::ClearPixelRect { .. }
+            | Self::MovePixelRect { .. }
+            | Self::FlipPixelRect { .. }
+            | Self::PastePixelClipboard { .. } => pixel_cmd::apply(self, scene),
             Self::CreatePrimitiveMesh { .. }
             | Self::CreateTerrainMesh { .. }
             | Self::CreateCurveTubeMesh { .. }
