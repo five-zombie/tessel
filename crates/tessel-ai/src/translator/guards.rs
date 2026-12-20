@@ -497,6 +497,29 @@ fn validate_poly_tier_tool_limits(
                 return Err(tier_err());
             }
         }
+        "mesh_morph_delta"
+        | "mesh_morph_clear"
+        | "mesh_morph_set_deltas"
+        | "mesh_morph_set_weight" => {
+            if !entry.type_file.allows_morph_targets() {
+                return Err(tier_err());
+            }
+        }
+        "mesh_set_vertex_weights" => {
+            if !entry.type_file.allows_advanced_weight_paint() {
+                let active_count = args
+                    .get("weights")
+                    .and_then(Value::as_array)
+                    .map_or(0, |arr| {
+                        arr.iter()
+                            .filter(|v| v.as_f64().is_some_and(|w| w.is_finite() && w > 0.0))
+                            .count()
+                    });
+                if active_count > entry.type_file.max_skin_influences() {
+                    return Err(tier_err());
+                }
+            }
+        }
         "mesh_array_linear" | "mesh_array_radial" => {
             if let Some((_, mesh)) = resolve_mesh(target_node) {
                 let count = args.get("count").and_then(Value::as_u64).unwrap_or(1) as usize;
@@ -582,6 +605,26 @@ pub(super) fn enforce_type_file_guard(
 
     match req {
         ToolTypeRequirement::None => {
+            if name == "character_create_bone_grid" {
+                let bind_node = args.get("bind_node").and_then(Value::as_u64).map(NodeId);
+                let target_entry = explicit_group_path
+                    .and_then(|gp| scene.render_refs.get(gp))
+                    .or_else(|| {
+                        bind_node
+                            .and_then(|nid| scene.group_path_for_node(nid))
+                            .and_then(|gp| scene.render_refs.get(gp))
+                    })
+                    .or_else(|| scene.render_refs.get(&GroupPath::single_asset_root()));
+                if let Some(entry) = target_entry {
+                    if !entry.type_file.allows_cloth_bone_grid() {
+                        return Err(AiError::Core(CoreError::GroupTypeMismatch {
+                            group_path: entry.group_path.to_string(),
+                            expected: entry.type_file.to_string(),
+                            kind: NodeKind::LowPolyMesh,
+                        }));
+                    }
+                }
+            }
             let inferred = explicit_group_path.cloned().or_else(|| {
                 target_node
                     .and_then(|nid| scene.group_path_for_node(nid))

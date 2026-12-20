@@ -1225,6 +1225,23 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             delta
         }
         Command::CreateBoneGrid { spec, bind_node } => {
+            let target_entry = bind_node
+                .and_then(|nid| scene.group_path_for_node(nid))
+                .and_then(|gp| scene.render_refs.get(gp))
+                .or_else(|| {
+                    scene
+                        .render_refs
+                        .get(&crate::scene::GroupPath::single_asset_root())
+                });
+            if let Some(entry) = target_entry {
+                if !entry.type_file.allows_cloth_bone_grid() {
+                    return Err(CoreError::GroupTypeMismatch {
+                        group_path: entry.group_path.to_string(),
+                        expected: entry.type_file.to_string(),
+                        kind: NodeKind::LowPolyMesh,
+                    });
+                }
+            }
             let previous = scene.character_rig.clone();
             let rig = scene
                 .character_rig

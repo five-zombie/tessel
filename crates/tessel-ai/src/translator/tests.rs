@@ -10787,3 +10787,82 @@ fn guards_sweep_profile_caps_smooth_and_vat_dry_run_stem_sandbox() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn d20_guards_enforce_morph_cloth_bone_grid_and_weight_paint_tiers() {
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let dir = std::env::temp_dir().join("tessel_d20_tier_guards_test");
+    let _ = std::fs::create_dir_all(&dir);
+
+    history
+        .execute(
+            &mut scene,
+            tessel_core::build_standalone_project_init_command(
+                tessel_core::AppMode::LowPoly,
+                Some(tessel_core::GroupTypeFile::LowPoly),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "LpActor", "primitive": "cube", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let node_id = scene.selected_node.unwrap().0;
+    execute_tool_call(
+        "character_apply_biped_rig",
+        &json!({}),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    for (tool, args) in [
+        (
+            "mesh_morph_delta",
+            json!({ "node_id": node_id, "name": "Smile", "vertex_ids": [0], "delta": [0.0, 0.1, 0.0] }),
+        ),
+        ("mesh_morph_clear", json!({ "node_id": node_id })),
+        (
+            "mesh_morph_set_deltas",
+            json!({ "node_id": node_id, "name": "Smile", "position_deltas": [[0, [0.0, 0.1, 0.0]]] }),
+        ),
+        (
+            "mesh_morph_set_weight",
+            json!({ "node_id": node_id, "name": "Smile", "weight": 0.5 }),
+        ),
+        (
+            "character_create_bone_grid",
+            json!({ "prefix": "Cape", "cols": 2, "rows": 2, "bind_node": node_id }),
+        ),
+        (
+            "mesh_set_vertex_weights",
+            json!({ "node_id": node_id, "vertex_ids": [0], "joints": [0, 1, 2, 0], "weights": [0.5, 0.3, 0.2, 0.0] }),
+        ),
+    ] {
+        let err = execute_tool_call(tool, &args, &mut scene, &mut history, &dir).unwrap_err();
+        assert_eq!(
+            err.structured_code(),
+            "GROUP_TYPE_MISMATCH",
+            "LowPoly must reject {tool}"
+        );
+    }
+
+    // 2-bone hard skinning stays allowed on LowPoly.
+    assert!(execute_tool_call(
+        "mesh_set_vertex_weights",
+        &json!({ "node_id": node_id, "vertex_ids": [0], "joints": [0, 1, 0, 0], "weights": [0.6, 0.4, 0.0, 0.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_ok());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

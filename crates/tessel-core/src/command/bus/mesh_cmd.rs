@@ -19,6 +19,38 @@ use crate::voxel::{ops as voxel_ops, VoxelCoord, VoxelEdit, VoxelVolume};
 
 use super::{insert_validated_scene_node, Command, UndoDelta};
 
+fn owning_poly_tier(
+    scene: &SceneState,
+    node_id: NodeId,
+) -> Option<(String, crate::scene::GroupTypeFile)> {
+    let entry = scene
+        .group_path_for_node(node_id)
+        .and_then(|gp| scene.render_refs.get(gp))
+        .or_else(|| {
+            scene
+                .render_refs
+                .get(&crate::scene::GroupPath::single_asset_root())
+        })?;
+    if entry.type_file.is_poly() {
+        Some((entry.group_path.to_string(), entry.type_file))
+    } else {
+        None
+    }
+}
+
+fn ensure_node_allows_morph_targets(scene: &SceneState, node_id: NodeId) -> Result<(), CoreError> {
+    if let Some((group_path, tier)) = owning_poly_tier(scene, node_id) {
+        if !tier.allows_morph_targets() {
+            return Err(CoreError::GroupTypeMismatch {
+                group_path,
+                expected: tier.to_string(),
+                kind: NodeKind::LowPolyMesh,
+            });
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, CoreError> {
     let delta = match cmd {
         Command::CreatePrimitiveMesh {
@@ -518,6 +550,21 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             joints,
             weights,
         } => {
+            if let Some((group_path, tier)) = owning_poly_tier(scene, *node_id) {
+                if !tier.allows_advanced_weight_paint() {
+                    let active_count = weights
+                        .iter()
+                        .filter(|&&w| w.is_finite() && w > 0.0)
+                        .count();
+                    if active_count > tier.max_skin_influences() {
+                        return Err(CoreError::GroupTypeMismatch {
+                            group_path,
+                            expected: tier.to_string(),
+                            kind: NodeKind::LowPolyMesh,
+                        });
+                    }
+                }
+            }
             let current = scene
                 .lowpoly_meshes
                 .get(node_id)
@@ -599,6 +646,24 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             }
         }
         Command::ProcessMeshSkinWeights { node_id, op } => {
+            if let Some((group_path, tier)) = owning_poly_tier(scene, *node_id) {
+                if !tier.allows_advanced_weight_paint() {
+                    let disallowed = match *op {
+                        crate::mesh::MeshWeightOp::Smooth { .. }
+                        | crate::mesh::MeshWeightOp::MirrorX { .. } => true,
+                        crate::mesh::MeshWeightOp::Normalize { max_influences } => {
+                            max_influences > tier.max_skin_influences().max(1)
+                        }
+                    };
+                    if disallowed {
+                        return Err(CoreError::GroupTypeMismatch {
+                            group_path,
+                            expected: tier.to_string(),
+                            kind: NodeKind::LowPolyMesh,
+                        });
+                    }
+                }
+            }
             let current = scene
                 .lowpoly_meshes
                 .get(node_id)
@@ -639,6 +704,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             vertex_ids,
             delta,
         } => {
+            ensure_node_allows_morph_targets(scene, *node_id)?;
             let current = scene
                 .lowpoly_meshes
                 .get(node_id)
@@ -652,6 +718,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             }
         }
         Command::ClearMorphs { node_id, name } => {
+            ensure_node_allows_morph_targets(scene, *node_id)?;
             let current = scene
                 .lowpoly_meshes
                 .get(node_id)
@@ -1755,6 +1822,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             normal_deltas,
             replace,
         } => {
+            ensure_node_allows_morph_targets(scene, *node_id)?;
             let trimmed = name.trim();
             if trimmed.is_empty() {
                 return Err(CoreError::OutOfBounds);
@@ -1822,6 +1890,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             name,
             weight,
         } => {
+            ensure_node_allows_morph_targets(scene, *node_id)?;
             if !weight.is_finite() {
                 return Err(CoreError::OutOfBounds);
             }

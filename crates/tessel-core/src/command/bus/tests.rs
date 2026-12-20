@@ -3522,3 +3522,195 @@ fn dp4_rv04_poly_tier_capabilities_and_mesh_weight_utilities() {
         .unwrap();
     history.undo(&mut scene).unwrap();
 }
+
+#[test]
+fn d04_grouptype_runtime_enforcement_morph_cloth_and_weights() {
+    use crate::GroupTypeFile;
+
+    let mut scene = SceneState::new();
+    let mut history = crate::HistoryStack::default();
+    history
+        .execute(
+            &mut scene,
+            crate::build_standalone_project_init_command(
+                crate::scene::AppMode::LowPoly,
+                Some(GroupTypeFile::LowPoly),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::CreatePrimitiveMesh {
+                name: "LpCube".into(),
+                kind: PrimitiveKind::Cube,
+                size: 1.0,
+                material: PaletteIndex::new(1).unwrap(),
+            },
+        )
+        .unwrap();
+    let node_id = scene.selected_node.unwrap();
+    history.execute(&mut scene, Command::ApplyBipedRig).unwrap();
+
+    // LowPoly rejects morph target commands at the command bus boundary.
+    assert!(matches!(
+        history.execute(
+            &mut scene,
+            Command::AddMorphDelta {
+                node_id,
+                name: "Smile".into(),
+                vertex_ids: vec![0],
+                delta: glam::Vec3::Y * 0.1,
+            }
+        ),
+        Err(CoreError::GroupTypeMismatch { .. })
+    ));
+    assert!(matches!(
+        history.execute(
+            &mut scene,
+            Command::ClearMorphs {
+                node_id,
+                name: None,
+            }
+        ),
+        Err(CoreError::GroupTypeMismatch { .. })
+    ));
+    assert!(matches!(
+        history.execute(
+            &mut scene,
+            Command::SetMorphTargetDeltas {
+                node_id,
+                name: "Smile".into(),
+                position_deltas: vec![(0, glam::Vec3::Y * 0.1)],
+                normal_deltas: Vec::new(),
+                replace: true,
+            }
+        ),
+        Err(CoreError::GroupTypeMismatch { .. })
+    ));
+    assert!(matches!(
+        history.execute(
+            &mut scene,
+            Command::SetMorphDefaultWeight {
+                node_id,
+                name: "Smile".into(),
+                weight: 0.5,
+            }
+        ),
+        Err(CoreError::GroupTypeMismatch { .. })
+    ));
+
+    // LowPoly rejects dense Cloth Bone Grid.
+    assert!(matches!(
+        history.execute(
+            &mut scene,
+            Command::CreateBoneGrid {
+                spec: crate::character::BoneGridSpec::default(),
+                bind_node: Some(node_id),
+            }
+        ),
+        Err(CoreError::GroupTypeMismatch { .. })
+    ));
+
+    // LowPoly rejects >2 active bone weights, Smooth, MirrorX, and Normalize(>2),
+    // while still permitting 2-bone hard skinning & Normalize(2).
+    assert!(matches!(
+        history.execute(
+            &mut scene,
+            Command::SetMeshVertexWeights {
+                node_id,
+                vertex_ids: vec![0],
+                joints: [0, 1, 2, 0],
+                weights: [0.5, 0.3, 0.2, 0.0],
+            }
+        ),
+        Err(CoreError::GroupTypeMismatch { .. })
+    ));
+    history
+        .execute(
+            &mut scene,
+            Command::SetMeshVertexWeights {
+                node_id,
+                vertex_ids: vec![0],
+                joints: [0, 1, 0, 0],
+                weights: [0.6, 0.4, 0.0, 0.0],
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::ProcessMeshSkinWeights {
+                node_id,
+                op: crate::mesh::MeshWeightOp::Normalize { max_influences: 2 },
+            },
+        )
+        .unwrap();
+    for bad_op in [
+        crate::mesh::MeshWeightOp::Normalize { max_influences: 4 },
+        crate::mesh::MeshWeightOp::Smooth {
+            iterations: 1,
+            factor: 0.5,
+            max_influences: 2,
+        },
+        crate::mesh::MeshWeightOp::MirrorX {
+            left_to_right: true,
+        },
+    ] {
+        assert!(matches!(
+            history.execute(
+                &mut scene,
+                Command::ProcessMeshSkinWeights {
+                    node_id,
+                    op: bad_op,
+                }
+            ),
+            Err(CoreError::GroupTypeMismatch { .. })
+        ));
+    }
+
+    // Upgrading standalone tier to LowMidPoly unlocks all three capabilities.
+    history
+        .execute(
+            &mut scene,
+            Command::SetGroupTypeFile {
+                group_path: crate::scene::GroupPath::single_asset_root(),
+                type_file: GroupTypeFile::LowMidPoly,
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::AddMorphDelta {
+                node_id,
+                name: "Smile".into(),
+                vertex_ids: vec![0],
+                delta: glam::Vec3::Y * 0.1,
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::CreateBoneGrid {
+                spec: crate::character::BoneGridSpec::default(),
+                bind_node: Some(node_id),
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::ProcessMeshSkinWeights {
+                node_id,
+                op: crate::mesh::MeshWeightOp::Smooth {
+                    iterations: 1,
+                    factor: 0.5,
+                    max_influences: 4,
+                },
+            },
+        )
+        .unwrap();
+}
