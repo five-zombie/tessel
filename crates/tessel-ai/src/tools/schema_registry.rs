@@ -737,10 +737,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gs2_schema_registry_covers_all_294_dispatch_entries_and_tier_filtering() {
+    fn gs2_schema_registry_covers_all_299_dispatch_entries_and_tier_filtering() {
         let reg = registry();
         assert_eq!(reg.records.len(), GROUPED_TOOL_DISPATCH.len());
-        assert_eq!(reg.records.len(), 294);
+        assert_eq!(reg.records.len(), 299);
         assert_eq!(reg.by_group.len(), 17);
 
         for entry in GROUPED_TOOL_DISPATCH {
@@ -811,7 +811,7 @@ mod tests {
         };
 
         // D19-01: auto_merged_group_schema must never tighten any numeric/array/string bound
-        // relative to any constituent action across all 17 groups and 294 legacy tools.
+        // relative to any constituent action across all 17 groups and 299 legacy tools.
         let legacy_defs = legacy_tool_definitions();
         let mut legacy_by_name = BTreeMap::new();
         for def in legacy_defs {

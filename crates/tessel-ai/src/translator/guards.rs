@@ -61,6 +61,7 @@ pub(super) fn is_allowed_in_view_renderer(name: &str, args: &Value) -> bool {
         | "camera_pan"
         | "camera_reset"
         | "camera_preset"
+        | "camera_snap"
         | "viewport_set_preview"
         | "viewport_screenshot"
         | "viewport_screenshot_grid"

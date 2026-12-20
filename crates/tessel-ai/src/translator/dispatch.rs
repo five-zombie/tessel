@@ -91,7 +91,7 @@ pub const GROUPED_TOOL_NAMES: [&str; 17] = [
     "character_anim",
 ];
 
-/// Complete 1:1 canonical dispatch table covering all 294 legacy tools across the 17 domain tools.
+/// Complete 1:1 canonical dispatch table covering all 299 legacy tools across the 17 domain tools.
 pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
     // -------------------------------------------------------------------------
     // 1. project (13) — ToolMode::Project
@@ -208,7 +208,7 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         inner_action_key: None,
     },
     // -------------------------------------------------------------------------
-    // 3. camera (11) — ToolMode::Camera
+    // 3. camera (12) — ToolMode::Camera
     // -------------------------------------------------------------------------
     GroupedActionEntry {
         group: "camera",
@@ -274,6 +274,12 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         group: "camera",
         action: "preset",
         legacy_name: "camera_preset",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "camera",
+        action: "snap",
+        legacy_name: "camera_snap",
         inner_action_key: None,
     },
     // -------------------------------------------------------------------------
@@ -373,7 +379,7 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         inner_action_key: None,
     },
     // -------------------------------------------------------------------------
-    // 6. scene_node (18) — ToolMode::Scene
+    // 6. scene_node (19) — ToolMode::Scene
     // -------------------------------------------------------------------------
     GroupedActionEntry {
         group: "scene_node",
@@ -481,6 +487,12 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         group: "scene_node",
         action: "set_group_type_file",
         legacy_name: "scene_set_group_type_file",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "scene_node",
+        action: "add_reference_plane",
+        legacy_name: "scene_add_reference_plane",
         inner_action_key: None,
     },
     // -------------------------------------------------------------------------
@@ -778,7 +790,7 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         inner_action_key: None,
     },
     // -------------------------------------------------------------------------
-    // 11. voxel (22) — ToolMode::Voxel
+    // 11. voxel (25) — ToolMode::Voxel
     // -------------------------------------------------------------------------
     GroupedActionEntry {
         group: "voxel",
@@ -838,6 +850,24 @@ pub const GROUPED_TOOL_DISPATCH: &[GroupedActionEntry] = &[
         group: "voxel",
         action: "fill_cylinder",
         legacy_name: "voxel_fill_cylinder",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "voxel",
+        action: "fill_cone",
+        legacy_name: "voxel_fill_cone",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "voxel",
+        action: "crop",
+        legacy_name: "voxel_crop",
+        inner_action_key: None,
+    },
+    GroupedActionEntry {
+        group: "voxel",
+        action: "boolean",
+        legacy_name: "voxel_boolean",
         inner_action_key: None,
     },
     GroupedActionEntry {

@@ -169,6 +169,54 @@ pub(super) fn voxel_tools() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "voxel_fill_cone",
+            "description": "Fill or carve a 3D voxel cone or frustum (solid or hollow) along X, Y (default), or Z axis. Pass color: null to erase/carve. Supports mirror_x/y/z.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer" },
+                    "base_center": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 3 },
+                    "axis": { "type": "string", "enum": ["x", "y", "z"] },
+                    "base_radius": { "type": "number", "minimum": 0.0, "maximum": 128.0 },
+                    "top_radius": { "type": "number", "minimum": 0.0, "maximum": 128.0 },
+                    "height": { "type": "integer", "minimum": 1, "maximum": 256 },
+                    "color": { "type": ["integer", "null"], "minimum": 1, "maximum": 255 },
+                    "hollow": { "type": "boolean" },
+                    "mirror_x": { "type": "boolean" },
+                    "mirror_y": { "type": "boolean" },
+                    "mirror_z": { "type": "boolean" }
+                },
+                "required": ["base_center", "base_radius", "top_radius", "height"]
+            }
+        }),
+        json!({
+            "name": "voxel_crop",
+            "description": "Crop a voxel volume to an inclusive 3D bounding box [min, max], erasing all occupied voxels strictly outside the box (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer" },
+                    "min": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 3 },
+                    "max": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 3 }
+                },
+                "required": ["min", "max"]
+            }
+        }),
+        json!({
+            "name": "voxel_boolean",
+            "description": "Apply a 3D boolean operation ('union', 'subtract', or 'intersect') to a target voxel volume using an operand voxel volume shifted by an optional integer offset [dx, dy, dz] (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "description": "Target VoxelVolume node ID (defaults to active voxel volume)" },
+                    "operand_node_id": { "type": "integer", "minimum": 1, "description": "Operand VoxelVolume node ID" },
+                    "op": { "type": "string", "enum": ["union", "subtract", "intersect"] },
+                    "offset": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 3, "description": "Integer [dx, dy, dz] offset applied to operand voxels (default [0, 0, 0])" }
+                },
+                "required": ["operand_node_id", "op"]
+            }
+        }),
+        json!({
             "name": "voxel_draw_line",
             "description": "Draw or carve a 3D Bresenham voxel line between start and end (inclusive) with optional brush radius (0..=8) and mirror_x/y/z.",
             "inputSchema": {

@@ -106,6 +106,7 @@ pub fn is_destructive_or_file_write_tool(name: &str) -> bool {
         name,
         "scene_clear"
             | "scene_delete_node"
+            | "scene_add_reference_plane"
             | "project_new"
             | "project_save"
             | "project_open"
@@ -300,7 +301,7 @@ fn openai_tools_payload(scene: &SceneState) -> Vec<Value> {
 /// - Strips `additionalProperties` (unsupported by Gemini Schema).
 /// - Normalizes JSON Schema union `["T", "null"]` into OpenAPI 3.0 `"type": "T", "nullable": true`.
 /// - Replaces free-form empty-object `args` with strictly typed `args_json` (parsed & flattened by
-///   `dispatch::flatten_grouped_args`) so every parameter of all 294 actions remains callable.
+///   `dispatch::flatten_grouped_args`) so every parameter of all 299 actions remains callable.
 fn sanitize_schema_for_gemini(schema: &Value) -> Value {
     match schema {
         Value::Object(map) => {
