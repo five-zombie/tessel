@@ -4,7 +4,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use egui::RichText;
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 use tessel_core::mesh::ops as mesh_ops;
 use tessel_core::{
     bake_mesh_maps, generate_pattern_texture, generate_smart_material_texture,
@@ -550,6 +550,36 @@ struct DeformerUiState {
     solidify_thickness: f32,
     solidify_offset: f32,
     solidify_rim_bridge: bool,
+    // PL-07 parity fields (Knife Cut, SDF Cutout, Fracture Voronoi, Proxy Cage, FFD Lattice)
+    knife_face: tessel_core::math::CutoutFaceAxis,
+    knife_profile: tessel_core::math::GrooveProfileKind,
+    knife_path_preset: u8,
+    knife_depth: f32,
+    knife_angle_deg: f32,
+    knife_taper: f32,
+    knife_replace: bool,
+    sdf_cut_kind: u8,
+    sdf_face: tessel_core::math::CutoutFaceAxis,
+    sdf_radius: f32,
+    sdf_fraction: f32,
+    sdf_smooth_k: f32,
+    sdf_resolution: usize,
+    sdf_replace: bool,
+    fracture_shards: usize,
+    fracture_explode: f32,
+    fracture_seed: u64,
+    fracture_hide_source: bool,
+    cage_div: usize,
+    cage_region: u8,
+    cage_delta: [f32; 3],
+    cage_use_floor: bool,
+    cage_floor_y: f32,
+    cage_bake_morph: bool,
+    cage_morph_name: String,
+    ffd_dims: usize,
+    ffd_preset: u8,
+    ffd_axis: u8,
+    ffd_amount: f32,
     join_source: Option<NodeId>,
     custom_origin: [f32; 3],
     cleanup_weld_eps: f32,
@@ -596,6 +626,35 @@ impl Default for DeformerUiState {
             solidify_thickness: 0.08,
             solidify_offset: -1.0,
             solidify_rim_bridge: true,
+            knife_face: tessel_core::math::CutoutFaceAxis::PosZ,
+            knife_profile: tessel_core::math::GrooveProfileKind::VGroove,
+            knife_path_preset: 0,
+            knife_depth: 0.06,
+            knife_angle_deg: 60.0,
+            knife_taper: 0.15,
+            knife_replace: false,
+            sdf_cut_kind: 0,
+            sdf_face: tessel_core::math::CutoutFaceAxis::PosZ,
+            sdf_radius: 0.25,
+            sdf_fraction: 0.5,
+            sdf_smooth_k: 0.02,
+            sdf_resolution: 18,
+            sdf_replace: false,
+            fracture_shards: 8,
+            fracture_explode: 0.04,
+            fracture_seed: 1337,
+            fracture_hide_source: true,
+            cage_div: 2,
+            cage_region: 0,
+            cage_delta: [0.0, 0.25, 0.0],
+            cage_use_floor: false,
+            cage_floor_y: 0.0,
+            cage_bake_morph: false,
+            cage_morph_name: "CageDeform".to_string(),
+            ffd_dims: 3,
+            ffd_preset: 0,
+            ffd_axis: 1,
+            ffd_amount: 0.25,
             join_source: None,
             custom_origin: [0.0, 0.0, 0.0],
             cleanup_weld_eps: 0.001,
@@ -1209,6 +1268,144 @@ fn axis_label(axis: u8) -> &'static str {
         1 => "Y",
         _ => "Z",
     }
+}
+
+const ALL_CUTOUT_FACES: [tessel_core::math::CutoutFaceAxis; 6] = [
+    tessel_core::math::CutoutFaceAxis::PosX,
+    tessel_core::math::CutoutFaceAxis::NegX,
+    tessel_core::math::CutoutFaceAxis::PosY,
+    tessel_core::math::CutoutFaceAxis::NegY,
+    tessel_core::math::CutoutFaceAxis::PosZ,
+    tessel_core::math::CutoutFaceAxis::NegZ,
+];
+
+fn commit_generated_mesh_for_node(
+    ctx: &egui::Context,
+    history: &mut HistoryStack,
+    scene: &mut SceneState,
+    node_id: NodeId,
+    name: String,
+    mesh: tessel_core::LowPolyMesh,
+    replace_existing: bool,
+) {
+    if replace_existing {
+        super::exec_history(
+            ctx,
+            history,
+            scene,
+            Command::ReplaceLowPolyMesh {
+                node_id,
+                mesh: Box::new(mesh),
+            },
+        );
+        return;
+    }
+    let source_transform = scene
+        .nodes
+        .get(&node_id)
+        .map(|n| n.transform)
+        .unwrap_or_default();
+    let resolved_child = if scene.is_studio_workspace() {
+        tessel_core::resolve_studio_child_group_for_node(scene, node_id)
+    } else {
+        None
+    };
+    let predicted_id = NodeId(scene.next_node_id());
+    let base_cmd = Command::ImportLowPolyMesh {
+        name,
+        mesh: Box::new(mesh),
+    };
+    let create_cmd = if let Some(gp) = resolved_child {
+        Command::CreateInStudioChildGroup {
+            child_group_path: gp,
+            parent_node: None,
+            command: Box::new(base_cmd),
+        }
+    } else {
+        base_cmd
+    };
+    if source_transform != tessel_core::Transform::default() {
+        super::exec_history(
+            ctx,
+            history,
+            scene,
+            Command::Transaction(vec![
+                create_cmd,
+                Command::SetNodeTransform {
+                    node_id: predicted_id,
+                    transform: source_transform,
+                },
+            ]),
+        );
+    } else {
+        super::exec_history(ctx, history, scene, create_cmd);
+    }
+}
+
+fn build_ffd_preset_lattice(
+    bmin: Vec3,
+    bmax: Vec3,
+    dims: usize,
+    preset: u8,
+    axis: u8,
+    amount: f32,
+) -> Result<tessel_core::math::FfdLattice3D, tessel_core::CoreError> {
+    let d = dims.clamp(
+        tessel_core::math::MIN_FFD_AXIS_POINTS,
+        tessel_core::math::MAX_FFD_AXIS_POINTS,
+    );
+    let mut lattice = tessel_core::math::FfdLattice3D::from_bounds_identity(bmin, bmax, [d, d, d])?;
+    let ext = (bmax - bmin).max(Vec3::splat(0.1));
+    let denom = (d - 1) as f32;
+    let prim_axis = match axis {
+        0 => tessel_core::math::DeformAxis::X,
+        1 => tessel_core::math::DeformAxis::Y,
+        _ => tessel_core::math::DeformAxis::Z,
+    };
+    let prim_v = prim_axis.unit_vec();
+    let (u_v, v_v) = prim_axis.perp_axes();
+    let prim_span = prim_axis.component(ext);
+    let u_span = ext.dot(u_v.abs());
+    let v_span = ext.dot(v_v.abs());
+
+    for ix in 0..d {
+        let fx = ix as f32 / denom;
+        for iy in 0..d {
+            let fy = iy as f32 / denom;
+            for iz in 0..d {
+                let fz = iz as f32 / denom;
+                let (fp, fu, fv) = match axis {
+                    0 => (fx, fy, fz),
+                    1 => (fy, fz, fx),
+                    _ => (fz, fx, fy),
+                };
+                let delta = match preset {
+                    // Shear perpendicular U linearly along primary axis
+                    0 => u_v * ((fp - 0.5) * amount * u_span),
+                    // Bulge radially outward at mid-span along primary axis
+                    1 => {
+                        let w = (std::f32::consts::PI * fp).sin();
+                        (u_v * ((fu - 0.5) * u_span) + v_v * ((fv - 0.5) * v_span)) * (amount * w)
+                    }
+                    // Pinch radially inward at mid-span along primary axis
+                    2 => {
+                        let w = (std::f32::consts::PI * fp).sin();
+                        (u_v * ((fu - 0.5) * u_span) + v_v * ((fv - 0.5) * v_span))
+                            * (-amount * 0.5 * w)
+                    }
+                    // Crown / Arch along primary axis over U span
+                    _ => {
+                        let w = (std::f32::consts::PI * fu).sin();
+                        prim_v * (amount * w * prim_span * 0.5)
+                    }
+                };
+                if delta.length_squared() > 1e-10 {
+                    lattice.offset_control_point(ix, iy, iz, delta)?;
+                }
+            }
+        }
+    }
+    Ok(lattice)
 }
 
 /// Low-Poly Mesh Deformers & Pipeline (`S4`: Taper, Bend, Join, Set Origin, Cleanup, Preflight).
@@ -2201,6 +2398,607 @@ pub fn show_mesh_deformers_and_pipeline_section(
     if let Some(ref rep) = st.unwrap_report {
         ui.label(RichText::new(rep).size(10.0).color(tokens::PRIMARY));
     }
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+    let node_tier = scene
+        .render_ref_for_node(node_id)
+        .map(|e| e.type_file)
+        .unwrap_or_else(|| scene.single_asset_type_file());
+    let tier_max_tris = Some(node_tier.max_triangles_per_mesh()).filter(|&c| c > 0);
+    let allow_sdf_cutout = !node_tier.is_poly() || node_tier.allows_volumetric_sdf_remesh();
+    let allow_morph_bake = !node_tier.is_poly() || node_tier.allows_morph_targets();
+
+    ui.add_space(4.0);
+    // 2e. Knife Cut (`PL-07`)
+    ui.label(
+        RichText::new("Knife Cut")
+            .strong()
+            .size(11.0)
+            .color(tokens::ON_SURFACE),
+    );
+    ui.horizontal_wrapped(|ui| {
+        for face in ALL_CUTOUT_FACES {
+            if ui
+                .selectable_label(st.knife_face == face, face.as_str())
+                .clicked()
+            {
+                st.knife_face = face;
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        for (prof, lbl) in [
+            (tessel_core::math::GrooveProfileKind::VGroove, "V"),
+            (tessel_core::math::GrooveProfileKind::UGroove, "U"),
+        ] {
+            if ui.selectable_label(st.knife_profile == prof, lbl).clicked() {
+                st.knife_profile = prof;
+            }
+        }
+        for (preset, lbl) in [(0u8, "Line"), (1, "S-Curve"), (2, "Diag")] {
+            if ui
+                .selectable_label(st.knife_path_preset == preset, lbl)
+                .clicked()
+            {
+                st.knife_path_preset = preset;
+            }
+        }
+        ui.add(
+            egui::DragValue::new(&mut st.knife_depth)
+                .speed(0.005)
+                .range(0.005..=2.0)
+                .prefix("Dep "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut st.knife_angle_deg)
+                .speed(1.0)
+                .range(5.0..=160.0)
+                .suffix("°"),
+        );
+        ui.add(
+            egui::DragValue::new(&mut st.knife_taper)
+                .speed(0.01)
+                .range(0.0..=0.49)
+                .prefix("Tap "),
+        );
+        ui.checkbox(&mut st.knife_replace, "Replace")
+            .on_hover_text("Replace selected mesh instead of creating a new engraved block");
+        if ui.small_button("Apply").clicked() {
+            if let Some(mesh) = scene.lowpoly_meshes.get(&node_id).cloned() {
+                let (lo, hi) = mesh.bounds();
+                let host_center = (lo + hi) * 0.5;
+                let host_half_extents = ((hi - lo) * 0.5).max(Vec3::splat(0.05));
+                let (u_ax, v_ax, _) = st.knife_face.basis();
+                let eu = u_ax.abs().dot(host_half_extents).max(0.05);
+                let ev = v_ax.abs().dot(host_half_extents).max(0.05);
+                let points_2d = match st.knife_path_preset {
+                    1 => vec![
+                        Vec2::new(-0.65 * eu, -0.35 * ev),
+                        Vec2::new(-0.20 * eu, 0.35 * ev),
+                        Vec2::new(0.20 * eu, -0.35 * ev),
+                        Vec2::new(0.65 * eu, 0.35 * ev),
+                    ],
+                    2 => vec![
+                        Vec2::new(-0.60 * eu, -0.60 * ev),
+                        Vec2::new(0.60 * eu, 0.60 * ev),
+                    ],
+                    _ => vec![Vec2::new(-0.65 * eu, 0.0), Vec2::new(0.65 * eu, 0.0)],
+                };
+                match tessel_core::math::generate_knife_cut_mesh(
+                    &tessel_core::math::KnifeCutParams {
+                        host_center,
+                        host_half_extents,
+                        face_axis: st.knife_face,
+                        points_2d,
+                        profile: st.knife_profile,
+                        max_depth: st.knife_depth,
+                        half_width: None,
+                        blade_angle_deg: st.knife_angle_deg,
+                        tip_taper: st.knife_taper,
+                        lip_ridge_height: 0.0,
+                        subdivisions_per_segment: 4,
+                        material: scene.active_color,
+                        max_triangles: tier_max_tris,
+                    },
+                ) {
+                    Ok(res) => {
+                        let base_name = scene
+                            .nodes
+                            .get(&node_id)
+                            .map(|n| format!("{}_KnifeCut", n.name))
+                            .unwrap_or_else(|| "EngravedBlock".to_string());
+                        commit_generated_mesh_for_node(
+                            ui.ctx(),
+                            history,
+                            scene,
+                            node_id,
+                            base_name,
+                            res.mesh,
+                            st.knife_replace,
+                        );
+                    }
+                    Err(err) => {
+                        super::push_ui_error(ui.ctx(), format!("Knife Cut failed: {err}"));
+                    }
+                }
+            }
+        }
+    });
+
+    ui.add_space(4.0);
+    // 2f. SDF Cutout (`PL-07`, strictly gated by `tier.allows_volumetric_sdf_remesh()`)
+    ui.label(
+        RichText::new("SDF Cutout")
+            .strong()
+            .size(11.0)
+            .color(tokens::ON_SURFACE),
+    );
+    if !allow_sdf_cutout {
+        ui.label(
+            RichText::new(
+                "SDF Cutout requires Low-Mid-Poly or higher tier (volumetric SDF remesh is disabled on Low-Poly).",
+            )
+            .size(9.5)
+            .color(tokens::ON_SURFACE_VARIANT),
+        );
+    }
+    ui.add_enabled_ui(allow_sdf_cutout, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for (kind_id, lbl) in [
+                (0u8, "Box"),
+                (1, "Cyl"),
+                (2, "Sphere"),
+                (3, "Organic"),
+                (4, "Slit"),
+            ] {
+                if ui
+                    .selectable_label(st.sdf_cut_kind == kind_id, lbl)
+                    .clicked()
+                {
+                    st.sdf_cut_kind = kind_id;
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for face in ALL_CUTOUT_FACES {
+                if ui
+                    .selectable_label(st.sdf_face == face, face.as_str())
+                    .clicked()
+                {
+                    st.sdf_face = face;
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::DragValue::new(&mut st.sdf_radius)
+                    .speed(0.01)
+                    .range(0.02..=5.0)
+                    .prefix("Rad "),
+            );
+            if st.sdf_cut_kind == 1 || st.sdf_cut_kind == 2 {
+                ui.add(
+                    egui::DragValue::new(&mut st.sdf_fraction)
+                        .speed(0.02)
+                        .range(0.05..=0.95)
+                        .prefix("Frac "),
+                );
+            }
+            ui.add(
+                egui::DragValue::new(&mut st.sdf_smooth_k)
+                    .speed(0.005)
+                    .range(0.0..=1.0)
+                    .prefix("Smooth "),
+            );
+            ui.add(
+                egui::DragValue::new(&mut st.sdf_resolution)
+                    .range(8..=tessel_core::math::MAX_SDF_LOCAL_AXIS_RES)
+                    .prefix("Res "),
+            );
+            ui.checkbox(&mut st.sdf_replace, "Replace")
+                .on_hover_text("Replace selected mesh instead of creating a new cutout block");
+            if ui.small_button("Apply").clicked() {
+                if let Some(mesh) = scene.lowpoly_meshes.get(&node_id).cloned() {
+                    let (lo, hi) = mesh.bounds();
+                    let host_center = (lo + hi) * 0.5;
+                    let host_half_extents = ((hi - lo) * 0.5).max(Vec3::splat(0.05));
+                    let (u_ax, v_ax, n_ax) = st.sdf_face.basis();
+                    let u_ext = u_ax.abs().dot(host_half_extents).max(0.05);
+                    let v_ext = v_ax.abs().dot(host_half_extents).max(0.05);
+                    let face_dist = st.sdf_face.face_coord(host_half_extents);
+                    let face_pos = n_ax * (face_dist * 0.75);
+                    let rad = st.sdf_radius.max(0.02);
+                    let cutout = match st.sdf_cut_kind {
+                        1 => tessel_core::math::SdfCutoutKind::CylinderFraction {
+                            face_axis: st.sdf_face,
+                            center_uv: [0.0, 0.0],
+                            radius: rad,
+                            fraction: st.sdf_fraction.clamp(0.05, 0.95),
+                            axis_length: (v_ext * 1.4).max(0.1),
+                        },
+                        2 => tessel_core::math::SdfCutoutKind::SphereFraction {
+                            face_axis: st.sdf_face,
+                            center_uv: [0.0, 0.0],
+                            radius: rad,
+                            fraction: st.sdf_fraction.clamp(0.05, 0.95),
+                        },
+                        3 => tessel_core::math::SdfCutoutKind::Organic {
+                            base: Box::new(tessel_core::math::OrganicCutoutBase::Sphere {
+                                center: face_pos,
+                                radius: rad,
+                            }),
+                            noise_amplitude: (rad * 0.25).max(0.02),
+                            noise_frequency: 3.0,
+                            octaves: 3,
+                            seed: 42,
+                        },
+                        4 => tessel_core::math::SdfCutoutKind::ThinSlit {
+                            curve_points: vec![
+                                face_pos - u_ax * (u_ext * 0.55),
+                                face_pos + u_ax * (u_ext * 0.55),
+                            ],
+                            slit_width: (rad * 0.25).clamp(0.02, 0.5),
+                            depth: (rad * 0.8).max(0.04),
+                        },
+                        _ => tessel_core::math::SdfCutoutKind::Box {
+                            center: face_pos,
+                            half_extents: Vec3::splat(rad),
+                            corner_radius: st.sdf_smooth_k.min(rad * 0.4),
+                        },
+                    };
+                    match tessel_core::math::generate_sdf_cutout_mesh(
+                        &tessel_core::math::SdfCutoutParams {
+                            host_center,
+                            host_half_extents,
+                            cutout,
+                            smooth_k: st.sdf_smooth_k,
+                            local_resolution: st.sdf_resolution,
+                            material: scene.active_color,
+                            max_triangles: tier_max_tris,
+                        },
+                    ) {
+                        Ok(res) => {
+                            let base_name = scene
+                                .nodes
+                                .get(&node_id)
+                                .map(|n| format!("{}_SdfCutout", n.name))
+                                .unwrap_or_else(|| "SdfCutoutBox".to_string());
+                            commit_generated_mesh_for_node(
+                                ui.ctx(),
+                                history,
+                                scene,
+                                node_id,
+                                base_name,
+                                res.mesh,
+                                st.sdf_replace,
+                            );
+                        }
+                        Err(err) => {
+                            super::push_ui_error(ui.ctx(), format!("SDF Cutout failed: {err}"));
+                        }
+                    }
+                }
+            }
+        });
+    });
+
+    ui.add_space(4.0);
+    // 2g. Fracture Voronoi (`PL-07`)
+    ui.label(
+        RichText::new("Fracture Voronoi")
+            .strong()
+            .size(11.0)
+            .color(tokens::ON_SURFACE),
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.add(
+            egui::DragValue::new(&mut st.fracture_shards)
+                .range(
+                    tessel_core::math::MIN_VORONOI_SHARDS..=tessel_core::math::MAX_VORONOI_SHARDS,
+                )
+                .prefix("Shards "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut st.fracture_explode)
+                .speed(0.01)
+                .range(0.0..=5.0)
+                .prefix("Exp "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut st.fracture_seed)
+                .range(0..=999_999)
+                .prefix("Seed "),
+        );
+        ui.checkbox(&mut st.fracture_hide_source, "Hide Src");
+        if ui
+            .small_button("Fracture")
+            .on_hover_text("Shatter a closed convex mesh into watertight 3D Voronoi shard nodes")
+            .clicked()
+        {
+            if let Some(mesh) = scene.lowpoly_meshes.get(&node_id).cloned() {
+                let source_name = scene
+                    .nodes
+                    .get(&node_id)
+                    .map(|n| n.name.clone())
+                    .unwrap_or_else(|| "Mesh".to_string());
+                let source_transform = scene
+                    .nodes
+                    .get(&node_id)
+                    .map(|n| n.transform)
+                    .unwrap_or_default();
+                match tessel_core::math::fracture_mesh_voronoi(
+                    &mesh,
+                    &tessel_core::math::VoronoiFractureParams {
+                        seed_count: st.fracture_shards,
+                        impact_point: None,
+                        impact_concentration: 0.65,
+                        explode_offset: st.fracture_explode,
+                        seed: st.fracture_seed,
+                        interior_material: scene.active_color,
+                    },
+                ) {
+                    Ok(res) => {
+                        if let Err(err) = tessel_core::check_generated_triangle_limit(
+                            "mesh_fracture_voronoi",
+                            res.total_triangles,
+                            tier_max_tris,
+                        ) {
+                            super::push_ui_error(
+                                ui.ctx(),
+                                format!("Fracture Voronoi failed: {err}"),
+                            );
+                        } else {
+                            let resolved_child = if scene.is_studio_workspace() {
+                                tessel_core::resolve_studio_child_group_for_node(scene, node_id)
+                            } else {
+                                None
+                            };
+                            let apply_xform = source_transform != tessel_core::Transform::default();
+                            let first_new_id = scene.next_node_id();
+                            let mut cmds = Vec::with_capacity(
+                                res.shards.len() * if apply_xform { 2 } else { 1 } + 1,
+                            );
+                            for (idx, shard) in res.shards.into_iter().enumerate() {
+                                let predicted_id = NodeId(first_new_id.saturating_add(idx as u64));
+                                let base_cmd = Command::ImportLowPolyMesh {
+                                    name: format!("{source_name}_Shard_{}", idx + 1),
+                                    mesh: Box::new(shard.mesh),
+                                };
+                                if let Some(gp) = &resolved_child {
+                                    cmds.push(Command::CreateInStudioChildGroup {
+                                        child_group_path: gp.clone(),
+                                        parent_node: None,
+                                        command: Box::new(base_cmd),
+                                    });
+                                } else {
+                                    cmds.push(base_cmd);
+                                }
+                                if apply_xform {
+                                    cmds.push(Command::SetNodeTransform {
+                                        node_id: predicted_id,
+                                        transform: source_transform,
+                                    });
+                                }
+                            }
+                            if st.fracture_hide_source {
+                                cmds.push(Command::SetNodeVisibility {
+                                    node_id,
+                                    visible: false,
+                                });
+                            }
+                            if !cmds.is_empty() {
+                                super::exec_history(
+                                    ui.ctx(),
+                                    history,
+                                    scene,
+                                    Command::Transaction(cmds),
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        super::push_ui_error(ui.ctx(), format!("Fracture Voronoi failed: {err}"));
+                    }
+                }
+            }
+        }
+    });
+
+    ui.add_space(4.0);
+    // 2h. Proxy Cage Deform (`PL-07`)
+    ui.label(
+        RichText::new("Proxy Cage Deform")
+            .strong()
+            .size(11.0)
+            .color(tokens::ON_SURFACE),
+    );
+    if !allow_morph_bake {
+        st.cage_bake_morph = false;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.add(
+            egui::DragValue::new(&mut st.cage_div)
+                .range(2..=6)
+                .prefix("Div "),
+        );
+        for (reg, lbl) in [(0u8, "Top"), (1, "Mid"), (2, "Bottom"), (3, "All")] {
+            if ui.selectable_label(st.cage_region == reg, lbl).clicked() {
+                st.cage_region = reg;
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.add(
+            egui::DragValue::new(&mut st.cage_delta[0])
+                .speed(0.02)
+                .range(-10.0..=10.0)
+                .prefix("dX "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut st.cage_delta[1])
+                .speed(0.02)
+                .range(-10.0..=10.0)
+                .prefix("dY "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut st.cage_delta[2])
+                .speed(0.02)
+                .range(-10.0..=10.0)
+                .prefix("dZ "),
+        );
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut st.cage_use_floor, "Floor Y");
+        if st.cage_use_floor {
+            ui.add(
+                egui::DragValue::new(&mut st.cage_floor_y)
+                    .speed(0.02)
+                    .range(-100.0..=100.0),
+            );
+        }
+        ui.add_enabled(
+            allow_morph_bake,
+            egui::Checkbox::new(&mut st.cage_bake_morph, "Bake Morph"),
+        )
+        .on_hover_text(if allow_morph_bake {
+            "Bake cage deformation as a Morph Target instead of mutating base vertices"
+        } else {
+            "Morph Target baking requires Low-Mid-Poly or higher tier"
+        });
+        if st.cage_bake_morph && allow_morph_bake {
+            ui.add(
+                egui::TextEdit::singleline(&mut st.cage_morph_name)
+                    .desired_width(84.0)
+                    .hint_text("Morph name"),
+            );
+        }
+        if ui.small_button("Apply").clicked() {
+            if let Some(mesh) = scene.lowpoly_meshes.get(&node_id).cloned() {
+                let d = st.cage_div.clamp(2, 6);
+                let divisions = [d, d, d];
+                let cage = tessel_core::ProxyCage::from_mesh_bounds(&mesh, divisions, 0.0);
+                let delta = Vec3::from_array(st.cage_delta);
+                let mut control_deltas = Vec::new();
+                for iz in 0..d {
+                    for iy in 0..d {
+                        let include = match st.cage_region {
+                            0 => iy == d - 1,
+                            1 => iy == d / 2,
+                            2 => iy == 0,
+                            _ => true,
+                        };
+                        if !include {
+                            continue;
+                        }
+                        for ix in 0..d {
+                            if let Some(idx) = cage.control_point_index(ix, iy, iz) {
+                                control_deltas.push((idx, delta));
+                            }
+                        }
+                    }
+                }
+                let bake_as_morph = if st.cage_bake_morph && allow_morph_bake {
+                    let trimmed = st.cage_morph_name.trim();
+                    if trimmed.is_empty() {
+                        super::push_ui_error(
+                            ui.ctx(),
+                            "Proxy Cage Deform: enter a morph target name or uncheck Bake Morph.",
+                        );
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                } else {
+                    None
+                };
+                if !(st.cage_bake_morph && allow_morph_bake && bake_as_morph.is_none()) {
+                    super::exec_history(
+                        ui.ctx(),
+                        history,
+                        scene,
+                        Command::ApplyProxyCageDeform {
+                            node_id,
+                            divisions,
+                            control_deltas,
+                            floor_y: st.cage_use_floor.then_some(st.cage_floor_y),
+                            bake_as_morph,
+                        },
+                    );
+                }
+            }
+        }
+    });
+
+    ui.add_space(4.0);
+    // 2i. FFD Lattice (`PL-07`)
+    ui.label(
+        RichText::new("FFD Lattice")
+            .strong()
+            .size(11.0)
+            .color(tokens::ON_SURFACE),
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.add(
+            egui::DragValue::new(&mut st.ffd_dims)
+                .range(
+                    tessel_core::math::MIN_FFD_AXIS_POINTS..=tessel_core::math::MAX_FFD_AXIS_POINTS,
+                )
+                .prefix("Grid "),
+        );
+        for (preset, lbl) in [(0u8, "Shear"), (1, "Bulge"), (2, "Pinch"), (3, "Arch")] {
+            if ui.selectable_label(st.ffd_preset == preset, lbl).clicked() {
+                st.ffd_preset = preset;
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        for ax in 0u8..3 {
+            if ui
+                .selectable_label(st.ffd_axis == ax, axis_label(ax))
+                .clicked()
+            {
+                st.ffd_axis = ax;
+            }
+        }
+        ui.add(
+            egui::DragValue::new(&mut st.ffd_amount)
+                .speed(0.02)
+                .range(-2.0..=2.0)
+                .prefix("Amt "),
+        );
+        if ui.small_button("Apply").clicked() {
+            if let Some(mesh) = scene.lowpoly_meshes.get(&node_id).cloned() {
+                let (bmin, bmax) = mesh.bounds();
+                match build_ffd_preset_lattice(
+                    bmin,
+                    bmax,
+                    st.ffd_dims,
+                    st.ffd_preset,
+                    st.ffd_axis,
+                    st.ffd_amount,
+                )
+                .and_then(|lattice| tessel_core::math::deform_mesh_ffd(&mesh, &lattice))
+                {
+                    Ok(deformed) => {
+                        super::exec_history(
+                            ui.ctx(),
+                            history,
+                            scene,
+                            Command::ReplaceLowPolyMesh {
+                                node_id,
+                                mesh: Box::new(deformed),
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        super::push_ui_error(ui.ctx(), format!("FFD Lattice failed: {err}"));
+                    }
+                }
+            }
+        }
+    });
 
     ui.ctx().data_mut(|d| d.insert_temp(state_id, st));
 }

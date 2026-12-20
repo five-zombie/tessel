@@ -2906,15 +2906,14 @@ fn place_primitive_at(
     kind: tessel_core::PrimitiveKind,
     world_pos: glam::Vec3,
 ) {
+    let mesh = super::toolbar::build_toolbar_primitive_mesh(ctx, scene, kind, 0.8);
     super::exec_history(
         ctx,
         history,
         scene,
-        Command::CreatePrimitiveMesh {
+        Command::ImportLowPolyMesh {
             name: kind.label().into(),
-            kind,
-            size: 0.8,
-            material: scene.active_color,
+            mesh: Box::new(mesh),
         },
     );
     if let Some(node_id) = scene.selected_node {

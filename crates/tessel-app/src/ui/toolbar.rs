@@ -44,6 +44,84 @@ fn set_decimate_ratio(ctx: &egui::Context, ratio: f32) {
     });
 }
 
+/// Per-session overrides for placing curved Poly primitives from the toolbar (`au-057` / `TE3`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PrimitiveToolbarOptions {
+    /// Radial segment override (`0` = tier default, otherwise `3..=128`).
+    pub segments: u32,
+    /// Auto-smooth dihedral angle threshold in degrees (`0.0` = tier default, `> 0.0` enables auto-smooth on eligible tiers).
+    pub auto_smooth_angle_deg: f32,
+}
+
+impl Default for PrimitiveToolbarOptions {
+    fn default() -> Self {
+        Self {
+            segments: 0,
+            auto_smooth_angle_deg: 0.0,
+        }
+    }
+}
+
+pub fn get_primitive_toolbar_options(ctx: &egui::Context) -> PrimitiveToolbarOptions {
+    ctx.data(|d| d.get_temp::<PrimitiveToolbarOptions>(egui::Id::new("toolbar_primitive_options")))
+        .unwrap_or_default()
+}
+
+pub fn set_primitive_toolbar_options(ctx: &egui::Context, mut opts: PrimitiveToolbarOptions) {
+    if opts.segments > 0 {
+        opts.segments = opts.segments.clamp(
+            tessel_core::mesh::ops::MIN_PRIMITIVE_SEGMENTS,
+            tessel_core::mesh::ops::MAX_PRIMITIVE_SEGMENTS,
+        );
+    }
+    opts.auto_smooth_angle_deg = if opts.auto_smooth_angle_deg.is_finite() {
+        opts.auto_smooth_angle_deg.clamp(0.0, 180.0)
+    } else {
+        0.0
+    };
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::new("toolbar_primitive_options"), opts);
+    });
+}
+
+pub fn build_toolbar_primitive_mesh(
+    ctx: &egui::Context,
+    scene: &SceneState,
+    kind: tessel_core::PrimitiveKind,
+    size: f32,
+) -> tessel_core::LowPolyMesh {
+    let opts = get_primitive_toolbar_options(ctx);
+    let tier = active_poly_tier(scene);
+    let allows_smooth = !tier.is_poly() || tier.allows_dense_sculpt_or_smooth_subdivide();
+    let segments = (opts.segments >= tessel_core::mesh::ops::MIN_PRIMITIVE_SEGMENTS).then_some(
+        opts.segments.clamp(
+            tessel_core::mesh::ops::MIN_PRIMITIVE_SEGMENTS,
+            tessel_core::mesh::ops::MAX_PRIMITIVE_SEGMENTS,
+        ),
+    );
+    let (smooth_shading, auto_smooth_angle_deg) =
+        if allows_smooth && opts.auto_smooth_angle_deg > 0.0 {
+            (
+                Some(true),
+                Some(Some(opts.auto_smooth_angle_deg.clamp(0.0, 180.0))),
+            )
+        } else {
+            (None, None)
+        };
+    tessel_core::mesh::ops::create_primitive_with_options(
+        kind,
+        size,
+        scene.active_color,
+        tier,
+        tessel_core::mesh::ops::PrimitiveOptions {
+            segments,
+            rings: None,
+            smooth_shading,
+            auto_smooth_angle_deg,
+        },
+    )
+}
+
 fn poll_texture_load_job(ctx: &egui::Context, scene: &mut SceneState, history: &mut HistoryStack) {
     let slot_id = egui::Id::new("toolbar_texture_load_slot");
     let Some(slot) =
@@ -791,6 +869,80 @@ pub fn show_toolbar(
                                 interaction_tool,
                                 free_view,
                             );
+                        }
+                        {
+                            let mut prim_opts = get_primitive_toolbar_options(ui.ctx());
+                            let prev_segs = prim_opts.segments;
+                            let mut prim_opts_changed = false;
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Seg")
+                                        .size(9.5)
+                                        .color(tokens::ON_SURFACE_VARIANT),
+                                );
+                                let resp = ui
+                                    .add(
+                                        egui::DragValue::new(&mut prim_opts.segments)
+                                            .range(
+                                                0..=tessel_core::mesh::ops::MAX_PRIMITIVE_SEGMENTS,
+                                            )
+                                            .custom_formatter(|v, _| {
+                                                let n = v.round() as u32;
+                                                if n == 0 {
+                                                    "Auto".to_string()
+                                                } else {
+                                                    n.to_string()
+                                                }
+                                            }),
+                                    )
+                                    .on_hover_text(
+                                        "Curved primitive radial segments (0/Auto = tier default, 3..=128)",
+                                    );
+                                if resp.changed() {
+                                    if prim_opts.segments > 0
+                                        && prim_opts.segments
+                                            < tessel_core::mesh::ops::MIN_PRIMITIVE_SEGMENTS
+                                    {
+                                        prim_opts.segments = if prev_segs == 0 {
+                                            tessel_core::mesh::ops::MIN_PRIMITIVE_SEGMENTS
+                                        } else {
+                                            0
+                                        };
+                                    }
+                                    prim_opts_changed = true;
+                                }
+                            });
+                            let allows_smooth_prim = active_poly_allows_dense(scene);
+                            ui.add_enabled_ui(allows_smooth_prim, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Sm°")
+                                            .size(9.5)
+                                            .color(tokens::ON_SURFACE_VARIANT),
+                                    );
+                                    let resp = ui
+                                        .add(
+                                            egui::DragValue::new(
+                                                &mut prim_opts.auto_smooth_angle_deg,
+                                            )
+                                            .speed(1.0)
+                                            .range(0.0..=180.0)
+                                            .fixed_decimals(0)
+                                            .suffix("°"),
+                                        )
+                                        .on_hover_text(if allows_smooth_prim {
+                                            "Auto-smooth angle for new primitives (0° = tier default)"
+                                        } else {
+                                            "Auto-smooth shading requires Low-Mid-Poly or higher tier"
+                                        });
+                                    if resp.changed() {
+                                        prim_opts_changed = true;
+                                    }
+                                });
+                            });
+                            if prim_opts_changed {
+                                set_primitive_toolbar_options(ui.ctx(), prim_opts);
+                            }
                         }
                         if icons::text_icon_button(
                             ui,
@@ -1909,10 +2061,12 @@ mod tests {
     fn dp2_lowpoly_tier_blocks_smooth_subdivide_and_toggle_shade() {
         let ctx = egui::Context::default();
         let (mut scene, mut history) = create_project_scene(NewProjectKind::LowPoly).unwrap();
-        let mesh = tessel_core::mesh::ops::create_primitive(
+        let mesh = tessel_core::mesh::ops::create_primitive_with_options(
             tessel_core::PrimitiveKind::Cube,
             1.0,
             tessel_core::PaletteIndex::new(1).unwrap(),
+            active_poly_tier(&scene),
+            tessel_core::mesh::ops::PrimitiveOptions::default(),
         );
         let init_tris = mesh.triangle_count();
         history
@@ -1967,5 +2121,60 @@ mod tests {
         assert!((get_decimate_ratio(&ctx) - 0.1).abs() < 1e-6);
         set_decimate_ratio(&ctx, 1.5);
         assert!((get_decimate_ratio(&ctx) - 0.95).abs() < 1e-6);
+    }
+
+    #[test]
+    fn te3_primitive_toolbar_options_honor_tier_defaults_and_overrides() {
+        let ctx = egui::Context::default();
+        let (low_scene, _) = create_project_scene(NewProjectKind::LowPoly).unwrap();
+        let (mid_scene, _) = create_project_scene(NewProjectKind::MidPoly).unwrap();
+
+        // Default segments = 0 respects each tier's default profile.
+        assert_eq!(
+            get_primitive_toolbar_options(&ctx),
+            PrimitiveToolbarOptions::default()
+        );
+        let low_cyl = build_toolbar_primitive_mesh(
+            &ctx,
+            &low_scene,
+            tessel_core::PrimitiveKind::Cylinder,
+            1.0,
+        );
+        let mid_cyl = build_toolbar_primitive_mesh(
+            &ctx,
+            &mid_scene,
+            tessel_core::PrimitiveKind::Cylinder,
+            1.0,
+        );
+        assert!(
+            mid_cyl.triangle_count() > low_cyl.triangle_count(),
+            "Mid-Poly default cylinder should have more triangles than Low-Poly default"
+        );
+
+        // Explicit segments override and auto-smooth angle.
+        set_primitive_toolbar_options(
+            &ctx,
+            PrimitiveToolbarOptions {
+                segments: 24,
+                auto_smooth_angle_deg: 42.0,
+            },
+        );
+        let custom_low = build_toolbar_primitive_mesh(
+            &ctx,
+            &low_scene,
+            tessel_core::PrimitiveKind::Cylinder,
+            1.0,
+        );
+        let custom_mid = build_toolbar_primitive_mesh(
+            &ctx,
+            &mid_scene,
+            tessel_core::PrimitiveKind::Cylinder,
+            1.0,
+        );
+        assert_eq!(custom_low.triangle_count(), custom_mid.triangle_count());
+        assert!(custom_low.triangle_count() > low_cyl.triangle_count());
+        assert!(!custom_low.smooth_shading);
+        assert!(custom_mid.smooth_shading);
+        assert_eq!(custom_mid.auto_smooth_angle_deg, Some(42.0));
     }
 }

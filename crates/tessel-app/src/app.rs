@@ -630,6 +630,36 @@ fn handle_camera_tool_call(
     handle_camera_tool_call_with_aspect(tool_name, args, scene, viewport_cam, scene_cam, 16.0 / 9.0)
 }
 
+fn parse_camera_snap_from(args: &serde_json::Value) -> Result<&'static str, tessel_ai::AiError> {
+    use tessel_ai::AiError;
+    match args.get("from") {
+        None | Some(serde_json::Value::Null) => Ok("scene"),
+        Some(serde_json::Value::String(raw)) => {
+            if raw.chars().any(|c| {
+                c.is_control()
+                    || matches!(
+                        c,
+                        '\u{00A0}' | '\u{FEFF}' | '\u{200B}' | '\u{200C}' | '\u{200D}'
+                    )
+            }) {
+                return Err(AiError::InvalidArguments(
+                    "'from' must be 'scene' or 'viewport'".into(),
+                ));
+            }
+            match raw.trim_matches(' ').to_ascii_lowercase().as_str() {
+                "scene" => Ok("scene"),
+                "viewport" => Ok("viewport"),
+                _ => Err(AiError::InvalidArguments(
+                    "'from' must be 'scene' or 'viewport'".into(),
+                )),
+            }
+        }
+        Some(_) => Err(AiError::InvalidArguments(
+            "'from' must be a string ('scene' or 'viewport')".into(),
+        )),
+    }
+}
+
 fn handle_camera_tool_call_with_aspect(
     tool_name: &str,
     args: &serde_json::Value,
@@ -639,6 +669,38 @@ fn handle_camera_tool_call_with_aspect(
     viewport_aspect: f32,
 ) -> Result<serde_json::Value, tessel_ai::AiError> {
     use tessel_ai::AiError;
+    if tool_name == "camera_snap" {
+        let from = parse_camera_snap_from(args)?;
+        let (target_label, snapped) = if from == "scene" {
+            let src = *scene_cam;
+            viewport_cam.target = src.target;
+            viewport_cam.yaw = src.yaw;
+            viewport_cam.pitch = src.pitch.clamp(-1.52, 1.52);
+            viewport_cam.set_distance(src.distance);
+            viewport_cam.fov_y_radians = src.fov_y_radians;
+            viewport_cam.orthographic = src.orthographic;
+            ("viewport", *viewport_cam)
+        } else {
+            let src = *viewport_cam;
+            scene_cam.target = src.target;
+            scene_cam.yaw = src.yaw;
+            scene_cam.pitch = src.pitch.clamp(-1.52, 1.52);
+            scene_cam.set_distance(src.distance);
+            scene_cam.fov_y_radians = src.fov_y_radians;
+            scene_cam.orthographic = src.orthographic;
+            ("scene", *scene_cam)
+        };
+        let framing = camera_framing_json(scene, &snapped, args, viewport_aspect)?;
+        return Ok(serde_json::json!({
+            "ok": true,
+            "from": from,
+            "target_camera": target_label,
+            "camera": camera_state_json(&snapped),
+            "viewport": camera_state_json(viewport_cam),
+            "scene": camera_state_json(scene_cam),
+            "framing": framing,
+        }));
+    }
     let is_scene = select_camera_target(args)?;
     let cam_label = if is_scene { "scene" } else { "viewport" };
     if tool_name == "camera_get" {
@@ -1299,7 +1361,12 @@ impl StudioState {
                 ) {
                     Ok(val) => {
                         if call_name != "camera_get" {
-                            if select_camera_target(&args).unwrap_or(false) {
+                            let target_is_scene = if call_name == "camera_snap" {
+                                parse_camera_snap_from(&args).is_ok_and(|from| from == "viewport")
+                            } else {
+                                select_camera_target(&args).unwrap_or(false)
+                            };
+                            if target_is_scene {
                                 target_tab.showcase_camera_target = Some(sc_goal);
                             } else {
                                 target_tab.camera_3d_target = Some(vp_goal);
@@ -7168,5 +7235,104 @@ mod tests {
             .find_mcp_target_tab_mut(Some("ws_unknown"))
             .is_none());
         assert_eq!(studio.tabs.len(), tab_count_before);
+    }
+
+    #[test]
+    fn camera_snap_syncs_both_directions_and_rejects_invalid_from() {
+        let scene = SceneState::new();
+        let mut viewport_cam = OrbitCamera::default();
+        let mut scene_cam = OrbitCamera::default_showcase();
+        scene_cam.target = glam::Vec3::new(1.5, 2.0, -3.5);
+        scene_cam.yaw = 0.75;
+        scene_cam.pitch = 2.4; // intentionally exceeds clamp limit
+        scene_cam.set_distance(7.25);
+        scene_cam.set_fov_degrees(38.0);
+        scene_cam.set_orthographic(true);
+
+        // 1. Default (missing `from`) snaps viewport_cam <- scene_cam and clamps pitch.
+        let res_default = handle_camera_tool_call(
+            "camera_snap",
+            &serde_json::json!({}),
+            &scene,
+            &mut viewport_cam,
+            &mut scene_cam,
+        )
+        .unwrap();
+        assert_eq!(res_default["ok"], true);
+        assert_eq!(res_default["from"], "scene");
+        assert_eq!(res_default["target_camera"], "viewport");
+        assert!(res_default.get("camera").is_some());
+        assert!(res_default.get("viewport").is_some());
+        assert!(res_default.get("scene").is_some());
+        assert!(res_default.get("framing").is_some());
+        assert!((viewport_cam.target - scene_cam.target).length() < 1e-5);
+        assert!((viewport_cam.yaw - scene_cam.yaw).abs() < 1e-5);
+        assert!((viewport_cam.pitch - 1.52).abs() < 1e-5);
+        assert!((viewport_cam.distance - 7.25).abs() < 1e-5);
+        assert!((viewport_cam.fov_y_radians - scene_cam.fov_y_radians).abs() < 1e-5);
+        assert!(viewport_cam.orthographic);
+
+        // 2. Explicit `from: "viewport"` snaps scene_cam <- viewport_cam.
+        viewport_cam.target = glam::Vec3::new(-2.0, 0.5, 4.0);
+        viewport_cam.yaw = -1.1;
+        viewport_cam.pitch = -0.45;
+        viewport_cam.set_distance(4.5);
+        viewport_cam.set_fov_degrees(52.0);
+        viewport_cam.set_orthographic(false);
+
+        let res_vp = handle_camera_tool_call(
+            "camera_snap",
+            &serde_json::json!({ "from": "viewport" }),
+            &scene,
+            &mut viewport_cam,
+            &mut scene_cam,
+        )
+        .unwrap();
+        assert_eq!(res_vp["ok"], true);
+        assert_eq!(res_vp["from"], "viewport");
+        assert_eq!(res_vp["target_camera"], "scene");
+        assert!((scene_cam.target - viewport_cam.target).length() < 1e-5);
+        assert!((scene_cam.yaw - viewport_cam.yaw).abs() < 1e-5);
+        assert!((scene_cam.pitch - viewport_cam.pitch).abs() < 1e-5);
+        assert!((scene_cam.distance - 4.5).abs() < 1e-5);
+        assert!((scene_cam.fov_y_radians - viewport_cam.fov_y_radians).abs() < 1e-5);
+        assert!(!scene_cam.orthographic);
+
+        // 3. Explicit null `from` defaults to `"scene"`.
+        let res_null = handle_camera_tool_call(
+            "camera_snap",
+            &serde_json::json!({ "from": null }),
+            &scene,
+            &mut viewport_cam,
+            &mut scene_cam,
+        )
+        .unwrap();
+        assert_eq!(res_null["from"], "scene");
+        assert_eq!(res_null["target_camera"], "viewport");
+
+        // 4. Invalid `from` values are strictly rejected.
+        for bad in [
+            serde_json::json!({ "from": "other" }),
+            serde_json::json!({ "from": "" }),
+            serde_json::json!({ "from": 123 }),
+            serde_json::json!({ "from": true }),
+            serde_json::json!({ "from": "scene\n" }),
+            serde_json::json!({ "from": "scene\t" }),
+            serde_json::json!({ "from": "\u{00A0}scene" }),
+            serde_json::json!({ "from": "viewport\u{200B}" }),
+            serde_json::json!({ "from": "\u{FEFF}scene" }),
+        ] {
+            assert!(
+                handle_camera_tool_call(
+                    "camera_snap",
+                    &bad,
+                    &scene,
+                    &mut viewport_cam,
+                    &mut scene_cam
+                )
+                .is_err(),
+                "expected camera_snap to reject {bad}"
+            );
+        }
     }
 }
