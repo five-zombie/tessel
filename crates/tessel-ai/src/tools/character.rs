@@ -768,5 +768,105 @@ pub(super) fn character_tools() -> Vec<Value> {
                 "required": ["filename"]
             }
         }),
+        json!({
+            "name": "character_apply_anatomical_limits",
+            "description": "Apply species-rational Swing-Twist anatomical joint constraints ('humanoid', 'quadruped', or 'avian') with 15% soft-limit spring clamping onto the active CharacterRig (undoable, Phase M5).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "species": { "type": "string", "enum": ["humanoid", "quadruped", "avian"], "description": "Anatomical joint constraint table (default 'humanoid')" },
+                    "clamp_current_pose": { "type": "boolean", "description": "Clamp current bone pose rotations through Swing-Twist soft limits (default true)" }
+                }
+            }
+        }),
+        json!({
+            "name": "character_evaluate_balance",
+            "description": "Read-only physical stability check evaluating Center of Mass vs Foot Support Polygon and reporting any anatomical Swing-Twist joint limit violations on the active CharacterRig (Phase M5).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "species": { "type": "string", "enum": ["humanoid", "quadruped", "avian"], "description": "Anatomical reference species (default 'humanoid')" }
+                }
+            }
+        }),
+        json!({
+            "name": "character_generate_gait_clip",
+            "description": "Procedurally bake a Froude-number, distance-driven locomotion AnimationClip (Walk / Jog / Sprint / Trot / Gallop) with anti-foot-sliding phase and Swing-Twist clamped joints onto the active CharacterRig (undoable, Phase M5).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Clip name (default '<species>_gait')" },
+                    "species": { "type": "string", "enum": ["humanoid", "quadruped", "avian"] },
+                    "speed_mps": { "type": "number", "minimum": 0.0, "maximum": 25.0, "description": "Target locomotion speed in m/s (drives Froude gait classification)" },
+                    "leg_length_m": { "type": "number", "minimum": 0.12, "maximum": 3.0, "description": "Character leg length in meters (default 0.90)" },
+                    "duration_secs": { "type": "number", "minimum": 0.2, "maximum": 30.0, "description": "Clip duration in seconds (default 1.2)" },
+                    "fps": { "type": "integer", "minimum": 6, "maximum": 60, "description": "Bake frame rate (default 24)" },
+                    "activate": { "type": "boolean", "description": "Set newly baked clip as active clip (default true)" }
+                }
+            }
+        }),
+        json!({
+            "name": "character_generate_action_clip",
+            "description": "Procedurally bake a physics-driven dynamic action AnimationClip ('jump', 'side_hop', 'power_slide', 'kinetic_strike', 'landing_roll', or 'vault_mantle') with ballistics/friction telemetry onto the active CharacterRig (undoable, Phase M5).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["jump", "side_hop", "power_slide", "kinetic_strike", "landing_roll", "vault_mantle"] },
+                    "name": { "type": "string" },
+                    "fps": { "type": "integer", "minimum": 6, "maximum": 60 },
+                    "activate": { "type": "boolean" },
+                    "apex_height_m": { "type": "number", "minimum": 0.05 },
+                    "horizontal_speed_mps": { "type": "number" },
+                    "start_y": { "type": "number" },
+                    "landing_y": { "type": "number" },
+                    "gravity": { "type": "number", "minimum": 0.1 },
+                    "direction": { "type": "string", "enum": ["left", "right"] },
+                    "lateral_distance_m": { "type": "number", "minimum": 0.3 },
+                    "hop_height_m": { "type": "number", "minimum": 0.05 },
+                    "initial_speed_mps": { "type": "number", "minimum": 0.0 },
+                    "slope_deg": { "type": "number", "minimum": -60.0, "maximum": 60.0 },
+                    "surface": { "type": "string", "enum": ["ice", "dirt", "concrete"] },
+                    "mu": { "type": "number", "minimum": 0.01, "maximum": 2.0 },
+                    "duration_secs": { "type": "number", "minimum": 0.25, "maximum": 5.0 },
+                    "segment_delay_secs": { "type": "number", "minimum": 0.02, "maximum": 0.12 },
+                    "peak_omega_rad_s": { "type": "number", "minimum": 0.5 },
+                    "lever_length_m": { "type": "number", "minimum": 0.1 },
+                    "fall_height_m": { "type": "number", "minimum": 0.0 },
+                    "forward_speed_mps": { "type": "number", "minimum": 0.0 },
+                    "obstacle_height_m": { "type": "number", "minimum": 0.0 },
+                    "character_height_m": { "type": "number", "minimum": 0.3 }
+                },
+                "required": ["action"]
+            }
+        }),
+        json!({
+            "name": "character_retarget_mixamo",
+            "description": "Retarget a Mixamo-named animation clip (from inline 'tracks', an existing clip via 'source_clip_name'/'source_clip_index', or a '.glb'/'.tesselrig.json' 'filename') onto the active Tessel CharacterRig using MIXAMO_TO_TESSEL_MAP (undoable, CH-04).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_name": { "type": "string", "description": "Output clip name on the target rig (default 'MixamoRetargeted')" },
+                    "duration_secs": { "type": "number", "minimum": 0.05, "maximum": 600.0 },
+                    "height_scale": { "type": "number", "minimum": 0.01, "maximum": 100.0, "description": "Hip/root translation height scale multiplier (default 1.0; alias: hip_scale)" },
+                    "hip_scale": { "type": "number", "minimum": 0.01, "maximum": 100.0 },
+                    "activate": { "type": "boolean", "description": "Activate retargeted clip (default true)" },
+                    "filename": { "type": "string", "description": "Optional relative .glb or .tesselrig.json file containing a Mixamo skeleton + animation" },
+                    "source_clip_name": { "type": "string" },
+                    "source_clip_index": { "type": "integer", "minimum": 0 },
+                    "tracks": {
+                        "type": "array",
+                        "description": "Inline Mixamo bone tracks [{bone, keyframes}]",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "bone": { "type": "string" },
+                                "keyframes": { "type": "array", "items": { "type": "object" } }
+                            },
+                            "required": ["bone", "keyframes"]
+                        }
+                    }
+                }
+            }
+        }),
     ]
 }

@@ -33,7 +33,7 @@ fn main() {
                  \n\
                  Options:\n\
                    --export-dir <dir>        Sandbox directory for exports (default: ./exports)\n\
-                   --modes <list>            Comma-separated mode-scoped toolsets (all|scene|pixel|voxel|lowpoly|character|camera|viewport|project)\n\
+                   --modes <list>            Comma-separated mode-scoped toolsets (all|scene|pixel|voxel|poly|character|camera|viewport|project)\n\
                    --toolsets <list>         Alias for --modes\n\
                    -h, --help                Show this help"
             );
@@ -143,6 +143,7 @@ struct BatchCliArgs {
     script_path: Option<String>,
     export_dir: PathBuf,
     save_path: Option<PathBuf>,
+    save_format: tessel_ai::BatchSaveFormat,
     export_filename: Option<String>,
     preset: tessel_io::ExportPreset,
     show_help: bool,
@@ -156,6 +157,7 @@ fn parse_batch_args(args: &[String]) -> Result<BatchCliArgs, String> {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join("exports"),
         save_path: None,
+        save_format: tessel_ai::BatchSaveFormat::Auto,
         export_filename: None,
         preset: tessel_io::ExportPreset::Godot4,
         show_help: false,
@@ -170,6 +172,12 @@ fn parse_batch_args(args: &[String]) -> Result<BatchCliArgs, String> {
                 .cloned()
                 .ok_or_else(|| format!("missing value for {name}"))
         };
+        if let Some(raw_fmt) = flag.strip_prefix("--format=") {
+            out.save_format =
+                tessel_ai::parse_batch_save_format(raw_fmt).map_err(|e| format!("{e}"))?;
+            i += 1;
+            continue;
+        }
         match flag {
             "-h" | "--help" => {
                 out.show_help = true;
@@ -179,6 +187,11 @@ fn parse_batch_args(args: &[String]) -> Result<BatchCliArgs, String> {
             "--script" => out.script_path = Some(next_val(&mut i, "--script")?),
             "--export-dir" => out.export_dir = PathBuf::from(next_val(&mut i, "--export-dir")?),
             "--save" => out.save_path = Some(PathBuf::from(next_val(&mut i, "--save")?)),
+            "--format" => {
+                let raw = next_val(&mut i, "--format")?;
+                out.save_format =
+                    tessel_ai::parse_batch_save_format(&raw).map_err(|e| format!("{e}"))?;
+            }
             "--export" => out.export_filename = Some(next_val(&mut i, "--export")?),
             "--preset" => {
                 let raw = next_val(&mut i, "--preset")?;
@@ -203,10 +216,11 @@ fn run_batch_cli(args: &[String]) -> Result<(), String> {
             "Usage: tessel batch [OPTIONS]\n\
              \n\
              Options:\n\
-               --open <file.tessel>      Load existing .tessel project before running script\n\
+               --open <path>             Load existing .tessel or .tesselstudio project before running script\n\
                --script <ops.json|->     JSON batch operations file (or '-' for stdin)\n\
                --export-dir <dir>        Sandbox directory for exports (default: ./exports)\n\
-               --save <out.tessel>       Save resulting .tessel project atomically\n\
+               --save <out>              Save resulting .tessel or .tesselstudio project atomically\n\
+               --format <asset|studio>   Explicit v3 modular bundle format for --save (asset|studio)\n\
                --export <filename>       Export asset into --export-dir (.glb|.obj|.stl|.vox|.png|.gif)\n\
                --preset <preset>         Export preset: godot4|unity|unreal|threejs|print3d\n\
                -h, --help                Show this help"
@@ -244,6 +258,7 @@ fn run_batch_cli(args: &[String]) -> Result<(), String> {
         open_path: cli.open_path,
         export_dir: cli.export_dir,
         save_path: cli.save_path,
+        save_format: cli.save_format,
         export_filename: cli.export_filename,
         export_preset: cli.preset,
         operations,
@@ -344,6 +359,8 @@ mod batch_cli_tests {
             "/tmp/out",
             "--save",
             "out.tessel",
+            "--format",
+            "asset",
             "--export",
             "hero.glb",
             "--preset",
@@ -357,9 +374,15 @@ mod batch_cli_tests {
         assert_eq!(parsed.script_path.as_deref(), Some("ops.json"));
         assert_eq!(parsed.export_dir, PathBuf::from("/tmp/out"));
         assert_eq!(parsed.save_path, Some(PathBuf::from("out.tessel")));
+        assert_eq!(parsed.save_format, tessel_ai::BatchSaveFormat::Asset);
         assert_eq!(parsed.export_filename.as_deref(), Some("hero.glb"));
         assert_eq!(parsed.preset, tessel_io::ExportPreset::Unity);
         assert!(!parsed.show_help);
+
+        let eq_fmt = parse_batch_args(&["--format=studio".into()]).unwrap();
+        assert_eq!(eq_fmt.save_format, tessel_ai::BatchSaveFormat::Studio);
+
+        assert!(parse_batch_args(&["--format".into(), "invalid".into()]).is_err());
 
         let bad = vec!["--bogus".to_string()];
         assert!(parse_batch_args(&bad).is_err());
@@ -367,19 +390,16 @@ mod batch_cli_tests {
 
     #[test]
     fn parse_mcp_args_parses_modes_and_export_dir_and_rejects_unknown() {
-        let raw: Vec<String> = vec![
-            "--export-dir=/tmp/tessel_out",
-            "--modes=lowpoly,scene,camera",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect();
+        let raw: Vec<String> = vec!["--export-dir=/tmp/tessel_out", "--modes=poly,scene,camera"]
+            .into_iter()
+            .map(String::from)
+            .collect();
         let parsed = parse_mcp_args(&raw).unwrap();
         assert_eq!(parsed.export_dir, PathBuf::from("/tmp/tessel_out"));
         assert_eq!(
             parsed.tool_modes,
             vec![
-                tessel_ai::ToolMode::LowPoly,
+                tessel_ai::ToolMode::Poly,
                 tessel_ai::ToolMode::Scene,
                 tessel_ai::ToolMode::Camera,
             ]

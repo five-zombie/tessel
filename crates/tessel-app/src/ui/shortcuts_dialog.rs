@@ -25,6 +25,10 @@ const SECTIONS: &[ShortcutSection] = &[
                 action: "Pan 3D camera target (LMB directly in Pan View mode)",
             },
             ShortcutEntry {
+                keys: "H / V (Pan View Mode)",
+                action: "Toggle Horizontal XZ / Vertical Y pan axis lock",
+            },
+            ShortcutEntry {
                 keys: "WASD / Arrows (Walk Mode)",
                 action: "Walk 3D camera horizontally (Shift to sprint, Drag to look, Esc to exit)",
             },
@@ -43,8 +47,67 @@ const SECTIONS: &[ShortcutSection] = &[
         ],
     },
     ShortcutSection {
+        title: "View Renderer Walkthrough (Read-Only)",
+        entries: &[
+            ShortcutEntry {
+                keys: "WASD / Arrows",
+                action: "Move horizontally (Camera Walk Noclip & Spawn Character Helper)",
+            },
+            ShortcutEntry {
+                keys: "Q / E (Camera Walk Noclip)",
+                action: "Move vertically down / up through walls and interiors",
+            },
+            ShortcutEntry {
+                keys: "Space (Spawn Character Helper)",
+                action: "Jump with gravity & collision (presets or custom height & step-up)",
+            },
+            ShortcutEntry {
+                keys: "C (Spawn Character Helper)",
+                action: "Toggle First-Person Eye-Cam vs Third-Person orbit view",
+            },
+            ShortcutEntry {
+                keys: "L (1st Person Eye-Cam)",
+                action: "Toggle relative mouse pointer lock for 360° look (Esc unlocks first)",
+            },
+            ShortcutEntry {
+                keys: "Shift",
+                action: "Sprint faster while inspecting in View Renderer",
+            },
+            ShortcutEntry {
+                keys: "Esc",
+                action: "Exit View Renderer and return to authoring mode",
+            },
+        ],
+    },
+    ShortcutSection {
+        title: "Studio Layout & Panels",
+        entries: &[
+            ShortcutEntry {
+                keys: "T",
+                action: "Toggle Left Toolbar",
+            },
+            ShortcutEntry {
+                keys: "N",
+                action: "Toggle Right Sidebar",
+            },
+            ShortcutEntry {
+                keys: "Ctrl/Cmd + \\",
+                action: "Toggle Clean Viewport preset vs Default layout",
+            },
+        ],
+    },
+    ShortcutSection {
         title: "3D Gizmos, Gadgets & Authoring",
         entries: &[
+            ShortcutEntry {
+                keys: "W / E / R",
+                action: "Switch 3D Transform Gizmo: Move (axes + XY/XZ/YZ planes) / Rotate / Scale",
+            },
+            ShortcutEntry {
+                keys: "Click Camera Gizmo / Target",
+                action:
+                    "Select Showcase Camera to show Move Gizmo for rig position or look-at target",
+            },
             ShortcutEntry {
                 keys: "Drag Sun Gizmo",
                 action: "Adjust directional sunlight azimuth & elevation (screen-view POV)",
@@ -87,7 +150,87 @@ const SECTIONS: &[ShortcutSection] = &[
             },
             ShortcutEntry {
                 keys: "Esc",
-                action: "Cancel active gizmo / gadget drag or close topmost modal",
+                action:
+                    "Cancel active drag, deselect camera gizmo, exit Pan/Orbit/Walk, or close modal",
+            },
+        ],
+    },
+    ShortcutSection {
+        title: "Voxel Mode (3D Voxel Sculpting)",
+        entries: &[
+            ShortcutEntry {
+                keys: "Q",
+                action: "Switch to Select / Transform Object tool (exit voxel sculpting)",
+            },
+            ShortcutEntry {
+                keys: "B / C / P",
+                action: "Select Voxel Place (B), Erase (C), or Paint (P) — click or continuous drag",
+            },
+            ShortcutEntry {
+                keys: "G / O / I",
+                action: "Select Voxel Box Fill (G, click stamp or drag-to-box), Ellipsoid (O), or Eyedropper (I)",
+            },
+            ShortcutEntry {
+                keys: "X / Y / Z (Voxel Mode)",
+                action: "Toggle 3D Voxel Mirror Symmetry on X, Y, or Z axis",
+            },
+            ShortcutEntry {
+                keys: "Shift + Drag (Box Fill)",
+                action: "Adjust vertical Y height while dragging a Box Fill region",
+            },
+        ],
+    },
+    ShortcutSection {
+        title: "Low-Poly Edit Mode (Sub-Element Editing)",
+        entries: &[
+            ShortcutEntry {
+                keys: "Tab (Low-Poly Mode)",
+                action: "Toggle between Object Mode and Edit Mode on selected mesh",
+            },
+            ShortcutEntry {
+                keys: "1 / 2 / 3 (Edit Mode)",
+                action: "Switch sub-element selection: Vertex / Edge / Face",
+            },
+            ShortcutEntry {
+                keys: "Click / Shift + Click",
+                action: "Single-select or multi-select toggle vertices, edges, or faces",
+            },
+            ShortcutEntry {
+                keys: "B (Edit Mode)",
+                action: "Cycle Marquee Box / Lasso selection (Shift adds, Ctrl/Cmd subtracts)",
+            },
+            ShortcutEntry {
+                keys: "Alt + Click (Edit Mode)",
+                action: "Select connected quad Edge-Loop or Face-Loop (Alt+Shift toggles)",
+            },
+            ShortcutEntry {
+                keys: "Scroll Wheel (Prop Drag / Loop Cut)",
+                action: "Adjust Proportional Editing radius during drag, or Loop Cut cuts on hover",
+            },
+            ShortcutEntry {
+                keys: "W / E / R (Edit Mode)",
+                action: "Move / Rotate / Scale selected sub-elements with live preview & Undo",
+            },
+            ShortcutEntry {
+                keys: "O (Edit Mode)",
+                action:
+                    "Toggle Proportional Editing falloff radius (drag viewport ring rim handle)",
+            },
+            ShortcutEntry {
+                keys: "M (Edit Mode)",
+                action: "Toggle Live Mirror-X symmetry",
+            },
+            ShortcutEntry {
+                keys: "A (Edit Mode)",
+                action: "Toggle Select All / Clear sub-element selection",
+            },
+            ShortcutEntry {
+                keys: "Extrude / Inset / Bevel / Loop Cut",
+                action: "Drag in viewport for live preview, release to commit (Esc / RMB cancels)",
+            },
+            ShortcutEntry {
+                keys: "Esc (Edit Mode)",
+                action: "Cancel active poly tool, clear selection, or exit Edit Mode",
             },
         ],
     },
@@ -108,7 +251,23 @@ const SECTIONS: &[ShortcutSection] = &[
             },
             ShortcutEntry {
                 keys: "B / E / G / I",
-                action: "Pencil / Eraser / Bucket Fill / Eyedropper tool",
+                action: "Pencil / Eraser / Paint Bucket / Eyedropper tool",
+            },
+            ShortcutEntry {
+                keys: "L / R / O / M",
+                action: "Line / Rectangle / Circle-Ellipse / Selection Marquee tool",
+            },
+            ShortcutEntry {
+                keys: "[ / ]",
+                action: "Decrease / increase Pixel Brush Size (1..=16 px)",
+            },
+            ShortcutEntry {
+                keys: "Cmd/Ctrl + C / V",
+                action: "Copy / Paste active pixel marquee selection",
+            },
+            ShortcutEntry {
+                keys: "Delete / Esc (Selection)",
+                action: "Clear pixels inside selection / clear marquee selection",
             },
             ShortcutEntry {
                 keys: "Alt + Click",

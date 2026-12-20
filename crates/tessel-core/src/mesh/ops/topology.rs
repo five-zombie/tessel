@@ -80,6 +80,8 @@ pub fn decimate_mesh(mesh: &LowPolyMesh, target_ratio: f32) -> Result<LowPolyMes
         texture: mesh.texture.clone(),
         normal_map: mesh.normal_map.clone(),
         ao_map: mesh.ao_map.clone(),
+        roughness_map: mesh.roughness_map.clone(),
+        lightmap: mesh.lightmap.clone(),
         matcap_map: mesh.matcap_map.clone(),
         face_sdf_map: mesh.face_sdf_map.clone(),
         hatching_ramp_map: mesh.hatching_ramp_map.clone(),
@@ -90,8 +92,12 @@ pub fn decimate_mesh(mesh: &LowPolyMesh, target_ratio: f32) -> Result<LowPolyMes
         uv_seams: Vec::new(),
         proxy_normals: BTreeMap::new(),
         modifiers: Vec::new(),
+        primitive_segments: None,
         version: Default::default(),
+        cached_local_bounds: Default::default(),
+        cached_bvh: Default::default(),
         smooth_shading: mesh.smooth_shading,
+        auto_smooth_angle_deg: mesh.auto_smooth_angle_deg,
         material: mesh.material,
         skin_weights: BTreeMap::new(),
         morphs: Default::default(),
@@ -316,6 +322,8 @@ pub fn bevel_mesh(mesh: &LowPolyMesh, amount: f32) -> Result<LowPolyMesh, CoreEr
         texture: mesh.texture.clone(),
         normal_map: mesh.normal_map.clone(),
         ao_map: mesh.ao_map.clone(),
+        roughness_map: mesh.roughness_map.clone(),
+        lightmap: mesh.lightmap.clone(),
         matcap_map: mesh.matcap_map.clone(),
         face_sdf_map: mesh.face_sdf_map.clone(),
         hatching_ramp_map: mesh.hatching_ramp_map.clone(),
@@ -326,8 +334,12 @@ pub fn bevel_mesh(mesh: &LowPolyMesh, amount: f32) -> Result<LowPolyMesh, CoreEr
         uv_seams: Vec::new(),
         proxy_normals: BTreeMap::new(),
         modifiers: Vec::new(),
+        primitive_segments: None,
         version: Default::default(),
+        cached_local_bounds: Default::default(),
+        cached_bvh: Default::default(),
         smooth_shading: mesh.smooth_shading,
+        auto_smooth_angle_deg: mesh.auto_smooth_angle_deg,
         material: mesh.material,
         skin_weights: BTreeMap::new(),
         morphs: Default::default(),
@@ -338,9 +350,20 @@ pub fn bevel_mesh(mesh: &LowPolyMesh, amount: f32) -> Result<LowPolyMesh, CoreEr
 /// Turns sharp corners (e.g. a Cube) into a rounded box and progressively into a smooth sphere.
 /// Clears manual skin weights (full rebuild reindexes every vertex).
 pub fn smooth_subdivide_mesh(mesh: &LowPolyMesh) -> Result<LowPolyMesh, CoreError> {
-    if mesh.faces.is_empty() || mesh.faces.len() > 8_000 {
+    smooth_subdivide_mesh_with_limit(mesh, None)
+}
+
+/// Applies one iteration of Catmull-Clark smooth subdivision to `mesh`, enforcing an optional
+/// Polycount Guard triangle cap (`max_triangles`, bounded by `ABSOLUTE_POLYGUARD_MAX_TRIANGLES`) (`D2c`).
+pub fn smooth_subdivide_mesh_with_limit(
+    mesh: &LowPolyMesh,
+    max_triangles: Option<usize>,
+) -> Result<LowPolyMesh, CoreError> {
+    if mesh.faces.is_empty() {
         return Err(CoreError::OutOfBounds);
     }
+    crate::mesh::polyguard::evaluate_smooth_subdivide_guard(mesh, 1, max_triangles)
+        .into_result()?;
 
     let num_verts = mesh.vertices.len();
     let num_faces = mesh.faces.len();
@@ -467,6 +490,8 @@ pub fn smooth_subdivide_mesh(mesh: &LowPolyMesh) -> Result<LowPolyMesh, CoreErro
         texture: mesh.texture.clone(),
         normal_map: mesh.normal_map.clone(),
         ao_map: mesh.ao_map.clone(),
+        roughness_map: mesh.roughness_map.clone(),
+        lightmap: mesh.lightmap.clone(),
         matcap_map: mesh.matcap_map.clone(),
         face_sdf_map: mesh.face_sdf_map.clone(),
         hatching_ramp_map: mesh.hatching_ramp_map.clone(),
@@ -477,8 +502,12 @@ pub fn smooth_subdivide_mesh(mesh: &LowPolyMesh) -> Result<LowPolyMesh, CoreErro
         uv_seams: Vec::new(),
         proxy_normals: BTreeMap::new(),
         modifiers: Vec::new(),
+        primitive_segments: None,
         version: Default::default(),
+        cached_local_bounds: Default::default(),
+        cached_bvh: Default::default(),
         smooth_shading: mesh.smooth_shading,
+        auto_smooth_angle_deg: mesh.auto_smooth_angle_deg,
         material: mesh.material,
         skin_weights: BTreeMap::new(),
         morphs: Default::default(),
@@ -535,6 +564,8 @@ pub fn join_meshes(
         texture: first.texture.clone(),
         normal_map: first.normal_map.clone(),
         ao_map: first.ao_map.clone(),
+        roughness_map: first.roughness_map.clone(),
+        lightmap: first.lightmap.clone(),
         matcap_map: first.matcap_map.clone(),
         face_sdf_map: first.face_sdf_map.clone(),
         hatching_ramp_map: first.hatching_ramp_map.clone(),
@@ -545,8 +576,12 @@ pub fn join_meshes(
         uv_seams: first.uv_seams.clone(),
         proxy_normals: first.proxy_normals.clone(),
         modifiers: Vec::new(),
+        primitive_segments: None,
         version: Default::default(),
+        cached_local_bounds: Default::default(),
+        cached_bvh: Default::default(),
         smooth_shading: first.smooth_shading,
+        auto_smooth_angle_deg: first.auto_smooth_angle_deg,
         material: first.material,
         skin_weights: BTreeMap::new(),
         morphs: Default::default(),
@@ -685,6 +720,7 @@ pub fn weld_vertices(
     let mut out = mesh.clone();
     out.vertices = new_verts;
     out.faces = new_faces;
+    out.invalidate_bounds();
     if removed > 0 {
         out.skin_weights.clear();
         out.morphs.clear();
@@ -737,6 +773,9 @@ pub struct MeshRayHit {
 
 /// Möller–Trumbore raycast returning closest hit face, 3D point, normal, and box-atlas UV.
 pub fn raycast_mesh_hit(mesh: &LowPolyMesh, ray_origin: Vec3, ray_dir: Vec3) -> Option<MeshRayHit> {
+    if !ray_origin.is_finite() || !ray_dir.is_finite() {
+        return None;
+    }
     let dir = ray_dir.normalize_or_zero();
     if dir.length_squared() < 1e-6 {
         return None;
@@ -807,4 +846,48 @@ fn ray_triangle_intersect(orig: Vec3, dir: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -
     }
     let t = f * e2.dot(q);
     (t > eps).then_some(t)
+}
+
+/// Counts boundary (unshared) edges across all faces with at least 3 vertices.
+pub fn count_mesh_boundary_edges(mesh: &LowPolyMesh) -> usize {
+    let mut counts: BTreeMap<(usize, usize), u32> = BTreeMap::new();
+    for face in &mesh.faces {
+        let len = face.vertices.len();
+        if len < 3 {
+            continue;
+        }
+        for i in 0..len {
+            let a = face.vertices[i];
+            let b = face.vertices[(i + 1) % len];
+            let key = if a < b { (a, b) } else { (b, a) };
+            *counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    counts.values().filter(|&&c| c == 1).count()
+}
+
+/// Computes `(centroid, area_weighted_unit_normal)` for face `fi` if all vertex indices are valid.
+pub(crate) fn face_centroid_and_normal(mesh: &LowPolyMesh, fi: usize) -> Option<(Vec3, Vec3)> {
+    let f = mesh.faces.get(fi)?;
+    let n = f.vertices.len();
+    if n < 3 {
+        return None;
+    }
+    let mut c = Vec3::ZERO;
+    for &vi in &f.vertices {
+        let p = *mesh.vertices.get(vi)?;
+        if !p.is_finite() {
+            return None;
+        }
+        c += p;
+    }
+    c /= n as f32;
+    let p0 = *mesh.vertices.get(f.vertices[0])?;
+    let mut area = Vec3::ZERO;
+    for k in 1..(n - 1) {
+        let p1 = *mesh.vertices.get(f.vertices[k])?;
+        let p2 = *mesh.vertices.get(f.vertices[k + 1])?;
+        area += (p1 - p0).cross(p2 - p0);
+    }
+    Some((c, area.normalize_or_zero()))
 }

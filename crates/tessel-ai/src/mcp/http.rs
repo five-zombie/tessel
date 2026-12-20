@@ -347,6 +347,21 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn parse_strict_ascii_port(port: &str) -> Option<u16> {
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    port.parse::<u16>().ok().filter(|&n| n > 0)
+}
+
+fn parse_strict_content_length(raw: &str) -> Option<usize> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<usize>().ok()
+}
+
 fn is_loopback_host(host: &str) -> bool {
     let trimmed = host.trim();
     if trimmed.is_empty() {
@@ -362,14 +377,14 @@ fn is_loopback_host(host: &str) -> bool {
         return after.is_empty()
             || after
                 .strip_prefix(':')
-                .is_some_and(|p| p.parse::<u16>().is_ok_and(|n| n > 0));
+                .is_some_and(|p| parse_strict_ascii_port(p).is_some());
     }
     let (name, port) = match trimmed.split_once(':') {
         Some((n, p)) => (n, Some(p)),
         None => (trimmed, None),
     };
     if let Some(p) = port {
-        if !p.parse::<u16>().is_ok_and(|n| n > 0) {
+        if parse_strict_ascii_port(p).is_none() {
             return false;
         }
     }
@@ -410,10 +425,20 @@ fn is_heavy_tool_name(tool_name: &str) -> bool {
             | "viewport_screenshot_grid"
             | "viewport_render_bookmarks"
             | "project_export"
+            | "project_open"
+            | "project_save"
+            | "project_import_module"
+            | "project_convert_legacy"
             | "scene_batch"
+            | "tessel_change"
             | "mesh_bake_maps"
             | "mesh_bake_vat"
             | "mesh_fill_smart_material"
+            | "mesh_boolean"
+            | "mesh_bridge"
+            | "mesh_unwrap_auto"
+            | "mesh_smooth_subdivide"
+            | "voxel_convert_to_lowpoly"
     )
 }
 
@@ -423,17 +448,23 @@ fn request_timeout_for_payload(payload: &Value) -> Duration {
 }
 
 fn request_timeout_for_payload_with_config(payload: &Value, config: LiveMcpHttpConfig) -> Duration {
-    let is_tool_call = payload
-        .get("method")
-        .and_then(Value::as_str)
-        .is_some_and(|m| m == "tools/call");
-    if is_tool_call {
+    let method = payload.get("method").and_then(Value::as_str).unwrap_or("");
+    if method == "tools/call" {
         let tool_name = payload
             .get("params")
             .and_then(|p| p.get("name"))
             .and_then(Value::as_str)
             .unwrap_or("");
         if is_heavy_tool_name(tool_name) {
+            return config.heavy_timeout;
+        }
+    } else if method == "resources/read" {
+        let uri = payload
+            .get("params")
+            .and_then(|p| p.get("uri"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if uri == "tessel://viewport/preview" {
             return config.heavy_timeout;
         }
     }
@@ -473,6 +504,9 @@ fn timeout_hint_for_tool(tool_name: &str) -> &'static str {
         "viewport_screenshot" | "viewport_screenshot_grid" => {
             "Retry with draft_mode=true, render_scale=0.5, format='jpeg', quality=75, or chunked=true to stay well under proxy timeouts."
         }
+        "tessel://viewport/preview" => {
+            "Enable draft_mode or call viewport_screenshot with draft_mode=true, render_scale=0.5, format='jpeg', or chunked=true."
+        }
         "viewport_render_bookmarks" => {
             "Pass prefix to save files instead of inline images, reduce bookmark count, or use draft_mode=true, render_scale=0.5, and format='jpeg'."
         }
@@ -482,8 +516,19 @@ fn timeout_hint_for_tool(tool_name: &str) -> &'static str {
         "scene_batch" => {
             "Split large batches into smaller chunks (e.g. 32-64 calls) and pass compact=true."
         }
-        "project_export" | "mesh_bake_maps" | "mesh_bake_vat" | "mesh_fill_smart_material" => {
-            "Reduce texture resolution or mesh complexity, or split the operation into smaller steps."
+        "tessel_change" => {
+            "Reduce max_targets (e.g. 50-100) or execution_deadline_ms and paginate with cursor/next_cursor."
+        }
+        "project_import_module" | "project_convert_legacy" | "project_open" | "project_save" => {
+            "Large modular bundles or legacy archives may take longer; retry or split heavy groups into smaller .tessel modules."
+        }
+        "project_export"
+        | "mesh_bake_maps"
+        | "mesh_bake_vat"
+        | "mesh_fill_smart_material"
+        | "mesh_unwrap_auto"
+        | "mesh_smooth_subdivide" => {
+            "Reduce texture resolution, subdivision iterations, or mesh complexity, or decimate the mesh first."
         }
         _ => "The studio main thread did not finish in time; verify Tessel is responsive and retry.",
     }
@@ -683,9 +728,9 @@ fn handle_http_connection(
             if content_length.is_some() {
                 bad_framing = true;
             } else {
-                match v.trim().parse::<usize>() {
-                    Ok(n) => content_length = Some(n),
-                    Err(_) => bad_framing = true,
+                match parse_strict_content_length(v) {
+                    Some(n) => content_length = Some(n),
+                    None => bad_framing = true,
                 }
             }
         } else if k.eq_ignore_ascii_case("transfer-encoding") {
@@ -869,6 +914,9 @@ fn handle_http_connection(
         }
     };
 
+    let payload =
+        crate::translator::dispatch::normalize_mcp_tools_call_request(&payload).unwrap_or(payload);
+
     let timeout = request_timeout_for_payload_with_config(&payload, config);
     let is_notification = payload
         .get("method")
@@ -886,6 +934,16 @@ fn handle_http_connection(
         .get("params")
         .and_then(|p| p.get("name"))
         .and_then(Value::as_str)
+        .or_else(|| {
+            if payload.get("method").and_then(Value::as_str) == Some("resources/read") {
+                payload
+                    .get("params")
+                    .and_then(|p| p.get("uri"))
+                    .and_then(Value::as_str)
+            } else {
+                None
+            }
+        })
         .or_else(|| payload.get("method").and_then(Value::as_str))
         .unwrap_or("unknown");
     let tool_label = sanitize_tool_label(raw_tool_label);
@@ -1371,7 +1429,15 @@ mod tests {
             "viewport_screenshot_grid",
             "viewport_render_bookmarks",
             "scene_batch",
+            "tessel_change",
             "project_export",
+            "project_open",
+            "project_save",
+            "project_import_module",
+            "project_convert_legacy",
+            "mesh_boolean",
+            "mesh_bridge",
+            "voxel_convert_to_lowpoly",
         ] {
             let req = json!({
                 "jsonrpc": "2.0",
@@ -1386,6 +1452,17 @@ mod tests {
                 "must stay below 75s Cloudflare budget"
             );
         }
+
+        let preview_res_req = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "resources/read",
+            "params": { "uri": "tessel://viewport/preview" }
+        });
+        assert_eq!(
+            request_timeout_for_payload(&preview_res_req),
+            HEAVY_MCP_TIMEOUT
+        );
 
         let inspect_req = json!({
             "jsonrpc": "2.0",
@@ -1667,7 +1744,16 @@ mod tests {
             format!(
                 "POST /mcp HTTP/1.1\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\n\r\n{{}}"
             ),
+            // D17-01: RFC 9110 §8.6 rejects signed Content-Length (+2).
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Length: +2\r\n\r\n{{}}"
+            ),
         ];
+        // D17-01: Reject signed port in Host header.
+        assert!(!is_loopback_host("127.0.0.1:+8080"));
+        assert!(!is_loopback_host("[::1]:+8080"));
+        assert!(is_loopback_host("127.0.0.1:8080"));
+        assert!(is_loopback_host("[::1]:8080"));
         for raw in malformed_cases {
             let mut s = std::net::TcpStream::connect(&addr).unwrap();
             s.write_all(raw.as_bytes()).unwrap();

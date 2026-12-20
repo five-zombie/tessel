@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import os
 import re
+import stat
 import sys
 from pathlib import Path
 
@@ -32,10 +34,18 @@ def _read_bounded_text(path: Path, label: str) -> str:
     """Read a regular UTF-8 file up to MAX_FILE_BYTES without following symlinks."""
     if path.is_symlink():
         raise ValueError(f"{label} must not be a symlink: {path}")
-    size = path.stat().st_size
-    if size > MAX_FILE_BYTES:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{label} must be a regular file: {path}")
+        if st.st_size > MAX_FILE_BYTES:
+            raise ValueError(f"{label} exceeds maximum size ({MAX_FILE_BYTES} bytes): {path}")
+        raw = fh.read(MAX_FILE_BYTES + 1)
+    if len(raw) > MAX_FILE_BYTES:
         raise ValueError(f"{label} exceeds maximum size ({MAX_FILE_BYTES} bytes): {path}")
-    return path.read_text(encoding="utf-8")
+    return raw.decode("utf-8")
 DEFINITIVE_TERMS = (
     "already implemented",
     "implemented",
@@ -248,7 +258,7 @@ def validate(path: Path) -> list[str]:
 
             claim = data_row[positions["claim"]]
             evidence = data_row[positions["evidence"]]
-            status = data_row[positions["status"]].upper()
+            status = data_row[positions["status"]].strip().strip("`").strip().upper()
             validation = data_row[positions["validation"]]
 
             if not claim:

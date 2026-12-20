@@ -13,6 +13,8 @@ pub enum ToolIcon {
     Fill,
     Line,
     Rect,
+    Circle,
+    Marquee,
     Eyedropper,
     Place,
     Brush,
@@ -74,13 +76,16 @@ pub enum ToolIcon {
     Stop,
     NewProject,
     Hand,
-    Pan,
+    PanHorizontal,
+    PanVertical,
     Walk,
     Select,
     Sun,
     SceneCamera,
     CameraGizmo,
     Keyboard,
+    LoopCut,
+    Orbit,
 }
 
 impl ToolIcon {
@@ -94,6 +99,8 @@ impl ToolIcon {
             Self::Fill => r::PAINT_BUCKET,
             Self::Line => r::LINE_SEGMENT,
             Self::Rect => r::RECTANGLE,
+            Self::Circle => r::CIRCLE,
+            Self::Marquee => r::SELECTION,
             Self::Eyedropper => r::EYEDROPPER,
             Self::Place => r::CUBE,
             Self::Brush => r::PAINT_BRUSH,
@@ -114,7 +121,7 @@ impl ToolIcon {
             Self::Smooth => r::WAVE_SINE,
             Self::Decimate => r::SCISSORS,
             Self::ShadeSmooth => r::CIRCLE_HALF,
-            Self::ToVoxel => r::EXPORT,
+            Self::ToVoxel => r::GRID_FOUR,
             Self::ToMesh => r::ARROW_SQUARE_OUT,
             Self::BipedRig => r::PERSON_SIMPLE,
             Self::AxisX => "X",
@@ -154,26 +161,31 @@ impl ToolIcon {
             Self::Reset => r::ARROW_COUNTER_CLOCKWISE,
             Self::Stop => r::STOP,
             Self::NewProject => r::FILE_PLUS,
-            Self::Hand => r::HAND,
-            Self::Pan => r::ARROWS_OUT_CARDINAL,
+            Self::Hand => r::ARROWS_OUT_CARDINAL,
+            Self::PanHorizontal => r::ARROWS_LEFT_RIGHT,
+            Self::PanVertical => r::ARROWS_DOWN_UP,
             Self::Walk => r::PERSON_SIMPLE_WALK,
             Self::Select => r::CURSOR,
             Self::Sun => r::SUN,
             Self::SceneCamera => r::VIDEO_CAMERA,
             Self::CameraGizmo => r::APERTURE,
             Self::Keyboard => r::KEYBOARD,
+            Self::LoopCut => r::INTERSECT,
+            Self::Orbit => r::GLOBE,
         }
     }
 }
 
 /// Every icon, for the headless paint smoke test below.
 #[cfg(test)]
-pub const ALL: [ToolIcon; 73] = [
+pub const ALL: [ToolIcon; 78] = [
     ToolIcon::Pencil,
     ToolIcon::Eraser,
     ToolIcon::Fill,
     ToolIcon::Line,
     ToolIcon::Rect,
+    ToolIcon::Circle,
+    ToolIcon::Marquee,
     ToolIcon::Eyedropper,
     ToolIcon::Place,
     ToolIcon::Brush,
@@ -235,13 +247,16 @@ pub const ALL: [ToolIcon; 73] = [
     ToolIcon::Stop,
     ToolIcon::NewProject,
     ToolIcon::Hand,
-    ToolIcon::Pan,
+    ToolIcon::PanHorizontal,
+    ToolIcon::PanVertical,
     ToolIcon::Walk,
     ToolIcon::Select,
     ToolIcon::Sun,
     ToolIcon::SceneCamera,
     ToolIcon::CameraGizmo,
     ToolIcon::Keyboard,
+    ToolIcon::LoopCut,
+    ToolIcon::Orbit,
 ];
 
 /// One clickable toolbar cell. To add a button, push one of these into a
@@ -263,13 +278,15 @@ pub enum ToolbarAction {
     Primitive(tessel_core::PrimitiveKind),
     CreateTerrain,
     ConvertToVoxel,
-    ConvertToMesh,
     TogglePaint,
     LoadTexture { normal: bool },
     FillTexture,
     Extrude,
     Inset,
     Bevel,
+    LoopCut,
+    BillboardDialog,
+    AutoUnwrapDialog,
     Smooth,
     Decimate,
     ToggleShade,
@@ -376,29 +393,50 @@ pub fn icon_button(ui: &mut Ui, icon: ToolIcon, tooltip: &str, active: bool) -> 
     ui.add(btn).on_hover_text(tooltip).clicked()
 }
 
-/// A titled 2-column group of icon buttons. Returns the clicked action, if
-/// any. To add a button, push one more [`IconItem`] into the group's list.
+/// A titled 2-column (or 1-column when in slim rail) group of icon buttons.
+/// Returns the clicked action, if any.
 pub fn icon_group(ui: &mut Ui, id: &str, title: &str, items: &[IconItem]) -> Option<ToolbarAction> {
+    let slim = ui.available_width() < 76.0;
     ui.label(
         egui::RichText::new(title)
-            .size(10.0)
+            .size(if slim { 8.5 } else { 10.0 })
             .color(tokens::ON_SURFACE_VARIANT),
     );
     ui.add_space(2.0);
     let mut clicked = None;
+    let cols = if slim { 1 } else { 2 };
+    let btn_size = if slim {
+        Vec2::new(36.0, 26.0)
+    } else {
+        Vec2::new(46.0, 30.0)
+    };
     egui::Grid::new(id)
-        .num_columns(2)
+        .num_columns(cols)
         .spacing(Vec2::new(4.0, 4.0))
         .show(ui, |ui| {
             for (i, item) in items.iter().enumerate() {
-                if icon_button(ui, item.icon, item.tip, item.active) {
-                    clicked = Some(item.action);
+                if !slim {
+                    if icon_button(ui, item.icon, item.tip, item.active) {
+                        clicked = Some(item.action);
+                    }
+                } else {
+                    let btn = egui::Button::new(
+                        egui::RichText::new(item.icon.glyph())
+                            .size(16.0)
+                            .color(button_ink(item.active)),
+                    )
+                    .min_size(btn_size)
+                    .fill(button_fill(item.active))
+                    .corner_radius(egui::CornerRadius::same(4));
+                    if ui.add(btn).on_hover_text(item.tip).clicked() {
+                        clicked = Some(item.action);
+                    }
                 }
-                if i % 2 == 1 {
+                if cols == 1 || i % 2 == 1 {
                     ui.end_row();
                 }
             }
-            if items.len() % 2 == 1 {
+            if cols == 2 && items.len() % 2 == 1 {
                 ui.end_row();
             }
         });
@@ -410,24 +448,29 @@ pub fn icon_group(ui: &mut Ui, id: &str, title: &str, items: &[IconItem]) -> Opt
 /// a `PixelTool` variant without an icon fails the build.
 pub fn pixel_tool_icon(tool: tessel_core::PixelTool) -> (ToolIcon, &'static str) {
     match tool {
-        tessel_core::PixelTool::Pencil => (ToolIcon::Pencil, tool.label()),
-        tessel_core::PixelTool::Eraser => (ToolIcon::Eraser, tool.label()),
-        tessel_core::PixelTool::Fill => (ToolIcon::Fill, tool.label()),
-        tessel_core::PixelTool::Line => (ToolIcon::Line, tool.label()),
-        tessel_core::PixelTool::Rect => (ToolIcon::Rect, tool.label()),
-        tessel_core::PixelTool::Eyedropper => (ToolIcon::Eyedropper, tool.label()),
+        tessel_core::PixelTool::Pencil => (ToolIcon::Pencil, "Pencil (B)"),
+        tessel_core::PixelTool::Eraser => (ToolIcon::Eraser, "Eraser (E)"),
+        tessel_core::PixelTool::Fill => (ToolIcon::Fill, "Paint Bucket / Fill (G)"),
+        tessel_core::PixelTool::Line => (ToolIcon::Line, "Line (L)"),
+        tessel_core::PixelTool::Rect => (ToolIcon::Rect, "Rectangle (R)"),
+        tessel_core::PixelTool::Circle => (ToolIcon::Circle, "Circle / Ellipse (O)"),
+        tessel_core::PixelTool::Select => (ToolIcon::Marquee, "Selection Marquee (M)"),
+        tessel_core::PixelTool::Eyedropper => (ToolIcon::Eyedropper, "Eyedropper (I / Alt+Click)"),
     }
 }
 
 /// Icon plus tooltip for a voxel tool (exhaustive, same as above).
 pub fn voxel_tool_icon(tool: tessel_core::VoxelTool) -> (ToolIcon, &'static str) {
     match tool {
-        tessel_core::VoxelTool::Place => (ToolIcon::Place, tool.label()),
-        tessel_core::VoxelTool::Erase => (ToolIcon::Eraser, tool.label()),
-        tessel_core::VoxelTool::Paint => (ToolIcon::Brush, tool.label()),
-        tessel_core::VoxelTool::BoxFill => (ToolIcon::BoxFill, tool.label()),
-        tessel_core::VoxelTool::EllipsoidFill => (ToolIcon::Sphere, tool.label()),
-        tessel_core::VoxelTool::Eyedropper => (ToolIcon::Eyedropper, tool.label()),
+        tessel_core::VoxelTool::Place => (ToolIcon::Place, "Place Voxel (B) — click or drag"),
+        tessel_core::VoxelTool::Erase => (ToolIcon::Eraser, "Erase Voxel (C) — click or drag"),
+        tessel_core::VoxelTool::Paint => (ToolIcon::Brush, "Paint Voxel (P) — click or drag"),
+        tessel_core::VoxelTool::BoxFill => (
+            ToolIcon::BoxFill,
+            "Box Fill (G) — click stamp or drag-to-box",
+        ),
+        tessel_core::VoxelTool::EllipsoidFill => (ToolIcon::Sphere, "Ellipsoid Fill (O)"),
+        tessel_core::VoxelTool::Eyedropper => (ToolIcon::Eyedropper, "Eyedropper (I / Alt+Click)"),
     }
 }
 
@@ -449,8 +492,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_tool_icons_paint_without_panic() {
+    fn all_tool_icons_paint_without_panic_and_have_valid_font_glyphs() {
         let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+        ctx.set_fonts(fonts);
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -476,6 +522,32 @@ mod tests {
                     let (icon, tip) = primitive_icon(kind);
                     let _ = icon_button(ui, icon, tip, false);
                 }
+                // F5: Verify every ToolIcon glyph resolves to a real non-fallback glyph in the loaded font.
+                let font_id = egui::FontId::proportional(14.0);
+                ui.fonts(|fonts| {
+                    for icon in ALL {
+                        let glyph = icon.glyph();
+                        assert!(!glyph.is_empty(), "{icon:?} has empty glyph");
+                        for ch in glyph.chars() {
+                            let galley = fonts.layout_no_wrap(
+                                ch.to_string(),
+                                font_id.clone(),
+                                egui::Color32::WHITE,
+                            );
+                            let missing = galley
+                                .rows
+                                .first()
+                                .and_then(|r| r.glyphs.first())
+                                .map(|g| g.chr == '\u{FFFD}' || g.uv_rect.size == egui::Vec2::ZERO)
+                                .unwrap_or(true);
+                            assert!(
+                                !missing,
+                                "ToolIcon::{icon:?} glyph U+{:04X} is missing from loaded fonts (would render as tofu box)",
+                                ch as u32
+                            );
+                        }
+                    }
+                });
             });
         });
     }

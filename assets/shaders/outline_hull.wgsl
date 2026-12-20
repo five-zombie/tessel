@@ -1,16 +1,16 @@
 // Composed by `tessel-render::shaders::outline_hull_wgsl` with:
-// `common/camera_uniform.wgsl`, `common/shadow_map_uniform.wgsl`.
+// `common/camera_uniform.wgsl`, `common/shadow_map_uniform.wgsl`, `common/model_transform.wgsl`.
 
 @group(1) @binding(0)
 var<uniform> shadow_map: ShadowMapUniform;
 
+@group(2) @binding(0)
+var<storage, read> model_matrices: array<GpuModelMatrix>;
+
 struct VertexIn {
     @location(0) position: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) palette_uv: vec2<f32>,
-    @location(3) ao: f32,
-    @location(4) tangent: vec4<f32>,
-    @location(5) outline_normal: vec3<f32>,
+    @location(1) normal_ao: vec4<f32>,
+    @location(3) outline_normal: vec4<f32>,
 };
 
 struct VertexOut {
@@ -20,9 +20,13 @@ struct VertexOut {
 };
 
 @vertex
-fn vs_main(in: VertexIn) -> VertexOut {
+fn vs_main(in: VertexIn, inst: InstanceIn) -> VertexOut {
+    let base_model = model_matrices[inst.model_index].model;
+    let world_mat = compose_instance_world_matrix(base_model, inst);
+    let world_pos = (world_mat * vec4<f32>(in.position, 1.0)).xyz;
+
     var out: VertexOut;
-    let dist = length(camera.camera_pos.xyz - in.position);
+    let dist = length(camera.camera_pos.xyz - world_pos);
     let dist_scale = clamp(shadow_map.sky_horizon_outline.w, 0.0, 0.5);
     let is_ortho = abs(camera.view_proj[0][3]) < 1e-6
         && abs(camera.view_proj[1][3]) < 1e-6
@@ -33,11 +37,12 @@ fn vs_main(in: VertexIn) -> VertexOut {
     let blend = clamp(dist_scale * 2.0, 0.0, 1.0);
     let scale_factor = select(mix(1.0, persp_ratio, blend), 1.0, is_ortho);
     let width = shadow_map.npr_params.y * scale_factor;
-    let smooth_len = length(in.outline_normal);
-    let raw_n = select(in.normal, in.outline_normal, smooth_len > 1e-5);
-    let n_len = length(raw_n);
-    let n_dir = select(vec3<f32>(0.0), raw_n / max(n_len, 1e-5), n_len > 1e-5);
-    let extruded = in.position + n_dir * width;
+    let smooth_len = length(in.outline_normal.xyz);
+    let local_n = select(in.normal_ao.xyz, in.outline_normal.xyz, smooth_len > 1e-5);
+    let world_n = transform_world_normal(world_mat, local_n);
+    let n_len = length(world_n);
+    let n_dir = select(vec3<f32>(0.0), world_n / max(n_len, 1e-5), n_len > 1e-5);
+    let extruded = world_pos + n_dir * width;
     out.clip_pos = camera.view_proj * vec4<f32>(extruded, 1.0);
     out.dist = dist;
     out.world_y = extruded.y;

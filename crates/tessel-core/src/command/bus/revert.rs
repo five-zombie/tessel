@@ -1,4 +1,6 @@
 #![allow(unused_imports)]
+use std::sync::Arc;
+
 use glam::Quat;
 use serde::{Deserialize, Serialize};
 
@@ -21,20 +23,63 @@ fn remove_node_data(scene: &mut SceneState, id: NodeId) {
     scene.nodes.remove(&id);
     scene.pixel_canvases.remove(&id);
     scene.voxel_volumes.remove(&id);
+    scene.voxel_flipbooks.remove(&id);
     scene.lowpoly_meshes.remove(&id);
     scene.node_extras.remove(&id);
     scene.collision_hulls.remove(&id);
     scene.mesh_instances.remove(&id);
+    scene.mesh_instance_tints.remove(&id);
     scene.node_material_overrides.remove(&id);
     scene.scene_lights.remove(&id);
+    scene.decals.remove(&id);
+    for entry in scene.render_refs.values_mut() {
+        let mut touched = false;
+        if entry.root_node_id == Some(id) {
+            entry.root_node_id = None;
+            touched = true;
+        }
+        if entry.member_node_ids.remove(&id) {
+            touched = true;
+        }
+        if touched {
+            entry.dirty = true;
+        }
+    }
     scene.rollback_node_id(id);
+}
+
+fn can_revert_under_view_renderer(delta: &UndoDelta, active: &mut bool) -> bool {
+    match delta {
+        UndoDelta::RestoreViewRenderer(prev) => {
+            *active = prev.active;
+            true
+        }
+        UndoDelta::Transaction(deltas) => {
+            for d in deltas.iter().rev() {
+                if !can_revert_under_view_renderer(d, active) {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => !*active,
+    }
 }
 
 impl UndoDelta {
     pub fn revert(&self, scene: &mut SceneState) -> Result<(), CoreError> {
+        if scene.view_renderer.active {
+            let mut active = true;
+            if !can_revert_under_view_renderer(self, &mut active) {
+                return Err(CoreError::ViewRendererReadOnly);
+            }
+        }
         match self {
             Self::RestoreMode(mode) => {
                 scene.active_mode = *mode;
+                if *mode != AppMode::LowPoly {
+                    scene.mesh_edit_mode = crate::mesh::MeshEditMode::Object;
+                }
             }
             Self::RemoveNode {
                 id,
@@ -43,14 +88,17 @@ impl UndoDelta {
                 if let Some(rig) = scene.character_rig.as_mut() {
                     rig.bindings.retain(|b| b.node_id != *id);
                     rig.unrigged_nodes.remove(id);
+                    rig.smooth_skinned_voxel_nodes.remove(id);
                 }
                 remove_node_data(scene, *id);
                 scene.selected_node = *previous_selection;
+                scene.prune_mesh_selection();
             }
             Self::RestoreNode {
                 node,
                 pixel_canvas,
                 voxel_volume,
+                voxel_flipbook,
                 lowpoly_mesh,
                 previous_selection,
                 previous_selected_face,
@@ -59,8 +107,12 @@ impl UndoDelta {
                 previous_extras,
                 previous_collision_hull,
                 previous_mesh_instances,
+                previous_mesh_instance_tints,
                 previous_material_override,
                 previous_light,
+                previous_decal,
+                previous_render_refs,
+                removed_render_ref,
             } => {
                 if let Some(canvas) = pixel_canvas {
                     scene.pixel_canvases.insert(node.id, (**canvas).clone());
@@ -68,8 +120,11 @@ impl UndoDelta {
                 if let Some(volume) = voxel_volume {
                     scene.voxel_volumes.insert(node.id, (**volume).clone());
                 }
+                if let Some(fb) = voxel_flipbook {
+                    scene.voxel_flipbooks.insert(node.id, (**fb).clone());
+                }
                 if let Some(mesh) = lowpoly_mesh {
-                    scene.lowpoly_meshes.insert(node.id, (**mesh).clone());
+                    scene.lowpoly_meshes.insert(node.id, Arc::clone(mesh));
                 }
                 let restored_id = node.id;
                 scene.nodes.insert(restored_id, (**node).clone());
@@ -82,11 +137,33 @@ impl UndoDelta {
                 if let Some(inst) = previous_mesh_instances {
                     scene.mesh_instances.insert(restored_id, inst.clone());
                 }
+                if let Some(tints) = previous_mesh_instance_tints {
+                    scene.mesh_instance_tints.insert(restored_id, tints.clone());
+                }
                 if let Some(ov) = previous_material_override {
                     scene.node_material_overrides.insert(restored_id, *ov);
                 }
                 if let Some(light) = previous_light {
                     scene.scene_lights.insert(restored_id, *light);
+                }
+                if let Some(decal) = previous_decal {
+                    scene.decals.insert(restored_id, decal.clone());
+                }
+                if let Some((gp, prev_entry)) = removed_render_ref {
+                    let mut restored_entry = (**prev_entry).clone();
+                    restored_entry.dirty = true;
+                    scene.render_refs.insert(gp.clone(), restored_entry);
+                }
+                for (group_path, was_root, was_member) in previous_render_refs {
+                    if let Some(entry) = scene.render_refs.get_mut(group_path) {
+                        if *was_root {
+                            entry.root_node_id = Some(restored_id);
+                        }
+                        if *was_member {
+                            entry.member_node_ids.insert(restored_id);
+                        }
+                        entry.dirty = true;
+                    }
                 }
                 for child_id in orphaned_children {
                     if let Some(child) = scene.nodes.get_mut(child_id) {
@@ -98,9 +175,21 @@ impl UndoDelta {
                 }
                 scene.selected_node = *previous_selection;
                 scene.selected_face = *previous_selected_face;
+                scene
+                    .mesh_selection
+                    .set_single_face(*previous_selected_face);
+                scene.prune_mesh_selection();
             }
             Self::RestoreSelection(prev) => {
+                let changed = scene.selected_node != *prev;
                 scene.selected_node = *prev;
+                if changed {
+                    scene.selected_face = None;
+                    scene.mesh_selection.clear();
+                    if prev.is_none_or(|id| !scene.lowpoly_meshes.contains_key(&id)) {
+                        scene.mesh_edit_mode = crate::mesh::MeshEditMode::Object;
+                    }
+                }
             }
             Self::RestoreNodeTransform { node_id, previous } => {
                 let node = scene
@@ -109,12 +198,28 @@ impl UndoDelta {
                     .ok_or(CoreError::NodeNotFound(*node_id))?;
                 node.transform = *previous;
             }
-            Self::RestoreNodeParent { node_id, previous } => {
+            Self::RestoreNodeParent {
+                node_id,
+                previous,
+                moved_render_refs,
+            } => {
                 let node = scene
                     .nodes
                     .get_mut(node_id)
                     .ok_or(CoreError::NodeNotFound(*node_id))?;
                 node.parent = *previous;
+                for (sid, prev_owner, new_owner) in moved_render_refs {
+                    if let Some(new_entry) = scene.render_refs.get_mut(new_owner) {
+                        new_entry.member_node_ids.remove(sid);
+                        new_entry.dirty = true;
+                    }
+                    if let Some(old_gp) = prev_owner {
+                        if let Some(old_entry) = scene.render_refs.get_mut(old_gp) {
+                            old_entry.member_node_ids.insert(*sid);
+                            old_entry.dirty = true;
+                        }
+                    }
+                }
             }
             Self::RestoreLightDirection { azimuth, elevation } => {
                 scene.light_azimuth = *azimuth;
@@ -267,17 +372,20 @@ impl UndoDelta {
                 node_id,
                 previous_mesh,
             } => {
-                scene.lowpoly_meshes.insert(*node_id, previous_mesh.clone());
+                scene
+                    .lowpoly_meshes
+                    .insert(*node_id, Arc::clone(previous_mesh));
             }
             Self::RestoreMeshTexturePixels {
                 node_id,
                 was_none,
                 previous_pixels,
             } => {
-                let mesh = scene
+                let mesh_arc = scene
                     .lowpoly_meshes
                     .get_mut(node_id)
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+                let mesh = LowPolyMesh::cow_mut(mesh_arc);
                 if *was_none {
                     mesh.texture = None;
                 } else if let Some(tex) = &mut mesh.texture {
@@ -285,48 +393,68 @@ impl UndoDelta {
                 }
             }
             Self::RestoreMeshTextureFull { node_id, previous } => {
-                let mesh = scene
+                let mesh_arc = scene
                     .lowpoly_meshes
                     .get_mut(node_id)
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
-                mesh.texture = previous.clone();
+                LowPolyMesh::cow_mut(mesh_arc).texture = previous.as_deref().cloned();
             }
             Self::RestoreMeshNormalMap { node_id, previous } => {
-                let mesh = scene
+                let mesh_arc = scene
                     .lowpoly_meshes
                     .get_mut(node_id)
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
-                mesh.normal_map = previous.clone();
+                LowPolyMesh::cow_mut(mesh_arc).normal_map = previous.as_deref().cloned();
             }
             Self::RestoreMeshAoMap { node_id, previous } => {
-                let mesh = scene
+                let mesh_arc = scene
                     .lowpoly_meshes
                     .get_mut(node_id)
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
-                mesh.ao_map = previous.clone();
+                LowPolyMesh::cow_mut(mesh_arc).ao_map = previous.as_deref().cloned();
+            }
+            Self::RestoreMeshRoughnessMap { node_id, previous } => {
+                let mesh_arc = scene
+                    .lowpoly_meshes
+                    .get_mut(node_id)
+                    .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+                LowPolyMesh::cow_mut(mesh_arc).roughness_map = previous.as_deref().cloned();
+            }
+            Self::RestoreMeshLightmap { node_id, previous } => {
+                let mesh_arc = scene
+                    .lowpoly_meshes
+                    .get_mut(node_id)
+                    .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+                LowPolyMesh::cow_mut(mesh_arc).lightmap = previous.as_deref().cloned();
             }
             Self::RestoreMeshNprSlot {
                 node_id,
                 slot,
                 previous,
             } => {
-                let mesh = scene
+                let mesh_arc = scene
                     .lowpoly_meshes
                     .get_mut(node_id)
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+                let mesh = LowPolyMesh::cow_mut(mesh_arc);
                 match slot {
-                    crate::mesh::NprTextureSlot::MatCap => mesh.matcap_map = previous.clone(),
-                    crate::mesh::NprTextureSlot::FaceSdf => mesh.face_sdf_map = previous.clone(),
+                    crate::mesh::NprTextureSlot::MatCap => {
+                        mesh.matcap_map = previous.as_deref().cloned()
+                    }
+                    crate::mesh::NprTextureSlot::FaceSdf => {
+                        mesh.face_sdf_map = previous.as_deref().cloned()
+                    }
                     crate::mesh::NprTextureSlot::HatchingRamp => {
-                        mesh.hatching_ramp_map = previous.clone()
+                        mesh.hatching_ramp_map = previous.as_deref().cloned()
                     }
                 }
             }
             Self::RestoreMeshVertexPositions { node_id, previous } => {
-                let mesh = scene
+                let mesh_arc = scene
                     .lowpoly_meshes
                     .get_mut(node_id)
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+                let mesh = LowPolyMesh::cow_mut(mesh_arc);
                 for &(vi, pos) in previous {
                     if let Some(v) = mesh.vertices.get_mut(vi) {
                         *v = pos;
@@ -339,55 +467,63 @@ impl UndoDelta {
                 previous_active,
                 previous_texture,
             } => {
-                let mesh = scene
+                let mesh_arc = scene
                     .lowpoly_meshes
                     .get_mut(node_id)
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+                let mesh = LowPolyMesh::cow_mut(mesh_arc);
                 mesh.paint_layers = previous_layers.clone();
                 mesh.active_paint_layer = *previous_active;
-                mesh.texture = previous_texture.clone();
+                mesh.texture = previous_texture.as_deref().cloned();
             }
             Self::RestoreMeshPaintLayerPixels {
                 node_id,
                 layer_id,
                 previous_pixels,
             } => {
-                let mesh = scene
+                let mesh_arc = scene
                     .lowpoly_meshes
                     .get_mut(node_id)
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+                let mesh = LowPolyMesh::cow_mut(mesh_arc);
                 if let Some(layer) = mesh.paint_layers.iter_mut().find(|l| l.id == *layer_id) {
                     layer.texture.restore_pixels(previous_pixels);
                 }
                 mesh.recomposite_paint_layers();
             }
             Self::RestoreMeshVertexColors { node_id, previous } => {
-                let mesh = scene
+                let mesh_arc = scene
                     .lowpoly_meshes
                     .get_mut(node_id)
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
-                mesh.vertex_colors = previous.clone();
+                LowPolyMesh::cow_mut(mesh_arc).vertex_colors = previous.clone();
             }
             Self::RestoreMeshCreaseEdges { node_id, previous } => {
-                let mesh = scene
+                let mesh_arc = scene
                     .lowpoly_meshes
                     .get_mut(node_id)
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
-                mesh.crease_edges = previous.clone();
+                LowPolyMesh::cow_mut(mesh_arc).crease_edges = previous.clone();
             }
-            Self::RestoreMeshSmoothShading { node_id, previous } => {
-                let mesh = scene
+            Self::RestoreMeshSmoothShading {
+                node_id,
+                previous,
+                previous_auto_smooth_angle_deg,
+            } => {
+                let mesh_arc = scene
                     .lowpoly_meshes
                     .get_mut(node_id)
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+                let mesh = LowPolyMesh::cow_mut(mesh_arc);
                 mesh.smooth_shading = *previous;
+                mesh.auto_smooth_angle_deg = *previous_auto_smooth_angle_deg;
             }
             Self::RestoreMeshMaterial { node_id, previous } => {
-                let mesh = scene
+                let mesh_arc = scene
                     .lowpoly_meshes
                     .get_mut(node_id)
                     .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
-                mesh.material = *previous;
+                LowPolyMesh::cow_mut(mesh_arc).material = *previous;
             }
             Self::RestoreCharacterRig(prev) => {
                 scene.character_rig = prev.clone();
@@ -526,6 +662,7 @@ impl UndoDelta {
             Self::RestoreNodeRigSkinned {
                 node_id,
                 previous_unrigged,
+                previous_voxel_smooth,
             } => {
                 let rig = scene
                     .character_rig
@@ -535,6 +672,51 @@ impl UndoDelta {
                     rig.unrigged_nodes.insert(*node_id);
                 } else {
                     rig.unrigged_nodes.remove(node_id);
+                }
+                if *previous_voxel_smooth {
+                    rig.smooth_skinned_voxel_nodes.insert(*node_id);
+                } else {
+                    rig.smooth_skinned_voxel_nodes.remove(node_id);
+                }
+            }
+            Self::RevertSplitVoxelByRig {
+                source_node_id,
+                previous_source_visible,
+                created_nodes,
+                previous_selection,
+                previous_bindings,
+            } => {
+                for &cid in created_nodes.iter().rev() {
+                    if let Some(rig) = scene.character_rig.as_mut() {
+                        rig.bindings.retain(|b| b.node_id != cid);
+                        rig.unrigged_nodes.remove(&cid);
+                        rig.smooth_skinned_voxel_nodes.remove(&cid);
+                    }
+                    remove_node_data(scene, cid);
+                }
+                if let Some(src) = scene.nodes.get_mut(source_node_id) {
+                    src.visible = *previous_source_visible;
+                }
+                if let Some(rig) = scene.character_rig.as_mut() {
+                    rig.bindings = previous_bindings.clone();
+                }
+                scene.selected_node = *previous_selection;
+            }
+            Self::RestoreVoxelFlipbook {
+                node_id,
+                previous_volume,
+                previous_flipbook,
+            } => {
+                scene
+                    .voxel_volumes
+                    .insert(*node_id, (**previous_volume).clone());
+                match previous_flipbook {
+                    Some(fb) => {
+                        scene.voxel_flipbooks.insert(*node_id, (**fb).clone());
+                    }
+                    None => {
+                        scene.voxel_flipbooks.remove(node_id);
+                    }
                 }
             }
             Self::PopAnimationClip {
@@ -586,8 +768,27 @@ impl UndoDelta {
                 canvas.mark_full_dirty();
             }
             Self::RestoreMeshProxyNormals { node_id, previous } => {
-                if let Some(mesh) = scene.lowpoly_meshes.get_mut(node_id) {
-                    mesh.proxy_normals = previous.clone();
+                if let Some(mesh_arc) = scene.lowpoly_meshes.get_mut(node_id) {
+                    LowPolyMesh::cow_mut(mesh_arc).proxy_normals = previous.clone();
+                }
+            }
+            Self::MoveMeshModifier {
+                node_id,
+                from_index,
+                to_index,
+            } => {
+                let mesh_arc = scene
+                    .lowpoly_meshes
+                    .get_mut(node_id)
+                    .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+                let len = mesh_arc.modifiers.len();
+                if *from_index >= len || *to_index >= len {
+                    return Err(CoreError::OutOfBounds);
+                }
+                if *from_index != *to_index {
+                    let mesh_mut = LowPolyMesh::cow_mut(mesh_arc);
+                    let modifier = mesh_mut.modifiers.remove(*from_index);
+                    mesh_mut.modifiers.insert(*to_index, modifier);
                 }
             }
             Self::RestoreAnimationClip {
@@ -638,7 +839,9 @@ impl UndoDelta {
                 previous_mesh,
                 previous_rig_weight,
             } => {
-                scene.lowpoly_meshes.insert(*node_id, previous_mesh.clone());
+                scene
+                    .lowpoly_meshes
+                    .insert(*node_id, Arc::clone(previous_mesh));
                 if let (Some(rig), Some(prev_w)) =
                     (scene.character_rig.as_mut(), previous_rig_weight)
                 {
@@ -674,6 +877,14 @@ impl UndoDelta {
                 }
                 None => {
                     scene.mesh_instances.remove(node_id);
+                }
+            },
+            Self::RestoreMeshInstanceTints { node_id, previous } => match previous {
+                Some(t) => {
+                    scene.mesh_instance_tints.insert(*node_id, t.clone());
+                }
+                None => {
+                    scene.mesh_instance_tints.remove(node_id);
                 }
             },
             Self::RestoreLookDevPreset(prev) => {
@@ -714,6 +925,36 @@ impl UndoDelta {
                 }
                 scene.scene_lights.insert(*node_id, *previous);
             }
+            Self::RestoreDecalNode { node_id, previous } => {
+                if !scene.decals.contains_key(node_id) {
+                    return Err(CoreError::DecalNotFound(*node_id));
+                }
+                scene.decals.insert(*node_id, previous.clone());
+            }
+            Self::RestoreDecalTexture {
+                texture_id,
+                previous_texture,
+                previous_normal_map,
+            } => {
+                match previous_texture {
+                    Some(tex) => {
+                        scene.decal_textures.insert(texture_id.clone(), tex.clone());
+                    }
+                    None => {
+                        scene.decal_textures.remove(texture_id);
+                    }
+                }
+                match previous_normal_map {
+                    Some(nm) => {
+                        scene
+                            .decal_normal_maps
+                            .insert(texture_id.clone(), nm.clone());
+                    }
+                    None => {
+                        scene.decal_normal_maps.remove(texture_id);
+                    }
+                }
+            }
             Self::RestoreNodeMaterialOverride { node_id, previous } => match previous {
                 Some(ov) => {
                     scene.node_material_overrides.insert(*node_id, *ov);
@@ -741,7 +982,8 @@ impl UndoDelta {
                 }
                 let mut touched_meshes = std::collections::BTreeSet::new();
                 for &(nid, fi) in mesh_faces {
-                    if let Some(mesh) = scene.lowpoly_meshes.get_mut(&nid) {
+                    if let Some(mesh_arc) = scene.lowpoly_meshes.get_mut(&nid) {
+                        let mesh = LowPolyMesh::cow_mut(mesh_arc);
                         if let Some(face) = mesh.faces.get_mut(fi) {
                             face.material = *from;
                             touched_meshes.insert(nid);
@@ -749,8 +991,8 @@ impl UndoDelta {
                     }
                 }
                 for nid in touched_meshes {
-                    if let Some(mesh) = scene.lowpoly_meshes.get_mut(&nid) {
-                        mesh.mark_dirty();
+                    if let Some(mesh_arc) = scene.lowpoly_meshes.get_mut(&nid) {
+                        LowPolyMesh::cow_mut(mesh_arc).mark_dirty();
                     }
                 }
                 let mut touched_canvases = std::collections::BTreeSet::new();
@@ -801,11 +1043,213 @@ impl UndoDelta {
             Self::RestoreSceneState(previous) => {
                 scene.replace_preserving_uid((**previous).clone());
             }
+            Self::RestoreViewRenderer(previous) => {
+                scene.view_renderer = *previous;
+            }
+            Self::RestoreStudioRenderConfig(previous) => {
+                scene.studio_render_config = *previous;
+            }
+            Self::RestoreRenderRef {
+                group_path,
+                previous,
+            } => match previous {
+                Some(entry) => {
+                    scene.render_refs.insert(group_path.clone(), entry.clone());
+                }
+                None => {
+                    scene.render_refs.remove(group_path);
+                }
+            },
+            Self::RestoreGroupTypeFile {
+                group_path,
+                previous,
+            } => {
+                let entry = scene
+                    .render_refs
+                    .get_mut(group_path)
+                    .ok_or_else(|| CoreError::RenderRefNotFound(group_path.to_string()))?;
+                entry.type_file = *previous;
+                entry.dirty = true;
+            }
+            Self::RemoveImportedModuleGroup {
+                inserted_ids,
+                group_path,
+                previous_render_ref,
+                main_group_path,
+                previous_main_render_ref,
+                previous_selection,
+                previous_palette,
+                previous_rig,
+                rig_was_modified,
+            } => {
+                for id in inserted_ids.iter().rev() {
+                    remove_node_data(scene, *id);
+                }
+                match previous_render_ref {
+                    Some(prev_entry) => {
+                        scene
+                            .render_refs
+                            .insert(group_path.clone(), (**prev_entry).clone());
+                    }
+                    None => {
+                        scene.render_refs.remove(group_path);
+                    }
+                }
+                if let Some(mgp) = main_group_path {
+                    match previous_main_render_ref {
+                        Some(prev_main) => {
+                            scene.render_refs.insert(mgp.clone(), (**prev_main).clone());
+                        }
+                        None => {
+                            scene.render_refs.remove(mgp);
+                        }
+                    }
+                }
+                for (idx, prev) in previous_palette.iter().rev() {
+                    match prev {
+                        Some(entry) => {
+                            scene.palette.set(*idx, entry.clone());
+                        }
+                        None => {
+                            scene.palette.remove(*idx);
+                        }
+                    }
+                }
+                if *rig_was_modified {
+                    scene.character_rig = previous_rig.as_deref().cloned();
+                }
+                scene.selected_node = *previous_selection;
+            }
             Self::RestorePixelCanvas { node_id, previous } => {
                 if !scene.pixel_canvases.contains_key(node_id) {
                     return Err(CoreError::PixelCanvasNotFound(*node_id));
                 }
                 scene.pixel_canvases.insert(*node_id, (**previous).clone());
+            }
+            Self::RestorePixelLayer {
+                node_id,
+                frame,
+                index,
+                layer,
+                previous_active,
+            } => {
+                let canvas = scene
+                    .pixel_canvases
+                    .get_mut(node_id)
+                    .ok_or(CoreError::PixelCanvasNotFound(*node_id))?;
+                let frame_ref = canvas
+                    .frame_mut(*frame)
+                    .ok_or(CoreError::PixelFrameNotFound(*frame))?;
+                let insert_at = (*index).min(frame_ref.layers.len());
+                frame_ref.layers.insert(insert_at, (**layer).clone());
+                frame_ref.active_layer =
+                    (*previous_active).min(frame_ref.layers.len().saturating_sub(1));
+                canvas.mark_full_dirty();
+            }
+            Self::RestorePixelLayerName {
+                node_id,
+                frame,
+                layer_id,
+                previous,
+            } => {
+                let canvas = scene
+                    .pixel_canvases
+                    .get_mut(node_id)
+                    .ok_or(CoreError::PixelCanvasNotFound(*node_id))?;
+                let frame_ref = canvas
+                    .frame_mut(*frame)
+                    .ok_or(CoreError::PixelFrameNotFound(*frame))?;
+                let layer = frame_ref
+                    .layer_mut(*layer_id)
+                    .ok_or(CoreError::PixelLayerNotFound(*layer_id))?;
+                layer.name = previous.clone();
+            }
+            Self::RestorePixelLayerOrder {
+                node_id,
+                frame,
+                from_index,
+                to_index,
+                previous_active,
+            } => {
+                let canvas = scene
+                    .pixel_canvases
+                    .get_mut(node_id)
+                    .ok_or(CoreError::PixelCanvasNotFound(*node_id))?;
+                let frame_ref = canvas
+                    .frame_mut(*frame)
+                    .ok_or(CoreError::PixelFrameNotFound(*frame))?;
+                if *from_index < frame_ref.layers.len() && *to_index < frame_ref.layers.len() {
+                    let moved = frame_ref.layers.remove(*from_index);
+                    frame_ref.layers.insert(*to_index, moved);
+                }
+                frame_ref.active_layer =
+                    (*previous_active).min(frame_ref.layers.len().saturating_sub(1));
+                canvas.mark_full_dirty();
+            }
+            Self::RestorePixelFrame {
+                node_id,
+                frame,
+                previous,
+            } => {
+                let canvas = scene
+                    .pixel_canvases
+                    .get_mut(node_id)
+                    .ok_or(CoreError::PixelCanvasNotFound(*node_id))?;
+                let frame_ref = canvas
+                    .frame_mut(*frame)
+                    .ok_or(CoreError::PixelFrameNotFound(*frame))?;
+                *frame_ref = (**previous).clone();
+                canvas.mark_full_dirty();
+            }
+            Self::RestoreDeletedPixelFrame {
+                node_id,
+                index,
+                frame,
+                previous_active,
+            } => {
+                let canvas = scene
+                    .pixel_canvases
+                    .get_mut(node_id)
+                    .ok_or(CoreError::PixelCanvasNotFound(*node_id))?;
+                let insert_at = (*index).min(canvas.frames.len());
+                canvas.frames.insert(insert_at, (**frame).clone());
+                canvas.active_frame = (*previous_active).min(canvas.frames.len().saturating_sub(1));
+                canvas.mark_full_dirty();
+            }
+            Self::RemoveInsertedPixelFrame {
+                node_id,
+                index,
+                previous_active,
+            } => {
+                let canvas = scene
+                    .pixel_canvases
+                    .get_mut(node_id)
+                    .ok_or(CoreError::PixelCanvasNotFound(*node_id))?;
+                if *index < canvas.frames.len() && canvas.frames.len() > 1 {
+                    let removed = canvas.frames.remove(*index);
+                    for layer in removed.layers.iter().rev() {
+                        canvas.rollback_layer_id(layer.id);
+                    }
+                }
+                canvas.active_frame = (*previous_active).min(canvas.frames.len().saturating_sub(1));
+                canvas.mark_full_dirty();
+            }
+            Self::RestorePixelFrameOrder {
+                node_id,
+                from_index,
+                to_index,
+                previous_active,
+            } => {
+                let canvas = scene
+                    .pixel_canvases
+                    .get_mut(node_id)
+                    .ok_or(CoreError::PixelCanvasNotFound(*node_id))?;
+                if *from_index < canvas.frames.len() && *to_index < canvas.frames.len() {
+                    let moved = canvas.frames.remove(*from_index);
+                    canvas.frames.insert(*to_index, moved);
+                }
+                canvas.active_frame = (*previous_active).min(canvas.frames.len().saturating_sub(1));
+                canvas.mark_full_dirty();
             }
             Self::RestorePixelTiles {
                 node_id,
@@ -841,6 +1285,24 @@ impl UndoDelta {
                     canvas.mark_dirty_rect(rect);
                 }
             }
+            Self::RestoreStudioWorkspace(previous) => {
+                scene.studio_workspace = *previous;
+            }
+            Self::RemoveStudioGroup {
+                id,
+                group_path,
+                previous_selection,
+                previous_studio_workspace,
+            } => {
+                scene.render_refs.remove(group_path);
+                remove_node_data(scene, *id);
+                scene.selected_node = *previous_selection;
+                scene.studio_workspace = *previous_studio_workspace;
+                scene.prune_mesh_selection();
+            }
+            Self::RestoreSceneAnimation(prev) => {
+                scene.scene_animation = (**prev).clone();
+            }
             Self::Transaction(deltas) => {
                 for delta in deltas.iter().rev() {
                     delta.revert(scene)?;
@@ -848,7 +1310,8 @@ impl UndoDelta {
             }
         }
         super::bump_mesh_versions_for_delta(self, scene);
-        scene.mark_modified();
+        super::bump_generation_counters_for_delta(self, scene);
+        scene.mark_command_revision();
         Ok(())
     }
 }

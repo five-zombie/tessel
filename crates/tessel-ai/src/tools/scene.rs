@@ -4,18 +4,18 @@ pub(super) fn scene_tools() -> Vec<Value> {
     vec![
         json!({
             "name": "scene_set_mode",
-            "description": "Switch the active Tessel workspace mode (pixel, voxel, lowpoly, character).",
+            "description": "Switch the active Tessel workspace mode (pixel, voxel, poly, character).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "mode": { "type": "string", "enum": ["pixel", "voxel", "lowpoly", "character"] }
+                    "mode": { "type": "string", "enum": ["pixel", "voxel", "poly", "character"] }
                 },
                 "required": ["mode"]
             }
         }),
         json!({
             "name": "scene_inspect",
-            "description": "List and inspect scene nodes (id, name, kind, position, scale, local bounds, world_bounds, face/voxel counts) and active palette colors (1..=255). Supports optional parent_id, name_glob/node_name filter, summary_only compact mode, and include_palette toggle.",
+            "description": "List and inspect scene nodes, active palette colors (1..=255), and modular studio/ref groups (with precomputed world_aabb, type_file, zone_id, occluder_role, collision_profile). Supports parent_id, name_glob/node_name, group_path scoping, limit/offset pagination, include_bounds toggle (false skips per-node vertex/voxel AABB computation and relies on O(1) studio/ref world_aabb), summary_only compact mode, include_groups, and include_palette.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -32,6 +32,29 @@ pub(super) fn scene_tools() -> Vec<Value> {
                         "type": "string",
                         "description": "Alias for name_glob"
                     },
+                    "group_path": {
+                        "type": "string",
+                        "description": "Scope inspection to a specific modular studio/ref GroupPath (e.g. 'group-scene' or 'group-scenes/zona_f_showroom')"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 500,
+                        "description": "Maximum number of nodes returned in this page (1..=500); enables paginated output with next_offset/has_more"
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "0-based start offset into the filtered node list for pagination (default 0)"
+                    },
+                    "include_bounds": {
+                        "type": "boolean",
+                        "description": "When false, skips per-node world_bounds computation and reads group world_aabb directly from studio/ref in O(1) (default true)"
+                    },
+                    "include_groups": {
+                        "type": "boolean",
+                        "description": "Include modular studio/ref group summaries with precomputed world_aabb and type_file (defaults to true when studio/ref entries exist)"
+                    },
                     "summary_only": {
                         "type": "boolean",
                         "description": "When true, returns compact per-node summaries and omits verbose scene environment/lighting settings (default false)"
@@ -45,11 +68,12 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "palette_set_color",
-            "description": "Add or update a color in the 255-slot palette (1..=255) using rgb [r,g,b] or hex '#RRGGBB'/'#RRGGBBAA', with optional alpha, roughness, metallic, HDR emissive (0..20), glass transmission (0..1), and IOR (1.0..2.5).",
+            "description": "Add or update a color in the 255-slot palette (1..=255) using a built-in PBR preset ('stone_weathered', 'terracotta', 'dark_iron', 'organic_matte', 'water'), rgb [r,g,b], or hex '#RRGGBB'/'#RRGGBBAA', with optional alpha, roughness, metallic, HDR emissive (0..20), glass transmission (0..1), IOR (1.0..2.5), wrap/SSS, and Fresnel/noise dissolve.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "preset": { "type": "string", "enum": ["stone_weathered", "terracotta", "dark_iron", "organic_matte", "water"], "description": "Optional built-in PBR material preset seeding color, name, and physical PBR/optical properties (explicit fields override preset)" },
                     "name": { "type": "string" },
                     "rgb": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 255 }, "minItems": 3, "maxItems": 3 },
                     "hex": { "type": "string" },
@@ -58,7 +82,34 @@ pub(super) fn scene_tools() -> Vec<Value> {
                     "metallic": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
                     "emissive": { "type": "number", "minimum": 0.0, "maximum": 20.0 },
                     "transmission": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Glass/dielectric transmission factor (0.0..=1.0, default 0.0)" },
-                    "ior": { "type": "number", "minimum": 1.0, "maximum": 2.5, "description": "Index of Refraction (1.0..=2.5, default 1.5)" }
+                    "ior": { "type": "number", "minimum": 1.0, "maximum": 2.5, "description": "Index of Refraction (1.0..=2.5, default 1.5)" },
+                    "wrap_sss_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Wrap lighting / cheap subsurface scattering strength (0.0..=1.0, default 0.0)" },
+                    "sss_tint": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3, "description": "Warm subsurface tint RGB [r,g,b] in 0.0..=1.0 (default [1.0, 0.35, 0.2])" },
+                    "fresnel_fade_power": { "type": "number", "minimum": 0.0, "maximum": 8.0, "description": "Fresnel soft-edge alpha falloff power (0.0 = disabled, 0.0..=8.0)" },
+                    "dissolve_noise_scale": { "type": "number", "minimum": 0.5, "maximum": 64.0, "description": "3D procedural dissolve noise scale (0.5..=64.0, default 6.0)" },
+                    "dissolve_threshold": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Procedural noise dissolve clip threshold (0.0 = solid, 1.0 = fully dissolved)" }
+                },
+                "required": ["palette_index"]
+            }
+        }),
+        json!({
+            "name": "palette_set_material",
+            "description": "Update PBR, optical, wrap/SSS, and Fresnel/noise dissolve material properties on an existing palette slot (1..=255) directly or from a built-in PBR preset without altering its base RGB color (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "preset": { "type": "string", "enum": ["stone_weathered", "terracotta", "dark_iron", "organic_matte", "water"], "description": "Optional built-in PBR preset applied before explicit field overrides" },
+                    "roughness": { "type": "number", "minimum": 0.05, "maximum": 1.0 },
+                    "metallic": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "emissive": { "type": "number", "minimum": 0.0, "maximum": 20.0 },
+                    "transmission": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "ior": { "type": "number", "minimum": 1.0, "maximum": 2.5 },
+                    "wrap_sss_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "sss_tint": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3 },
+                    "fresnel_fade_power": { "type": "number", "minimum": 0.0, "maximum": 8.0 },
+                    "dissolve_noise_scale": { "type": "number", "minimum": 0.5, "maximum": 64.0 },
+                    "dissolve_threshold": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
                 },
                 "required": ["palette_index"]
             }
@@ -85,6 +136,14 @@ pub(super) fn scene_tools() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "palette_list_presets",
+            "description": "List all built-in PBR material presets ('stone_weathered', 'terracotta', 'dark_iron', 'organic_matte', 'water') with their physical hex, roughness, metallic, transmission, IOR, wrap/SSS, and recommended Smart Material noise parameters.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
             "name": "scene_set_node_tint",
             "description": "Set or clear per-node color_tint [r,g,b] (0.0..=2.0) and roughness_offset (-1.0..=1.0) without duplicating palette slots (undoable).",
             "inputSchema": {
@@ -95,6 +154,25 @@ pub(super) fn scene_tools() -> Vec<Value> {
                     "color_tint": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 2.0 }, "minItems": 3, "maxItems": 3 },
                     "roughness_offset": { "type": "number", "minimum": -1.0, "maximum": 1.0 },
                     "reset": { "type": "boolean", "description": "Clear per-node tint and roughness offset back to identity" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_set_node_shading",
+            "description": "Configure per-node Wrap/SSS shading (wrap_sss_strength, sss_tint), Fresnel soft-edge alpha falloff (fresnel_fade_power), and 3D procedural noise dissolve (dissolve_noise_scale, dissolve_threshold), plus optional color_tint/roughness_offset or reset (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "node_name": { "type": "string", "description": "Exact name or unique glob pattern of the target node" },
+                    "wrap_sss_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "sss_tint": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3 },
+                    "fresnel_fade_power": { "type": "number", "minimum": 0.0, "maximum": 8.0 },
+                    "dissolve_noise_scale": { "type": "number", "minimum": 0.5, "maximum": 64.0 },
+                    "dissolve_threshold": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "color_tint": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 2.0 }, "minItems": 3, "maxItems": 3 },
+                    "roughness_offset": { "type": "number", "minimum": -1.0, "maximum": 1.0 },
+                    "reset": { "type": "boolean", "description": "Clear per-node shading overrides back to identity" }
                 }
             }
         }),
@@ -164,6 +242,106 @@ pub(super) fn scene_tools() -> Vec<Value> {
                     }
                 },
                 "required": ["calls"]
+            }
+        }),
+        json!({
+            "name": "tessel_change",
+            "description": "Execute paginated, deadline-bounded, group-aware mutations across a .tessel or .tesselstudio scene with zero-clone Delta-Journal page rollback, strict type_file & View Renderer guards, max_targets (default 250, ceiling 500), execution_deadline_ms (default 2500ms), gpu_rebuild_budget (max 32 dirty refs/page), cursor/next_cursor pagination, server-side session_token for multi-thousand target batches (up to 16384), and dry_run preview.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "targets": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 16384,
+                        "description": "Ordered list of target tool calls executed in paginated slices (omit when resuming via 'session_token')",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "group_path": {
+                                    "type": "string",
+                                    "description": "Optional canonical modular GroupPath (e.g. 'group-scene' or 'group-scenes/zona_f/car')"
+                                },
+                                "name": { "type": "string" },
+                                "arguments": { "type": "object" }
+                            },
+                            "required": ["name"]
+                        }
+                    },
+                    "session_token": {
+                        "type": "string",
+                        "description": "Opaque server-side pagination session token returned by an earlier tessel_change call; resumes remaining pages without re-sending 'targets'"
+                    },
+                    "persist_session": {
+                        "type": "boolean",
+                        "description": "When true (default whenever next_cursor is returned), stores 'targets' server-side under a workspace-isolated session_token; set false to disable session creation"
+                    },
+                    "cursor": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "0-based start index into 'targets' to resume a paginated tessel_change sequence (default 0)"
+                    },
+                    "max_targets": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 500,
+                        "description": "Maximum targets processed in this page (default 250, hard ceiling 500)"
+                    },
+                    "execution_deadline_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 30000,
+                        "description": "Soft execution time budget in milliseconds; stops cleanly before tunnel timeout and returns next_cursor (default 2500)"
+                    },
+                    "gpu_rebuild_budget": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 32,
+                        "description": "Maximum distinct dirty RenderRefEntry groups touched in this page (default 32, hard ceiling 32)"
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "When true, validates View Renderer lock, tool modes, paths, and type_file rules and previews affected groups/target counts without mutating scene, history, or disk (default false)"
+                    },
+                    "continue_on_error": {
+                        "type": "boolean",
+                        "description": "When true, records per-target errors and continues remaining targets in the current page instead of rolling back atomically (default false)"
+                    },
+                    "compact": {
+                        "type": "boolean",
+                        "description": "When true, omits verbose per-target 'results' array (default false)"
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "tessel_change_history",
+            "description": "Inspect or perform per-group / global undo and redo on the two-tier TesselChangeHistory (scene_change per group + global StudioGlobal/SceneBurst timeline). Read-only 'inspect' is allowed in View Renderer mode; 'undo'/'redo' respect ViewRendererReadOnly.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["inspect", "undo", "redo"],
+                        "description": "Operation to perform (default 'inspect')"
+                    },
+                    "group_path": {
+                        "type": "string",
+                        "description": "Optional canonical GroupPath to filter inspection or isolate per-group undo/redo (omit for global history)"
+                    },
+                    "steps": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 50,
+                        "description": "Number of turns to undo or redo (default 1, max 50)"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "description": "Maximum recent turns/blocks returned by 'inspect' (default 50, max 200)"
+                    }
+                }
             }
         }),
         json!({
@@ -347,8 +525,33 @@ pub(super) fn scene_tools() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "scene_add_decal",
+            "description": "Add a screen-space depth-projected Decal node ('crack', 'moss', 'stain', or 'custom') to project surface weathering details onto underlying meshes/voxels with zero z-fighting (undoable; up to 256 decal nodes, 64 active per frame).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Display name for the decal node (defaults to 'Crack Decal', 'Moss Decal', 'Stain Decal', or 'Decal')" },
+                    "preset": { "type": "string", "enum": ["crack", "moss", "stain", "custom"], "description": "Built-in procedural weathering preset (default 'crack')" },
+                    "texture_id": { "type": "string", "description": "Optional texture ID or preset name ('crack', 'moss', 'stain', or custom asset identifier)" },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Local position [x, y, z] in meters (default [0, 0, 0])" },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Local Euler XYZ rotation in degrees (projects along local -Z)" },
+                    "normal": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "World-space outward surface normal [nx, ny, nz] (e.g. from scene_raycast) to align the decal flush onto a surface (alternative to rotation_deg)" },
+                    "box_extents": { "type": "array", "items": { "type": "number", "minimum": 0.01, "maximum": 100.0 }, "minItems": 3, "maxItems": 3, "description": "Projection box half-extents [hx, hy, hz] in meters (default preset-tuned, e.g. [0.5, 0.5, 0.25])" },
+                    "color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3, "description": "Optional sRGB tint color [r, g, b] in 0.0..=1.0" },
+                    "hex": { "type": "string", "description": "Optional '#RRGGBB' sRGB hex color alternative to 'color'" },
+                    "opacity": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Decal opacity multiplier (0.0..=1.0, default 0.85)" },
+                    "blend_mode": { "type": "string", "enum": ["alpha", "multiply", "additive"], "description": "Screen-space compositing blend mode (default 'alpha', or 'multiply' for 'stain')" },
+                    "normal_fade": { "type": "number", "minimum": 0.0, "maximum": 0.99, "description": "Grazing-angle normal fade cutoff preventing edge stretching (0.0..=0.99, default 0.25)" },
+                    "seed": { "type": "integer", "minimum": 0, "description": "Deterministic procedural variation seed (default 0)" },
+                    "enabled": { "type": "boolean", "description": "Whether this decal renders (default true)" },
+                    "parent_node_id": { "type": ["integer", "null"], "minimum": 1 },
+                    "parent_node_name": { "type": "string", "description": "Optional parent node name or unique glob pattern alternative to parent_node_id" }
+                }
+            }
+        }),
+        json!({
             "name": "scene_set_environment",
-            "description": "Configure viewport background mode/colors (or preset dark_studio/slate/neutral_gray/washi_paper), procedural sky preset/horizon/zenith/sun glow, Sky/HDRI IBL reflections, Hemisphere sky-ground bounce light, and studio ground/directional shadow settings (undoable).",
+            "description": "Configure viewport background mode/colors (or preset dark_studio/slate/neutral_gray/washi_paper), procedural sky preset/horizon/zenith/sun glow, Sky/HDRI IBL & Cubemap Reflection Probe, Real-Time Planar Reflections, Hemisphere sky-ground bounce light, and studio ground/directional shadow settings (undoable).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -363,6 +566,12 @@ pub(super) fn scene_tools() -> Vec<Value> {
                     "ibl_enabled": { "type": "boolean", "description": "Enable procedural Sky/HDRI IBL diffuse & specular environment reflections (default true)" },
                     "ibl_intensity": { "type": "number", "minimum": 0.0, "maximum": 3.0, "description": "Procedural Sky/HDRI IBL intensity multiplier (0.0..=3.0, default 0.45)" },
                     "ibl_rotation_deg": { "type": "number", "minimum": -360.0, "maximum": 360.0, "description": "Azimuthal Y-axis rotation of the IBL environment map in degrees (-360..=360, default 0.0)" },
+                    "reflection_probe_enabled": { "type": "boolean", "description": "Enable prefiltered HDR Sky/Environment Cubemap reflection probe on metals & glossy surfaces (default true)" },
+                    "reflection_probe_intensity": { "type": "number", "minimum": 0.0, "maximum": 3.0, "description": "Cubemap reflection probe intensity multiplier (0.0..=3.0, default 1.0)" },
+                    "planar_reflection_enabled": { "type": "boolean", "description": "Enable real-time horizontal planar reflections for water and glossy floors (default false)" },
+                    "planar_reflection_height": { "type": "number", "minimum": -1000.0, "maximum": 1000.0, "description": "World-space Y elevation of the horizontal planar reflection plane (default 0.0)" },
+                    "planar_reflection_intensity": { "type": "number", "minimum": 0.0, "maximum": 2.0, "description": "Planar reflection blend strength on upward-facing smooth surfaces (0.0..=2.0, default 0.85)" },
+                    "planar_reflection_roughness_cutoff": { "type": "number", "minimum": 0.05, "maximum": 1.0, "description": "Maximum surface roughness receiving planar reflections (0.05..=1.0, default 0.45)" },
                     "hemisphere_sky_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3, "description": "Hemisphere light upper sky bounce sRGB color [r, g, b] (0.0..=1.0)" },
                     "hemisphere_ground_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3, "description": "Hemisphere light lower ground bounce sRGB color [r, g, b] (0.0..=1.0)" },
                     "hemisphere_intensity": { "type": "number", "minimum": 0.0, "maximum": 3.0, "description": "Hemisphere sky-ground bounce intensity multiplier (0.0..=3.0, default 1.0)" },
@@ -435,6 +644,38 @@ pub(super) fn scene_tools() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "scene_instance_node",
+            "description": "Create linked shared-mesh instance(s) of a Low-Poly node (Phase D3b). Default mode 'instance' appends GPU/glTF-instanced transforms to SceneState::mesh_instances (1 draw call, edits to the master mesh update all instances, exported as shared glTF mesh nodes); mode 'linked_node' creates a separate named Outliner node sharing the same Arc<LowPolyMesh> until edited. Supports single placement (position/rotation_deg/scale), batch 'transforms', 'replace', 'clear', and 'space' ('parent' default or 'local'). Undoable.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "node_name": { "type": "string", "description": "Exact name or unique glob pattern of the source Low-Poly node" },
+                    "mode": { "type": "string", "enum": ["instance", "linked_node"], "description": "Instancing mode: 'instance' (default, GPU/glTF shared-mesh instances on the master node) or 'linked_node' (named Outliner node sharing the same mesh)" },
+                    "space": { "type": "string", "enum": ["parent", "local"], "description": "Coordinate space for 'instance' placements: 'parent' (default, same space as node transform) or 'local' (offset relative to master node)" },
+                    "name": { "type": "string", "description": "Optional node name when mode is 'linked_node'" },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "transforms": {
+                        "type": "array",
+                        "maxItems": 512,
+                        "description": "Optional batch list of instance placements ({ position?, rotation_deg?, scale? })",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                                "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                                "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                            }
+                        }
+                    },
+                    "replace": { "type": "boolean", "description": "When true in 'instance' mode, replaces existing extra instances instead of appending (default false)" },
+                    "clear": { "type": "boolean", "description": "When true in 'instance' mode, removes all extra instances from the node (default false)" }
+                }
+            }
+        }),
+        json!({
             "name": "scene_set_node_visibility",
             "description": "Show or hide scene node(s) by node_id or node_name (supports * / ? glob; undoable).",
             "inputSchema": {
@@ -493,17 +734,29 @@ pub(super) fn scene_tools() -> Vec<Value> {
         }),
         json!({
             "name": "scene_set_post_process",
-            "description": "Configure Cinematic HDR post-processing (Dual-Kawase Bloom, Bloom Radius, Exposure, ACES Filmic tone mapping, optional NPR opt-in) and Forward Distance/Height Atmospheric Fog (undoable).",
+            "description": "Configure Cinematic HDR post-processing (Real-Time SSAO, Dual-Kawase Bloom, Bloom Radius, Exposure, ACES Filmic tone mapping, Color Grading contrast/saturation/split-toning, Vignette, Depth of Field, optional NPR opt-in) and Forward Distance/Height Atmospheric Fog (undoable).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "ssao_enabled": { "type": "boolean", "description": "Enable real-time Screen-Space Ambient Occlusion (automatically bypassed in Draft and Structural Clay modes)" },
+                    "ssao_radius": { "type": "number", "minimum": 0.05, "maximum": 5.0 },
+                    "ssao_intensity": { "type": "number", "minimum": 0.0, "maximum": 4.0 },
+                    "ssao_bias": { "type": "number", "minimum": 0.0, "maximum": 0.5 },
                     "bloom_enabled": { "type": "boolean" },
                     "bloom_threshold": { "type": "number", "minimum": 0.0, "maximum": 10.0 },
                     "bloom_intensity": { "type": "number", "minimum": 0.0, "maximum": 4.0 },
                     "bloom_radius": { "type": "number", "minimum": 0.25, "maximum": 4.0 },
-                    "allow_post_process_in_npr": { "type": "boolean", "description": "When true, applies Bloom/Exposure/ACES in NPR Sumi-e mode instead of bypassing (default false)" },
+                    "allow_post_process_in_npr": { "type": "boolean", "description": "When true, applies SSAO/Bloom/Exposure/ACES/Grading/DoF in NPR Sumi-e mode instead of bypassing (default false)" },
                     "exposure": { "type": "number", "minimum": 0.05, "maximum": 8.0 },
                     "aces_enabled": { "type": "boolean" },
+                    "contrast": { "type": "number", "minimum": 0.5, "maximum": 2.0, "description": "Post-tonemap contrast multiplier around mid-gray (0.5..=2.0, default 1.0)" },
+                    "saturation": { "type": "number", "minimum": 0.0, "maximum": 2.0, "description": "Post-tonemap saturation multiplier (0.0=grayscale, 1.0=default, 2.0=vibrant)" },
+                    "shadow_tint": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3, "description": "Split-toning shadow tint sRGB color [r, g, b] (default [1, 1, 1])" },
+                    "highlight_tint": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3, "description": "Split-toning highlight tint sRGB color [r, g, b] (default [1, 1, 1])" },
+                    "vignette_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Radial corner vignette darkening strength (0.0=off, 1.0=strong)" },
+                    "dof_enabled": { "type": "boolean", "description": "Enable lightweight depth-aware Depth of Field blur (automatically bypassed in Draft and Structural Clay modes)" },
+                    "dof_focus_distance": { "type": "number", "minimum": 0.1, "maximum": 500.0, "description": "Depth of Field focal plane distance from camera in world meters (default 8.0)" },
+                    "dof_aperture": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Depth of Field normalized aperture / blur strength (0.0..=1.0, default 0.35)" },
                     "fog_enabled": { "type": "boolean" },
                     "fog_color": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3 },
                     "fog_density": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
@@ -635,6 +888,385 @@ pub(super) fn scene_tools() -> Vec<Value> {
                     "since_revision": { "type": "integer", "minimum": 0 },
                     "since_checkpoint": { "type": "string" }
                 }
+            }
+        }),
+        json!({
+            "name": "scene_scatter",
+            "description": "Procedurally scatter copies of a node inside a circular disc (center + radius), rectangular area (area_min + area_max), or along a 3D curve (curve_points + curve_width) with deterministic random_rotation, rotation_jitter_deg, scale_jitter, min_spacing, and optional surface snapping (Phase D1b).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Source template node ID (or use node_name)" },
+                    "count": { "type": "integer", "minimum": 1, "maximum": 512, "description": "Target number of scattered copies (1..=512)" },
+                    "center": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Disc center [x, y, z] (default [0, 0, 0])" },
+                    "radius": { "type": "number", "minimum": 0.001, "description": "Disc scatter radius in meters (required unless area_min/area_max or curve_points is provided)" },
+                    "area_min": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Axis-aligned scatter area minimum [x, y, z]" },
+                    "area_max": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Axis-aligned scatter area maximum [x, y, z]" },
+                    "curve_points": {
+                        "type": "array",
+                        "minItems": 2,
+                        "maxItems": 256,
+                        "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                        "description": "3D polyline control points [[x, y, z], ...] along which to scatter"
+                    },
+                    "curve_width": { "type": "number", "minimum": 0.0, "description": "Perpendicular lateral spread around curve_points in meters (default 0.0)" },
+                    "min_spacing": { "type": "number", "minimum": 0.0, "description": "Minimum Euclidean spacing between placed centers in meters (default 0.0)" },
+                    "random_rotation": { "type": "boolean", "description": "Assign random 0..360° Y yaw per copy (default true)" },
+                    "rotation_jitter_deg": { "type": "array", "items": { "type": "number", "minimum": 0.0 }, "minItems": 3, "maxItems": 3, "description": "Optional symmetric XYZ tilt jitter [-deg, +deg] per axis" },
+                    "scale_jitter": { "type": "number", "minimum": 0.0, "maximum": 0.95, "description": "Uniform scale jitter fraction (e.g. 0.2 -> 0.8x..1.2x; default 0.0)" },
+                    "seed": { "type": "integer", "minimum": 0, "description": "Deterministic PRNG seed (default 42)" },
+                    "snap_to_surface": { "type": "boolean", "description": "Raycast downward onto visible scene geometry to ground each copy (default false)" },
+                    "surface_node_id": { "type": "integer", "minimum": 1, "description": "Optional target surface node ID when snap_to_surface is true" },
+                    "align_to_normal": { "type": "boolean", "description": "Tilt each copy's +Y axis to match the snapped surface normal (default false)" },
+                    "mode": { "type": "string", "enum": ["instances", "nodes"], "description": "Placement mode: 'instances' (default for LowPolyMesh, 1 GPU draw call via mesh_instances) or 'nodes' (individual duplicated nodes)" },
+                    "name_prefix": { "type": "string", "description": "Optional name prefix for created nodes in 'nodes' mode" }
+                },
+                "required": ["count"]
+            }
+        }),
+        json!({
+            "name": "scene_causal_trace",
+            "description": "Query the file-scoped internal Causal Graph (MainGroup -> ChildGroup -> Object, uses_material, instances_prefab, attached_to_bone, projects_onto, illuminates) with multi-hop traversal ('in', 'out', 'both') and optional relation filter, or summarize the entire scene graph when no target is supplied (read-only, Phase M3).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Optional target scene node ID" },
+                    "node_name": { "type": "string", "description": "Optional target scene node name or unique glob" },
+                    "entity": { "type": "string", "description": "Optional canonical entity key (node:<id>, material:<1..255>, bone:<id>, main_group:<path>, child_group:<path>, prefab:<name>, decal_texture:<id>)" },
+                    "direction": { "type": "string", "enum": ["in", "out", "both"], "description": "Edge traversal direction (default 'both')" },
+                    "max_hops": { "type": "integer", "minimum": 1, "maximum": 16, "description": "Maximum BFS hop depth (default 2)" },
+                    "relations": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": ["contains_group", "contains_object", "uses_material", "instances_prefab", "attached_to_bone", "projects_onto", "illuminates", "depends_on"]
+                        },
+                        "description": "Optional whitelist of causal relation kinds to follow"
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_causal_impact",
+            "description": "Compute causal blast radius and dirty propagation from one or more source entities/nodes (topological order, impacted nodes, affected modular render groups, lights, decals, cycle detection, and deterministic Command Bus lineage) before deleting, refactoring, or re-baking (read-only, Phase M3).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Single dirty source node ID" },
+                    "node_name": { "type": "string", "description": "Single dirty source node name or unique glob" },
+                    "node_ids": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "description": "Multiple dirty source node IDs" },
+                    "entity": { "type": "string", "description": "Single canonical dirty source entity key (e.g. 'material:4', 'bone:1', 'child_group:group-scenes/a/b')" },
+                    "entities": { "type": "array", "items": { "type": "string" }, "description": "Multiple canonical dirty source entity keys" },
+                    "max_hops": { "type": "integer", "minimum": 1, "maximum": 16, "description": "Maximum causal propagation depth (default 16)" },
+                    "include_lineage": { "type": "boolean", "description": "Include deterministic Command history lineage entries for the target (default true)" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_apply_three_point_lighting",
+            "description": "Solve and apply deterministic 3-Point Studio Lighting (Key, Fill, Rim) automatically from target node or scene AABB and camera position with full Undo/Redo (Phase M4).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Optional target node ID to light (defaults to visible scene bounds)" },
+                    "preset": { "type": "string", "enum": ["neutral_studio", "dramatic_rembrandt", "soft_product", "rim_silhouette"], "description": "Studio lighting preset (default 'neutral_studio')" },
+                    "camera_position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional reference camera world position [x, y, z]" },
+                    "name_prefix": { "type": "string", "description": "Name prefix for Key/Fill/Rim light nodes (default 'Studio')" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_snap_modular_socket",
+            "description": "Snap a scene node cleanly onto a target architectural socket via exact 1-matrix Socket_A -> Socket_B alignment (position + forward + up) with zero gap (undoable, Phase M6).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Scene node to snap" },
+                    "target_node_id": { "type": "integer", "minimum": 1, "description": "Optional target node whose world transform lifts target_socket from local to world space" },
+                    "oppose_forward": { "type": "boolean", "description": "Align source forward to -target forward for flush face-to-face mating (default true)" },
+                    "source_socket": {
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string" },
+                            "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                            "forward": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                            "up": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                        },
+                        "required": ["position", "forward"]
+                    },
+                    "target_socket": {
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string" },
+                            "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                            "forward": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                            "up": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                        },
+                        "required": ["position", "forward"]
+                    }
+                },
+                "required": ["source_socket", "target_socket"]
+            }
+        }),
+        json!({
+            "name": "scene_evaluate_environment_dynamics",
+            "description": "Read-only solver evaluating either 'gerstner_buoyancy' (Gerstner ocean waves + Archimedes buoyancy equilibrium & wave-normal tilt) or 'facial_micro_motion' (Natural Blink 3-6s, idle micro-saccades, jaw hinge & viseme blendshapes) (Phase M6).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["gerstner_buoyancy", "facial_micro_motion"], "description": "Dynamics evaluation mode (default 'gerstner_buoyancy')" },
+                    "time_s": { "type": "number", "description": "Evaluation time in seconds (default 0.0)" },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "wave_amplitude": { "type": "number", "minimum": 0.0 },
+                    "wavelength": { "type": "number", "minimum": 0.1 },
+                    "steepness": { "type": "number", "minimum": 0.0, "maximum": 0.95 },
+                    "water_density_kg_m3": { "type": "number", "minimum": 100.0, "maximum": 2000.0 },
+                    "body_mass_kg": { "type": "number", "minimum": 0.1 },
+                    "viseme": { "type": "string", "enum": ["neutral", "a", "i", "u", "e", "o", "m"] },
+                    "viseme_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "seed": { "type": "integer", "minimum": 0 }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_create_studio_group",
+            "description": "Create a modular TesselStudio MainGroup ('group-scenes/<main>') and ChildGroup ('group-scenes/<main>/<child>') with an explicit medium/poly-tier type_file lock (reuses an existing MainGroup if already present; rejects standalone .tessel projects; undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "main_group_name": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Top-level studio Main Group name segment (creates or reuses 'group-scenes/<main_group_name>')"
+                    },
+                    "child_group_name": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Child Group name segment under the Main Group (creates 'group-scenes/<main_group_name>/<child_group_name>')"
+                    },
+                    "type_file": {
+                        "type": "string",
+                        "enum": ["pixel", "voxel", "low-poly", "low-mid-poly", "mid-poly", "mid-high-poly"],
+                        "description": "Medium and polygon-tier lock for the created Child Group (rejects high-poly)"
+                    },
+                    "zone_id": {
+                        "type": "string",
+                        "description": "Optional block rendering zone/floor identifier (e.g. 'floor_1_atrium')"
+                    },
+                    "occluder_role": {
+                        "type": "string",
+                        "enum": ["occluder", "transparent_divider", "occludee", "ignore_occlusion"],
+                        "description": "Optional wall occlusion role for the Child Group (default 'occludee')"
+                    },
+                    "collision_profile": {
+                        "type": "string",
+                        "enum": ["none", "static_trimesh", "convex_or_box"],
+                        "description": "Optional physics collider profile for the Child Group (default 'none')"
+                    }
+                },
+                "required": ["main_group_name", "child_group_name", "type_file"]
+            }
+        }),
+        json!({
+            "name": "scene_set_group_type_file",
+            "description": "Update the medium/polygon-tier type_file of a TesselStudio group ('group-scenes/<main>/<child>') or standalone '.tessel' root ('group-scene') after validating all member node kinds and mesh triangle ceilings (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "type_file": {
+                        "type": "string",
+                        "enum": ["pixel", "voxel", "low-poly", "low-mid-poly", "mid-poly", "mid-high-poly"],
+                        "description": "Target medium/polygon tier (rejects high-poly; fails if existing nodes/meshes violate kind or max_triangles_per_mesh)"
+                    },
+                    "group_path": {
+                        "type": "string",
+                        "description": "Target group path (defaults to 'group-scene' for standalone .tessel projects; inferred from selected node if omitted in TesselStudio)"
+                    }
+                },
+                "required": ["type_file"]
+            }
+        }),
+        json!({
+            "name": "scene_update_clip",
+            "description": "Update metadata (name, duration_secs, looping, stepped_fps) of a standalone SceneClip without creating a CharacterRig (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" },
+                    "name": { "type": "string" },
+                    "duration_secs": { "type": "number", "minimum": 0.05, "maximum": 600.0 },
+                    "looping": { "type": "boolean" },
+                    "stepped_fps": { "type": ["number", "null"], "minimum": 1.0, "maximum": 60.0 }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_remove_clip",
+            "description": "Remove a standalone SceneClip by clip_index or clip_name (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_inspect_clip",
+            "description": "Inspect a standalone SceneClip (node transform tracks, visibility tracks, morph tracks, camera keys, events, playback time).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_set_active_clip",
+            "description": "Select the active standalone SceneClip by clip_index or clip_name (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_set_playback_time",
+            "description": "Scrub standalone SceneClip playback time and/or toggle live playing state without touching CharacterRig (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" },
+                    "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 },
+                    "playing": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "scene_set_visibility_keyframe",
+            "description": "Insert or update a step visibility keyframe on a standalone SceneClip (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" },
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 },
+                    "visible": { "type": "boolean" }
+                },
+                "required": ["time_secs", "visible"]
+            }
+        }),
+        json!({
+            "name": "scene_remove_visibility_keyframe",
+            "description": "Remove a visibility keyframe from a standalone SceneClip (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" },
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 }
+                },
+                "required": ["time_secs"]
+            }
+        }),
+        json!({
+            "name": "scene_set_morph_weight",
+            "description": "Insert or update a mesh morph target weight keyframe on a standalone SceneClip (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" },
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "target": { "type": "string" },
+                    "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 },
+                    "weight": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+                },
+                "required": ["target", "time_secs", "weight"]
+            }
+        }),
+        json!({
+            "name": "scene_remove_morph_weight",
+            "description": "Remove a morph target weight keyframe from a standalone SceneClip (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" },
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "target": { "type": "string" },
+                    "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 }
+                },
+                "required": ["target", "time_secs"]
+            }
+        }),
+        json!({
+            "name": "scene_set_camera_keyframe",
+            "description": "Insert or update a camera orbit pose keyframe on a standalone SceneClip CameraTrack (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" },
+                    "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 },
+                    "target": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "yaw_deg": { "type": "number" },
+                    "pitch_deg": { "type": "number" },
+                    "yaw": { "type": "number" },
+                    "pitch": { "type": "number" },
+                    "distance": { "type": "number", "minimum": 0.05 },
+                    "interpolation": { "type": "string", "enum": ["linear", "step", "ease_in", "ease_out", "ease_in_out", "cubic_bezier"] },
+                    "bezier": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 }
+                },
+                "required": ["time_secs"]
+            }
+        }),
+        json!({
+            "name": "scene_remove_camera_keyframe",
+            "description": "Remove a camera pose keyframe from a standalone SceneClip CameraTrack (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" },
+                    "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 }
+                },
+                "required": ["time_secs"]
+            }
+        }),
+        json!({
+            "name": "scene_add_event",
+            "description": "Add a named timeline event marker to a standalone SceneClip (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" },
+                    "time_secs": { "type": "number", "minimum": 0.0, "maximum": 600.0 },
+                    "name": { "type": "string" },
+                    "payload": { "type": "string" }
+                },
+                "required": ["time_secs", "name"]
+            }
+        }),
+        json!({
+            "name": "scene_remove_event",
+            "description": "Remove an event marker by index from a standalone SceneClip (undoable).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clip_index": { "type": "integer", "minimum": 0 },
+                    "clip_name": { "type": "string" },
+                    "event_index": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["event_index"]
             }
         }),
     ]

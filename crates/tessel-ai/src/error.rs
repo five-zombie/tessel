@@ -66,6 +66,22 @@ impl AiError {
             Self::Core(CoreError::NodeNotFound(_)) => "NODE_NOT_FOUND",
             Self::Core(CoreError::InvalidPaletteIndex) => "INVALID_PALETTE_INDEX",
             Self::Core(CoreError::OutOfBounds) | Self::OutOfBounds => "OUT_OF_BOUNDS",
+            Self::Core(CoreError::ViewRendererReadOnly) => "VIEW_RENDERER_READ_ONLY",
+            Self::Core(CoreError::GroupTypeMismatch { .. })
+            | Self::Io(IoError::GroupTypeViolation { .. }) => "GROUP_TYPE_MISMATCH",
+            Self::Core(CoreError::InvalidGroupTypeFile(_)) => "INVALID_GROUP_TYPE_FILE",
+            Self::Core(CoreError::InvalidGroupPath(_)) => "INVALID_GROUP_PATH",
+            Self::Core(CoreError::RenderRefNotFound(_)) => "RENDER_REF_NOT_FOUND",
+            Self::Core(CoreError::StudioHierarchyViolation(_)) => "STUDIO_HIERARCHY_VIOLATION",
+            Self::Core(CoreError::PolycountGuardExceeded { .. }) => "POLYCOUNT_LIMIT_EXCEEDED",
+            Self::Core(CoreError::InvalidGeometry { .. }) => "INVALID_ARGUMENTS",
+            Self::Io(IoError::UnsupportedNestedStudioImport(_)) => {
+                "UNSUPPORTED_NESTED_STUDIO_IMPORT"
+            }
+            Self::Io(IoError::LegacyFormatRequiresConverter { .. }) => {
+                "LEGACY_FORMAT_REQUIRES_CONVERTER"
+            }
+            Self::Io(IoError::InvalidBundleLayout(_)) => "INVALID_BUNDLE_LAYOUT",
             Self::Io(IoError::ExportPathDenied(_)) => "EXPORT_PATH_DENIED",
             Self::Io(IoError::WorkspaceAccessDenied(_)) => "WORKSPACE_ACCESS_DENIED",
             Self::WorkspaceRequired => "WORKSPACE_REQUIRED",
@@ -90,6 +106,16 @@ impl AiError {
             "NODE_NOT_FOUND" => "Read tessel://scene/summary to list valid node IDs.",
             "INVALID_PALETTE_INDEX" => "Use a palette index between 1 and 255.",
             "OUT_OF_BOUNDS" => "Keep voxel coordinates within [-256, 256].",
+            "VIEW_RENDERER_READ_ONLY" => "Exit View Renderer mode via viewport_set_view_renderer(active=false) before mutating the scene.",
+            "GROUP_TYPE_MISMATCH" => "Ensure the target node kind, polygon tier, or operation complies with the group's type_file (pixel, voxel, low-poly, low-mid-poly, mid-poly, mid-high-poly).",
+            "INVALID_GROUP_TYPE_FILE" => "Use one of: pixel, voxel, low-poly, low-mid-poly, mid-poly, mid-high-poly (high-poly is not supported).",
+            "INVALID_GROUP_PATH" => "Use a canonical relative POSIX group path like 'group-scene' or 'group-scenes/<group>' without '..' or leading/trailing '/'.",
+            "RENDER_REF_NOT_FOUND" => "Call scene_inspect to list active studio/ref group_paths before targeting one.",
+            "STUDIO_HIERARCHY_VIOLATION" => "TesselStudio strictly enforces MainGroup (group-scenes/<main>) -> ChildGroup (group-scenes/<main>/<child>) -> Object. Target a Child Group or import via project_import_module.", 
+            "POLYCOUNT_LIMIT_EXCEEDED" => "Reduce subdivision iterations, texture bake resolution/samples, or remesh resolution (or pass a higher max_triangles within your group type_file tier, or run mesh_decimate first).",
+            "UNSUPPORTED_NESTED_STUDIO_IMPORT" => "Import .tessel, .glb, or .obj modules into .tesselstudio; nesting a .tesselstudio inside another .tesselstudio is forbidden.",
+            "LEGACY_FORMAT_REQUIRES_CONVERTER" => "Convert legacy v1/v2 .tessel archives first using project_convert_legacy.",
+            "INVALID_BUNDLE_LAYOUT" => "Provide a valid modular .tessel or .tesselstudio v3 bundle directory.",
             "BATCH_LIMIT_EXCEEDED" => "Split large fills into smaller boxes under 50,000 voxels.",
             "EXPORT_PATH_DENIED" => "Provide a relative filename without '..' traversal.",
             "WORKSPACE_ACCESS_DENIED" => "Provide a relative path strictly inside the authorized workspace directory without '..' or symlink escapes.",
@@ -97,17 +123,34 @@ impl AiError {
             "WORKSPACE_NOT_FOUND" => "Verify the workspace_id with the user (copy it from Tessel Settings -> MCP Workspaces).",
             "WORKSPACE_MISMATCH" => "Ensure header X-Tessel-Workspace-Id and body workspace_id match, or omit body workspace_id when the header is set.",
             "RENDERER_UNAVAILABLE" => "Retry shortly once the renderer is ready or the pending render queue drains.",
+            "INVALID_ARGUMENTS" => "Inspect the message or call <group>(action=\"describe\", target_action=\"<action>\") / read tessel://tools/<group>/<action> for exact parameters, then retry.",
             _ => "Inspect the message and retry with valid parameters.",
         }
     }
 
     pub fn to_structured_json(&self) -> Value {
         let safe_msg = crate::observability::redact_sensitive_text(&self.to_string());
-        json!({
+        let mut out = json!({
             "ok": false,
             "code": self.structured_code(),
             "message": safe_msg,
             "hint": self.hint(),
-        })
+        });
+        if let Self::Core(CoreError::PolycountGuardExceeded {
+            operation,
+            estimated,
+            limit,
+            reason,
+        }) = self
+        {
+            out["polyguard"] = json!({
+                "operation": operation,
+                "estimated": estimated,
+                "limit": limit,
+                "reason": reason,
+                "blocked": true,
+            });
+        }
+        out
     }
 }

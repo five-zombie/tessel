@@ -1,14 +1,15 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
 static NEXT_MESH_VERSION: AtomicU64 = AtomicU64::new(1);
 
-/// Monotonic per-mesh edit version excluded from serialization and logical equality (`A3`),
-/// enabling renderers to skip re-triangulating and re-uploading unchanged low-poly meshes.
-#[derive(Debug)]
+/// Monotonic per-mesh edit version excluded from serialization and logical equality (`A2`, `A3`),
+/// preserved across `Clone` so offscreen/autosave snapshots reuse GPU mesh caches.
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct MeshVersion(u64);
 
 impl MeshVersion {
@@ -23,13 +24,39 @@ impl Default for MeshVersion {
     }
 }
 
-impl Clone for MeshVersion {
-    fn clone(&self) -> Self {
-        Self::next()
+impl PartialEq for MeshVersion {
+    fn eq(&self, _other: &Self) -> bool {
+        true
     }
 }
 
-impl PartialEq for MeshVersion {
+/// Transparent cached local-space AABB excluded from serialization and logical equality (`A4`, `O4`).
+#[derive(Debug, Default)]
+pub(crate) struct CachedMeshBounds(OnceLock<(Vec3, Vec3)>);
+
+impl Clone for CachedMeshBounds {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for CachedMeshBounds {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+/// Transparent cached local-space `Arc<MeshBvh>` excluded from serialization and logical equality (`O3`).
+#[derive(Debug, Default)]
+pub(crate) struct CachedMeshBvh(OnceLock<Arc<super::bvh::MeshBvh>>);
+
+impl Clone for CachedMeshBvh {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for CachedMeshBvh {
     fn eq(&self, _other: &Self) -> bool {
         true
     }
@@ -61,13 +88,7 @@ pub struct TriangulatedMesh {
     pub source_indices: Vec<usize>,
 }
 
-fn default_true() -> bool {
-    true
-}
-
-fn default_one() -> f32 {
-    1.0
-}
+use crate::math::{default_one_f32 as default_one, default_true};
 
 fn default_ior() -> f32 {
     1.5
@@ -116,6 +137,83 @@ pub struct MeshMaterial {
     /// Index of Refraction (`1.0..=2.5`, default `1.5`).
     #[serde(default = "default_ior")]
     pub ior: f32,
+    /// Wrap lighting / cheap subsurface scattering strength (`0.0..=1.0`, default `0.0`, `C2b`).
+    #[serde(default)]
+    pub wrap_sss_strength: f32,
+    /// Subsurface warm-shift tint RGB (`0.0..=1.0`, default `[1.0, 0.35, 0.2]`, `C2b`).
+    #[serde(default = "default_sss_tint")]
+    pub sss_tint: [f32; 3],
+    /// Alpha-blend Fresnel soft-edge falloff power (`0.0..=8.0`, default `0.0` = disabled, `C2b`).
+    #[serde(default)]
+    pub fresnel_fade_power: f32,
+    /// 3D procedural value-noise scale for dissolve (`0.5..=64.0`, default `6.0`, `C2b`).
+    #[serde(default = "default_dissolve_noise_scale")]
+    pub dissolve_noise_scale: f32,
+    /// Procedural noise dissolve clip threshold (`0.0..=1.0`, default `0.0` = disabled, `C2b`).
+    #[serde(default)]
+    pub dissolve_threshold: f32,
+    /// Emissive dissolve burn-edge band width above `dissolve_threshold` (`0.0..=0.5`, default `0.0`, `AR3.2`).
+    #[serde(default)]
+    pub dissolve_edge_width: f32,
+    /// Emissive dissolve burn-edge sRGB color (`0.0..=1.0`, default `[1.0, 0.45, 0.08]`, `AR3.2`).
+    #[serde(default = "default_dissolve_edge_color")]
+    pub dissolve_edge_color: [f32; 3],
+    /// Emissive dissolve burn-edge HDR intensity multiplier (`0.0..=20.0`, default `3.0`, `AR3.2`).
+    #[serde(default = "default_dissolve_edge_intensity")]
+    pub dissolve_edge_intensity: f32,
+    /// Enable world-space triplanar texture & normal projection on custom-textured meshes (`C3a`).
+    #[serde(default)]
+    pub triplanar_mapping: bool,
+    /// World-space tiling scale (cycles per meter) when `triplanar_mapping` is enabled (`0.05..=64.0`, default `1.0`, `C3a`).
+    #[serde(default = "default_one")]
+    pub triplanar_scale: f32,
+    /// Triplanar axis blend sharpness exponent (`1.0..=16.0`, default `4.0`, `C3a`).
+    #[serde(default = "default_triplanar_sharpness")]
+    pub triplanar_sharpness: f32,
+    /// When `true` alongside `triplanar_mapping`, projects triplanar textures & normals in object local space
+    /// instead of world space so moving/animated meshes avoid texture swimming (`AR3.3`).
+    #[serde(default)]
+    pub triplanar_local_space: bool,
+    /// GPU camera-facing billboard orientation mode (`None`, `Cylindrical`, `Spherical`, `D2b`).
+    #[serde(default)]
+    pub billboard_mode: super::ops::BillboardMode,
+    /// Intensity multiplier for baked single-bounce GI lightmap preview (`0.0..=4.0`, default `1.0`, `D2d`).
+    #[serde(default = "default_one")]
+    pub lightmap_intensity: f32,
+    /// When `> 0.0`, `LowPolyMesh::lightmap` stores RGBM-encoded linear HDR irradiance with max range
+    /// `lightmap_hdr_range` (`1.0..=64.0`) and uploads to GPU as `Rgba16Float` without `[0..1]` clamping (`AR3.3`).
+    #[serde(default)]
+    pub lightmap_hdr_range: f32,
+}
+
+fn default_sss_tint() -> [f32; 3] {
+    [1.0, 0.35, 0.2]
+}
+
+fn default_dissolve_noise_scale() -> f32 {
+    6.0
+}
+
+fn default_dissolve_edge_color() -> [f32; 3] {
+    [1.0, 0.45, 0.08]
+}
+
+fn default_dissolve_edge_intensity() -> f32 {
+    3.0
+}
+
+fn default_triplanar_sharpness() -> f32 {
+    4.0
+}
+
+impl MeshMaterial {
+    /// Returns `true` when wrap/SSS, Fresnel soft-edge fade, or procedural noise dissolve is active (`C2b`, `AR3.2`).
+    pub fn has_c2b_shading(&self) -> bool {
+        self.wrap_sss_strength > 1e-4
+            || self.fresnel_fade_power > 1e-4
+            || self.dissolve_threshold > 1e-4
+            || self.dissolve_edge_width > 1e-4
+    }
 }
 
 impl Default for MeshMaterial {
@@ -135,6 +233,21 @@ impl Default for MeshMaterial {
             emissive_intensity: 1.0,
             transmission: 0.0,
             ior: default_ior(),
+            wrap_sss_strength: 0.0,
+            sss_tint: default_sss_tint(),
+            fresnel_fade_power: 0.0,
+            dissolve_noise_scale: default_dissolve_noise_scale(),
+            dissolve_threshold: 0.0,
+            dissolve_edge_width: 0.0,
+            dissolve_edge_color: default_dissolve_edge_color(),
+            dissolve_edge_intensity: default_dissolve_edge_intensity(),
+            triplanar_mapping: false,
+            triplanar_scale: 1.0,
+            triplanar_sharpness: default_triplanar_sharpness(),
+            triplanar_local_space: false,
+            billboard_mode: super::ops::BillboardMode::None,
+            lightmap_intensity: 1.0,
+            lightmap_hdr_range: 0.0,
         }
     }
 }
@@ -167,6 +280,12 @@ pub struct LowPolyMesh {
     pub normal_map: Option<MeshTexture>,
     #[serde(default)]
     pub ao_map: Option<MeshTexture>,
+    /// Optional per-texel roughness map (grayscale RGBA; packed into glTF 2.0 ORM green channel, `AR4.1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roughness_map: Option<MeshTexture>,
+    /// Optional baked single-bounce GI lightmap RGBA texture (`D2d`).
+    #[serde(default)]
+    pub lightmap: Option<MeshTexture>,
     /// Optional custom MatCap spherical reflection texture (`L2`).
     #[serde(default)]
     pub matcap_map: Option<MeshTexture>,
@@ -178,6 +297,11 @@ pub struct LowPolyMesh {
     pub hatching_ramp_map: Option<MeshTexture>,
     #[serde(default)]
     pub smooth_shading: bool,
+    /// Optional auto-smooth dihedral angle threshold in degrees (`0.0..=180.0`, e.g. `35.0..=45.0`, `D1c`).
+    /// When `smooth_shading` is `true` and `Some(deg)` is set, shared-vertex normals average only
+    /// across adjacent faces within `deg` and split cleanly across sharper hard edges.
+    #[serde(default)]
+    pub auto_smooth_angle_deg: Option<f32>,
     #[serde(default)]
     pub material: MeshMaterial,
     /// Sparse manual skin-weight overrides by vertex index (weight paint).
@@ -211,13 +335,30 @@ pub struct LowPolyMesh {
     /// Non-destructive modifier stack evaluated on top of base mesh (`v5.9`).
     #[serde(default)]
     pub modifiers: Vec<super::pipeline::MeshModifier>,
+    /// Optional radial segment count recorded for curved primitives (`GH-07`, `PE-03`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primitive_segments: Option<u32>,
     #[serde(skip, default)]
     pub(crate) version: MeshVersion,
+    #[serde(skip, default)]
+    pub(crate) cached_local_bounds: CachedMeshBounds,
+    #[serde(skip, default)]
+    pub(crate) cached_bvh: CachedMeshBvh,
 }
 
 impl LowPolyMesh {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Wraps this mesh in a shared `Arc` handle for Copy-on-Write snapshots (`A1`).
+    pub fn share(&self) -> Arc<Self> {
+        Arc::new(self.clone())
+    }
+
+    /// Returns a mutable reference to the inner `LowPolyMesh`, cloning only when shared (`A1`).
+    pub fn cow_mut(shared: &mut Arc<Self>) -> &mut Self {
+        Arc::make_mut(shared)
     }
 
     /// Constructs a `LowPolyMesh` from vertices and faces with default material/metadata and a fresh version.
@@ -234,9 +375,26 @@ impl LowPolyMesh {
         self.version.0
     }
 
+    /// Invalidates cached local bounds and cached BLAS BVH when geometry is mutated directly.
+    pub fn invalidate_bounds(&mut self) {
+        self.cached_local_bounds = CachedMeshBounds::default();
+        self.cached_bvh = CachedMeshBvh::default();
+    }
+
+    /// Returns a shared, lazily-built local-space [`super::bvh::MeshBvh`] (`O3`), invalidated on
+    /// `mark_dirty()` / `invalidate_bounds()`.
+    pub fn bvh(&self) -> Arc<super::bvh::MeshBvh> {
+        Arc::clone(
+            self.cached_bvh
+                .0
+                .get_or_init(|| Arc::new(super::bvh::MeshBvh::from_mesh(self))),
+        )
+    }
+
     /// Marks this mesh's geometry/material/textures as modified so renderer caches rebuild it (`A3`).
     pub fn mark_dirty(&mut self) {
         self.version = MeshVersion::next();
+        self.invalidate_bounds();
     }
 
     /// Recomputes the flattened `texture` cache from `paint_layers` when layers exist.
@@ -269,7 +427,15 @@ impl LowPolyMesh {
             .saturating_add(1)
     }
 
+    /// Returns cached local-space `(min, max)` bounds, recomputing only after `mark_dirty()`/`invalidate_bounds()` (`A4`, `O4`).
     pub fn bounds(&self) -> (Vec3, Vec3) {
+        *self
+            .cached_local_bounds
+            .0
+            .get_or_init(|| self.compute_bounds_uncached())
+    }
+
+    fn compute_bounds_uncached(&self) -> (Vec3, Vec3) {
         let mut min = Vec3::splat(f32::INFINITY);
         let mut max = Vec3::splat(f32::NEG_INFINITY);
         for &v in &self.vertices {
@@ -290,50 +456,105 @@ impl LowPolyMesh {
             .sum()
     }
 
-    /// Triangulates all faces into indexed triangles with flat or averaged smooth vertex normals and auto-UVs.
+    /// Triangulates all faces into indexed triangles with flat, full-smooth, or angle-based
+    /// auto-smooth split vertex normals (`D1c`) and auto-UVs.
     pub fn to_triangulated_flat(&self) -> TriangulatedMesh {
         let mut out = TriangulatedMesh::default();
         let (min_b, max_b) = self.bounds();
 
-        let smooth_normals: Option<Vec<Vec3>> = if self.smooth_shading {
-            let mut acc = vec![Vec3::ZERO; self.vertices.len()];
-            for face in &self.faces {
-                if face.vertices.len() < 3 {
-                    continue;
-                }
-                let Some(&i0) = face.vertices.first() else {
-                    continue;
-                };
-                let Some(&p0) = self.vertices.get(i0) else {
-                    continue;
-                };
-                for fan in 1..(face.vertices.len() - 1) {
-                    let (Some(&i1), Some(&i2)) =
-                        (face.vertices.get(fan), face.vertices.get(fan + 1))
-                    else {
-                        continue;
-                    };
-                    let (Some(&p1), Some(&p2)) = (self.vertices.get(i1), self.vertices.get(i2))
-                    else {
-                        continue;
-                    };
-                    let cross = (p1 - p0).cross(p2 - p0);
-                    if cross.length_squared() >= 1e-10 {
-                        acc[i0] += cross;
-                        acc[i1] += cross;
-                        acc[i2] += cross;
-                    }
-                }
-            }
-            for n in &mut acc {
-                *n = n.normalize_or_zero();
-            }
-            Some(acc)
+        let auto_smooth_cos: Option<f32> = if self.smooth_shading {
+            self.auto_smooth_angle_deg
+                .filter(|deg| deg.is_finite())
+                .map(|deg| deg.clamp(0.0, 180.0).to_radians().cos())
         } else {
             None
         };
 
-        for face in &self.faces {
+        // Precompute per-face weighted normals & vertex->incident-face adjacency when auto-smooth
+        // is active, or classic full-smooth vertex normals when `smooth_shading` has no angle limit.
+        let (smooth_normals, face_weighted_normals, face_unit_normals, vert_faces) =
+            if !self.smooth_shading {
+                (None, Vec::new(), Vec::new(), Vec::new())
+            } else if auto_smooth_cos.is_some() {
+                let mut f_weighted = vec![Vec3::ZERO; self.faces.len()];
+                let mut f_unit = vec![Vec3::ZERO; self.faces.len()];
+                let mut v_faces: Vec<Vec<usize>> = vec![Vec::new(); self.vertices.len()];
+                for (fi, face) in self.faces.iter().enumerate() {
+                    if face.vertices.len() < 3 {
+                        continue;
+                    }
+                    let Some(&i0) = face.vertices.first() else {
+                        continue;
+                    };
+                    let Some(&p0) = self.vertices.get(i0) else {
+                        continue;
+                    };
+                    let mut sum_cross = Vec3::ZERO;
+                    for fan in 1..(face.vertices.len() - 1) {
+                        let (Some(&i1), Some(&i2)) =
+                            (face.vertices.get(fan), face.vertices.get(fan + 1))
+                        else {
+                            continue;
+                        };
+                        let (Some(&p1), Some(&p2)) = (self.vertices.get(i1), self.vertices.get(i2))
+                        else {
+                            continue;
+                        };
+                        let cross = (p1 - p0).cross(p2 - p0);
+                        if cross.is_finite() && cross.length_squared() >= 1e-10 {
+                            sum_cross += cross;
+                        }
+                    }
+                    if sum_cross.length_squared() >= 1e-20 {
+                        f_weighted[fi] = sum_cross;
+                        f_unit[fi] = sum_cross.normalize();
+                        for &vi in &face.vertices {
+                            if let Some(list) = v_faces.get_mut(vi) {
+                                if !list.contains(&fi) {
+                                    list.push(fi);
+                                }
+                            }
+                        }
+                    }
+                }
+                (None, f_weighted, f_unit, v_faces)
+            } else {
+                let mut acc = vec![Vec3::ZERO; self.vertices.len()];
+                for face in &self.faces {
+                    if face.vertices.len() < 3 {
+                        continue;
+                    }
+                    let Some(&i0) = face.vertices.first() else {
+                        continue;
+                    };
+                    let Some(&p0) = self.vertices.get(i0) else {
+                        continue;
+                    };
+                    for fan in 1..(face.vertices.len() - 1) {
+                        let (Some(&i1), Some(&i2)) =
+                            (face.vertices.get(fan), face.vertices.get(fan + 1))
+                        else {
+                            continue;
+                        };
+                        let (Some(&p1), Some(&p2)) = (self.vertices.get(i1), self.vertices.get(i2))
+                        else {
+                            continue;
+                        };
+                        let cross = (p1 - p0).cross(p2 - p0);
+                        if cross.length_squared() >= 1e-20 {
+                            acc[i0] += cross;
+                            acc[i1] += cross;
+                            acc[i2] += cross;
+                        }
+                    }
+                }
+                for n in &mut acc {
+                    *n = n.normalize_or_zero();
+                }
+                (Some(acc), Vec::new(), Vec::new(), Vec::new())
+            };
+
+        for (fi, face) in self.faces.iter().enumerate() {
             if face.vertices.len() < 3 {
                 continue;
             }
@@ -361,6 +582,30 @@ impl LowPolyMesh {
                         if pn.is_finite() && pn.length_squared() > 1e-6 {
                             return pn.normalize().to_array();
                         }
+                    }
+                    if let Some(cos_thresh) = auto_smooth_cos {
+                        let ref_n = face_unit_normals
+                            .get(fi)
+                            .copied()
+                            .filter(|n| n.length_squared() > 1e-6)
+                            .unwrap_or(face_normal);
+                        let mut acc = Vec3::ZERO;
+                        if let Some(adj_faces) = vert_faces.get(vi) {
+                            for &adj_fi in adj_faces {
+                                let adj_unit = face_unit_normals[adj_fi];
+                                if adj_unit.length_squared() > 1e-6
+                                    && ref_n.dot(adj_unit) >= cos_thresh - 1e-5
+                                {
+                                    acc += face_weighted_normals[adj_fi];
+                                }
+                            }
+                        }
+                        let split_n = acc.normalize_or_zero();
+                        return if split_n.length_squared() > 1e-6 {
+                            split_n.to_array()
+                        } else {
+                            face_normal.to_array()
+                        };
                     }
                     smooth_normals
                         .as_ref()

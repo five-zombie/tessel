@@ -7,7 +7,7 @@ Create **Pixel**, **Voxel**, **Low-Poly**, and **Rigged Character Animations** �
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-orange.svg)](./LICENSE)
 [![Built with Rust](https://img.shields.io/badge/Pure%20Rust-wgpu%20%7C%20egui%20%7C%20winit-DEA584.svg)](https://www.rust-lang.org/)
-[![MCP Tools](https://img.shields.io/badge/MCP%20Tools-210-4C8BF5.svg)](#quick-start)
+[![MCP Tools](https://img.shields.io/badge/MCP%20Tools-17%20grouped%20%2F%20294%20legacy-4C8BF5.svg)](#quick-start)
 [![Platforms](https://img.shields.io/badge/Platforms-Linux%20%7C%20Windows%20%7C%20macOS-2EA043.svg)](#download--install)
 
 [**Download Latest Release**](https://github.com/five-zombie/tessel/releases/latest) • [**Showcase Gallery**](#showcase-gallery-included-examples) • [**Available Features**](#available-features) • [**Quick Start**](#quick-start)
@@ -104,10 +104,10 @@ Every release includes `SHA256SUMS.txt` checksums.
 
 ## Available Features
 
-- **MCP Studio Engine (210 tools)**:
+- **MCP Studio Engine (17 grouped / 294 legacy tools)**:
   - Deterministic Command Bus exposed via `stdio`, live GUI HTTP (`127.0.0.1` with bearer-token auth, `Origin` validation, bounded worker pool, & `/health` latency telemetry), and headless `tessel batch` CLI runner with atomic batching, full Undo/Redo, and rotating file logs (`tracing-appender`).
 - **4 Integrated Creative Modes**:
-  - **Pixel**: Up to `512×512` multi-layer 2D sprite & texture studio with frame-by-frame animation, onion skinning, flood fill, X/Y symmetry, `.png` / `.gif` / sprite sheet export, and Pixel → Voxel conversion.
+  - **Pixel**: Up to `4096×4096` (4K) multi-layer 2D sprite & texture studio with frame-by-frame animation, onion skinning, flood fill, X/Y symmetry, `.png` / `.gif` / sprite sheet export, and Pixel → Voxel conversion.
   - **Voxel**: Sparse chunked 3D voxel engine with Greedy Meshing, per-vertex Ambient Occlusion, 3D DDA raycast picking, X/Y/Z symmetry, `.vox` import/export, and Voxel → Low-Poly conversion.
   - **Low-Poly, Sculpting & Texturing**: Procedural terrain generator (`mesh_create_terrain`), `loft`, `lathe`, `curve_tube`, `extruded_polygon`, Procedural Ribbon, primitives, Organic Sculpting Brush (Smooth, Inflate, Grab, Crease + X-mirror), non-destructive `MeshModifier` stack (Mirror, Bevel, Solidify, Decimate), Morph Targets, Proxy Cage deformation, Vertex Animation Textures (VAT), Auto-UV + manual UV seam editor + texel-density normalizer, CPU map baking (AO, Curvature, Thickness), Smart Material Lite, non-destructive paint layers, seam-crossing 3D brush, ORM packing, `CollisionHull` metadata, `mesh_preflight` QA gate, and extended texture decoding (`PNG`, `JPEG`, `TGA`, `TIFF`, `EXR`).
   - **Character & Kinematic Animation v2**: 19-bone humanoid, Bone Grid cloth rigs, & multi-rig skeletons with bone limits/X-mirror, auto-skinning + per-node bone masks & interactive Weight Painting brush, Stick Gizmo, analytic two-bone IK, multi-bone CCD chain IK, IK/FK blend & Look-At/CopyTransform constraints, Reverse Foot Roll, `BoneGroup`, `RigSocket`, Mixamo retargeting, Pose Library, Animation Events, `BoneColliderMeta`, multi-track animation (`BoneChannel` SLERP, `CubicBezier` / `CUBICSPLINE`, `MorphWeightTrack`, `VisibilityTrack` `STEP`, `ParentSwitchTrack`, `NodeTransformTrack`), 12 FPS *stepped* playback & bake, multi-layer clip & Spring/Jiggle baking, and Surface-Raycast Grounding v2.
@@ -171,7 +171,7 @@ tessel/
     ├── tessel-core/        # Headless domain engine, meshing, baking, rigging, IK, grounding & Command/Undo Bus
     ├── tessel-io/          # .glb, .obj, .stl, .vox, .png, .gif & atomic .tessel project I/O
     ├── tessel-render/      # wgpu 2D/3D PBR + NPR Sumi-e viewport, real shadow maps & overlay pipeline
-    ├── tessel-ai/          # Direct AI client, 210-tool MCP Server (stdio + local HTTP) & headless renderer
+    ├── tessel-ai/          # Direct AI client, 17-group / 294-legacy-tool MCP Server (stdio + local HTTP) & headless renderer
     └── tessel-app/         # Desktop GUI (winit + egui), Welcome showcase & CLI entrypoint
 ```
 

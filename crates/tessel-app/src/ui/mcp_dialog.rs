@@ -177,6 +177,21 @@ pub fn copy_text_reliable(ctx: &egui::Context, text: &str) {
     });
 }
 
+fn escape_config_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 pub fn build_mcp_config_snippet(
     client: McpClientTarget,
     transport: McpTransportMode,
@@ -185,20 +200,17 @@ pub fn build_mcp_config_snippet(
     export_dir: &Path,
     reveal_token: bool,
 ) -> String {
-    let export_dir_escaped = export_dir
-        .display()
-        .to_string()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"");
+    let export_dir_escaped = escape_config_string(&export_dir.display().to_string());
     let (port, raw_token) = match live_mcp {
         Some(mcp) => (mcp.port, mcp.token.as_str()),
         None => (38421, mcp_token),
     };
-    let token = if reveal_token {
-        raw_token
+    let token_escaped = if reveal_token {
+        escape_config_string(raw_token)
     } else {
-        REDACTED_TOKEN_PLACEHOLDER
+        REDACTED_TOKEN_PLACEHOLDER.to_string()
     };
+    let token = token_escaped.as_str();
     let url = format!("http://127.0.0.1:{port}/mcp");
 
     match (client, transport) {
@@ -538,5 +550,51 @@ mod tests {
             let bins: Vec<&str> = LINUX_CLIPBOARD_CANDIDATES.iter().map(|(b, _)| *b).collect();
             assert_eq!(bins, vec!["wl-copy", "xclip", "xsel"]);
         }
+    }
+
+    #[test]
+    fn d27_01_mcp_config_snippet_escapes_quotes_backslashes_and_strips_control_chars() {
+        let evil_dir = Path::new("/tmp/dir\"quote\ninjected\\path");
+        let evil_tok = "tsl_abc\"def\r\n\\ghi";
+
+        for client in [
+            McpClientTarget::OpenCode,
+            McpClientTarget::Agy,
+            McpClientTarget::Claude,
+        ] {
+            let http_snippet = build_mcp_config_snippet(
+                client,
+                McpTransportMode::LiveHttp,
+                None,
+                evil_tok,
+                evil_dir,
+                true,
+            );
+            let parsed_http: serde_json::Value = serde_json::from_str(&http_snippet)
+                .expect("escaped LiveHttp snippet must remain valid JSON");
+            assert!(parsed_http.is_object());
+
+            let stdio_snippet = build_mcp_config_snippet(
+                client,
+                McpTransportMode::Stdio,
+                None,
+                evil_tok,
+                evil_dir,
+                true,
+            );
+            let parsed_stdio: serde_json::Value = serde_json::from_str(&stdio_snippet)
+                .expect("escaped Stdio snippet must remain valid JSON");
+            assert!(parsed_stdio.is_object());
+        }
+
+        let codex_http = build_mcp_config_snippet(
+            McpClientTarget::Codex,
+            McpTransportMode::LiveHttp,
+            None,
+            evil_tok,
+            evil_dir,
+            true,
+        );
+        assert!(codex_http.contains("Authorization = \"Bearer tsl_abc\\\"def\\\\ghi\""));
     }
 }

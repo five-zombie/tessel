@@ -11,6 +11,8 @@ jobs:
   check:
     name: Format, Clippy, Test & Bench
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -27,6 +29,12 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test workspace
         run: cargo test --workspace
+      - name: Headless core check (no default features)
+        run: cargo check -p tessel-core --no-default-features --all-targets
+      - name: Gate script unit tests
+        run: |
+          python3 .agents/skills/commit-parity-push-gate/scripts/test_gate_check.py
+          python3 .agents/skills/regex-last-resort-gate/scripts/test_regex_gate.py
       - name: Performance budget benchmark
         run: cargo bench -p tessel-core --bench perf_budget
 

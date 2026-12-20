@@ -667,6 +667,19 @@ fn h1_post_process_and_material_contracts_validate_sync_and_undo() {
         fog_density: 0.05,
         fog_start: 4.0,
         fog_height_falloff: 0.4,
+        ssao_enabled: true,
+        ssao_radius: 0.8,
+        ssao_intensity: 1.6,
+        ssao_bias: 0.03,
+        contrast: 1.15,
+        saturation: 1.2,
+        shadow_tint: [0.88, 0.92, 1.0],
+        highlight_tint: [1.0, 0.95, 0.86],
+        vignette_strength: 0.3,
+        dof_enabled: true,
+        dof_focus_distance: 6.5,
+        dof_aperture: 0.5,
+        ..Default::default()
     };
     history
         .execute(&mut scene, Command::SetPostProcess(custom_pp))
@@ -677,6 +690,48 @@ fn h1_post_process_and_material_contracts_validate_sync_and_undo() {
     history.undo(&mut scene).unwrap();
     assert_eq!(scene.post_process, crate::PostProcessSettings::default());
     assert_eq!(scene.npr_look.bloom_strength, 0.0);
+
+    // C1c: SSAO finite checks, clamping bounds, serde default backward-compatibility, and undo/redo.
+    for bad_ssao in [
+        crate::PostProcessSettings {
+            ssao_radius: f32::NAN,
+            ..Default::default()
+        },
+        crate::PostProcessSettings {
+            ssao_intensity: f32::INFINITY,
+            ..Default::default()
+        },
+        crate::PostProcessSettings {
+            ssao_bias: f32::NEG_INFINITY,
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(
+            history.execute(&mut scene, Command::SetPostProcess(bad_ssao)),
+            Err(CoreError::OutOfBounds)
+        );
+    }
+    let clamped_ssao = crate::PostProcessSettings {
+        ssao_enabled: true,
+        ssao_radius: 99.0,
+        ssao_intensity: -2.0,
+        ssao_bias: 5.0,
+        ..Default::default()
+    };
+    let g_before = scene.render_settings_gen();
+    history
+        .execute(&mut scene, Command::SetPostProcess(clamped_ssao))
+        .unwrap();
+    assert!(scene.render_settings_gen() > g_before);
+    assert!(scene.post_process.ssao_enabled);
+    assert!((scene.post_process.ssao_radius - 5.0).abs() < 1e-6);
+    assert!((scene.post_process.ssao_intensity - 0.0).abs() < 1e-6);
+    assert!((scene.post_process.ssao_bias - 0.5).abs() < 1e-6);
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.post_process, crate::PostProcessSettings::default());
+    history.redo(&mut scene).unwrap();
+    assert!(scene.post_process.ssao_enabled);
+    history.undo(&mut scene).unwrap();
 
     // Legacy SetNprLookParams stays synced with post_process bloom fields.
     history
@@ -864,12 +919,147 @@ fn h1_post_process_and_material_contracts_validate_sync_and_undo() {
 }
 
 #[test]
+fn c2b_wrap_sss_and_fresnel_dissolve_validation_clamp_and_undo() {
+    let mut scene = SceneState::new();
+    let mut history = crate::HistoryStack::default();
+    let idx = PaletteIndex::new(14).unwrap();
+
+    // 1. PaletteEntry finite rejection, clamping, and undo.
+    let mut bad_pal = crate::PaletteEntry::matte("BadSSS", crate::Rgba8::rgb(220, 180, 160));
+    bad_pal.wrap_sss_strength = f32::NAN;
+    assert_eq!(
+        history.execute(
+            &mut scene,
+            Command::SetPaletteEntry {
+                index: idx,
+                entry: bad_pal,
+            }
+        ),
+        Err(CoreError::OutOfBounds)
+    );
+
+    let mut skin_pal = crate::PaletteEntry::matte("WarmSkin", crate::Rgba8::rgb(235, 195, 170));
+    skin_pal.wrap_sss_strength = 2.5;
+    skin_pal.sss_tint = [1.5, -0.2, 0.3];
+    skin_pal.fresnel_fade_power = 12.0;
+    skin_pal.dissolve_noise_scale = 120.0;
+    skin_pal.dissolve_threshold = 1.8;
+    history
+        .execute(
+            &mut scene,
+            Command::SetPaletteEntry {
+                index: idx,
+                entry: skin_pal,
+            },
+        )
+        .unwrap();
+    let saved_pal = scene.palette.get(idx).unwrap();
+    assert_eq!(saved_pal.wrap_sss_strength, 1.0);
+    assert_eq!(saved_pal.sss_tint, [1.0, 0.0, 0.3]);
+    assert_eq!(saved_pal.fresnel_fade_power, 8.0);
+    assert_eq!(saved_pal.dissolve_noise_scale, 64.0);
+    assert_eq!(saved_pal.dissolve_threshold, 1.0);
+    assert!(saved_pal.has_c2b_shading());
+    history.undo(&mut scene).unwrap();
+
+    // 2. MeshMaterial finite rejection, clamping, and undo.
+    history
+        .execute(
+            &mut scene,
+            Command::CreatePrimitiveMesh {
+                name: "OrganicOrb".into(),
+                kind: crate::PrimitiveKind::Sphere,
+                size: 1.0,
+                material: idx,
+            },
+        )
+        .unwrap();
+    let mesh_id = scene.selected_node.unwrap();
+
+    assert_eq!(
+        history.execute(
+            &mut scene,
+            Command::SetMeshMaterial {
+                node_id: mesh_id,
+                material: crate::MeshMaterial {
+                    dissolve_threshold: f32::INFINITY,
+                    ..Default::default()
+                },
+            }
+        ),
+        Err(CoreError::OutOfBounds)
+    );
+    history
+        .execute(
+            &mut scene,
+            Command::SetMeshMaterial {
+                node_id: mesh_id,
+                material: crate::MeshMaterial {
+                    wrap_sss_strength: 0.75,
+                    sss_tint: [1.0, 0.35, 0.2],
+                    fresnel_fade_power: 2.5,
+                    dissolve_noise_scale: 0.1,
+                    dissolve_threshold: 0.4,
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+    let saved_mat = scene.lowpoly_meshes[&mesh_id].material;
+    assert!((saved_mat.wrap_sss_strength - 0.75).abs() < 1e-6);
+    assert!((saved_mat.fresnel_fade_power - 2.5).abs() < 1e-6);
+    assert_eq!(saved_mat.dissolve_noise_scale, 0.5);
+    assert!((saved_mat.dissolve_threshold - 0.4).abs() < 1e-6);
+    assert!(saved_mat.has_c2b_shading());
+    history.undo(&mut scene).unwrap();
+    assert!(!scene.lowpoly_meshes[&mesh_id].material.has_c2b_shading());
+
+    // 3. NodeMaterialOverride finite rejection, clamping, is_identity, and undo.
+    assert_eq!(
+        history.execute(
+            &mut scene,
+            Command::SetNodeMaterialOverride {
+                node_id: mesh_id,
+                override_data: Some(crate::NodeMaterialOverride {
+                    fresnel_fade_power: f32::NAN,
+                    ..Default::default()
+                }),
+            }
+        ),
+        Err(CoreError::OutOfBounds)
+    );
+    let ov = crate::NodeMaterialOverride {
+        wrap_sss_strength: 0.65,
+        sss_tint: [1.0, 0.4, 0.2],
+        fresnel_fade_power: 3.0,
+        dissolve_noise_scale: 12.0,
+        dissolve_threshold: 0.35,
+        ..Default::default()
+    };
+    assert!(!ov.is_identity());
+    history
+        .execute(
+            &mut scene,
+            Command::SetNodeMaterialOverride {
+                node_id: mesh_id,
+                override_data: Some(ov),
+            },
+        )
+        .unwrap();
+    let stored = scene.node_material_overrides.get(&mesh_id).unwrap();
+    assert!((stored.wrap_sss_strength - 0.65).abs() < 1e-6);
+    assert!((stored.fresnel_fade_power - 3.0).abs() < 1e-6);
+    history.undo(&mut scene).unwrap();
+    assert!(!scene.node_material_overrides.contains_key(&mesh_id));
+}
+
+#[test]
 fn pixel_canvas_4k_bounds_and_resize_undo_redo() {
     use crate::pixel::{PixelCoord, MAX_PIXEL_CANVAS_DIM};
     use crate::HistoryStack;
 
     let mut scene = SceneState::new();
-    let mut history = HistoryStack::new();
+    let mut history = crate::HistoryStack::new();
 
     // Exceeding 4096 or 0 must fail cleanly.
     assert_eq!(
@@ -1054,6 +1244,7 @@ fn flood_fill_pixels_uses_compact_rle_undo_and_roundtrips_undo_redo() {
         layer_id,
         start: PixelCoord::new(0, 0),
         color: Some(fill_color),
+        global: false,
     })
     .apply(&mut scene)
     .unwrap();
@@ -1084,6 +1275,7 @@ fn flood_fill_pixels_uses_compact_rle_undo_and_roundtrips_undo_redo() {
                 layer_id,
                 start: PixelCoord::new(10, 10),
                 color: Some(fill_color),
+                global: false,
             },
         )
         .unwrap();
@@ -1110,6 +1302,7 @@ fn flood_fill_pixels_uses_compact_rle_undo_and_roundtrips_undo_redo() {
                 layer_id,
                 start: PixelCoord::new(64, 0),
                 color: Some(fill_color),
+                global: false,
             },
         ),
         Err(CoreError::OutOfBounds)
@@ -1121,7 +1314,7 @@ fn audit_command_bus_regressions_clips_bones_rollback_and_pixel_layer() {
     use crate::HistoryStack;
 
     let mut scene = SceneState::new();
-    let mut history = HistoryStack::new();
+    let mut history = crate::HistoryStack::new();
 
     // 1. RemoveAnimationClip on last clip stops playing & clears overrides
     history.execute(&mut scene, Command::ApplyBipedRig).unwrap();
@@ -1199,10 +1392,7 @@ fn audit_command_bus_regressions_clips_bones_rollback_and_pixel_layer() {
         .unwrap();
     let mesh_id = scene.selected_node.unwrap();
     // Bone index 5 -> LeftLeg, index 6 -> RightLeg; attach skin weights to bone 6 and remove bone 5
-    scene
-        .lowpoly_meshes
-        .get_mut(&mesh_id)
-        .unwrap()
+    crate::LowPolyMesh::cow_mut(scene.lowpoly_meshes.get_mut(&mesh_id).unwrap())
         .skin_weights
         .insert(
             0,
@@ -1310,7 +1500,7 @@ fn audit_regressions_dirty_tracker_uid_tiles_depth_join_cap_and_mesh_version() {
     use crate::HistoryStack;
 
     let mut scene = SceneState::new();
-    let mut history = HistoryStack::new();
+    let mut history = crate::HistoryStack::new();
 
     // F1: Cloning a PixelCanvas produces a fresh dirty_tracker_uid so ReplaceSceneState invalidates GPU caches.
     history
@@ -1453,7 +1643,7 @@ fn audit_regressions_dirty_tracker_uid_tiles_depth_join_cap_and_mesh_version() {
     let mid = scene.selected_node.unwrap();
     let v0 = scene.lowpoly_meshes[&mid].version();
     let moved = crate::mesh::apply_sculpt_stroke(
-        scene.lowpoly_meshes.get_mut(&mid).unwrap(),
+        crate::LowPolyMesh::cow_mut(scene.lowpoly_meshes.get_mut(&mid).unwrap()),
         crate::mesh::SculptStrokeParams {
             brush: crate::mesh::SculptBrushKind::Inflate,
             center: [0.0, 0.5, 0.0],
@@ -1470,10 +1660,7 @@ fn audit_regressions_dirty_tracker_uid_tiles_depth_join_cap_and_mesh_version() {
     assert!(v1 > v0, "apply_sculpt_stroke must bump mesh version");
 
     // Attach manual skin weights so ReparentBone (reordering bones) & RemoveBone mutate mesh.skin_weights
-    scene
-        .lowpoly_meshes
-        .get_mut(&mid)
-        .unwrap()
+    crate::LowPolyMesh::cow_mut(scene.lowpoly_meshes.get_mut(&mid).unwrap())
         .skin_weights
         .insert(
             0,
@@ -1648,11 +1835,187 @@ fn set_animation_playback_time_undo_redo_and_ephemeral_tick() {
 }
 
 #[test]
+fn mf1a_cow_sharing_and_version_preservation_across_clone() {
+    use std::sync::Arc;
+
+    let mut vol = VoxelVolume::new();
+    let c1 = PaletteIndex::new(2).unwrap();
+    let c2 = PaletteIndex::new(5).unwrap();
+    let coord_a = VoxelCoord::new(1, 2, 3); // chunk (0, 0, 0)
+    let coord_b = VoxelCoord::new(20, 2, 3); // chunk (1, 0, 0)
+    vol.set(coord_a, Some(c1));
+    vol.set(coord_b, Some(c1));
+
+    let chunk_a = crate::voxel::ChunkCoord::new(0, 0, 0);
+    let chunk_b = crate::voxel::ChunkCoord::new(1, 0, 0);
+    let ver_a_before = vol.chunk_version(chunk_a);
+    let ver_b_before = vol.chunk_version(chunk_b);
+
+    // Cloning VoxelVolume shares chunk Arc pointers and preserves chunk versions (A1, A2).
+    let mut cloned_vol = vol.clone();
+    assert!(Arc::ptr_eq(
+        &vol.chunks()[&chunk_a],
+        &cloned_vol.chunks()[&chunk_a]
+    ));
+    assert!(Arc::ptr_eq(
+        &vol.chunks()[&chunk_b],
+        &cloned_vol.chunks()[&chunk_b]
+    ));
+    assert_eq!(cloned_vol.chunk_version(chunk_a), ver_a_before);
+    assert_eq!(cloned_vol.chunk_version(chunk_b), ver_b_before);
+
+    // Mutating chunk_a in cloned_vol detaches only chunk_a via CoW; chunk_b remains shared.
+    cloned_vol.set(coord_a, Some(c2));
+    assert!(!Arc::ptr_eq(
+        &vol.chunks()[&chunk_a],
+        &cloned_vol.chunks()[&chunk_a]
+    ));
+    assert!(Arc::ptr_eq(
+        &vol.chunks()[&chunk_b],
+        &cloned_vol.chunks()[&chunk_b]
+    ));
+    assert_eq!(vol.get(coord_a), Some(c1));
+    assert_eq!(cloned_vol.get(coord_a), Some(c2));
+    assert!(cloned_vol.chunk_version(chunk_a) > ver_a_before);
+    assert_eq!(cloned_vol.chunk_version(chunk_b), ver_b_before);
+
+    // LowPolyMesh preserves version across Clone and supports Arc CoW helpers.
+    let mesh = crate::mesh::ops::create_primitive(crate::mesh::PrimitiveKind::Cube, 1.0, c1);
+    let v0 = mesh.version();
+    let mesh_clone = mesh.clone();
+    assert_eq!(mesh_clone.version(), v0);
+
+    let mut shared_mesh = mesh.share();
+    let shared_mesh_2 = Arc::clone(&shared_mesh);
+    assert!(Arc::ptr_eq(&shared_mesh, &shared_mesh_2));
+    crate::LowPolyMesh::cow_mut(&mut shared_mesh).mark_dirty();
+    assert!(!Arc::ptr_eq(&shared_mesh, &shared_mesh_2));
+    assert!(shared_mesh.version() > v0);
+
+    // MeshTexture supports Arc CoW sharing & detachment.
+    let tex = crate::MeshTexture::solid(16, 16, crate::Rgba8::rgb(10, 20, 30));
+    let mut shared_tex = tex.share();
+    let shared_tex_2 = Arc::clone(&shared_tex);
+    assert!(Arc::ptr_eq(&shared_tex, &shared_tex_2));
+    crate::MeshTexture::cow_mut(&mut shared_tex).fill(crate::Rgba8::rgb(40, 50, 60));
+    assert!(!Arc::ptr_eq(&shared_tex, &shared_tex_2));
+    assert_eq!(&shared_tex_2.rgba[0..3], &[10, 20, 30]);
+    assert_eq!(&shared_tex.rgba[0..3], &[40, 50, 60]);
+}
+
+#[test]
+fn mf1a_cached_local_bounds_and_generation_counters() {
+    let mut scene = SceneState::default();
+    let mut history = crate::HistoryStack::default();
+    let c1 = PaletteIndex::new(3).unwrap();
+
+    let g_render_0 = scene.render_settings_gen();
+    let g_geom_0 = scene.geometry_gen();
+    let g_xform_0 = scene.transform_gen();
+    let g_light_0 = scene.lighting_gen();
+
+    // Lighting command advances lighting_gen & render_settings_gen without bumping geometry_gen.
+    history
+        .execute(
+            &mut scene,
+            Command::SetLightDirection {
+                azimuth: 1.1,
+                elevation: 0.7,
+            },
+        )
+        .unwrap();
+    assert!(scene.lighting_gen() > g_light_0);
+    assert!(scene.render_settings_gen() > g_render_0);
+    assert_eq!(scene.geometry_gen(), g_geom_0);
+    assert_eq!(scene.transform_gen(), g_xform_0);
+
+    // Creating a primitive mesh advances geometry_gen and caches local bounds.
+    history
+        .execute(
+            &mut scene,
+            Command::CreatePrimitiveMesh {
+                name: "BoundsCube".into(),
+                kind: crate::mesh::PrimitiveKind::Cube,
+                size: 2.0,
+                material: c1,
+            },
+        )
+        .unwrap();
+    let mid = scene.selected_node.unwrap();
+    assert!(scene.geometry_gen() > g_geom_0);
+    let (bmin, bmax) = scene.lowpoly_meshes[&mid].bounds();
+    assert!((bmin - glam::Vec3::new(-1.0, 0.0, -1.0)).length() < 1e-5);
+    assert!((bmax - glam::Vec3::new(1.0, 2.0, 1.0)).length() < 1e-5);
+
+    // Scaling mesh vertices invalidates cached_local_bounds cleanly.
+    history
+        .execute(
+            &mut scene,
+            Command::SetMeshVertex {
+                node_id: mid,
+                vertex_id: 0,
+                position: glam::Vec3::new(-3.0, 0.0, -1.0),
+            },
+        )
+        .unwrap();
+    let (bmin2, _) = scene.lowpoly_meshes[&mid].bounds();
+    assert!((bmin2.x - -3.0).abs() < 1e-5);
+
+    // Transform & visibility commands advance transform_gen + render_settings_gen (for attached/grouped lights).
+    let g_render_1 = scene.render_settings_gen();
+    let g_xform_1 = scene.transform_gen();
+    history
+        .execute(
+            &mut scene,
+            Command::SetNodeTransform {
+                node_id: mid,
+                transform: Transform {
+                    translation: glam::Vec3::new(4.0, 0.0, 0.0),
+                    rotation: Quat::IDENTITY,
+                    scale: glam::Vec3::ONE,
+                },
+            },
+        )
+        .unwrap();
+    assert!(scene.transform_gen() > g_xform_1);
+    assert!(scene.render_settings_gen() > g_render_1);
+
+    let g_render_2 = scene.render_settings_gen();
+    history
+        .execute(
+            &mut scene,
+            Command::SetNodeVisibility {
+                node_id: mid,
+                visible: false,
+            },
+        )
+        .unwrap();
+    assert!(scene.render_settings_gen() > g_render_2);
+
+    // VoxelVolume incremental cached bounds on insert & boundary removal.
+    let mut vol = VoxelVolume::new();
+    assert_eq!(vol.bounds(), None);
+    vol.set(VoxelCoord::new(-2, 1, 0), Some(c1));
+    vol.set(VoxelCoord::new(5, 4, 3), Some(c1));
+    assert_eq!(
+        vol.bounds(),
+        Some((VoxelCoord::new(-2, 1, 0), VoxelCoord::new(5, 4, 3)))
+    );
+    vol.set(VoxelCoord::new(5, 4, 3), None);
+    assert_eq!(
+        vol.bounds(),
+        Some((VoxelCoord::new(-2, 1, 0), VoxelCoord::new(-2, 1, 0)))
+    );
+    vol.set(VoxelCoord::new(-2, 1, 0), None);
+    assert_eq!(vol.bounds(), None);
+}
+
+#[test]
 fn b4_environment_background_modes_and_sky_presets_undo_redo() {
     use crate::{EnvironmentSettings, HistoryStack, SkyPreset, ViewportBackgroundMode};
 
     let mut scene = SceneState::new();
-    let mut history = HistoryStack::new();
+    let mut history = crate::HistoryStack::new();
     let initial = EnvironmentSettings::dark_studio();
     assert_eq!(scene.environment, initial);
 
@@ -1765,7 +2128,7 @@ fn c1a_ibl_and_hemisphere_environment_undo_redo() {
     use crate::{EnvironmentSettings, HistoryStack};
 
     let mut scene = SceneState::new();
-    let mut history = HistoryStack::new();
+    let mut history = crate::HistoryStack::new();
     let initial = EnvironmentSettings::dark_studio();
 
     for bad in [
@@ -1987,4 +2350,1175 @@ fn c1b_scene_light_commands_lifecycle_undo_redo_and_limits() {
         ),
         Err(CoreError::OutOfBounds)
     );
+}
+
+#[test]
+fn c2c_post_process_grading_vignette_dof_validation_serde_and_undo() {
+    let mut scene = SceneState::new();
+    let mut history = crate::HistoryStack::default();
+
+    // Non-finite inputs must be rejected cleanly with CoreError::OutOfBounds.
+    for bad in [
+        crate::PostProcessSettings {
+            contrast: f32::NAN,
+            ..Default::default()
+        },
+        crate::PostProcessSettings {
+            saturation: f32::INFINITY,
+            ..Default::default()
+        },
+        crate::PostProcessSettings {
+            shadow_tint: [1.0, f32::NAN, 1.0],
+            ..Default::default()
+        },
+        crate::PostProcessSettings {
+            highlight_tint: [f32::NEG_INFINITY, 1.0, 1.0],
+            ..Default::default()
+        },
+        crate::PostProcessSettings {
+            vignette_strength: f32::NAN,
+            ..Default::default()
+        },
+        crate::PostProcessSettings {
+            dof_focus_distance: f32::INFINITY,
+            ..Default::default()
+        },
+        crate::PostProcessSettings {
+            dof_aperture: f32::NAN,
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(
+            history.execute(&mut scene, Command::SetPostProcess(bad)),
+            Err(CoreError::OutOfBounds)
+        );
+    }
+
+    // Out-of-range finite values clamp safely into documented rendering bounds.
+    let clamped = crate::PostProcessSettings {
+        contrast: 5.0,
+        saturation: -1.0,
+        shadow_tint: [-0.2, 0.5, 1.8],
+        highlight_tint: [2.0, -0.5, 0.9],
+        vignette_strength: 2.5,
+        dof_enabled: true,
+        dof_focus_distance: 0.001,
+        dof_aperture: 4.0,
+        ..Default::default()
+    };
+    let g_before = scene.render_settings_gen();
+    history
+        .execute(&mut scene, Command::SetPostProcess(clamped))
+        .unwrap();
+    assert!(scene.render_settings_gen() > g_before);
+    assert!((scene.post_process.contrast - 2.0).abs() < 1e-6);
+    assert!((scene.post_process.saturation - 0.0).abs() < 1e-6);
+    assert_eq!(scene.post_process.shadow_tint, [0.0, 0.5, 1.0]);
+    assert_eq!(scene.post_process.highlight_tint, [1.0, 0.0, 0.9]);
+    assert!((scene.post_process.vignette_strength - 1.0).abs() < 1e-6);
+    assert!(scene.post_process.dof_enabled);
+    assert!((scene.post_process.dof_focus_distance - 0.1).abs() < 1e-6);
+    assert!((scene.post_process.dof_aperture - 1.0).abs() < 1e-6);
+
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.post_process, crate::PostProcessSettings::default());
+    history.redo(&mut scene).unwrap();
+    assert!(scene.post_process.dof_enabled);
+}
+
+#[test]
+fn c2d_environment_reflection_probe_and_planar_validation_and_undo() {
+    let mut scene = SceneState::new();
+    let mut history = crate::HistoryStack::default();
+
+    for bad in [
+        crate::EnvironmentSettings {
+            reflection_probe_intensity: f32::NAN,
+            ..Default::default()
+        },
+        crate::EnvironmentSettings {
+            planar_reflection_height: f32::INFINITY,
+            ..Default::default()
+        },
+        crate::EnvironmentSettings {
+            planar_reflection_intensity: f32::NEG_INFINITY,
+            ..Default::default()
+        },
+        crate::EnvironmentSettings {
+            planar_reflection_roughness_cutoff: f32::NAN,
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(
+            history.execute(&mut scene, Command::SetEnvironmentSettings(bad)),
+            Err(CoreError::OutOfBounds)
+        );
+    }
+
+    let clamped = crate::EnvironmentSettings {
+        reflection_probe_enabled: false,
+        reflection_probe_intensity: 9.0,
+        planar_reflection_enabled: true,
+        planar_reflection_height: 5000.0,
+        planar_reflection_intensity: -1.0,
+        planar_reflection_roughness_cutoff: 0.001,
+        ..Default::default()
+    };
+    let g_before = scene.render_settings_gen();
+    history
+        .execute(&mut scene, Command::SetEnvironmentSettings(clamped))
+        .unwrap();
+    assert!(scene.render_settings_gen() > g_before);
+    assert!(!scene.environment.reflection_probe_enabled);
+    assert!((scene.environment.reflection_probe_intensity - 3.0).abs() < 1e-6);
+    assert!(scene.environment.planar_reflection_enabled);
+    assert!((scene.environment.planar_reflection_height - 1000.0).abs() < 1e-6);
+    assert!((scene.environment.planar_reflection_intensity - 0.0).abs() < 1e-6);
+    assert!((scene.environment.planar_reflection_roughness_cutoff - 0.05).abs() < 1e-6);
+
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.environment, crate::EnvironmentSettings::default());
+    history.redo(&mut scene).unwrap();
+    assert!(scene.environment.planar_reflection_enabled);
+}
+
+#[test]
+fn c2e_add_update_duplicate_delete_decal_node_undo_redo_and_cap() {
+    let mut scene = SceneState::new();
+    let mut history = crate::HistoryStack::new();
+    assert!(scene.decals.is_empty());
+
+    let crack = crate::DecalNode {
+        box_extents: [0.8, 0.6, 0.25],
+        preset: crate::DecalPreset::Crack,
+        texture_id: Some("wall_crack_01".into()),
+        color: [0.1, 0.09, 0.08],
+        opacity: 0.9,
+        blend_mode: crate::DecalBlendMode::Alpha,
+        normal_fade: 0.2,
+        seed: 13,
+        enabled: true,
+        ..crate::DecalNode::default()
+    };
+    let g_before = scene.render_settings_gen();
+    history
+        .execute(
+            &mut scene,
+            Command::AddDecalNode {
+                name: "WallCrack".into(),
+                decal: crack.clone(),
+                transform: Transform {
+                    translation: glam::Vec3::new(0.0, 1.5, 0.5),
+                    rotation: crate::quat_from_decal_normal(glam::Vec3::Z).unwrap(),
+                    scale: glam::Vec3::ONE,
+                },
+                parent: None,
+            },
+        )
+        .unwrap();
+    assert!(scene.render_settings_gen() > g_before);
+    let decal_id = scene.selected_node.unwrap();
+    assert_eq!(scene.nodes[&decal_id].kind, NodeKind::Decal);
+    assert_eq!(scene.decals[&decal_id], crack);
+    assert!(scene.has_authored_content());
+    let (bmin, bmax) = scene
+        .node_world_bounds(decal_id)
+        .expect("decal must report world bounds");
+    assert!((bmin.x - (-0.8)).abs() < 1e-4 && (bmax.x - 0.8).abs() < 1e-4);
+
+    // UpdateDecalNode + Undo/Redo roundtrip.
+    let moss = crate::DecalNode::default_for_preset(crate::DecalPreset::Moss);
+    history
+        .execute(
+            &mut scene,
+            Command::UpdateDecalNode {
+                node_id: decal_id,
+                decal: moss.clone(),
+            },
+        )
+        .unwrap();
+    assert_eq!(scene.decals[&decal_id], moss);
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.decals[&decal_id], crack);
+    history.redo(&mut scene).unwrap();
+    assert_eq!(scene.decals[&decal_id], moss);
+
+    // DuplicateNode preserves decal payload.
+    history
+        .execute(
+            &mut scene,
+            Command::DuplicateNode {
+                node_id: decal_id,
+                name: Some("MossCopy".into()),
+            },
+        )
+        .unwrap();
+    let copy_id = scene.selected_node.unwrap();
+    assert_eq!(scene.nodes[&copy_id].kind, NodeKind::Decal);
+    assert_eq!(scene.decals[&copy_id], moss);
+
+    // DeleteNode + Undo restores decal payload cleanly.
+    history
+        .execute(&mut scene, Command::DeleteNode(decal_id))
+        .unwrap();
+    assert!(!scene.decals.contains_key(&decal_id));
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.decals[&decal_id], moss);
+
+    // Enforce MAX_SCENE_DECAL_NODES cap cleanly.
+    while scene.decals.len() < crate::MAX_SCENE_DECAL_NODES {
+        let idx = scene.decals.len() + 1;
+        Command::AddDecalNode {
+            name: format!("Decal_{idx}"),
+            decal: crate::DecalNode::default(),
+            transform: Transform::default(),
+            parent: None,
+        }
+        .apply(&mut scene)
+        .unwrap();
+    }
+    assert_eq!(scene.decals.len(), crate::MAX_SCENE_DECAL_NODES);
+    assert_eq!(
+        Command::AddDecalNode {
+            name: "OverflowDecal".into(),
+            decal: crate::DecalNode::default(),
+            transform: Transform::default(),
+            parent: None,
+        }
+        .apply(&mut scene),
+        Err(CoreError::OutOfBounds)
+    );
+}
+
+#[test]
+fn so1_import_module_group_enforces_strict_main_child_object_hierarchy_and_undo_redo() {
+    use crate::mesh::{ops as mesh_ops, PrimitiveKind};
+    use crate::scene::{GroupPath, GroupTypeFile, PrefabSubtreeNode};
+
+    let make_mesh_node =
+        |local_id: u64, name: &str, parent_local_id: Option<u64>| PrefabSubtreeNode {
+            local_id,
+            name: name.to_string(),
+            kind: NodeKind::LowPolyMesh,
+            visible: true,
+            parent_local_id,
+            transform: Transform::default(),
+            lowpoly_mesh: Some(mesh_ops::create_primitive(
+                PrimitiveKind::Cube,
+                1.0,
+                PaletteIndex::DEFAULT_ACTIVE,
+            )),
+            voxel_volume: None,
+            pixel_canvas: None,
+            material_override: None,
+            extras: None,
+            collision_hull: None,
+            mesh_instances: None,
+            scene_light: None,
+            decal: None,
+        };
+    let make_group_node = |local_id: u64, name: &str| PrefabSubtreeNode {
+        local_id,
+        name: name.to_string(),
+        kind: NodeKind::Group,
+        visible: true,
+        parent_local_id: None,
+        transform: Transform::default(),
+        lowpoly_mesh: None,
+        voxel_volume: None,
+        pixel_canvas: None,
+        material_override: None,
+        extras: None,
+        collision_hull: None,
+        mesh_instances: None,
+        scene_light: None,
+        decal: None,
+    };
+
+    let mut scene = SceneState::new();
+    let mut history = crate::HistoryStack::new();
+
+    // 1. Reject depth-2 studio Main Group target directly (objects cannot live directly under MainGroup).
+    let depth2_err = history
+        .execute(
+            &mut scene,
+            Command::ImportModuleGroup {
+                group_path: GroupPath::studio_group("showroom").unwrap(),
+                type_file: GroupTypeFile::LowPoly,
+                nodes: vec![
+                    make_group_node(1, "Showroom"),
+                    make_mesh_node(2, "Floor", Some(1)),
+                ],
+                palette_entries: Vec::new(),
+                root_parent: None,
+                root_transform: None,
+                rig: None,
+                replace_existing_rig: false,
+                render_ref_template: None,
+                create_main_group: None,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(depth2_err, CoreError::InvalidGroupPath(_)));
+
+    // 2. Reject depth-4 studio nested child-of-child target.
+    let depth4_err = history
+        .execute(
+            &mut scene,
+            Command::ImportModuleGroup {
+                group_path: GroupPath::new("group-scenes/showroom/car/wheel").unwrap(),
+                type_file: GroupTypeFile::LowPoly,
+                nodes: vec![
+                    make_group_node(1, "Wheel"),
+                    make_mesh_node(2, "Rim", Some(1)),
+                ],
+                palette_entries: Vec::new(),
+                root_parent: None,
+                root_transform: None,
+                rig: None,
+                replace_existing_rig: false,
+                render_ref_template: None,
+                create_main_group: None,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(depth4_err, CoreError::InvalidGroupPath(_)));
+
+    // 3. Reject unwrapped non-Group object root in studio mode.
+    let unwrapped_err = history
+        .execute(
+            &mut scene,
+            Command::ImportModuleGroup {
+                group_path: GroupPath::new("group-scenes/showroom/car").unwrap(),
+                type_file: GroupTypeFile::LowPoly,
+                nodes: vec![make_mesh_node(1, "Body", None)],
+                palette_entries: Vec::new(),
+                root_parent: None,
+                root_transform: None,
+                rig: None,
+                replace_existing_rig: false,
+                render_ref_template: None,
+                create_main_group: Some("Showroom".into()),
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(unwrapped_err, CoreError::InvalidGroupPath(_)));
+
+    // 4. Opsi 1: Atomically create MainGroup -> ChildGroup -> Object with Undo/Redo!
+    let main_gp = GroupPath::studio_group("showroom").unwrap();
+    let child_gp = main_gp.join("car").unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::ImportModuleGroup {
+                group_path: child_gp.clone(),
+                type_file: GroupTypeFile::MidPoly,
+                nodes: vec![
+                    make_group_node(1, "Car"),
+                    make_mesh_node(2, "Chassis", Some(1)),
+                ],
+                palette_entries: Vec::new(),
+                root_parent: None,
+                root_transform: Some(Transform {
+                    translation: glam::Vec3::new(3.0, 0.0, 0.0),
+                    ..Transform::default()
+                }),
+                rig: None,
+                replace_existing_rig: false,
+                render_ref_template: None,
+                create_main_group: Some("Showroom".into()),
+            },
+        )
+        .unwrap();
+
+    assert!(scene.render_refs.contains_key(&main_gp));
+    assert!(scene.render_refs.contains_key(&child_gp));
+    let main_id = scene.render_refs[&main_gp].root_node_id.unwrap();
+    let child_id = scene.render_refs[&child_gp].root_node_id.unwrap();
+    assert_eq!(scene.nodes[&main_id].kind, NodeKind::Group);
+    assert_eq!(scene.nodes[&main_id].parent, None);
+    assert_eq!(
+        scene.nodes[&main_id].transform.translation,
+        glam::Vec3::new(3.0, 0.0, 0.0)
+    );
+    assert_eq!(scene.render_refs[&main_gp].member_node_ids.len(), 1);
+    assert_eq!(scene.nodes[&child_id].kind, NodeKind::Group);
+    assert_eq!(scene.nodes[&child_id].parent, Some(main_id));
+    assert_eq!(
+        scene.nodes[&child_id].transform.translation,
+        glam::Vec3::ZERO
+    );
+    let mesh_id = scene
+        .nodes
+        .iter()
+        .find_map(|(&id, n)| (n.kind == NodeKind::LowPolyMesh).then_some(id))
+        .unwrap();
+    assert_eq!(scene.nodes[&mesh_id].parent, Some(child_id));
+
+    // Undo removes both MainGroup & ChildGroup and all nodes cleanly.
+    history.undo(&mut scene).unwrap();
+    assert!(scene.nodes.is_empty());
+    assert!(scene.render_refs.is_empty());
+    history.redo(&mut scene).unwrap();
+    assert!(scene.render_refs.contains_key(&main_gp));
+    assert!(scene.render_refs.contains_key(&child_gp));
+
+    // 5. Opsi 2: Add a second ChildGroup beneath existing MainGroup.
+    let main_id = scene.render_refs[&main_gp].root_node_id.unwrap();
+    let child2_gp = main_gp.join("prop").unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::ImportModuleGroup {
+                group_path: child2_gp.clone(),
+                type_file: GroupTypeFile::LowPoly,
+                nodes: vec![
+                    make_group_node(1, "Prop"),
+                    make_mesh_node(2, "Cone", Some(1)),
+                ],
+                palette_entries: Vec::new(),
+                root_parent: Some(main_id),
+                root_transform: Some(Transform {
+                    translation: glam::Vec3::new(1.0, 0.0, 0.0),
+                    ..Transform::default()
+                }),
+                rig: None,
+                replace_existing_rig: false,
+                render_ref_template: None,
+                create_main_group: None,
+            },
+        )
+        .unwrap();
+    let child2_id = scene.render_refs[&child2_gp].root_node_id.unwrap();
+    assert_eq!(scene.nodes[&child2_id].parent, Some(main_id));
+    assert_eq!(
+        scene.nodes[&child2_id].transform.translation,
+        glam::Vec3::new(1.0, 0.0, 0.0)
+    );
+
+    // Undo removes only child2 while keeping MainGroup intact.
+    history.undo(&mut scene).unwrap();
+    assert!(scene.render_refs.contains_key(&main_gp));
+    assert!(!scene.render_refs.contains_key(&child2_gp));
+
+    // 6. Standalone `group-scene` remains free (ungrouped mesh at root allowed).
+    let mut standalone = SceneState::new();
+    Command::ImportModuleGroup {
+        group_path: GroupPath::single_asset_root(),
+        type_file: GroupTypeFile::LowPoly,
+        nodes: vec![make_mesh_node(1, "LooseCube", None)],
+        palette_entries: Vec::new(),
+        root_parent: None,
+        root_transform: None,
+        rig: None,
+        replace_existing_rig: false,
+        render_ref_template: None,
+        create_main_group: None,
+    }
+    .apply(&mut standalone)
+    .unwrap();
+    assert_eq!(standalone.nodes.len(), 1);
+    assert_eq!(
+        standalone.nodes.values().next().unwrap().kind,
+        NodeKind::LowPolyMesh
+    );
+    assert_eq!(standalone.nodes.values().next().unwrap().parent, None);
+}
+
+#[test]
+fn ar3_3_decal_texture_command_resolve_and_undo_roundtrip() {
+    let mut scene = SceneState::new();
+    let mut history = crate::HistoryStack::new();
+    let albedo = crate::MeshTexture {
+        width: 2,
+        height: 2,
+        rgba: vec![
+            255, 64, 32, 255, 255, 64, 32, 255, 255, 64, 32, 255, 255, 64, 32, 255,
+        ],
+    };
+    let normal = crate::MeshTexture {
+        width: 2,
+        height: 2,
+        rgba: vec![
+            200, 128, 220, 255, 200, 128, 220, 255, 200, 128, 220, 255, 200, 128, 220, 255,
+        ],
+    };
+    history
+        .execute(
+            &mut scene,
+            Command::SetDecalTexture {
+                texture_id: "brick_graffiti".into(),
+                texture: Some(albedo.clone()),
+                normal_map: Some(normal.clone()),
+            },
+        )
+        .unwrap();
+    let decal = crate::DecalNode {
+        preset: crate::DecalPreset::Custom,
+        texture_id: Some("brick_graffiti".into()),
+        normal_strength: 1.4,
+        ..crate::DecalNode::default()
+    };
+    let (res_a, res_n) = scene.resolve_decal_textures(&decal);
+    assert_eq!(res_a, Some(&albedo));
+    assert_eq!(res_n, Some(&normal));
+
+    // Inline override wins over shared registry.
+    let inline_albedo = crate::MeshTexture {
+        width: 1,
+        height: 1,
+        rgba: vec![10, 240, 20, 255],
+    };
+    let inline_decal = crate::DecalNode {
+        custom_texture: Some(inline_albedo.clone()),
+        ..decal.clone()
+    };
+    let (res_a2, res_n2) = scene.resolve_decal_textures(&inline_decal);
+    assert_eq!(res_a2, Some(&inline_albedo));
+    assert_eq!(res_n2, Some(&normal));
+
+    // Undo clears registered decal texture; redo restores it.
+    history.undo(&mut scene).unwrap();
+    assert!(scene.resolve_decal_textures(&decal).0.is_none());
+    history.redo(&mut scene).unwrap();
+    assert_eq!(scene.resolve_decal_textures(&decal).0, Some(&albedo));
+
+    // Invalid empty / control-char texture_id rejected.
+    assert!(history
+        .execute(
+            &mut scene,
+            Command::SetDecalTexture {
+                texture_id: "   ".into(),
+                texture: None,
+                normal_map: None,
+            },
+        )
+        .is_err());
+}
+
+#[test]
+fn arp4_move_mesh_modifier_single_delta_undo_redo_diff_and_bounds() {
+    let mut scene = SceneState::new();
+    let mut history = crate::HistoryStack::new();
+    history
+        .execute(
+            &mut scene,
+            Command::CreatePrimitiveMesh {
+                name: "ModCube".into(),
+                kind: PrimitiveKind::Cube,
+                size: 1.0,
+                material: PaletteIndex::DEFAULT_ACTIVE,
+            },
+        )
+        .unwrap();
+    let node_id = scene.selected_node.unwrap();
+
+    // Empty stack rejects any move.
+    assert!(matches!(
+        Command::MoveMeshModifier {
+            node_id,
+            from_index: 0,
+            to_index: 0,
+        }
+        .apply(&mut scene),
+        Err(CoreError::OutOfBounds)
+    ));
+    // Missing node rejects with LowPolyMeshNotFound.
+    assert!(matches!(
+        Command::MoveMeshModifier {
+            node_id: NodeId(999_999),
+            from_index: 0,
+            to_index: 0,
+        }
+        .apply(&mut scene),
+        Err(CoreError::LowPolyMeshNotFound(NodeId(999_999)))
+    ));
+
+    let m_mirror = crate::mesh::MeshModifier::Mirror {
+        axis: 0,
+        enabled: true,
+    };
+    let m_bevel = crate::mesh::MeshModifier::Bevel {
+        width: 0.1,
+        enabled: true,
+    };
+    let m_solidify = crate::mesh::MeshModifier::Solidify {
+        thickness: 0.05,
+        enabled: true,
+    };
+    for modifier in [m_mirror.clone(), m_bevel.clone(), m_solidify.clone()] {
+        history
+            .execute(&mut scene, Command::AddMeshModifier { node_id, modifier })
+            .unwrap();
+    }
+
+    // Direct apply returns a single native UndoDelta::MoveMeshModifier (no Transaction).
+    let ver_before = scene.lowpoly_meshes[&node_id].version();
+    let geom_before = scene.geometry_gen();
+    let delta = Command::MoveMeshModifier {
+        node_id,
+        from_index: 0,
+        to_index: 2,
+    }
+    .apply(&mut scene)
+    .unwrap();
+    assert_eq!(
+        delta,
+        UndoDelta::MoveMeshModifier {
+            node_id,
+            from_index: 2,
+            to_index: 0,
+        }
+    );
+    assert_eq!(
+        crate::command::estimate_undo_delta_bytes(&delta),
+        std::mem::size_of::<UndoDelta>()
+    );
+    assert_eq!(
+        scene.lowpoly_meshes[&node_id].modifiers,
+        vec![m_bevel.clone(), m_solidify.clone(), m_mirror.clone()]
+    );
+    assert_eq!(scene.lowpoly_meshes[&node_id].version(), ver_before + 1);
+    assert_eq!(scene.geometry_gen(), geom_before + 1);
+
+    // Revert restores exact original order and advances mesh version & geometry_gen by 1.
+    let ver_after_apply = scene.lowpoly_meshes[&node_id].version();
+    let geom_after_apply = scene.geometry_gen();
+    delta.revert(&mut scene).unwrap();
+    assert_eq!(
+        scene.lowpoly_meshes[&node_id].modifiers,
+        vec![m_mirror.clone(), m_bevel.clone(), m_solidify.clone()]
+    );
+    assert_eq!(
+        scene.lowpoly_meshes[&node_id].version(),
+        ver_after_apply + 1
+    );
+    assert_eq!(scene.geometry_gen(), geom_after_apply + 1);
+
+    // HistoryStack execute + scene_diff + undo + redo roundtrip (backward move 2 -> 0).
+    let snap_before = crate::command::SceneDiffSnapshot::capture(&scene);
+    history
+        .execute(
+            &mut scene,
+            Command::MoveMeshModifier {
+                node_id,
+                from_index: 2,
+                to_index: 0,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        scene.lowpoly_meshes[&node_id].modifiers,
+        vec![m_solidify.clone(), m_mirror.clone(), m_bevel.clone()]
+    );
+    let snap_after = crate::command::SceneDiffSnapshot::capture(&scene);
+    let diff = crate::command::compute_scene_diff(&snap_before, &snap_after);
+    assert!(
+        diff.modified
+            .iter()
+            .any(|m| m.id == node_id && m.changes.iter().any(|c| c == "material_or_mesh")),
+        "scene_diff must detect modifier reorder"
+    );
+
+    history.undo(&mut scene).unwrap();
+    assert_eq!(
+        scene.lowpoly_meshes[&node_id].modifiers,
+        vec![m_mirror.clone(), m_bevel.clone(), m_solidify.clone()]
+    );
+    history.redo(&mut scene).unwrap();
+    assert_eq!(
+        scene.lowpoly_meshes[&node_id].modifiers,
+        vec![m_solidify.clone(), m_mirror.clone(), m_bevel.clone()]
+    );
+
+    // No-op in-bounds move (from == to) succeeds, avoids Arc clone, and keeps version/gen steady.
+    let shared_before = std::sync::Arc::clone(&scene.lowpoly_meshes[&node_id]);
+    let ver_noop = shared_before.version();
+    let geom_noop = scene.geometry_gen();
+    history
+        .execute(
+            &mut scene,
+            Command::MoveMeshModifier {
+                node_id,
+                from_index: 1,
+                to_index: 1,
+            },
+        )
+        .unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &shared_before,
+        &scene.lowpoly_meshes[&node_id]
+    ));
+    assert_eq!(scene.lowpoly_meshes[&node_id].version(), ver_noop);
+    assert_eq!(scene.geometry_gen(), geom_noop);
+    assert_eq!(
+        scene.lowpoly_meshes[&node_id].modifiers,
+        vec![m_solidify.clone(), m_mirror.clone(), m_bevel.clone()]
+    );
+
+    // Out-of-bounds indices rejected cleanly.
+    assert!(matches!(
+        history.execute(
+            &mut scene,
+            Command::MoveMeshModifier {
+                node_id,
+                from_index: 0,
+                to_index: 3,
+            },
+        ),
+        Err(CoreError::OutOfBounds)
+    ));
+    assert!(matches!(
+        history.execute(
+            &mut scene,
+            Command::MoveMeshModifier {
+                node_id,
+                from_index: 3,
+                to_index: 0,
+            },
+        ),
+        Err(CoreError::OutOfBounds)
+    ));
+
+    // View Renderer read-only lock rejects MoveMeshModifier apply & revert.
+    scene.view_renderer.active = true;
+    assert!(matches!(
+        Command::MoveMeshModifier {
+            node_id,
+            from_index: 0,
+            to_index: 1,
+        }
+        .apply(&mut scene),
+        Err(CoreError::ViewRendererReadOnly)
+    ));
+    assert!(matches!(
+        delta.revert(&mut scene),
+        Err(CoreError::ViewRendererReadOnly)
+    ));
+}
+
+#[test]
+fn pt1_project_and_studio_group_init_helpers_produce_valid_scenes() {
+    use crate::command::bus::{
+        build_standalone_project_init_command, build_studio_group_init_commands,
+        build_studio_project_init_command,
+    };
+    use crate::scene::{GroupPath, GroupTypeFile, StudioRenderConfig};
+    use crate::HistoryStack;
+
+    // Standalone init with explicit MidPoly tier.
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let cmd = build_standalone_project_init_command(AppMode::LowPoly, Some(GroupTypeFile::MidPoly))
+        .unwrap();
+    history.execute(&mut scene, cmd).unwrap();
+    assert_eq!(scene.active_mode, AppMode::LowPoly);
+    assert!(!scene.is_studio_workspace());
+    assert_eq!(
+        scene.standalone_asset_type_file_lock(),
+        Some(GroupTypeFile::MidPoly)
+    );
+
+    // Incompatible mode/type_file rejected before command execution.
+    assert!(
+        build_standalone_project_init_command(AppMode::Pixel, Some(GroupTypeFile::LowPoly))
+            .is_err()
+    );
+
+    // Studio workspace + MainGroup -> ChildGroup init.
+    let mut studio_scene = SceneState::new();
+    let mut studio_history = HistoryStack::new();
+    studio_history
+        .execute(
+            &mut studio_scene,
+            build_studio_project_init_command(AppMode::LowPoly),
+        )
+        .unwrap();
+    assert!(studio_scene.is_studio_workspace());
+    assert_eq!(
+        studio_scene.studio_render_config,
+        StudioRenderConfig::studio_default()
+    );
+
+    let group_cmds =
+        build_studio_group_init_commands("zone_a", Some("hero"), GroupTypeFile::LowMidPoly)
+            .unwrap();
+    studio_history
+        .execute(&mut studio_scene, Command::Transaction(group_cmds))
+        .unwrap();
+    let main_gp = GroupPath::studio_group("zone_a").unwrap();
+    let child_gp = main_gp.join("hero").unwrap();
+    assert_eq!(
+        studio_scene.render_refs[&main_gp].type_file,
+        GroupTypeFile::LowMidPoly
+    );
+    assert_eq!(
+        studio_scene.render_refs[&child_gp].type_file,
+        GroupTypeFile::LowMidPoly
+    );
+}
+
+#[test]
+fn dp4_rv01_voxel_defaults_to_rigid_segment_binding_and_opt_in_smooth() {
+    let mut scene = SceneState::new();
+    let mut history = crate::HistoryStack::default();
+
+    history
+        .execute(
+            &mut scene,
+            Command::CreateVoxelVolume {
+                name: "VoxHero".into(),
+            },
+        )
+        .unwrap();
+    let vox_id = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::FillVoxelBox {
+                node_id: vox_id,
+                min: VoxelCoord::new(0, 0, 0),
+                max: VoxelCoord::new(2, 4, 2),
+                color: Some(PaletteIndex::new(1).unwrap()),
+                hollow: false,
+            },
+        )
+        .unwrap();
+    history.execute(&mut scene, Command::ApplyBipedRig).unwrap();
+
+    // Unbound VoxelVolume is NOT smooth-skinned by default (`RV-01`).
+    assert!(!scene
+        .character_rig
+        .as_ref()
+        .unwrap()
+        .should_skin_node_in_scene(&scene, vox_id));
+
+    // Rigid segment binding activates skinning cleanly (1-bone rigid weight = 1.0).
+    let root_bone = scene.character_rig.as_ref().unwrap().bones[0].id;
+    history
+        .execute(
+            &mut scene,
+            Command::BindNodeToBone {
+                node_id: vox_id,
+                bone_id: Some(root_bone),
+            },
+        )
+        .unwrap();
+    assert!(scene
+        .character_rig
+        .as_ref()
+        .unwrap()
+        .should_skin_node_in_scene(&scene, vox_id));
+
+    // Unbinding returns it to static unless explicitly opted into smooth voxel skinning.
+    history
+        .execute(
+            &mut scene,
+            Command::BindNodeToBone {
+                node_id: vox_id,
+                bone_id: None,
+            },
+        )
+        .unwrap();
+    assert!(!scene
+        .character_rig
+        .as_ref()
+        .unwrap()
+        .should_skin_node_in_scene(&scene, vox_id));
+
+    // Explicit opt-in smooth skinning + Undo/Redo.
+    history
+        .execute(
+            &mut scene,
+            Command::SetNodeRigSkinned {
+                node_id: vox_id,
+                skinned: true,
+            },
+        )
+        .unwrap();
+    assert!(scene
+        .character_rig
+        .as_ref()
+        .unwrap()
+        .is_voxel_smooth_skinned(vox_id));
+    assert!(scene
+        .character_rig
+        .as_ref()
+        .unwrap()
+        .should_skin_node_in_scene(&scene, vox_id));
+
+    history.undo(&mut scene).unwrap();
+    assert!(!scene
+        .character_rig
+        .as_ref()
+        .unwrap()
+        .is_voxel_smooth_skinned(vox_id));
+    history.redo(&mut scene).unwrap();
+    assert!(scene
+        .character_rig
+        .as_ref()
+        .unwrap()
+        .is_voxel_smooth_skinned(vox_id));
+}
+
+#[test]
+fn dp4_rv02_split_voxel_by_rig_and_flipbook_commands_roundtrip() {
+    let mut scene = SceneState::new();
+    let mut history = crate::HistoryStack::default();
+
+    history
+        .execute(
+            &mut scene,
+            Command::CreateVoxelVolume {
+                name: "BlockMan".into(),
+            },
+        )
+        .unwrap();
+    let vox_id = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::FillVoxelBox {
+                node_id: vox_id,
+                min: VoxelCoord::new(-2, 0, -1),
+                max: VoxelCoord::new(2, 16, 1),
+                color: Some(PaletteIndex::new(2).unwrap()),
+                hollow: false,
+            },
+        )
+        .unwrap();
+    history.execute(&mut scene, Command::ApplyBipedRig).unwrap();
+
+    let head_bone = scene
+        .character_rig
+        .as_ref()
+        .unwrap()
+        .bones
+        .iter()
+        .find(|b| b.name == "Head")
+        .unwrap()
+        .id;
+    let initial_node_count = scene.nodes.len();
+    history
+        .execute(
+            &mut scene,
+            Command::SplitVoxelVolumeByRig {
+                node_id: vox_id,
+                regions: vec![crate::voxel::VoxelBoneRegion {
+                    bone_id: head_bone,
+                    min: VoxelCoord::new(-2, 14, -1),
+                    max: VoxelCoord::new(2, 16, 1),
+                }],
+                hide_source: true,
+            },
+        )
+        .unwrap();
+
+    assert!(scene.nodes.len() > initial_node_count);
+    assert!(!scene.nodes[&vox_id].visible);
+    let rig = scene.character_rig.as_ref().unwrap();
+    assert!(rig.bindings.iter().any(|b| b.bone_id == head_bone));
+
+    // Undo restores original visibility, removes split parts, and restores rig bindings.
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.nodes.len(), initial_node_count);
+    assert!(scene.nodes[&vox_id].visible);
+    assert!(scene.character_rig.as_ref().unwrap().bindings.is_empty());
+
+    // Voxel Flipbook add/switch/fps/remove + Undo/Redo.
+    let orig_count = scene.voxel_volumes[&vox_id].voxel_count();
+    history
+        .execute(
+            &mut scene,
+            Command::AddVoxelFlipbookFrame {
+                node_id: vox_id,
+                name: Some("PoseB".into()),
+                duplicate_current: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(scene.voxel_flipbooks[&vox_id].frames.len(), 2);
+    assert_eq!(scene.voxel_flipbooks[&vox_id].active_frame, 1);
+    assert_eq!(scene.voxel_volumes[&vox_id].voxel_count(), 0);
+
+    history
+        .execute(
+            &mut scene,
+            Command::SetVoxels {
+                node_id: vox_id,
+                edits: vec![VoxelEdit {
+                    coord: VoxelCoord::new(0, 0, 0),
+                    color: Some(PaletteIndex::new(3).unwrap()),
+                }],
+            },
+        )
+        .unwrap();
+    assert_eq!(scene.voxel_volumes[&vox_id].voxel_count(), 1);
+
+    history
+        .execute(
+            &mut scene,
+            Command::SetVoxelFlipbookFrame {
+                node_id: vox_id,
+                frame_index: 0,
+            },
+        )
+        .unwrap();
+    assert_eq!(scene.voxel_volumes[&vox_id].voxel_count(), orig_count);
+
+    history
+        .execute(
+            &mut scene,
+            Command::SetVoxelFlipbookFrame {
+                node_id: vox_id,
+                frame_index: 1,
+            },
+        )
+        .unwrap();
+    assert_eq!(scene.voxel_volumes[&vox_id].voxel_count(), 1);
+
+    history
+        .execute(
+            &mut scene,
+            Command::SetVoxelFlipbookFps {
+                node_id: vox_id,
+                fps: 12.0,
+                looping: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(scene.voxel_flipbooks[&vox_id].fps, 12.0);
+    assert!(!scene.voxel_flipbooks[&vox_id].looping);
+
+    history
+        .execute(
+            &mut scene,
+            Command::RemoveVoxelFlipbookFrame {
+                node_id: vox_id,
+                frame_index: 1,
+            },
+        )
+        .unwrap();
+    assert_eq!(scene.voxel_flipbooks[&vox_id].frames.len(), 1);
+    assert_eq!(scene.voxel_volumes[&vox_id].voxel_count(), orig_count);
+
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.voxel_flipbooks[&vox_id].frames.len(), 2);
+}
+
+#[test]
+fn dp4_rv04_poly_tier_capabilities_and_mesh_weight_utilities() {
+    use crate::GroupTypeFile;
+
+    assert_eq!(GroupTypeFile::Voxel.max_skin_influences(), 1);
+    assert_eq!(GroupTypeFile::LowPoly.max_skin_influences(), 2);
+    assert_eq!(GroupTypeFile::LowMidPoly.max_skin_influences(), 4);
+    assert!(!GroupTypeFile::LowPoly.allows_advanced_weight_paint());
+    assert!(GroupTypeFile::LowMidPoly.allows_advanced_weight_paint());
+    assert!(!GroupTypeFile::LowPoly.allows_morph_targets());
+    assert!(GroupTypeFile::MidPoly.allows_morph_targets());
+    assert!(!GroupTypeFile::LowPoly.allows_cloth_bone_grid());
+    assert!(GroupTypeFile::MidHighPoly.allows_cloth_bone_grid());
+    assert!(!GroupTypeFile::LowPoly.allows_volumetric_sdf_remesh());
+    assert!(GroupTypeFile::LowMidPoly.allows_volumetric_sdf_remesh());
+
+    let mut scene = SceneState::new();
+    let mut history = crate::HistoryStack::default();
+    history
+        .execute(
+            &mut scene,
+            Command::CreatePrimitiveMesh {
+                name: "Cube".into(),
+                kind: PrimitiveKind::Cube,
+                size: 1.0,
+                material: PaletteIndex::new(1).unwrap(),
+            },
+        )
+        .unwrap();
+    let mesh_id = scene.selected_node.unwrap();
+    history.execute(&mut scene, Command::ApplyBipedRig).unwrap();
+
+    // Paint a +X vertex with 3 bones, then test Normalize(2), Smooth, and MirrorX.
+    let left_arm_idx = scene
+        .character_rig
+        .as_ref()
+        .unwrap()
+        .bones
+        .iter()
+        .position(|b| b.name == "LeftArm")
+        .unwrap() as u16;
+    let right_arm_idx = scene
+        .character_rig
+        .as_ref()
+        .unwrap()
+        .bones
+        .iter()
+        .position(|b| b.name == "RightArm")
+        .unwrap() as u16;
+    let pos_x_vert = scene.lowpoly_meshes[&mesh_id]
+        .vertices
+        .iter()
+        .position(|v| v.x > 0.1)
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::SetMeshVertexWeights {
+                node_id: mesh_id,
+                vertex_ids: vec![pos_x_vert],
+                joints: [left_arm_idx, 0, 1, 0],
+                weights: [0.6, 0.25, 0.15, 0.0],
+            },
+        )
+        .unwrap();
+
+    history
+        .execute(
+            &mut scene,
+            Command::ProcessMeshSkinWeights {
+                node_id: mesh_id,
+                op: crate::mesh::MeshWeightOp::Normalize { max_influences: 2 },
+            },
+        )
+        .unwrap();
+    let w_norm = scene.lowpoly_meshes[&mesh_id].skin_weights[&pos_x_vert];
+    assert_eq!(w_norm.weights[2], 0.0);
+    assert!((w_norm.weights.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+
+    history
+        .execute(
+            &mut scene,
+            Command::ProcessMeshSkinWeights {
+                node_id: mesh_id,
+                op: crate::mesh::MeshWeightOp::MirrorX {
+                    left_to_right: true,
+                },
+            },
+        )
+        .unwrap();
+    let mirrored_found = scene.lowpoly_meshes[&mesh_id]
+        .skin_weights
+        .iter()
+        .any(|(&vi, sw)| {
+            scene.lowpoly_meshes[&mesh_id].vertices[vi].x < -0.1 && sw.joints[0] == right_arm_idx
+        });
+    assert!(
+        mirrored_found,
+        "MirrorX must copy +X LeftArm weights to -X vertex with RightArm joint"
+    );
+
+    history
+        .execute(
+            &mut scene,
+            Command::ProcessMeshSkinWeights {
+                node_id: mesh_id,
+                op: crate::mesh::MeshWeightOp::Smooth {
+                    iterations: 1,
+                    factor: 0.5,
+                    max_influences: 4,
+                },
+            },
+        )
+        .unwrap();
+    history.undo(&mut scene).unwrap();
 }

@@ -4,21 +4,22 @@ pub mod workspace;
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
 use serde_json::{json, Value};
-use tessel_core::{HistoryStack, SceneState};
+use tessel_core::{GroupTypeFile, HistoryStack, SceneState};
 use tessel_io::WorkspaceEntry;
 
+use crate::change_session_store::TesselChangeSessionStore;
 use crate::chunk_store::ScreenshotChunkStore;
 use crate::tools::{
-    parse_tool_modes, tool_definitions, tool_definitions_for_modes, tool_mode_for_name, ToolMode,
+    parse_tool_modes, tool_definitions_for_modes_and_tier, tool_mode_for_name, ToolMode,
 };
 use crate::translator::{
-    canonical_export_dir_string, execute_tool_call_with_context, palette_summary_json,
-    scene_summary_json,
+    canonical_export_dir_string, execute_tool_call_with_runtime, palette_summary_json,
+    scene_summary_json, TranslatorRuntime,
 };
 
 pub use http::{LiveMcpRequest, LiveMcpServerHandle, McpProgressUpdate};
@@ -27,17 +28,19 @@ pub use workspace::{
 };
 
 const MCP_SERVER_INSTRUCTIONS: &str = "\
-Tessel is a 3D & 2D asset creation studio (Pixel, Voxel, Low-Poly, Character) using a Right-Handed +Y Up, +Z Front coordinate system (1 voxel = 0.1m; Left = +X, Right = -X).
+Tessel is a 3D & 2D asset creation studio (Pixel, Voxel, Poly, Character) using a Right-Handed +Y Up, +Z Front coordinate system (1 voxel = 0.1m; Left = +X, Right = -X).
 Recommended workflow:
-1. Call `scene_inspect` (or read `tessel://scene/summary`, `tessel://palette/current`, and `tessel://recipes/scene_batch` for curated templates) before editing, or call `scene_clear` to start fresh. Add custom colors to slots 1..=255 with `palette_set_color` (`rgb` or `hex` `#RRGGBB`/`#RRGGBBAA`, optional `alpha`/`roughness`/`metallic`/`emissive`). Use `scene_batch` (up to 512 calls, atomic rollback, supports `\"$N.field\"` chaining like `\"$0.node_id\"`) for fast multi-step builds, `scene_select_node` to focus a node, `scene_rename_node` to label parts, `scene_set_node_transform` to pose nodes, `scene_set_parent` to group, `scene_set_lighting` for studio key light, and `scene_add_light` / `scene_update_light` / `scene_list_lights` for multi-light `point` / `spot` / `rim` nodes.
-2. Pixel & Voxel modes: in Pixel mode use `pixel_create_canvas` (default 32×32, up to 4096×4096, Top-Left origin), `pixel_resize_canvas`, `pixel_add_layer`, `pixel_set_layer` (`visible`/`opacity`), `pixel_set_onion_skin`, `pixel_draw` (`mirror_x`/`mirror_y`, `palette_index: null` to erase), `pixel_draw_line`, `pixel_draw_rect`, `pixel_flood_fill`, `pixel_add_frame`, `pixel_set_active_frame`, `pixel_set_fps`, `pixel_inspect`, `pixel_export_sprite_sheet`, and `pixel_convert_to_voxel`. In Voxel mode use `voxel_create_volume`, `voxel_set_voxels`, `voxel_fill_box`, `voxel_fill_ellipsoid` (bounds ±256, `palette_index: null` to carve, `mirror_x`/`mirror_y`/`mirror_z`), `voxel_inspect`, `voxel_import` (`.vox`), and `voxel_convert_to_lowpoly`.
-3. Low-Poly mode: build rotational shapes (helmets, visors, boots, domes) with `mesh_create_lathe` (`profile`, `segments`, `angle_deg`, `cap_ends`), build flat/extruded silhouettes (neckties, armor plates, buckles, weapons) with `mesh_create_extruded_polygon` (`points`, `depth`), build tapered organic shapes (torsos, limbs, backpacks, stocks) with `mesh_create_loft` (`sections`, `cap_ends`), generate low-poly heightmap/fBm terrains with `mesh_create_terrain` (`width`, `depth`, `subdiv_x`, `subdiv_z`, `height_scale`, `heights`, `palette_bands`), create bespoke geometry via `mesh_create_raw` (`vertices`, `faces` with per-face `palette_index` & optional `uvs`), compose primitives via `mesh_create_primitive` (`cube`, `plane`, `cylinder`, `cone`, `sphere`, `torus`, `capsule`; `size` accepts scalar >= 0.005 or `[sx, sy, sz]`; `anchor`: `\"bottom\"` default, `\"center\"`, or `\"top\"`), generate curved straps/cables with `mesh_create_curve_tube`, join parts with `mesh_join`, bake transforms before mirroring/bending via `mesh_apply_transform`, mirror symmetrically with `mesh_mirror`, collapse center seams with `mesh_weld_vertices`, fix inside-out faces with `mesh_flip_normals`, deform with `mesh_taper` / `mesh_bend`, shift pivots with `mesh_set_origin`, subdivide locally with `mesh_subdivide_face`, paint per-face colors with `mesh_set_face_material`, batch-update vertices with `mesh_set_vertices`, inspect with `mesh_inspect`, bevel/inset/extrude (`mesh_inset_face`, `mesh_extrude_face`, `mesh_bevel`), sculpt (`mesh_translate_face`, `mesh_move_vertices`, `mesh_set_vertex`), author blend shapes (`mesh_morph_delta` with `vertex_ids` or spatial `bounds_min`/`bounds_max`), project UVs (`mesh_project_uvs`), bake CPU AO/Curvature/Thickness maps (`mesh_bake_maps`, auto-attaches glTF `occlusionTexture`), generate procedural wear/dirt textures (`mesh_fill_smart_material`), manage non-destructive paint layers (`mesh_layer_add`, `mesh_layer_set`, `mesh_layer_delete`, `mesh_layer_list`), paint 3D textures (`mesh_fill_texture`, `mesh_paint_spot` with `mirror_x: true`, `across_seams: true`, `radius_world`, and `camera_pos` visibility culling, `mesh_paint_line`, `mesh_paint_rect`, `mesh_load_texture` & `mesh_load_normal_map` supporting `.png`/`.jpg`/`.tga`/`.tiff`/`.exr`), author NPR data (`mesh_set_vertex_colors` for `COLOR_0`, `mesh_set_crease_edges`, `mesh_validate_topology`), tune PBR/NPR (`mesh_set_material` with `cast_shadow`, `receive_shadow`, `alpha_mode`, `alpha_cutoff`, `unlit`), and smooth (`mesh_smooth_subdivide`, `mesh_set_shading`).
+0. Progressive Disclosure: `tools/list` exposes 17 compact domain routers. For exact parameter schemas of any action, call `<group>(action=\"describe\", target_action=\"<action>\")` (or batch `actions: [...]`) or read `tessel://tools/{group}/{action}` (all 294 legacy tool names also work directly).
+1. Call `scene_inspect` (supports `group_path`, `limit`/`offset` pagination, `include_bounds: false` to read O(1) `studio/ref` `world_aabb`, `summary_only`, and `include_palette: false`) or read `tessel://scene/summary`, `tessel://palette/current`, and `tessel://recipes/scene_batch` before editing, or call `scene_clear` to start fresh. Add custom colors to slots 1..=255 with `palette_set_color` (`rgb` or `hex` `#RRGGBB`/`#RRGGBBAA`, optional `alpha`/`roughness`/`metallic`/`emissive`). Use `tessel_change` (paginated `max_targets` 250–500, `execution_deadline_ms` 2500ms, `gpu_rebuild_budget <= 32`, `cursor`/`next_cursor`, `dry_run`, zero-clone Delta-Journal rollback) or `scene_batch` (up to 512 calls, `\"$N.field\"` chaining) for fast multi-step builds, `project_import_module` (contextual `.tessel`/`.glb`/`.obj` import rejecting nested `.tesselstudio`), `project_convert_legacy` (legacy v1/v2 `.tessel` converter with `.bak`), `viewport_set_view_renderer` (strict read-only walkthrough lock + `camera_walk_noclip`/`spawn_character_helper`), `scene_select_node` to focus a node, `scene_rename_node` to label parts, `scene_set_node_transform` to pose nodes, `scene_set_parent` to group, `scene_set_lighting` for studio key light, and `scene_add_light` / `scene_update_light` / `scene_list_lights` for multi-light `point` / `spot` / `rim` nodes, and `scene_add_decal` for screen-space depth-projected surface decals (`crack`/`moss`/`stain`/`custom`).
+2. Pixel & Voxel modes: in Pixel mode use `pixel_create_canvas` (default 32×32, up to 4096×4096, Top-Left origin), `pixel_resize_canvas`, `pixel_add_layer`, `pixel_set_layer` (`visible`/`opacity`), `pixel_delete_layer`, `pixel_rename_layer`, `pixel_reorder_layer`, `pixel_merge_layer_down`, `pixel_set_onion_skin`, `pixel_draw` (`mirror_x`/`mirror_y`, `palette_index: null` to erase), `pixel_draw_line`, `pixel_draw_rect`, `pixel_draw_circle`, `pixel_draw_ellipse`, `pixel_flood_fill` (contiguous or `global: true`), `pixel_add_frame`, `pixel_set_active_frame`, `pixel_delete_frame`, `pixel_duplicate_frame`, `pixel_reorder_frame`, `pixel_set_fps`, `pixel_inspect`, `pixel_export_sprite_sheet`, and `pixel_convert_to_voxel`. In Voxel mode use `voxel_create_volume`, `voxel_set_voxels`, `voxel_fill_box`, `voxel_fill_ellipsoid` (bounds ±256, `palette_index: null` to carve, `mirror_x`/`mirror_y`/`mirror_z`), `voxel_inspect`, `voxel_import` (`.vox`), and `voxel_convert_to_lowpoly` (blocky `greedy` or organic `dual_contouring`/`laplacian` smooth remesh).
+3. Poly mode (low-poly through mid-high-poly): build rotational shapes (helmets, visors, boots, domes) with `mesh_create_lathe` (`profile`, `segments`, `angle_deg`, `cap_ends`), build flat/extruded silhouettes (neckties, armor plates, buckles, weapons) with `mesh_create_extruded_polygon` (`points`, `depth`), build tapered organic shapes (torsos, limbs, backpacks, stocks) with `mesh_create_loft` (`sections`, `cap_ends`), generate low-poly heightmap/fBm terrains with `mesh_create_terrain` (`width`, `depth`, `subdiv_x`, `subdiv_z`, `height_scale`, `heights`, `palette_bands`), create bespoke geometry via `mesh_create_raw` (`vertices`, `faces` with per-face `palette_index` & optional `uvs`), compose primitives via `mesh_create_primitive` (`cube`, `plane`, `cylinder`, `cone`, `sphere`, `torus`, `capsule`; `size` accepts scalar >= 0.0005 or `[sx, sy, sz]`; optional `segments`, `smooth_shading`, `auto_smooth_angle_deg`; `anchor`: `\"bottom\"` default, `\"center\"`, or `\"top\"`), generate curved straps/cables with `mesh_create_curve_tube`, create alpha-textured crossed-plane or camera-facing cards (steam, foliage, flame, glow) with `mesh_create_billboard`, join parts with `mesh_join`, run manifold-safe CSG Booleans (`union`/`difference`/`intersection`) with `mesh_boolean`, bridge edge loops or run local SDF smooth-min voxel-remesh unions (`edge_loop`/`voxel_remesh`) with `mesh_bridge`, bake transforms before mirroring/bending via `mesh_apply_transform`, mirror symmetrically with `mesh_mirror`, collapse center seams with `mesh_weld_vertices`, fix inside-out faces with `mesh_flip_normals`, deform with `mesh_taper` / `mesh_bend`, shift pivots with `mesh_set_origin`, subdivide locally with `mesh_subdivide_face`, paint per-face colors with `mesh_set_face_material`, batch-update vertices with `mesh_set_vertices`, inspect with `mesh_inspect`, bevel/inset/extrude (`mesh_inset_face` & `mesh_extrude_face` with `mirror_x: true`, `mesh_bevel`), sculpt (`mesh_sculpt_stroke` with `smooth`/`inflate`/`grab`/`crease`/`flatten`/`pinch`/`draw_sharp`, `mesh_translate_face`, `mesh_move_vertices` with `mirror_x: true` & proportional falloff, `mesh_set_vertex`), author blend shapes (`mesh_morph_delta` with `vertex_ids` or spatial `bounds_min`/`bounds_max`), project UVs (`mesh_project_uvs`), auto-unwrap organic meshes into overlap-free packed islands (`mesh_unwrap_auto` with `angle_limit_deg`, LSCM `conformal`, `island_margin`, `normalize_texel_density`, `write_seams`), bake CPU AO/Curvature/Thickness/Normal & Single-Bounce GI Lightmap / Vertex Bounce maps (`mesh_bake_maps` with `maps: [\"lightmap\"|\"vertex_gi\"]`, `direct_intensity`, `bounce_intensity`, `sky_intensity`, `include_scene_occluders`, auto-attaches glTF `occlusionTexture`/`COLOR_0`/lightmap preview, Polycount Guard protected), generate procedural wear/dirt textures (`mesh_fill_smart_material`), manage non-destructive paint layers (`mesh_layer_add`, `mesh_layer_set`, `mesh_layer_delete`, `mesh_layer_list`), paint 3D textures (`mesh_fill_texture`, `mesh_paint_spot` with soft `falloff`/`hardness`/`opacity`, `mirror_x: true`, `across_seams: true`, `radius_world`, and `camera_pos` visibility culling, `mesh_paint_line`, `mesh_paint_rect`, `mesh_load_texture` & `mesh_load_normal_map` supporting `.png`/`.jpg`/`.tga`/`.tiff`/`.exr`), author NPR data (`mesh_set_vertex_colors` for `COLOR_0`, `mesh_set_crease_edges`, `mesh_validate_topology`), tune PBR/NPR (`mesh_set_material` with `cast_shadow`, `receive_shadow`, `alpha_mode`, `alpha_cutoff`, `unlit`), and smooth (`mesh_smooth_subdivide` with Polycount Guard & structured warnings, `mesh_set_shading`).
 4. Character & Prop Rigging mode: call `character_apply_biped_rig` (`preset: \"starter\"` 7-bone or `preset: \"humanoid\"` 19-bone with built-in Idle & Walk; Left=+X, Right=-X; pass `append: true`, `prefix`, `offset`, `yaw_deg`, `include_default_clips: true` for multi-character scenes), edit bones (`character_add_bone`, `character_rename_bone`, `character_reparent_bone`, `character_set_bone_rest_position`), isolate limbs (`character_set_node_bone_mask`), bind rigid gear (`character_bind_node`), inspect weights (`character_inspect_weights`), pose (`character_set_bone_pose` with `rotation_deg` and/or `translation`, `character_clamp_to_floor` with `surface_node_ids`, `solve_foot_ik`, `align_foot_normal`, `pelvis_tilt`, `step_up_clearance`, `contact_chains`, `character_solve_ik` (`pole_target`, `end_world_rotation_deg`) for 2-bone analytic IK, `character_solve_chain_ik` for 2..=32 multi-bone CCD chains), bake live/IK poses into keyframes (`character_snapshot_pose_to_keyframe` with `interpolation` including `cubic_bezier`), configure stepped playback FPS (`character_set_clip_stepped_fps`), clamp in-between clip frames to floor or terrain (`character_clamp_clip_to_floor`), layer per-character clips (`character_set_clip_layer`) and bake them into one exportable clip (`character_bake_clip_layers`), dynamically switch/detach props or drop weapons mid-clip (`character_set_parent_switch_keyframe`), toggle prop/muzzle visibility over time (`character_set_visibility_keyframe`), scrub live animations (`character_set_playback_time`, `character_reset_pose`), author keyframes (`character_set_keyframe`), and animate blend shapes (`character_set_morph_weight`). Both live viewport rendering and `viewport_screenshot` deform meshes in real time.
-5. Spatial layout, checkpoints & visual verification: use `node_name` (exact or glob like `\"Tree_*\"`) across scene/transform/spatial tools; use `space: \"local\"` + `delta_*` on `scene_set_node_transform`; ground, snap, align, raycast, and check overlaps with `scene_raycast`, `scene_snap_to_surface`, `scene_ground_node`, `scene_align_to_node`, and `scene_check_overlaps`; bookmark states and diff changes with `project_checkpoint`, `project_restore`, and `scene_diff`. Verify visually with `viewport_set_shading_mode` (`pbr` | `npr_sumie` | `silhouette_check` | `luminance_value_check`, plus optional `draft_mode`), `viewport_set_background` (`solid` | `gradient` | `checkerboard` | `sky` + studio/time-of-day sky presets), `scene_set_lookdev` / `scene_set_environment` (Sky/HDRI IBL reflections & Hemisphere sky-ground bounce light), `scene_set_sumie_settings`, `viewport_screenshot` (`format`: `png|jpeg|webp`, `quality`, `render_scale`, `draft_mode`, `bookmark_name`, `chunked: true` + `viewport_screenshot_read_chunk`), `viewport_screenshot_grid` (2×2 multi-angle contact sheet), `viewport_render_bookmarks`, or `viewport_render_turntable_gif`. Filter tool schemas with `tessel mcp --modes <scene,lowpoly,...>` or `tools/list` `modes`. Manage projects with `project_new` / `project_save` / `project_open` (`.tessel`) and export with `project_export` (`.glb`/`.obj`/`.stl` for 3D; `.vox` for active `VoxelVolume`; `.png`/`.gif` for active `PixelCanvas` ONLY).
+5. Spatial layout, checkpoints & visual verification: use `node_name` (exact or glob like `\"Tree_*\"`) across scene/transform/spatial tools; use `space: \"local\"` + `delta_*` on `scene_set_node_transform`; create linked shared-mesh instances with `scene_instance_node` (`mode: \"instance\"` GPU/glTF instancing or `\"linked_node\"`); ground, snap, align, raycast, and check overlaps with `scene_raycast`, `scene_snap_to_surface`, `scene_ground_node`, `scene_align_to_node`, and `scene_check_overlaps`; bookmark states and diff changes with `project_checkpoint`, `project_restore`, and `scene_diff`; inspect polycount, unique draw calls, texture memory, and top heavy nodes with `mesh_preflight`. Verify visually with `viewport_set_shading_mode` (`pbr` | `npr_sumie` | `silhouette_check` | `luminance_value_check`, plus optional `draft_mode`), `viewport_set_background` (`solid` | `gradient` | `checkerboard` | `sky` + studio/time-of-day sky presets), `scene_set_lookdev` / `scene_set_environment` (Sky/HDRI IBL reflections & Hemisphere sky-ground bounce light), `scene_set_sumie_settings`, `viewport_screenshot` (`format`: `png|jpeg|webp`, `quality`, `render_scale`, `draft_mode`, `bookmark_name`, `chunked: true` + `viewport_screenshot_read_chunk`), `viewport_screenshot_grid` (2×2 multi-angle contact sheet), `viewport_render_bookmarks`, or `viewport_render_turntable_gif`. Filter tool schemas with `tessel mcp --modes <scene,poly,...>` or `tools/list` `modes`. Manage projects with `project_new` / `project_save` / `project_open` (`.tessel`) and export with `project_export` (`.glb` with `generate_lods`, `merge_texture_atlas`, `preserve_instances`, `split_palette_materials`; `.obj`/`.stl` for 3D; `.vox` for active `VoxelVolume`; `.png`/`.gif` for active `PixelCanvas` ONLY).
 6. Live GUI viewport only: frame subjects smoothly with `camera_get`, `camera_set_pose`, `camera_list_bookmarks`, `camera_apply_bookmark`, `camera_focus`, `camera_look_at`, `camera_zoom`, `camera_orbit`, `camera_pan`, `camera_preset`, `camera_reset` (pass `camera: \"viewport\" | \"scene\"`), and `viewport_set_preview`.
 7. Sandboxed MCP Workspaces (optional): when the user provides an opaque `workspace_id`, pass it via the `X-Tessel-Workspace-Id` HTTP header (making body `workspace_id` optional) or in tool arguments. Valid workspaces redirect `project_save`/`project_export` into the workspace root and unlock `workspace_verify`, `workspace_mkdir`, `workspace_move_file`, `workspace_list_files`, and `workspace_load_to_gui` (GUI tab scoped exclusively to that workspace). Without a `workspace_id`, default `exports/` mode applies and workspace organize/load tools return `WORKSPACE_REQUIRED`.";
 
-/// Optional dispatch configuration for MCP message handling (preview PNG, mode-scoped toolsets, and workspaces).
+/// Optional dispatch configuration for MCP message handling (preview PNG, mode-scoped toolsets,
+/// workspaces, server-side `tessel_change` sessions, and optional SSE progress channel).
 #[derive(Debug, Default)]
 pub struct McpDispatchOptions<'a> {
     pub preview_png: Option<&'a [u8]>,
@@ -45,6 +48,8 @@ pub struct McpDispatchOptions<'a> {
     pub workspaces: &'a [WorkspaceEntry],
     pub header_workspace_id: Option<&'a str>,
     pub is_background_tab: bool,
+    pub change_sessions: Option<&'a Mutex<TesselChangeSessionStore>>,
+    pub progress_tx: Option<&'a mpsc::SyncSender<McpProgressUpdate>>,
 }
 
 /// Emits a rate-limited `tracing::warn!` on workspace authentication/authorization failures
@@ -128,6 +133,8 @@ pub fn dispatch_mcp_message_with_preview(
             workspaces: &[],
             header_workspace_id: None,
             is_background_tab: false,
+            change_sessions: None,
+            progress_tx: None,
         },
     )
 }
@@ -239,28 +246,34 @@ pub fn dispatch_mcp_message_with_options(
                     "'modes' must be a comma-separated string or array of strings".into(),
                 )),
             };
-            match requested_modes {
-                Ok(Some(mut modes)) => {
+            let requested_tier: Result<Option<GroupTypeFile>, (i64, String)> =
+                match params.get("tier").or_else(|| params.get("type_file")) {
+                    None | Some(Value::Null) => Ok(scene.standalone_asset_type_file_lock()),
+                    Some(Value::String(s)) => GroupTypeFile::parse(s)
+                        .map(Some)
+                        .map_err(|e| (-32602, e.to_string())),
+                    Some(_) => Err((-32602, "'tier' must be a GroupTypeFile string".into())),
+                };
+            match (requested_modes, requested_tier) {
+                (Ok(Some(mut modes)), Ok(tier)) => {
                     if !options.tool_modes.is_empty() {
                         modes.retain(|m| options.tool_modes.contains(m));
                         let tools = if modes.is_empty() {
                             Vec::new()
                         } else {
-                            tool_definitions_for_modes(&modes)
+                            tool_definitions_for_modes_and_tier(&modes, tier)
                         };
                         Ok(json!({ "tools": tools }))
                     } else {
-                        Ok(json!({ "tools": tool_definitions_for_modes(&modes) }))
+                        Ok(json!({
+                            "tools": tool_definitions_for_modes_and_tier(&modes, tier)
+                        }))
                     }
                 }
-                Ok(None) => Ok(json!({
-                    "tools": if options.tool_modes.is_empty() {
-                        tool_definitions()
-                    } else {
-                        tool_definitions_for_modes(options.tool_modes)
-                    }
+                (Ok(None), Ok(tier)) => Ok(json!({
+                    "tools": tool_definitions_for_modes_and_tier(options.tool_modes, tier)
                 })),
-                Err(e) => Err(e),
+                (Err(e), _) | (_, Err(e)) => Err(e),
             }
         }
         "tools/call" => {
@@ -308,7 +321,7 @@ pub fn dispatch_mcp_message_with_options(
             };
             let safe_tool = crate::observability::sanitize_log_label(tool_name, 64);
             let started = std::time::Instant::now();
-            match execute_tool_call_with_context(
+            match execute_tool_call_with_runtime(
                 tool_name,
                 &args,
                 scene,
@@ -316,6 +329,11 @@ pub fn dispatch_mcp_message_with_options(
                 allowed_export_dir,
                 options.tool_modes,
                 active_workspace,
+                None,
+                TranslatorRuntime {
+                    change_sessions: options.change_sessions,
+                    progress_tx: options.progress_tx,
+                },
             ) {
                 Ok(val) => {
                     let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -377,6 +395,25 @@ pub fn dispatch_mcp_message_with_options(
                     "uri": "tessel://recipes/scene_batch",
                     "name": "Curated scene_batch Recipes",
                     "mimeType": "application/json"
+                },
+                {
+                    "uri": "tessel://tools",
+                    "name": "Grouped Tool Schema Catalog",
+                    "mimeType": "application/json"
+                }
+            ]
+        })),
+        "resources/templates/list" => Ok(json!({
+            "resourceTemplates": [
+                {
+                    "uriTemplate": "tessel://tools/{group}",
+                    "name": "Tool Group Action Summary",
+                    "mimeType": "application/json"
+                },
+                {
+                    "uriTemplate": "tessel://tools/{group}/{action}",
+                    "name": "Exact Per-Action Tool Schema",
+                    "mimeType": "application/json"
                 }
             ]
         })),
@@ -422,6 +459,61 @@ pub fn dispatch_mcp_message_with_options(
                         "text": curated_scene_batch_recipes_json().to_string()
                     }]
                 })),
+                "tessel://tools" => {
+                    let catalog = crate::tools::schema_registry::describe_catalog(
+                        options.tool_modes,
+                        scene.standalone_asset_type_file_lock(),
+                    );
+                    Ok(json!({
+                        "contents": [{
+                            "uri": uri,
+                            "mimeType": "application/json",
+                            "text": catalog.to_string()
+                        }]
+                    }))
+                }
+                other if other.starts_with("tessel://tools/") => {
+                    let rest = &other["tessel://tools/".len()..];
+                    let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+                    let tier = scene.standalone_asset_type_file_lock();
+                    match parts.as_slice() {
+                        [group] => {
+                            if let Err(err) = check_tool_mode_allowed(group, options.tool_modes) {
+                                Err((-32602, err.to_string()))
+                            } else {
+                                crate::tools::schema_registry::describe_group(group, tier)
+                                    .map(|doc| {
+                                        json!({
+                                            "contents": [{
+                                                "uri": uri,
+                                                "mimeType": "application/json",
+                                                "text": doc.to_string()
+                                            }]
+                                        })
+                                    })
+                                    .map_err(|e| (-32602, e.to_string()))
+                            }
+                        }
+                        [group, action] => {
+                            if let Err(err) = check_tool_mode_allowed(group, options.tool_modes) {
+                                Err((-32602, err.to_string()))
+                            } else {
+                                crate::tools::schema_registry::describe_action(group, action, tier)
+                                    .map(|doc| {
+                                        json!({
+                                            "contents": [{
+                                                "uri": uri,
+                                                "mimeType": "application/json",
+                                                "text": doc.to_string()
+                                            }]
+                                        })
+                                    })
+                                    .map_err(|e| (-32602, e.to_string()))
+                            }
+                        }
+                        _ => Err((-32602, format!("unknown resource URI '{uri}'"))),
+                    }
+                }
                 _ => Err((-32602, format!("unknown resource URI '{uri}'"))),
             }
         }
@@ -465,6 +557,13 @@ pub fn dispatch_mcp_message_with_options(
                     "description": "Skill: Attach the biped skeleton, pose bones, author custom keyframe animations, and export a smooth-skinned .glb for Unity/Godot/Unreal/Blender.",
                     "arguments": [
                         { "name": "animation_style", "description": "Desired animation (e.g. wave, attack, run, idle)", "required": false }
+                    ]
+                },
+                {
+                    "name": "create-pixel-sprite",
+                    "description": "Skill: Create a 2D pixel art sprite or frame-by-frame animation with layers, symmetry, onion skinning, pixel inspection, and PNG/GIF sprite sheet export.",
+                    "arguments": [
+                        { "name": "sprite_concept", "description": "Sprite theme and animation style (e.g. 32x32 knight idle/walk cycle, glowing potion icon)", "required": false }
                     ]
                 }
             ]
@@ -598,6 +697,29 @@ pub fn dispatch_mcp_message_with_options(
                         }]
                     }))
                 }
+                "create-pixel-sprite" => {
+                    let concept = args
+                        .get("sprite_concept")
+                        .and_then(Value::as_str)
+                        .unwrap_or("32x32 pixel art character sprite with idle animation");
+                    Ok(json!({
+                        "description": "Tessel 2D Pixel Art & Sprite Animation Skill",
+                        "messages": [{
+                            "role": "user",
+                            "content": {
+                                "type": "text",
+                                "text": format!(
+                                    "Create a 2D pixel sprite for '{concept}' in Tessel (Top-Left origin (0, 0), +X Right, +Y Down).\n\
+                                     1. Call `palette` (`action: \"set_color\"`) to set up a cohesive ramp of palette indices 1..=255 (outline, shadow, midtone, highlight, accent).\n\
+                                     2. Call `pixel` (`action: \"create_canvas\"`, e.g. `width: 32, height: 32`) and organize details across layers with `pixel` (`action: \"add_layer\"`, `action: \"set_layer\"` with `visible`/`opacity`).\n\
+                                     3. Block silhouettes and details with `pixel` (`action: \"draw\"`, `action: \"draw_line\"` using `start: [x, y]` & `end: [x, y]`, `action: \"draw_rect\"` using `min: [x, y]` & `max: [x, y]` & `filled`, and `action: \"flood_fill\"`); use `mirror_x: true` for symmetrical front sprites and `palette_index: null` to erase.\n\
+                                     4. For animation, add frames with `pixel` (`action: \"add_frame\"`, `action: \"set_active_frame\"`, `action: \"set_fps\"`) and enable reference ghosting with `pixel` (`action: \"set_onion_skin\"`, `enabled: true`).\n\
+                                     5. Verify pixel placement via `pixel` (`action: \"inspect\"`, `include_pixels: true`, optional `min`/`max` crop) and export with `pixel` (`action: \"export_sprite_sheet\"`, `padding_px`, `columns`) or `project` (`action: \"export\"`, `format: \"png\"` or `\"gif\"`)."
+                                )
+                            }
+                        }]
+                    }))
+                }
                 other => Err((-32602, format!("unknown prompt '{other}'"))),
             }
         }
@@ -628,6 +750,7 @@ pub struct McpServer {
     pub tool_modes: Vec<ToolMode>,
     pub workspaces: Vec<WorkspaceEntry>,
     pub chunk_store: ScreenshotChunkStore,
+    pub change_sessions: Mutex<TesselChangeSessionStore>,
     workspace_sessions: BTreeMap<String, (SceneState, HistoryStack)>,
     workspace_loader: Option<Box<dyn Fn() -> Vec<WorkspaceEntry> + Send>>,
     headless: Option<crate::headless::HeadlessRenderer>,
@@ -654,6 +777,7 @@ impl McpServer {
             tool_modes,
             workspaces,
             chunk_store: ScreenshotChunkStore::new(),
+            change_sessions: Mutex::new(TesselChangeSessionStore::new()),
             workspace_sessions: BTreeMap::new(),
             workspace_loader: None,
             headless: None,
@@ -686,12 +810,18 @@ impl McpServer {
         for id in removed {
             self.workspace_sessions.remove(&id);
             self.chunk_store.purge_owner(&id);
+            match self.change_sessions.lock() {
+                Ok(mut s) => s.purge_owner(&id),
+                Err(poisoned) => poisoned.into_inner().purge_owner(&id),
+            }
         }
         self.workspaces = fresh;
     }
 
     /// Processes a single JSON-RPC 2.0 request and returns an optional response (`None` for notifications).
     pub fn handle_message(&mut self, request: &Value) -> Option<Value> {
+        let normalized_req = crate::translator::dispatch::normalize_mcp_tools_call_request(request);
+        let request = normalized_req.as_ref().unwrap_or(request);
         let method = request.get("method").and_then(Value::as_str).unwrap_or("");
         if method.starts_with("notifications/") {
             return None;
@@ -792,6 +922,8 @@ impl McpServer {
             workspaces: &self.workspaces,
             header_workspace_id: None,
             is_background_tab: false,
+            change_sessions: Some(&self.change_sessions),
+            progress_tx: None,
         };
         if let Some(ws) = active_workspace.as_ref() {
             let (ws_scene, ws_history) = self
@@ -847,6 +979,25 @@ impl McpServer {
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": { "content": content, "isError": false },
+            }),
+            Err(crate::error::AiError::Timeout {
+                tool,
+                timeout_secs,
+                hint,
+            }) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32001,
+                    "message": format!("MCP tool '{tool}' timed out after {timeout_secs}s"),
+                    "data": {
+                        "ok": false,
+                        "code": "TIMEOUT",
+                        "tool": tool,
+                        "timeout_secs": timeout_secs,
+                        "hint": hint,
+                    },
+                },
             }),
             Err(err) => json!({
                 "jsonrpc": "2.0",
@@ -1341,7 +1492,7 @@ mod tests {
         assert!(instructions.contains("512"));
 
         let prompts = list["result"]["prompts"].as_array().unwrap();
-        assert_eq!(prompts.len(), 6);
+        assert_eq!(prompts.len(), 7);
 
         let lp_skill = server
             .handle_message(&json!({
@@ -1458,16 +1609,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut server =
-            McpServer::with_tool_modes(dir.clone(), vec![ToolMode::Scene, ToolMode::LowPoly]);
+            McpServer::with_tool_modes(dir.clone(), vec![ToolMode::Scene, ToolMode::Poly]);
 
         let list = server
             .handle_message(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
             .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert!(tools.iter().any(|t| t["name"] == "scene_inspect"));
-        assert!(tools.iter().any(|t| t["name"] == "mesh_create_primitive"));
-        assert!(!tools.iter().any(|t| t["name"] == "pixel_create_canvas"));
-        assert!(!tools.iter().any(|t| t["name"] == "viewport_screenshot"));
+        assert!(tools.iter().any(|t| t["name"] == "scene_node"));
+        assert!(tools.iter().any(|t| t["name"] == "mesh_create"));
+        assert!(!tools.iter().any(|t| t["name"] == "pixel"));
+        assert!(!tools.iter().any(|t| t["name"] == "viewport"));
 
         // Allowed tool succeeds
         let ok_call = server
@@ -1551,13 +1702,9 @@ mod tests {
             }))
             .unwrap();
         let partial_tools = partial_intersect["result"]["tools"].as_array().unwrap();
-        assert!(partial_tools.iter().any(|t| t["name"] == "scene_inspect"));
-        assert!(!partial_tools
-            .iter()
-            .any(|t| t["name"] == "pixel_create_canvas"));
-        assert!(!partial_tools
-            .iter()
-            .any(|t| t["name"] == "mesh_create_primitive"));
+        assert!(partial_tools.iter().any(|t| t["name"] == "scene_node"));
+        assert!(!partial_tools.iter().any(|t| t["name"] == "pixel"));
+        assert!(!partial_tools.iter().any(|t| t["name"] == "mesh_create"));
 
         // L2: initialize reports listChanged=false and unknown tool returns unknown_tool (not disabled mode)
         let init = server
@@ -1637,6 +1784,409 @@ mod tests {
         let grid_default =
             crate::headless::parse_screenshot_grid_args(&draft_scene, &json!({})).unwrap();
         assert!(grid_default.draft_mode);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ar5_tessel_change_session_token_paginates_without_resending_targets_and_isolates_workspaces()
+    {
+        let dir = std::env::temp_dir().join("tessel_ar5_session_token_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws_a = WorkspaceEntry {
+            id: "ws_ar5_alpha".into(),
+            name: "Alpha".into(),
+            root_dir: dir.join("alpha"),
+        };
+        let ws_b = WorkspaceEntry {
+            id: "ws_ar5_beta".into(),
+            name: "Beta".into(),
+            root_dir: dir.join("beta"),
+        };
+        std::fs::create_dir_all(&ws_a.root_dir).unwrap();
+        std::fs::create_dir_all(&ws_b.root_dir).unwrap();
+
+        let mut server = McpServer::with_tool_modes_and_workspaces(
+            dir.clone(),
+            Vec::new(),
+            vec![ws_a.clone(), ws_b.clone()],
+        );
+
+        let targets: Vec<Value> = (0..7)
+            .map(|i| {
+                json!({
+                    "name": "mesh_create_primitive",
+                    "arguments": {
+                        "name": format!("Cube_{i}"),
+                        "kind": "cube",
+                        "size": 1.0
+                    }
+                })
+            })
+            .collect();
+
+        // Page 1: send 7 targets with max_targets=3 -> receives session_token and next_cursor=3
+        let p1 = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "tessel_change",
+                    "arguments": {
+                        "workspace_id": "ws_ar5_alpha",
+                        "targets": targets,
+                        "max_targets": 3,
+                        "compact": true
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(p1["result"]["isError"], false, "p1 failed: {p1}");
+        let p1_val: Value =
+            serde_json::from_str(p1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(p1_val["applied_count"], 3);
+        assert_eq!(p1_val["next_cursor"], 3);
+        let token = p1_val["session_token"].as_str().unwrap().to_string();
+        assert!(token.starts_with("tchg_"));
+
+        // Cross-workspace resume must be rejected with identical not-found error
+        let cross = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "tessel_change",
+                    "arguments": {
+                        "workspace_id": "ws_ar5_beta",
+                        "session_token": token,
+                        "max_targets": 3
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(cross["result"]["isError"], true);
+
+        // Page 2: resume using ONLY session_token (no targets, no explicit cursor)
+        let p2 = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "tessel_change",
+                    "arguments": {
+                        "workspace_id": "ws_ar5_alpha",
+                        "session_token": token,
+                        "max_targets": 3,
+                        "compact": true
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(p2["result"]["isError"], false, "p2 failed: {p2}");
+        let p2_val: Value =
+            serde_json::from_str(p2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(p2_val["cursor"], 3);
+        assert_eq!(p2_val["applied_count"], 3);
+        assert_eq!(p2_val["next_cursor"], 6);
+        assert_eq!(p2_val["session_token"], token);
+
+        // Page 3: final target completes and retires the session automatically
+        let p3 = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "tessel_change",
+                    "arguments": {
+                        "workspace_id": "ws_ar5_alpha",
+                        "session_token": token,
+                        "max_targets": 3,
+                        "compact": true
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(p3["result"]["isError"], false, "p3 failed: {p3}");
+        let p3_val: Value =
+            serde_json::from_str(p3["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(p3_val["cursor"], 6);
+        assert_eq!(p3_val["applied_count"], 1);
+        assert!(p3_val["next_cursor"].is_null());
+        assert_eq!(p3_val["session_completed"], true);
+
+        // Retired session token cannot be reused
+        let p4 = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "tessel_change",
+                    "arguments": {
+                        "workspace_id": "ws_ar5_alpha",
+                        "session_token": token
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(p4["result"]["isError"], true);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ar5_tessel_change_history_mcp_inspect_undo_redo_per_group_and_view_renderer_guard() {
+        let dir = std::env::temp_dir().join("tessel_ar5_history_mcp_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut server = McpServer::new(dir.clone());
+        let g_a_main = tessel_core::GroupPath::new("group-scenes/alpha").unwrap();
+        let g_a = tessel_core::GroupPath::new("group-scenes/alpha/props").unwrap();
+        let g_b_main = tessel_core::GroupPath::new("group-scenes/beta").unwrap();
+        let g_b = tessel_core::GroupPath::new("group-scenes/beta/props").unwrap();
+        for (gp, name) in [
+            (g_a_main, "alpha"),
+            (g_a, "props"),
+            (g_b_main, "beta"),
+            (g_b, "props"),
+        ] {
+            server
+                .history
+                .execute(
+                    &mut server.scene,
+                    tessel_core::Command::CreateStudioGroup {
+                        group_path: gp,
+                        name: name.into(),
+                        type_file: tessel_core::GroupTypeFile::LowPoly,
+                        transform: tessel_core::Transform::default(),
+                    },
+                )
+                .unwrap();
+        }
+
+        let run = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "tessel_change",
+                    "arguments": {
+                        "targets": [
+                            {
+                                "group_path": "group-scenes/alpha/props",
+                                "name": "mesh_create_primitive",
+                                "arguments": { "name": "AlphaBox", "kind": "cube" }
+                            },
+                            {
+                                "group_path": "group-scenes/beta/props",
+                                "name": "mesh_create_primitive",
+                                "arguments": { "name": "BetaBox", "kind": "cube" }
+                            }
+                        ]
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(
+            run["result"]["isError"], false,
+            "tessel_change failed: {run}"
+        );
+
+        let insp = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "tessel_change_history",
+                    "arguments": { "action": "inspect" }
+                }
+            }))
+            .unwrap();
+        assert_eq!(insp["result"]["isError"], false);
+        let insp_val: Value =
+            serde_json::from_str(insp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(insp_val["group_count"], 2);
+        assert_eq!(insp_val["active_turns"], 2);
+
+        // Per-group undo on alpha removes AlphaBox while keeping BetaBox intact
+        let undo_a = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "tessel_change_history",
+                    "arguments": {
+                        "action": "undo",
+                        "group_path": "group-scenes/alpha/props"
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(
+            undo_a["result"]["isError"], false,
+            "undo_a failed: {undo_a}"
+        );
+        assert!(server.scene.nodes.values().all(|n| n.name != "AlphaBox"));
+        assert!(server.scene.nodes.values().any(|n| n.name == "BetaBox"));
+
+        // Per-group redo on alpha restores AlphaBox
+        let redo_a = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "tessel_change_history",
+                    "arguments": {
+                        "action": "redo",
+                        "group_path": "group-scenes/alpha/props"
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(
+            redo_a["result"]["isError"], false,
+            "redo_a failed: {redo_a}"
+        );
+        assert!(server.scene.nodes.values().any(|n| n.name == "AlphaBox"));
+
+        // View Renderer allows read-only inspect but blocks undo/redo
+        server.scene.view_renderer.active = true;
+        let vr_insp = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "tessel_change_history",
+                    "arguments": { "action": "inspect" }
+                }
+            }))
+            .unwrap();
+        assert_eq!(vr_insp["result"]["isError"], false);
+
+        let vr_undo = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "tessel_change_history",
+                    "arguments": {
+                        "action": "undo",
+                        "group_path": "group-scenes/alpha/props"
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(vr_undo["result"]["isError"], true);
+        let vr_txt = vr_undo["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(vr_txt.contains("VIEW_RENDERER_READ_ONLY"), "got: {vr_txt}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ar5_project_export_and_convert_legacy_stream_sse_progress_notifications() {
+        let dir = std::env::temp_dir().join("tessel_ar5_export_progress_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        history
+            .execute(
+                &mut scene,
+                tessel_core::Command::CreatePrimitiveMesh {
+                    name: "ExportCube".into(),
+                    kind: tessel_core::PrimitiveKind::Cube,
+                    size: 1.0,
+                    material: tessel_core::PaletteIndex::DEFAULT_ACTIVE,
+                },
+            )
+            .unwrap();
+
+        // 1. project_export emits monotonic SSE progress milestones (0..=3)
+        let (ptx, prx) = mpsc::sync_channel::<McpProgressUpdate>(16);
+        let resp = dispatch_mcp_message_with_options(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "project_export",
+                    "arguments": { "filename": "ar5_out.glb", "format": "glb" }
+                }
+            }),
+            &mut scene,
+            &mut history,
+            &dir,
+            McpDispatchOptions {
+                progress_tx: Some(&ptx),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(resp["result"]["isError"], false, "export failed: {resp}");
+        let export_events: Vec<McpProgressUpdate> = prx.try_iter().collect();
+        assert!(
+            export_events.len() >= 3,
+            "expected >=3 progress milestones for project_export, got {}",
+            export_events.len()
+        );
+        assert_eq!(export_events.first().unwrap().progress, 0.0);
+        let last = export_events.last().unwrap();
+        assert_eq!(Some(last.progress), last.total);
+
+        // 2. project_convert_legacy emits monotonic SSE progress milestones (0..=3)
+        let legacy_path = dir.join("legacy_v2.tessel");
+        let legacy_bytes = tessel_io::encode_tessel_project(&scene).unwrap();
+        std::fs::write(&legacy_path, legacy_bytes).unwrap();
+
+        let (ptx2, prx2) = mpsc::sync_channel::<McpProgressUpdate>(16);
+        let conv = dispatch_mcp_message_with_options(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "project_convert_legacy",
+                    "arguments": {
+                        "filename": "legacy_v2.tessel",
+                        "output_filename": "converted_v3.tessel",
+                        "create_backup": false,
+                        "replace_in_place": false
+                    }
+                }
+            }),
+            &mut scene,
+            &mut history,
+            &dir,
+            McpDispatchOptions {
+                progress_tx: Some(&ptx2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(conv["result"]["isError"], false, "convert failed: {conv}");
+        let conv_events: Vec<McpProgressUpdate> = prx2.try_iter().collect();
+        assert!(
+            conv_events.len() >= 3,
+            "expected >=3 progress milestones for project_convert_legacy, got {}",
+            conv_events.len()
+        );
+        assert_eq!(conv_events.first().unwrap().progress, 0.0);
+        let last_conv = conv_events.last().unwrap();
+        assert_eq!(Some(last_conv.progress), last_conv.total);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

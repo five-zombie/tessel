@@ -5,10 +5,10 @@ use std::path::Path;
 use serde_json::{json, Value};
 use tessel_core::voxel::ops as voxel_ops;
 use tessel_core::{
-    apply_primitive_anchor, bake_mesh_maps, generate_smart_material_texture, AppMode, BakeMapKind,
-    BakeParams, BoneId, Command, FrameIndex, HistoryStack, Keyframe, LayerId, NodeId, PaletteEntry,
-    PaletteIndex, PixelCoord, PixelEdit, PrimitiveAnchor, PrimitiveKind, Rgba8, SceneState,
-    SmartMaterialParams, VoxelCoord,
+    apply_primitive_anchor, bake_mesh_maps, bake_mesh_maps_in_scene,
+    generate_smart_material_texture, AppMode, BakeMapKind, BakeParams, BoneId, Command, FrameIndex,
+    GiBakeParams, HistoryStack, Keyframe, LayerId, NodeId, PaletteEntry, PaletteIndex, PixelCoord,
+    PixelEdit, PrimitiveAnchor, PrimitiveKind, Rgba8, SceneState, SmartMaterialParams, VoxelCoord,
 };
 use tessel_io::{
     export_mesh_texture_png_bytes, export_scene_to_dir, export_sprite_sheet_bytes,
@@ -27,6 +27,7 @@ pub(super) fn execute(
     history: &mut HistoryStack,
     allowed_export_dir: &Path,
     active_workspace: Option<&tessel_io::WorkspaceEntry>,
+    target_group: Option<&tessel_core::GroupPath>,
 ) -> Result<Value, AiError> {
     let is_ws = active_workspace.is_some();
     match name {
@@ -102,37 +103,110 @@ pub(super) fn execute(
                     ));
                 }
             };
+            let active_tier = target_group
+                .and_then(|gp| scene.render_refs.get(gp).map(|e| e.type_file))
+                .unwrap_or_else(|| scene.active_type_file());
+            let segments = match args.get("segments") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let seg = v.as_u64().ok_or_else(|| {
+                        AiError::InvalidArguments("'segments' must be a positive integer".into())
+                    })?;
+                    let min_seg = u64::from(tessel_core::mesh::ops::MIN_PRIMITIVE_SEGMENTS);
+                    let max_seg = u64::from(tessel_core::mesh::ops::MAX_PRIMITIVE_SEGMENTS);
+                    if !(min_seg..=max_seg).contains(&seg) {
+                        return Err(AiError::InvalidArguments(format!(
+                            "'segments' must be in {min_seg}..={max_seg}"
+                        )));
+                    }
+                    Some(seg as u32)
+                }
+            };
+            let smooth_shading = match args.get("smooth_shading") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(b)) => Some(*b),
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'smooth_shading' must be a boolean".into(),
+                    ));
+                }
+            };
+            let auto_smooth_angle_deg = match args.get("auto_smooth_angle_deg") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(v) => {
+                    let deg = v.as_f64().ok_or_else(|| {
+                        AiError::InvalidArguments(
+                            "'auto_smooth_angle_deg' must be a number in 0..=180 or null".into(),
+                        )
+                    })? as f32;
+                    if !deg.is_finite() || !(0.0..=180.0).contains(&deg) {
+                        return Err(AiError::InvalidArguments(
+                            "'auto_smooth_angle_deg' must be finite and in 0..=180".into(),
+                        ));
+                    }
+                    Some(Some(deg))
+                }
+            };
+            let prim_opts = tessel_core::mesh::ops::PrimitiveOptions {
+                segments,
+                rings: None,
+                smooth_shading,
+                auto_smooth_angle_deg,
+            };
             let min_s = tessel_core::mesh::ops::MIN_PRIMITIVE_SIZE;
+            let use_custom_builder = active_tier != tessel_core::GroupTypeFile::LowPoly
+                || prim_opts.has_overrides()
+                || anchor != PrimitiveAnchor::Bottom;
             let (actual_size_json, clamped) = if let Some(v) = size_vec_scale {
                 let actual_v = glam::Vec3::new(v.x.max(min_s), v.y.max(min_s), v.z.max(min_s));
-                let mut mesh = tessel_core::mesh::ops::create_primitive(kind, 1.0, material);
+                let mut mesh = tessel_core::mesh::ops::create_primitive_with_options(
+                    kind,
+                    1.0,
+                    material,
+                    active_tier,
+                    prim_opts,
+                );
                 for vert in &mut mesh.vertices {
                     *vert *= actual_v;
                 }
                 apply_primitive_anchor(&mut mesh, anchor);
-                history.execute(
+                super::guards::execute_node_creation(
+                    history,
                     scene,
                     Command::ImportLowPolyMesh {
                         name,
                         mesh: Box::new(mesh),
                     },
+                    target_group,
+                    None,
                 )?;
                 let was_clamped = (actual_v - v).abs().max_element() > 1e-6;
                 (json!(actual_v.to_array()), was_clamped)
-            } else if anchor != PrimitiveAnchor::Bottom {
+            } else if use_custom_builder {
                 let actual_s = size.max(min_s);
-                let mut mesh = tessel_core::mesh::ops::create_primitive(kind, actual_s, material);
+                let mut mesh = tessel_core::mesh::ops::create_primitive_with_options(
+                    kind,
+                    actual_s,
+                    material,
+                    active_tier,
+                    prim_opts,
+                );
                 apply_primitive_anchor(&mut mesh, anchor);
-                history.execute(
+                super::guards::execute_node_creation(
+                    history,
                     scene,
                     Command::ImportLowPolyMesh {
                         name,
                         mesh: Box::new(mesh),
                     },
+                    target_group,
+                    None,
                 )?;
                 (json!(actual_s), (actual_s - size).abs() > 1e-6)
             } else {
-                history.execute(
+                super::guards::execute_node_creation(
+                    history,
                     scene,
                     Command::CreatePrimitiveMesh {
                         name,
@@ -140,6 +214,8 @@ pub(super) fn execute(
                         size,
                         material,
                     },
+                    target_group,
+                    None,
                 )?;
                 let actual_s = size.max(min_s);
                 (json!(actual_s), (actual_s - size).abs() > 1e-6)
@@ -164,15 +240,25 @@ pub(super) fn execute(
                 }
                 history.execute(scene, Command::SetNodeTransform { node_id, transform })?;
             }
-            let bounds = created_id
+            let (bounds, out_segments, out_smooth, out_auto_smooth) = created_id
                 .and_then(|id| scene.lowpoly_meshes.get(&id))
                 .map(|m| {
                     let (lo, hi) = m.bounds();
-                    json!({ "min": lo.to_array(), "max": hi.to_array() })
-                });
+                    (
+                        Some(json!({ "min": lo.to_array(), "max": hi.to_array() })),
+                        m.primitive_segments,
+                        m.smooth_shading,
+                        m.auto_smooth_angle_deg,
+                    )
+                })
+                .unwrap_or((None, None, false, None));
             Ok(json!({
                 "ok": true,
                 "node_id": created_id.map(|n| n.0),
+                "type_file": active_tier.as_str(),
+                "segments": out_segments,
+                "smooth_shading": out_smooth,
+                "auto_smooth_angle_deg": out_auto_smooth,
                 "anchor": anchor.as_str(),
                 "actual_size": actual_size_json,
                 "clamped": clamped,
@@ -293,13 +379,16 @@ pub(super) fn execute(
                 default_material,
                 smooth_shading,
             };
-            history.execute(
+            super::guards::execute_node_creation(
+                history,
                 scene,
                 Command::CreateTerrainMesh {
                     name: name.clone(),
                     params,
                     transform,
                 },
+                target_group,
+                None,
             )?;
             let node_id = scene.selected_node.ok_or_else(|| {
                 AiError::InvalidArguments("terrain creation produced no node".into())
@@ -382,12 +471,15 @@ pub(super) fn execute(
             let vert_count = mesh.vertices.len();
             let face_count = mesh.faces.len();
             let (lo, hi) = mesh.bounds();
-            history.execute(
+            super::guards::execute_node_creation(
+                history,
                 scene,
                 Command::ImportLowPolyMesh {
                     name,
                     mesh: Box::new(mesh),
                 },
+                target_group,
+                None,
             )?;
             let created_id = scene.selected_node;
             if let (Some(node_id), true) =
@@ -462,12 +554,15 @@ pub(super) fn execute(
             let vert_count = mesh.vertices.len();
             let face_count = mesh.faces.len();
             let (lo, hi) = mesh.bounds();
-            history.execute(
+            super::guards::execute_node_creation(
+                history,
                 scene,
                 Command::ImportLowPolyMesh {
                     name,
                     mesh: Box::new(mesh),
                 },
+                target_group,
+                None,
             )?;
             let created_id = scene.selected_node;
             if let (Some(node_id), true) =
@@ -551,12 +646,15 @@ pub(super) fn execute(
             let vert_count = mesh.vertices.len();
             let face_count = mesh.faces.len();
             let (lo, hi) = mesh.bounds();
-            history.execute(
+            super::guards::execute_node_creation(
+                history,
                 scene,
                 Command::ImportLowPolyMesh {
                     name,
                     mesh: Box::new(mesh),
                 },
+                target_group,
+                None,
             )?;
             let created_id = scene.selected_node;
             if let (Some(node_id), true) =
@@ -697,12 +795,15 @@ pub(super) fn execute(
                 None
             };
             let sc = parse_opt_vec3(args, "scale")?;
-            history.execute(
+            super::guards::execute_node_creation(
+                history,
                 scene,
                 Command::ImportLowPolyMesh {
                     name,
                     mesh: Box::new(mesh),
                 },
+                target_group,
+                None,
             )?;
             let created_id = scene.selected_node;
             if let (Some(node_id), true) =
@@ -822,7 +923,8 @@ pub(super) fn execute(
                 .and_then(Value::as_str)
                 .unwrap_or("StrapCurve")
                 .to_string();
-            history.execute(
+            super::guards::execute_node_creation(
+                history,
                 scene,
                 Command::CreateCurveTubeMesh {
                     name,
@@ -832,6 +934,8 @@ pub(super) fn execute(
                     flatness,
                     material,
                 },
+                target_group,
+                None,
             )?;
             let node_id = scene.selected_node;
             let faces = node_id
@@ -937,7 +1041,8 @@ pub(super) fn execute(
                 .and_then(Value::as_str)
                 .unwrap_or("SweepMesh")
                 .to_string();
-            history.execute(
+            super::guards::execute_node_creation(
+                history,
                 scene,
                 Command::CreateSweepMesh {
                     name,
@@ -949,6 +1054,8 @@ pub(super) fn execute(
                     scale_end,
                     material,
                 },
+                target_group,
+                None,
             )?;
             let node_id = scene.selected_node;
             let faces = node_id
@@ -987,17 +1094,19 @@ pub(super) fn execute(
                 None => None,
                 Some(Value::Bool(true)) => Some(tessel_core::PrimitiveAnchor::Bottom),
                 Some(Value::Bool(false)) => None,
-                Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
-                    "bottom" | "bottom_center" => Some(tessel_core::PrimitiveAnchor::Bottom),
-                    "center" => Some(tessel_core::PrimitiveAnchor::Center),
-                    "top" => Some(tessel_core::PrimitiveAnchor::Top),
-                    "none" => None,
-                    other => {
-                        return Err(AiError::InvalidArguments(format!(
-                            "unsupported center_pivot '{other}'; use bottom|center|top|none"
-                        )));
+                Some(Value::String(s)) => {
+                    match super::helpers::normalize_strict_enum_str(s, "center_pivot")?.as_str() {
+                        "bottom" | "bottom_center" => Some(tessel_core::PrimitiveAnchor::Bottom),
+                        "center" => Some(tessel_core::PrimitiveAnchor::Center),
+                        "top" => Some(tessel_core::PrimitiveAnchor::Top),
+                        "none" => None,
+                        other => {
+                            return Err(AiError::InvalidArguments(format!(
+                                "unsupported center_pivot '{other}'; use bottom|center|top|none"
+                            )));
+                        }
                     }
-                },
+                }
                 Some(_) => {
                     return Err(AiError::InvalidArguments(
                         "'center_pivot' must be a boolean or 'bottom'|'center'|'top'|'none'".into(),
@@ -1028,19 +1137,144 @@ pub(super) fn execute(
                 .and_then(Value::as_str)
                 .map(ToString::to_string)
                 .unwrap_or(default_name);
-            history.execute(
-                scene,
-                Command::ImportLowPolyMesh {
-                    name,
-                    mesh: Box::new(mesh),
-                },
-            )?;
+            let mut studio_import_meta: Option<(String, String, Option<u64>)> = None;
+            let imported_node_id = if scene.is_studio_workspace() {
+                if let Some(child_gp) = target_group.filter(|gp| gp.is_studio_direct_child_group())
+                {
+                    super::guards::execute_node_creation(
+                        history,
+                        scene,
+                        Command::ImportLowPolyMesh {
+                            name,
+                            mesh: Box::new(mesh),
+                        },
+                        Some(child_gp),
+                        None,
+                    )?;
+                    let main_str = child_gp
+                        .studio_main_group()
+                        .map(|m| m.as_str().to_string())
+                        .unwrap_or_default();
+                    studio_import_meta = Some((main_str, child_gp.as_str().to_string(), None));
+                    scene.selected_node
+                } else {
+                    let existing_main = scene.selected_node.and_then(|nid| {
+                        tessel_core::resolve_studio_main_group_for_node(scene, nid)
+                    });
+                    let (main_gp, child_gp, root_parent, create_main_group) = if let Some(mgp) =
+                        existing_main
+                    {
+                        let cgp =
+                            tessel_core::next_unique_studio_group_path(scene, Some(&mgp), &name)?;
+                        let main_root = scene.render_refs.get(&mgp).and_then(|e| e.root_node_id);
+                        let create_main = if main_root.is_none() {
+                            Some(mgp.leaf().to_string())
+                        } else {
+                            None
+                        };
+                        (mgp, cgp, main_root, create_main)
+                    } else {
+                        let mgp = tessel_core::next_unique_studio_group_path(scene, None, &name)?;
+                        let cgp =
+                            tessel_core::next_unique_studio_group_path(scene, Some(&mgp), &name)?;
+                        (mgp, cgp, None, Some(name.clone()))
+                    };
+                    let child_label = child_gp.leaf().to_string();
+                    let nodes = vec![
+                        tessel_core::PrefabSubtreeNode {
+                            local_id: 1,
+                            name: child_label,
+                            kind: tessel_core::NodeKind::Group,
+                            visible: true,
+                            parent_local_id: None,
+                            transform: tessel_core::Transform::default(),
+                            lowpoly_mesh: None,
+                            voxel_volume: None,
+                            pixel_canvas: None,
+                            material_override: None,
+                            extras: None,
+                            collision_hull: None,
+                            mesh_instances: None,
+                            scene_light: None,
+                            decal: None,
+                        },
+                        tessel_core::PrefabSubtreeNode {
+                            local_id: 2,
+                            name: name.clone(),
+                            kind: tessel_core::NodeKind::LowPolyMesh,
+                            visible: true,
+                            parent_local_id: Some(1),
+                            transform: tessel_core::Transform::default(),
+                            lowpoly_mesh: Some(mesh),
+                            voxel_volume: None,
+                            pixel_canvas: None,
+                            material_override: None,
+                            extras: None,
+                            collision_hull: None,
+                            mesh_instances: None,
+                            scene_light: None,
+                            decal: None,
+                        },
+                    ];
+                    history.execute(
+                        scene,
+                        Command::ImportModuleGroup {
+                            group_path: child_gp.clone(),
+                            type_file: tessel_core::GroupTypeFile::LowPoly,
+                            nodes,
+                            palette_entries: Vec::new(),
+                            root_parent,
+                            root_transform: None,
+                            rig: None,
+                            replace_existing_rig: false,
+                            render_ref_template: None,
+                            create_main_group,
+                        },
+                    )?;
+                    let child_root = scene
+                        .render_refs
+                        .get(&child_gp)
+                        .and_then(|e| e.root_node_id);
+                    let mesh_id = scene
+                        .render_refs
+                        .get(&child_gp)
+                        .and_then(|e| {
+                            e.member_node_ids
+                                .iter()
+                                .copied()
+                                .find(|id| scene.lowpoly_meshes.contains_key(id))
+                        })
+                        .or(scene.selected_node);
+                    studio_import_meta = Some((
+                        main_gp.as_str().to_string(),
+                        child_gp.as_str().to_string(),
+                        child_root.map(|n| n.0),
+                    ));
+                    mesh_id
+                }
+            } else {
+                history.execute(
+                    scene,
+                    Command::ImportLowPolyMesh {
+                        name,
+                        mesh: Box::new(mesh),
+                    },
+                )?;
+                scene.selected_node
+            };
             let mut out = json!({
                 "ok": true,
-                "node_id": scene.selected_node.map(|n| n.0),
+                "node_id": imported_node_id.map(|n| n.0),
                 "vertices": verts,
                 "faces": faces
             });
+            if let Some((main_gp, child_gp, child_root)) = studio_import_meta {
+                out["main_group_path"] = json!(main_gp);
+                out["group_path"] = json!(child_gp);
+                if let Some(cr) = child_root {
+                    out["child_group_node_id"] = json!(cr);
+                }
+            }
             if let Some(rep) = norm_report {
                 out["normalized"] = json!({
                     "rotated_z_to_y": rep.rotated_z_to_y,
@@ -1136,9 +1370,37 @@ pub(super) fn execute(
                         }
                     }
                 };
+            let parse_opt_bool_strict = |field: &str| -> Result<Option<bool>, AiError> {
+                match args.get(field) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::Bool(b)) => Ok(Some(*b)),
+                    Some(_) => Err(AiError::InvalidArguments(format!(
+                        "'{field}' must be a boolean"
+                    ))),
+                }
+            };
+
+            let preset = match args.get("preset") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let p = tessel_core::PbrMaterialPreset::parse(s).ok_or_else(|| {
+                        AiError::InvalidArguments(format!(
+                            "unknown preset '{s}'; expected stone_weathered|terracotta|dark_iron|organic_matte|water"
+                        ))
+                    })?;
+                    Some(p)
+                }
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'preset' must be a string".into(),
+                    ));
+                }
+            };
 
             let base_color = if let Some(c) = resolve_opt_color("base_palette_index")? {
                 c
+            } else if let Some(p) = preset {
+                p.base_color()
             } else {
                 mesh.faces
                     .first()
@@ -1178,25 +1440,79 @@ pub(super) fn execute(
             if let Some(v) = parse_opt_u32_range("dilation_px", 0, 16)? {
                 params.dilation_px = v;
             }
-            let attach_ao = match args.get("attach_ao") {
-                None | Some(Value::Null) => true,
-                Some(Value::Bool(b)) => *b,
+
+            let explicit_noise_kind = match args.get("noise_kind") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let nk = tessel_core::SmartMaterialNoiseKind::parse(s).ok_or_else(|| {
+                        AiError::InvalidArguments(format!(
+                            "unknown noise_kind '{s}'; expected none|stone_grain|plaster|wood|organic_muscle"
+                        ))
+                    })?;
+                    Some(nk)
+                }
                 Some(_) => {
                     return Err(AiError::InvalidArguments(
-                        "'attach_ao' must be a boolean".into(),
-                    ))
+                        "'noise_kind' must be a string".into(),
+                    ));
                 }
             };
+            params.noise_kind = explicit_noise_kind
+                .or_else(|| preset.map(tessel_core::PbrMaterialPreset::recommended_noise_kind))
+                .unwrap_or(tessel_core::SmartMaterialNoiseKind::None);
+            if let Some(v) = parse_opt_f32_clamped("noise_scale", 0.25, 128.0)? {
+                params.noise_scale = v;
+            }
+            if let Some(v) = parse_opt_f32_clamped("noise_strength", 0.0, 1.0)? {
+                params.noise_strength = v;
+            }
+            if let Some(v) = parse_opt_f32_clamped("bump_strength", 0.0, 4.0)? {
+                params.bump_strength = v;
+            } else if params.noise_kind != tessel_core::SmartMaterialNoiseKind::None {
+                params.bump_strength = preset
+                    .map(tessel_core::PbrMaterialPreset::recommended_bump_strength)
+                    .filter(|&b| b > 0.0)
+                    .unwrap_or(0.65);
+            }
+            params.triplanar = parse_opt_bool_strict("triplanar")?
+                .unwrap_or(params.noise_kind != tessel_core::SmartMaterialNoiseKind::None);
+            if let Some(v) = parse_opt_f32_clamped("triplanar_sharpness", 1.0, 16.0)? {
+                params.triplanar_sharpness = v;
+            }
+            if let Some(v) = parse_opt_f32_clamped("roughness_variation", 0.0, 0.5)? {
+                params.roughness_variation = v;
+            }
+            if let Some(v) = parse_opt_u32_range("seed", 0, u32::MAX)? {
+                params.seed = v;
+            }
+            let attach_ao = parse_opt_bool_strict("attach_ao")?.unwrap_or(true);
+            let attach_normal = parse_opt_bool_strict("attach_normal")?.unwrap_or(true);
+            let enable_gpu_triplanar =
+                parse_opt_bool_strict("enable_gpu_triplanar")?.unwrap_or(false);
+            let gpu_triplanar_scale =
+                parse_opt_f32_clamped("triplanar_scale", 0.05, 64.0)?.unwrap_or(1.0);
+            let explicit_max = super::mesh_d2::parse_opt_max_triangles(args)?;
+            let max_triangles =
+                super::mesh_d2::effective_node_max_triangles(scene, node_id, explicit_max);
+            params.max_triangles = max_triangles;
+
+            let guard_report = tessel_core::evaluate_texture_bake_guard(
+                "mesh_fill_smart_material",
+                mesh.triangle_count(),
+                params.resolution,
+                params.samples,
+                1,
+                max_triangles,
+            )
+            .into_result()?;
 
             let out = generate_smart_material_texture(mesh, &params).map_err(|err| {
+                if matches!(err, tessel_core::CoreError::PolycountGuardExceeded { .. }) {
+                    return AiError::Core(err);
+                }
                 let tri_count = mesh.triangle_count();
                 let cause = if tri_count == 0 {
                     "mesh has zero triangles (empty geometry)".to_string()
-                } else if matches!(err, tessel_core::CoreError::OutOfBounds) {
-                    format!(
-                        "bake ray budget exceeded or invalid bake dimensions (resolution={}, samples={}, triangles={tri_count})",
-                        params.resolution, params.samples
-                    )
                 } else {
                     err.to_string()
                 };
@@ -1206,50 +1522,337 @@ pub(super) fn execute(
                 ))
             })?;
             let (w, h) = (out.albedo.width, out.albedo.height);
+            let mut cmds = vec![Command::SetMeshTexture {
+                node_id,
+                texture: Some(out.albedo),
+            }];
             let mut ao_attached = false;
             if attach_ao {
                 if let Some(ao_tex) = out.ao_map {
-                    history.execute(
-                        scene,
-                        Command::Transaction(vec![
-                            Command::SetMeshTexture {
-                                node_id,
-                                texture: Some(out.albedo),
-                            },
-                            Command::SetMeshAoMap {
-                                node_id,
-                                ao_map: Some(ao_tex),
-                            },
-                        ]),
-                    )?;
+                    cmds.push(Command::SetMeshAoMap {
+                        node_id,
+                        ao_map: Some(ao_tex),
+                    });
                     ao_attached = true;
-                } else {
-                    history.execute(
-                        scene,
-                        Command::SetMeshTexture {
-                            node_id,
-                            texture: Some(out.albedo),
-                        },
-                    )?;
+                }
+            }
+            let mut normal_attached = false;
+            if attach_normal {
+                if let Some(norm_tex) = out.normal_map {
+                    cmds.push(Command::SetMeshNormalMap {
+                        node_id,
+                        normal_map: Some(norm_tex),
+                    });
+                    normal_attached = true;
+                }
+            }
+            if let Some(rough_tex) = out.roughness_map {
+                cmds.push(Command::SetMeshRoughnessMap {
+                    node_id,
+                    roughness_map: Some(rough_tex),
+                });
+            }
+            if preset.is_some() || enable_gpu_triplanar {
+                let mut mat = mesh.material;
+                if let Some(p) = preset {
+                    p.apply_to_mesh_material(&mut mat);
+                }
+                if enable_gpu_triplanar {
+                    mat.triplanar_mapping = true;
+                    mat.triplanar_scale = gpu_triplanar_scale;
+                    mat.triplanar_sharpness = params.triplanar_sharpness;
+                }
+                cmds.push(Command::SetMeshMaterial {
+                    node_id,
+                    material: mat,
+                });
+            }
+            if cmds.len() == 1 {
+                if let Some(c) = cmds.into_iter().next() {
+                    history.execute(scene, c)?;
                 }
             } else {
-                history.execute(
-                    scene,
-                    Command::SetMeshTexture {
-                        node_id,
-                        texture: Some(out.albedo),
-                    },
-                )?;
+                history.execute(scene, Command::Transaction(cmds))?;
             }
 
-            Ok(json!({
+            let mut resp = json!({
                 "ok": true,
                 "node_id": node_id.0,
                 "width": w,
                 "height": h,
                 "covered_texels": out.covered_texels,
-                "ao_attached": ao_attached
-            }))
+                "ao_attached": ao_attached,
+                "normal_attached": normal_attached,
+                "noise_kind": params.noise_kind.as_str(),
+                "triplanar": params.triplanar,
+                "gpu_triplanar": enable_gpu_triplanar,
+                "suggested_roughness_offset": out.suggested_roughness_offset,
+                "preset": preset.map(tessel_core::PbrMaterialPreset::as_str),
+                "polyguard": super::mesh_d2::polyguard_summary_json(&guard_report)
+            });
+            if !guard_report.warnings.is_empty() {
+                resp["warnings"] = json!(guard_report.warnings);
+            }
+            Ok(resp)
+        }
+        "mesh_fill_pattern" => {
+            let node_id = args
+                .get("node_id")
+                .and_then(Value::as_u64)
+                .map(NodeId)
+                .or_else(|| scene.active_lowpoly_node())
+                .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
+            let mesh = scene.lowpoly_meshes.get(&node_id).ok_or_else(|| {
+                AiError::InvalidArguments(format!(
+                    "low-poly mesh not found for node_id {}",
+                    node_id.0
+                ))
+            })?;
+            let pattern_raw = args
+                .get("pattern")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AiError::InvalidArguments("missing 'pattern'".into()))?;
+            let pattern =
+                tessel_core::ProceduralPatternKind::parse(pattern_raw).ok_or_else(|| {
+                    AiError::InvalidArguments(format!(
+                        "unknown pattern '{pattern_raw}'; expected brick|shingles|cobblestone|stripes"
+                    ))
+                })?;
+
+            let parse_hex = |field: &str| -> Result<Option<Rgba8>, AiError> {
+                match args.get(field) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::String(raw)) => {
+                        let hex = raw.trim().trim_start_matches('#');
+                        if hex.len() != 6 && hex.len() != 8 {
+                            return Err(AiError::InvalidArguments(format!(
+                                "'{field}' must be '#RRGGBB' or '#RRGGBBAA'"
+                            )));
+                        }
+                        let r = u8::from_str_radix(&hex[0..2], 16).map_err(|_| {
+                            AiError::InvalidArguments(format!("invalid '{field}' red"))
+                        })?;
+                        let g = u8::from_str_radix(&hex[2..4], 16).map_err(|_| {
+                            AiError::InvalidArguments(format!("invalid '{field}' green"))
+                        })?;
+                        let b = u8::from_str_radix(&hex[4..6], 16).map_err(|_| {
+                            AiError::InvalidArguments(format!("invalid '{field}' blue"))
+                        })?;
+                        let a = if hex.len() == 8 {
+                            u8::from_str_radix(&hex[6..8], 16).map_err(|_| {
+                                AiError::InvalidArguments(format!("invalid '{field}' alpha"))
+                            })?
+                        } else {
+                            255
+                        };
+                        Ok(Some(Rgba8::rgba(r, g, b, a)))
+                    }
+                    Some(_) => Err(AiError::InvalidArguments(format!(
+                        "'{field}' must be a hex string"
+                    ))),
+                }
+            };
+            let parse_pal_color = |field: &str| -> Result<Option<Rgba8>, AiError> {
+                match args.get(field) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(v) => {
+                        let raw = v.as_u64().ok_or_else(|| {
+                            AiError::InvalidArguments(format!(
+                                "'{field}' must be an integer 1..=255"
+                            ))
+                        })?;
+                        let idx = u8::try_from(raw)
+                            .ok()
+                            .and_then(|b| PaletteIndex::new(b).ok())
+                            .ok_or_else(|| {
+                                AiError::InvalidArguments(format!("invalid '{field}'"))
+                            })?;
+                        let c = scene.palette.get(idx).map(|e| e.color).ok_or_else(|| {
+                            AiError::InvalidArguments(format!(
+                                "palette index for '{field}' not defined"
+                            ))
+                        })?;
+                        Ok(Some(c))
+                    }
+                }
+            };
+            let parse_opt_f32_bounded = |field: &str,
+                                         lo: f32,
+                                         hi: f32|
+             -> Result<Option<f32>, AiError> {
+                match args.get(field) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(v) => {
+                        let f = v.as_f64().ok_or_else(|| {
+                            AiError::InvalidArguments(format!("'{field}' must be a finite number"))
+                        })? as f32;
+                        if !f.is_finite() || !(lo..=hi).contains(&f) {
+                            return Err(AiError::InvalidArguments(format!(
+                                "'{field}' must be a finite number in {lo}..={hi}"
+                            )));
+                        }
+                        Ok(Some(f))
+                    }
+                }
+            };
+            let parse_opt_bool_strict = |field: &str| -> Result<Option<bool>, AiError> {
+                match args.get(field) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::Bool(b)) => Ok(Some(*b)),
+                    Some(_) => Err(AiError::InvalidArguments(format!(
+                        "'{field}' must be a boolean"
+                    ))),
+                }
+            };
+
+            let primary = parse_hex("primary_hex")?
+                .or(parse_pal_color("primary_palette_index")?)
+                .unwrap_or_else(|| {
+                    mesh.faces
+                        .first()
+                        .and_then(|f| scene.palette.get(f.material))
+                        .map(|e| e.color)
+                        .unwrap_or(Rgba8::rgb(172, 108, 84))
+                });
+            let mut params = tessel_core::PatternFillParams::from_primary(pattern, primary);
+            if let Some(c) =
+                parse_hex("secondary_hex")?.or(parse_pal_color("secondary_palette_index")?)
+            {
+                params.secondary_color = c;
+            }
+            if let Some(c) = parse_hex("mortar_hex")?.or(parse_pal_color("mortar_palette_index")?) {
+                params.mortar_color = c;
+            }
+            if let Some(v) = parse_opt_f32_bounded("repeat_x", 1.0, 64.0)? {
+                params.repeat_x = v;
+            }
+            if let Some(v) = parse_opt_f32_bounded("repeat_y", 1.0, 64.0)? {
+                params.repeat_y = v;
+            }
+            if let Some(v) = parse_opt_f32_bounded("mortar_width", 0.0, 0.45)? {
+                params.mortar_width = v;
+            }
+            if let Some(v) = parse_opt_f32_bounded("color_variation", 0.0, 1.0)? {
+                params.color_variation = v;
+            }
+            if let Some(v) = parse_opt_f32_bounded("grain_strength", 0.0, 1.0)? {
+                params.grain_strength = v;
+            }
+            if let Some(v) = parse_opt_f32_bounded("bump_strength", 0.0, 4.0)? {
+                params.bump_strength = v;
+            }
+            if let Some(v) = parse_opt_f32_bounded("angle_deg", -360.0, 360.0)? {
+                params.angle_deg = v;
+            }
+            if let Some(v) = parse_opt_f32_bounded("triplanar_sharpness", 1.0, 16.0)? {
+                params.triplanar_sharpness = v;
+            }
+            match args.get("resolution") {
+                None | Some(Value::Null) => {}
+                Some(v) => {
+                    let r = v.as_u64().ok_or_else(|| {
+                        AiError::InvalidArguments(
+                            "'resolution' must be an integer 16..=4096".into(),
+                        )
+                    })?;
+                    if !(16..=u64::from(tessel_core::MAX_MESH_TEX_SIZE)).contains(&r) {
+                        return Err(AiError::InvalidArguments(
+                            "'resolution' must be in 16..=4096".into(),
+                        ));
+                    }
+                    params.resolution = r as u32;
+                }
+            }
+            match args.get("seed") {
+                None | Some(Value::Null) => {}
+                Some(v) => {
+                    let s = v.as_u64().ok_or_else(|| {
+                        AiError::InvalidArguments("'seed' must be a non-negative integer".into())
+                    })?;
+                    params.seed = (s % u64::from(u32::MAX)) as u32;
+                }
+            }
+            match args.get("dilation_px") {
+                None | Some(Value::Null) => {}
+                Some(v) => {
+                    let d = v.as_u64().ok_or_else(|| {
+                        AiError::InvalidArguments("'dilation_px' must be an integer 0..=16".into())
+                    })?;
+                    if d > 16 {
+                        return Err(AiError::InvalidArguments(
+                            "'dilation_px' must be in 0..=16".into(),
+                        ));
+                    }
+                    params.dilation_px = d as u32;
+                }
+            }
+            params.triplanar = parse_opt_bool_strict("triplanar")?.unwrap_or(false);
+            let gpu_triplanar = parse_opt_bool_strict("gpu_triplanar")?.unwrap_or(false);
+            let triplanar_scale =
+                parse_opt_f32_bounded("triplanar_scale", 0.05, 64.0)?.unwrap_or(1.0);
+            let attach_normal = parse_opt_bool_strict("attach_normal")?.unwrap_or(true);
+            let explicit_max = super::mesh_d2::parse_opt_max_triangles(args)?;
+            let max_triangles =
+                super::mesh_d2::effective_node_max_triangles(scene, node_id, explicit_max);
+            let guard_report = tessel_core::evaluate_texture_bake_guard(
+                "mesh_fill_pattern",
+                mesh.triangle_count(),
+                params.resolution,
+                1,
+                0,
+                max_triangles,
+            )
+            .into_result()?;
+
+            let out = tessel_core::generate_pattern_texture(Some(mesh), &params)?;
+            let (w, h) = (out.albedo.width, out.albedo.height);
+            let mut cmds = vec![Command::SetMeshTexture {
+                node_id,
+                texture: Some(out.albedo),
+            }];
+            let mut normal_attached = false;
+            if attach_normal {
+                if let Some(norm_tex) = out.normal_map {
+                    cmds.push(Command::SetMeshNormalMap {
+                        node_id,
+                        normal_map: Some(norm_tex),
+                    });
+                    normal_attached = true;
+                }
+            }
+            if gpu_triplanar {
+                let mut mat = mesh.material;
+                mat.triplanar_mapping = true;
+                mat.triplanar_scale = triplanar_scale;
+                mat.triplanar_sharpness = params.triplanar_sharpness;
+                cmds.push(Command::SetMeshMaterial {
+                    node_id,
+                    material: mat,
+                });
+            }
+            if cmds.len() == 1 {
+                if let Some(c) = cmds.into_iter().next() {
+                    history.execute(scene, c)?;
+                }
+            } else {
+                history.execute(scene, Command::Transaction(cmds))?;
+            }
+
+            let mut resp = json!({
+                "ok": true,
+                "node_id": node_id.0,
+                "pattern": pattern.as_str(),
+                "width": w,
+                "height": h,
+                "normal_attached": normal_attached,
+                "triplanar": params.triplanar,
+                "gpu_triplanar": gpu_triplanar,
+                "polyguard": super::mesh_d2::polyguard_summary_json(&guard_report)
+            });
+            if !guard_report.warnings.is_empty() {
+                resp["warnings"] = json!(guard_report.warnings);
+            }
+            Ok(resp)
         }
         "mesh_load_texture" => {
             let node_id = args
@@ -1567,9 +2170,12 @@ pub(super) fn execute(
                 "inflate" => tessel_core::SculptBrushKind::Inflate,
                 "grab" => tessel_core::SculptBrushKind::Grab,
                 "crease" => tessel_core::SculptBrushKind::Crease,
+                "flatten" => tessel_core::SculptBrushKind::Flatten,
+                "pinch" => tessel_core::SculptBrushKind::Pinch,
+                "draw_sharp" => tessel_core::SculptBrushKind::DrawSharp,
                 other => {
                     return Err(AiError::InvalidArguments(format!(
-                        "unknown sculpt brush '{other}', expected smooth|inflate|grab|crease"
+                        "unknown sculpt brush '{other}', expected smooth|inflate|grab|crease|flatten|pinch|draw_sharp"
                     )))
                 }
             };
@@ -1707,9 +2313,11 @@ pub(super) fn execute(
                             "curvature" => BakeMapKind::Curvature,
                             "thickness" => BakeMapKind::Thickness,
                             "normal" => BakeMapKind::Normal,
+                            "lightmap" => BakeMapKind::Lightmap,
+                            "vertex_gi" => BakeMapKind::VertexGi,
                             other => {
                                 return Err(AiError::InvalidArguments(format!(
-                                    "unknown bake map '{other}', expected ao|curvature|thickness|normal"
+                                    "unknown bake map '{other}', expected ao|curvature|thickness|normal|lightmap|vertex_gi"
                                 )))
                             }
                         };
@@ -1819,6 +2427,51 @@ pub(super) fn execute(
                     ))
                 }
             };
+            let attach_lightmap = parse_opt_bool_default(args, "attach_lightmap", true)?;
+            let attach_vertex_gi = parse_opt_bool_default(args, "attach_vertex_gi", true)?;
+            let gi_defaults = GiBakeParams::default();
+            let direct_intensity =
+                super::scene::read_opt_bounded_f32(args, "direct_intensity", 0.0, 4.0)?
+                    .unwrap_or(gi_defaults.direct_intensity);
+            let bounce_intensity =
+                super::scene::read_opt_bounded_f32(args, "bounce_intensity", 0.0, 4.0)?
+                    .unwrap_or(gi_defaults.bounce_intensity);
+            let sky_intensity =
+                super::scene::read_opt_bounded_f32(args, "sky_intensity", 0.0, 4.0)?
+                    .unwrap_or(gi_defaults.sky_intensity);
+            let include_scene_occluders = parse_opt_bool_default(
+                args,
+                "include_scene_occluders",
+                gi_defaults.include_scene_occluders,
+            )?;
+            let lightmap_intensity_override =
+                super::scene::read_opt_bounded_f32(args, "lightmap_intensity", 0.0, 4.0)?;
+            let hdr_lightmap =
+                parse_opt_bool_default(args, "hdr_lightmap", gi_defaults.hdr_lightmap)?;
+            let hdr_max_range =
+                super::scene::read_opt_bounded_f32(args, "hdr_max_range", 1.0, 64.0)?
+                    .unwrap_or(gi_defaults.hdr_max_range);
+            let bounces = match args.get("bounces") {
+                None | Some(Value::Null) => gi_defaults.bounces,
+                Some(v) => {
+                    let b = v.as_u64().ok_or_else(|| {
+                        AiError::InvalidArguments("'bounces' must be an integer (1 or 2)".into())
+                    })?;
+                    if !(1..=2).contains(&b) {
+                        return Err(AiError::InvalidArguments("'bounces' must be 1 or 2".into()));
+                    }
+                    b as u8
+                }
+            };
+            let gi_params = GiBakeParams {
+                direct_intensity,
+                bounce_intensity,
+                sky_intensity,
+                include_scene_occluders,
+                hdr_lightmap,
+                hdr_max_range,
+                bounces,
+            };
             let output_prefix = match args.get("output_prefix") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(s)) => {
@@ -1832,6 +2485,16 @@ pub(super) fn execute(
                 }
             };
 
+            let explicit_max = super::mesh_d2::parse_opt_max_triangles(args)?;
+            let max_triangles =
+                super::mesh_d2::effective_node_max_triangles(scene, node_id, explicit_max);
+            let ray_maps = u32::from(maps.contains(&BakeMapKind::Ao))
+                + u32::from(maps.contains(&BakeMapKind::Thickness))
+                + if maps.contains(&BakeMapKind::Lightmap) {
+                    2
+                } else {
+                    0
+                };
             let params = BakeParams {
                 resolution,
                 samples,
@@ -1839,14 +2502,28 @@ pub(super) fn execute(
                 bias,
                 dilation_px,
                 maps,
+                max_triangles,
             };
-            let mesh = scene.lowpoly_meshes.get(&node_id).ok_or_else(|| {
-                AiError::InvalidArguments(format!(
-                    "low-poly mesh not found for node_id {}",
-                    node_id.0
-                ))
-            })?;
-            let baked = bake_mesh_maps(mesh, &params)?;
+            let mesh_tri_count = scene
+                .lowpoly_meshes
+                .get(&node_id)
+                .ok_or_else(|| {
+                    AiError::InvalidArguments(format!(
+                        "low-poly mesh not found for node_id {}",
+                        node_id.0
+                    ))
+                })?
+                .triangle_count();
+            let guard_report = tessel_core::evaluate_texture_bake_guard(
+                "mesh_bake_maps",
+                mesh_tri_count,
+                resolution,
+                samples,
+                ray_maps,
+                max_triangles,
+            )
+            .into_result()?;
+            let baked = bake_mesh_maps_in_scene(scene, node_id, &params, &gi_params)?;
 
             // Pre-validate all output paths and encode PNG bytes BEFORE mutating scene or writing disk
             // so any validation/command failure leaves zero orphaned files and zero partial mutations.
@@ -1857,6 +2534,7 @@ pub(super) fn execute(
                     ("curvature", baked.curvature.as_ref()),
                     ("thickness", baked.thickness.as_ref()),
                     ("normal", baked.normal.as_ref()),
+                    ("lightmap", baked.lightmap.as_ref()),
                 ];
                 for (suffix, maybe_tex) in candidates {
                     if let Some(tex) = maybe_tex {
@@ -1872,6 +2550,9 @@ pub(super) fn execute(
             let mut attach_cmds = Vec::new();
             let mut ao_attached = false;
             let mut normal_attached = false;
+            let mut lightmap_attached = false;
+            let mut vertex_gi_attached = false;
+            let vertex_gi_vertices = baked.vertex_gi.as_ref().map_or(0, |m| m.len());
             if attach_ao {
                 if let Some(ao_tex) = baked.ao {
                     attach_cmds.push(Command::SetMeshAoMap {
@@ -1888,6 +2569,41 @@ pub(super) fn execute(
                         normal_map: Some(norm_tex),
                     });
                     normal_attached = true;
+                }
+            }
+            if attach_lightmap {
+                if let Some(lm_tex) = baked.lightmap {
+                    attach_cmds.push(Command::SetMeshLightmap {
+                        node_id,
+                        lightmap: Some(lm_tex),
+                    });
+                    lightmap_attached = true;
+                    if let Some(mut mat) = scene.lowpoly_meshes.get(&node_id).map(|m| m.material) {
+                        let mut mat_changed = false;
+                        if let Some(lm_int) = lightmap_intensity_override {
+                            mat.lightmap_intensity = lm_int;
+                            mat_changed = true;
+                        }
+                        if (mat.lightmap_hdr_range - baked.lightmap_hdr_range).abs() > 1e-5 {
+                            mat.lightmap_hdr_range = baked.lightmap_hdr_range;
+                            mat_changed = true;
+                        }
+                        if mat_changed {
+                            attach_cmds.push(Command::SetMeshMaterial {
+                                node_id,
+                                material: mat,
+                            });
+                        }
+                    }
+                }
+            }
+            if attach_vertex_gi {
+                if let Some(vgi_colors) = baked.vertex_gi {
+                    attach_cmds.push(Command::SetMeshVertexColors {
+                        node_id,
+                        updates: vgi_colors.into_iter().collect(),
+                    });
+                    vertex_gi_attached = true;
                 }
             }
             let executed_attach = !attach_cmds.is_empty();
@@ -1915,7 +2631,7 @@ pub(super) fn execute(
                 files.insert(suffix.into(), json!(out_path));
             }
 
-            Ok(json!({
+            let mut resp = json!({
                 "ok": true,
                 "node_id": node_id.0,
                 "resolution": resolution,
@@ -1923,8 +2639,18 @@ pub(super) fn execute(
                 "covered_texels": baked.covered_texels,
                 "ao_attached": ao_attached,
                 "normal_attached": normal_attached,
-                "files": files
-            }))
+                "lightmap_attached": lightmap_attached,
+                "vertex_gi_attached": vertex_gi_attached,
+                "vertex_gi_vertices": vertex_gi_vertices,
+                "gi_scene_triangles": baked.gi_scene_triangles,
+                "gi_scene_lights": baked.gi_scene_lights,
+                "files": files,
+                "polyguard": super::mesh_d2::polyguard_summary_json(&guard_report)
+            });
+            if !guard_report.warnings.is_empty() {
+                resp["warnings"] = json!(guard_report.warnings);
+            }
+            Ok(resp)
         }
         "mesh_layer_add" => {
             let node_id = args
@@ -2106,6 +2832,80 @@ pub(super) fn execute(
                 .get("across_seams")
                 .and_then(Value::as_bool)
                 .unwrap_or(radius_world_arg.is_some() || camera_pos.is_some());
+            let parsed_falloff = match args.get("falloff").filter(|v| !v.is_null()) {
+                None => None,
+                Some(v) => {
+                    let s = v.as_str().ok_or_else(|| {
+                        AiError::InvalidArguments("'falloff' must be a string".into())
+                    })?;
+                    let f = match super::helpers::normalize_strict_enum_str(s, "falloff")?.as_str() {
+                        "constant" | "hard" => tessel_core::SculptFalloff::Constant,
+                        "smooth" | "soft" => tessel_core::SculptFalloff::Smooth,
+                        "linear" => tessel_core::SculptFalloff::Linear,
+                        "sharp" => tessel_core::SculptFalloff::Sharp,
+                        other => {
+                            return Err(AiError::InvalidArguments(format!(
+                                "unknown paint falloff '{other}', expected constant|smooth|linear|sharp"
+                            )))
+                        }
+                    };
+                    Some(f)
+                }
+            };
+            let parsed_hardness = match args.get("hardness").filter(|v| !v.is_null()) {
+                None => None,
+                Some(v) => {
+                    let h = v.as_f64().ok_or_else(|| {
+                        AiError::InvalidArguments("'hardness' must be a number".into())
+                    })? as f32;
+                    if !h.is_finite() || !(0.0..=1.0).contains(&h) {
+                        return Err(AiError::InvalidArguments(
+                            "'hardness' must be a finite number in 0.0..=1.0".into(),
+                        ));
+                    }
+                    Some(h)
+                }
+            };
+            let opacity = match args.get("opacity").filter(|v| !v.is_null()) {
+                None => 1.0_f32,
+                Some(v) => {
+                    let o = v.as_f64().ok_or_else(|| {
+                        AiError::InvalidArguments("'opacity' must be a number".into())
+                    })? as f32;
+                    if !o.is_finite() || !(0.0..=1.0).contains(&o) {
+                        return Err(AiError::InvalidArguments(
+                            "'opacity' must be a finite number in 0.0..=1.0".into(),
+                        ));
+                    }
+                    o
+                }
+            };
+            let (falloff, hardness) = match (parsed_falloff, parsed_hardness) {
+                (Some(f), Some(h)) => (f, h),
+                (Some(f), None) => (
+                    f,
+                    if f == tessel_core::SculptFalloff::Constant {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                ),
+                (None, Some(h)) => (
+                    if h < 0.9999 {
+                        tessel_core::SculptFalloff::Smooth
+                    } else {
+                        tessel_core::SculptFalloff::Constant
+                    },
+                    h,
+                ),
+                (None, None) => (tessel_core::SculptFalloff::Constant, 1.0),
+            };
+            let falloff_label = match falloff {
+                tessel_core::SculptFalloff::Constant => "constant",
+                tessel_core::SculptFalloff::Smooth => "smooth",
+                tessel_core::SculptFalloff::Linear => "linear",
+                tessel_core::SculptFalloff::Sharp => "sharp",
+            };
 
             if across_seams && args.get("uv").is_none() {
                 let point = parse_opt_vec3(args, "point")?.ok_or_else(|| {
@@ -2152,6 +2952,9 @@ pub(super) fn execute(
                                 color,
                                 brush_normal,
                                 camera_pos: local_cam,
+                                falloff,
+                                hardness,
+                                opacity,
                             },
                             Command::PaintMeshSpot3D {
                                 node_id,
@@ -2160,6 +2963,9 @@ pub(super) fn execute(
                                 color,
                                 brush_normal: mirrored_normal,
                                 camera_pos: mirrored_cam,
+                                falloff,
+                                hardness,
+                                opacity,
                             },
                         ]),
                     )?;
@@ -2173,6 +2979,9 @@ pub(super) fn execute(
                             color,
                             brush_normal,
                             camera_pos: local_cam,
+                            falloff,
+                            hardness,
+                            opacity,
                         },
                     )?;
                 }
@@ -2183,7 +2992,10 @@ pub(super) fn execute(
                     "center": [point.x, point.y, point.z],
                     "radius_world": radius,
                     "camera_culled": local_cam.is_some(),
-                    "mirror_x": mirror_x
+                    "mirror_x": mirror_x,
+                    "falloff": falloff_label,
+                    "hardness": hardness,
+                    "opacity": opacity
                 }));
             }
 
@@ -2244,12 +3056,18 @@ pub(super) fn execute(
                             uv,
                             radius_px,
                             color,
+                            falloff,
+                            hardness,
+                            opacity,
                         },
                         Command::PaintMeshTexture {
                             node_id,
                             uv: muv,
                             radius_px,
                             color,
+                            falloff,
+                            hardness,
+                            opacity,
                         },
                     ]),
                 )?;
@@ -2261,10 +3079,21 @@ pub(super) fn execute(
                         uv,
                         radius_px,
                         color,
+                        falloff,
+                        hardness,
+                        opacity,
                     },
                 )?;
             }
-            Ok(json!({ "ok": true, "node_id": node_id.0, "uv": uv, "mirror_x": mirror_x }))
+            Ok(json!({
+                "ok": true,
+                "node_id": node_id.0,
+                "uv": uv,
+                "mirror_x": mirror_x,
+                "falloff": falloff_label,
+                "hardness": hardness,
+                "opacity": opacity
+            }))
         }
         "mesh_paint_line" => {
             let node_id = args
@@ -2410,20 +3239,36 @@ pub(super) fn execute(
                 .map(NodeId)
                 .or_else(|| scene.active_lowpoly_node())
                 .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-            let face_id = tessel_core::FaceId(
-                args.get("face_id")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| AiError::InvalidArguments("missing 'face_id'".into()))?
-                    as usize,
-            );
-            history.execute(scene, Command::SubdivideMeshFace { node_id, face_id })?;
+            let mut face_ids =
+                super::mesh_d1::resolve_single_or_filtered_faces(args, scene, node_id)?;
+            // Sort descending so splicing faces never invalidates earlier indices.
+            face_ids.sort_by_key(|a| std::cmp::Reverse(a.0));
+            face_ids.dedup();
+            if face_ids.len() == 1 {
+                history.execute(
+                    scene,
+                    Command::SubdivideMeshFace {
+                        node_id,
+                        face_id: face_ids[0],
+                    },
+                )?;
+            } else {
+                let cmds: Vec<Command> = face_ids
+                    .iter()
+                    .map(|&face_id| Command::SubdivideMeshFace { node_id, face_id })
+                    .collect();
+                history.execute(scene, Command::Transaction(cmds))?;
+            }
             let (verts, faces) = scene
                 .lowpoly_meshes
                 .get(&node_id)
                 .map_or((0, 0), |m| (m.vertices.len(), m.faces.len()));
+            let ids_out: Vec<usize> = face_ids.iter().rev().map(|f| f.0).collect();
             Ok(json!({
                 "ok": true,
                 "node_id": node_id.0,
+                "face_ids": ids_out,
+                "subdivided_count": ids_out.len(),
                 "vertices": verts,
                 "faces": faces
             }))
@@ -2435,6 +3280,7 @@ pub(super) fn execute(
                 .map(NodeId)
                 .or_else(|| scene.active_lowpoly_node())
                 .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
+            let filter = super::mesh_d1::parse_mesh_spatial_filter(args)?;
             let mesh = scene.lowpoly_meshes.get(&node_id).ok_or_else(|| {
                 AiError::InvalidArguments(format!(
                     "low-poly mesh not found for node_id {}",
@@ -2442,12 +3288,21 @@ pub(super) fn execute(
                 ))
             })?;
             let (min_b, max_b) = mesh.bounds();
-            let faces: Vec<Value> = mesh
-                .faces
+            let candidate_indices: Vec<usize> = if let Some(flt) = filter {
+                tessel_core::select_faces_by_filter(mesh, &flt)?
+                    .into_iter()
+                    .map(|f| f.0)
+                    .collect()
+            } else {
+                (0..mesh.faces.len()).collect()
+            };
+            let matched_count = candidate_indices.len();
+            let faces: Vec<Value> = candidate_indices
                 .iter()
-                .enumerate()
+                .copied()
                 .take(64)
-                .map(|(fi, f)| {
+                .map(|fi| {
+                    let f = &mesh.faces[fi];
                     let mut center = glam::Vec3::ZERO;
                     for &vi in &f.vertices {
                         if let Some(&p) = mesh.vertices.get(vi) {
@@ -2486,16 +3341,28 @@ pub(super) fn execute(
                     })
                 })
                 .collect();
-            Ok(json!({
+            let node_tf = scene.resolve_node_type_file(node_id);
+            let mut out = json!({
                 "ok": true,
                 "node_id": node_id.0,
+                "type_file": node_tf.as_str(),
+                "entity_kind": tessel_core::NodeKind::LowPolyMesh.entity_label_for_tier(Some(node_tf)),
+                "max_triangles_per_mesh": node_tf.max_triangles_per_mesh(),
                 "vertex_count": mesh.vertices.len(),
                 "face_count": mesh.faces.len(),
+                "smooth_shading": mesh.smooth_shading,
+                "auto_smooth_angle_deg": mesh.auto_smooth_angle_deg,
+                "modifier_count": mesh.modifiers.len(),
                 "manual_weights": mesh.skin_weights.len(),
                 "morphs": mesh.morphs.iter().map(|m| &m.name).collect::<Vec<_>>(),
                 "bounds": { "min": min_b.to_array(), "max": max_b.to_array() },
                 "faces_preview": faces
-            }))
+            });
+            if filter.is_some() {
+                out["matched_face_count"] = json!(matched_count);
+                out["matched_face_ids"] = json!(candidate_indices);
+            }
+            Ok(out)
         }
         "mesh_list_vertices" => {
             let node_id = args
@@ -2504,6 +3371,7 @@ pub(super) fn execute(
                 .map(NodeId)
                 .or_else(|| scene.active_lowpoly_node())
                 .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
+            let filter = super::mesh_d1::parse_mesh_spatial_filter(args)?;
             let mesh = scene.lowpoly_meshes.get(&node_id).ok_or_else(|| {
                 AiError::InvalidArguments(format!(
                     "low-poly mesh not found for node_id {}",
@@ -2516,102 +3384,34 @@ pub(super) fn execute(
                 .and_then(Value::as_u64)
                 .unwrap_or(64)
                 .clamp(1, 512) as usize;
-            let vertices: Vec<Value> = mesh
-                .vertices
+            let candidate_ids: Vec<usize> = if let Some(flt) = filter {
+                tessel_core::select_vertices_by_filter(mesh, &flt)?
+            } else {
+                (0..mesh.vertices.len()).collect()
+            };
+            let matched_count = candidate_ids.len();
+            let vertices: Vec<Value> = candidate_ids
                 .iter()
-                .enumerate()
+                .copied()
                 .skip(offset)
                 .take(limit)
-                .map(|(vi, p)| json!({ "vertex_id": vi, "position": p.to_array() }))
+                .map(|vi| json!({ "vertex_id": vi, "position": mesh.vertices[vi].to_array() }))
                 .collect();
-            Ok(json!({
+            let mut out = json!({
                 "ok": true,
                 "node_id": node_id.0,
                 "vertex_count": mesh.vertices.len(),
                 "offset": offset,
                 "vertices": vertices
-            }))
-        }
-        "mesh_extrude_face" => {
-            let node_id = args
-                .get("node_id")
-                .and_then(Value::as_u64)
-                .map(NodeId)
-                .or_else(|| scene.active_lowpoly_node())
-                .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-            let face_idx = args
-                .get("face_id")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'face_id'".into()))?
-                as usize;
-            let distance = args
-                .get("distance")
-                .and_then(Value::as_f64)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'distance'".into()))?
-                as f32;
-            if !distance.is_finite() {
-                return Err(AiError::InvalidArguments(
-                    "'distance' must be finite".into(),
-                ));
+            });
+            if filter.is_some() {
+                out["matched_vertex_count"] = json!(matched_count);
+                out["matched_vertex_ids"] = json!(candidate_ids);
             }
-            history.execute(
-                scene,
-                Command::ExtrudeMeshFace {
-                    node_id,
-                    face_id: tessel_core::FaceId(face_idx),
-                    distance,
-                },
-            )?;
-            let face_count = scene
-                .lowpoly_meshes
-                .get(&node_id)
-                .map_or(0, |m| m.faces.len());
-            Ok(json!({
-                "ok": true,
-                "node_id": node_id.0,
-                "face_id": face_idx,
-                "total_faces": face_count
-            }))
+            Ok(out)
         }
-        "mesh_inset_face" => {
-            let node_id = args
-                .get("node_id")
-                .and_then(Value::as_u64)
-                .map(NodeId)
-                .or_else(|| scene.active_lowpoly_node())
-                .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-            let face_idx = args
-                .get("face_id")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'face_id'".into()))?
-                as usize;
-            let factor = args
-                .get("factor")
-                .and_then(Value::as_f64)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'factor'".into()))?
-                as f32;
-            if !factor.is_finite() {
-                return Err(AiError::InvalidArguments("'factor' must be finite".into()));
-            }
-            history.execute(
-                scene,
-                Command::InsetMeshFace {
-                    node_id,
-                    face_id: tessel_core::FaceId(face_idx),
-                    factor,
-                },
-            )?;
-            let face_count = scene
-                .lowpoly_meshes
-                .get(&node_id)
-                .map_or(0, |m| m.faces.len());
-            Ok(json!({
-                "ok": true,
-                "node_id": node_id.0,
-                "face_id": face_idx,
-                "total_faces": face_count
-            }))
-        }
+        "mesh_extrude_face" => super::mesh_d2::execute_extrude_face(args, scene, history),
+        "mesh_inset_face" => super::mesh_d2::execute_inset_face(args, scene, history),
         "mesh_translate_face" => {
             let node_id = args
                 .get("node_id")
@@ -2619,74 +3419,55 @@ pub(super) fn execute(
                 .map(NodeId)
                 .or_else(|| scene.active_lowpoly_node())
                 .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-            let face_idx = args
-                .get("face_id")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'face_id'".into()))?
-                as usize;
-            let d_arr = args
-                .get("delta")
-                .and_then(Value::as_array)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'delta'".into()))?;
-            if d_arr.len() != 3 {
-                return Err(AiError::InvalidArguments(
-                    "'delta' must have 3 numbers".into(),
-                ));
-            }
-            let delta = glam::Vec3::new(
-                d_arr[0].as_f64().unwrap_or(0.0) as f32,
-                d_arr[1].as_f64().unwrap_or(0.0) as f32,
-                d_arr[2].as_f64().unwrap_or(0.0) as f32,
-            );
-            history.execute(
-                scene,
-                Command::TranslateMeshFace {
-                    node_id,
-                    face_id: tessel_core::FaceId(face_idx),
-                    delta,
-                },
-            )?;
-            Ok(json!({ "ok": true, "node_id": node_id.0, "face_id": face_idx }))
-        }
-        "mesh_move_vertices" => {
-            let node_id = args
-                .get("node_id")
-                .and_then(Value::as_u64)
-                .map(NodeId)
-                .or_else(|| scene.active_lowpoly_node())
-                .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-            let ids_arr = args
-                .get("vertex_ids")
-                .and_then(Value::as_array)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'vertex_ids'".into()))?;
-            if ids_arr.is_empty() {
-                return Err(AiError::InvalidArguments(
-                    "'vertex_ids' must not be empty".into(),
-                ));
-            }
-            if ids_arr.len() > MAX_VERTEX_EDIT_BATCH {
-                return Err(AiError::InvalidArguments(format!(
-                    "'vertex_ids' exceeds maximum of {MAX_VERTEX_EDIT_BATCH}"
-                )));
-            }
-            let mut vertex_ids = Vec::with_capacity(ids_arr.len());
-            for id in ids_arr {
-                vertex_ids.push(id.as_u64().ok_or_else(|| {
-                    AiError::InvalidArguments("'vertex_ids' must be integers".into())
-                })? as usize);
-            }
+            let face_ids = super::mesh_d1::resolve_single_or_filtered_faces(args, scene, node_id)?;
             let delta = parse_opt_vec3(args, "delta")?
                 .ok_or_else(|| AiError::InvalidArguments("missing 'delta'".into()))?;
-            history.execute(
-                scene,
-                Command::MoveMeshVertices {
-                    node_id,
-                    vertex_ids: vertex_ids.clone(),
-                    delta,
-                },
-            )?;
-            Ok(json!({ "ok": true, "node_id": node_id.0, "vertex_ids": vertex_ids }))
+            if face_ids.len() == 1 {
+                history.execute(
+                    scene,
+                    Command::TranslateMeshFace {
+                        node_id,
+                        face_id: face_ids[0],
+                        delta,
+                    },
+                )?;
+            } else {
+                // Collect unique vertices across all matched faces so shared corners translate once.
+                let mesh = scene.lowpoly_meshes.get(&node_id).ok_or_else(|| {
+                    AiError::InvalidArguments(format!(
+                        "low-poly mesh not found for node_id {}",
+                        node_id.0
+                    ))
+                })?;
+                let mut unique_verts = std::collections::BTreeSet::new();
+                for &fid in &face_ids {
+                    if let Some(f) = mesh.faces.get(fid.0) {
+                        unique_verts.extend(f.vertices.iter().copied());
+                    }
+                }
+                let vertex_ids: Vec<usize> = unique_verts.into_iter().collect();
+                history.execute(
+                    scene,
+                    Command::MoveMeshVertices {
+                        node_id,
+                        vertex_ids,
+                        delta,
+                        falloff_radius: None,
+                        falloff_type: tessel_core::ProportionalFalloff::Smooth,
+                        mirror_x: false,
+                    },
+                )?;
+            }
+            let ids_out: Vec<usize> = face_ids.iter().map(|f| f.0).collect();
+            Ok(json!({
+                "ok": true,
+                "node_id": node_id.0,
+                "face_id": ids_out[0],
+                "face_ids": ids_out,
+                "translated_count": ids_out.len()
+            }))
         }
+        "mesh_move_vertices" => super::mesh_d1::execute_move_vertices(args, scene, history),
         "mesh_set_vertex" => {
             let node_id = args
                 .get("node_id")
@@ -2758,19 +3539,12 @@ pub(super) fn execute(
                 .map(NodeId)
                 .or_else(|| scene.active_lowpoly_node())
                 .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-            let f_arr = args
-                .get("face_ids")
-                .and_then(Value::as_array)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'face_ids' array".into()))?;
-            let mut face_ids = Vec::with_capacity(f_arr.len());
-            for v in f_arr {
-                let idx = v.as_u64().ok_or_else(|| {
-                    AiError::InvalidArguments("'face_ids' must be integers".into())
-                })? as usize;
-                face_ids.push(tessel_core::FaceId(idx));
-            }
+            let face_ids =
+                super::mesh_d1::resolve_multi_or_filtered_faces(args, scene, node_id, false)?
+                    .unwrap_or_default();
             let material = parse_palette_index(args, 4)?;
             let count = face_ids.len();
+            let ids_out: Vec<usize> = face_ids.iter().map(|f| f.0).collect();
             history.execute(
                 scene,
                 Command::SetMeshFaceMaterials {
@@ -2782,6 +3556,7 @@ pub(super) fn execute(
             Ok(json!({
                 "ok": true,
                 "node_id": node_id.0,
+                "face_ids": ids_out,
                 "faces_updated": count,
                 "palette_index": material.get()
             }))
@@ -3043,24 +3818,8 @@ pub(super) fn execute(
                 .map(NodeId)
                 .or_else(|| scene.active_lowpoly_node())
                 .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-            let face_ids = match args.get("face_ids") {
-                None | Some(Value::Null) => None,
-                Some(Value::Array(arr)) => {
-                    let mut out = Vec::with_capacity(arr.len());
-                    for v in arr {
-                        let idx = v.as_u64().ok_or_else(|| {
-                            AiError::InvalidArguments("'face_ids' must be integers".into())
-                        })? as usize;
-                        out.push(tessel_core::FaceId(idx));
-                    }
-                    Some(out)
-                }
-                _ => {
-                    return Err(AiError::InvalidArguments(
-                        "'face_ids' must be an array of integers".into(),
-                    ));
-                }
-            };
+            let face_ids =
+                super::mesh_d1::resolve_multi_or_filtered_faces(args, scene, node_id, true)?;
             history.execute(scene, Command::FlipMeshNormals { node_id, face_ids })?;
             Ok(json!({ "ok": true, "node_id": node_id.0 }))
         }
@@ -3355,13 +4114,43 @@ pub(super) fn execute(
                 .and_then(Value::as_u64)
                 .unwrap_or(1)
                 .clamp(1, 3) as usize;
-            let cmds = vec![Command::SmoothSubdivideMesh { node_id }; iterations];
+            let explicit_max = super::mesh_d2::parse_opt_max_triangles(args)?;
+            let max_triangles =
+                super::mesh_d2::effective_node_max_triangles(scene, node_id, explicit_max);
+            let guard_report = {
+                let mesh = scene.lowpoly_meshes.get(&node_id).ok_or_else(|| {
+                    AiError::InvalidArguments(format!(
+                        "low-poly mesh not found for node_id {}",
+                        node_id.0
+                    ))
+                })?;
+                tessel_core::evaluate_smooth_subdivide_guard(mesh, iterations as u32, max_triangles)
+                    .into_result()?
+            };
+            let cmds = vec![
+                Command::SmoothSubdivideMesh {
+                    node_id,
+                    max_triangles,
+                };
+                iterations
+            ];
             history.execute(scene, Command::Transaction(cmds))?;
-            let faces = scene
+            let (faces, triangles) = scene
                 .lowpoly_meshes
                 .get(&node_id)
-                .map_or(0, |m| m.faces.len());
-            Ok(json!({ "ok": true, "node_id": node_id.0, "faces": faces }))
+                .map_or((0, 0), |m| (m.faces.len(), m.triangle_count()));
+            let mut resp = json!({
+                "ok": true,
+                "node_id": node_id.0,
+                "iterations": iterations,
+                "faces": faces,
+                "triangles": triangles,
+                "polyguard": super::mesh_d2::polyguard_summary_json(&guard_report)
+            });
+            if !guard_report.warnings.is_empty() {
+                resp["warnings"] = json!(guard_report.warnings);
+            }
+            Ok(resp)
         }
         "mesh_decimate" => {
             let node_id = args
@@ -3387,20 +4176,7 @@ pub(super) fn execute(
                 "faces": faces
             }))
         }
-        "mesh_set_shading" => {
-            let node_id = args
-                .get("node_id")
-                .and_then(Value::as_u64)
-                .map(NodeId)
-                .or_else(|| scene.active_lowpoly_node())
-                .ok_or_else(|| AiError::InvalidArguments("no low-poly mesh found".into()))?;
-            let smooth = args
-                .get("smooth")
-                .and_then(Value::as_bool)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'smooth'".into()))?;
-            history.execute(scene, Command::SetMeshSmoothShading { node_id, smooth })?;
-            Ok(json!({ "ok": true, "node_id": node_id.0, "smooth": smooth }))
-        }
+        "mesh_set_shading" => super::mesh_d1::execute_set_shading(args, scene, history),
         "mesh_set_material" => {
             let node_id = args
                 .get("node_id")
@@ -3413,6 +4189,23 @@ pub(super) fn execute(
                 .get(&node_id)
                 .map(|m| m.material)
                 .ok_or_else(|| AiError::InvalidArguments("low-poly mesh not found".into()))?;
+            let applied_preset = match args.get("preset") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let p = tessel_core::PbrMaterialPreset::parse(s).ok_or_else(|| {
+                        AiError::InvalidArguments(format!(
+                            "unknown preset '{s}'; expected stone_weathered|terracotta|dark_iron|organic_matte|water"
+                        ))
+                    })?;
+                    p.apply_to_mesh_material(&mut mat);
+                    Some(p)
+                }
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'preset' must be a string".into(),
+                    ));
+                }
+            };
             match args.get("metallic") {
                 None | Some(Value::Null) => {}
                 Some(v) => {
@@ -3563,16 +4356,97 @@ pub(super) fn execute(
                 }
                 mat.ior = ior;
             }
-            history.execute(
-                scene,
-                Command::SetMeshMaterial {
+            if let Some(v) =
+                super::scene::read_opt_bounded_f32(args, "wrap_sss_strength", 0.0, 1.0)?
+            {
+                mat.wrap_sss_strength = v;
+            }
+            if let Some(rgb) = super::scene::read_opt_rgb(args, "sss_tint", 0.0, 1.0)? {
+                mat.sss_tint = rgb;
+            }
+            if let Some(v) =
+                super::scene::read_opt_bounded_f32(args, "fresnel_fade_power", 0.0, 8.0)?
+            {
+                mat.fresnel_fade_power = v;
+            }
+            if let Some(v) =
+                super::scene::read_opt_bounded_f32(args, "dissolve_noise_scale", 0.5, 64.0)?
+            {
+                mat.dissolve_noise_scale = v;
+            }
+            if let Some(v) =
+                super::scene::read_opt_bounded_f32(args, "dissolve_threshold", 0.0, 1.0)?
+            {
+                mat.dissolve_threshold = v;
+            }
+            match args.get("triplanar_mapping") {
+                None | Some(Value::Null) => {}
+                Some(Value::Bool(tm)) => mat.triplanar_mapping = *tm,
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'triplanar_mapping' must be a boolean".into(),
+                    ));
+                }
+            }
+            match args.get("triplanar_local_space") {
+                None | Some(Value::Null) => {}
+                Some(Value::Bool(tls)) => mat.triplanar_local_space = *tls,
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'triplanar_local_space' must be a boolean".into(),
+                    ));
+                }
+            }
+            if let Some(v) =
+                super::scene::read_opt_bounded_f32(args, "triplanar_scale", 0.05, 64.0)?
+            {
+                mat.triplanar_scale = v;
+            }
+            if let Some(v) =
+                super::scene::read_opt_bounded_f32(args, "triplanar_sharpness", 1.0, 16.0)?
+            {
+                mat.triplanar_sharpness = v;
+            }
+            match args.get("billboard_mode") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(s)) => {
+                    mat.billboard_mode = tessel_core::BillboardMode::parse(s).ok_or_else(|| {
+                        AiError::InvalidArguments(format!(
+                            "invalid 'billboard_mode' '{s}'; expected none|cylindrical|spherical"
+                        ))
+                    })?;
+                }
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'billboard_mode' must be a string".into(),
+                    ));
+                }
+            }
+            if let Some(v) =
+                super::scene::read_opt_bounded_f32(args, "lightmap_intensity", 0.0, 4.0)?
+            {
+                mat.lightmap_intensity = v;
+            }
+            let clear_lightmap = parse_opt_bool_default(args, "clear_lightmap", false)?;
+            let mut cmds = vec![Command::SetMeshMaterial {
+                node_id,
+                material: mat,
+            }];
+            if clear_lightmap {
+                cmds.push(Command::SetMeshLightmap {
                     node_id,
-                    material: mat,
-                },
-            )?;
+                    lightmap: None,
+                });
+            }
+            execute_commands(history, scene, cmds)?;
+            let has_lightmap = scene
+                .lowpoly_meshes
+                .get(&node_id)
+                .is_some_and(|m| m.lightmap.is_some());
             Ok(json!({
                 "ok": true,
                 "node_id": node_id.0,
+                "preset": applied_preset.map(tessel_core::PbrMaterialPreset::as_str),
                 "metallic": mat.metallic,
                 "roughness": mat.roughness,
                 "emissive": mat.emissive,
@@ -3583,7 +4457,18 @@ pub(super) fn execute(
                 "cast_shadow": mat.cast_shadow,
                 "receive_shadow": mat.receive_shadow,
                 "alpha_mode": mat.alpha_mode,
-                "unlit": mat.unlit
+                "unlit": mat.unlit,
+                "wrap_sss_strength": mat.wrap_sss_strength,
+                "sss_tint": mat.sss_tint,
+                "fresnel_fade_power": mat.fresnel_fade_power,
+                "dissolve_noise_scale": mat.dissolve_noise_scale,
+                "dissolve_threshold": mat.dissolve_threshold,
+                "triplanar_mapping": mat.triplanar_mapping,
+                "triplanar_scale": mat.triplanar_scale,
+                "triplanar_sharpness": mat.triplanar_sharpness,
+                "billboard_mode": mat.billboard_mode.as_str(),
+                "lightmap_intensity": mat.lightmap_intensity,
+                "has_lightmap": has_lightmap
             }))
         }
         "mesh_set_vertex_colors" => {
@@ -4188,7 +5073,13 @@ pub(super) fn execute(
                 material,
                 bake_visibility_track,
             };
-            history.execute(scene, Command::BakeProceduralRibbon { params })?;
+            super::guards::execute_node_creation(
+                history,
+                scene,
+                Command::BakeProceduralRibbon { params },
+                target_group,
+                None,
+            )?;
             let id = scene.selected_node.map(|n| n.0);
             Ok(json!({ "ok": true, "node_id": id }))
         }
@@ -4338,14 +5229,96 @@ pub(super) fn execute(
             Ok(json!({ "ok": true, "node_id": node_id.0, "modifier_count": count }))
         }
         "mesh_preflight" => {
-            let max_tris = parse_opt_usize(args, "max_triangles", 10_000)?;
-            if !(1..=500_000).contains(&max_tris) {
+            let default_max_tris = scene.active_preflight_max_triangles();
+            let max_tris = parse_opt_usize(args, "max_triangles", default_max_tris)?;
+            let abs_max = tessel_core::ABSOLUTE_POLYGUARD_MAX_TRIANGLES;
+            if !(1..=abs_max).contains(&max_tris) {
+                return Err(AiError::InvalidArguments(format!(
+                    "'max_triangles' must be in 1..={abs_max}"
+                )));
+            }
+            let top_n = parse_opt_usize(args, "top_n", 10)?;
+            if !(1..=50).contains(&top_n) {
                 return Err(AiError::InvalidArguments(
-                    "'max_triangles' must be in 1..=500000".into(),
+                    "'top_n' must be in 1..=50".into(),
                 ));
             }
-            let report = tessel_core::preflight_check_scene(scene, max_tris);
+            let max_vram_bytes = match (args.get("max_vram_mb"), args.get("vram_preset")) {
+                (Some(v), _) if !v.is_null() => {
+                    let mb = v.as_f64().ok_or_else(|| {
+                        AiError::InvalidArguments("'max_vram_mb' must be a number".into())
+                    })?;
+                    if !mb.is_finite() || mb <= 0.0 || mb > 65_536.0 {
+                        return Err(AiError::InvalidArguments(
+                            "'max_vram_mb' must be in (0, 65536]".into(),
+                        ));
+                    }
+                    Some((mb * 1024.0 * 1024.0).round() as usize)
+                }
+                (_, Some(v)) if !v.is_null() => {
+                    let raw = v.as_str().ok_or_else(|| {
+                        AiError::InvalidArguments("'vram_preset' must be a string".into())
+                    })?;
+                    let preset = tessel_core::PreflightVramPreset::parse(raw).ok_or_else(|| {
+                        AiError::InvalidArguments(format!(
+                            "unsupported 'vram_preset' '{raw}'; expected mobile|godot|unity|unreal|desktop"
+                        ))
+                    })?;
+                    Some(preset.max_texture_vram_bytes())
+                }
+                _ => None,
+            };
+            let report = tessel_core::preflight_check_scene_with_options(
+                scene,
+                max_tris,
+                top_n,
+                max_vram_bytes,
+            );
             Ok(serde_json::to_value(report)?)
+        }
+        "mesh_array_linear" => super::mesh_d1::execute_array_linear(args, scene, history),
+        "mesh_array_radial" => super::mesh_d1::execute_array_radial(args, scene, history),
+        "mesh_loop_cut" => super::mesh_d1::execute_loop_cut(args, scene, history),
+        "mesh_displace_noise" => super::mesh_d1::execute_displace_noise(args, scene, history),
+        "mesh_list_modifiers" => super::mesh_d1::execute_list_modifiers(args, scene),
+        "mesh_remove_modifier" => super::mesh_d1::execute_remove_modifier(args, scene, history),
+        "mesh_apply_modifiers" => super::mesh_d1::execute_apply_modifiers(args, scene, history),
+        "mesh_boolean" => super::mesh_d2::execute_boolean(args, scene, history),
+        "mesh_bridge" => super::mesh_d2::execute_bridge(args, scene, history),
+        "mesh_create_billboard" => {
+            super::mesh_d2::execute_create_billboard(args, scene, history, target_group)
+        }
+        "mesh_unwrap_auto" => super::mesh_d2::execute_unwrap_auto(args, scene, history),
+        "mesh_create_surface_deform" => {
+            super::mesh_m2::execute_create_surface_deform(args, scene, history, target_group)
+        }
+        "mesh_sdf_cutout" => super::mesh_m2::execute_sdf_cutout(args, scene, history, target_group),
+        "mesh_engrave_knife_cut" => {
+            super::mesh_m2::execute_engrave_knife_cut(args, scene, history, target_group)
+        }
+        "mesh_create_surface_relief" => {
+            super::mesh_m2::execute_create_surface_relief(args, scene, history, target_group)
+        }
+        "mesh_create_blade" => {
+            super::mesh_m2::execute_create_blade(args, scene, history, target_group)
+        }
+        "mesh_deform_nonlinear" => super::mesh_m4::execute_deform_nonlinear(args, scene, history),
+        "mesh_solidify_shell" => super::mesh_m4::execute_solidify_shell(args, scene, history),
+        "mesh_create_math_curve" => {
+            super::mesh_m4::execute_create_math_curve(args, scene, history, target_group)
+        }
+        "mesh_analyze_curvature_uv" => super::mesh_m4::execute_analyze_curvature_uv(args, scene),
+        "mesh_simulate_rope_whip" => {
+            super::dynamics_m6::execute_simulate_rope_whip(args, scene, history, target_group)
+        }
+        "mesh_apply_foliage_sway" => {
+            super::dynamics_m6::execute_apply_foliage_sway(args, scene, history)
+        }
+        "mesh_fracture_voronoi" => {
+            super::dynamics_m6::execute_fracture_voronoi(args, scene, history, target_group)
+        }
+        "mesh_create_blondel_stairs" => {
+            super::dynamics_m6::execute_create_blondel_stairs(args, scene, history, target_group)
         }
         other => Err(AiError::UnknownTool(other.to_string())),
     }

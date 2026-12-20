@@ -6,12 +6,29 @@ use tessel_core::{BoneId, Command, HistoryStack, NodeId, PaletteIndex, SceneStat
 
 use crate::error::AiError;
 
-pub(super) const MAX_COORD_ABS: i32 = 256;
-pub(super) const MAX_BATCH_VOXELS: usize = 50_000;
+pub(super) const MAX_COORD_ABS: i32 = tessel_core::MAX_VOXEL_COORD_ABS;
+pub(super) const MAX_BATCH_VOXELS: usize = tessel_core::MAX_VOXEL_OP_EDITS;
 pub(super) const MAX_RAW_VERTICES: usize = 65_536;
 pub(super) const MAX_RAW_FACES: usize = 65_536;
 pub(super) const MAX_VERTEX_EDIT_BATCH: usize = 65_536;
 pub(super) const MAX_RIBBON_POINTS: usize = 2_048;
+
+/// Normalizes a Level-1 exact-string enum token, rejecting control characters (other than `\t`),
+/// NBSP (`\u{00A0}`), BOM (`\u{FEFF}`), and zero-width characters (`D21-02`, `D22-02`).
+pub(super) fn normalize_strict_enum_str(raw: &str, field: &str) -> Result<String, AiError> {
+    if raw.contains(|c: char| {
+        (c.is_control() && c != '\t')
+            || matches!(
+                c,
+                '\u{00A0}' | '\u{FEFF}' | '\u{200B}' | '\u{200C}' | '\u{200D}'
+            )
+    }) {
+        return Err(AiError::InvalidArguments(format!(
+            "'{field}' contains forbidden control or invisible characters"
+        )));
+    }
+    Ok(raw.trim_matches([' ', '\t']).to_ascii_lowercase())
+}
 
 pub(super) fn parse_opt_bool_default(
     args: &Value,
@@ -228,6 +245,7 @@ pub(super) fn is_disk_write_tool(name: &str) -> bool {
         "project_save"
             | "project_export"
             | "project_prefab_save"
+            | "project_convert_legacy"
             | "workspace_mkdir"
             | "workspace_move_file"
             | "character_export_rig"

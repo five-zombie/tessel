@@ -6,7 +6,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -65,10 +67,17 @@ def validate_unit_float(value: Any, field_name: str) -> float:
 
 
 def normalize_threshold(raw_value: float, is_percent: bool = False) -> float:
-    """Normalize a decimal or percentage threshold into [0.0, 1.0]."""
+    """Normalize a decimal ([0.0, 1.0]) or explicit percentage ([0%, 100%]) threshold into [0.0, 1.0]."""
     if not math.isfinite(raw_value):
         raise ValueError(f"Threshold must be finite, got {raw_value!r}")
-    value = raw_value / 100.0 if (is_percent or raw_value > 1.0) else raw_value
+    if is_percent:
+        value = raw_value / 100.0
+    else:
+        if raw_value > 1.0:
+            raise ValueError(
+                f"Decimal threshold must be within [0.0, 1.0] (append '%' for percentages), got {raw_value!r}"
+            )
+        value = raw_value
     if not (0.0 <= value <= 1.0):
         raise ValueError(f"Threshold must normalize within [0.0, 1.0], got {raw_value}")
     return round(value, 4)
@@ -116,10 +125,22 @@ def _read_bounded_text(path: Path, label: str) -> str:
     if path.is_symlink():
         raise ValueError(f"{label} must not be a symlink: {path}")
     try:
-        size = path.stat().st_size
-        if size > MAX_CONFIG_BYTES:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(path), flags)
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"{label} must be a regular file: {path}")
+            if st.st_size > MAX_CONFIG_BYTES:
+                raise ValueError(
+                    f"{label} exceeds maximum size ({MAX_CONFIG_BYTES} bytes): {path}"
+                )
+            raw = fh.read(MAX_CONFIG_BYTES + 1)
+        if len(raw) > MAX_CONFIG_BYTES:
             raise ValueError(f"{label} exceeds maximum size ({MAX_CONFIG_BYTES} bytes): {path}")
-        return path.read_text(encoding="utf-8")
+        return raw.decode("utf-8")
+    except ValueError:
+        raise
     except (OSError, UnicodeDecodeError) as exc:
         raise ValueError(f"Failed to read {label} {path}: {exc}") from exc
 

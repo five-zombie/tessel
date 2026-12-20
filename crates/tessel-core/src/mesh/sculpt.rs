@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use super::lowpoly::LowPolyMesh;
 
-/// Organic sculpting brush mode (`M2`).
+/// Organic sculpting brush mode (`M2`, extended in `D2b`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SculptBrushKind {
@@ -14,10 +14,21 @@ pub enum SculptBrushKind {
     Inflate,
     Grab,
     Crease,
+    Flatten,
+    Pinch,
+    DrawSharp,
 }
 
 impl SculptBrushKind {
-    pub const ALL: [Self; 4] = [Self::Smooth, Self::Inflate, Self::Grab, Self::Crease];
+    pub const ALL: [Self; 7] = [
+        Self::Smooth,
+        Self::Inflate,
+        Self::Grab,
+        Self::Crease,
+        Self::Flatten,
+        Self::Pinch,
+        Self::DrawSharp,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
@@ -25,6 +36,9 @@ impl SculptBrushKind {
             Self::Inflate => "Inflate",
             Self::Grab => "Grab",
             Self::Crease => "Crease",
+            Self::Flatten => "Flatten",
+            Self::Pinch => "Pinch",
+            Self::DrawSharp => "Draw Sharp",
         }
     }
 }
@@ -145,7 +159,10 @@ pub fn apply_sculpt_stroke(
     };
     let smooth_normals = if matches!(
         params.brush,
-        SculptBrushKind::Inflate | SculptBrushKind::Crease
+        SculptBrushKind::Inflate
+            | SculptBrushKind::Crease
+            | SculptBrushKind::Flatten
+            | SculptBrushKind::DrawSharp
     ) {
         Some(super::ops::compute_smooth_vertex_normals(mesh))
     } else {
@@ -170,6 +187,42 @@ pub fn apply_sculpt_stroke(
     };
 
     for (center, stroke_normal, drag_delta) in strokes.into_iter().take(stroke_count) {
+        // Precompute falloff-weighted local target plane for `Flatten` per stroke (mirror-aware).
+        let flatten_plane = if params.brush == SculptBrushKind::Flatten {
+            let mut sum_pos = Vec3::ZERO;
+            let mut sum_norm = Vec3::ZERO;
+            let mut sum_w = 0.0_f32;
+            for (vi, &orig_pos) in original_verts.iter().enumerate() {
+                let dist_sq = (orig_pos - center).length_squared();
+                if dist_sq >= radius_sq {
+                    continue;
+                }
+                let fw = params.falloff.evaluate(dist_sq, radius_sq).max(1e-4);
+                sum_pos += orig_pos * fw;
+                let vn = smooth_normals
+                    .as_ref()
+                    .and_then(|ns| ns.get(vi).copied())
+                    .unwrap_or(stroke_normal);
+                sum_norm += vn * fw;
+                sum_w += fw;
+            }
+            let plane_pos = if sum_w > 1e-6 {
+                sum_pos / sum_w
+            } else {
+                center
+            };
+            let plane_n = if sum_norm.length_squared() > 1e-6 {
+                sum_norm.normalize()
+            } else if stroke_normal.length_squared() > 1e-6 {
+                stroke_normal
+            } else {
+                Vec3::Y
+            };
+            Some((plane_pos, plane_n))
+        } else {
+            None
+        };
+
         for (vi, &orig_pos) in original_verts.iter().enumerate() {
             let diff = orig_pos - center;
             let dist_sq = diff.length_squared();
@@ -220,6 +273,37 @@ pub fn apply_sculpt_stroke(
                     let pinch = (center - orig_pos) * (w * 0.2);
                     let indent = -dir * (w * radius * 0.18);
                     mesh.vertices[vi] + pinch + indent
+                }
+                SculptBrushKind::Flatten => {
+                    let (plane_pos, plane_n) = flatten_plane.unwrap_or((center, Vec3::Y));
+                    let signed_h = (orig_pos - plane_pos).dot(plane_n);
+                    let projected = orig_pos - plane_n * signed_h;
+                    if strength >= 0.0 {
+                        mesh.vertices[vi].lerp(projected, w.clamp(0.0, 1.0))
+                    } else {
+                        // Negative strength acts as contrast / un-flatten away from the mean plane.
+                        mesh.vertices[vi] + (orig_pos - projected) * (falloff * (-strength) * 0.5)
+                    }
+                }
+                SculptBrushKind::Pinch => {
+                    let factor = (w * 0.5).clamp(-0.95, 0.95);
+                    mesh.vertices[vi] + (center - orig_pos) * factor
+                }
+                SculptBrushKind::DrawSharp => {
+                    let vn = smooth_normals
+                        .as_ref()
+                        .and_then(|ns| ns.get(vi).copied())
+                        .unwrap_or(stroke_normal);
+                    let dir = if vn.length_squared() > 1e-6 {
+                        vn
+                    } else {
+                        Vec3::Y
+                    };
+                    let dist_norm = (dist_sq / radius_sq).sqrt().clamp(0.0, 1.0);
+                    let sharp_w = falloff * (1.0 - dist_norm) * strength;
+                    let ridge = dir * (sharp_w * radius * 0.28);
+                    let pinch = (center - orig_pos) * (sharp_w.abs() * 0.18);
+                    mesh.vertices[vi] + ridge + pinch
                 }
             };
 
@@ -308,5 +392,138 @@ mod tests {
             },
         );
         assert!(!undo_crease.is_empty());
+    }
+
+    #[test]
+    fn d2b_flatten_pinch_and_draw_sharp_brushes_behave_deterministically() {
+        // 1. Flatten reduces height variance on a bumpy UV sphere cap.
+        let mut sphere = create_primitive(PrimitiveKind::Sphere, 1.0, PaletteIndex::DEFAULT_ACTIVE);
+        let top_center = Vec3::new(0.0, 1.0, 0.0);
+        let radius = 0.65;
+        let ys_before: Vec<f32> = sphere
+            .vertices
+            .iter()
+            .filter(|v| v.distance(top_center) < radius)
+            .map(|v| v.y)
+            .collect();
+        let span_before = ys_before.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+            - ys_before.iter().copied().fold(f32::INFINITY, f32::min);
+        let undo_flatten = apply_sculpt_stroke(
+            &mut sphere,
+            SculptStrokeParams {
+                brush: SculptBrushKind::Flatten,
+                center: top_center.to_array(),
+                normal: [0.0, 1.0, 0.0],
+                drag_delta: [0.0; 3],
+                radius,
+                strength: 0.9,
+                mirror_x: false,
+                falloff: SculptFalloff::Constant,
+            },
+        );
+        assert!(!undo_flatten.is_empty());
+        let ys_after: Vec<f32> = undo_flatten
+            .iter()
+            .map(|&(vi, _)| sphere.vertices[vi].y)
+            .collect();
+        let span_after = ys_after.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+            - ys_after.iter().copied().fold(f32::INFINITY, f32::min);
+        assert!(
+            span_after < span_before * 0.25,
+            "flatten must collapse vertical relief (before={span_before}, after={span_after})"
+        );
+
+        // 2. Pinch pulls vertices strictly closer to center (and negative strength pushes outward).
+        let mut pinch_mesh =
+            create_primitive(PrimitiveKind::Sphere, 1.0, PaletteIndex::DEFAULT_ACTIVE);
+        let pinch_center = Vec3::new(0.5, 0.5, 0.0);
+        let undo_pinch = apply_sculpt_stroke(
+            &mut pinch_mesh,
+            SculptStrokeParams {
+                brush: SculptBrushKind::Pinch,
+                center: pinch_center.to_array(),
+                normal: [1.0, 0.0, 0.0],
+                drag_delta: [0.0; 3],
+                radius: 0.6,
+                strength: 0.6,
+                mirror_x: true,
+                falloff: SculptFalloff::Smooth,
+            },
+        );
+        assert!(
+            undo_pinch.len() >= 4,
+            "mirror_x pinch must affect both sides"
+        );
+        for &(vi, old_pos) in &undo_pinch {
+            let target_c = if old_pos.x >= 0.0 {
+                pinch_center
+            } else {
+                Vec3::new(-pinch_center.x, pinch_center.y, pinch_center.z)
+            };
+            assert!(
+                pinch_mesh.vertices[vi].distance(target_c) < old_pos.distance(target_c),
+                "positive pinch must pull vertex {vi} closer to its stroke center"
+            );
+        }
+
+        // 3. DrawSharp creates a sharper crest than Inflate and carves inward when strength < 0.
+        let base_sphere =
+            create_primitive(PrimitiveKind::Sphere, 1.0, PaletteIndex::DEFAULT_ACTIVE);
+        let mut sharp_out = base_sphere.clone();
+        let mut sharp_in = base_sphere.clone();
+        let stroke_c = Vec3::new(0.0, 1.0, 0.0);
+        let undo_out = apply_sculpt_stroke(
+            &mut sharp_out,
+            SculptStrokeParams {
+                brush: SculptBrushKind::DrawSharp,
+                center: stroke_c.to_array(),
+                normal: [0.0, 1.0, 0.0],
+                drag_delta: [0.0; 3],
+                radius: 0.6,
+                strength: 0.7,
+                mirror_x: false,
+                falloff: SculptFalloff::Smooth,
+            },
+        );
+        let undo_in = apply_sculpt_stroke(
+            &mut sharp_in,
+            SculptStrokeParams {
+                brush: SculptBrushKind::DrawSharp,
+                center: stroke_c.to_array(),
+                normal: [0.0, 1.0, 0.0],
+                drag_delta: [0.0; 3],
+                radius: 0.6,
+                strength: -0.7,
+                mirror_x: false,
+                falloff: SculptFalloff::Smooth,
+            },
+        );
+        assert!(!undo_out.is_empty());
+        assert!(!undo_in.is_empty());
+        let max_y_out = sharp_out
+            .vertices
+            .iter()
+            .map(|v| v.y)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let max_y_base = base_sphere
+            .vertices
+            .iter()
+            .map(|v| v.y)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let top_idx = base_sphere
+            .vertices
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.y.total_cmp(&b.1.y))
+            .map(|(i, _)| i)
+            .unwrap();
+        assert!(
+            max_y_out > max_y_base + 0.01,
+            "draw_sharp +strength must raise crest"
+        );
+        assert!(
+            sharp_in.vertices[top_idx].y < base_sphere.vertices[top_idx].y - 0.01,
+            "draw_sharp -strength must carve groove inward"
+        );
     }
 }

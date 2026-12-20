@@ -55,6 +55,12 @@ pub enum PropertyPatch<T> {
     Set(T),
 }
 
+fn default_paint_falloff() -> crate::mesh::SculptFalloff {
+    crate::mesh::SculptFalloff::Constant
+}
+
+use crate::math::default_one_f32;
+
 /// Single Command Bus: every mutation from UI, Direct AI, or MCP flows through this enum.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Command {
@@ -106,6 +112,8 @@ pub enum Command {
         layer_id: LayerId,
         start: PixelCoord,
         color: Option<PaletteIndex>,
+        #[serde(default)]
+        global: bool,
     },
     AddPixelLayer {
         node_id: NodeId,
@@ -157,6 +165,37 @@ pub enum Command {
         depth: u32,
         name: String,
     },
+    /// Partitions a monolithic `VoxelVolume` into rigid per-bone child `VoxelVolume` parts and
+    /// binds each part rigidly to its assigned bone on `CharacterRig` (`RV-02`).
+    SplitVoxelVolumeByRig {
+        node_id: NodeId,
+        #[serde(default)]
+        regions: Vec<crate::voxel::VoxelBoneRegion>,
+        #[serde(default)]
+        hide_source: bool,
+    },
+    /// Adds a new frame (blank or duplicated from current) to a `VoxelVolume`'s flipbook (`RV-02`).
+    AddVoxelFlipbookFrame {
+        node_id: NodeId,
+        name: Option<String>,
+        duplicate_current: bool,
+    },
+    /// Removes a frame from a `VoxelVolume`'s flipbook (must retain >= 1 frame) (`RV-02`).
+    RemoveVoxelFlipbookFrame {
+        node_id: NodeId,
+        frame_index: usize,
+    },
+    /// Switches the active frame of a `VoxelVolume`'s flipbook, persisting edits on the outgoing frame (`RV-02`).
+    SetVoxelFlipbookFrame {
+        node_id: NodeId,
+        frame_index: usize,
+    },
+    /// Updates playback FPS and looping flag for a `VoxelVolume`'s flipbook (`RV-02`).
+    SetVoxelFlipbookFps {
+        node_id: NodeId,
+        fps: f32,
+        looping: bool,
+    },
     CreatePrimitiveMesh {
         name: String,
         kind: PrimitiveKind,
@@ -192,19 +231,49 @@ pub enum Command {
         name: String,
         mesh: Box<LowPolyMesh>,
     },
+    /// Replaces an existing `LowPolyMesh` payload atomically with full undo support (`M2`).
+    ReplaceLowPolyMesh {
+        node_id: NodeId,
+        mesh: Box<LowPolyMesh>,
+    },
+    /// Creates a crossed-plane or camera-facing alpha billboard card (`D2b`).
+    CreateBillboardMesh {
+        name: String,
+        params: crate::mesh::BillboardParams,
+        #[serde(default)]
+        transform: Transform,
+    },
     ConvertVoxelToLowPoly {
         voxel_node_id: NodeId,
         name: String,
+        #[serde(default)]
+        remesh: crate::mesh::VoxelRemeshParams,
     },
     ExtrudeMeshFace {
         node_id: NodeId,
         face_id: FaceId,
         distance: f32,
     },
+    /// Region-aware multi-face extrusion with optional live X-symmetry (`D2a`).
+    ExtrudeMeshFaces {
+        node_id: NodeId,
+        face_ids: Vec<FaceId>,
+        distance: f32,
+        #[serde(default)]
+        mirror_x: bool,
+    },
     InsetMeshFace {
         node_id: NodeId,
         face_id: FaceId,
         factor: f32,
+    },
+    /// Multi-face inset with optional live X-symmetry (`D2a`).
+    InsetMeshFaces {
+        node_id: NodeId,
+        face_ids: Vec<FaceId>,
+        factor: f32,
+        #[serde(default)]
+        mirror_x: bool,
     },
     TranslateMeshFace {
         node_id: NodeId,
@@ -215,6 +284,12 @@ pub enum Command {
         node_id: NodeId,
         vertex_ids: Vec<usize>,
         delta: glam::Vec3,
+        #[serde(default)]
+        falloff_radius: Option<f32>,
+        #[serde(default)]
+        falloff_type: crate::mesh::ProportionalFalloff,
+        #[serde(default)]
+        mirror_x: bool,
     },
     SetMeshVertex {
         node_id: NodeId,
@@ -288,6 +363,11 @@ pub enum Command {
         node_id: NodeId,
         vertex_ids: Option<Vec<usize>>,
     },
+    /// Runs a weight-paint utility (`Normalize`, `Smooth`, `MirrorX`) on a `LowPolyMesh` (`RV-04`).
+    ProcessMeshSkinWeights {
+        node_id: NodeId,
+        op: crate::mesh::MeshWeightOp,
+    },
     AddMorphDelta {
         node_id: NodeId,
         name: String,
@@ -300,6 +380,8 @@ pub enum Command {
     },
     SmoothSubdivideMesh {
         node_id: NodeId,
+        #[serde(default)]
+        max_triangles: Option<usize>,
     },
     BevelMesh {
         node_id: NodeId,
@@ -312,6 +394,8 @@ pub enum Command {
     SetMeshSmoothShading {
         node_id: NodeId,
         smooth: bool,
+        #[serde(default)]
+        auto_smooth_angle_deg: Option<f32>,
     },
     SetMeshMaterial {
         node_id: NodeId,
@@ -322,6 +406,12 @@ pub enum Command {
         uv: [f32; 2],
         radius_px: f32,
         color: Rgba8,
+        #[serde(default = "default_paint_falloff")]
+        falloff: crate::mesh::SculptFalloff,
+        #[serde(default = "default_one_f32")]
+        hardness: f32,
+        #[serde(default = "default_one_f32")]
+        opacity: f32,
     },
     PaintMeshSpot3D {
         node_id: NodeId,
@@ -330,6 +420,12 @@ pub enum Command {
         color: Rgba8,
         brush_normal: Option<glam::Vec3>,
         camera_pos: Option<glam::Vec3>,
+        #[serde(default = "default_paint_falloff")]
+        falloff: crate::mesh::SculptFalloff,
+        #[serde(default = "default_one_f32")]
+        hardness: f32,
+        #[serde(default = "default_one_f32")]
+        opacity: f32,
     },
     PaintMeshLine {
         node_id: NodeId,
@@ -347,6 +443,11 @@ pub enum Command {
     ProjectMeshUvs {
         node_id: NodeId,
         mode: UvProjection,
+    },
+    /// Angle-based automatic UV unwrap + non-overlapping Skyline island packing (`D2c`).
+    AutoUnwrapMesh {
+        node_id: NodeId,
+        params: crate::mesh::AutoUnwrapParams,
     },
     SubdivideMeshFace {
         node_id: NodeId,
@@ -367,6 +468,15 @@ pub enum Command {
     SetMeshAoMap {
         node_id: NodeId,
         ao_map: Option<MeshTexture>,
+    },
+    /// Sets or clears a per-texel roughness map for glTF 2.0 ORM export (`AR4.1`).
+    SetMeshRoughnessMap {
+        node_id: NodeId,
+        roughness_map: Option<MeshTexture>,
+    },
+    SetMeshLightmap {
+        node_id: NodeId,
+        lightmap: Option<MeshTexture>,
     },
     SetMeshNprSlot {
         node_id: NodeId,
@@ -437,6 +547,70 @@ pub enum Command {
         node_id: NodeId,
         enabled: bool,
         settings: crate::pixel::OnionSkinSettings,
+    },
+    DeletePixelLayer {
+        node_id: NodeId,
+        frame: FrameIndex,
+        layer_id: LayerId,
+    },
+    RenamePixelLayer {
+        node_id: NodeId,
+        frame: FrameIndex,
+        layer_id: LayerId,
+        name: String,
+    },
+    ReorderPixelLayer {
+        node_id: NodeId,
+        frame: FrameIndex,
+        from_index: usize,
+        to_index: usize,
+    },
+    MergePixelLayerDown {
+        node_id: NodeId,
+        frame: FrameIndex,
+        layer_id: LayerId,
+    },
+    DeletePixelFrame {
+        node_id: NodeId,
+        frame: FrameIndex,
+    },
+    DuplicatePixelFrame {
+        node_id: NodeId,
+        frame: FrameIndex,
+    },
+    ReorderPixelFrame {
+        node_id: NodeId,
+        from_index: usize,
+        to_index: usize,
+    },
+    ClearPixelRect {
+        node_id: NodeId,
+        frame: FrameIndex,
+        layer_id: LayerId,
+        rect: crate::pixel::PixelRect,
+    },
+    MovePixelRect {
+        node_id: NodeId,
+        frame: FrameIndex,
+        layer_id: LayerId,
+        src: crate::pixel::PixelRect,
+        dest: PixelCoord,
+    },
+    FlipPixelRect {
+        node_id: NodeId,
+        frame: FrameIndex,
+        layer_id: LayerId,
+        rect: crate::pixel::PixelRect,
+        axis: crate::pixel::PixelFlipAxis,
+    },
+    PastePixelClipboard {
+        node_id: NodeId,
+        frame: FrameIndex,
+        layer_id: LayerId,
+        dest: PixelCoord,
+        width: u32,
+        height: u32,
+        pixels: Vec<Option<PaletteIndex>>,
     },
     UpdateAnimationClipMeta {
         clip_index: usize,
@@ -715,6 +889,52 @@ pub enum Command {
         node_id: NodeId,
         modifier: crate::mesh::MeshModifier,
     },
+    RemoveMeshModifier {
+        node_id: NodeId,
+        index: usize,
+    },
+    MoveMeshModifier {
+        node_id: NodeId,
+        from_index: usize,
+        to_index: usize,
+    },
+    ApplyMeshModifiers {
+        node_id: NodeId,
+    },
+    ArrayLinearMesh {
+        node_id: NodeId,
+        params: crate::mesh::LinearArrayParams,
+    },
+    ArrayRadialMesh {
+        node_id: NodeId,
+        params: crate::mesh::RadialArrayParams,
+    },
+    LoopCutMesh {
+        node_id: NodeId,
+        params: crate::mesh::LoopCutParams,
+    },
+    DisplaceMeshNoise {
+        node_id: NodeId,
+        params: crate::mesh::DisplaceNoiseParams,
+    },
+    /// Manifold-safe CSG Boolean (`Union`, `Difference`, `Intersection`) between two LowPoly meshes (`D2a`).
+    BooleanLowPolyMesh {
+        target_node_id: NodeId,
+        operand_node_id: NodeId,
+        operation: crate::mesh::CsgOperation,
+        delete_operand: bool,
+        #[serde(default)]
+        output_name: Option<String>,
+    },
+    /// Bridges/stitches edge loops or performs local SDF voxel-remesh smooth union (`D2a`).
+    BridgeLowPolyMeshes {
+        target_node_id: NodeId,
+        other_node_id: Option<NodeId>,
+        params: crate::mesh::MeshBridgeParams,
+        delete_other: bool,
+        #[serde(default)]
+        output_name: Option<String>,
+    },
     SetNodeExtras {
         node_id: NodeId,
         extras: std::collections::BTreeMap<String, String>,
@@ -726,6 +946,11 @@ pub enum Command {
     SetMeshInstances {
         node_id: NodeId,
         transforms: Vec<Transform>,
+    },
+    /// Sets or clears per-instance RGBA color tints aligned with `SceneState::mesh_instances` (`AR4.2`).
+    SetMeshInstanceTints {
+        node_id: NodeId,
+        tints: Vec<[f32; 4]>,
     },
     SetLookDevPreset {
         preset: crate::scene::LookDevPreset,
@@ -758,6 +983,25 @@ pub enum Command {
         node_id: NodeId,
         light: crate::scene::SceneLight,
     },
+    /// Adds a projected decal volume (`Crack`, `Moss`, `Stain`, or `Custom`) to the scene graph (`C2e`).
+    AddDecalNode {
+        name: String,
+        decal: crate::scene::DecalNode,
+        transform: Transform,
+        parent: Option<NodeId>,
+    },
+    /// Updates decal parameters of an existing `NodeKind::Decal` node (`C2e`).
+    UpdateDecalNode {
+        node_id: NodeId,
+        decal: crate::scene::DecalNode,
+    },
+    /// Uploads or clears named custom RGBA albedo and/or tangent-space normal map textures
+    /// referenced by `DecalNode::texture_id` (`AR3.3`).
+    SetDecalTexture {
+        texture_id: String,
+        texture: Option<crate::mesh::MeshTexture>,
+        normal_map: Option<crate::mesh::MeshTexture>,
+    },
     /// Paints a directional/vertical vertex-color gradient across a `LowPolyMesh` (`C3b`).
     PaintMeshGradient {
         node_id: NodeId,
@@ -785,6 +1029,165 @@ pub enum Command {
     },
     /// Replaces the entire scene state (e.g. restoring a named checkpoint) while preserving `SceneUid` and Undo/Redo.
     ReplaceSceneState(#[serde(with = "arc_scene_serde")] Arc<SceneState>),
+    /// Toggles strict read-only `View Renderer` walkthrough mode and/or active helper (`MF1c`, `§5.1`).
+    SetViewRenderer {
+        active: bool,
+        helper: Option<crate::scene::ViewRendererHelper>,
+    },
+    /// Updates studio-wide structural clay, 3-ring view-range, and V-Fog settings (`MF1c`, `§5.2`).
+    SetStudioRenderConfig(crate::scene::StudioRenderConfig),
+    /// Registers or updates a modular `RenderRefEntry` (`studio/ref`) after validating `type_file` compatibility (`MF1c`).
+    UpsertRenderRef(crate::scene::RenderRefEntry),
+    /// Removes a modular `RenderRefEntry` by [`crate::scene::GroupPath`] (`MF1c`).
+    RemoveRenderRef(crate::scene::GroupPath),
+    /// Updates (or upgrades) a group's `type_file` after validating all member node kinds (`MF1c`, `§3`).
+    SetGroupTypeFile {
+        group_path: crate::scene::GroupPath,
+        type_file: crate::scene::GroupTypeFile,
+    },
+    /// Imports a modular `.tessel`, `.glb`, or `.obj` asset into a target `group-scene`
+    /// (standalone) or strict `.tesselstudio` `MainGroup -> ChildGroup -> Object` hierarchy
+    /// atomically with `NodeId`, palette, and optional `CharacterRig` remapping (`MF3`, `SO1`).
+    ImportModuleGroup {
+        group_path: crate::scene::GroupPath,
+        type_file: crate::scene::GroupTypeFile,
+        nodes: Vec<crate::scene::PrefabSubtreeNode>,
+        palette_entries: Vec<(PaletteIndex, PaletteEntry)>,
+        root_parent: Option<NodeId>,
+        root_transform: Option<Transform>,
+        #[serde(default)]
+        rig: Option<Box<CharacterRig>>,
+        #[serde(default)]
+        replace_existing_rig: bool,
+        #[serde(default)]
+        render_ref_template: Option<Box<crate::scene::RenderRefEntry>>,
+        /// Optional studio Main Group label (`SO1`): when `Some(name)`, atomically creates
+        /// the parent Main Group (`group-scenes/<main>`) anchor node + `RenderRefEntry` before
+        /// inserting the Child Group (`group-scenes/<main>/<child>`) beneath it.
+        #[serde(default)]
+        create_main_group: Option<String>,
+    },
+    /// Marks or clears the explicit `.tesselstudio` workspace invariant flag.
+    SetStudioWorkspace(bool),
+    /// Atomically creates a `.tesselstudio` Main Group (`group-scenes/<main>`) or Child Group
+    /// (`group-scenes/<main>/<child>`) along with its anchor `Group` node and `RenderRefEntry`.
+    CreateStudioGroup {
+        group_path: crate::scene::GroupPath,
+        name: String,
+        type_file: crate::scene::GroupTypeFile,
+        transform: Transform,
+    },
+    /// Atomically executes a single-node creation command inside a registered `.tesselstudio`
+    /// Child Group (`group-scenes/<main>/<child>`), parenting the node and updating `member_node_ids`.
+    CreateInStudioChildGroup {
+        child_group_path: crate::scene::GroupPath,
+        #[serde(default)]
+        parent_node: Option<NodeId>,
+        command: Box<Command>,
+    },
+    /// Swaps Left <-> Right bone poses simultaneously across X (`CH-06`).
+    SwapRigPoseLR,
+    /// Retargets Mixamo-named bone channels onto the active `CharacterRig` (`CH-04`).
+    RetargetClipFromMixamo {
+        tracks: Vec<(String, Vec<Keyframe>)>,
+        clip_name: String,
+        duration_secs: f32,
+        height_scale: f32,
+        activate: bool,
+    },
+    /// Creates a standalone [`crate::scene::SceneClip`] on `SceneState::scene_animation` without creating a rig (`CH-01`).
+    AddSceneClip {
+        name: String,
+        duration_secs: f32,
+        activate: bool,
+    },
+    /// Updates metadata (`name`, `duration_secs`, `looping`, `stepped_fps`) of a standalone [`crate::scene::SceneClip`] (`CH-01`).
+    UpdateSceneClipMeta {
+        clip_index: usize,
+        name: Option<String>,
+        duration_secs: Option<f32>,
+        looping: Option<bool>,
+        stepped_fps: Option<Option<f32>>,
+    },
+    /// Replaces a standalone [`crate::scene::SceneClip`] wholesale (e.g. after Dope Sheet keyframe drag/paste) (`CH-01`, `CH-05`).
+    ReplaceSceneClip {
+        clip_index: usize,
+        clip: crate::scene::SceneClip,
+        activate: bool,
+    },
+    /// Removes a standalone [`crate::scene::SceneClip`] by index (`CH-01`).
+    RemoveSceneClip {
+        clip_index: usize,
+    },
+    /// Selects the active standalone [`crate::scene::SceneClip`] (`CH-01`).
+    SetActiveSceneClip {
+        clip_index: usize,
+    },
+    /// Scrubs or toggles playback on `SceneState::scene_animation` (`CH-01`).
+    SetScenePlayback {
+        time_secs: f32,
+        playing: Option<bool>,
+    },
+    /// Upserts a node transform keyframe on a standalone [`crate::scene::SceneClip`] (`CH-01`).
+    SetSceneNodeTransformKeyframe {
+        clip_index: usize,
+        node_id: NodeId,
+        keyframe: Keyframe,
+    },
+    /// Removes a node transform keyframe from a standalone [`crate::scene::SceneClip`] (`CH-01`).
+    RemoveSceneNodeTransformKeyframe {
+        clip_index: usize,
+        node_id: NodeId,
+        time_secs: f32,
+    },
+    /// Upserts a visibility keyframe on a standalone [`crate::scene::SceneClip`] (`CH-01`).
+    SetSceneVisibilityKeyframe {
+        clip_index: usize,
+        node_id: NodeId,
+        time_secs: f32,
+        visible: bool,
+    },
+    /// Removes a visibility keyframe from a standalone [`crate::scene::SceneClip`] (`CH-01`).
+    RemoveSceneVisibilityKeyframe {
+        clip_index: usize,
+        node_id: NodeId,
+        time_secs: f32,
+    },
+    /// Upserts a morph target weight keyframe on a standalone [`crate::scene::SceneClip`] (`CH-01`).
+    SetSceneMorphWeightKeyframe {
+        clip_index: usize,
+        node_id: NodeId,
+        target: String,
+        time_secs: f32,
+        weight: f32,
+    },
+    /// Removes a morph target weight keyframe from a standalone [`crate::scene::SceneClip`] (`CH-01`).
+    RemoveSceneMorphWeightKeyframe {
+        clip_index: usize,
+        node_id: NodeId,
+        target: String,
+        time_secs: f32,
+    },
+    /// Upserts a camera pose keyframe on a standalone [`crate::scene::SceneClip`] (`CH-01`).
+    SetSceneCameraKeyframe {
+        clip_index: usize,
+        keyframe: crate::scene::CameraKeyframe,
+    },
+    /// Removes a camera pose keyframe from a standalone [`crate::scene::SceneClip`] (`CH-01`).
+    RemoveSceneCameraKeyframe {
+        clip_index: usize,
+        time_secs: f32,
+    },
+    /// Appends an event marker on a standalone [`crate::scene::SceneClip`] (`CH-01`).
+    AddSceneClipEvent {
+        clip_index: usize,
+        event: crate::character::AnimationEventKey,
+    },
+    /// Removes an event marker from a standalone [`crate::scene::SceneClip`] (`CH-01`).
+    RemoveSceneClipEvent {
+        clip_index: usize,
+        event_index: usize,
+    },
     Transaction(Vec<Command>),
 }
 
@@ -799,8 +1202,9 @@ pub enum UndoDelta {
     RestoreNode {
         node: Box<SceneNode>,
         pixel_canvas: Option<Box<PixelCanvas>>,
-        voxel_volume: Option<Box<VoxelVolume>>,
-        lowpoly_mesh: Option<Box<LowPolyMesh>>,
+        voxel_volume: Option<Arc<VoxelVolume>>,
+        voxel_flipbook: Option<Box<crate::voxel::VoxelFlipbook>>,
+        lowpoly_mesh: Option<Arc<LowPolyMesh>>,
         previous_selection: Option<NodeId>,
         previous_selected_face: Option<FaceId>,
         orphaned_children: Vec<NodeId>,
@@ -808,8 +1212,12 @@ pub enum UndoDelta {
         previous_extras: Option<std::collections::BTreeMap<String, String>>,
         previous_collision_hull: Option<crate::mesh::CollisionHull>,
         previous_mesh_instances: Option<Vec<Transform>>,
+        previous_mesh_instance_tints: Option<Vec<[f32; 4]>>,
         previous_material_override: Option<crate::scene::NodeMaterialOverride>,
         previous_light: Option<crate::scene::SceneLight>,
+        previous_decal: Option<crate::scene::DecalNode>,
+        previous_render_refs: Vec<(crate::scene::GroupPath, bool, bool)>,
+        removed_render_ref: Option<(crate::scene::GroupPath, Box<crate::scene::RenderRefEntry>)>,
     },
     RestoreSelection(Option<NodeId>),
     RestoreNodeTransform {
@@ -819,6 +1227,11 @@ pub enum UndoDelta {
     RestoreNodeParent {
         node_id: NodeId,
         previous: Option<NodeId>,
+        moved_render_refs: Vec<(
+            NodeId,
+            Option<crate::scene::GroupPath>,
+            crate::scene::GroupPath,
+        )>,
     },
     RestoreLightDirection {
         azimuth: f32,
@@ -877,7 +1290,7 @@ pub enum UndoDelta {
     },
     RestoreLowPolyMesh {
         node_id: NodeId,
-        previous_mesh: LowPolyMesh,
+        previous_mesh: Arc<LowPolyMesh>,
     },
     RestoreMeshTexturePixels {
         node_id: NodeId,
@@ -886,20 +1299,28 @@ pub enum UndoDelta {
     },
     RestoreMeshTextureFull {
         node_id: NodeId,
-        previous: Option<MeshTexture>,
+        previous: Option<Arc<MeshTexture>>,
     },
     RestoreMeshNormalMap {
         node_id: NodeId,
-        previous: Option<MeshTexture>,
+        previous: Option<Arc<MeshTexture>>,
     },
     RestoreMeshAoMap {
         node_id: NodeId,
-        previous: Option<MeshTexture>,
+        previous: Option<Arc<MeshTexture>>,
+    },
+    RestoreMeshRoughnessMap {
+        node_id: NodeId,
+        previous: Option<Arc<MeshTexture>>,
+    },
+    RestoreMeshLightmap {
+        node_id: NodeId,
+        previous: Option<Arc<MeshTexture>>,
     },
     RestoreMeshNprSlot {
         node_id: NodeId,
         slot: crate::mesh::NprTextureSlot,
-        previous: Option<MeshTexture>,
+        previous: Option<Arc<MeshTexture>>,
     },
     RestoreMeshVertexPositions {
         node_id: NodeId,
@@ -909,7 +1330,7 @@ pub enum UndoDelta {
         node_id: NodeId,
         previous_layers: Vec<MeshPaintLayer>,
         previous_active: Option<u32>,
-        previous_texture: Option<MeshTexture>,
+        previous_texture: Option<Arc<MeshTexture>>,
     },
     RestoreMeshPaintLayerPixels {
         node_id: NodeId,
@@ -927,6 +1348,7 @@ pub enum UndoDelta {
     RestoreMeshSmoothShading {
         node_id: NodeId,
         previous: bool,
+        previous_auto_smooth_angle_deg: Option<f32>,
     },
     RestoreMeshMaterial {
         node_id: NodeId,
@@ -956,7 +1378,7 @@ pub enum UndoDelta {
     RestoreMorphDefaultWeight {
         node_id: NodeId,
         name: String,
-        previous_mesh: LowPolyMesh,
+        previous_mesh: Arc<LowPolyMesh>,
         previous_rig_weight: Option<Option<f32>>,
     },
     RestoreBoneTranslation {
@@ -990,6 +1412,19 @@ pub enum UndoDelta {
     RestoreNodeRigSkinned {
         node_id: NodeId,
         previous_unrigged: bool,
+        previous_voxel_smooth: bool,
+    },
+    RevertSplitVoxelByRig {
+        source_node_id: NodeId,
+        previous_source_visible: bool,
+        created_nodes: Vec<NodeId>,
+        previous_selection: Option<NodeId>,
+        previous_bindings: Vec<SkinBinding>,
+    },
+    RestoreVoxelFlipbook {
+        node_id: NodeId,
+        previous_volume: Arc<VoxelVolume>,
+        previous_flipbook: Option<Box<crate::voxel::VoxelFlipbook>>,
     },
     PopAnimationClip {
         previous_active: usize,
@@ -1026,9 +1461,56 @@ pub enum UndoDelta {
         node_id: NodeId,
         previous: Box<PixelCanvas>,
     },
+    RestorePixelLayer {
+        node_id: NodeId,
+        frame: FrameIndex,
+        index: usize,
+        layer: Box<PixelLayer>,
+        previous_active: usize,
+    },
+    RestorePixelLayerName {
+        node_id: NodeId,
+        frame: FrameIndex,
+        layer_id: LayerId,
+        previous: String,
+    },
+    RestorePixelLayerOrder {
+        node_id: NodeId,
+        frame: FrameIndex,
+        from_index: usize,
+        to_index: usize,
+        previous_active: usize,
+    },
+    RestorePixelFrame {
+        node_id: NodeId,
+        frame: FrameIndex,
+        previous: Box<PixelFrame>,
+    },
+    RestoreDeletedPixelFrame {
+        node_id: NodeId,
+        index: usize,
+        frame: Box<PixelFrame>,
+        previous_active: usize,
+    },
+    RemoveInsertedPixelFrame {
+        node_id: NodeId,
+        index: usize,
+        previous_active: usize,
+    },
+    RestorePixelFrameOrder {
+        node_id: NodeId,
+        from_index: usize,
+        to_index: usize,
+        previous_active: usize,
+    },
     RestoreMeshProxyNormals {
         node_id: NodeId,
         previous: std::collections::BTreeMap<usize, glam::Vec3>,
+    },
+    MoveMeshModifier {
+        node_id: NodeId,
+        from_index: usize,
+        to_index: usize,
     },
     RestoreNodeExtras {
         node_id: NodeId,
@@ -1041,6 +1523,10 @@ pub enum UndoDelta {
     RestoreMeshInstances {
         node_id: NodeId,
         previous: Option<Vec<Transform>>,
+    },
+    RestoreMeshInstanceTints {
+        node_id: NodeId,
+        previous: Option<Vec<[f32; 4]>>,
     },
     RestoreLookDevPreset(crate::scene::LookDevPreset),
     RestoreCameraBookmarks(Vec<crate::scene::CameraBookmark>),
@@ -1059,6 +1545,15 @@ pub enum UndoDelta {
     RestoreLightNode {
         node_id: NodeId,
         previous: crate::scene::SceneLight,
+    },
+    RestoreDecalNode {
+        node_id: NodeId,
+        previous: crate::scene::DecalNode,
+    },
+    RestoreDecalTexture {
+        texture_id: String,
+        previous_texture: Option<crate::mesh::MeshTexture>,
+        previous_normal_map: Option<crate::mesh::MeshTexture>,
     },
     RestoreNodeMaterialOverride {
         node_id: NodeId,
@@ -1079,6 +1574,35 @@ pub enum UndoDelta {
         previous_palette: Vec<(PaletteIndex, Option<PaletteEntry>)>,
     },
     RestoreSceneState(Arc<SceneState>),
+    RestoreViewRenderer(crate::scene::ViewRendererState),
+    RestoreStudioRenderConfig(crate::scene::StudioRenderConfig),
+    RestoreRenderRef {
+        group_path: crate::scene::GroupPath,
+        previous: Option<crate::scene::RenderRefEntry>,
+    },
+    RestoreGroupTypeFile {
+        group_path: crate::scene::GroupPath,
+        previous: crate::scene::GroupTypeFile,
+    },
+    RemoveImportedModuleGroup {
+        inserted_ids: Vec<NodeId>,
+        group_path: crate::scene::GroupPath,
+        previous_render_ref: Option<Box<crate::scene::RenderRefEntry>>,
+        main_group_path: Option<crate::scene::GroupPath>,
+        previous_main_render_ref: Option<Box<crate::scene::RenderRefEntry>>,
+        previous_selection: Option<NodeId>,
+        previous_palette: Vec<(PaletteIndex, Option<PaletteEntry>)>,
+        previous_rig: Option<Box<CharacterRig>>,
+        rig_was_modified: bool,
+    },
+    RestoreStudioWorkspace(bool),
+    RemoveStudioGroup {
+        id: NodeId,
+        group_path: crate::scene::GroupPath,
+        previous_selection: Option<NodeId>,
+        previous_studio_workspace: bool,
+    },
+    RestoreSceneAnimation(Box<crate::scene::SceneAnimationState>),
     Transaction(Vec<UndoDelta>),
 }
 
@@ -1090,6 +1614,39 @@ pub(super) fn insert_validated_scene_node(
     transform: Transform,
 ) -> Result<(NodeId, Option<NodeId>), CoreError> {
     let name = crate::scene::validate_node_name(raw_name)?;
+    let studio_target_child_gp = if scene.is_studio_workspace() && !scene.bypass_studio_create_guard
+    {
+        let Some(pid) = parent else {
+            return Err(CoreError::StudioHierarchyViolation(format!(
+                "cannot create '{name}' ({kind:?}) at scene root in TesselStudio; place objects inside a Child Group (or create groups via Command::CreateStudioGroup)"
+            )));
+        };
+        if let Some(main_gp) = crate::scene::is_node_studio_main_group_root(scene, pid) {
+            return Err(CoreError::StudioHierarchyViolation(format!(
+                "cannot create '{name}' ({kind:?}) directly under Main Group '{}'; place objects inside a Child Group (or create Child Groups via Command::CreateStudioGroup)",
+                main_gp.as_str()
+            )));
+        }
+        let Some(child_gp) = crate::scene::resolve_studio_child_group_for_node(scene, pid) else {
+            return Err(CoreError::StudioHierarchyViolation(format!(
+                "parent node {} is not inside a registered TesselStudio Child Group ('group-scenes/<main>/<child>')",
+                pid.0
+            )));
+        };
+        if let Some(entry) = scene.render_refs.get(&child_gp) {
+            if !entry.type_file.allows_node_kind(kind) {
+                return Err(CoreError::GroupTypeMismatch {
+                    group_path: child_gp.to_string(),
+                    expected: entry.type_file.to_string(),
+                    kind,
+                });
+            }
+        }
+        Some(child_gp)
+    } else {
+        None
+    };
+
     let id = scene.allocate_node_id();
     let previous_selection = scene.selected_node;
     scene.nodes.insert(
@@ -1103,13 +1660,36 @@ pub(super) fn insert_validated_scene_node(
             transform,
         },
     );
+    if let Some(child_gp) = studio_target_child_gp {
+        if let Some(entry) = scene.render_refs.get_mut(&child_gp) {
+            entry.member_node_ids.insert(id);
+            entry.dirty = true;
+        }
+        let _ = scene.recompute_render_ref_bounds(&child_gp);
+    }
     scene.selected_node = Some(id);
+    scene.selected_face = None;
+    scene.mesh_selection.clear();
+    if kind != NodeKind::LowPolyMesh {
+        scene.mesh_edit_mode = crate::mesh::MeshEditMode::Object;
+    }
     Ok((id, previous_selection))
 }
 
 impl Command {
+    /// Returns `true` when this command is permitted while strict read-only `View Renderer` mode is active.
+    pub const fn allowed_in_view_renderer(&self) -> bool {
+        matches!(self, Self::SetViewRenderer { .. })
+    }
+
     /// Applies this command to `scene`, returning an `UndoDelta` for deterministic undo.
     pub fn apply(&self, scene: &mut SceneState) -> Result<UndoDelta, CoreError> {
+        if scene.view_renderer.active
+            && !self.allowed_in_view_renderer()
+            && !matches!(self, Self::Transaction(_))
+        {
+            return Err(CoreError::ViewRendererReadOnly);
+        }
         match self {
             Self::SetMode(..)
             | Self::CreateNode { .. }
@@ -1129,6 +1709,7 @@ impl Command {
             | Self::SetNodeExtras { .. }
             | Self::SetCollisionHull { .. }
             | Self::SetMeshInstances { .. }
+            | Self::SetMeshInstanceTints { .. }
             | Self::SetLookDevPreset { .. }
             | Self::SaveCameraBookmark { .. }
             | Self::DeleteCameraBookmark { .. }
@@ -1140,17 +1721,50 @@ impl Command {
             | Self::SetLightingSettings(..)
             | Self::AddLightNode { .. }
             | Self::UpdateLightNode { .. }
+            | Self::AddDecalNode { .. }
+            | Self::UpdateDecalNode { .. }
+            | Self::SetDecalTexture { .. }
             | Self::SetNodeMaterialOverride { .. }
             | Self::RemapPaletteIndex { .. }
             | Self::PruneUnusedPalette
             | Self::InsertPrefabSubtree { .. }
-            | Self::ReplaceSceneState(..) => scene_cmd::apply(self, scene),
+            | Self::ReplaceSceneState(..)
+            | Self::SetViewRenderer { .. }
+            | Self::SetStudioRenderConfig(..)
+            | Self::UpsertRenderRef(..)
+            | Self::RemoveRenderRef(..)
+            | Self::SetGroupTypeFile { .. }
+            | Self::ImportModuleGroup { .. }
+            | Self::SetStudioWorkspace(..)
+            | Self::CreateStudioGroup { .. }
+            | Self::CreateInStudioChildGroup { .. }
+            | Self::AddSceneClip { .. }
+            | Self::UpdateSceneClipMeta { .. }
+            | Self::ReplaceSceneClip { .. }
+            | Self::RemoveSceneClip { .. }
+            | Self::SetActiveSceneClip { .. }
+            | Self::SetScenePlayback { .. }
+            | Self::SetSceneNodeTransformKeyframe { .. }
+            | Self::RemoveSceneNodeTransformKeyframe { .. }
+            | Self::SetSceneVisibilityKeyframe { .. }
+            | Self::RemoveSceneVisibilityKeyframe { .. }
+            | Self::SetSceneMorphWeightKeyframe { .. }
+            | Self::RemoveSceneMorphWeightKeyframe { .. }
+            | Self::SetSceneCameraKeyframe { .. }
+            | Self::RemoveSceneCameraKeyframe { .. }
+            | Self::AddSceneClipEvent { .. }
+            | Self::RemoveSceneClipEvent { .. } => scene_cmd::apply(self, scene),
             Self::CreateVoxelVolume { .. }
             | Self::ImportVoxelVolume { .. }
             | Self::SetVoxels { .. }
             | Self::FillVoxelBox { .. }
             | Self::ConvertPixelToVoxel { .. }
-            | Self::ConvertVoxelToLowPoly { .. } => voxel_cmd::apply(self, scene),
+            | Self::ConvertVoxelToLowPoly { .. }
+            | Self::SplitVoxelVolumeByRig { .. }
+            | Self::AddVoxelFlipbookFrame { .. }
+            | Self::RemoveVoxelFlipbookFrame { .. }
+            | Self::SetVoxelFlipbookFrame { .. }
+            | Self::SetVoxelFlipbookFps { .. } => voxel_cmd::apply(self, scene),
             Self::CreatePixelCanvas { .. }
             | Self::ResizePixelCanvas { .. }
             | Self::DrawPixels { .. }
@@ -1163,14 +1777,29 @@ impl Command {
             | Self::SetPixelFps { .. }
             | Self::SetPixelLayerOpacity { .. }
             | Self::SetPixelOnionSkin { .. }
-            | Self::SetPixelOnionSkinSettings { .. } => pixel_cmd::apply(self, scene),
+            | Self::SetPixelOnionSkinSettings { .. }
+            | Self::DeletePixelLayer { .. }
+            | Self::RenamePixelLayer { .. }
+            | Self::ReorderPixelLayer { .. }
+            | Self::MergePixelLayerDown { .. }
+            | Self::DeletePixelFrame { .. }
+            | Self::DuplicatePixelFrame { .. }
+            | Self::ReorderPixelFrame { .. }
+            | Self::ClearPixelRect { .. }
+            | Self::MovePixelRect { .. }
+            | Self::FlipPixelRect { .. }
+            | Self::PastePixelClipboard { .. } => pixel_cmd::apply(self, scene),
             Self::CreatePrimitiveMesh { .. }
             | Self::CreateTerrainMesh { .. }
             | Self::CreateCurveTubeMesh { .. }
             | Self::CreateSweepMesh { .. }
             | Self::ImportLowPolyMesh { .. }
+            | Self::ReplaceLowPolyMesh { .. }
+            | Self::CreateBillboardMesh { .. }
             | Self::ExtrudeMeshFace { .. }
+            | Self::ExtrudeMeshFaces { .. }
             | Self::InsetMeshFace { .. }
+            | Self::InsetMeshFaces { .. }
             | Self::TranslateMeshFace { .. }
             | Self::MoveMeshVertices { .. }
             | Self::SetMeshVertex { .. }
@@ -1188,6 +1817,7 @@ impl Command {
             | Self::SetMeshVertexWeights { .. }
             | Self::PaintMeshWeights { .. }
             | Self::ClearMeshVertexWeights { .. }
+            | Self::ProcessMeshSkinWeights { .. }
             | Self::AddMorphDelta { .. }
             | Self::ClearMorphs { .. }
             | Self::SmoothSubdivideMesh { .. }
@@ -1200,11 +1830,14 @@ impl Command {
             | Self::PaintMeshLine { .. }
             | Self::PaintMeshRect { .. }
             | Self::ProjectMeshUvs { .. }
+            | Self::AutoUnwrapMesh { .. }
             | Self::SubdivideMeshFace { .. }
             | Self::FillMeshTexture { .. }
             | Self::SetMeshTexture { .. }
             | Self::SetMeshNormalMap { .. }
             | Self::SetMeshAoMap { .. }
+            | Self::SetMeshRoughnessMap { .. }
+            | Self::SetMeshLightmap { .. }
             | Self::SetMeshNprSlot { .. }
             | Self::SetMeshUvSeams { .. }
             | Self::NormalizeMeshTexelDensity { .. }
@@ -1223,7 +1856,16 @@ impl Command {
             | Self::ApplyProxyCageDeform { .. }
             | Self::BakeProceduralRibbon { .. }
             | Self::CleanupMesh { .. }
-            | Self::AddMeshModifier { .. } => mesh_cmd::apply(self, scene),
+            | Self::AddMeshModifier { .. }
+            | Self::RemoveMeshModifier { .. }
+            | Self::MoveMeshModifier { .. }
+            | Self::ApplyMeshModifiers { .. }
+            | Self::ArrayLinearMesh { .. }
+            | Self::ArrayRadialMesh { .. }
+            | Self::LoopCutMesh { .. }
+            | Self::DisplaceMeshNoise { .. }
+            | Self::BooleanLowPolyMesh { .. }
+            | Self::BridgeLowPolyMeshes { .. } => mesh_cmd::apply(self, scene),
             Self::UpdateAnimationClipMeta { .. }
             | Self::ApplyBipedRig
             | Self::ApplyHumanoidRig
@@ -1274,6 +1916,8 @@ impl Command {
             | Self::ApplyPosePreset { .. }
             | Self::DeletePosePreset { .. }
             | Self::MirrorRigPose { .. }
+            | Self::SwapRigPoseLR
+            | Self::RetargetClipFromMixamo { .. }
             | Self::AddAnimationEvent { .. }
             | Self::RemoveAnimationEvent { .. }
             | Self::ApplyFootRoll { .. } => character_cmd::apply(self, scene),
@@ -1308,6 +1952,8 @@ pub(super) fn bump_mesh_versions_for_delta(delta: &UndoDelta, scene: &mut SceneS
         | UndoDelta::RestoreMeshTextureFull { node_id, .. }
         | UndoDelta::RestoreMeshNormalMap { node_id, .. }
         | UndoDelta::RestoreMeshAoMap { node_id, .. }
+        | UndoDelta::RestoreMeshRoughnessMap { node_id, .. }
+        | UndoDelta::RestoreMeshLightmap { node_id, .. }
         | UndoDelta::RestoreMeshNprSlot { node_id, .. }
         | UndoDelta::RestoreMeshVertexPositions { node_id, .. }
         | UndoDelta::RestoreMeshPaintLayers { node_id, .. }
@@ -1319,12 +1965,24 @@ pub(super) fn bump_mesh_versions_for_delta(delta: &UndoDelta, scene: &mut SceneS
         | UndoDelta::RestoreMeshProxyNormals { node_id, .. }
         | UndoDelta::RestoreMorphDefaultWeight { node_id, .. } => {
             if let Some(mesh) = scene.lowpoly_meshes.get_mut(node_id) {
-                mesh.mark_dirty();
+                LowPolyMesh::cow_mut(mesh).mark_dirty();
+            }
+            if scene.selected_node == Some(*node_id) {
+                scene.prune_mesh_selection();
+            }
+        }
+        UndoDelta::MoveMeshModifier {
+            node_id,
+            from_index,
+            to_index,
+        } if from_index != to_index => {
+            if let Some(mesh) = scene.lowpoly_meshes.get_mut(node_id) {
+                LowPolyMesh::cow_mut(mesh).mark_dirty();
             }
         }
         UndoDelta::RemoveNode { id, .. } => {
             if let Some(mesh) = scene.lowpoly_meshes.get_mut(id) {
-                mesh.mark_dirty();
+                LowPolyMesh::cow_mut(mesh).mark_dirty();
             }
         }
         UndoDelta::Transaction(deltas) => {
@@ -1335,3 +1993,152 @@ pub(super) fn bump_mesh_versions_for_delta(delta: &UndoDelta, scene: &mut SceneS
         _ => {}
     }
 }
+
+/// Monotonically advances domain generation counters (`A3`) touched by `delta` during both
+/// `Command::apply` and `UndoDelta::revert`.
+pub(super) fn bump_generation_counters_for_delta(delta: &UndoDelta, scene: &mut SceneState) {
+    match delta {
+        UndoDelta::RestoreLightDirection { .. }
+        | UndoDelta::RestoreEnvironmentSettings(..)
+        | UndoDelta::RestoreLightingSettings(..) => {
+            scene.bump_lighting_gen();
+            scene.bump_render_settings_gen();
+        }
+        UndoDelta::RestoreShadingMode(..)
+        | UndoDelta::RestoreDraftMode(..)
+        | UndoDelta::RestoreLookDevPreset(..)
+        | UndoDelta::RestoreNprLookParams { .. }
+        | UndoDelta::RestorePostProcess { .. }
+        | UndoDelta::RestoreSumieSettings(..)
+        | UndoDelta::RestoreViewRenderer(..)
+        | UndoDelta::RestoreStudioRenderConfig(..) => {
+            scene.bump_render_settings_gen();
+        }
+        UndoDelta::RestoreRenderRef { .. } | UndoDelta::RestoreGroupTypeFile { .. } => {
+            scene.bump_render_settings_gen();
+            scene.bump_geometry_gen();
+        }
+        UndoDelta::RestoreLightNode { .. }
+        | UndoDelta::RestoreDecalNode { .. }
+        | UndoDelta::RestoreDecalTexture { .. }
+        | UndoDelta::RestoreNodeVisibility { .. }
+        | UndoDelta::RestoreAnimationPlayback { .. }
+        | UndoDelta::RestoreSceneAnimation(..) => {
+            scene.bump_lighting_gen();
+            scene.bump_render_settings_gen();
+            scene.bump_transform_gen();
+            scene.bump_geometry_gen();
+        }
+        UndoDelta::RestoreNodeTransform { .. } | UndoDelta::RestoreNodeParent { .. } => {
+            scene.bump_transform_gen();
+            scene.bump_geometry_gen();
+            scene.bump_lighting_gen();
+            scene.bump_render_settings_gen();
+        }
+        UndoDelta::RemoveNode { .. } | UndoDelta::RestoreNode { .. } => {
+            scene.bump_geometry_gen();
+            scene.bump_transform_gen();
+            scene.bump_lighting_gen();
+            scene.bump_render_settings_gen();
+        }
+        UndoDelta::RemovePrefabSubtree { .. }
+        | UndoDelta::RemoveImportedModuleGroup { .. }
+        | UndoDelta::RemoveStudioGroup { .. }
+        | UndoDelta::RestoreStudioWorkspace(..)
+        | UndoDelta::RevertSplitVoxelByRig { .. } => {
+            scene.bump_geometry_gen();
+            scene.bump_transform_gen();
+            scene.bump_lighting_gen();
+            scene.bump_render_settings_gen();
+        }
+        UndoDelta::RestoreMode(..)
+        | UndoDelta::RestoreSelection(..)
+        | UndoDelta::RestorePaletteEntry { .. }
+        | UndoDelta::RestorePixels { .. }
+        | UndoDelta::RemovePixelLayer { .. }
+        | UndoDelta::RestorePixelLayerVisible { .. }
+        | UndoDelta::RestorePixelTiles { .. }
+        | UndoDelta::PopPixelFrame { .. }
+        | UndoDelta::RestoreActivePixelFrame { .. }
+        | UndoDelta::RestoreActivePixelLayer { .. }
+        | UndoDelta::RestorePixelFps { .. }
+        | UndoDelta::RestoreVoxels { .. }
+        | UndoDelta::RestoreVoxelFlipbook { .. }
+        | UndoDelta::RestoreLowPolyMesh { .. }
+        | UndoDelta::RestoreMeshTexturePixels { .. }
+        | UndoDelta::RestoreMeshTextureFull { .. }
+        | UndoDelta::RestoreMeshNormalMap { .. }
+        | UndoDelta::RestoreMeshAoMap { .. }
+        | UndoDelta::RestoreMeshRoughnessMap { .. }
+        | UndoDelta::RestoreMeshLightmap { .. }
+        | UndoDelta::RestoreMeshNprSlot { .. }
+        | UndoDelta::RestoreMeshVertexPositions { .. }
+        | UndoDelta::RestoreMeshPaintLayers { .. }
+        | UndoDelta::RestoreMeshPaintLayerPixels { .. }
+        | UndoDelta::RestoreMeshVertexColors { .. }
+        | UndoDelta::RestoreMeshCreaseEdges { .. }
+        | UndoDelta::RestoreMeshSmoothShading { .. }
+        | UndoDelta::RestoreMeshMaterial { .. }
+        | UndoDelta::RestoreCharacterRig(..)
+        | UndoDelta::RestoreBoneName { .. }
+        | UndoDelta::RestoreBoneRotation { .. }
+        | UndoDelta::RestoreBoneRotations(..)
+        | UndoDelta::RestoreMorphDefaultWeight { .. }
+        | UndoDelta::RestoreBoneTranslation { .. }
+        | UndoDelta::RestoreBoneScale { .. }
+        | UndoDelta::RestoreBone { .. }
+        | UndoDelta::RestoreSelectedBone(..)
+        | UndoDelta::RestoreBoneRestPosition { .. }
+        | UndoDelta::RestoreBoneRestRotation { .. }
+        | UndoDelta::RestoreClipLayers(..)
+        | UndoDelta::RestoreNodeBoneBinding { .. }
+        | UndoDelta::RestoreNodeRigSkinned { .. }
+        | UndoDelta::PopAnimationClip { .. }
+        | UndoDelta::RestoreAnimationClip { .. }
+        | UndoDelta::RestoreNodeName { .. }
+        | UndoDelta::RestorePixelLayerOpacity { .. }
+        | UndoDelta::RestorePixelOnionSkin { .. }
+        | UndoDelta::RestorePixelOnionSkinSettings { .. }
+        | UndoDelta::RestorePixelCanvas { .. }
+        | UndoDelta::RestorePixelLayer { .. }
+        | UndoDelta::RestorePixelLayerName { .. }
+        | UndoDelta::RestorePixelLayerOrder { .. }
+        | UndoDelta::RestorePixelFrame { .. }
+        | UndoDelta::RestoreDeletedPixelFrame { .. }
+        | UndoDelta::RemoveInsertedPixelFrame { .. }
+        | UndoDelta::RestorePixelFrameOrder { .. }
+        | UndoDelta::RestoreMeshProxyNormals { .. }
+        | UndoDelta::RestoreNodeExtras { .. }
+        | UndoDelta::RestoreCollisionHull { .. }
+        | UndoDelta::RestoreMeshInstances { .. }
+        | UndoDelta::RestoreMeshInstanceTints { .. }
+        | UndoDelta::RestoreNodeMaterialOverride { .. }
+        | UndoDelta::RestorePaletteRemap { .. }
+        | UndoDelta::RestorePrunedPalette(..) => {
+            scene.bump_geometry_gen();
+        }
+        UndoDelta::MoveMeshModifier {
+            from_index,
+            to_index,
+            ..
+        } => {
+            if from_index != to_index {
+                scene.bump_geometry_gen();
+            }
+        }
+        UndoDelta::RestoreCameraBookmarks(_) | UndoDelta::RestoreReferencePlanes(_) => {}
+        UndoDelta::RestoreSceneState(_) => {
+            // `replace_preserving_uid` already advances all domain counters monotonically.
+        }
+        UndoDelta::Transaction(deltas) => {
+            for d in deltas {
+                bump_generation_counters_for_delta(d, scene);
+            }
+        }
+    }
+}
+
+pub use scene_cmd::{
+    build_standalone_project_init_command, build_studio_group_init_commands,
+    build_studio_project_init_command,
+};

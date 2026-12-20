@@ -1,16 +1,38 @@
 use std::path::Path;
+use std::sync::mpsc;
 
 use serde_json::{json, Value};
-use tessel_core::{AppMode, Command, HistoryStack, SceneState};
+use tessel_core::{AppMode, Command, GroupPath, GroupTypeFile, HistoryStack, SceneState};
 use tessel_io::{
-    encode_tessel_project, export_scene_to_dir_in_sandbox, load_tessel_project,
-    resolve_sandbox_file_path, resolve_workspace_path, write_sandbox_bytes_atomic, ExportFormat,
-    ExportPreset, WorkspaceEntry,
+    convert_legacy_tessel, encode_tessel_project, export_scene_to_dir_in_sandbox_with_glb_options,
+    import_module_into_scene, load_modular_bundle, load_tessel_project, resolve_sandbox_file_path,
+    resolve_workspace_path, write_sandbox_bytes_atomic, ContextualGroupPlacement, ExportFormat,
+    ExportPreset, GlbExportOptions, LegacyConversionOptions, ModuleImportOptions,
+    ModuleImportTarget, WorkspaceEntry,
 };
 
-use super::helpers::{parse_opt_str, parse_opt_vec3, resolve_single_node_id};
+use super::helpers::{
+    parse_opt_bool_default, parse_opt_bool_opt, parse_opt_str, parse_opt_vec3,
+    resolve_single_node_id,
+};
 use crate::error::AiError;
 use crate::mcp::workspace::rel_display;
+use crate::mcp::McpProgressUpdate;
+
+fn emit_progress(
+    progress_tx: Option<&mpsc::SyncSender<McpProgressUpdate>>,
+    progress: usize,
+    total: usize,
+    message: impl Into<String>,
+) {
+    if let Some(tx) = progress_tx {
+        let _ = tx.try_send(McpProgressUpdate {
+            progress: progress as f64,
+            total: Some(total as f64),
+            message: Some(message.into()),
+        });
+    }
+}
 
 fn parse_required_filename(args: &Value) -> Result<&str, AiError> {
     match args.get("filename") {
@@ -29,6 +51,7 @@ fn display_sandbox_path(target: &Path, active_workspace: Option<&WorkspaceEntry>
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn execute(
     name: &str,
     args: &Value,
@@ -36,40 +59,144 @@ pub(super) fn execute(
     history: &mut HistoryStack,
     allowed_export_dir: &Path,
     active_workspace: Option<&WorkspaceEntry>,
+    progress_tx: Option<&mpsc::SyncSender<McpProgressUpdate>>,
 ) -> Result<Value, AiError> {
     let is_ws = active_workspace.is_some();
     match name {
         "project_new" => {
+            let workspace_kind = match parse_opt_str(args, "workspace_kind")? {
+                None => "tessel",
+                Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                    "tessel" => "tessel",
+                    "tesselstudio" => "tesselstudio",
+                    other => {
+                        return Err(AiError::InvalidArguments(format!(
+                            "unknown workspace_kind '{other}'; expected tessel|tesselstudio"
+                        )));
+                    }
+                },
+            };
+            let explicit_type_file = match parse_opt_str(args, "type_file")? {
+                None => None,
+                Some(raw) => Some(GroupTypeFile::parse(raw)?),
+            };
             let mode = match args.get("mode") {
-                None | Some(Value::Null) => AppMode::Voxel,
+                None | Some(Value::Null) => match explicit_type_file {
+                    Some(GroupTypeFile::Pixel) => AppMode::Pixel,
+                    Some(GroupTypeFile::Voxel) => AppMode::Voxel,
+                    Some(tf) if tf.is_poly() => AppMode::LowPoly,
+                    _ if workspace_kind == "tesselstudio" => AppMode::LowPoly,
+                    _ => AppMode::Voxel,
+                },
                 Some(Value::String(s)) => match s.as_str() {
                     "pixel" => AppMode::Pixel,
                     "voxel" => AppMode::Voxel,
-                    "lowpoly" => AppMode::LowPoly,
+                    "poly" | "lowpoly" => AppMode::LowPoly,
                     "character" => AppMode::Character,
                     other => {
                         return Err(AiError::InvalidArguments(format!(
-                            "unknown mode '{other}'; expected pixel|voxel|lowpoly|character"
+                            "unknown mode '{other}'; expected pixel|voxel|poly|character"
                         )));
                     }
                 },
                 Some(_) => {
                     return Err(AiError::InvalidArguments(
-                        "'mode' must be a string (pixel|voxel|lowpoly|character)".into(),
+                        "'mode' must be a string (pixel|voxel|poly|character)".into(),
                     ));
                 }
             };
+            let group_name = parse_opt_str(args, "group_name")?
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let child_group_name = parse_opt_str(args, "child_group_name")?
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            if workspace_kind == "tessel" && (group_name.is_some() || child_group_name.is_some()) {
+                return Err(AiError::InvalidArguments(
+                    "'group_name' and 'child_group_name' are only valid when workspace_kind is 'tesselstudio'".into(),
+                ));
+            }
+            if child_group_name.is_some() && group_name.is_none() {
+                return Err(AiError::InvalidArguments(
+                    "'group_name' is required when 'child_group_name' is provided".into(),
+                ));
+            }
+
             let mut fresh = SceneState::new();
-            fresh.active_mode = mode;
-            fresh.mark_modified();
-            *scene = fresh;
-            *history = HistoryStack::new();
-            history.record_diff_snapshot(scene);
-            Ok(json!({
-                "ok": true,
-                "active_mode": scene.active_mode.label(),
-                "node_count": scene.nodes.len()
-            }))
+            let mut init_history = HistoryStack::new();
+            if workspace_kind == "tessel" {
+                let resolved_type_file = explicit_type_file
+                    .unwrap_or_else(|| tessel_core::default_type_file_for_mode(mode));
+                let init_cmd = tessel_core::build_standalone_project_init_command(
+                    mode,
+                    Some(resolved_type_file),
+                )?;
+                init_history.execute(&mut fresh, init_cmd)?;
+                fresh.mark_modified();
+                *scene = fresh;
+                *history = HistoryStack::new();
+                history.record_diff_snapshot(scene);
+                Ok(json!({
+                    "ok": true,
+                    "workspace_kind": "tessel",
+                    "active_mode": scene.active_mode_label(),
+                    "type_file": resolved_type_file.as_str(),
+                    "group_path": tessel_core::SINGLE_ASSET_GROUP_PATH,
+                    "max_triangles_per_mesh": resolved_type_file.max_triangles_per_mesh(),
+                    "node_count": scene.nodes.len()
+                }))
+            } else {
+                let init_cmd = tessel_core::build_studio_project_init_command(mode);
+                init_history.execute(&mut fresh, init_cmd)?;
+
+                let (created_type_file, main_group_path, child_group_path) =
+                    if let Some(main_name) = group_name {
+                        let resolved_tf = explicit_type_file
+                            .unwrap_or_else(|| tessel_core::default_type_file_for_mode(mode));
+                        let group_cmds = tessel_core::build_studio_group_init_commands(
+                            main_name,
+                            child_group_name,
+                            resolved_tf,
+                        )?;
+                        init_history.execute(&mut fresh, Command::Transaction(group_cmds))?;
+                        let main_gp = GroupPath::studio_group(main_name)?;
+                        let child_gp = child_group_name.map(|c| main_gp.join(c)).transpose()?;
+                        (Some(resolved_tf), Some(main_gp), child_gp)
+                    } else if let Some(tf) = explicit_type_file {
+                        let group_cmds = tessel_core::build_studio_group_init_commands(
+                            "main",
+                            Some("default"),
+                            tf,
+                        )?;
+                        init_history.execute(&mut fresh, Command::Transaction(group_cmds))?;
+                        let main_gp = GroupPath::studio_group("main")?;
+                        let child_gp = main_gp.join("default")?;
+                        (Some(tf), Some(main_gp), Some(child_gp))
+                    } else {
+                        (None, None, None)
+                    };
+
+                fresh.mark_modified();
+                *scene = fresh;
+                *history = HistoryStack::new();
+                history.record_diff_snapshot(scene);
+                let primary_group_path = child_group_path
+                    .as_ref()
+                    .or(main_group_path.as_ref())
+                    .map(|g| g.as_str());
+                Ok(json!({
+                    "ok": true,
+                    "workspace_kind": "tesselstudio",
+                    "active_mode": scene.active_mode_label(),
+                    "type_file": created_type_file.map(|t| t.as_str()),
+                    "group_path": primary_group_path,
+                    "main_group_path": main_group_path.as_ref().map(|g| g.as_str()),
+                    "child_group_path": child_group_path.as_ref().map(|g| g.as_str()),
+                    "max_triangles_per_mesh": created_type_file.map(|t| t.max_triangles_per_mesh()),
+                    "node_count": scene.nodes.len()
+                }))
+            }
         }
         "project_save" => {
             let filename = parse_required_filename(args)?;
@@ -85,18 +212,246 @@ pub(super) fn execute(
         "project_open" => {
             let filename = parse_required_filename(args)?;
             let target = resolve_sandbox_file_path(allowed_export_dir, filename, is_ws)?;
-            let mut loaded = load_tessel_project(&target)?;
+            let mut loaded = if target.is_dir() {
+                load_modular_bundle(&target)?.scene
+            } else {
+                load_tessel_project(&target)?
+            };
             loaded.mark_modified();
             let node_count = loaded.nodes.len();
             let has_rig = loaded.character_rig.is_some();
+            let group_count = loaded.render_refs.len();
             *scene = loaded;
             *history = HistoryStack::new();
             history.record_diff_snapshot(scene);
+            let active_tf = scene.active_type_file();
             Ok(json!({
                 "ok": true,
                 "path": display_sandbox_path(&target, active_workspace),
+                "active_mode": scene.active_mode_label(),
+                "type_file": active_tf.as_str(),
+                "max_triangles_per_mesh": active_tf.max_triangles_per_mesh(),
                 "node_count": node_count,
+                "group_count": group_count,
                 "has_character_rig": has_rig
+            }))
+        }
+        "project_import_module" => {
+            let filename = parse_required_filename(args)?;
+            let source_path = resolve_sandbox_file_path(allowed_export_dir, filename, is_ws)?;
+            let target = match parse_opt_str(args, "target")? {
+                None => {
+                    if scene.standalone_asset_type_file_lock().is_some() {
+                        ModuleImportTarget::StandaloneAsset
+                    } else {
+                        ModuleImportTarget::Studio
+                    }
+                }
+                Some("studio") => ModuleImportTarget::Studio,
+                Some("standalone_asset") => ModuleImportTarget::StandaloneAsset,
+                Some(other) => {
+                    return Err(AiError::InvalidArguments(format!(
+                        "unsupported 'target' '{other}'; expected 'studio' or 'standalone_asset'"
+                    )));
+                }
+            };
+            let parent_group_opt = match parse_opt_str(args, "parent_group_path")? {
+                None => None,
+                Some(raw) => Some(GroupPath::new(raw.trim())?),
+            };
+            let placement = match parse_opt_str(args, "placement")? {
+                None => match parent_group_opt {
+                    Some(parent) => ContextualGroupPlacement::ChildOf(parent),
+                    None => ContextualGroupPlacement::Auto,
+                },
+                Some("auto") => ContextualGroupPlacement::Auto,
+                Some("main_group") => ContextualGroupPlacement::MainGroup,
+                Some("child_of") => {
+                    let parent = parent_group_opt.ok_or_else(|| {
+                        AiError::InvalidArguments(
+                            "'parent_group_path' is required when placement is 'child_of'".into(),
+                        )
+                    })?;
+                    ContextualGroupPlacement::ChildOf(parent)
+                }
+                Some(other) => {
+                    return Err(AiError::InvalidArguments(format!(
+                        "unsupported 'placement' '{other}'; expected 'auto', 'main_group', or 'child_of'"
+                    )));
+                }
+            };
+            let group_name_override = parse_opt_str(args, "group_name")?.map(str::to_string);
+            let child_group_name_override =
+                parse_opt_str(args, "child_group_name")?.map(str::to_string);
+            let type_file_override = match parse_opt_str(args, "type_file")? {
+                None => None,
+                Some(raw) => Some(GroupTypeFile::parse(raw)?),
+            };
+            let pos = parse_opt_vec3(args, "position")?;
+            let rot_deg = parse_opt_vec3(args, "rotation_deg")?;
+            let scale = parse_opt_vec3(args, "scale")?;
+            let root_transform = if pos.is_some() || rot_deg.is_some() || scale.is_some() {
+                let mut tr = tessel_core::Transform::default();
+                if let Some(p) = pos {
+                    tr.translation = p;
+                }
+                if let Some(r) = rot_deg {
+                    tr.rotation = glam::Quat::from_euler(
+                        glam::EulerRot::XYZ,
+                        r.x.to_radians(),
+                        r.y.to_radians(),
+                        r.z.to_radians(),
+                    );
+                }
+                if let Some(s) = scale {
+                    tr.scale = s;
+                }
+                Some(tr)
+            } else {
+                None
+            };
+            let replace_existing_rig =
+                parse_opt_bool_opt(args, "replace_existing_rig")?.unwrap_or(false);
+            let options = ModuleImportOptions {
+                target,
+                placement,
+                group_name_override,
+                child_group_name_override,
+                type_file_override,
+                root_transform,
+                replace_existing_rig,
+            };
+            let report = import_module_into_scene(scene, Some(history), &source_path, &options)?;
+            let node_ids: Vec<u64> = report.allocated_node_ids.iter().map(|id| id.0).collect();
+            Ok(json!({
+                "ok": true,
+                "source_kind": report.source_kind,
+                "main_group_path": report.main_group_path.as_ref().map(|g| g.as_str()),
+                "created_main_group": report.created_main_group,
+                "group_path": report.group_path.as_str(),
+                "is_child_group": report.is_child_group,
+                "type_file": report.type_file.as_str(),
+                "main_group_node_id": report.main_group_node_id.map(|id| id.0),
+                "root_node_id": report.root_node_id.map(|id| id.0),
+                "node_ids": node_ids,
+                "node_count": report.allocated_node_ids.len(),
+                "added_palette_slots": report.added_palette_slots,
+                "imported_rig": report.imported_rig,
+                "animation_count": report.animation_count
+            }))
+        }
+        "project_convert_legacy" => {
+            let filename = parse_required_filename(args)?;
+            let source_path = resolve_sandbox_file_path(allowed_export_dir, filename, is_ws)?;
+            let output_path = match parse_opt_str(args, "output_filename")? {
+                None => None,
+                Some(out_name) => Some(resolve_sandbox_file_path(
+                    allowed_export_dir,
+                    out_name,
+                    is_ws,
+                )?),
+            };
+            let create_backup = parse_opt_bool_default(args, "create_backup", true)?;
+            let cleanup_palette = parse_opt_bool_default(args, "cleanup_palette", true)?;
+            let replace_in_place = parse_opt_bool_default(args, "replace_in_place", true)?;
+            let open_after = parse_opt_bool_default(args, "open_after", false)?;
+            let asset_type_file = match parse_opt_str(args, "type_file")? {
+                None => None,
+                Some(raw) => Some(GroupTypeFile::parse(raw)?),
+            };
+            let zstd_level = match args.get("zstd_level") {
+                None | Some(Value::Null) => tessel_io::DEFAULT_ZSTD_LEVEL,
+                Some(v) => {
+                    let lvl = v.as_i64().ok_or_else(|| {
+                        AiError::InvalidArguments("'zstd_level' must be an integer 1..=22".into())
+                    })?;
+                    if !(1..=22).contains(&lvl) {
+                        return Err(AiError::InvalidArguments(
+                            "'zstd_level' must be in 1..=22".into(),
+                        ));
+                    }
+                    lvl as i32
+                }
+            };
+            let total_steps = if open_after { 4 } else { 3 };
+            emit_progress(
+                progress_tx,
+                0,
+                total_steps,
+                format!("Validating legacy archive '{filename}'..."),
+            );
+            let opts = LegacyConversionOptions {
+                create_backup,
+                zstd_level,
+                asset_type_file,
+                cleanup_palette,
+                replace_in_place,
+            };
+            emit_progress(
+                progress_tx,
+                1,
+                total_steps,
+                format!("Converting legacy v1/v2 archive '{filename}' into modular bundle..."),
+            );
+            let report = convert_legacy_tessel(&source_path, output_path.as_deref(), &opts)?;
+            emit_progress(
+                progress_tx,
+                2,
+                total_steps,
+                format!(
+                    "Wrote {} modular group(s) ({} bytes)",
+                    report.save_report.written_groups, report.save_report.total_bytes_written
+                ),
+            );
+            if open_after {
+                emit_progress(
+                    progress_tx,
+                    3,
+                    total_steps,
+                    "Loading converted modular bundle into active scene...",
+                );
+                let mut loaded = load_modular_bundle(&report.output_path)?.scene;
+                loaded.mark_modified();
+                *scene = loaded;
+                *history = HistoryStack::new();
+                history.record_diff_snapshot(scene);
+            }
+            emit_progress(
+                progress_tx,
+                total_steps,
+                total_steps,
+                format!(
+                    "Legacy conversion complete ({})",
+                    display_sandbox_path(&report.output_path, active_workspace)
+                ),
+            );
+            let groups: Vec<Value> = report
+                .assigned_groups
+                .iter()
+                .map(|(gp, tf)| {
+                    json!({
+                        "group_path": gp.as_str(),
+                        "type_file": tf.as_str()
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "ok": true,
+                "source_path": display_sandbox_path(&report.source_path, active_workspace),
+                "output_path": display_sandbox_path(&report.output_path, active_workspace),
+                "backup_path": report
+                    .backup_path
+                    .as_deref()
+                    .map(|p| display_sandbox_path(p, active_workspace)),
+                "source_schema_version": report.source_schema_version,
+                "target_kind": report.target_kind,
+                "assigned_groups": groups,
+                "pruned_palette_entries": report.pruned_palette_entries,
+                "repaired_palette_entries": report.repaired_palette_entries,
+                "written_groups": report.save_report.written_groups,
+                "written_items": report.save_report.written_items,
+                "total_bytes_written": report.save_report.total_bytes_written,
+                "opened": open_after
             }))
         }
         "project_export" => {
@@ -177,6 +532,92 @@ pub(super) fn execute(
                     }
                 }
             };
+            let generate_lods: Vec<f32> = match args.get("generate_lods") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(v) => {
+                    let arr = v.as_array().ok_or_else(|| {
+                        AiError::InvalidArguments(
+                            "'generate_lods' must be an array of 1..=6 numbers in 0.05..=1.0"
+                                .into(),
+                        )
+                    })?;
+                    let mut raw = Vec::with_capacity(arr.len());
+                    for entry in arr {
+                        let r = entry.as_f64().ok_or_else(|| {
+                            AiError::InvalidArguments(
+                                "'generate_lods' entries must be finite numbers in 0.05..=1.0"
+                                    .into(),
+                            )
+                        })? as f32;
+                        raw.push(r);
+                    }
+                    tessel_core::normalize_lod_ratios(&raw).map_err(|_| {
+                        AiError::InvalidArguments(
+                            "'generate_lods' must contain 1..=6 finite ratios in 0.05..=1.0".into(),
+                        )
+                    })?
+                }
+            };
+            let merge_texture_atlas = parse_opt_bool_default(args, "merge_texture_atlas", false)?;
+            let atlas_max_size = match args.get("atlas_max_size") {
+                None | Some(Value::Null) => tessel_core::DEFAULT_ATLAS_MAX_SIZE,
+                Some(v) => {
+                    let n = v.as_u64().ok_or_else(|| {
+                        AiError::InvalidArguments(
+                            "'atlas_max_size' must be an integer 128..=4096".into(),
+                        )
+                    })?;
+                    if !(u64::from(tessel_core::MIN_ATLAS_SIZE)
+                        ..=u64::from(tessel_core::MAX_ATLAS_SIZE))
+                        .contains(&n)
+                    {
+                        return Err(AiError::InvalidArguments(
+                            "'atlas_max_size' must be in 128..=4096".into(),
+                        ));
+                    }
+                    n as u32
+                }
+            };
+            let atlas_padding = match args.get("atlas_padding") {
+                None | Some(Value::Null) => tessel_core::DEFAULT_ATLAS_PADDING_PX,
+                Some(v) => {
+                    let n = v.as_u64().ok_or_else(|| {
+                        AiError::InvalidArguments(
+                            "'atlas_padding' must be an integer 0..=16".into(),
+                        )
+                    })?;
+                    if n > u64::from(tessel_core::MAX_ATLAS_PADDING_PX) {
+                        return Err(AiError::InvalidArguments(
+                            "'atlas_padding' must be in 0..=16".into(),
+                        ));
+                    }
+                    n as u32
+                }
+            };
+            let preserve_instances = parse_opt_bool_default(args, "preserve_instances", true)?;
+            let split_palette_materials =
+                parse_opt_bool_default(args, "split_palette_materials", true)?;
+            let deduplicate_vertices = parse_opt_bool_default(args, "deduplicate_vertices", true)?;
+            let quantize_mesh = parse_opt_bool_default(args, "quantize_mesh", false)?;
+            let rebake_lod_normals = parse_opt_bool_default(args, "rebake_lod_normals", false)?;
+            let lod_normal_resolution =
+                match args.get("lod_normal_resolution").filter(|v| !v.is_null()) {
+                    None => 256u32,
+                    Some(v) => {
+                        let res = v.as_u64().ok_or_else(|| {
+                            AiError::InvalidArguments(
+                                "'lod_normal_resolution' must be an integer".into(),
+                            )
+                        })?;
+                        if !(32..=1024).contains(&res) {
+                            return Err(AiError::InvalidArguments(
+                                "'lod_normal_resolution' must be in 32..=1024".into(),
+                            ));
+                        }
+                        res as u32
+                    }
+                };
+
             let opts = tessel_io::ExportOptions {
                 preset,
                 custom_scale,
@@ -189,18 +630,76 @@ pub(super) fn execute(
                     loop_count: gif_loop_count,
                 },
             };
-            let mut report = export_scene_to_dir_in_sandbox(
+            let glb_opts = GlbExportOptions {
+                base: opts,
+                deduplicate_vertices,
+                quantize_mesh,
+                generate_lods,
+                merge_texture_atlas,
+                atlas_options: tessel_core::AtlasOptions {
+                    max_size: atlas_max_size,
+                    padding_px: atlas_padding,
+                },
+                preserve_instances,
+                split_palette_materials,
+                rebake_lod_normals,
+                lod_normal_resolution,
+            };
+            let total_steps = 3usize;
+            emit_progress(
+                progress_tx,
+                0,
+                total_steps,
+                format!("Preparing {format:?} export for '{filename}'..."),
+            );
+            let lod_note = if glb_opts.generate_lods.is_empty() {
+                String::new()
+            } else {
+                format!(" with {} LOD level(s)", glb_opts.generate_lods.len())
+            };
+            emit_progress(
+                progress_tx,
+                1,
+                total_steps,
+                format!(
+                    "Building {format:?} geometry & textures ({} node(s){lod_note})...",
+                    scene.nodes.len()
+                ),
+            );
+            let mut report = export_scene_to_dir_in_sandbox_with_glb_options(
                 scene,
                 allowed_export_dir,
                 filename,
                 format,
-                opts,
+                glb_opts,
                 is_ws,
             )?;
+            emit_progress(
+                progress_tx,
+                2,
+                total_steps,
+                format!(
+                    "Finalizing export metadata ({} bytes written)...",
+                    report.file_size_bytes
+                ),
+            );
             if let Some(ws) = active_workspace {
                 report.output_path =
                     rel_display(&ws.root_dir, std::path::Path::new(&report.output_path));
+                for lod in &mut report.lod_outputs {
+                    lod.output_path =
+                        rel_display(&ws.root_dir, std::path::Path::new(&lod.output_path));
+                }
             }
+            emit_progress(
+                progress_tx,
+                total_steps,
+                total_steps,
+                format!(
+                    "Export complete: {} ({} bytes)",
+                    report.output_path, report.file_size_bytes
+                ),
+            );
             Ok(serde_json::to_value(report)?)
         }
         "project_checkpoint" => {

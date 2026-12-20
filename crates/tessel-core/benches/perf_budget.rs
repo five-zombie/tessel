@@ -3,9 +3,9 @@ use std::time::Instant;
 use glam::Vec3;
 use tessel_core::mesh::ops::{create_extruded_polygon, create_lathe_mesh, create_loft_mesh};
 use tessel_core::pixel::ops::flood_fill_edits;
-use tessel_core::voxel::greedy_mesh_volume;
 use tessel_core::voxel::ops::{box_fill_edits, ellipsoid_fill_edits};
-use tessel_core::{PaletteIndex, PixelCanvas, PixelCoord, VoxelCoord, VoxelVolume};
+use tessel_core::voxel::{greedy_mesh_chunk_split, greedy_mesh_volume, ChunkCoord};
+use tessel_core::{Palette, PaletteIndex, PixelCanvas, PixelCoord, VoxelCoord, VoxelVolume};
 
 fn main() {
     let mat = match PaletteIndex::new(4) {
@@ -16,7 +16,8 @@ fn main() {
         }
     };
 
-    // 1. Greedy mesh 16x16x16 solid chunk
+    // 1. Binary Greedy mesh 16x16x16 single chunk (`greedy_mesh_chunk_split`, target < 0.5 ms)
+    let palette = Palette::studio_default();
     let mut vol16 = VoxelVolume::new();
     for x in 0..16 {
         for y in 0..16 {
@@ -26,13 +27,13 @@ fn main() {
         }
     }
     let t0 = Instant::now();
-    let m16 = greedy_mesh_volume(&vol16, 0.1);
+    let m16 = greedy_mesh_chunk_split(&vol16, ChunkCoord::new(0, 0, 0), &palette, 0.1);
     let d16 = t0.elapsed();
     println!(
-        "greedy_mesh_16x16x16: {:?} ({} verts, {} tris)",
+        "greedy_mesh_chunk_16x16x16: {:?} ({} verts, {} tris)",
         d16,
-        m16.vertices.len(),
-        m16.indices.len() / 3
+        m16.opaque.vertices.len(),
+        m16.opaque.indices.len() / 3
     );
 
     // 2. Greedy mesh 32x32x32 solid volume (32,768 voxels)

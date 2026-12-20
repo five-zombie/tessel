@@ -7,9 +7,10 @@ use egui::RichText;
 use glam::Vec3;
 use tessel_core::mesh::ops as mesh_ops;
 use tessel_core::{
-    bake_mesh_maps, generate_smart_material_texture, preflight_check_scene, BakeMapKind,
-    BakeParams, BakedMaps, BoneId, Command, HistoryStack, NodeId, OnionSkinSettings,
-    PreflightSeverity, RibbonParams, SceneState, SmartMaterialOutput, SmartMaterialParams,
+    bake_mesh_maps, generate_pattern_texture, generate_smart_material_texture,
+    preflight_check_scene, BakeMapKind, BakeParams, BakedMaps, BoneId, Command, HistoryStack,
+    NodeId, OnionSkinSettings, PatternFillParams, PreflightSeverity, ProceduralPatternKind,
+    RibbonParams, SceneState, SmartMaterialNoiseKind, SmartMaterialOutput, SmartMaterialParams,
 };
 use tessel_io::{export_mesh_texture_png_bytes, resolve_safe_export_path};
 
@@ -272,6 +273,20 @@ pub fn poll_async_bake_job(
                 });
                 parts.push("Normal (attached)".to_string());
             }
+            if let Some(lm_tex) = baked.lightmap {
+                cmds.push(Command::SetMeshLightmap {
+                    node_id: outcome.node_id,
+                    lightmap: Some(lm_tex),
+                });
+                parts.push("GI Lightmap (attached)".to_string());
+            }
+            if let Some(vgi_colors) = baked.vertex_gi {
+                cmds.push(Command::SetMeshVertexColors {
+                    node_id: outcome.node_id,
+                    updates: vgi_colors.into_iter().collect(),
+                });
+                parts.push("Vertex GI (attached)".to_string());
+            }
             let executed_attach = !cmds.is_empty();
             let exec_res = if cmds.len() == 1 {
                 if let Some(c) = cmds.into_iter().next() {
@@ -330,6 +345,12 @@ pub fn poll_async_bake_job(
                 cmds.push(Command::SetMeshAoMap {
                     node_id: outcome.node_id,
                     ao_map: Some(ao_tex),
+                });
+            }
+            if let Some(normal_tex) = out.normal_map {
+                cmds.push(Command::SetMeshNormalMap {
+                    node_id: outcome.node_id,
+                    normal_map: Some(normal_tex),
                 });
             }
             let res = if cmds.len() == 1 {
@@ -518,10 +539,41 @@ struct DeformerUiState {
     bend_axis: u8,
     bend_curve_axis: u8,
     bend_angle_deg: f32,
+    twist_axis: u8,
+    twist_angle_deg: f32,
+    displace_strength: f32,
+    displace_scale: f32,
+    displace_octaves: u32,
+    displace_seed: u32,
+    displace_noise: tessel_core::DisplaceNoiseKind,
+    displace_dir: tessel_core::DisplaceDirection,
+    solidify_thickness: f32,
+    solidify_offset: f32,
+    solidify_rim_bridge: bool,
     join_source: Option<NodeId>,
     custom_origin: [f32; 3],
     cleanup_weld_eps: f32,
     preflight_max_tris: usize,
+    preflight_tier: Option<tessel_core::GroupTypeFile>,
+    // UX4 parity fields (`au-023`..`au-026`)
+    mod_mirror_axis: u8,
+    mod_bevel_width: f32,
+    mod_solidify_thickness: f32,
+    mod_decimate_ratio: f32,
+    csg_operand: Option<NodeId>,
+    csg_op: tessel_core::CsgOperation,
+    csg_delete_operand: bool,
+    bridge_other: Option<NodeId>,
+    bridge_mode: tessel_core::MeshBridgeMode,
+    bridge_segments: usize,
+    bridge_smoothness: f32,
+    bridge_resolution: u32,
+    bridge_blend_radius: f32,
+    bridge_delete_other: bool,
+    unwrap_angle_deg: f32,
+    unwrap_margin: f32,
+    unwrap_conformal: bool,
+    unwrap_report: Option<String>,
 }
 
 impl Default for DeformerUiState {
@@ -533,10 +585,40 @@ impl Default for DeformerUiState {
             bend_axis: 1,
             bend_curve_axis: 0,
             bend_angle_deg: 45.0,
+            twist_axis: 1,
+            twist_angle_deg: 90.0,
+            displace_strength: 0.15,
+            displace_scale: 2.0,
+            displace_octaves: 3,
+            displace_seed: 0,
+            displace_noise: tessel_core::DisplaceNoiseKind::Perlin,
+            displace_dir: tessel_core::DisplaceDirection::Normal,
+            solidify_thickness: 0.08,
+            solidify_offset: -1.0,
+            solidify_rim_bridge: true,
             join_source: None,
             custom_origin: [0.0, 0.0, 0.0],
             cleanup_weld_eps: 0.001,
-            preflight_max_tris: 10_000,
+            preflight_max_tris: tessel_core::GroupTypeFile::LowPoly.max_triangles_per_mesh(),
+            preflight_tier: None,
+            mod_mirror_axis: 0,
+            mod_bevel_width: 0.10,
+            mod_solidify_thickness: 0.05,
+            mod_decimate_ratio: 0.5,
+            csg_operand: None,
+            csg_op: tessel_core::CsgOperation::Union,
+            csg_delete_operand: false,
+            bridge_other: None,
+            bridge_mode: tessel_core::MeshBridgeMode::EdgeLoop,
+            bridge_segments: 2,
+            bridge_smoothness: 0.35,
+            bridge_resolution: 28,
+            bridge_blend_radius: 0.08,
+            bridge_delete_other: false,
+            unwrap_angle_deg: tessel_core::DEFAULT_AUTO_UNWRAP_ANGLE_DEG,
+            unwrap_margin: tessel_core::DEFAULT_AUTO_UNWRAP_MARGIN,
+            unwrap_conformal: true,
+            unwrap_report: None,
         }
     }
 }
@@ -547,6 +629,12 @@ struct BakeMapsUiState {
     curvature: bool,
     thickness: bool,
     normal: bool,
+    lightmap: bool,
+    vertex_gi: bool,
+    smart_noise_kind: SmartMaterialNoiseKind,
+    smart_triplanar: bool,
+    pattern_kind: ProceduralPatternKind,
+    pattern_triplanar: bool,
     resolution: u32,
     samples: u32,
     new_layer_name: String,
@@ -560,6 +648,12 @@ impl Default for BakeMapsUiState {
             curvature: false,
             thickness: false,
             normal: true,
+            lightmap: false,
+            vertex_gi: false,
+            smart_noise_kind: SmartMaterialNoiseKind::StoneGrain,
+            smart_triplanar: false,
+            pattern_kind: ProceduralPatternKind::Brick,
+            pattern_triplanar: false,
             resolution: 512,
             samples: 16,
             new_layer_name: "Layer".into(),
@@ -1074,6 +1168,38 @@ pub fn show_procedural_mesh_section(
         }
     });
 
+    ui.add_space(4.0);
+    // 6. Alpha Billboard Card (`au-025`)
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Billboard Card")
+                .strong()
+                .size(11.0)
+                .color(tokens::ON_SURFACE),
+        );
+        if ui.small_button("Options…").clicked() {
+            super::open_billboard_dialog(ui.ctx());
+        }
+        if ui.small_button("Quick Foliage").clicked() {
+            let params = tessel_core::BillboardParams {
+                material: mat,
+                preset: tessel_core::BillboardTexturePreset::Foliage,
+                style: tessel_core::BillboardStyle::Crossed,
+                ..tessel_core::BillboardParams::default()
+            };
+            super::exec_history(
+                ui.ctx(),
+                history,
+                scene,
+                Command::CreateBillboardMesh {
+                    name: "Foliage Billboard".into(),
+                    params,
+                    transform: tessel_core::Transform::default(),
+                },
+            );
+        }
+    });
+
     ui.ctx().data_mut(|d| d.insert_temp(state_id, st));
 }
 
@@ -1190,6 +1316,204 @@ pub fn show_mesh_deformers_and_pipeline_section(
                     angle_rad: st.bend_angle_deg.to_radians(),
                 },
             );
+        }
+    });
+
+    ui.add_space(4.0);
+    // 2b. Twist (Nonlinear Deform)
+    ui.label(
+        RichText::new("Twist (Nonlinear)")
+            .strong()
+            .size(11.0)
+            .color(tokens::ON_SURFACE),
+    );
+    ui.horizontal_wrapped(|ui| {
+        for ax in 0u8..3 {
+            if ui
+                .selectable_label(st.twist_axis == ax, axis_label(ax))
+                .clicked()
+            {
+                st.twist_axis = ax;
+            }
+        }
+        ui.add(
+            egui::DragValue::new(&mut st.twist_angle_deg)
+                .speed(1.0)
+                .range(-720.0..=720.0)
+                .suffix("°"),
+        );
+        if ui.small_button("Apply").clicked() {
+            if let Some(mesh) = scene.lowpoly_meshes.get(&node_id).cloned() {
+                let axis = match st.twist_axis {
+                    0 => tessel_core::math::DeformAxis::X,
+                    1 => tessel_core::math::DeformAxis::Y,
+                    _ => tessel_core::math::DeformAxis::Z,
+                };
+                match tessel_core::math::deform_mesh_twist(
+                    &mesh,
+                    &tessel_core::math::TwistDeformParams {
+                        axis,
+                        max_angle_rad: st.twist_angle_deg.to_radians(),
+                        origin_fraction: 0.5,
+                    },
+                ) {
+                    Ok(deformed) => {
+                        super::exec_history(
+                            ui.ctx(),
+                            history,
+                            scene,
+                            Command::ReplaceLowPolyMesh {
+                                node_id,
+                                mesh: Box::new(deformed),
+                            },
+                        );
+                    }
+                    Err(err) => super::push_ui_error(ui.ctx(), format!("Twist failed: {err}")),
+                }
+            }
+        }
+    });
+
+    ui.add_space(4.0);
+    // 2c. Displace Noise
+    ui.label(
+        RichText::new("Displace Noise")
+            .strong()
+            .size(11.0)
+            .color(tokens::ON_SURFACE),
+    );
+    ui.horizontal_wrapped(|ui| {
+        for (kind, lbl) in [
+            (tessel_core::DisplaceNoiseKind::Perlin, "Perlin"),
+            (tessel_core::DisplaceNoiseKind::Simplex, "Simplex"),
+        ] {
+            if ui
+                .selectable_label(st.displace_noise == kind, lbl)
+                .clicked()
+            {
+                st.displace_noise = kind;
+            }
+        }
+        for (dir, lbl) in [
+            (tessel_core::DisplaceDirection::Normal, "Nrm"),
+            (tessel_core::DisplaceDirection::Xyz, "XYZ"),
+        ] {
+            if ui.selectable_label(st.displace_dir == dir, lbl).clicked() {
+                st.displace_dir = dir;
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.add(
+            egui::DragValue::new(&mut st.displace_strength)
+                .speed(0.01)
+                .range(-10.0..=10.0)
+                .prefix("Str "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut st.displace_scale)
+                .speed(0.05)
+                .range(0.01..=100.0)
+                .prefix("Scl "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut st.displace_octaves)
+                .range(1..=6)
+                .prefix("Oct "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut st.displace_seed)
+                .range(0..=9999)
+                .prefix("Seed "),
+        );
+        if ui.small_button("Apply").clicked() {
+            super::exec_history(
+                ui.ctx(),
+                history,
+                scene,
+                Command::DisplaceMeshNoise {
+                    node_id,
+                    params: tessel_core::DisplaceNoiseParams {
+                        strength: st.displace_strength,
+                        scale: st.displace_scale,
+                        octaves: st.displace_octaves,
+                        persistence: 0.5,
+                        lacunarity: 2.0,
+                        seed: st.displace_seed,
+                        noise_type: st.displace_noise,
+                        direction: st.displace_dir,
+                        vertex_ids: None,
+                    },
+                },
+            );
+        }
+    });
+
+    ui.add_space(4.0);
+    // 2d. Solidify Shell
+    ui.label(
+        RichText::new("Solidify Shell")
+            .strong()
+            .size(11.0)
+            .color(tokens::ON_SURFACE),
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.add(
+            egui::DragValue::new(&mut st.solidify_thickness)
+                .speed(0.005)
+                .range(0.001..=5.0)
+                .prefix("Thk "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut st.solidify_offset)
+                .speed(0.05)
+                .range(-1.0..=1.0)
+                .prefix("Off "),
+        );
+        ui.checkbox(&mut st.solidify_rim_bridge, "Rim");
+        if ui.small_button("Apply").clicked() {
+            if let Some(mesh) = scene.lowpoly_meshes.get(&node_id).cloned() {
+                match tessel_core::math::solidify_mesh_shell(
+                    &mesh,
+                    &tessel_core::math::ShellSolidifyParams {
+                        thickness: st.solidify_thickness,
+                        offset: st.solidify_offset,
+                        miter_limit: 2.5,
+                        rim_bridge: st.solidify_rim_bridge,
+                        inner_material: None,
+                    },
+                ) {
+                    Ok(res) => {
+                        let tier_cap = scene
+                            .render_ref_for_node(node_id)
+                            .map(|e| e.type_file)
+                            .unwrap_or_else(|| scene.single_asset_type_file())
+                            .max_triangles_per_mesh();
+                        if tier_cap > 0 && res.mesh.triangle_count() > tier_cap {
+                            super::push_ui_error(
+                                ui.ctx(),
+                                format!(
+                                    "Solidify Shell produces {} tris, exceeding active tier cap ({tier_cap}).",
+                                    res.mesh.triangle_count()
+                                ),
+                            );
+                        } else {
+                            super::exec_history(
+                                ui.ctx(),
+                                history,
+                                scene,
+                                Command::ReplaceLowPolyMesh {
+                                    node_id,
+                                    mesh: Box::new(res.mesh),
+                                },
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        super::push_ui_error(ui.ctx(), format!("Solidify failed: {err}"));
+                    }
+                }
+            }
         }
     });
 
@@ -1360,11 +1684,16 @@ pub fn show_mesh_deformers_and_pipeline_section(
             );
         }
     });
+    let active_preflight_tier = scene.active_type_file();
+    if st.preflight_tier != Some(active_preflight_tier) {
+        st.preflight_max_tris = active_preflight_tier.preflight_default_max_triangles();
+        st.preflight_tier = Some(active_preflight_tier);
+    }
     ui.horizontal_wrapped(|ui| {
         ui.add(
             egui::DragValue::new(&mut st.preflight_max_tris)
                 .speed(100.0)
-                .range(100..=500_000)
+                .range(100..=tessel_core::ABSOLUTE_POLYGUARD_MAX_TRIANGLES)
                 .prefix("Max Tris "),
         );
         if ui
@@ -1422,6 +1751,457 @@ pub fn show_mesh_deformers_and_pipeline_section(
         );
     }
 
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+
+    // 6. Live Mirror-X & Non-Destructive Modifier Stack (`au-023`, `au-024`)
+    ui.checkbox(&mut scene.lowpoly_mirror_x, "Live Mirror-X (Symmetry)")
+        .on_hover_text(
+            "Enable live X-mirror symmetry for Edit Mode, Extrude, Inset, Paint & Sculpt",
+        );
+
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new("Modifier Stack")
+            .strong()
+            .size(11.0)
+            .color(tokens::ON_SURFACE),
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.add(
+            egui::DragValue::new(&mut st.mod_solidify_thickness)
+                .speed(0.005)
+                .range(0.005..=2.0)
+                .prefix("Sol "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut st.mod_decimate_ratio)
+                .speed(0.02)
+                .range(0.1..=0.95)
+                .prefix("Dec "),
+        );
+    });
+    ui.horizontal_wrapped(|ui| {
+        if ui.small_button("+ Mirror").clicked() {
+            super::exec_history(
+                ui.ctx(),
+                history,
+                scene,
+                Command::AddMeshModifier {
+                    node_id,
+                    modifier: tessel_core::MeshModifier::Mirror {
+                        axis: st.mod_mirror_axis,
+                        enabled: true,
+                    },
+                },
+            );
+        }
+        if ui.small_button("+ Bevel").clicked() {
+            super::exec_history(
+                ui.ctx(),
+                history,
+                scene,
+                Command::AddMeshModifier {
+                    node_id,
+                    modifier: tessel_core::MeshModifier::Bevel {
+                        width: st.mod_bevel_width,
+                        enabled: true,
+                    },
+                },
+            );
+        }
+        if ui.small_button("+ Solidify").clicked() {
+            super::exec_history(
+                ui.ctx(),
+                history,
+                scene,
+                Command::AddMeshModifier {
+                    node_id,
+                    modifier: tessel_core::MeshModifier::Solidify {
+                        thickness: st.mod_solidify_thickness,
+                        enabled: true,
+                    },
+                },
+            );
+        }
+        if ui.small_button("+ Decimate").clicked() {
+            super::exec_history(
+                ui.ctx(),
+                history,
+                scene,
+                Command::AddMeshModifier {
+                    node_id,
+                    modifier: tessel_core::MeshModifier::Decimate {
+                        ratio: st.mod_decimate_ratio,
+                        enabled: true,
+                    },
+                },
+            );
+        }
+    });
+    let modifiers_snapshot = scene
+        .lowpoly_meshes
+        .get(&node_id)
+        .map(|m| m.modifiers.clone())
+        .unwrap_or_default();
+    if modifiers_snapshot.is_empty() {
+        ui.label(
+            RichText::new("No modifiers in stack.")
+                .size(10.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+    } else {
+        let mod_count = modifiers_snapshot.len();
+        let mut pending_mod_cmd: Option<Command> = None;
+        for (idx, m) in modifiers_snapshot.iter().enumerate() {
+            let desc = match *m {
+                tessel_core::MeshModifier::Mirror { axis, enabled } => {
+                    format!(
+                        "Mirror ({}) {}",
+                        axis_label(axis),
+                        if enabled { "" } else { "[off]" }
+                    )
+                }
+                tessel_core::MeshModifier::Bevel { width, enabled } => {
+                    format!("Bevel ({width:.2}) {}", if enabled { "" } else { "[off]" })
+                }
+                tessel_core::MeshModifier::Solidify { thickness, enabled } => {
+                    format!(
+                        "Solidify ({thickness:.2}) {}",
+                        if enabled { "" } else { "[off]" }
+                    )
+                }
+                tessel_core::MeshModifier::Decimate { ratio, enabled } => {
+                    format!(
+                        "Decimate ({ratio:.2}) {}",
+                        if enabled { "" } else { "[off]" }
+                    )
+                }
+            };
+            ui.push_id(("mod_row", idx), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{}. {desc}", idx + 1)).size(10.5));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("×")
+                            .on_hover_text("Remove modifier")
+                            .clicked()
+                            && pending_mod_cmd.is_none()
+                        {
+                            pending_mod_cmd = Some(Command::RemoveMeshModifier {
+                                node_id,
+                                index: idx,
+                            });
+                        }
+                        if ui
+                            .add_enabled(idx + 1 < mod_count, egui::Button::new("↓").small())
+                            .on_hover_text("Move modifier down")
+                            .clicked()
+                            && pending_mod_cmd.is_none()
+                        {
+                            pending_mod_cmd = Some(Command::MoveMeshModifier {
+                                node_id,
+                                from_index: idx,
+                                to_index: idx + 1,
+                            });
+                        }
+                        if ui
+                            .add_enabled(idx > 0, egui::Button::new("↑").small())
+                            .on_hover_text("Move modifier up")
+                            .clicked()
+                            && pending_mod_cmd.is_none()
+                        {
+                            pending_mod_cmd = Some(Command::MoveMeshModifier {
+                                node_id,
+                                from_index: idx,
+                                to_index: idx - 1,
+                            });
+                        }
+                    });
+                });
+            });
+        }
+        if ui
+            .small_button("Apply All Modifiers")
+            .on_hover_text("Evaluate and bake all enabled modifiers into base geometry")
+            .clicked()
+            && pending_mod_cmd.is_none()
+        {
+            pending_mod_cmd = Some(Command::ApplyMeshModifiers { node_id });
+        }
+        if let Some(cmd) = pending_mod_cmd {
+            super::exec_history(ui.ctx(), history, scene, cmd);
+        }
+    }
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+
+    // 7. CSG Boolean & Bridge/Stitch (`au-024`)
+    ui.label(
+        RichText::new("CSG Boolean")
+            .strong()
+            .size(11.0)
+            .color(tokens::ON_SURFACE),
+    );
+    if other_meshes.is_empty() {
+        ui.label(
+            RichText::new("Add a second Low-Poly mesh for Boolean / Bridge.")
+                .size(10.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+    } else {
+        if st
+            .csg_operand
+            .is_none_or(|oid| !other_meshes.iter().any(|(id, _)| *id == oid))
+        {
+            st.csg_operand = other_meshes.first().map(|(id, _)| *id);
+        }
+        let op_lbl = st
+            .csg_operand
+            .and_then(|oid| other_meshes.iter().find(|(id, _)| *id == oid))
+            .map(|(_, name)| name.as_str())
+            .unwrap_or("Operand");
+        ui.horizontal_wrapped(|ui| {
+            egui::ComboBox::from_id_salt(("ux4_csg_operand", node_id))
+                .width(105.0)
+                .selected_text(op_lbl)
+                .show_ui(ui, |ui| {
+                    for (id, name) in &other_meshes {
+                        ui.selectable_value(&mut st.csg_operand, Some(*id), name);
+                    }
+                });
+            for (lbl, op) in [
+                ("Union", tessel_core::CsgOperation::Union),
+                ("Diff", tessel_core::CsgOperation::Difference),
+                ("Isect", tessel_core::CsgOperation::Intersection),
+            ] {
+                if ui.selectable_label(st.csg_op == op, lbl).clicked() {
+                    st.csg_op = op;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut st.csg_delete_operand, "Delete Operand");
+            if ui.small_button("Run Boolean").clicked() {
+                if let Some(operand_node_id) = st.csg_operand {
+                    super::exec_history(
+                        ui.ctx(),
+                        history,
+                        scene,
+                        Command::BooleanLowPolyMesh {
+                            target_node_id: node_id,
+                            operand_node_id,
+                            operation: st.csg_op,
+                            delete_operand: st.csg_delete_operand,
+                            output_name: None,
+                        },
+                    );
+                }
+            }
+        });
+    }
+
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new("Bridge / Stitch")
+            .strong()
+            .size(11.0)
+            .color(tokens::ON_SURFACE),
+    );
+    if st
+        .bridge_other
+        .is_some_and(|oid| !other_meshes.iter().any(|(id, _)| *id == oid))
+    {
+        st.bridge_other = None;
+    }
+    let bridge_tier = scene
+        .render_ref_for_node(node_id)
+        .map(|e| e.type_file)
+        .unwrap_or_else(|| scene.single_asset_type_file());
+    let allow_sdf_remesh = !bridge_tier.is_poly() || bridge_tier.allows_volumetric_sdf_remesh();
+    if !allow_sdf_remesh && st.bridge_mode == tessel_core::MeshBridgeMode::VoxelRemesh {
+        st.bridge_mode = tessel_core::MeshBridgeMode::EdgeLoop;
+    }
+    let bridge_lbl = st
+        .bridge_other
+        .and_then(|oid| other_meshes.iter().find(|(id, _)| *id == oid))
+        .map(|(_, name)| name.as_str())
+        .unwrap_or("Self (same mesh)");
+    ui.horizontal_wrapped(|ui| {
+        egui::ComboBox::from_id_salt(("ux4_bridge_other", node_id))
+            .width(115.0)
+            .selected_text(bridge_lbl)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut st.bridge_other, None, "Self (same mesh)");
+                for (id, name) in &other_meshes {
+                    ui.selectable_value(&mut st.bridge_other, Some(*id), name);
+                }
+            });
+        if ui
+            .selectable_label(
+                st.bridge_mode == tessel_core::MeshBridgeMode::EdgeLoop,
+                "EdgeLoop (Poly)",
+            )
+            .clicked()
+        {
+            st.bridge_mode = tessel_core::MeshBridgeMode::EdgeLoop;
+        }
+        ui.add_enabled_ui(allow_sdf_remesh, |ui| {
+            if ui
+                .selectable_label(
+                    st.bridge_mode == tessel_core::MeshBridgeMode::VoxelRemesh,
+                    "SDF Remesh (Volumetric)",
+                )
+                .on_hover_text(if allow_sdf_remesh {
+                    "Volumetric voxel-grid SDF union & remesh (available on Low-Mid-Poly..Mid-High-Poly)"
+                } else {
+                    "Volumetric SDF Remesh is restricted from pure Low-Poly tier (use EdgeLoop stitching or upgrade tier)"
+                })
+                .clicked()
+            {
+                st.bridge_mode = tessel_core::MeshBridgeMode::VoxelRemesh;
+            }
+        });
+    });
+    ui.horizontal_wrapped(|ui| {
+        if st.bridge_mode == tessel_core::MeshBridgeMode::EdgeLoop {
+            ui.add(
+                egui::DragValue::new(&mut st.bridge_segments)
+                    .range(1..=tessel_core::MAX_BRIDGE_SEGMENTS)
+                    .prefix("Seg "),
+            );
+            ui.add(
+                egui::DragValue::new(&mut st.bridge_smoothness)
+                    .speed(0.02)
+                    .range(0.0..=1.0)
+                    .prefix("Smooth "),
+            );
+        } else {
+            ui.add(
+                egui::DragValue::new(&mut st.bridge_resolution)
+                    .range(
+                        tessel_core::MIN_BRIDGE_REMESH_RESOLUTION
+                            ..=tessel_core::MAX_BRIDGE_REMESH_RESOLUTION,
+                    )
+                    .prefix("Res "),
+            );
+            ui.add(
+                egui::DragValue::new(&mut st.bridge_blend_radius)
+                    .speed(0.01)
+                    .range(0.0..=2.0)
+                    .prefix("Blend "),
+            );
+        }
+        if st.bridge_other.is_some() {
+            ui.checkbox(&mut st.bridge_delete_other, "Del Other");
+        }
+        if ui.small_button("Run Bridge").clicked() {
+            let params = tessel_core::MeshBridgeParams {
+                mode: st.bridge_mode,
+                segments: st.bridge_segments,
+                smoothness: st.bridge_smoothness,
+                resolution: st.bridge_resolution,
+                blend_radius: st.bridge_blend_radius,
+                ..tessel_core::MeshBridgeParams::default()
+            };
+            let tier_cap = Some(bridge_tier.max_triangles_per_mesh()).filter(|&c| c > 0);
+            let blocked = scene
+                .lowpoly_meshes
+                .get(&node_id)
+                .is_some_and(|target_mesh| {
+                    let other_mesh = st
+                        .bridge_other
+                        .and_then(|oid| scene.lowpoly_meshes.get(&oid))
+                        .map(|m| m.as_ref());
+                    let report = tessel_core::evaluate_bridge_remesh_guard(
+                        target_mesh,
+                        other_mesh,
+                        &params,
+                        tier_cap,
+                    );
+                    super::report_polyguard_warnings(ui.ctx(), &report)
+                });
+            if !blocked {
+                super::exec_history(
+                    ui.ctx(),
+                    history,
+                    scene,
+                    Command::BridgeLowPolyMeshes {
+                        target_node_id: node_id,
+                        other_node_id: st.bridge_other,
+                        params,
+                        delete_other: st.bridge_other.is_some() && st.bridge_delete_other,
+                        output_name: None,
+                    },
+                );
+            }
+        }
+    });
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+
+    // 8. Auto-Unwrap UV (`au-026`)
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Auto-Unwrap UV")
+                .strong()
+                .size(11.0)
+                .color(tokens::ON_SURFACE),
+        );
+        if ui.small_button("Dialog…").clicked() {
+            super::open_auto_unwrap_dialog(ui.ctx());
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.add(
+            egui::DragValue::new(&mut st.unwrap_angle_deg)
+                .speed(1.0)
+                .range(
+                    tessel_core::MIN_AUTO_UNWRAP_ANGLE_DEG..=tessel_core::MAX_AUTO_UNWRAP_ANGLE_DEG,
+                )
+                .suffix("°")
+                .prefix("Ang "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut st.unwrap_margin)
+                .speed(0.002)
+                .range(0.0..=tessel_core::MAX_AUTO_UNWRAP_MARGIN)
+                .prefix("Mrg "),
+        );
+        ui.checkbox(&mut st.unwrap_conformal, "LSCM");
+        if ui.small_button("Unwrap").clicked() {
+            let params = tessel_core::AutoUnwrapParams {
+                angle_limit_deg: st.unwrap_angle_deg,
+                island_margin: st.unwrap_margin,
+                conformal: st.unwrap_conformal,
+                ..tessel_core::AutoUnwrapParams::default()
+            };
+            super::exec_history(
+                ui.ctx(),
+                history,
+                scene,
+                Command::AutoUnwrapMesh { node_id, params },
+            );
+            if let Some(m) = scene.lowpoly_meshes.get(&node_id) {
+                let audit = tessel_core::audit_mesh_uvs(m);
+                st.unwrap_report = Some(format!(
+                    "UV: {} faces, {} overlaps, {:.1}% cov",
+                    audit.face_count,
+                    audit.overlapping_triangles,
+                    audit.uv_coverage * 100.0
+                ));
+            }
+        }
+    });
+    if let Some(ref rep) = st.unwrap_report {
+        ui.label(RichText::new(rep).size(10.0).color(tokens::PRIMARY));
+    }
+
     ui.ctx().data_mut(|d| d.insert_temp(state_id, st));
 }
 
@@ -1438,7 +2218,29 @@ pub fn show_paint_layers_and_bake_section(
         .data(|d| d.get_temp::<BakeMapsUiState>(state_id))
         .unwrap_or_default();
 
-    // 1. 3D Texture Paint Layers
+    // 1. 3D Texture Paint Layers & Soft-Paint Brush (`au-025`)
+    let mut brush = super::get_paint_brush_settings(ui.ctx());
+    ui.label(
+        RichText::new("Soft-Paint Brush")
+            .strong()
+            .size(11.0)
+            .color(tokens::ON_SURFACE),
+    );
+    ui.horizontal_wrapped(|ui| {
+        for curve in tessel_core::SculptFalloff::ALL {
+            if ui
+                .selectable_label(brush.falloff == curve, curve.label())
+                .clicked()
+            {
+                brush.falloff = curve;
+            }
+        }
+    });
+    ui.add(egui::Slider::new(&mut brush.hardness, 0.05..=1.0).text("Hardness"));
+    ui.add(egui::Slider::new(&mut brush.opacity, 0.05..=1.0).text("Opacity"));
+    super::set_paint_brush_settings(ui.ctx(), brush);
+
+    ui.add_space(4.0);
     ui.label(
         RichText::new("3D Paint Layers")
             .strong()
@@ -1596,20 +2398,149 @@ pub fn show_paint_layers_and_bake_section(
         st.last_status = updated.last_status;
     }
 
+    // 1b. Smart Material & Procedural Pattern Fill (au-021)
     ui.label(
-        RichText::new("Bake Surface Maps")
+        RichText::new("Smart Material & Pattern Fill")
+            .strong()
+            .size(11.0)
+            .color(tokens::ON_SURFACE),
+    );
+    ui.horizontal_wrapped(|ui| {
+        egui::ComboBox::from_id_salt(("s4_smart_noise_kind", node_id))
+            .width(105.0)
+            .selected_text(format!("{:?}", st.smart_noise_kind))
+            .show_ui(ui, |ui| {
+                for kind in [
+                    SmartMaterialNoiseKind::None,
+                    SmartMaterialNoiseKind::StoneGrain,
+                    SmartMaterialNoiseKind::Plaster,
+                    SmartMaterialNoiseKind::Wood,
+                    SmartMaterialNoiseKind::OrganicMuscle,
+                ] {
+                    ui.selectable_value(&mut st.smart_noise_kind, kind, format!("{kind:?}"));
+                }
+            });
+        ui.checkbox(&mut st.smart_triplanar, "Triplanar");
+        if ui
+            .add_enabled(!bake_busy, egui::Button::new("Smart Mat").small())
+            .on_hover_text("Generate procedural wear/AO Smart Material texture")
+            .clicked()
+        {
+            let base_col = scene
+                .palette
+                .get(scene.active_color)
+                .map(|e| e.color)
+                .unwrap_or(tessel_core::Rgba8::rgb(176, 176, 184));
+            let mut params = SmartMaterialParams::from_base(base_col);
+            params.resolution = st.resolution.min(1024);
+            params.noise_kind = st.smart_noise_kind;
+            params.triplanar = st.smart_triplanar;
+            ui.ctx().data_mut(|d| d.insert_temp(state_id, st.clone()));
+            spawn_async_smart_mat_job(ui.ctx(), scene, node_id, params);
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        egui::ComboBox::from_id_salt(("s4_pattern_kind", node_id))
+            .width(105.0)
+            .selected_text(st.pattern_kind.as_str())
+            .show_ui(ui, |ui| {
+                for kind in [
+                    ProceduralPatternKind::Brick,
+                    ProceduralPatternKind::Shingles,
+                    ProceduralPatternKind::Cobblestone,
+                    ProceduralPatternKind::Stripes,
+                ] {
+                    ui.selectable_value(&mut st.pattern_kind, kind, kind.as_str());
+                }
+            });
+        ui.checkbox(&mut st.pattern_triplanar, "Triplanar");
+        if ui
+            .small_button("Pattern Fill")
+            .on_hover_text("Generate procedural brick/shingles/cobblestone/stripes texture")
+            .clicked()
+        {
+            let base_col = scene
+                .palette
+                .get(scene.active_color)
+                .map(|e| e.color)
+                .unwrap_or(tessel_core::Rgba8::rgb(160, 96, 76));
+            let mut params = PatternFillParams::from_primary(st.pattern_kind, base_col);
+            params.resolution = st.resolution.min(1024);
+            params.triplanar = st.pattern_triplanar;
+            let mesh_opt = scene.lowpoly_meshes.get(&node_id).map(|v| &**v);
+            match generate_pattern_texture(mesh_opt, &params) {
+                Ok(out) => {
+                    super::exec_history(
+                        ui.ctx(),
+                        history,
+                        scene,
+                        Command::SetMeshTexture {
+                            node_id,
+                            texture: Some(out.albedo),
+                        },
+                    );
+                    st.last_status = Some(format!(
+                        "Pattern '{}' ({}px) applied",
+                        st.pattern_kind.as_str(),
+                        params.resolution
+                    ));
+                }
+                Err(err) => {
+                    super::push_ui_error(ui.ctx(), format!("Pattern Fill failed: {err}"));
+                }
+            }
+        }
+    });
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+
+    // 2. Full Bake Maps (AO, Curvature, Thickness, Normal, GI Lightmap, Vertex GI)
+    let bake_tier = scene
+        .render_ref_for_node(node_id)
+        .map(|e| e.type_file)
+        .unwrap_or_else(|| scene.single_asset_type_file());
+    let allows_dense_bake =
+        !bake_tier.is_poly() || bake_tier.allows_dense_sculpt_or_smooth_subdivide();
+    if !allows_dense_bake {
+        st.curvature = false;
+        st.thickness = false;
+        st.normal = false;
+    }
+    ui.label(
+        RichText::new("Bake Surface & GI Maps")
             .strong()
             .size(11.0)
             .color(tokens::ON_SURFACE),
     );
     ui.horizontal_wrapped(|ui| {
         ui.checkbox(&mut st.ao, "AO");
-        ui.checkbox(&mut st.curvature, "Curv")
-            .on_hover_text("Exports curvature PNG to default export folder");
-        ui.checkbox(&mut st.thickness, "Thick")
-            .on_hover_text("Exports thickness PNG to default export folder");
-        ui.checkbox(&mut st.normal, "Normal");
+        ui.add_enabled(
+            allows_dense_bake,
+            egui::Checkbox::new(&mut st.curvature, "Curv"),
+        )
+        .on_hover_text("Exports curvature PNG to default export folder (Low-Mid-Poly+)");
+        ui.add_enabled(
+            allows_dense_bake,
+            egui::Checkbox::new(&mut st.thickness, "Thick"),
+        )
+        .on_hover_text("Exports thickness PNG to default export folder (Low-Mid-Poly+)");
+        ui.add_enabled(
+            allows_dense_bake,
+            egui::Checkbox::new(&mut st.normal, "Normal"),
+        )
+        .on_hover_text("Tangent-space normal map baking (Low-Mid-Poly+)");
+        ui.checkbox(&mut st.lightmap, "GI Lightmap");
+        ui.checkbox(&mut st.vertex_gi, "Vertex GI");
     });
+    if !allows_dense_bake {
+        ui.label(
+            RichText::new("Low-Poly tier: AO / GI Lightmap / Vertex GI active; upgrade to Low-Mid-Poly+ for Normal / Curvature / Thickness.")
+                .size(9.5)
+                .color(tokens::ON_SURFACE_VARIANT),
+        );
+    }
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("Res:").size(10.5));
         for res in [256u32, 512, 1024, 2048, 4096] {
@@ -1645,19 +2576,42 @@ pub fn show_paint_layers_and_bake_section(
         if st.normal {
             maps.push(BakeMapKind::Normal);
         }
+        if st.lightmap {
+            maps.push(BakeMapKind::Lightmap);
+        }
+        if st.vertex_gi {
+            maps.push(BakeMapKind::VertexGi);
+        }
         if maps.is_empty() {
             st.last_status = Some("Select at least one map to bake.".into());
         } else {
-            let params = BakeParams {
-                resolution: st.resolution,
-                samples: st.samples,
-                maps,
-                ..BakeParams::default()
-            };
-            ui.ctx().data_mut(|d| d.insert_temp(state_id, st.clone()));
-            spawn_async_bake_job(ui.ctx(), scene, node_id, params);
-            if let Some(updated) = ui.ctx().data(|d| d.get_temp::<BakeMapsUiState>(state_id)) {
-                st.last_status = updated.last_status;
+            let tri_count = scene
+                .lowpoly_meshes
+                .get(&node_id)
+                .map_or(0, |m| m.triangle_count());
+            let ray_maps = u32::from(st.ao) + u32::from(st.curvature) + u32::from(st.thickness);
+            let pg = tessel_core::evaluate_texture_bake_guard(
+                "mesh_bake_maps",
+                tri_count,
+                st.resolution,
+                st.samples,
+                ray_maps,
+                None,
+            );
+            if super::report_polyguard_warnings(ui.ctx(), &pg) {
+                st.last_status = pg.warnings.first().map(|w| w.message.clone());
+            } else {
+                let params = BakeParams {
+                    resolution: st.resolution,
+                    samples: st.samples,
+                    maps,
+                    ..BakeParams::default()
+                };
+                ui.ctx().data_mut(|d| d.insert_temp(state_id, st.clone()));
+                spawn_async_bake_job(ui.ctx(), scene, node_id, params);
+                if let Some(updated) = ui.ctx().data(|d| d.get_temp::<BakeMapsUiState>(state_id)) {
+                    st.last_status = updated.last_status;
+                }
             }
         }
     }

@@ -14,6 +14,12 @@ pub enum IoError {
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
 
+    #[error("MessagePack encoding error: {0}")]
+    MsgPackEncode(#[from] rmp_serde::encode::Error),
+
+    #[error("MessagePack decoding error: {0}")]
+    MsgPackDecode(#[from] rmp_serde::decode::Error),
+
     #[error("ZIP archive error: {0}")]
     Zip(#[from] zip::result::ZipError),
 
@@ -25,6 +31,25 @@ pub enum IoError {
 
     #[error("invalid file format: {0}")]
     InvalidFormat(String),
+
+    #[error("legacy .tessel v{schema_version} (ZIP+JSON) archive is not supported by the modular v3 loader; run the Tessel Converter first")]
+    LegacyFormatRequiresConverter { schema_version: u32 },
+
+    #[error("invalid modular bundle layout: {0}")]
+    InvalidBundleLayout(String),
+
+    #[error("type_file violation in '{group_path}' ({type_file}): {detail}")]
+    GroupTypeViolation {
+        group_path: String,
+        type_file: String,
+        detail: String,
+    },
+
+    #[error("cannot import a .tesselstudio bundle inside another .tesselstudio workspace: '{0}'")]
+    UnsupportedNestedStudioImport(String),
+
+    #[error("core scene error: {0}")]
+    Core(#[from] tessel_core::CoreError),
 
     #[error("unsupported project schema version {0}; please update Tessel")]
     UnsupportedSchemaVersion(u32),

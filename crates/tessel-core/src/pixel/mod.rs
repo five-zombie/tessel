@@ -8,6 +8,6 @@ pub use canvas::{
 };
 pub use layer::{with_pixel_decode_budget, PixelLayer};
 pub use nano::{
-    FrameIndex, LayerId, PixelCoord, PixelEdit, PixelRect, PixelTileSnapshot, PixelTool,
-    Symmetry2D, PIXEL_TILE_SIZE,
+    FrameIndex, LayerId, PixelClipboard, PixelCoord, PixelEdit, PixelFlipAxis, PixelRect,
+    PixelTileSnapshot, PixelTool, Symmetry2D, MAX_PIXEL_BRUSH_SIZE, PIXEL_TILE_SIZE,
 };

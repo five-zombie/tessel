@@ -3,14 +3,17 @@ name = "tessel-render"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [dependencies]
 bytemuck.workspace = true
 glam.workspace = true
 image.workspace = true
-tessel-core = { path = "../tessel-core" }
+rayon.workspace = true
+tessel-core = { path = "../tessel-core", features = ["parallel"] }
 thiserror.workspace = true
 tracing.workspace = true
+webp.workspace = true
 wgpu.workspace = true
 
 [dev-dependencies]

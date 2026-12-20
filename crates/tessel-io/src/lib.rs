@@ -1,3 +1,4 @@
+pub mod bundle;
 pub mod error;
 pub mod gltf;
 pub mod mesh_io;
@@ -19,12 +20,30 @@ use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use tessel_core::{NodeId, SceneState};
 
+pub use bundle::{
+    cleanup_legacy_palette, convert_legacy_tessel, detect_legacy_zip_archive,
+    export_modular_group_bytes, export_modular_studio, import_module_into_scene,
+    inspect_bundle_kind, load_asset_bundle, load_modular_bundle, load_studio_bundle,
+    prepare_module_import, save_asset_bundle, save_modular_bundle, save_studio_bundle,
+    save_studio_bundle_and_mark_clean, BundleKind, BundleSaveReport, ContextualGroupPlacement,
+    GodotGroupManifestEntry, GodotStudioManifest, GodotVisibilityRange, ImportedSourceKind,
+    LegacyConversionOptions, LegacyConversionReport, LoadedBundle, ModularExportFormat,
+    ModularExportOptions, ModularExportReport, ModuleImportOptions, ModuleImportReport,
+    ModuleImportTarget, PreparedModuleImport, SaveBundleOptions, ASSET_FORMAT_ID,
+    BUNDLE_SCHEMA_VERSION, DEFAULT_GODOT_MANIFEST_FILENAME, DEFAULT_ZSTD_LEVEL,
+    FAST_AUTOSAVE_ZSTD_LEVEL, GODOT_MODULAR_MANIFEST_FORMAT, GODOT_MODULAR_MANIFEST_SCHEMA_VERSION,
+    MAX_MODULAR_POLY_TRIANGLES, STUDIO_FORMAT_ID,
+};
 pub use error::IoError;
-pub use gltf::{export_glb_bytes, export_glb_bytes_with_options};
+pub use gltf::{
+    export_glb_bytes, export_glb_bytes_with_glb_options, export_glb_bytes_with_options,
+    export_glb_with_metadata, AtlasMergeSummary, GlbExportMetadata, GlbExportOptions, GlbPngCache,
+};
 pub use mesh_io::{
     export_obj_string, export_obj_string_with_options, export_stl_bytes,
-    export_stl_bytes_with_options, import_glb_bytes, import_glb_rig_bytes, import_mesh_from_path,
-    import_mesh_texture_from_path, import_obj_str,
+    export_stl_bytes_with_options, import_glb_bytes, import_glb_module_bytes, import_glb_rig_bytes,
+    import_mesh_from_path, import_mesh_texture_from_path, import_obj_parts_str, import_obj_str,
+    ImportedGlbModule, ImportedGlbPart,
 };
 pub use prefab::{
     decode_prefab_json, encode_prefab_json, extract_prefab_from_scene, list_prefabs_in_dir,
@@ -45,7 +64,7 @@ pub use sprite::{
     GifExportOptions, SpriteSheetMetadata, SpriteSheetOptions,
 };
 pub use vat::{export_vat_bundle, export_vat_bundle_in_sandbox, VatExportReport};
-pub use vox::{export_vox_bytes, import_vox_bytes};
+pub use vox::{export_vox_bytes, import_vox_bytes, import_vox_from_path};
 pub use workspace::{
     create_workspace_dir, list_workspace_files, move_workspace_file, resolve_sandbox_file_path,
     resolve_workspace_path, WorkspaceEntry, WorkspaceFileEntry, MAX_ACTIVE_WORKSPACES,
@@ -262,6 +281,24 @@ fn compute_visible_3d_bounds(scene: &SceneState) -> Option<(Vec3, Vec3)> {
                 any = true;
             }
         }
+        if let Some(instances) = scene.mesh_instances.get(node_id) {
+            for tr in instances {
+                let inst_mat = glam::Mat4::from_scale_rotation_translation(
+                    tr.scale,
+                    tessel_core::safe_quat_normalize(tr.rotation),
+                    tr.translation,
+                );
+                let combined = mat * inst_mat;
+                for &v in &mesh.vertices {
+                    let wp = combined.transform_point3(v);
+                    if wp.is_finite() {
+                        bmin = bmin.min(wp);
+                        bmax = bmax.max(wp);
+                        any = true;
+                    }
+                }
+            }
+        }
     }
 
     (any && bmin.is_finite() && bmax.is_finite()).then_some((bmin, bmax))
@@ -331,6 +368,7 @@ pub(crate) fn prepare_scene_for_export<'a>(
             }
         }
         cloned.voxel_volumes.retain(|id, _| subtree.contains(id));
+        cloned.voxel_flipbooks.retain(|id, _| subtree.contains(id));
         cloned.lowpoly_meshes.retain(|id, _| subtree.contains(id));
         cloned.nodes.retain(|id, _| keep_nodes.contains(id));
         cloned.node_extras.retain(|id, _| keep_nodes.contains(id));
@@ -341,6 +379,8 @@ pub(crate) fn prepare_scene_for_export<'a>(
         if let Some(rig) = cloned.character_rig.as_mut() {
             rig.bindings.retain(|b| subtree.contains(&b.node_id));
             rig.unrigged_nodes.retain(|id| subtree.contains(id));
+            rig.smooth_skinned_voxel_nodes
+                .retain(|id| subtree.contains(id));
             rig.node_bone_masks.retain(|id, _| subtree.contains(id));
             rig.node_visibility.retain(|id, _| keep_nodes.contains(id));
             rig.node_transform_overrides
@@ -362,8 +402,14 @@ pub(crate) fn prepare_scene_for_export<'a>(
             let any_skinned_geom = cloned
                 .voxel_volumes
                 .keys()
-                .chain(cloned.lowpoly_meshes.keys())
-                .any(|&id| rig.should_skin_node(id));
+                .map(|&id| (id, tessel_core::NodeKind::VoxelVolume))
+                .chain(
+                    cloned
+                        .lowpoly_meshes
+                        .keys()
+                        .map(|&id| (id, tessel_core::NodeKind::LowPolyMesh)),
+                )
+                .any(|(id, kind)| rig.should_skin_node_with_kind(id, kind));
             let any_bone_parent_switch = rig
                 .node_parent_overrides
                 .values()
@@ -534,11 +580,33 @@ pub(crate) fn prepare_scene_for_export<'a>(
     })
 }
 
+/// Per-LOD exported file summary returned when `generate_lods` is enabled on `.glb` export (`D3b`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LodExportEntry {
+    pub level: usize,
+    pub ratio: f32,
+    pub output_path: String,
+    pub file_size_bytes: usize,
+    pub triangles: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportReport {
     pub output_path: String,
     pub file_size_bytes: usize,
     pub triangles: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lod_outputs: Vec<LodExportEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atlas_merged_textures: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atlas_dimensions: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instanced_nodes_exported: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unique_mesh_count: Option<usize>,
 }
 
 /// Validates that `filename` is a safe relative path without parent traversal (`..`),
@@ -627,8 +695,81 @@ pub fn resolve_safe_export_path(allowed_dir: &Path, filename: &str) -> Result<Pa
             }
             probe = parent;
         }
+    } else {
+        // `allowed_dir` does not exist yet (or is a dangling symlink): still reject any symlink
+        // on `allowed_dir` itself or any existing component up to `joined` (`D13-02`).
+        let mut probe = joined.as_path();
+        loop {
+            if let Ok(meta) = std::fs::symlink_metadata(probe) {
+                if meta.file_type().is_symlink() {
+                    let safe_name = workspace::sanitize_log_path(trimmed);
+                    tracing::warn!(
+                        filename = %safe_name,
+                        "Blocked export path traversing a symlink before allowed directory creation"
+                    );
+                    return Err(IoError::ExportPathDenied(
+                        "symlink escapes allowed directory".into(),
+                    ));
+                }
+            }
+            if probe == allowed_dir {
+                break;
+            }
+            let Some(parent) = probe.parent() else {
+                break;
+            };
+            if parent.as_os_str().is_empty() {
+                break;
+            }
+            probe = parent;
+        }
     }
     Ok(joined)
+}
+
+/// Reads a regular, non-symlink file from disk with a strict streaming byte cap (`D13-01`).
+/// Rejects symlinks, non-regular files (directories/FIFOs), and files exceeding `max_bytes`
+/// without TOCTOU unbounded `fs::read`.
+pub(crate) fn read_regular_file_bounded_checked(
+    path: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>, IoError> {
+    use std::io::Read as _;
+    let pre_meta = fs::symlink_metadata(path)?;
+    if pre_meta.file_type().is_symlink() {
+        return Err(IoError::ExportPathDenied(format!(
+            "cannot read {label} through a symlink"
+        )));
+    }
+    if !pre_meta.is_file() {
+        return Err(IoError::InvalidFormat(format!(
+            "{label} path is not a regular file"
+        )));
+    }
+    if pre_meta.len() > max_bytes {
+        return Err(IoError::PayloadTooLarge(format!(
+            "{label} exceeds {} byte safety limit",
+            max_bytes
+        )));
+    }
+    let file = fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(IoError::InvalidFormat(format!(
+            "{label} path is not a regular file"
+        )));
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(IoError::PayloadTooLarge(format!(
+            "{label} exceeds {} byte safety limit",
+            max_bytes
+        )));
+    }
+    Ok(bytes)
 }
 
 pub(crate) fn unique_temp_suffix() -> String {
@@ -822,10 +963,88 @@ pub fn export_scene_to_dir_in_sandbox(
     opts: ExportOptions,
     is_workspace: bool,
 ) -> Result<ExportReport, IoError> {
+    export_scene_to_dir_in_sandbox_with_glb_options(
+        scene,
+        root_dir,
+        filename,
+        format,
+        GlbExportOptions::from_export_options(opts),
+        is_workspace,
+    )
+}
+
+fn lod_sibling_filename(filename: &str, level: usize) -> String {
+    if let Some(stem) = filename.strip_suffix(".glb") {
+        format!("{stem}_lod{level}.glb")
+    } else if let Some(stem) = filename.strip_suffix(".GLB") {
+        format!("{stem}_lod{level}.glb")
+    } else {
+        format!("{filename}_lod{level}.glb")
+    }
+}
+
+/// Exports the current scene in `format` inside `root_dir` honoring extended [`GlbExportOptions`]
+/// (`generate_lods`, `merge_texture_atlas`, `preserve_instances`, `split_palette_materials`,
+/// `deduplicate_vertices`, `quantize_mesh`, `D3b`).
+pub fn export_scene_to_dir_in_sandbox_with_glb_options(
+    scene: &SceneState,
+    root_dir: &Path,
+    filename: &str,
+    format: ExportFormat,
+    glb_opts: GlbExportOptions,
+    is_workspace: bool,
+) -> Result<ExportReport, IoError> {
+    let opts = glb_opts.base;
     let target = resolve_sandbox_file_path(root_dir, filename, is_workspace)?;
 
+    let mut glb_meta: Option<GlbExportMetadata> = None;
+    let mut lod_outputs: Vec<LodExportEntry> = Vec::new();
     let (bytes, triangles) = match format {
-        ExportFormat::Glb => export_glb_bytes_with_options(scene, opts)?,
+        ExportFormat::Glb => {
+            let mut png_cache = GlbPngCache::default();
+            let normalized_lods = if glb_opts.generate_lods.is_empty() {
+                Vec::new()
+            } else {
+                tessel_core::normalize_lod_ratios(&glb_opts.generate_lods).map_err(|_| {
+                    IoError::InvalidFormat(
+                        "generate_lods must contain 1..=6 finite ratios in 0.05..=1.0".into(),
+                    )
+                })?
+            };
+            let (primary_bytes, meta) =
+                export_glb_with_metadata(scene, glb_opts.clone(), Some(&mut png_cache))?;
+            let primary_tris = meta.triangles;
+            let primary_size = primary_bytes.len();
+            glb_meta = Some(meta);
+
+            if normalized_lods.len() > 1 {
+                lod_outputs.push(LodExportEntry {
+                    level: 0,
+                    ratio: normalized_lods[0],
+                    output_path: target.display().to_string(),
+                    file_size_bytes: primary_size,
+                    triangles: primary_tris,
+                });
+                for (level, &ratio) in normalized_lods.iter().enumerate().skip(1) {
+                    let sib_name = lod_sibling_filename(filename, level);
+                    let sib_target = resolve_sandbox_file_path(root_dir, &sib_name, is_workspace)?;
+                    let mut single_opts = glb_opts.clone();
+                    single_opts.generate_lods = vec![ratio];
+                    let (lod_bytes, lod_meta) =
+                        export_glb_with_metadata(scene, single_opts, Some(&mut png_cache))?;
+                    write_sandbox_bytes_atomic(root_dir, &sib_target, &lod_bytes, is_workspace)?;
+                    lod_outputs.push(LodExportEntry {
+                        level,
+                        ratio,
+                        output_path: sib_target.display().to_string(),
+                        file_size_bytes: lod_bytes.len(),
+                        triangles: lod_meta.triangles,
+                    });
+                }
+            }
+
+            (primary_bytes, primary_tris)
+        }
         ExportFormat::Obj => {
             let (s, tris) = export_obj_string_with_options(scene, opts)?;
             (s.into_bytes(), tris)
@@ -895,6 +1114,7 @@ pub fn export_scene_to_dir_in_sandbox(
         selected_only = opts.selected_only,
         file_size_bytes = size,
         triangles,
+        lod_count = lod_outputs.len(),
         output_path = %target.display(),
         "Exported scene"
     );
@@ -902,6 +1122,16 @@ pub fn export_scene_to_dir_in_sandbox(
         output_path: target.display().to_string(),
         file_size_bytes: size,
         triangles,
+        lod_outputs,
+        atlas_merged_textures: glb_meta
+            .filter(|m| m.atlas_merged_textures > 0)
+            .map(|m| m.atlas_merged_textures),
+        atlas_dimensions: glb_meta.and_then(|m| m.atlas_dimensions),
+        instanced_nodes_exported: glb_meta
+            .filter(|m| m.instanced_node_count > 0)
+            .map(|m| m.instanced_node_count),
+        material_count: glb_meta.map(|m| m.material_count),
+        unique_mesh_count: glb_meta.map(|m| m.unique_mesh_count),
     })
 }
 
@@ -1030,10 +1260,7 @@ mod tests {
         let hero_id = scene.selected_node.unwrap();
         let mut morph_deltas = std::collections::BTreeMap::new();
         morph_deltas.insert(0usize, Vec3::new(0.0, 1.0, 0.0));
-        scene
-            .lowpoly_meshes
-            .get_mut(&hero_id)
-            .unwrap()
+        tessel_core::LowPolyMesh::cow_mut(scene.lowpoly_meshes.get_mut(&hero_id).unwrap())
             .morphs
             .push(tessel_core::MorphTarget {
                 name: "LiftY".into(),
@@ -1485,6 +1712,54 @@ mod tests {
         let safe = resolve_safe_export_path(&root, "nested/shot.png").unwrap();
         write_export_bytes_atomic(&root, &safe, b"hello-atomic").unwrap();
         assert_eq!(fs::read(&safe).unwrap(), b"hello-atomic");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn d13_01_02_loaders_and_nonexistent_export_root_reject_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("tessel_io_d13_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let real_obj = root.join("real.obj");
+        fs::write(&real_obj, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        let link_obj = root.join("link.obj");
+        symlink(&real_obj, &link_obj).unwrap();
+
+        // D13-01: Disk loaders must refuse symlinks.
+        assert!(matches!(
+            import_mesh_from_path(&link_obj, tessel_core::PaletteIndex::DEFAULT_ACTIVE),
+            Err(IoError::ExportPathDenied(_))
+        ));
+        assert!(matches!(
+            import_mesh_texture_from_path(&link_obj),
+            Err(IoError::ExportPathDenied(_))
+        ));
+        assert!(matches!(
+            load_tessel_project(&link_obj),
+            Err(IoError::ExportPathDenied(_))
+        ));
+        assert!(matches!(
+            load_prefab(&link_obj),
+            Err(IoError::ExportPathDenied(_))
+        ));
+        // D21-01: VOX disk loader also refuses symlinks.
+        assert!(matches!(
+            import_vox_from_path(&link_obj),
+            Err(IoError::ExportPathDenied(_))
+        ));
+
+        // D13-02: resolve_safe_export_path rejects dangling symlink allowed_dir before creation.
+        let dangling_dir = root.join("dangling_allowed");
+        symlink(root.join("missing_target"), &dangling_dir).unwrap();
+        assert!(matches!(
+            resolve_safe_export_path(&dangling_dir, "out.png"),
+            Err(IoError::ExportPathDenied(_))
+        ));
 
         let _ = fs::remove_dir_all(&root);
     }

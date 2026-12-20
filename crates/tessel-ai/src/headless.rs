@@ -838,12 +838,45 @@ pub fn render_screenshot_mcp_content_cancellable_with_locked_store<C: FnMut() ->
     chunk_store: Option<&std::sync::Mutex<ScreenshotChunkStore>>,
     base_camera_override: Option<OrbitCamera>,
     owner_workspace_id: Option<&str>,
+    is_cancelled: C,
+) -> Result<Value, AiError> {
+    render_screenshot_mcp_content_with_progress_cancellable_with_locked_store(
+        viewport,
+        device,
+        queue,
+        scene,
+        args,
+        chunk_store,
+        base_camera_override,
+        owner_workspace_id,
+        |_, _, _| {},
+        is_cancelled,
+    )
+}
+
+/// Progress-emitting, cancellable workspace-scoped variant of [`render_screenshot_mcp_content_with_owner`]
+/// so Live HTTP SSE callers receive `notifications/progress` milestones during long screenshot renders.
+#[allow(clippy::too_many_arguments)]
+pub fn render_screenshot_mcp_content_with_progress_cancellable_with_locked_store<
+    F: FnMut(usize, usize, &str),
+    C: FnMut() -> bool,
+>(
+    viewport: &mut ViewportRenderer,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &SceneState,
+    args: &Value,
+    chunk_store: Option<&std::sync::Mutex<ScreenshotChunkStore>>,
+    base_camera_override: Option<OrbitCamera>,
+    owner_workspace_id: Option<&str>,
+    mut on_progress: F,
     mut is_cancelled: C,
 ) -> Result<Value, AiError> {
     let parsed = parse_screenshot_args(args)?;
     let effective_draft = parsed.effective_draft_mode(scene);
     let (w, h) = parsed.scaled_dimensions();
     let cam = resolve_screenshot_camera(scene, args, &parsed, base_camera_override)?;
+    on_progress(0, 2, "Rendering viewport screenshot...");
     let (cw, ch, rgba, used_fallback) = render_and_capture_rgba_with_fallback_cancellable(
         viewport,
         device,
@@ -867,6 +900,15 @@ pub fn render_screenshot_mcp_content_cancellable_with_locked_store<C: FnMut() ->
             hint: "Caller cancelled or timed out before screenshot encode; retry with draft_mode=true or render_scale=0.5.".into(),
         });
     }
+    on_progress(
+        1,
+        2,
+        if used_fallback {
+            "Encoding 0.5x draft fallback screenshot..."
+        } else {
+            "Encoding viewport screenshot..."
+        },
+    );
     let encoded = encode_rgba_image(cw, ch, &rgba, parsed.format, parsed.quality)
         .map_err(|e| AiError::InvalidArguments(format!("screenshot encode failed: {e}")))?;
     let fmt_upper = parsed.format.label().to_ascii_uppercase();
@@ -893,7 +935,7 @@ pub fn render_screenshot_mcp_content_cancellable_with_locked_store<C: FnMut() ->
             }
         )
     };
-    finalize_encoded_mcp_content_locked(
+    let out = finalize_encoded_mcp_content_locked(
         EncodedPayloadSpec {
             bytes: &encoded,
             width: cw,
@@ -905,7 +947,9 @@ pub fn render_screenshot_mcp_content_cancellable_with_locked_store<C: FnMut() ->
             owner_workspace_id,
         },
         chunk_store,
-    )
+    )?;
+    on_progress(2, 2, "Completed");
+    Ok(out)
 }
 
 /// Validated parameters for `viewport_screenshot_grid` (2×2 multi-angle contact sheet).
@@ -2405,5 +2449,75 @@ mod tests {
             parse_render_bookmarks_args(&bm_scene, &dir, &json!({ "prefix": "shot" })).unwrap();
         assert_eq!(ok_bm.items.len(), 2);
         assert_ne!(ok_bm.items[0].output_path, ok_bm.items[1].output_path);
+    }
+
+    #[test]
+    fn b3b_screenshot_format_quality_scale_draft_and_chunked_roundtrip() {
+        // Validate all B3b parameters: format, quality, render_scale, draft_mode, chunked
+        let parsed = parse_screenshot_args(&json!({
+            "width": 640,
+            "height": 480,
+            "format": "jpeg",
+            "quality": 70,
+            "render_scale": 0.5,
+            "draft_mode": true,
+            "chunked": true,
+            "chunk_size_bytes": 4096
+        }))
+        .unwrap();
+        assert_eq!(parsed.format, ImageOutputFormat::Jpeg);
+        assert_eq!(parsed.quality, 70);
+        assert!((parsed.render_scale - 0.5).abs() < 1e-6);
+        assert!(parsed.draft_mode);
+        assert_eq!(parsed.scaled_dimensions(), (320, 240));
+        assert!(parsed.chunked);
+        assert_eq!(parsed.chunk_size_bytes, 4096);
+
+        // WebP format and out-of-range validation
+        let webp = parse_screenshot_args(&json!({ "format": "webp" })).unwrap();
+        assert_eq!(webp.format, ImageOutputFormat::Webp);
+        for bad in [
+            json!({ "format": "bmp" }),
+            json!({ "quality": 0 }),
+            json!({ "quality": 101 }),
+            json!({ "render_scale": 0.1 }),
+            json!({ "render_scale": 1.5 }),
+        ] {
+            assert!(
+                parse_screenshot_args(&bad).is_err(),
+                "expected invalid B3b args to fail: {bad}"
+            );
+        }
+
+        // Chunked transfer roundtrip through live framebuffer encoder -> ScreenshotChunkStore
+        let src = [120u8, 60, 200, 255].repeat(64 * 48);
+        let mut store = ScreenshotChunkStore::new();
+        let chunked_args = parse_screenshot_args(&json!({
+            "width": 64,
+            "height": 48,
+            "format": "webp",
+            "chunked": true,
+            "chunk_size_bytes": 4096
+        }))
+        .unwrap();
+        let content =
+            encode_live_framebuffer_mcp_content(64, 48, &src, &chunked_args, Some(&mut store))
+                .unwrap();
+        let desc: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(desc["chunked"], true);
+        assert_eq!(desc["format"], "webp");
+        let job_id = desc["job_id"].as_str().unwrap();
+        let total = desc["total_chunks"].as_u64().unwrap() as usize;
+        let mut b64 = String::new();
+        for idx in 0..total {
+            let chunk = store
+                .execute_read_chunk(&json!({ "job_id": job_id, "chunk_index": idx }))
+                .unwrap();
+            b64.push_str(chunk["data_base64_chunk"].as_str().unwrap());
+        }
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&b64)
+            .unwrap();
+        assert!(decoded.starts_with(b"RIFF") && &decoded[8..12] == b"WEBP");
     }
 }

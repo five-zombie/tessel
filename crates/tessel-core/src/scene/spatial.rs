@@ -5,8 +5,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::character::safe_quat_normalize;
 use crate::error::CoreError;
-use crate::mesh::{FaceId, MeshBvh};
-use crate::scene::{NodeId, NodeKind, SceneState, Transform, MAX_NODE_HIERARCHY_DEPTH};
+use crate::mesh::FaceId;
+use crate::scene::{
+    NodeId, NodeKind, SceneState, Transform, TwoLevelBvh, WorldMatrixTable,
+    MAX_NODE_HIERARCHY_DEPTH,
+};
 use crate::voxel::CHUNK_SIZE;
 
 /// World-space raycast hit against a 3D scene node (`LowPolyMesh` or `VoxelVolume`).
@@ -42,8 +45,20 @@ pub enum AlignSide {
 }
 
 impl AlignSide {
+    /// Parses a canonical alignment side following Tessel's right-handed world convention
+    /// (`.knowledges/docs/conventions.md`: `+Y` up, `+Z` front, `+X` left, `-X` right).
+    /// Rejects control characters, NBSP, BOM, and zero-width characters (`D03-02`, `D03-03`).
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
+        if raw.contains(|c: char| {
+            (c.is_control() && c != '\t')
+                || matches!(
+                    c,
+                    '\u{00A0}' | '\u{FEFF}' | '\u{200B}' | '\u{200C}' | '\u{200D}'
+                )
+        }) {
+            return None;
+        }
+        match raw.trim_matches([' ', '\t']).to_ascii_lowercase().as_str() {
             "+x" | "pos_x" | "left" => Some(Self::PosX),
             "-x" | "neg_x" | "right" => Some(Self::NegX),
             "+y" | "pos_y" | "top" | "above" => Some(Self::PosY),
@@ -107,8 +122,10 @@ pub fn is_ancestor_or_self(
     false
 }
 
-/// Computes the union of world-space AABBs across all effectively visible 3D nodes.
+/// Computes the union of world-space AABBs across all effectively visible 3D nodes
+/// using a single-pass [`WorldMatrixTable`] (`A5`).
 pub fn scene_visible_world_bounds(scene: &SceneState) -> Option<(Vec3, Vec3)> {
+    let table = WorldMatrixTable::build(scene, true);
     let mut wmin = Vec3::splat(f32::INFINITY);
     let mut wmax = Vec3::splat(f32::NEG_INFINITY);
     let mut any = false;
@@ -119,7 +136,7 @@ pub fn scene_visible_world_bounds(scene: &SceneState) -> Option<(Vec3, Vec3)> {
         if !is_node_effectively_visible(scene, id) {
             continue;
         }
-        if let Some((nmin, nmax)) = scene.node_world_bounds(id) {
+        if let Some((nmin, nmax)) = scene.node_world_bounds_with_table(id, &table) {
             wmin = wmin.min(nmin);
             wmax = wmax.max(nmax);
             any = true;
@@ -170,18 +187,8 @@ fn subtree_world_bounds_under(
             if mesh.vertices.is_empty() {
                 return None;
             }
-            let mut wmin = Vec3::splat(f32::INFINITY);
-            let mut wmax = Vec3::splat(f32::NEG_INFINITY);
-            let mut any = false;
-            for &v in &mesh.vertices {
-                let wp = world_mat.transform_point3(v);
-                if wp.is_finite() {
-                    wmin = wmin.min(wp);
-                    wmax = wmax.max(wp);
-                    any = true;
-                }
-            }
-            any.then_some((wmin, wmax))
+            let (lmin, lmax) = mesh.bounds();
+            transform_aabb_finite(world_mat, lmin, lmax)
         }
         NodeKind::VoxelVolume => {
             let vol = scene.voxel_volumes.get(&id)?;
@@ -223,6 +230,11 @@ fn subtree_world_bounds_under(
                 }
             }
             any.then_some((wmin, wmax))
+        }
+        NodeKind::Decal => {
+            let decal = scene.decals.get(&id)?;
+            let (lmin, lmax) = decal.local_aabb();
+            transform_aabb_finite(world_mat, lmin, lmax)
         }
         NodeKind::PixelCanvas | NodeKind::RigRoot | NodeKind::Light => None,
     }
@@ -330,6 +342,18 @@ fn accumulate_support_point(
                 );
             }
         }
+        NodeKind::Decal => {
+            if let Some(decal) = scene.decals.get(&id) {
+                let (lmin, lmax) = decal.local_aabb();
+                for dx in [lmin.x, lmax.x] {
+                    for dy in [lmin.y, lmax.y] {
+                        for dz in [lmin.z, lmax.z] {
+                            consider(world_mat.transform_point3(Vec3::new(dx, dy, dz)));
+                        }
+                    }
+                }
+            }
+        }
         NodeKind::PixelCanvas | NodeKind::RigRoot | NodeKind::Light => {}
     }
 }
@@ -361,106 +385,61 @@ pub fn world_delta_to_local_translation(
     Ok(local_delta)
 }
 
-enum CachedGeometry {
-    Mesh(MeshBvh),
-    Voxel,
-}
-
-struct CachedRaycastTarget {
-    node_id: NodeId,
-    world_mat: Mat4,
-    inv_world: Mat4,
-    normal_mat: Mat4,
-    world_bounds: (Vec3, Vec3),
-    geom: CachedGeometry,
-}
-
-/// Precomputed BVH and world-transform acceleration cache for multi-ray queries
-/// (e.g. 5-probe terrain grounding and bulk glob grounding).
+/// Precomputed Two-Level BVH and world-transform acceleration cache for multi-ray queries
+/// (e.g. 5-probe terrain grounding and bulk glob grounding, `O3`).
 pub struct SceneRaycastCache {
-    targets: Vec<CachedRaycastTarget>,
-    bounds_y: Option<(f32, f32)>,
+    bvh: TwoLevelBvh,
+    expanded_include: Option<BTreeSet<NodeId>>,
+    include_hidden: bool,
+    filtered_empty: bool,
+    filtered_bounds_y: Option<(f32, f32)>,
 }
 
 impl SceneRaycastCache {
-    /// Builds a reusable raycast acceleration structure for the filtered 3D nodes in `scene`.
+    /// Builds a reusable Two-Level BVH raycast acceleration structure for the filtered 3D nodes in `scene`.
     pub fn build(
         scene: &SceneState,
         include_nodes: Option<&BTreeSet<NodeId>>,
         include_hidden: bool,
     ) -> Self {
         let expanded_include = include_nodes.map(|set| expand_node_subtrees(scene, set));
-        let mut targets = Vec::new();
+        let bvh = TwoLevelBvh::build(scene);
         let mut min_y = f32::INFINITY;
         let mut max_y = f32::NEG_INFINITY;
-
-        for (&id, node) in &scene.nodes {
+        let mut any = false;
+        bvh.for_each_entry(|node_id, wb, visible| {
+            if !include_hidden && !visible {
+                return;
+            }
             if let Some(ref inc) = expanded_include {
-                if !inc.contains(&id) {
-                    continue;
+                if !inc.contains(&node_id) {
+                    return;
                 }
             }
-            if !include_hidden && !is_node_effectively_visible(scene, id) {
-                continue;
-            }
-            if !matches!(node.kind, NodeKind::LowPolyMesh | NodeKind::VoxelVolume) {
-                continue;
-            }
-            let Some(world_bounds) = scene.node_world_bounds(id) else {
-                continue;
-            };
-            let world_mat = scene.node_world_matrix(id);
-            if world_mat.determinant().abs() <= 1e-10 || !world_mat.is_finite() {
-                continue;
-            }
-            let inv_world = world_mat.inverse();
-            let normal_mat = inv_world.transpose();
-            let geom = match node.kind {
-                NodeKind::LowPolyMesh => {
-                    let Some(mesh) = scene.lowpoly_meshes.get(&id) else {
-                        continue;
-                    };
-                    if mesh.faces.is_empty() || mesh.vertices.is_empty() {
-                        continue;
-                    }
-                    CachedGeometry::Mesh(MeshBvh::from_mesh(mesh))
-                }
-                NodeKind::VoxelVolume => {
-                    let Some(vol) = scene.voxel_volumes.get(&id) else {
-                        continue;
-                    };
-                    if vol.is_empty() {
-                        continue;
-                    }
-                    CachedGeometry::Voxel
-                }
-                _ => continue,
-            };
-            min_y = min_y.min(world_bounds.0.y);
-            max_y = max_y.max(world_bounds.1.y);
-            targets.push(CachedRaycastTarget {
-                node_id: id,
-                world_mat,
-                inv_world,
-                normal_mat,
-                world_bounds,
-                geom,
-            });
+            min_y = min_y.min(wb.0.y);
+            max_y = max_y.max(wb.1.y);
+            any = true;
+        });
+        let filtered_bounds_y =
+            (any && min_y.is_finite() && max_y.is_finite()).then_some((min_y, max_y));
+        Self {
+            bvh,
+            expanded_include,
+            include_hidden,
+            filtered_empty: !any,
+            filtered_bounds_y,
         }
-
-        let bounds_y = (min_y.is_finite() && max_y.is_finite()).then_some((min_y, max_y));
-        Self { targets, bounds_y }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.targets.is_empty()
+        self.filtered_empty
     }
 
     pub fn y_bounds(&self) -> Option<(f32, f32)> {
-        self.bounds_y
+        self.filtered_bounds_y
     }
 
-    /// Casts a single ray against the cached targets, skipping any node in `expanded_ignore`.
+    /// Casts a single ray against the cached Two-Level BVH, skipping any node in `expanded_ignore`.
     pub fn raycast(
         &self,
         scene: &SceneState,
@@ -469,106 +448,15 @@ impl SceneRaycastCache {
         max_distance: f32,
         expanded_ignore: &BTreeSet<NodeId>,
     ) -> Result<Option<SceneRayHit>, CoreError> {
-        if !origin.is_finite() || !direction.is_finite() || !max_distance.is_finite() {
-            return Err(CoreError::OutOfBounds);
-        }
-        let dir_len = direction.length();
-        if dir_len <= 1e-6 || max_distance <= 0.0 {
-            return Err(CoreError::OutOfBounds);
-        }
-        let ray_dir = direction / dir_len;
-
-        let mut best_hit: Option<SceneRayHit> = None;
-        let mut best_dist = max_distance;
-
-        for target in &self.targets {
-            if expanded_ignore.contains(&target.node_id) {
-                continue;
-            }
-            if ray_aabb_distance(
-                origin,
-                ray_dir,
-                target.world_bounds.0,
-                target.world_bounds.1,
-                best_dist,
-            )
-            .is_none()
-            {
-                continue;
-            }
-            let local_origin = target.inv_world.transform_point3(origin);
-            let local_dir_unnorm = target.inv_world.transform_vector3(ray_dir);
-            let local_dir_len = local_dir_unnorm.length();
-            if local_dir_len <= 1e-8 || !local_origin.is_finite() || !local_dir_unnorm.is_finite() {
-                continue;
-            }
-            let local_dir = local_dir_unnorm / local_dir_len;
-
-            match &target.geom {
-                CachedGeometry::Mesh(bvh) => {
-                    if let Some(hit) = bvh.raycast(local_origin, local_dir) {
-                        let world_point = target.world_mat.transform_point3(hit.point);
-                        let dist = (world_point - origin).dot(ray_dir);
-                        if dist > 1e-5 && dist < best_dist && world_point.is_finite() {
-                            let mut world_normal = target
-                                .normal_mat
-                                .transform_vector3(hit.normal)
-                                .normalize_or_zero();
-                            if world_normal.length_squared() <= 1e-8 {
-                                world_normal = -ray_dir;
-                            }
-                            if world_normal.dot(ray_dir) > 0.0 {
-                                world_normal = -world_normal;
-                            }
-                            best_dist = dist;
-                            best_hit = Some(SceneRayHit {
-                                node_id: target.node_id,
-                                distance: dist,
-                                point: world_point,
-                                normal: world_normal,
-                                face_id: Some(hit.face_id),
-                            });
-                        }
-                    }
-                }
-                CachedGeometry::Voxel => {
-                    let Some(vol) = scene.voxel_volumes.get(&target.node_id) else {
-                        continue;
-                    };
-                    let s = scene.unit_scale;
-                    if !s.is_finite() || s <= 0.0 {
-                        continue;
-                    }
-                    let local_max_t = best_dist * local_dir_len;
-                    if let Some((lp, ln)) =
-                        raycast_voxel_volume_chunked(vol, s, local_origin, local_dir, local_max_t)
-                    {
-                        let world_point = target.world_mat.transform_point3(lp);
-                        let dist = (world_point - origin).dot(ray_dir);
-                        if dist > 1e-5 && dist < best_dist && world_point.is_finite() {
-                            let mut world_normal =
-                                target.normal_mat.transform_vector3(ln).normalize_or_zero();
-                            if world_normal.length_squared() <= 1e-8 {
-                                world_normal = -ray_dir;
-                            }
-                            if world_normal.dot(ray_dir) > 0.0 {
-                                world_normal = -world_normal;
-                            }
-                            best_dist = dist;
-                            best_hit = Some(SceneRayHit {
-                                node_id: target.node_id,
-                                distance: dist,
-                                point: world_point,
-                                normal: world_normal,
-                                face_id: None,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(best_hit)
+        self.bvh.raycast(
+            scene,
+            origin,
+            direction,
+            max_distance,
+            self.expanded_include.as_ref(),
+            expanded_ignore,
+            self.include_hidden,
+        )
     }
 }
 
@@ -584,7 +472,7 @@ fn expand_node_subtrees(scene: &SceneState, set: &BTreeSet<NodeId>) -> BTreeSet<
 
 /// Chunk-culled raycast against a `VoxelVolume` in local space: rejects entire `16×16×16` chunks
 /// before scanning occupied voxels, sorting intersected chunks front-to-back for early exit.
-fn raycast_voxel_volume_chunked(
+pub(crate) fn raycast_voxel_volume_chunked(
     vol: &crate::voxel::VoxelVolume,
     unit_scale: f32,
     local_origin: Vec3,
@@ -958,7 +846,7 @@ pub fn compute_align_to_node_transform(
     Ok(next)
 }
 
-/// Checks pairwise world-space AABB overlaps between 3D nodes in `scene`.
+/// Checks pairwise world-space AABB overlaps between 3D nodes in `scene` using a TLAS (`O3`).
 ///
 /// Only reports pairs whose penetration strictly exceeds `epsilon` on all 3 axes (touching faces are ignored).
 /// When `filter_nodes` is `Some`, reports all overlapping pairs where at least one node is in `filter_nodes`
@@ -975,37 +863,41 @@ pub fn check_scene_overlaps(
     }
     let limit = max_pairs.clamp(1, 512);
     let expanded_filter = filter_nodes.map(|set| expand_node_subtrees(scene, set));
+    let bvh = TwoLevelBvh::build(scene);
 
     let mut items: Vec<(NodeId, Vec3, Vec3)> = Vec::new();
-    for (&id, node) in &scene.nodes {
-        if !matches!(node.kind, NodeKind::LowPolyMesh | NodeKind::VoxelVolume) {
-            continue;
-        }
-        if !is_node_effectively_visible(scene, id) {
-            continue;
-        }
-        if let Some((wmin, wmax)) = scene.node_world_bounds(id) {
+    bvh.for_each_entry(|id, (wmin, wmax), visible| {
+        if visible {
             items.push((id, wmin, wmax));
         }
-    }
+    });
+    items.sort_by_key(|(id, _, _)| *id);
 
     let mut pairs = Vec::new();
-    for i in 0..items.len() {
-        let (id_a, a_min, a_max) = items[i];
-        let a_in_filter = expanded_filter
-            .as_ref()
-            .is_none_or(|flt| flt.contains(&id_a));
-        for &(id_b, b_min, b_max) in &items[(i + 1)..] {
-            if let Some(ref flt) = expanded_filter {
-                if !a_in_filter && !flt.contains(&id_b) {
-                    continue;
-                }
+    let mut seen = BTreeSet::new();
+    for &(id_a, a_min, a_max) in &items {
+        if let Some(ref flt) = expanded_filter {
+            if !flt.contains(&id_a) {
+                continue;
+            }
+        }
+        bvh.visit_aabb_entries(a_min, a_max, |id_b, (b_min, b_max), visible| {
+            if !visible || id_b == id_a {
+                return;
+            }
+            let canonical = if id_a < id_b {
+                (id_a, id_b)
+            } else {
+                (id_b, id_a)
+            };
+            if !seen.insert(canonical) {
+                return;
             }
             if ignore_parent_child
-                && (is_ancestor_or_self(scene, id_a, id_b)
-                    || is_ancestor_or_self(scene, id_b, id_a))
+                && (is_ancestor_or_self(scene, canonical.0, canonical.1)
+                    || is_ancestor_or_self(scene, canonical.1, canonical.0))
             {
-                continue;
+                return;
             }
             let o_min = a_min.max(b_min);
             let o_max = a_max.min(b_max);
@@ -1013,15 +905,15 @@ pub fn check_scene_overlaps(
             if pen.x > epsilon && pen.y > epsilon && pen.z > epsilon {
                 let vol = pen.x * pen.y * pen.z;
                 pairs.push(SceneOverlapPair {
-                    node_a: id_a,
-                    node_b: id_b,
+                    node_a: canonical.0,
+                    node_b: canonical.1,
                     overlap_min: o_min,
                     overlap_max: o_max,
                     penetration: pen,
                     volume: vol,
                 });
             }
-        }
+        });
     }
 
     pairs.sort_by(|a, b| {
@@ -1034,54 +926,14 @@ pub fn check_scene_overlaps(
     Ok(pairs)
 }
 
-fn transform_aabb_finite(mat: Mat4, min: Vec3, max: Vec3) -> Option<(Vec3, Vec3)> {
-    let mut wmin = Vec3::splat(f32::INFINITY);
-    let mut wmax = Vec3::splat(f32::NEG_INFINITY);
-    for dx in [min.x, max.x] {
-        for dy in [min.y, max.y] {
-            for dz in [min.z, max.z] {
-                let p = mat.transform_point3(Vec3::new(dx, dy, dz));
-                if !p.is_finite() {
-                    return None;
-                }
-                wmin = wmin.min(p);
-                wmax = wmax.max(p);
-            }
-        }
-    }
-    (wmin.is_finite() && wmax.is_finite()).then_some((wmin, wmax))
-}
+use crate::math::transform_aabb_finite;
 
 fn extract_world_rotation(mat: Mat4) -> Quat {
     let (_s, rot, _t) = crate::character::safe_decompose_trs(mat);
     safe_quat_normalize(rot)
 }
 
-fn ray_aabb_distance(origin: Vec3, dir: Vec3, bmin: Vec3, bmax: Vec3, max_t: f32) -> Option<f32> {
-    let mut tmin = 0.0_f32;
-    let mut tmax = max_t;
-    for axis in 0..3 {
-        let d = dir[axis];
-        if d.abs() <= 1e-12 {
-            if origin[axis] < bmin[axis] || origin[axis] > bmax[axis] {
-                return None;
-            }
-            continue;
-        }
-        let inv = 1.0 / d;
-        let mut t0 = (bmin[axis] - origin[axis]) * inv;
-        let mut t1 = (bmax[axis] - origin[axis]) * inv;
-        if t0 > t1 {
-            std::mem::swap(&mut t0, &mut t1);
-        }
-        tmin = tmin.max(t0);
-        tmax = tmax.min(t1);
-        if tmax < tmin {
-            return None;
-        }
-    }
-    (tmax >= 0.0).then_some(tmin)
-}
+pub(crate) use crate::math::ray_aabb_distance;
 
 fn ray_aabb_hit_with_normal(
     origin: Vec3,
@@ -1178,7 +1030,7 @@ mod tests {
                 },
             },
         );
-        scene.lowpoly_meshes.insert(id, mesh);
+        scene.lowpoly_meshes.insert(id, std::sync::Arc::new(mesh));
         id
     }
 
@@ -1379,5 +1231,39 @@ mod tests {
             [false; 3]
         )
         .is_err());
+    }
+
+    #[test]
+    fn d03_02_03_enum_parsers_reject_control_and_invisible_chars_and_match_conventions() {
+        use crate::scene::{DecalBlendMode, DecalPreset, GroupTypeFile};
+
+        // D03-02: AlignSide follows conventions.md (+X = Left, -X = Right).
+        assert_eq!(AlignSide::parse(" left\t"), Some(AlignSide::PosX));
+        assert_eq!(AlignSide::parse("right"), Some(AlignSide::NegX));
+
+        // D03-03: Reject \n, \r\n, NBSP, BOM, ZWSP across D03 enum parsers.
+        for bad in [
+            "left\n",
+            "left\r\n",
+            "\u{00A0}left",
+            "\u{FEFF}left",
+            "left\u{200B}",
+        ] {
+            assert_eq!(AlignSide::parse(bad), None);
+        }
+        assert_eq!(DecalPreset::parse(" crack "), Ok(DecalPreset::Crack));
+        assert!(DecalPreset::parse("crack\n").is_err());
+        assert!(DecalPreset::parse("\u{00A0}moss").is_err());
+
+        assert_eq!(DecalBlendMode::parse(" alpha "), Ok(DecalBlendMode::Alpha));
+        assert!(DecalBlendMode::parse("alpha\n").is_err());
+        assert!(DecalBlendMode::parse("add\u{200B}").is_err());
+
+        assert_eq!(
+            GroupTypeFile::parse(" low-poly "),
+            Ok(GroupTypeFile::LowPoly)
+        );
+        assert!(GroupTypeFile::parse("low-poly\n").is_err());
+        assert!(GroupTypeFile::parse("\u{FEFF}voxel").is_err());
     }
 }

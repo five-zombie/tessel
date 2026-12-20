@@ -5,6 +5,9 @@ use crate::palette::PaletteIndex;
 /// Tile edge size (in pixels) used for 4K dirty-rect GPU uploads and tile-diff Undo snapshots (`A2`).
 pub const PIXEL_TILE_SIZE: u32 = 256;
 
+/// Maximum 2D pixel brush edge length in pixels (`PX3`).
+pub const MAX_PIXEL_BRUSH_SIZE: u8 = 16;
+
 /// Nano-Unit: 2D pixel coordinate (Top-Left origin: `(0, 0)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PixelCoord {
@@ -44,6 +47,27 @@ impl PixelRect {
             width: 1,
             height: 1,
         }
+    }
+
+    pub fn from_corners(a: PixelCoord, b: PixelCoord) -> Self {
+        let min_x = a.x.min(b.x);
+        let max_x = a.x.max(b.x);
+        let min_y = a.y.min(b.y);
+        let max_y = a.y.max(b.y);
+        Self {
+            x: min_x,
+            y: min_y,
+            width: max_x.saturating_sub(min_x).saturating_add(1),
+            height: max_y.saturating_sub(min_y).saturating_add(1),
+        }
+    }
+
+    pub const fn contains(self, coord: PixelCoord) -> bool {
+        !self.is_empty()
+            && coord.x >= self.x
+            && coord.y >= self.y
+            && coord.x < self.x.saturating_add(self.width)
+            && coord.y < self.y.saturating_add(self.height)
     }
 
     pub const fn is_empty(self) -> bool {
@@ -185,6 +209,21 @@ pub struct Symmetry2D {
     pub y: bool,
 }
 
+/// Nano-Unit: Axis for flipping a rectangular 2D pixel selection (`PX3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PixelFlipAxis {
+    Horizontal,
+    Vertical,
+}
+
+/// Nano-Unit: In-memory rectangular pixel clipboard buffer for Copy/Paste (`PX3`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PixelClipboard {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<Option<PaletteIndex>>,
+}
+
 /// Nano-Unit: Active 2D pixel editing tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PixelTool {
@@ -194,16 +233,20 @@ pub enum PixelTool {
     Fill,
     Line,
     Rect,
+    Circle,
+    Select,
     Eyedropper,
 }
 
 impl PixelTool {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Pencil,
         Self::Eraser,
         Self::Fill,
         Self::Line,
         Self::Rect,
+        Self::Circle,
+        Self::Select,
         Self::Eyedropper,
     ];
 
@@ -214,6 +257,8 @@ impl PixelTool {
             Self::Fill => "Fill",
             Self::Line => "Line",
             Self::Rect => "Rect",
+            Self::Circle => "Circle",
+            Self::Select => "Select",
             Self::Eyedropper => "Picker",
         }
     }

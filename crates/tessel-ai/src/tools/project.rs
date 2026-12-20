@@ -38,12 +38,52 @@ pub(super) fn project_tools() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "project_new",
-            "description": "Reset the active scene and undo history to a fresh empty project (optionally setting the starting mode).",
+            "name": "viewport_set_view_renderer",
+            "description": "Enable or disable strict read-only View Renderer walkthrough mode (renders Poly + Voxel + Pixel together and blocks all scene/geometry/transform mutations until disabled) and/or select the active walkthrough helper ('camera_walk_noclip' or 'spawn_character_helper').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "mode": { "type": "string", "enum": ["pixel", "voxel", "lowpoly", "character"] }
+                    "active": {
+                        "type": "boolean",
+                        "description": "Enable (true) or exit (false) strict read-only View Renderer walkthrough mode"
+                    },
+                    "helper": {
+                        "type": "string",
+                        "enum": ["camera_walk_noclip", "spawn_character_helper"],
+                        "description": "Walkthrough helper active during View Renderer mode ('camera_walk_noclip' free-cam noclip or 'spawn_character_helper' grounded physics capsule)"
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "project_new",
+            "description": "Reset the active scene and undo history to a fresh empty standalone '.tessel' asset or modular '.tesselstudio' assembly workspace (optionally setting starting mode, medium/polygon-tier type_file lock, and initial studio MainGroup/ChildGroup).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["pixel", "voxel", "poly", "character"],
+                        "description": "Starting workspace mode (defaults from type_file if given, 'poly' for tesselstudio, or 'voxel' for standalone tessel)"
+                    },
+                    "workspace_kind": {
+                        "type": "string",
+                        "enum": ["tessel", "tesselstudio"],
+                        "description": "Project workspace container: 'tessel' standalone asset (default) or 'tesselstudio' modular assembly"
+                    },
+                    "type_file": {
+                        "type": "string",
+                        "enum": ["pixel", "voxel", "low-poly", "low-mid-poly", "mid-poly", "mid-high-poly"],
+                        "description": "Medium and polygon-tier lock (rejects high-poly; defaults from mode, e.g. poly -> low-poly)"
+                    },
+                    "group_name": {
+                        "type": "string",
+                        "description": "Optional initial Main Group name when workspace_kind is 'tesselstudio' (creates 'group-scenes/<group_name>')"
+                    },
+                    "child_group_name": {
+                        "type": "string",
+                        "description": "Optional initial Child Group name under group_name when workspace_kind is 'tesselstudio' (creates 'group-scenes/<group_name>/<child_group_name>')"
+                    }
                 }
             }
         }),
@@ -61,7 +101,7 @@ pub(super) fn project_tools() -> Vec<Value> {
         }),
         json!({
             "name": "project_open",
-            "description": "Load an editable .tessel project archive from the allowed export directory (or active authorized workspace root), replacing the active scene and resetting undo history.",
+            "description": "Load an editable .tessel or .tesselstudio project (v3 modular bundle directory or project archive) from the allowed export directory (or active authorized workspace root), replacing the active scene and resetting undo history.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -72,8 +112,103 @@ pub(super) fn project_tools() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "project_import_module",
+            "description": "Contextually import a modular .tessel (v3), .glb, or .obj asset from exports/ or active authorized workspace. In 'studio' mode (.tesselstudio), strictly enforces MainGroup -> ChildGroup -> Object: 'main_group' creates a new Main Group (group-scenes/<main>) plus a Child Group (group-scenes/<main>/<child>) wrapping all imported objects/internal groups; 'child_of' creates a new Child Group beneath an existing top-level Main Group (group-scenes/<main>); 'auto' targets the selected node's enclosing Main Group or creates a new Main Group + Child Group. In 'standalone_asset' mode (.tessel), imports freely into group-scene (ungrouped or group -> item). Strictly rejects nested .tesselstudio bundles, remaps NodeIds/palette/rig atomically with Undo/Redo, and enforces type_file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "filename": {
+                        "type": "string",
+                        "description": "Relative path to a .tessel (v3 bundle directory), .glb, or .obj module inside exports/ or active workspace root"
+                    },
+                    "target": {
+                        "type": "string",
+                        "enum": ["studio", "standalone_asset"],
+                        "description": "Target workspace container ('studio' for .tesselstudio strict MainGroup -> ChildGroup -> Object, 'standalone_asset' for free single group-scene .tessel; auto-detected when omitted)"
+                    },
+                    "placement": {
+                        "type": "string",
+                        "enum": ["auto", "main_group", "child_of"],
+                        "description": "Studio placement: 'auto' (new Child Group under selected node's enclosing Main Group, or new Main Group + Child Group), 'main_group' (new Main Group + Child Group), or 'child_of' (new Child Group under existing top-level Main Group parent_group_path)"
+                    },
+                    "parent_group_path": {
+                        "type": "string",
+                        "description": "Existing top-level studio Main Group path (e.g. 'group-scenes/zona_f_showroom') when placement is 'child_of'"
+                    },
+                    "group_name": {
+                        "type": "string",
+                        "description": "Optional name override for the new Main Group (when creating a Main Group) or fallback Child Group name (when placement is 'child_of')"
+                    },
+                    "child_group_name": {
+                        "type": "string",
+                        "description": "Optional explicit segment/node name override for the created studio Child Group (group-scenes/<main>/<child>)"
+                    },
+                    "type_file": {
+                        "type": "string",
+                        "enum": ["pixel", "voxel", "low-poly", "low-mid-poly", "mid-poly", "mid-high-poly"],
+                        "description": "Optional GroupTypeFile override (rejects high-poly; must be compatible with imported node kinds)"
+                    },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "replace_existing_rig": {
+                        "type": "boolean",
+                        "description": "Allow an imported .tessel/.glb rig to replace an existing CharacterRig (default false)"
+                    },
+                    "workspace_id": { "type": "string", "description": "Optional authorized workspace ID (optional when X-Tessel-Workspace-Id HTTP header is provided)" }
+                },
+                "required": ["filename"]
+            }
+        }),
+        json!({
+            "name": "project_convert_legacy",
+            "description": "Convert a legacy v1/v2 .tessel (ZIP+JSON) archive inside exports/ or active authorized workspace into a modular v3 .tessel asset bundle (or split mixed-medium scenes into a .tesselstudio bundle), with automatic .bak backup and palette cleanup.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "filename": {
+                        "type": "string",
+                        "description": "Relative path to the legacy v1/v2 .tessel archive inside exports/ or active workspace root"
+                    },
+                    "output_filename": {
+                        "type": "string",
+                        "description": "Optional relative destination path inside exports/ or active workspace root"
+                    },
+                    "create_backup": {
+                        "type": "boolean",
+                        "description": "Create an automatic .bak copy of the legacy archive before conversion (default true)"
+                    },
+                    "cleanup_palette": {
+                        "type": "boolean",
+                        "description": "Repair dangling palette indices and prune unused slots during conversion (default true)"
+                    },
+                    "replace_in_place": {
+                        "type": "boolean",
+                        "description": "Replace the legacy regular file when output_filename is omitted or matches filename (default true)"
+                    },
+                    "type_file": {
+                        "type": "string",
+                        "enum": ["pixel", "voxel", "low-poly", "low-mid-poly", "mid-poly", "mid-high-poly"],
+                        "description": "Optional GroupTypeFile override for single-medium .tessel conversion"
+                    },
+                    "zstd_level": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 22,
+                        "description": "Zstd compression level 1..=22 (default 3)"
+                    },
+                    "open_after": {
+                        "type": "boolean",
+                        "description": "Load the converted v3 bundle into the active scene immediately after conversion (default false; blocked while View Renderer lock is active)"
+                    },
+                    "workspace_id": { "type": "string", "description": "Optional authorized workspace ID (optional when X-Tessel-Workspace-Id HTTP header is provided)" }
+                },
+                "required": ["filename"]
+            }
+        }),
+        json!({
             "name": "project_export",
-            "description": "Export the current scene inside the allowed export directory (or active authorized workspace root when workspace_id / X-Tessel-Workspace-Id is supplied). Format matrix: glb/obj/stl export 3D geometry (Voxel/LowPoly/Character) with optional custom_scale, up_axis (y_up/z_up), pivot (keep/bottom_center/center/min_corner), and selected_only; vox exports the active VoxelVolume; png/gif export the active PixelCanvas (gif supports gif_quality 1..=100 and gif_loop_count).",
+            "description": "Export the current scene inside the allowed export directory (or active authorized workspace root when workspace_id / X-Tessel-Workspace-Id is supplied). Format matrix: glb/obj/stl export 3D geometry (Voxel/LowPoly/Character) with optional custom_scale, up_axis (y_up/z_up), pivot (keep/bottom_center/center/min_corner), and selected_only; glb also supports generate_lods (e.g. [1.0, 0.5, 0.25] emitting MSFT_lod + sibling _lodN.glb files), merge_texture_atlas (atlas_max_size/atlas_padding), preserve_instances (default true), split_palette_materials (default true, consistent Palette_NNN_Name materials), deduplicate_vertices, and quantize_mesh (Phase D3b); vox exports the active VoxelVolume; png/gif export the active PixelCanvas (gif supports gif_quality 1..=100 and gif_loop_count).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -84,6 +219,45 @@ pub(super) fn project_tools() -> Vec<Value> {
                     "up_axis": { "type": "string", "enum": ["y_up", "z_up"] },
                     "pivot": { "type": "string", "enum": ["keep", "bottom_center", "center", "min_corner"] },
                     "selected_only": { "type": "boolean" },
+                    "generate_lods": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 6,
+                        "description": "Optional Auto-LOD triangle ratios for .glb export (e.g. [1.0, 0.5, 0.25]); embeds MSFT_lod in primary .glb and writes standalone _lodN.glb siblings (Phase D3b)",
+                        "items": { "type": "number", "minimum": 0.05, "maximum": 1.0 }
+                    },
+                    "merge_texture_atlas": {
+                        "type": "boolean",
+                        "description": "Merge compatible textured meshes into shared RGBA8 texture atlases (albedo + companion normal/AO/lightmap) on .glb export (default false, Phase D3b)"
+                    },
+                    "atlas_max_size": {
+                        "type": "integer",
+                        "minimum": 128,
+                        "maximum": 4096,
+                        "description": "Maximum texture atlas width/height in pixels when merge_texture_atlas is true (default 2048)"
+                    },
+                    "atlas_padding": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 16,
+                        "description": "Gutter padding pixels extruded around each tile in the merged atlas (default 2)"
+                    },
+                    "preserve_instances": {
+                        "type": "boolean",
+                        "description": "Preserve shared Arc<LowPolyMesh> links and mesh_instances as shared glTF mesh nodes (default true, Phase D3b)"
+                    },
+                    "split_palette_materials": {
+                        "type": "boolean",
+                        "description": "Export each used palette slot with its own consistent material name Palette_NNN_Name (default true, Phase D3b)"
+                    },
+                    "deduplicate_vertices": {
+                        "type": "boolean",
+                        "description": "Weld identical vertices into compact indexed .glb buffers (default true)"
+                    },
+                    "quantize_mesh": {
+                        "type": "boolean",
+                        "description": "Emit KHR_mesh_quantization compact vertex buffers in .glb (default false)"
+                    },
                     "gif_quality": { "type": "integer", "minimum": 1, "maximum": 100 },
                     "gif_loop_count": { "type": ["integer", "null"], "minimum": 0, "maximum": 65535 },
                     "workspace_id": { "type": "string", "description": "Optional authorized workspace ID (optional when X-Tessel-Workspace-Id HTTP header is provided)" }
@@ -273,7 +447,7 @@ pub(super) fn project_tools() -> Vec<Value> {
         }),
         json!({
             "name": "viewport_screenshot",
-            "description": "Capture the current scene as PNG, JPEG, or lossless WebP. In Live GUI mode with no camera override, reads directly from the active viewport framebuffer; offscreen renders support automatic 0.5x draft fallback on readback timeout, draft_mode, render_scale, bookmark_name, and chunked transfer (chunked=true + viewport_screenshot_read_chunk).",
+            "description": "Capture the current scene as PNG, JPEG, or WebP (lossy VP8 for quality 1..=99, lossless VP8L for quality=100). In Live GUI mode with no camera override, mirrors the active viewport camera asynchronously offscreen so the UI thread stays non-blocking; offscreen renders support automatic 0.5x draft fallback on readback timeout, draft_mode, render_scale, bookmark_name, and chunked transfer (chunked=true + viewport_screenshot_read_chunk).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -290,8 +464,8 @@ pub(super) fn project_tools() -> Vec<Value> {
                     "preview": { "type": "boolean" },
                     "orthographic": { "type": "boolean", "description": "Render with orthographic projection" },
                     "telephoto": { "type": "boolean", "description": "Render with narrow 22-degree telephoto FOV" },
-                    "format": { "type": "string", "enum": ["png", "jpeg", "webp"], "description": "Image encoding format (default 'png'; 'jpeg' supports lossy quality compression, 'webp' uses pure-Rust lossless VP8L)" },
-                    "quality": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Encoding quality 1..=100 (default 85; controls JPEG quality and PNG compression level)" },
+                    "format": { "type": "string", "enum": ["png", "jpeg", "webp"], "description": "Image encoding format (default 'png'; 'jpeg' and 'webp' support lossy quality 1..=99 compression, 'webp' quality=100 uses lossless VP8L)" },
+                    "quality": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Encoding quality 1..=100 (default 85; controls JPEG/WebP quality and PNG compression level; WebP quality=100 selects lossless VP8L)" },
                     "render_scale": { "type": "number", "minimum": 0.25, "maximum": 1.0, "description": "Internal render resolution multiplier (0.25..=1.0, default 1.0)" },
                     "draft_mode": { "type": "boolean", "description": "Skip 4x MSAA, shadow map pass, and bloom for fast lightweight preview renders (defaults to scene.draft_mode)" },
                     "use_live_framebuffer": { "type": "boolean", "description": "In live GUI mode, mirror the active viewport camera asynchronously offscreen when no camera override is given so the UI thread stays non-blocking (default true when no camera args)" },
@@ -399,7 +573,7 @@ pub(super) fn project_tools() -> Vec<Value> {
                     "clip_name": { "type": "string" },
                     "clip_index": { "type": "integer", "minimum": 0 },
                     "gif_quality": { "type": "integer", "minimum": 1, "maximum": 100, "description": "GIF quantization quality (1..=100, default 85)" },
-                    "gif_loop_count": { "type": "integer", "minimum": 0, "maximum": 65535, "description": "GIF repeat count (0 = infinite loop, default 0)" }
+                    "gif_loop_count": { "type": ["integer", "null"], "minimum": 0, "maximum": 65535, "description": "GIF repeat count (0 or null = infinite loop, default 0)" }
                 },
                 "required": ["filename"]
             }

@@ -86,6 +86,9 @@ impl SceneDiffSnapshot {
             if let Some(light) = scene.scene_lights.get(&id) {
                 material_sig = compute_scene_light_sig(light);
             }
+            if let Some(decal) = scene.decals.get(&id) {
+                material_sig = compute_decal_sig(decal);
+            }
             let voxels = scene.voxel_volumes.get(&id).map_or(0, |v| v.voxel_count());
             let frames = scene.pixel_canvases.get(&id).map_or(0, |c| c.frames.len());
             nodes.insert(
@@ -117,6 +120,32 @@ impl SceneDiffSnapshot {
     }
 }
 
+fn compute_decal_sig(decal: &crate::scene::DecalNode) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mix = |acc: &mut u64, v: u64| {
+        *acc ^= v;
+        *acc = acc.wrapping_mul(0x100000001b3);
+    };
+    mix(&mut h, decal.preset as u64);
+    mix(&mut h, decal.blend_mode as u64);
+    mix(&mut h, u64::from(decal.enabled));
+    mix(&mut h, u64::from(decal.seed));
+    for v in decal.box_extents {
+        mix(&mut h, u64::from(v.to_bits()));
+    }
+    for c in decal.color {
+        mix(&mut h, u64::from(c.to_bits()));
+    }
+    mix(&mut h, u64::from(decal.opacity.to_bits()));
+    mix(&mut h, u64::from(decal.normal_fade.to_bits()));
+    if let Some(tid) = &decal.texture_id {
+        for &b in tid.as_bytes() {
+            mix(&mut h, u64::from(b));
+        }
+    }
+    h
+}
+
 fn compute_scene_light_sig(light: &crate::scene::SceneLight) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     let mix = |acc: &mut u64, v: u64| {
@@ -142,6 +171,12 @@ fn compute_mesh_material_sig(mesh: &crate::mesh::LowPolyMesh) -> u64 {
         *acc = acc.wrapping_mul(0x100000001b3);
     };
     mix(&mut h, u64::from(mesh.smooth_shading));
+    if let Some(deg) = mesh.auto_smooth_angle_deg {
+        mix(&mut h, 1);
+        mix(&mut h, u64::from(deg.to_bits()));
+    } else {
+        mix(&mut h, 0);
+    }
     mix(&mut h, u64::from(mesh.material.roughness.to_bits()));
     mix(&mut h, u64::from(mesh.material.metallic.to_bits()));
     for c in mesh.material.emissive {
@@ -157,9 +192,44 @@ fn compute_mesh_material_sig(mesh: &crate::mesh::LowPolyMesh) -> u64 {
     mix(&mut h, u64::from(mesh.texture.is_some()));
     mix(&mut h, u64::from(mesh.normal_map.is_some()));
     mix(&mut h, u64::from(mesh.ao_map.is_some()));
+    mix(&mut h, u64::from(mesh.roughness_map.is_some()));
+    mix(&mut h, u64::from(mesh.lightmap.is_some()));
+    mix(
+        &mut h,
+        u64::from(mesh.material.lightmap_intensity.to_bits()),
+    );
+    mix(
+        &mut h,
+        u64::from(mesh.material.lightmap_hdr_range.to_bits()),
+    );
+    mix(&mut h, u64::from(mesh.material.triplanar_local_space));
     mix(&mut h, mesh.paint_layers.len() as u64);
     mix(&mut h, mesh.morphs.len() as u64);
     mix(&mut h, mesh.modifiers.len() as u64);
+    for m in &mesh.modifiers {
+        match *m {
+            crate::mesh::MeshModifier::Mirror { axis, enabled } => {
+                mix(&mut h, 1);
+                mix(&mut h, u64::from(axis));
+                mix(&mut h, u64::from(enabled));
+            }
+            crate::mesh::MeshModifier::Bevel { width, enabled } => {
+                mix(&mut h, 2);
+                mix(&mut h, u64::from(width.to_bits()));
+                mix(&mut h, u64::from(enabled));
+            }
+            crate::mesh::MeshModifier::Solidify { thickness, enabled } => {
+                mix(&mut h, 3);
+                mix(&mut h, u64::from(thickness.to_bits()));
+                mix(&mut h, u64::from(enabled));
+            }
+            crate::mesh::MeshModifier::Decimate { ratio, enabled } => {
+                mix(&mut h, 4);
+                mix(&mut h, u64::from(ratio.to_bits()));
+                mix(&mut h, u64::from(enabled));
+            }
+        }
+    }
     if let Some(first_v) = mesh.vertices.first() {
         mix(&mut h, u64::from(first_v.x.to_bits()));
         mix(&mut h, u64::from(first_v.y.to_bits()));

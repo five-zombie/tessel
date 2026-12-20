@@ -2,7 +2,7 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 use tessel_core::{
-    AppMode, Command, HistoryStack, Keyframe, NodeId, PaletteEntry, PaletteIndex, Rgba8, SceneState,
+    AppMode, Command, HistoryStack, NodeId, PaletteEntry, PaletteIndex, Rgba8, SceneState,
 };
 
 use super::helpers::*;
@@ -13,6 +13,7 @@ use super::{
 use crate::error::AiError;
 use crate::tools::ToolMode;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn execute(
     name: &str,
     args: &Value,
@@ -21,6 +22,7 @@ pub(super) fn execute(
     allowed_export_dir: &Path,
     tool_modes: &[ToolMode],
     active_workspace: Option<&tessel_io::WorkspaceEntry>,
+    target_group: Option<&tessel_core::GroupPath>,
 ) -> Result<Value, AiError> {
     match name {
         "scene_set_mode" => {
@@ -36,7 +38,7 @@ pub(super) fn execute(
             let mode = match normalized.as_str() {
                 "pixel" => AppMode::Pixel,
                 "voxel" => AppMode::Voxel,
-                "lowpoly" => AppMode::LowPoly,
+                "poly" | "lowpoly" => AppMode::LowPoly,
                 "character" => AppMode::Character,
                 _ => {
                     return Err(AiError::InvalidArguments(format!(
@@ -45,9 +47,14 @@ pub(super) fn execute(
                 }
             };
             history.execute(scene, Command::SetMode(mode))?;
-            Ok(json!({ "ok": true, "active_mode": mode.label() }))
+            Ok(json!({
+                "ok": true,
+                "active_mode": scene.active_mode_label(),
+                "type_file": scene.active_type_file().as_str()
+            }))
         }
         "scene_inspect" | "scene_list_nodes" => {
+            const MAX_INSPECT_LIMIT: usize = 500;
             let parent_filter = match args.get("parent_id") {
                 None => None,
                 Some(Value::Null) => Some(None),
@@ -61,6 +68,35 @@ pub(super) fn execute(
                 }
             };
             let name_glob = parse_opt_str(args, "name_glob")?.or(parse_opt_str(args, "node_name")?);
+            let group_path = match parse_opt_str(args, "group_path")? {
+                None => None,
+                Some(raw) => {
+                    let gp = tessel_core::GroupPath::new(raw.trim())?;
+                    if !scene.render_refs.contains_key(&gp) {
+                        return Err(
+                            tessel_core::CoreError::RenderRefNotFound(gp.to_string()).into()
+                        );
+                    }
+                    Some(gp)
+                }
+            };
+            let limit = match parse_opt_usize_opt(args, "limit")? {
+                None => None,
+                Some(0) => {
+                    return Err(AiError::InvalidArguments(format!(
+                        "'limit' must be an integer in 1..={MAX_INSPECT_LIMIT}"
+                    )));
+                }
+                Some(n) if n > MAX_INSPECT_LIMIT => {
+                    return Err(AiError::InvalidArguments(format!(
+                        "'limit' must be an integer in 1..={MAX_INSPECT_LIMIT}"
+                    )));
+                }
+                Some(n) => Some(n),
+            };
+            let offset = parse_opt_usize(args, "offset", 0)?;
+            let include_bounds = parse_opt_bool_default(args, "include_bounds", true)?;
+            let include_groups = parse_opt_bool_opt(args, "include_groups")?;
             let summary_only = parse_opt_bool(args, "summary_only")?;
             let include_palette = match args.get("include_palette") {
                 None | Some(Value::Null) => true,
@@ -74,6 +110,11 @@ pub(super) fn execute(
             let opts = SceneInspectOptions {
                 parent_filter,
                 name_glob,
+                group_path: group_path.as_ref(),
+                limit,
+                offset,
+                include_bounds,
+                include_groups,
                 summary_only,
             };
             let mut out = if let Some(ws) = active_workspace {
@@ -97,7 +138,23 @@ pub(super) fn execute(
         }
         "palette_set_color" => {
             let index = parse_palette_index(args, 0)?;
-            let mut color = if let Some(arr) = args.get("rgb").and_then(Value::as_array) {
+            let preset = match args.get("preset") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let p = tessel_core::PbrMaterialPreset::parse(s).ok_or_else(|| {
+                        AiError::InvalidArguments(format!(
+                            "unknown preset '{s}'; expected stone_weathered|terracotta|dark_iron|organic_matte|water"
+                        ))
+                    })?;
+                    Some(p)
+                }
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'preset' must be a string".into(),
+                    ));
+                }
+            };
+            let parsed_color = if let Some(arr) = args.get("rgb").and_then(Value::as_array) {
                 if arr.len() != 3 {
                     return Err(AiError::InvalidArguments(
                         "'rgb' must have 3 integers [r, g, b]".into(),
@@ -112,7 +169,7 @@ pub(super) fn execute(
                     })
                 };
                 let (r, g, b) = (parse_ch(0)?, parse_ch(1)?, parse_ch(2)?);
-                Rgba8::rgb(r, g, b)
+                Some(Rgba8::rgb(r, g, b))
             } else if let Some(hex_raw) = args.get("hex").and_then(Value::as_str) {
                 let hex = hex_raw.trim().trim_start_matches('#');
                 if hex.len() != 6 && hex.len() != 8 {
@@ -132,22 +189,35 @@ pub(super) fn execute(
                 } else {
                     255
                 };
-                Rgba8::rgba(r, g, b, a)
+                Some(Rgba8::rgba(r, g, b, a))
             } else {
-                return Err(AiError::InvalidArguments(
-                    "provide either 'rgb': [r,g,b] or 'hex': '#RRGGBB'".into(),
-                ));
+                None
             };
-            if let Some(a_val) = args.get("alpha").and_then(Value::as_u64) {
-                color.a = u8::try_from(a_val)
-                    .map_err(|_| AiError::InvalidArguments("'alpha' must be 0..=255".into()))?;
-            }
-            let name = args
+            let custom_name = args
                 .get("name")
                 .and_then(Value::as_str)
-                .map(ToString::to_string)
-                .unwrap_or_else(|| format!("Color {}", index.get()));
-            let mut entry = PaletteEntry::matte(name.clone(), color);
+                .map(ToString::to_string);
+            let mut entry = if let Some(p) = preset {
+                let mut e = p.to_palette_entry(custom_name);
+                if let Some(c) = parsed_color {
+                    e.color = c;
+                }
+                e
+            } else {
+                let c = parsed_color.ok_or_else(|| {
+                    AiError::InvalidArguments(
+                        "provide 'preset', 'rgb': [r,g,b], or 'hex': '#RRGGBB'".into(),
+                    )
+                })?;
+                let fallback_name = custom_name.unwrap_or_else(|| format!("Color {}", index.get()));
+                PaletteEntry::matte(fallback_name, c)
+            };
+            if let Some(a_val) = args.get("alpha").and_then(Value::as_u64) {
+                entry.color.a = u8::try_from(a_val)
+                    .map_err(|_| AiError::InvalidArguments("'alpha' must be 0..=255".into()))?;
+            }
+            let color = entry.color;
+            let name = entry.name.clone();
             if let Some(r) = args.get("roughness").and_then(Value::as_f64) {
                 let rf = r as f32;
                 if rf.is_finite() {
@@ -193,11 +263,22 @@ pub(super) fn execute(
                 }
                 entry.ior = ior;
             }
-            let out_rough = entry.roughness;
-            let out_metal = entry.metallic;
-            let out_emissive = entry.emissive;
-            let out_trans = entry.transmission;
-            let out_ior = entry.ior;
+            if let Some(v) = read_opt_bounded_f32(args, "wrap_sss_strength", 0.0, 1.0)? {
+                entry.wrap_sss_strength = v;
+            }
+            if let Some(rgb) = read_opt_rgb(args, "sss_tint", 0.0, 1.0)? {
+                entry.sss_tint = rgb;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "fresnel_fade_power", 0.0, 8.0)? {
+                entry.fresnel_fade_power = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "dissolve_noise_scale", 0.5, 64.0)? {
+                entry.dissolve_noise_scale = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "dissolve_threshold", 0.0, 1.0)? {
+                entry.dissolve_threshold = v;
+            }
+            let out_entry = entry.clone();
             history.execute(scene, Command::SetPaletteEntry { index, entry })?;
             Ok(json!({
                 "ok": true,
@@ -205,11 +286,88 @@ pub(super) fn execute(
                 "name": name,
                 "alpha": color.a,
                 "hex": format!("#{:02X}{:02X}{:02X}", color.r, color.g, color.b),
-                "roughness": out_rough,
-                "metallic": out_metal,
-                "emissive": out_emissive,
-                "transmission": out_trans,
-                "ior": out_ior
+                "roughness": out_entry.roughness,
+                "metallic": out_entry.metallic,
+                "emissive": out_entry.emissive,
+                "transmission": out_entry.transmission,
+                "ior": out_entry.ior,
+                "wrap_sss_strength": out_entry.wrap_sss_strength,
+                "sss_tint": out_entry.sss_tint,
+                "fresnel_fade_power": out_entry.fresnel_fade_power,
+                "dissolve_noise_scale": out_entry.dissolve_noise_scale,
+                "dissolve_threshold": out_entry.dissolve_threshold
+            }))
+        }
+        "palette_set_material" => {
+            let index = parse_palette_index(args, 0)?;
+            let mut entry = scene.palette.get(index).cloned().ok_or_else(|| {
+                AiError::InvalidArguments(format!(
+                    "palette slot {} is empty; create it first with palette_set_color",
+                    index.get()
+                ))
+            })?;
+            match args.get("preset") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(s)) => {
+                    let p = tessel_core::PbrMaterialPreset::parse(s).ok_or_else(|| {
+                        AiError::InvalidArguments(format!(
+                            "unknown preset '{s}'; expected stone_weathered|terracotta|dark_iron|organic_matte|water"
+                        ))
+                    })?;
+                    p.apply_to_palette_entry(&mut entry);
+                }
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'preset' must be a string".into(),
+                    ));
+                }
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "roughness", 0.05, 1.0)? {
+                entry.roughness = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "metallic", 0.0, 1.0)? {
+                entry.metallic = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "emissive", 0.0, 20.0)? {
+                entry.emissive = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "transmission", 0.0, 1.0)? {
+                entry.transmission = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "ior", 1.0, 2.5)? {
+                entry.ior = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "wrap_sss_strength", 0.0, 1.0)? {
+                entry.wrap_sss_strength = v;
+            }
+            if let Some(rgb) = read_opt_rgb(args, "sss_tint", 0.0, 1.0)? {
+                entry.sss_tint = rgb;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "fresnel_fade_power", 0.0, 8.0)? {
+                entry.fresnel_fade_power = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "dissolve_noise_scale", 0.5, 64.0)? {
+                entry.dissolve_noise_scale = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "dissolve_threshold", 0.0, 1.0)? {
+                entry.dissolve_threshold = v;
+            }
+            let out_entry = entry.clone();
+            history.execute(scene, Command::SetPaletteEntry { index, entry })?;
+            Ok(json!({
+                "ok": true,
+                "palette_index": index.get(),
+                "name": out_entry.name,
+                "roughness": out_entry.roughness,
+                "metallic": out_entry.metallic,
+                "emissive": out_entry.emissive,
+                "transmission": out_entry.transmission,
+                "ior": out_entry.ior,
+                "wrap_sss_strength": out_entry.wrap_sss_strength,
+                "sss_tint": out_entry.sss_tint,
+                "fresnel_fade_power": out_entry.fresnel_fade_power,
+                "dissolve_noise_scale": out_entry.dissolve_noise_scale,
+                "dissolve_threshold": out_entry.dissolve_threshold
             }))
         }
         "palette_remap" => {
@@ -254,6 +412,33 @@ pub(super) fn execute(
                 "remaining_count": after
             }))
         }
+        "palette_list_presets" => {
+            let presets: Vec<Value> = tessel_core::PbrMaterialPreset::ALL
+                .iter()
+                .map(|&p| {
+                    let e = p.to_palette_entry(None);
+                    json!({
+                        "preset": p.as_str(),
+                        "label": p.label(),
+                        "hex": format!("#{:02X}{:02X}{:02X}", e.color.r, e.color.g, e.color.b),
+                        "rgba": [e.color.r, e.color.g, e.color.b, e.color.a],
+                        "roughness": e.roughness,
+                        "metallic": e.metallic,
+                        "transmission": e.transmission,
+                        "ior": e.ior,
+                        "wrap_sss_strength": e.wrap_sss_strength,
+                        "sss_tint": e.sss_tint,
+                        "recommended_noise_kind": p.recommended_noise_kind().as_str(),
+                        "recommended_bump_strength": p.recommended_bump_strength(),
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "ok": true,
+                "count": presets.len(),
+                "presets": presets
+            }))
+        }
         "scene_set_node_tint" => {
             let node_id = resolve_single_node_id(args, "node_id", "node_name", scene, true)?;
             let reset = parse_opt_bool_opt(args, "reset")?.unwrap_or(false);
@@ -288,6 +473,64 @@ pub(super) fn execute(
             Ok(json!({
                 "ok": true,
                 "node_id": node_id.0,
+                "color_tint": effective.color_tint,
+                "roughness_offset": effective.roughness_offset
+            }))
+        }
+        "scene_set_node_shading" => {
+            let node_id = resolve_single_node_id(args, "node_id", "node_name", scene, true)?;
+            let reset = parse_opt_bool_opt(args, "reset")?.unwrap_or(false);
+            let next_ov = if reset {
+                None
+            } else {
+                let mut ov = scene
+                    .node_material_overrides
+                    .get(&node_id)
+                    .copied()
+                    .unwrap_or_default();
+                if let Some(v) = read_opt_bounded_f32(args, "wrap_sss_strength", 0.0, 1.0)? {
+                    ov.wrap_sss_strength = v;
+                }
+                if let Some(rgb) = read_opt_rgb(args, "sss_tint", 0.0, 1.0)? {
+                    ov.sss_tint = rgb;
+                }
+                if let Some(v) = read_opt_bounded_f32(args, "fresnel_fade_power", 0.0, 8.0)? {
+                    ov.fresnel_fade_power = v;
+                }
+                if let Some(v) = read_opt_bounded_f32(args, "dissolve_noise_scale", 0.5, 64.0)? {
+                    ov.dissolve_noise_scale = v;
+                }
+                if let Some(v) = read_opt_bounded_f32(args, "dissolve_threshold", 0.0, 1.0)? {
+                    ov.dissolve_threshold = v;
+                }
+                if let Some(rgb) = read_opt_rgb(args, "color_tint", 0.0, 2.0)? {
+                    ov.color_tint = rgb;
+                }
+                if let Some(ro) = read_opt_bounded_f32(args, "roughness_offset", -1.0, 1.0)? {
+                    ov.roughness_offset = ro;
+                }
+                Some(ov)
+            };
+            history.execute(
+                scene,
+                Command::SetNodeMaterialOverride {
+                    node_id,
+                    override_data: next_ov,
+                },
+            )?;
+            let effective = scene
+                .node_material_overrides
+                .get(&node_id)
+                .copied()
+                .unwrap_or_default();
+            Ok(json!({
+                "ok": true,
+                "node_id": node_id.0,
+                "wrap_sss_strength": effective.wrap_sss_strength,
+                "sss_tint": effective.sss_tint,
+                "fresnel_fade_power": effective.fresnel_fade_power,
+                "dissolve_noise_scale": effective.dissolve_noise_scale,
+                "dissolve_threshold": effective.dissolve_threshold,
                 "color_tint": effective.color_tint,
                 "roughness_offset": effective.roughness_offset
             }))
@@ -400,11 +643,18 @@ pub(super) fn execute(
             let nodes_before = scene.nodes.len();
             let triangles_before = total_scene_triangles(scene);
 
-            // Atomic mode keeps a rollback snapshot; dry_run executes on an isolated clone.
+            // Zero-clone Delta-Journal rollback (`B1`) for normal atomic batches; falls back to
+            // snapshot only if the batch contains wholesale scene replacement calls (`project_new`/`project_open`).
+            // `dry_run` executes on an isolated scene clone with a fresh empty history (never cloning 256 undo deltas).
             let mut dry_scene_buf = dry_run.then(|| scene.clone());
-            let mut dry_history_buf = dry_run.then(|| history.clone());
+            let mut dry_history_buf = dry_run.then(HistoryStack::new);
+            let replaces_whole_scene = calls
+                .iter()
+                .any(super::tessel_change::target_replaces_whole_scene);
+            let atomic_mode = !dry_run && !continue_on_error;
+            let using_delta_journal = atomic_mode && !replaces_whole_scene;
             let rollback_snapshot =
-                (!dry_run && !continue_on_error).then(|| (scene.clone(), history.clone()));
+                (atomic_mode && replaces_whole_scene).then(|| (scene.clone(), history.clone()));
 
             let (work_scene, work_history): (&mut SceneState, &mut HistoryStack) =
                 match (dry_scene_buf.as_mut(), dry_history_buf.as_mut()) {
@@ -412,7 +662,11 @@ pub(super) fn execute(
                     _ => (scene, history),
                 };
 
-            work_history.begin_diff_batch(work_scene);
+            if using_delta_journal {
+                work_history.begin_rollback_batch(work_scene)?;
+            } else {
+                work_history.begin_diff_batch(work_scene);
+            }
             let mut results = Vec::with_capacity(calls.len());
             let mut errors: Vec<Value> = Vec::new();
             let mut succeeded = 0usize;
@@ -467,11 +721,11 @@ pub(super) fn execute(
                     }
                     continue;
                 };
-                if sub_name == "scene_batch" {
+                if matches!(sub_name, "scene_batch" | "tessel_change") {
                     if let Err(e) = abort_or_record(
                         idx,
                         sub_name,
-                        "nested 'scene_batch' is not allowed".into(),
+                        format!("nested '{sub_name}' is not allowed"),
                         &disk_side_effects,
                         &mut results,
                         &mut errors,
@@ -544,6 +798,53 @@ pub(super) fn execute(
                         continue;
                     }
                 };
+                let (sub_name, sub_args) =
+                    match super::dispatch::resolve_grouped_tool_call(sub_name, &sub_args) {
+                        Ok(Some((legacy_name, legacy_args))) => (legacy_name, legacy_args),
+                        Ok(None) => (sub_name, sub_args),
+                        Err(err) => {
+                            if let Err(e) = abort_or_record(
+                                idx,
+                                sub_name,
+                                err.to_string(),
+                                &disk_side_effects,
+                                &mut results,
+                                &mut errors,
+                            ) {
+                                batch_err = Some(e);
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                if matches!(sub_name, "scene_batch" | "tessel_change") {
+                    if let Err(e) = abort_or_record(
+                        idx,
+                        sub_name,
+                        format!("nested '{sub_name}' is not allowed"),
+                        &disk_side_effects,
+                        &mut results,
+                        &mut errors,
+                    ) {
+                        batch_err = Some(e);
+                        break;
+                    }
+                    continue;
+                }
+                if sub_name == "workspace_load_to_gui" {
+                    if let Err(e) = abort_or_record(
+                        idx,
+                        sub_name,
+                        "workspace_load_to_gui cannot be invoked inside scene_batch; call it directly".into(),
+                        &disk_side_effects,
+                        &mut results,
+                        &mut errors,
+                    ) {
+                        batch_err = Some(e);
+                        break;
+                    }
+                    continue;
+                }
                 if let Some(sub_ws_val) = sub_args.get("workspace_id").filter(|v| !v.is_null()) {
                     let sub_ws_err: Option<AiError> = match sub_ws_val.as_str() {
                         Some(sub_ws) => {
@@ -586,104 +887,12 @@ pub(super) fn execute(
                 }
                 if dry_run && is_disk_write_tool(sub_name) {
                     // Validate workspace auth & sandbox paths even during dry_run so security denials are never bypassed (SEC-10).
-                    let dry_check: Result<(), AiError> = (|| {
-                        let is_ws = active_workspace.is_some();
-                        match sub_name {
-                            "workspace_mkdir" => {
-                                let ws = active_workspace.ok_or(AiError::WorkspaceRequired)?;
-                                let path = sub_args
-                                    .get("path")
-                                    .and_then(Value::as_str)
-                                    .ok_or_else(|| {
-                                        AiError::InvalidArguments("missing string 'path'".into())
-                                    })?;
-                                let _ = tessel_io::resolve_workspace_path(&ws.root_dir, path)?;
-                            }
-                            "workspace_move_file" => {
-                                let ws = active_workspace.ok_or(AiError::WorkspaceRequired)?;
-                                let from = sub_args
-                                    .get("from")
-                                    .and_then(Value::as_str)
-                                    .ok_or_else(|| {
-                                        AiError::InvalidArguments("missing string 'from'".into())
-                                    })?;
-                                let to = sub_args.get("to").and_then(Value::as_str).ok_or_else(
-                                    || AiError::InvalidArguments("missing string 'to'".into()),
-                                )?;
-                                let _ = tessel_io::resolve_workspace_path(&ws.root_dir, from)?;
-                                let _ = tessel_io::resolve_workspace_path(&ws.root_dir, to)?;
-                            }
-                            "project_save"
-                            | "project_export"
-                            | "pixel_export_sprite_sheet"
-                            | "character_export_rig"
-                            | "viewport_render_turntable_gif" => {
-                                if let Some(filename) =
-                                    sub_args.get("filename").and_then(Value::as_str)
-                                {
-                                    let _ = tessel_io::resolve_sandbox_file_path(
-                                        allowed_export_dir,
-                                        filename,
-                                        is_ws,
-                                    )?;
-                                }
-                            }
-                            "project_prefab_save" => {
-                                if let Some(raw_name) = sub_args.get("name").and_then(Value::as_str)
-                                {
-                                    let trimmed = raw_name.trim();
-                                    let rel = if trimmed.ends_with(tessel_io::PREFAB_FILE_SUFFIX) {
-                                        format!("prefabs/{trimmed}")
-                                    } else {
-                                        format!(
-                                            "prefabs/{trimmed}{}",
-                                            tessel_io::PREFAB_FILE_SUFFIX
-                                        )
-                                    };
-                                    let _ = tessel_io::resolve_sandbox_file_path(
-                                        allowed_export_dir,
-                                        &rel,
-                                        is_ws,
-                                    )?;
-                                }
-                            }
-                            "mesh_bake_maps" => {
-                                if let Some(prefix) =
-                                    sub_args.get("output_prefix").and_then(Value::as_str)
-                                {
-                                    let _ = tessel_io::resolve_sandbox_file_path(
-                                        allowed_export_dir,
-                                        &format!("{prefix}_albedo.png"),
-                                        is_ws,
-                                    )?;
-                                }
-                            }
-                            "mesh_bake_vat" => {
-                                if let Some(stem) =
-                                    sub_args.get("output_stem").and_then(Value::as_str)
-                                {
-                                    let _ = tessel_io::resolve_sandbox_file_path(
-                                        allowed_export_dir,
-                                        &format!("{stem}_vat.json"),
-                                        is_ws,
-                                    )?;
-                                }
-                            }
-                            "viewport_render_bookmarks" => {
-                                if let Some(prefix) =
-                                    sub_args.get("output_prefix").and_then(Value::as_str)
-                                {
-                                    let _ = tessel_io::resolve_sandbox_file_path(
-                                        allowed_export_dir,
-                                        &format!("{prefix}_bookmark.png"),
-                                        is_ws,
-                                    )?;
-                                }
-                            }
-                            _ => {}
-                        }
-                        Ok(())
-                    })();
+                    let dry_check = super::guards::validate_dry_run_disk_write(
+                        sub_name,
+                        &sub_args,
+                        allowed_export_dir,
+                        active_workspace,
+                    );
                     if let Err(err) = dry_check {
                         if continue_on_error {
                             let _ = abort_or_record(
@@ -743,8 +952,20 @@ pub(super) fn execute(
                             AiError::WorkspaceRequired
                                 | AiError::WorkspaceNotFound
                                 | AiError::WorkspaceMismatch
+                                | AiError::Core(tessel_core::CoreError::ViewRendererReadOnly)
+                                | AiError::Core(tessel_core::CoreError::GroupTypeMismatch { .. })
+                                | AiError::Core(tessel_core::CoreError::InvalidGroupTypeFile(_))
+                                | AiError::Core(tessel_core::CoreError::InvalidGroupPath(_))
+                                | AiError::Core(tessel_core::CoreError::RenderRefNotFound(_))
+                                | AiError::Core(tessel_core::CoreError::StudioHierarchyViolation(
+                                    _
+                                ),)
                                 | AiError::Io(tessel_io::IoError::WorkspaceAccessDenied(_))
                                 | AiError::Io(tessel_io::IoError::ExportPathDenied(_))
+                                | AiError::Io(tessel_io::IoError::UnsupportedNestedStudioImport(_))
+                                | AiError::Io(
+                                    tessel_io::IoError::LegacyFormatRequiresConverter { .. }
+                                )
                         );
                         if !continue_on_error && preserve_variant {
                             batch_err = Some(err);
@@ -766,14 +987,22 @@ pub(super) fn execute(
             }
 
             if let Some(err) = batch_err {
-                work_history.end_diff_batch(work_scene);
-                if let Some((prev_scene, prev_history)) = rollback_snapshot {
-                    *scene = prev_scene;
-                    *history = prev_history;
+                if using_delta_journal {
+                    let _ = work_history.rollback_batch(work_scene);
+                } else {
+                    work_history.end_diff_batch(work_scene);
+                    if let Some((prev_scene, prev_history)) = rollback_snapshot {
+                        *scene = prev_scene;
+                        *history = prev_history;
+                    }
                 }
                 return Err(err);
             }
-            work_history.end_diff_batch(work_scene);
+            if using_delta_journal {
+                work_history.commit_rollback_batch(work_scene)?;
+            } else {
+                work_history.end_diff_batch(work_scene);
+            }
 
             let created_node_ids: Vec<u64> = work_scene
                 .nodes
@@ -835,13 +1064,16 @@ pub(super) fn execute(
             }
             let parent =
                 resolve_optional_single_node_id(args, "parent_node_id", "parent_node_name", scene)?;
-            history.execute(
+            super::guards::execute_node_creation(
+                history,
                 scene,
                 Command::CreateGroupNode {
                     name: name.clone(),
                     transform,
                     parent,
                 },
+                target_group,
+                parent,
             )?;
             let id = scene.selected_node.ok_or_else(|| {
                 AiError::InvalidArguments("group creation produced no node".into())
@@ -851,154 +1083,6 @@ pub(super) fn execute(
                 "node_id": id.0,
                 "name": name,
                 "parent_node_id": parent.map(|p| p.0)
-            }))
-        }
-        "scene_set_node_keyframe" => {
-            let parse_entry = |obj: &Value| -> Result<(NodeId, Keyframe), AiError> {
-                let node_id = resolve_single_node_id(obj, "node_id", "node_name", scene, false)?;
-                let time_secs = obj
-                    .get("time_secs")
-                    .and_then(Value::as_f64)
-                    .ok_or_else(|| AiError::InvalidArguments("missing 'time_secs'".into()))?
-                    as f32;
-                if !time_secs.is_finite() || !(0.0..=600.0).contains(&time_secs) {
-                    return Err(AiError::InvalidArguments(
-                        "'time_secs' must be finite in 0.0..=600.0".into(),
-                    ));
-                }
-                let rotation = if obj.get("rotation_deg").is_some_and(|v| !v.is_null()) {
-                    parse_rotation_deg(obj)?
-                } else {
-                    glam::Quat::IDENTITY
-                };
-                let translation = parse_opt_vec3(obj, "translation")?.unwrap_or(glam::Vec3::ZERO);
-                let scale = parse_opt_vec3(obj, "scale")?.unwrap_or(glam::Vec3::ONE);
-                let interpolation = parse_interpolation_strict(obj)?;
-                Ok((
-                    node_id,
-                    Keyframe {
-                        time_secs,
-                        translation,
-                        rotation,
-                        scale,
-                        interpolation,
-                    },
-                ))
-            };
-
-            let bulk_entries: Option<Vec<(NodeId, Keyframe)>> =
-                if let Some(arr) = args.get("keyframes") {
-                    let list = arr.as_array().ok_or_else(|| {
-                        AiError::InvalidArguments("'keyframes' must be an array".into())
-                    })?;
-                    if list.is_empty() || list.len() > 2048 {
-                        return Err(AiError::InvalidArguments(
-                            "'keyframes' must contain between 1 and 2048 entries".into(),
-                        ));
-                    }
-                    let mut parsed = Vec::with_capacity(list.len());
-                    for item in list {
-                        parsed.push(parse_entry(item)?);
-                    }
-                    Some(parsed)
-                } else {
-                    None
-                };
-
-            let single_entry = if bulk_entries.is_none() {
-                Some(parse_entry(args)?)
-            } else {
-                None
-            };
-
-            let max_time = bulk_entries
-                .as_ref()
-                .map(|list| list.iter().map(|(_, k)| k.time_secs).fold(2.0f32, f32::max))
-                .or_else(|| single_entry.as_ref().map(|(_, k)| k.time_secs.max(2.0)))
-                .unwrap_or(2.0);
-            let (clip_index, create_cmd) = plan_clip_index_or_create(args, scene, true, max_time)?;
-
-            if let Some(entries) = bulk_entries {
-                let count = entries.len();
-                let mut cmds =
-                    Vec::with_capacity(entries.len() + usize::from(create_cmd.is_some()));
-                if let Some(cmd) = create_cmd {
-                    cmds.push(cmd);
-                }
-                cmds.extend(entries.into_iter().map(|(node_id, keyframe)| {
-                    Command::SetNodeTransformKeyframe {
-                        clip_index,
-                        node_id,
-                        keyframe,
-                    }
-                }));
-                history.execute(scene, Command::Transaction(cmds))?;
-                return Ok(json!({
-                    "ok": true,
-                    "clip_index": clip_index,
-                    "count": count
-                }));
-            }
-
-            let Some((node_id, keyframe)) = single_entry else {
-                return Err(AiError::InvalidArguments("missing keyframe payload".into()));
-            };
-            let time_secs = keyframe.time_secs;
-            let translation = keyframe.translation;
-            let scale = keyframe.scale;
-            let key_cmd = Command::SetNodeTransformKeyframe {
-                clip_index,
-                node_id,
-                keyframe,
-            };
-            let mut cmds = Vec::with_capacity(2);
-            if let Some(cmd) = create_cmd {
-                cmds.push(cmd);
-            }
-            cmds.push(key_cmd);
-            execute_commands(history, scene, cmds)?;
-            Ok(json!({
-                "ok": true,
-                "clip_index": clip_index,
-                "node_id": node_id.0,
-                "time_secs": time_secs,
-                "translation": translation.to_array(),
-                "scale": scale.to_array()
-            }))
-        }
-        "scene_remove_node_keyframe" => {
-            let clip_index = resolve_clip_index_readonly(args, scene)?;
-            let node_id = args
-                .get("node_id")
-                .and_then(Value::as_u64)
-                .filter(|&n| n >= 1)
-                .map(NodeId)
-                .ok_or_else(|| {
-                    AiError::InvalidArguments("missing positive integer 'node_id'".into())
-                })?;
-            let time_secs = args
-                .get("time_secs")
-                .and_then(Value::as_f64)
-                .ok_or_else(|| AiError::InvalidArguments("missing 'time_secs'".into()))?
-                as f32;
-            if !time_secs.is_finite() || !(0.0..=600.0).contains(&time_secs) {
-                return Err(AiError::InvalidArguments(
-                    "'time_secs' must be finite in 0.0..=600.0".into(),
-                ));
-            }
-            history.execute(
-                scene,
-                Command::RemoveNodeTransformKeyframe {
-                    clip_index,
-                    node_id,
-                    time_secs,
-                },
-            )?;
-            Ok(json!({
-                "ok": true,
-                "clip_index": clip_index,
-                "node_id": node_id.0,
-                "time_secs": time_secs
             }))
         }
         "scene_set_node_transform" | "set_node_transform" => {
@@ -1318,7 +1402,8 @@ pub(super) fn execute(
                 scale: glam::Vec3::ONE,
             };
 
-            history.execute(
+            super::guards::execute_node_creation(
+                history,
                 scene,
                 Command::AddLightNode {
                     name,
@@ -1326,6 +1411,8 @@ pub(super) fn execute(
                     transform,
                     parent,
                 },
+                target_group,
+                parent,
             )?;
             let id = scene.selected_node.ok_or_else(|| {
                 AiError::InvalidArguments("light creation produced no node".into())
@@ -1458,6 +1545,198 @@ pub(super) fn execute(
                 "lights": lights
             }))
         }
+        "scene_add_decal" => {
+            if scene.decals.len() >= tessel_core::MAX_SCENE_DECAL_NODES {
+                return Err(AiError::InvalidArguments(format!(
+                    "scene decal limit ({}) reached; delete an unused decal first",
+                    tessel_core::MAX_SCENE_DECAL_NODES
+                )));
+            }
+            let texture_id = match args.get("texture_id") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else if trimmed.chars().count() > tessel_core::MAX_DECAL_TEXTURE_ID_LEN
+                        || trimmed.chars().any(char::is_control)
+                    {
+                        return Err(AiError::InvalidArguments(
+                            "'texture_id' must be <= 256 printable characters".into(),
+                        ));
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                }
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'texture_id' must be a string".into(),
+                    ));
+                }
+            };
+            let preset = match args.get("preset") {
+                None | Some(Value::Null) => match texture_id.as_deref() {
+                    Some(tid) => tessel_core::DecalPreset::parse(tid)
+                        .unwrap_or(tessel_core::DecalPreset::Custom),
+                    None => tessel_core::DecalPreset::Crack,
+                },
+                Some(Value::String(s)) => tessel_core::DecalPreset::parse(s).map_err(|_| {
+                    AiError::InvalidArguments(
+                        "'preset' must be one of 'crack', 'moss', 'stain', or 'custom'".into(),
+                    )
+                })?,
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'preset' must be a string".into(),
+                    ));
+                }
+            };
+            let mut decal = tessel_core::DecalNode::default_for_preset(preset);
+            decal.texture_id = texture_id;
+            if let Some(ext) = parse_opt_vec3(args, "box_extents")? {
+                if ext.x <= 0.0 || ext.y <= 0.0 || ext.z <= 0.0 {
+                    return Err(AiError::InvalidArguments(
+                        "'box_extents' components must be positive finite meters".into(),
+                    ));
+                }
+                decal.box_extents = [
+                    ext.x.clamp(0.01, 100.0),
+                    ext.y.clamp(0.01, 100.0),
+                    ext.z.clamp(0.01, 100.0),
+                ];
+            }
+            let has_color = args.get("color").is_some_and(|v| !v.is_null());
+            let has_hex = args.get("hex").is_some_and(|v| !v.is_null());
+            if has_color && has_hex {
+                return Err(AiError::InvalidArguments(
+                    "specify either 'color' or 'hex', not both".into(),
+                ));
+            }
+            if let Some(rgb) = read_opt_rgb(args, "color", 0.0, 1.0)? {
+                decal.color = rgb;
+            } else if has_hex {
+                let hex_str = args.get("hex").and_then(Value::as_str).ok_or_else(|| {
+                    AiError::InvalidArguments("'hex' must be a string '#RRGGBB'".into())
+                })?;
+                decal.color = parse_hex_srgb_rgb(hex_str)?;
+            }
+            if let Some(op) = read_opt_bounded_f32(args, "opacity", 0.0, 1.0)? {
+                decal.opacity = op;
+            }
+            if let Some(bm_val) = args.get("blend_mode").filter(|v| !v.is_null()) {
+                let bm_str = bm_val.as_str().ok_or_else(|| {
+                    AiError::InvalidArguments("'blend_mode' must be a string".into())
+                })?;
+                decal.blend_mode = tessel_core::DecalBlendMode::parse(bm_str).map_err(|_| {
+                    AiError::InvalidArguments(
+                        "'blend_mode' must be one of 'alpha', 'multiply', or 'additive'".into(),
+                    )
+                })?;
+            }
+            if let Some(nf) = read_opt_bounded_f32(args, "normal_fade", 0.0, 0.99)? {
+                decal.normal_fade = nf;
+            }
+            if let Some(seed_val) = args.get("seed").filter(|v| !v.is_null()) {
+                let raw = seed_val.as_u64().ok_or_else(|| {
+                    AiError::InvalidArguments("'seed' must be a non-negative integer".into())
+                })?;
+                decal.seed = (raw.min(u64::from(u32::MAX))) as u32;
+            }
+            if let Some(enabled) = parse_opt_bool_opt(args, "enabled")? {
+                decal.enabled = enabled;
+            }
+
+            let name = match args.get("name") {
+                None | Some(Value::Null) => match preset {
+                    tessel_core::DecalPreset::Crack => "Crack Decal".to_string(),
+                    tessel_core::DecalPreset::Moss => "Moss Decal".to_string(),
+                    tessel_core::DecalPreset::Stain => "Stain Decal".to_string(),
+                    tessel_core::DecalPreset::Custom => "Decal".to_string(),
+                },
+                Some(Value::String(s)) => s.clone(),
+                Some(_) => {
+                    return Err(AiError::InvalidArguments("'name' must be a string".into()));
+                }
+            };
+            let parent =
+                resolve_optional_single_node_id(args, "parent_node_id", "parent_node_name", scene)?;
+            let parent_mat = parent
+                .map(|pid| scene.node_world_matrix(pid))
+                .unwrap_or(glam::Mat4::IDENTITY);
+            let translation = parse_opt_vec3(args, "position")?.unwrap_or(glam::Vec3::ZERO);
+            let has_rot = args.get("rotation_deg").is_some_and(|v| !v.is_null());
+            let has_normal = args.get("normal").is_some_and(|v| !v.is_null());
+            if has_rot && has_normal {
+                return Err(AiError::InvalidArguments(
+                    "specify at most one of 'rotation_deg' or 'normal'".into(),
+                ));
+            }
+            let rotation = if has_rot {
+                parse_rotation_deg(args)?
+            } else if has_normal {
+                let world_n = parse_opt_vec3(args, "normal")?.ok_or_else(|| {
+                    AiError::InvalidArguments("'normal' must be [nx, ny, nz]".into())
+                })?;
+                if world_n.length_squared() <= 1e-8 {
+                    return Err(AiError::InvalidArguments(
+                        "'normal' must be a non-zero finite vector".into(),
+                    ));
+                }
+                let parent_rot = tessel_core::safe_matrix_rotation(parent_mat);
+                let local_n = parent_rot.inverse() * world_n;
+                tessel_core::quat_from_decal_normal(local_n).map_err(|_| {
+                    AiError::InvalidArguments("'normal' must be a non-zero finite vector".into())
+                })?
+            } else {
+                glam::Quat::IDENTITY
+            };
+            let transform = tessel_core::Transform {
+                translation,
+                rotation,
+                scale: glam::Vec3::ONE,
+            };
+
+            super::guards::execute_node_creation(
+                history,
+                scene,
+                Command::AddDecalNode {
+                    name,
+                    decal,
+                    transform,
+                    parent,
+                },
+                target_group,
+                parent,
+            )?;
+            let id = scene.selected_node.ok_or_else(|| {
+                AiError::InvalidArguments("decal creation produced no node".into())
+            })?;
+            let stored = scene.decals.get(&id).cloned().unwrap_or_default();
+            let active_count = tessel_core::select_active_scene_decals(scene).len();
+            let node = scene.nodes.get(&id);
+            let (rx, ry, rz) = node
+                .map(|n| n.transform.rotation.to_euler(glam::EulerRot::XYZ))
+                .unwrap_or((0.0, 0.0, 0.0));
+            Ok(json!({
+                "ok": true,
+                "node_id": id.0,
+                "name": node.map_or("", |n| n.name.as_str()),
+                "preset": stored.preset.as_str(),
+                "texture_id": stored.texture_id,
+                "box_extents": stored.box_extents,
+                "color": stored.color,
+                "opacity": stored.opacity,
+                "blend_mode": stored.blend_mode.as_str(),
+                "normal_fade": stored.normal_fade,
+                "seed": stored.seed,
+                "enabled": stored.enabled,
+                "position": node.map_or([0.0, 0.0, 0.0], |n| n.transform.translation.to_array()),
+                "rotation_deg": [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()],
+                "parent": node.and_then(|n| n.parent.map(|p| p.0)),
+                "active_decal_count": active_count,
+                "max_active_decals": tessel_core::MAX_ACTIVE_SCENE_DECALS
+            }))
+        }
         "scene_set_environment" => {
             let reset = parse_opt_bool_opt(args, "reset")?.unwrap_or(false);
             let mut env = if reset {
@@ -1491,6 +1770,28 @@ pub(super) fn execute(
             }
             if let Some(v) = read_opt_bounded_f32(args, "shadow_normal_bias", 0.0, 4.0)? {
                 env.shadow_normal_bias = v;
+            }
+            if let Some(v) = parse_opt_bool_opt(args, "reflection_probe_enabled")? {
+                env.reflection_probe_enabled = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "reflection_probe_intensity", 0.0, 3.0)? {
+                env.reflection_probe_intensity = v;
+            }
+            if let Some(v) = parse_opt_bool_opt(args, "planar_reflection_enabled")? {
+                env.planar_reflection_enabled = v;
+            }
+            if let Some(v) =
+                read_opt_bounded_f32(args, "planar_reflection_height", -1000.0, 1000.0)?
+            {
+                env.planar_reflection_height = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "planar_reflection_intensity", 0.0, 2.0)? {
+                env.planar_reflection_intensity = v;
+            }
+            if let Some(v) =
+                read_opt_bounded_f32(args, "planar_reflection_roughness_cutoff", 0.05, 1.0)?
+            {
+                env.planar_reflection_roughness_cutoff = v;
             }
             history.execute(scene, Command::SetEnvironmentSettings(env))?;
             Ok(json!({
@@ -1630,6 +1931,47 @@ pub(super) fn execute(
                 "draft_mode": scene.draft_mode
             }))
         }
+        "viewport_set_view_renderer" => {
+            let active_opt = parse_opt_bool_opt(args, "active")?;
+            let helper_opt = match args.get("helper") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(raw)) => match raw.as_str() {
+                    "camera_walk_noclip" => Some(tessel_core::ViewRendererHelper::CameraWalkNoclip),
+                    "spawn_character_helper" => {
+                        Some(tessel_core::ViewRendererHelper::SpawnCharacterHelper)
+                    }
+                    other => {
+                        return Err(AiError::InvalidArguments(format!(
+                            "unsupported View Renderer helper '{other}'; expected 'camera_walk_noclip' or 'spawn_character_helper'"
+                        )));
+                    }
+                },
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'helper' must be 'camera_walk_noclip' or 'spawn_character_helper'".into(),
+                    ));
+                }
+            };
+            if active_opt.is_none() && helper_opt.is_none() {
+                return Err(AiError::InvalidArguments(
+                    "provide 'active' (boolean) and/or 'helper' ('camera_walk_noclip' | 'spawn_character_helper')".into(),
+                ));
+            }
+            let next_active = active_opt.unwrap_or(scene.view_renderer.active);
+            history.execute(
+                scene,
+                Command::SetViewRenderer {
+                    active: next_active,
+                    helper: helper_opt,
+                },
+            )?;
+            Ok(json!({
+                "ok": true,
+                "active": scene.view_renderer.active,
+                "read_only": scene.view_renderer.is_read_only(),
+                "active_helper": scene.view_renderer.active_helper
+            }))
+        }
         "scene_duplicate_node" => {
             let node_id = args
                 .get("node_id")
@@ -1685,6 +2027,207 @@ pub(super) fn execute(
                     AiError::InvalidArguments("duplicate produced no node".into())
                 })?;
                 Ok(json!({ "ok": true, "node_id": new_id.0 }))
+            }
+        }
+        "scene_instance_node" => {
+            let node_id =
+                match resolve_optional_single_node_id(args, "node_id", "node_name", scene)? {
+                    Some(id) => id,
+                    None => scene
+                        .active_lowpoly_node()
+                        .ok_or_else(|| AiError::InvalidArguments("no lowpoly node found".into()))?,
+                };
+            if !scene.lowpoly_meshes.contains_key(&node_id) {
+                return Err(AiError::InvalidArguments(format!(
+                    "node {} is not a LowPolyMesh; scene_instance_node requires a LowPolyMesh node",
+                    node_id.0
+                )));
+            }
+            let source_node = scene
+                .nodes
+                .get(&node_id)
+                .ok_or_else(|| AiError::InvalidArguments(format!("node {} not found", node_id.0)))?
+                .clone();
+            let mode = parse_opt_str(args, "mode")?.unwrap_or("instance");
+            match mode {
+                "linked_node" => {
+                    let name = parse_opt_str(args, "name")?.map(str::to_string);
+                    let pos_override = parse_opt_vec3(args, "position")?;
+                    let rot_override = if args.get("rotation_deg").is_some() {
+                        Some(parse_rotation_deg(args)?)
+                    } else {
+                        None
+                    };
+                    let scale_override = parse_opt_vec3(args, "scale")?;
+                    let mut transform = source_node.transform;
+                    if let Some(p) = pos_override {
+                        transform.translation = p;
+                    } else {
+                        transform.translation += glam::Vec3::new(0.5, 0.0, 0.0);
+                    }
+                    if let Some(r) = rot_override {
+                        transform.rotation = r;
+                    }
+                    if let Some(s) = scale_override {
+                        transform.scale = s;
+                    }
+                    let predicted = NodeId(scene.next_node_id());
+                    history.execute(
+                        scene,
+                        Command::Transaction(vec![
+                            Command::DuplicateNode { node_id, name },
+                            Command::SetNodeTransform {
+                                node_id: predicted,
+                                transform,
+                            },
+                        ]),
+                    )?;
+                    let new_id = scene.selected_node.unwrap_or(predicted);
+                    Ok(json!({
+                        "ok": true,
+                        "mode": "linked_node",
+                        "source_node_id": node_id.0,
+                        "node_id": new_id.0,
+                        "shared_mesh": true
+                    }))
+                }
+                "instance" => {
+                    let clear = parse_opt_bool_default(args, "clear", false)?;
+                    if clear {
+                        history.execute(
+                            scene,
+                            Command::SetMeshInstances {
+                                node_id,
+                                transforms: Vec::new(),
+                            },
+                        )?;
+                        return Ok(json!({
+                            "ok": true,
+                            "mode": "instance",
+                            "node_id": node_id.0,
+                            "extra_instances": 0,
+                            "total_instances": 1
+                        }));
+                    }
+                    let space = parse_opt_str(args, "space")?.unwrap_or("parent");
+                    if !matches!(space, "parent" | "local") {
+                        return Err(AiError::InvalidArguments(format!(
+                            "unsupported 'space' '{space}'; expected 'parent' or 'local'"
+                        )));
+                    }
+                    let replace = parse_opt_bool_default(args, "replace", false)?;
+                    let mut requested: Vec<tessel_core::Transform> = Vec::new();
+                    if let Some(arr_val) = args.get("transforms") {
+                        let arr = arr_val.as_array().ok_or_else(|| {
+                            AiError::InvalidArguments("'transforms' must be an array".into())
+                        })?;
+                        if arr.is_empty() || arr.len() > 512 {
+                            return Err(AiError::InvalidArguments(
+                                "'transforms' must contain 1..=512 entries".into(),
+                            ));
+                        }
+                        for (idx, item) in arr.iter().enumerate() {
+                            if !item.is_object() {
+                                return Err(AiError::InvalidArguments(format!(
+                                    "'transforms[{idx}]' must be an object"
+                                )));
+                            }
+                            let pos = parse_opt_vec3(item, "position")?;
+                            let rot = if item.get("rotation_deg").is_some() {
+                                Some(parse_rotation_deg(item)?)
+                            } else {
+                                None
+                            };
+                            let sc = parse_opt_vec3(item, "scale")?;
+                            let tr = if space == "local" {
+                                tessel_core::Transform {
+                                    translation: pos.unwrap_or(glam::Vec3::ZERO),
+                                    rotation: rot.unwrap_or(glam::Quat::IDENTITY),
+                                    scale: sc.unwrap_or(glam::Vec3::ONE),
+                                }
+                            } else {
+                                tessel_core::Transform {
+                                    translation: pos.unwrap_or(source_node.transform.translation),
+                                    rotation: rot.unwrap_or(source_node.transform.rotation),
+                                    scale: sc.unwrap_or(source_node.transform.scale),
+                                }
+                            };
+                            requested.push(tr);
+                        }
+                    } else {
+                        let pos = parse_opt_vec3(args, "position")?;
+                        let rot = if args.get("rotation_deg").is_some() {
+                            Some(parse_rotation_deg(args)?)
+                        } else {
+                            None
+                        };
+                        let sc = parse_opt_vec3(args, "scale")?;
+                        let tr = if space == "local" {
+                            tessel_core::Transform {
+                                translation: pos.unwrap_or(glam::Vec3::new(0.5, 0.0, 0.0)),
+                                rotation: rot.unwrap_or(glam::Quat::IDENTITY),
+                                scale: sc.unwrap_or(glam::Vec3::ONE),
+                            }
+                        } else {
+                            tessel_core::Transform {
+                                translation: pos.unwrap_or(
+                                    source_node.transform.translation
+                                        + glam::Vec3::new(0.5, 0.0, 0.0),
+                                ),
+                                rotation: rot.unwrap_or(source_node.transform.rotation),
+                                scale: sc.unwrap_or(source_node.transform.scale),
+                            }
+                        };
+                        requested.push(tr);
+                    }
+
+                    let new_rel: Vec<tessel_core::Transform> = if space == "local" {
+                        requested
+                    } else {
+                        let base_mat = glam::Mat4::from_scale_rotation_translation(
+                            source_node.transform.scale,
+                            tessel_core::safe_quat_normalize(source_node.transform.rotation),
+                            source_node.transform.translation,
+                        );
+                        tessel_core::compute_relative_instance_transforms(base_mat, &requested)?
+                    };
+
+                    let mut combined = if replace {
+                        Vec::with_capacity(new_rel.len())
+                    } else {
+                        scene
+                            .mesh_instances
+                            .get(&node_id)
+                            .cloned()
+                            .unwrap_or_default()
+                    };
+                    if combined.len().saturating_add(new_rel.len()) > 4096 {
+                        return Err(AiError::InvalidArguments(
+                            "total extra mesh_instances per node cannot exceed 4096".into(),
+                        ));
+                    }
+                    let added = new_rel.len();
+                    combined.extend(new_rel);
+                    let extra_count = combined.len();
+                    history.execute(
+                        scene,
+                        Command::SetMeshInstances {
+                            node_id,
+                            transforms: combined,
+                        },
+                    )?;
+                    Ok(json!({
+                        "ok": true,
+                        "mode": "instance",
+                        "node_id": node_id.0,
+                        "added_instances": added,
+                        "extra_instances": extra_count,
+                        "total_instances": extra_count + 1
+                    }))
+                }
+                other => Err(AiError::InvalidArguments(format!(
+                    "unsupported 'mode' '{other}'; expected 'instance' or 'linked_node'"
+                ))),
             }
         }
         "scene_set_node_visibility" => {
@@ -1988,6 +2531,18 @@ pub(super) fn execute(
         }
         "scene_set_post_process" => {
             let mut settings = scene.post_process;
+            if let Some(v) = parse_opt_bool_opt(args, "ssao_enabled")? {
+                settings.ssao_enabled = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "ssao_radius", 0.05, 5.0)? {
+                settings.ssao_radius = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "ssao_intensity", 0.0, 4.0)? {
+                settings.ssao_intensity = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "ssao_bias", 0.0, 0.5)? {
+                settings.ssao_bias = v;
+            }
             if let Some(v) = parse_opt_bool_opt(args, "bloom_enabled")? {
                 settings.bloom_enabled = v;
             }
@@ -2008,6 +2563,30 @@ pub(super) fn execute(
             }
             if let Some(v) = parse_opt_bool_opt(args, "aces_enabled")? {
                 settings.aces_enabled = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "contrast", 0.5, 2.0)? {
+                settings.contrast = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "saturation", 0.0, 2.0)? {
+                settings.saturation = v;
+            }
+            if let Some(col) = read_opt_rgb(args, "shadow_tint", 0.0, 1.0)? {
+                settings.shadow_tint = col;
+            }
+            if let Some(col) = read_opt_rgb(args, "highlight_tint", 0.0, 1.0)? {
+                settings.highlight_tint = col;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "vignette_strength", 0.0, 1.0)? {
+                settings.vignette_strength = v;
+            }
+            if let Some(v) = parse_opt_bool_opt(args, "dof_enabled")? {
+                settings.dof_enabled = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "dof_focus_distance", 0.1, 500.0)? {
+                settings.dof_focus_distance = v;
+            }
+            if let Some(v) = read_opt_bounded_f32(args, "dof_aperture", 0.0, 1.0)? {
+                settings.dof_aperture = v;
             }
             if let Some(v) = parse_opt_bool_opt(args, "fog_enabled")? {
                 settings.fog_enabled = v;
@@ -2097,11 +2676,484 @@ pub(super) fn execute(
                 "sumie": scene.sumie
             }))
         }
+        "scene_scatter" => {
+            let node_id = match args.get("node_id") {
+                None | Some(Value::Null) => scene
+                    .active_lowpoly_node()
+                    .or(scene.selected_node)
+                    .ok_or_else(|| AiError::InvalidArguments("no source node found".into()))?,
+                Some(v) => NodeId(v.as_u64().ok_or_else(|| {
+                    AiError::InvalidArguments("'node_id' must be a non-negative integer".into())
+                })?),
+            };
+            let source_node = scene
+                .nodes
+                .get(&node_id)
+                .ok_or_else(|| AiError::InvalidArguments(format!("node {} not found", node_id.0)))?
+                .clone();
+
+            let count = args
+                .get("count")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| AiError::InvalidArguments("missing integer 'count'".into()))?
+                as usize;
+            if !(1..=tessel_core::MAX_SCATTER_COUNT).contains(&count) {
+                return Err(AiError::InvalidArguments(format!(
+                    "'count' must be in 1..={}",
+                    tessel_core::MAX_SCATTER_COUNT
+                )));
+            }
+
+            let has_curve = args.get("curve_points").is_some_and(|v| !v.is_null());
+            let has_area = args.get("area_min").is_some_and(|v| !v.is_null())
+                || args.get("area_max").is_some_and(|v| !v.is_null());
+            let has_radius = args.get("radius").is_some_and(|v| !v.is_null());
+            if usize::from(has_curve) + usize::from(has_area) + usize::from(has_radius) > 1 {
+                return Err(AiError::InvalidArguments(
+                    "specify only one scatter region: 'radius', 'area_min'+'area_max', or 'curve_points'"
+                        .into(),
+                ));
+            }
+
+            let region = if has_curve {
+                let arr = args
+                    .get("curve_points")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        AiError::InvalidArguments(
+                            "'curve_points' must be an array of [x, y, z]".into(),
+                        )
+                    })?;
+                if arr.len() < 2 || arr.len() > 256 {
+                    return Err(AiError::InvalidArguments(
+                        "'curve_points' must contain 2..=256 points".into(),
+                    ));
+                }
+                let mut points = Vec::with_capacity(arr.len());
+                for (i, item) in arr.iter().enumerate() {
+                    let pt = item.as_array().ok_or_else(|| {
+                        AiError::InvalidArguments(format!("'curve_points[{i}]' must be [x, y, z]"))
+                    })?;
+                    if pt.len() != 3 {
+                        return Err(AiError::InvalidArguments(format!(
+                            "'curve_points[{i}]' must have 3 numbers"
+                        )));
+                    }
+                    let x = pt[0].as_f64().ok_or_else(|| {
+                        AiError::InvalidArguments(format!(
+                            "'curve_points[{i}][0]' must be a number"
+                        ))
+                    })? as f32;
+                    let y = pt[1].as_f64().ok_or_else(|| {
+                        AiError::InvalidArguments(format!(
+                            "'curve_points[{i}][1]' must be a number"
+                        ))
+                    })? as f32;
+                    let z = pt[2].as_f64().ok_or_else(|| {
+                        AiError::InvalidArguments(format!(
+                            "'curve_points[{i}][2]' must be a number"
+                        ))
+                    })? as f32;
+                    let v = glam::Vec3::new(x, y, z);
+                    if !v.is_finite() {
+                        return Err(AiError::InvalidArguments(format!(
+                            "'curve_points[{i}]' must be finite"
+                        )));
+                    }
+                    points.push(v);
+                }
+                let width = parse_opt_f32_finite(args, "curve_width", 0.0)?;
+                if width < 0.0 {
+                    return Err(AiError::InvalidArguments(
+                        "'curve_width' must be >= 0.0".into(),
+                    ));
+                }
+                tessel_core::ScatterRegion::Curve { points, width }
+            } else if has_area {
+                let min = parse_opt_vec3(args, "area_min")?.ok_or_else(|| {
+                    AiError::InvalidArguments(
+                        "both 'area_min' and 'area_max' are required for box area scatter".into(),
+                    )
+                })?;
+                let max = parse_opt_vec3(args, "area_max")?.ok_or_else(|| {
+                    AiError::InvalidArguments(
+                        "both 'area_min' and 'area_max' are required for box area scatter".into(),
+                    )
+                })?;
+                if min.x > max.x || min.y > max.y || min.z > max.z {
+                    return Err(AiError::InvalidArguments(
+                        "'area_min' components must be <= 'area_max'".into(),
+                    ));
+                }
+                tessel_core::ScatterRegion::BoxArea { min, max }
+            } else {
+                let radius = args.get("radius").and_then(Value::as_f64).ok_or_else(|| {
+                    AiError::InvalidArguments(
+                        "missing 'radius' (or provide 'area_min'+'area_max' or 'curve_points')"
+                            .into(),
+                    )
+                })? as f32;
+                if !radius.is_finite() || radius <= 1e-5 {
+                    return Err(AiError::InvalidArguments(
+                        "'radius' must be finite and > 0".into(),
+                    ));
+                }
+                let center = parse_opt_vec3(args, "center")?.unwrap_or(glam::Vec3::ZERO);
+                tessel_core::ScatterRegion::Disc { center, radius }
+            };
+
+            let min_spacing = parse_opt_f32_finite(args, "min_spacing", 0.0)?;
+            if min_spacing < 0.0 {
+                return Err(AiError::InvalidArguments(
+                    "'min_spacing' must be >= 0.0".into(),
+                ));
+            }
+            let random_rotation = parse_opt_bool_default(args, "random_rotation", true)?;
+            let rotation_jitter_deg =
+                parse_opt_vec3(args, "rotation_jitter_deg")?.unwrap_or(glam::Vec3::ZERO);
+            if rotation_jitter_deg.x < 0.0
+                || rotation_jitter_deg.y < 0.0
+                || rotation_jitter_deg.z < 0.0
+            {
+                return Err(AiError::InvalidArguments(
+                    "'rotation_jitter_deg' components must be >= 0.0".into(),
+                ));
+            }
+            let scale_jitter = parse_opt_f32_finite(args, "scale_jitter", 0.0)?;
+            if !(0.0..=0.95).contains(&scale_jitter) {
+                return Err(AiError::InvalidArguments(
+                    "'scale_jitter' must be in 0.0..=0.95".into(),
+                ));
+            }
+            let seed = match args.get("seed") {
+                None | Some(Value::Null) => 42u64,
+                Some(v) => v.as_u64().ok_or_else(|| {
+                    AiError::InvalidArguments("'seed' must be a non-negative integer".into())
+                })?,
+            };
+            let snap_to_surface = parse_opt_bool_default(args, "snap_to_surface", false)?;
+            let surface_node_id = match args.get("surface_node_id") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(NodeId(v.as_u64().ok_or_else(|| {
+                    AiError::InvalidArguments("'surface_node_id' must be an integer".into())
+                })?)),
+            };
+            let align_to_normal = parse_opt_bool_default(args, "align_to_normal", false)?;
+
+            let default_mode = if scene.lowpoly_meshes.contains_key(&node_id) {
+                "instances"
+            } else {
+                "nodes"
+            };
+            let mode = args
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or(default_mode);
+            if !matches!(mode, "instances" | "nodes") {
+                return Err(AiError::InvalidArguments(format!(
+                    "unsupported 'mode' '{mode}'; expected 'instances' or 'nodes'"
+                )));
+            }
+            if mode == "instances" && !scene.lowpoly_meshes.contains_key(&node_id) {
+                return Err(AiError::InvalidArguments(
+                    "'instances' mode requires a LowPolyMesh source node; use mode='nodes' for other node kinds"
+                        .into(),
+                ));
+            }
+
+            let color_tint_jitter =
+                read_opt_bounded_f32(args, "color_tint_jitter", 0.0, 1.0)?.unwrap_or(0.0);
+            let params = tessel_core::ScatterParams {
+                region,
+                count,
+                min_spacing,
+                random_rotation,
+                rotation_jitter_deg,
+                scale_jitter,
+                seed,
+                snap_to_surface,
+                surface_node_id,
+                align_to_normal,
+                color_tint_jitter,
+            };
+            let scatter = tessel_core::generate_scatter_transforms(scene, node_id, &params)?;
+            if scatter.transforms.is_empty() {
+                return Err(AiError::InvalidArguments(
+                    "scatter placed 0 copies (check min_spacing, region size, or snap_to_surface)"
+                        .into(),
+                ));
+            }
+
+            // Convert world-space scatter transforms to the source node's parent space.
+            let parent_inv = match source_node.parent {
+                Some(pid) => {
+                    let wt = scene.cached_world_matrices();
+                    if let Some(pmat) = wt.get(pid).filter(|m| m.determinant().abs() > 1e-8) {
+                        pmat.inverse()
+                    } else {
+                        glam::Mat4::IDENTITY
+                    }
+                }
+                None => glam::Mat4::IDENTITY,
+            };
+            let local_transforms: Vec<tessel_core::Transform> = scatter
+                .transforms
+                .iter()
+                .map(|tr| {
+                    if source_node.parent.is_none() {
+                        *tr
+                    } else {
+                        let wmat = glam::Mat4::from_scale_rotation_translation(
+                            tr.scale,
+                            tessel_core::safe_quat_normalize(tr.rotation),
+                            tr.translation,
+                        );
+                        let (scale, rot, translation) =
+                            tessel_core::safe_decompose_trs(parent_inv * wmat);
+                        tessel_core::Transform {
+                            translation,
+                            rotation: tessel_core::safe_quat_normalize(rot),
+                            scale,
+                        }
+                    }
+                })
+                .collect();
+
+            let placed_count = local_transforms.len();
+            if mode == "instances" {
+                let base_tr = local_transforms[0];
+                let base_mat = glam::Mat4::from_scale_rotation_translation(
+                    base_tr.scale,
+                    tessel_core::safe_quat_normalize(base_tr.rotation),
+                    base_tr.translation,
+                );
+                let rel_instances = tessel_core::compute_relative_instance_transforms(
+                    base_mat,
+                    &local_transforms[1..],
+                )?;
+                let extra = rel_instances.len();
+                let mut tx_cmds = vec![
+                    Command::SetNodeTransform {
+                        node_id,
+                        transform: base_tr,
+                    },
+                    Command::SetMeshInstances {
+                        node_id,
+                        transforms: rel_instances,
+                    },
+                ];
+                if color_tint_jitter > 1e-4 && scatter.color_tints.len() > 1 {
+                    tx_cmds.push(Command::SetMeshInstanceTints {
+                        node_id,
+                        tints: scatter.color_tints[1..].to_vec(),
+                    });
+                }
+                history.execute(scene, Command::Transaction(tx_cmds))?;
+                Ok(json!({
+                    "ok": true,
+                    "node_id": node_id.0,
+                    "mode": "instances",
+                    "requested_count": scatter.requested_count,
+                    "placed_count": placed_count,
+                    "extra_instances": extra,
+                    "attempts": scatter.attempts,
+                    "seed": seed
+                }))
+            } else {
+                let prefix = args
+                    .get("name_prefix")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&source_node.name);
+                let start_id = scene.next_node_id();
+                let mut cmds = Vec::with_capacity(placed_count * 2);
+                let mut created_ids = Vec::with_capacity(placed_count);
+                for (i, tr) in local_transforms.into_iter().enumerate() {
+                    let predicted = NodeId(start_id + i as u64);
+                    cmds.push(Command::DuplicateNode {
+                        node_id,
+                        name: Some(format!("{prefix}_{}", i + 1)),
+                    });
+                    cmds.push(Command::SetNodeTransform {
+                        node_id: predicted,
+                        transform: tr,
+                    });
+                    created_ids.push(predicted.0);
+                }
+                history.execute(scene, Command::Transaction(cmds))?;
+                Ok(json!({
+                    "ok": true,
+                    "source_node_id": node_id.0,
+                    "mode": "nodes",
+                    "requested_count": scatter.requested_count,
+                    "placed_count": placed_count,
+                    "created_node_ids": created_ids,
+                    "attempts": scatter.attempts,
+                    "seed": seed
+                }))
+            }
+        }
+        "scene_create_studio_group" => {
+            if !scene.is_studio_workspace() {
+                return Err(tessel_core::CoreError::StudioHierarchyViolation(
+                    "scene_create_studio_group is only allowed in a TesselStudio workspace; initialize with project_new(workspace_kind='tesselstudio') first".into(),
+                )
+                .into());
+            }
+            let main_group_name = parse_opt_str(args, "main_group_name")?
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    AiError::InvalidArguments("missing non-empty 'main_group_name'".into())
+                })?;
+            let child_group_name = parse_opt_str(args, "child_group_name")?
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    AiError::InvalidArguments("missing non-empty 'child_group_name'".into())
+                })?;
+            let raw_tf = parse_opt_str(args, "type_file")?
+                .ok_or_else(|| AiError::InvalidArguments("missing 'type_file'".into()))?;
+            let type_file = tessel_core::GroupTypeFile::parse(raw_tf)?;
+
+            let zone_id = parse_opt_str(args, "zone_id")?.map(|s| s.trim().to_string());
+            let occluder_role = match parse_opt_str(args, "occluder_role")? {
+                None => None,
+                Some(raw) => Some(match raw.trim().to_ascii_lowercase().as_str() {
+                    "occluder" => tessel_core::OccluderRole::Occluder,
+                    "transparent_divider" => tessel_core::OccluderRole::TransparentDivider,
+                    "occludee" => tessel_core::OccluderRole::Occludee,
+                    "ignore_occlusion" => tessel_core::OccluderRole::IgnoreOcclusion,
+                    other => {
+                        return Err(AiError::InvalidArguments(format!(
+                            "unknown occluder_role '{other}'; expected occluder|transparent_divider|occludee|ignore_occlusion"
+                        )));
+                    }
+                }),
+            };
+            let collision_profile = match parse_opt_str(args, "collision_profile")? {
+                None => None,
+                Some(raw) => Some(match raw.trim().to_ascii_lowercase().as_str() {
+                    "none" => tessel_core::CollisionProfile::None,
+                    "static_trimesh" => tessel_core::CollisionProfile::StaticTrimesh,
+                    "convex_or_box" => tessel_core::CollisionProfile::ConvexOrBox,
+                    other => {
+                        return Err(AiError::InvalidArguments(format!(
+                            "unknown collision_profile '{other}'; expected none|static_trimesh|convex_or_box"
+                        )));
+                    }
+                }),
+            };
+
+            let main_gp = tessel_core::GroupPath::studio_group(main_group_name)?;
+            let child_gp = main_gp.join(child_group_name)?;
+            if scene.render_refs.contains_key(&child_gp) {
+                return Err(tessel_core::CoreError::StudioHierarchyViolation(format!(
+                    "studio child group '{}' already exists",
+                    child_gp.as_str()
+                ))
+                .into());
+            }
+
+            let created_main_group = !scene.render_refs.contains_key(&main_gp);
+            let cmds = if created_main_group {
+                tessel_core::build_studio_group_init_commands(
+                    main_group_name,
+                    Some(child_group_name),
+                    type_file,
+                )?
+            } else {
+                vec![Command::CreateStudioGroup {
+                    group_path: child_gp.clone(),
+                    name: child_group_name.to_string(),
+                    type_file,
+                    transform: tessel_core::Transform::default(),
+                }]
+            };
+            history.execute(scene, Command::Transaction(cmds))?;
+
+            if zone_id.is_some() || occluder_role.is_some() || collision_profile.is_some() {
+                if let Some(mut entry) = scene.render_refs.get(&child_gp).cloned() {
+                    if let Some(z) = zone_id {
+                        entry.zone_id = z;
+                    }
+                    if let Some(r) = occluder_role {
+                        entry.occluder_role = r;
+                    }
+                    if let Some(c) = collision_profile {
+                        entry.collision_profile = c;
+                    }
+                    entry.dirty = true;
+                    history.execute(scene, Command::UpsertRenderRef(entry))?;
+                }
+            }
+
+            let main_root_id = scene
+                .render_refs
+                .get(&main_gp)
+                .and_then(|e| e.root_node_id)
+                .map(|id| id.0);
+            let child_root_id = scene
+                .render_refs
+                .get(&child_gp)
+                .and_then(|e| e.root_node_id)
+                .map(|id| id.0);
+            Ok(json!({
+                "ok": true,
+                "created_main_group": created_main_group,
+                "main_group_path": main_gp.as_str(),
+                "child_group_path": child_gp.as_str(),
+                "main_group_node_id": main_root_id,
+                "child_group_node_id": child_root_id,
+                "type_file": type_file.as_str(),
+                "max_triangles_per_mesh": type_file.max_triangles_per_mesh()
+            }))
+        }
+        "scene_set_group_type_file" => {
+            let raw_tf = parse_opt_str(args, "type_file")?
+                .ok_or_else(|| AiError::InvalidArguments("missing 'type_file'".into()))?;
+            let target_type_file = tessel_core::GroupTypeFile::parse(raw_tf)?;
+
+            let group_path = match parse_opt_str(args, "group_path")? {
+                Some(raw) => tessel_core::GroupPath::new(raw.trim())?,
+                None if scene.is_studio_workspace() => scene
+                    .selected_node
+                    .and_then(|nid| {
+                        tessel_core::resolve_studio_child_group_for_node(scene, nid)
+                            .or_else(|| scene.group_path_for_node(nid).cloned())
+                    })
+                    .ok_or_else(|| {
+                        AiError::InvalidArguments(
+                            "'group_path' is required in TesselStudio when no studio group or member node is selected".into(),
+                        )
+                    })?,
+                None => tessel_core::GroupPath::single_asset_root(),
+            };
+
+            tessel_core::validate_group_type_file_transition(scene, &group_path, target_type_file)?;
+
+            let mut entry =
+                scene.render_refs.get(&group_path).cloned().ok_or_else(|| {
+                    tessel_core::CoreError::RenderRefNotFound(group_path.to_string())
+                })?;
+            let previous_type_file = entry.type_file;
+            entry.type_file = target_type_file;
+            entry.dirty = true;
+            history.execute(scene, Command::UpsertRenderRef(entry))?;
+
+            Ok(json!({
+                "ok": true,
+                "group_path": group_path.as_str(),
+                "previous_type_file": previous_type_file.as_str(),
+                "type_file": target_type_file.as_str(),
+                "max_triangles_per_mesh": target_type_file.max_triangles_per_mesh()
+            }))
+        }
         other => Err(AiError::UnknownTool(other.to_string())),
     }
 }
 
-fn read_opt_bounded_f32(
+pub(super) fn read_opt_bounded_f32(
     args: &Value,
     key: &str,
     min: f32,
@@ -2123,7 +3175,12 @@ fn read_opt_bounded_f32(
     }
 }
 
-fn read_opt_rgb(args: &Value, key: &str, min: f32, max: f32) -> Result<Option<[f32; 3]>, AiError> {
+pub(super) fn read_opt_rgb(
+    args: &Value,
+    key: &str,
+    min: f32,
+    max: f32,
+) -> Result<Option<[f32; 3]>, AiError> {
     let Some(val) = args.get(key).filter(|v| !v.is_null()) else {
         return Ok(None);
     };
@@ -2154,8 +3211,110 @@ fn total_scene_triangles(scene: &SceneState) -> usize {
     scene
         .lowpoly_meshes
         .values()
-        .map(tessel_core::LowPolyMesh::triangle_count)
+        .map(|m| m.triangle_count())
         .sum()
+}
+
+const MAX_BATCH_WARNINGS: usize = 32;
+const SCENE_WARN_EXTENT_METERS: f32 = 500.0;
+const MAX_ZFIGHT_NODES: usize = 256;
+const COPLANAR_EPS: f32 = 1e-3;
+const OVERLAP_EPS: f32 = 1e-3;
+
+/// Scans only `touched_nodes` (plus pairwise overlap within touched nodes) for lightweight
+/// geometric hazards after a paginated `tessel_change`, avoiding O(N^2) full-scene scans (`F1`).
+pub(super) fn collect_scoped_batch_warnings(
+    scene: &SceneState,
+    touched_nodes: &std::collections::BTreeSet<NodeId>,
+) -> Vec<Value> {
+    if touched_nodes.is_empty() {
+        return Vec::new();
+    }
+    const MAX_WARNINGS: usize = MAX_BATCH_WARNINGS;
+
+    let table = scene.cached_world_matrices();
+    let mut warnings = Vec::new();
+    let mut visible_bounds: Vec<(NodeId, &str, glam::Vec3, glam::Vec3)> = Vec::new();
+
+    for &id in touched_nodes {
+        if warnings.len() >= MAX_WARNINGS {
+            return warnings;
+        }
+        let Some(node) = scene.nodes.get(&id) else {
+            continue;
+        };
+        let s = node.transform.scale;
+        if s.x < 0.0 || s.y < 0.0 || s.z < 0.0 {
+            warnings.push(json!({
+                "code": "negative_scale",
+                "node_id": id.0,
+                "name": node.name,
+                "scale": s.to_array(),
+                "message": "node has negative scale which can invert face normals or winding"
+            }));
+            if warnings.len() >= MAX_WARNINGS {
+                return warnings;
+            }
+        }
+
+        let wb = scene.node_world_bounds_with_table(id, table);
+        let max_abs = if let Some((wmin, wmax)) = wb {
+            wmin.abs().max(wmax.abs()).max_element()
+        } else {
+            table
+                .matrix_or_identity(id)
+                .transform_point3(glam::Vec3::ZERO)
+                .abs()
+                .max_element()
+        };
+        if !max_abs.is_finite() || max_abs > SCENE_WARN_EXTENT_METERS {
+            let mut w = json!({
+                "code": "out_of_bounds",
+                "node_id": id.0,
+                "name": node.name,
+                "max_extent": if max_abs.is_finite() { json!(max_abs) } else { Value::Null },
+                "message": format!("node extends beyond recommended ±{SCENE_WARN_EXTENT_METERS}m scene bounds")
+            });
+            if let Some((wmin, wmax)) = wb {
+                w["world_bounds"] = json!({ "min": wmin.to_array(), "max": wmax.to_array() });
+            }
+            warnings.push(w);
+            if warnings.len() >= MAX_WARNINGS {
+                return warnings;
+            }
+        }
+
+        if tessel_core::is_node_effectively_visible(scene, id)
+            && matches!(
+                node.kind,
+                tessel_core::NodeKind::LowPolyMesh | tessel_core::NodeKind::VoxelVolume
+            )
+            && visible_bounds.len() < MAX_ZFIGHT_NODES
+        {
+            if let Some((wmin, wmax)) = wb {
+                visible_bounds.push((id, node.name.as_str(), wmin, wmax));
+            }
+        }
+    }
+
+    for i in 0..visible_bounds.len() {
+        let (id_a, name_a, a_min, a_max) = visible_bounds[i];
+        for &(id_b, name_b, b_min, b_max) in &visible_bounds[(i + 1)..] {
+            if warnings.len() >= MAX_WARNINGS {
+                return warnings;
+            }
+            if has_coplanar_z_fighting(a_min, a_max, b_min, b_max, COPLANAR_EPS, OVERLAP_EPS) {
+                warnings.push(json!({
+                    "code": "z_fighting",
+                    "node_ids": [id_a.0, id_b.0],
+                    "names": [name_a, name_b],
+                    "message": "nodes share coplanar overlapping bounds that may cause z-fighting"
+                }));
+            }
+        }
+    }
+
+    warnings
 }
 
 /// Scans the scene for lightweight geometric hazards after a `scene_batch`:
@@ -2163,11 +3322,7 @@ fn total_scene_triangles(scene: &SceneState) -> usize {
 /// - `out_of_bounds`: any node extending beyond `±500m` recommended scene extent
 /// - `z_fighting`: pairs of visible 3D nodes sharing a coplanar overlapping boundary plane
 fn collect_scene_batch_warnings(scene: &SceneState) -> Vec<Value> {
-    const MAX_WARNINGS: usize = 32;
-    const SCENE_WARN_EXTENT_METERS: f32 = 500.0;
-    const MAX_ZFIGHT_NODES: usize = 256;
-    const COPLANAR_EPS: f32 = 1e-3;
-    const OVERLAP_EPS: f32 = 1e-3;
+    const MAX_WARNINGS: usize = MAX_BATCH_WARNINGS;
 
     let mut warnings = Vec::new();
     let mut visible_bounds: Vec<(NodeId, &str, glam::Vec3, glam::Vec3)> = Vec::new();
@@ -2489,8 +3644,20 @@ fn parse_scene_light_kind_value(val: &Value) -> Result<tessel_core::SceneLightKi
 }
 
 fn parse_hex_srgb_rgb(raw: &str) -> Result<[f32; 3], AiError> {
-    let hex = raw.trim().trim_start_matches('#');
-    if hex.len() != 6 || !hex.is_ascii() {
+    if raw.contains(|c: char| {
+        (c.is_control() && c != '\t')
+            || matches!(
+                c,
+                '\u{00A0}' | '\u{FEFF}' | '\u{200B}' | '\u{200C}' | '\u{200D}'
+            )
+    }) {
+        return Err(AiError::InvalidArguments(
+            "'hex' contains forbidden control or invisible characters".into(),
+        ));
+    }
+    let trimmed = raw.trim_matches([' ', '\t']);
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(AiError::InvalidArguments(
             "'hex' must be 6 ASCII hex digits '#RRGGBB'".into(),
         ));

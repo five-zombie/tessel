@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
@@ -7,6 +7,7 @@ use crate::error::CoreError;
 use crate::palette::Rgba8;
 
 use super::lowpoly::LowPolyMesh;
+use super::sculpt::SculptFalloff;
 use super::texture::MeshTexture;
 
 /// Blend mode used when applying vertex color gradients (`C3b`).
@@ -133,7 +134,67 @@ pub fn paint_mesh_gradient(
     Ok(out)
 }
 
-/// Parameters for 3D seam-aware, visibility-checked surface painting in mesh-local space.
+/// Evaluates radial paint brush weight (`0.0..=1.0`) with configurable falloff curve and inner
+/// hard core (`hardness` in `0.0..=1.0`). Returns `1.0` inside `radius * hardness`, smoothly decays
+/// to `0.0` at `radius` according to `falloff`, and `0.0` beyond `radius` (`D2b`).
+pub fn evaluate_paint_falloff(
+    dist: f32,
+    radius: f32,
+    falloff: SculptFalloff,
+    hardness: f32,
+) -> f32 {
+    if !dist.is_finite() || !radius.is_finite() || radius <= 0.0 || dist > radius {
+        return 0.0;
+    }
+    let hard = if hardness.is_finite() {
+        hardness.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if falloff == SculptFalloff::Constant || hard >= 0.9999 {
+        return 1.0;
+    }
+    let inner_r = radius * hard;
+    if dist <= inner_r {
+        return 1.0;
+    }
+    let feather_span = (radius - inner_r).max(1e-6);
+    let t = ((dist - inner_r) / feather_span).clamp(0.0, 1.0);
+    falloff.evaluate(t * t, 1.0).clamp(0.0, 1.0)
+}
+
+/// Composites `src` RGBA over `dst` RGBA using Porter-Duff source-over with brush weight `weight` (`0.0..=1.0`).
+/// Preserves exact bit-for-bit replacement when `weight >= 0.9999` and `src[3] == 255`.
+pub fn blend_rgba_over(dst: [u8; 4], src: [u8; 4], weight: f32) -> [u8; 4] {
+    if !weight.is_finite() || weight <= 1e-6 || src[3] == 0 {
+        return dst;
+    }
+    let sa = (weight.clamp(0.0, 1.0) * (f32::from(src[3]) / 255.0)).clamp(0.0, 1.0);
+    if sa <= 1e-6 {
+        return dst;
+    }
+    if sa >= 0.9999 && src[3] == 255 {
+        return src;
+    }
+    let da = f32::from(dst[3]) / 255.0;
+    let inv_sa = 1.0 - sa;
+    let oa = sa + da * inv_sa;
+    if oa <= 1e-6 {
+        return [0, 0, 0, 0];
+    }
+    let blend_ch = |d: u8, s: u8| -> u8 {
+        let num = f32::from(s) * sa + f32::from(d) * da * inv_sa;
+        (num / oa).round().clamp(0.0, 255.0) as u8
+    };
+    [
+        blend_ch(dst[0], src[0]),
+        blend_ch(dst[1], src[1]),
+        blend_ch(dst[2], src[2]),
+        (oa * 255.0).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+/// Parameters for 3D seam-aware, visibility-checked surface painting in mesh-local space (`D2b` soft falloff).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PaintSpot3DParams {
     pub center: Vec3,
@@ -143,6 +204,12 @@ pub struct PaintSpot3DParams {
     pub brush_normal: Option<Vec3>,
     /// Optional camera position in mesh-local space; culls back-facing and ray-occluded texels.
     pub camera_pos: Option<Vec3>,
+    /// Radial falloff curve (`Constant` = hard edge, `Smooth`/`Linear`/`Sharp` = soft airbrush).
+    pub falloff: SculptFalloff,
+    /// Inner full-strength core ratio (`0.0..=1.0`; `1.0` = hard edge, `0.0` = full-radius gradient).
+    pub hardness: f32,
+    /// Brush opacity multiplier (`0.0..=1.0`, default `1.0`).
+    pub opacity: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -225,6 +292,19 @@ pub fn paint_mesh_spot_3d(
         .map(Vec3::normalize_or_zero)
         .filter(|n| n.length_squared() > 1e-6);
 
+    let opacity = if params.opacity.is_finite() {
+        params.opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if opacity <= 1e-6 {
+        return Vec::new();
+    }
+    let hardness = if params.hardness.is_finite() {
+        params.hardness.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     let new_px = [
         params.color.r,
         params.color.g,
@@ -232,6 +312,7 @@ pub fn paint_mesh_spot_3d(
         params.color.a,
     ];
     let mut undo_pixels = Vec::new();
+    let mut painted_offsets: HashSet<usize> = HashSet::new();
 
     let wf = w as f32;
     let hf = h as f32;
@@ -286,7 +367,14 @@ pub fn paint_mesh_spot_3d(
                 }
 
                 let pos = tri.p0 * w0 + tri.p1 * w1 + tri.p2 * w2;
-                if (pos - params.center).length_squared() > radius_sq {
+                let dist_sq = (pos - params.center).length_squared();
+                if dist_sq > radius_sq {
+                    continue;
+                }
+                let weight =
+                    evaluate_paint_falloff(dist_sq.sqrt(), radius, params.falloff, hardness)
+                        * opacity;
+                if weight <= 1e-6 {
                     continue;
                 }
 
@@ -308,15 +396,19 @@ pub fn paint_mesh_spot_3d(
                 }
 
                 let offset = ((py as usize) * (w as usize) + (px as usize)) * 4;
+                if !painted_offsets.insert(offset) {
+                    continue;
+                }
                 let prev = [
                     tex.rgba[offset],
                     tex.rgba[offset + 1],
                     tex.rgba[offset + 2],
                     tex.rgba[offset + 3],
                 ];
-                if prev != new_px {
+                let blended = blend_rgba_over(prev, new_px, weight);
+                if prev != blended {
                     undo_pixels.push((offset, prev));
-                    tex.rgba[offset..offset + 4].copy_from_slice(&new_px);
+                    tex.rgba[offset..offset + 4].copy_from_slice(&blended);
                 }
             }
         }
@@ -329,14 +421,7 @@ fn edge_fn(a: Vec2, b: Vec2, c: Vec2) -> f32 {
     (c.x - a.x) * (b.y - a.y) - (c.y - a.y) * (b.x - a.x)
 }
 
-fn aabb_overlaps(a_min: Vec3, a_max: Vec3, b_min: Vec3, b_max: Vec3) -> bool {
-    a_min.x <= b_max.x
-        && a_max.x >= b_min.x
-        && a_min.y <= b_max.y
-        && a_max.y >= b_min.y
-        && a_min.z <= b_max.z
-        && a_max.z >= b_min.z
-}
+use crate::math::aabbs_overlap as aabb_overlaps;
 
 fn ray_occluded(
     origin: Vec3,
@@ -366,7 +451,9 @@ fn ray_occluded(
         if idx == self_tri {
             continue;
         }
-        if !ray_aabb_hit(origin, inv_dir, tri.aabb_min, tri.aabb_max, max_dist) {
+        if crate::math::ray_aabb_entry(origin, inv_dir, tri.aabb_min, tri.aabb_max, max_dist)
+            .is_none()
+        {
             continue;
         }
         if let Some(t) = ray_triangle_t(origin, dir, tri.p0, tri.p1, tri.p2) {
@@ -376,25 +463,6 @@ fn ray_occluded(
         }
     }
     false
-}
-
-fn ray_aabb_hit(origin: Vec3, inv_dir: Vec3, min: Vec3, max: Vec3, max_t: f32) -> bool {
-    let t1 = (min.x - origin.x) * inv_dir.x;
-    let t2 = (max.x - origin.x) * inv_dir.x;
-    let mut tmin = t1.min(t2);
-    let mut tmax = t1.max(t2);
-
-    let ty1 = (min.y - origin.y) * inv_dir.y;
-    let ty2 = (max.y - origin.y) * inv_dir.y;
-    tmin = tmin.max(ty1.min(ty2));
-    tmax = tmax.min(ty1.max(ty2));
-
-    let tz1 = (min.z - origin.z) * inv_dir.z;
-    let tz2 = (max.z - origin.z) * inv_dir.z;
-    tmin = tmin.max(tz1.min(tz2));
-    tmax = tmax.min(tz1.max(tz2));
-
-    tmax >= tmin.max(0.0) && tmin <= max_t
 }
 
 fn ray_triangle_t(orig: Vec3, dir: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> Option<f32> {
@@ -461,6 +529,9 @@ mod tests {
                 color: red,
                 brush_normal: None,
                 camera_pos: Some(Vec3::new(3.0, 3.0, 0.0)),
+                falloff: SculptFalloff::Constant,
+                hardness: 1.0,
+                opacity: 1.0,
             },
         );
         assert!(!edits.is_empty());
@@ -514,6 +585,9 @@ mod tests {
                 color: blue,
                 brush_normal: Some(Vec3::Z),
                 camera_pos: Some(Vec3::new(0.0, 0.0, 5.0)),
+                falloff: SculptFalloff::Constant,
+                hardness: 1.0,
+                opacity: 1.0,
             },
         );
 
@@ -540,6 +614,9 @@ mod tests {
                 color: green,
                 brush_normal: Some(Vec3::Z),
                 camera_pos: None,
+                falloff: SculptFalloff::Constant,
+                hardness: 1.0,
+                opacity: 1.0,
             },
         );
 
@@ -548,5 +625,69 @@ mod tests {
         let uv_back = box_atlas_uv(Vec3::new(0.0, 0.5, -0.025), -Vec3::Z, min_b, max_b);
         assert_eq!(sample_tex_color(&tex, uv_front), [40, 200, 80, 255]);
         assert_eq!(sample_tex_color(&tex, uv_back), [200, 200, 200, 255]);
+    }
+
+    #[test]
+    fn d2b_soft_paint_falloff_produces_smooth_radial_gradient_in_3d_and_2d() {
+        let mat = PaletteIndex::new(3).unwrap();
+        let mut quad = LowPolyMesh::new();
+        quad.vertices = vec![
+            Vec3::new(-1.0, -1.0, 0.0),
+            Vec3::new(1.0, -1.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(-1.0, 1.0, 0.0),
+        ];
+        let mut f = Face::new(vec![0, 1, 2, 3], mat);
+        f.uvs = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        quad.faces = vec![f];
+
+        // 3D soft falloff airbrush on white canvas with pure red.
+        let mut tex_3d = MeshTexture::solid(128, 128, Rgba8::rgb(255, 255, 255));
+        let edits = paint_mesh_spot_3d(
+            &quad,
+            &mut tex_3d,
+            &PaintSpot3DParams {
+                center: Vec3::ZERO,
+                radius: 0.8,
+                color: Rgba8::rgb(255, 0, 0),
+                brush_normal: Some(Vec3::Z),
+                camera_pos: None,
+                falloff: SculptFalloff::Smooth,
+                hardness: 0.0,
+                opacity: 1.0,
+            },
+        );
+        assert!(!edits.is_empty());
+        let c_center = sample_tex_color(&tex_3d, [0.5, 0.5]);
+        let c_mid = sample_tex_color(&tex_3d, [0.7, 0.5]); // x = 0.4 = 0.5 * radius
+        let c_outer = sample_tex_color(&tex_3d, [0.95, 0.5]); // x = 0.9 > radius
+        assert!(
+            c_center[1] < 10 && c_mid[1] > 40 && c_mid[1] < 220 && c_outer[1] == 255,
+            "3D soft falloff must taper green channel monotonically: center={c_center:?}, mid={c_mid:?}, outer={c_outer:?}"
+        );
+
+        // 2D UV soft disc with hardness + opacity.
+        let mut tex_2d = MeshTexture::solid(128, 128, Rgba8::rgb(0, 0, 0));
+        let edits_2d = tex_2d.paint_disc_soft(
+            [0.5, 0.5],
+            32.0,
+            Rgba8::rgb(200, 200, 200),
+            SculptFalloff::Linear,
+            0.25,
+            0.5,
+        );
+        assert!(!edits_2d.is_empty());
+        let d_center = sample_tex_color(&tex_2d, [0.5, 0.5]);
+        let d_feather = sample_tex_color(&tex_2d, [0.5 + 20.0 / 127.0, 0.5]);
+        let d_outside = sample_tex_color(&tex_2d, [0.95, 0.5]);
+        assert!(
+            (d_center[0] as i32 - 100).abs() <= 2,
+            "center with opacity=0.5 should blend to ~100, got {d_center:?}"
+        );
+        assert!(
+            d_feather[0] > 10 && d_feather[0] < d_center[0],
+            "feather zone must be strictly between 0 and center: feather={d_feather:?}, center={d_center:?}"
+        );
+        assert_eq!(d_outside, [0, 0, 0, 255]);
     }
 }

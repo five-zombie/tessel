@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -70,7 +69,7 @@ pub fn extract_prefab_from_scene(
             node.parent.map(|p| p.0)
         };
         scene.collect_node_palette_indices(*nid, &mut used_palette);
-        let lowpoly_mesh = scene.lowpoly_meshes.get(nid).cloned();
+        let lowpoly_mesh = scene.lowpoly_meshes.get(nid).map(|m| (**m).clone());
         let voxel_volume = scene.voxel_volumes.get(nid).cloned();
         let pixel_canvas = scene.pixel_canvases.get(nid).cloned();
         nodes.push(PrefabSubtreeNode {
@@ -88,6 +87,7 @@ pub fn extract_prefab_from_scene(
             collision_hull: scene.collision_hulls.get(nid).cloned(),
             mesh_instances: scene.mesh_instances.get(nid).cloned(),
             scene_light: scene.scene_lights.get(nid).copied(),
+            decal: scene.decals.get(nid).cloned(),
         });
     }
 
@@ -131,6 +131,7 @@ pub fn decode_prefab_json(bytes: &[u8]) -> Result<PrefabFile, IoError> {
     let mut ids = BTreeSet::new();
     let mut parents = BTreeMap::new();
     let mut light_count = 0usize;
+    let mut decal_count = 0usize;
     for node in &mut prefab.nodes {
         if !ids.insert(node.local_id) {
             return Err(IoError::InvalidFormat(format!(
@@ -149,8 +150,22 @@ pub fn decode_prefab_json(bytes: &[u8]) -> Result<PrefabFile, IoError> {
                 IoError::InvalidFormat(format!("invalid prefab scene_light {}: {e}", node.local_id))
             })?;
         }
+        if let Some(decal) = node.decal.as_mut() {
+            if node.kind != tessel_core::NodeKind::Decal {
+                return Err(IoError::InvalidFormat(format!(
+                    "prefab node {} carries decal payload on non-decal kind {:?}",
+                    node.local_id, node.kind
+                )));
+            }
+            *decal = decal.clone().validated().map_err(|e| {
+                IoError::InvalidFormat(format!("invalid prefab decal {}: {e}", node.local_id))
+            })?;
+        }
         if node.kind == tessel_core::NodeKind::Light {
             light_count = light_count.saturating_add(1);
+        }
+        if node.kind == tessel_core::NodeKind::Decal {
+            decal_count = decal_count.saturating_add(1);
         }
         parents.insert(node.local_id, node.parent_local_id);
     }
@@ -158,6 +173,12 @@ pub fn decode_prefab_json(bytes: &[u8]) -> Result<PrefabFile, IoError> {
         return Err(IoError::PayloadTooLarge(format!(
             "prefab light node count {light_count} exceeds limit {}",
             tessel_core::MAX_SCENE_LIGHT_NODES
+        )));
+    }
+    if decal_count > tessel_core::MAX_SCENE_DECAL_NODES {
+        return Err(IoError::PayloadTooLarge(format!(
+            "prefab decal node count {decal_count} exceeds limit {}",
+            tessel_core::MAX_SCENE_DECAL_NODES
         )));
     }
     for &lid in &ids {
@@ -185,17 +206,9 @@ pub fn save_prefab_atomic(path: &Path, prefab: &PrefabFile) -> Result<(), IoErro
     crate::write_file_bytes_atomic(path, &bytes)
 }
 
-/// Loads and validates a [`PrefabFile`] from `path` with bounded read size.
+/// Loads and validates a [`PrefabFile`] from `path`, rejecting symlinks and bounding read size.
 pub fn load_prefab(path: &Path) -> Result<PrefabFile, IoError> {
-    let file = fs::File::open(path)?;
-    let mut buf = Vec::new();
-    file.take(MAX_PREFAB_FILE_BYTES + 1).read_to_end(&mut buf)?;
-    if buf.len() as u64 > MAX_PREFAB_FILE_BYTES {
-        return Err(IoError::PayloadTooLarge(format!(
-            "prefab file exceeds {} byte limit",
-            MAX_PREFAB_FILE_BYTES
-        )));
-    }
+    let buf = crate::read_regular_file_bounded_checked(path, MAX_PREFAB_FILE_BYTES, "prefab file")?;
     decode_prefab_json(&buf)
 }
 

@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use tessel_core::{Palette, PaletteEntry, PaletteIndex, Rgba8, VoxelCoord, VoxelVolume};
 
 use crate::error::IoError;
@@ -171,6 +173,14 @@ pub fn import_vox_bytes(bytes: &[u8]) -> Result<(VoxelVolume, Palette), IoError>
     }
 
     Ok((volume, palette))
+}
+
+/// Loads a MagicaVoxel `.vox` file from disk, rejecting symlinks/non-regular files and
+/// streaming-bounding reads to 64 MiB (`D21-01`).
+pub fn import_vox_from_path(path: &Path) -> Result<(VoxelVolume, Palette), IoError> {
+    let bytes =
+        crate::read_regular_file_bounded_checked(path, MAX_VOX_FILE_BYTES as u64, "VOX file")?;
+    import_vox_bytes(&bytes)
 }
 
 fn write_chunk(dst: &mut Vec<u8>, id: &[u8; 4], content: &[u8]) {

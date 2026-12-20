@@ -3,7 +3,7 @@ use std::io::Cursor;
 
 use glam::Mat4;
 use image::{ImageFormat, RgbaImage};
-use tessel_core::{LowPolyMesh, MeshMaterial, NodeId, Palette, PaletteIndex, SceneState};
+use tessel_core::{LowPolyMesh, MeshMaterial, NodeId, SceneState};
 
 use crate::error::IoError;
 
@@ -193,7 +193,7 @@ pub(super) fn has_group_ancestor(scene: &SceneState, node_id: tessel_core::NodeI
 pub(super) fn collect_node_transform_animated(
     scene: &SceneState,
 ) -> std::collections::BTreeSet<tessel_core::NodeId> {
-    scene
+    let mut set: std::collections::BTreeSet<tessel_core::NodeId> = scene
         .character_rig
         .as_ref()
         .map(|rig| {
@@ -202,7 +202,13 @@ pub(super) fn collect_node_transform_animated(
                 .flat_map(|c| c.node_transform_tracks.iter().map(|t| t.node))
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    for clip in &scene.scene_animation.clips {
+        for tr in &clip.node_transform_tracks {
+            set.insert(tr.node);
+        }
+    }
+    set
 }
 
 /// Single source of truth for "this low-poly node gets a dedicated morphed
@@ -231,7 +237,7 @@ pub(super) fn is_morphed_export_node(
 
 /// Collects all `NodeId`s targeted by visibility or parent-switch animation tracks.
 pub(super) fn collect_visibility_animated_nodes(scene: &SceneState) -> BTreeSet<NodeId> {
-    scene
+    let mut set: BTreeSet<NodeId> = scene
         .character_rig
         .as_ref()
         .map(|rig| {
@@ -245,7 +251,13 @@ pub(super) fn collect_visibility_animated_nodes(scene: &SceneState) -> BTreeSet<
                 })
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    for clip in &scene.scene_animation.clips {
+        for tr in &clip.visibility_tracks {
+            set.insert(tr.node);
+        }
+    }
+    set
 }
 
 /// Returns `true` when a `LowPolyMesh` requires a dedicated glTF primitive/node
@@ -260,6 +272,8 @@ pub(super) fn is_custom_export_mesh(
     mesh.texture.is_some()
         || mesh.normal_map.is_some()
         || mesh.ao_map.is_some()
+        || mesh.roughness_map.is_some()
+        || mesh.lightmap.is_some()
         || !mesh.vertex_colors.is_empty()
         || mesh.material != MeshMaterial::default()
         || !mesh.morphs.is_empty()
@@ -274,22 +288,6 @@ pub(super) fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Ve
     let mut buf = Cursor::new(Vec::new());
     img.write_to(&mut buf, ImageFormat::Png)?;
     Ok(buf.into_inner())
-}
-
-pub(super) fn build_palette_png(palette: &Palette) -> Result<Vec<u8>, IoError> {
-    let mut rgba = vec![255u8; 256 * 4];
-    for raw in 1u8..=255 {
-        if let Ok(idx) = PaletteIndex::new(raw) {
-            if let Some(entry) = palette.get(idx) {
-                let base = usize::from(raw) * 4;
-                rgba[base] = entry.color.r;
-                rgba[base + 1] = entry.color.g;
-                rgba[base + 2] = entry.color.b;
-                rgba[base + 3] = entry.color.a;
-            }
-        }
-    }
-    encode_rgba_png(256, 1, &rgba)
 }
 
 pub(super) fn pad4(buf: &mut Vec<u8>, pad_byte: u8) {

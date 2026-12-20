@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::sync::Arc;
 
 use glam::Vec3;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -206,11 +207,11 @@ mod compact_rgba {
         Ok(out)
     }
 
-    struct RleRgbaRuns<'a>(&'a [[u8; 4]]);
+    struct RleRgbaRuns<'a>(&'a [[u8; 4]], usize);
 
     impl Serialize for RleRgbaRuns<'_> {
         fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            let mut seq = serializer.serialize_seq(None)?;
+            let mut seq = serializer.serialize_seq(Some(self.1))?;
             let mut iter = self.0.iter();
             if let Some(&first) = iter.next() {
                 let mut current = u32::from_be_bytes(first);
@@ -235,10 +236,14 @@ mod compact_rgba {
         let mut iter = pixels.iter();
         let first = iter.next()?;
         let mut current = *first;
+        let mut run_len: u32 = 1;
         let mut runs = 1usize;
         for &px in iter {
-            if px != current {
+            if px == current && run_len < u32::MAX {
+                run_len += 1;
+            } else {
                 current = px;
+                run_len = 1;
                 runs += 1;
                 if runs > limit {
                     return None;
@@ -254,8 +259,8 @@ mod compact_rgba {
             let pixels = rgba.as_chunks::<4>().0;
             // Use compact RGBA RLE when run count <= pixels / 4 (saves >60% vs base64).
             let rle_limit = (pixels.len() / 4).max(16);
-            if count_rle_runs(pixels, rle_limit).is_some() {
-                map.serialize_entry("rle_rgba", &RleRgbaRuns(pixels))?;
+            if let Some(run_count) = count_rle_runs(pixels, rle_limit) {
+                map.serialize_entry("rle_rgba", &RleRgbaRuns(pixels, run_count))?;
                 return map.end();
             }
         }
@@ -353,6 +358,16 @@ mod compact_rgba {
 }
 
 impl MeshTexture {
+    /// Wraps this texture in a shared `Arc` handle for Copy-on-Write snapshots (`A1`).
+    pub fn share(&self) -> Arc<Self> {
+        Arc::new(self.clone())
+    }
+
+    /// Returns a mutable reference to the inner `MeshTexture`, cloning only when shared (`A1`).
+    pub fn cow_mut(shared: &mut Arc<Self>) -> &mut Self {
+        Arc::make_mut(shared)
+    }
+
     pub fn solid(width: u32, height: u32, color: Rgba8) -> Self {
         let w = width.clamp(16, MAX_MESH_TEX_SIZE);
         let h = height.clamp(16, MAX_MESH_TEX_SIZE);
@@ -376,11 +391,33 @@ impl MeshTexture {
 
     /// Paints a solid circular brush stamp centered at normalized `uv` with pixel radius `radius_px`.
     /// Returns `(byte_offset, previous_rgba)` entries for lightweight undo.
+    /// Paints a solid hard-edged circular disc at UV coordinate `uv`.
     pub fn paint_disc(
         &mut self,
         uv: [f32; 2],
         radius_px: f32,
         color: Rgba8,
+    ) -> Vec<(usize, [u8; 4])> {
+        self.paint_disc_soft(
+            uv,
+            radius_px,
+            color,
+            super::sculpt::SculptFalloff::Constant,
+            1.0,
+            1.0,
+        )
+    }
+
+    /// Paints a circular disc at UV coordinate `uv` with configurable radial soft falloff,
+    /// inner core `hardness` (`0.0..=1.0`), and `opacity` (`0.0..=1.0`) (`D2b`).
+    pub fn paint_disc_soft(
+        &mut self,
+        uv: [f32; 2],
+        radius_px: f32,
+        color: Rgba8,
+        falloff: super::sculpt::SculptFalloff,
+        hardness: f32,
+        opacity: f32,
     ) -> Vec<(usize, [u8; 4])> {
         let w = self.width as i32;
         let h = self.height as i32;
@@ -396,6 +433,19 @@ impl MeshTexture {
         {
             return Vec::new();
         }
+        let eff_opacity = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if eff_opacity <= 1e-6 {
+            return Vec::new();
+        }
+        let eff_hardness = if hardness.is_finite() {
+            hardness.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         let cx = (uv[0].clamp(0.0, 1.0) * (w - 1) as f32).round() as i32;
         let cy = (uv[1].clamp(0.0, 1.0) * (h - 1) as f32).round() as i32;
         let r = radius_px.clamp(1.0, 96.0);
@@ -414,7 +464,17 @@ impl MeshTexture {
             let dy = (py - cy) as f32;
             for px in min_x..=max_x {
                 let dx = (px - cx) as f32;
-                if dx * dx + dy * dy <= r2 {
+                let dist_sq = dx * dx + dy * dy;
+                if dist_sq <= r2 {
+                    let weight = super::paint::evaluate_paint_falloff(
+                        dist_sq.sqrt(),
+                        r,
+                        falloff,
+                        eff_hardness,
+                    ) * eff_opacity;
+                    if weight <= 1e-6 {
+                        continue;
+                    }
                     let offset = ((py as usize) * (w as usize) + (px as usize)) * 4;
                     let prev = [
                         self.rgba[offset],
@@ -422,9 +482,10 @@ impl MeshTexture {
                         self.rgba[offset + 2],
                         self.rgba[offset + 3],
                     ];
-                    if prev != new_px {
+                    let blended = super::paint::blend_rgba_over(prev, new_px, weight);
+                    if prev != blended {
                         undo_pixels.push((offset, prev));
-                        self.rgba[offset..offset + 4].copy_from_slice(&new_px);
+                        self.rgba[offset..offset + 4].copy_from_slice(&blended);
                     }
                 }
             }

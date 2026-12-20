@@ -3,9 +3,15 @@ name = "tessel-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
+
+[features]
+default = []
+parallel = ["dep:rayon"]
 
 [dependencies]
 glam.workspace = true
+rayon = { workspace = true, optional = true }
 serde.workspace = true
 thiserror.workspace = true
 

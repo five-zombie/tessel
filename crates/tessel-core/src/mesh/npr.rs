@@ -108,6 +108,12 @@ pub fn validate_mesh_topology(mesh: &LowPolyMesh) -> TopologyReport {
     let mut max_td = 0.0_f32;
 
     let (min_b, max_b) = mesh.bounds();
+    let diag_sq = (max_b - min_b).length_squared();
+    let min_area2 = if diag_sq.is_finite() && diag_sq > 0.0 {
+        (diag_sq * 1e-10).clamp(1e-14, 1e-8)
+    } else {
+        1e-12
+    };
 
     for face in &mesh.faces {
         let len = face.vertices.len();
@@ -140,12 +146,12 @@ pub fn validate_mesh_topology(mesh: &LowPolyMesh) -> TopologyReport {
             triangle_count += 1;
             let cross = (p1 - p0).cross(p2 - p0);
             let area2 = cross.length();
-            if !area2.is_finite() || area2 < 1e-6 {
+            if !area2.is_finite() || area2 < min_area2 {
                 degenerate_normals += 1;
                 continue;
             }
             let perim = (p1 - p0).length() + (p2 - p1).length() + (p0 - p2).length();
-            let quality = if perim > 1e-6 {
+            let quality = if perim > 1e-9 {
                 (0.5 * area2) / (perim * perim)
             } else {
                 0.0

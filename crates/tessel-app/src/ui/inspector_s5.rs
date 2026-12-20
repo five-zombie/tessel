@@ -1062,13 +1062,13 @@ fn show_bone_properties_sub(
                     ui.add(
                         egui::DragValue::new(&mut st.collider_radius)
                             .speed(0.01)
-                            .range(0.01..=1000.0)
+                            .range(0.001..=1000.0)
                             .prefix("R "),
                     );
                     ui.add(
                         egui::DragValue::new(&mut st.collider_height)
                             .speed(0.01)
-                            .range(0.01..=1000.0)
+                            .range(0.001..=1000.0)
                             .prefix("H "),
                     );
                 });
@@ -1079,7 +1079,7 @@ fn show_bone_properties_sub(
                     "HalfExt",
                     &mut st.collider_half_extents,
                     0.01,
-                    Some(0.01..=1000.0),
+                    Some(0.001..=1000.0),
                 );
             }
         }
@@ -1087,14 +1087,14 @@ fn show_bone_properties_sub(
             let patch = match st.collider_kind {
                 ColliderKindChoice::None => PropertyPatch::Clear,
                 ColliderKindChoice::Capsule => PropertyPatch::Set(BoneColliderMeta::Capsule {
-                    radius: safe_f32(st.collider_radius, 0.12).clamp(0.01, 1000.0),
-                    height: safe_f32(st.collider_height, 0.30).clamp(0.01, 1000.0),
+                    radius: safe_f32(st.collider_radius, 0.12).clamp(0.001, 1000.0),
+                    height: safe_f32(st.collider_height, 0.30).clamp(0.001, 1000.0),
                 }),
                 ColliderKindChoice::Box => PropertyPatch::Set(BoneColliderMeta::Box {
                     half_extents: [
-                        safe_f32(st.collider_half_extents[0], 0.12).clamp(0.01, 1000.0),
-                        safe_f32(st.collider_half_extents[1], 0.18).clamp(0.01, 1000.0),
-                        safe_f32(st.collider_half_extents[2], 0.12).clamp(0.01, 1000.0),
+                        safe_f32(st.collider_half_extents[0], 0.12).clamp(0.001, 1000.0),
+                        safe_f32(st.collider_half_extents[1], 0.18).clamp(0.001, 1000.0),
+                        safe_f32(st.collider_half_extents[2], 0.12).clamp(0.001, 1000.0),
                     ],
                 }),
             };
@@ -1613,6 +1613,13 @@ pub fn show_rigging_and_solvers_section(
         .data(|d| d.get_temp::<RiggingSolversUiState>(state_id))
         .unwrap_or_default();
 
+    // Sync any live viewport IK handle drags back into the Inspector solver fields (`CH-06`).
+    let mut char_prefs = super::character_viewport_gizmo_prefs(ui.ctx(), scene.scene_uid());
+    if char_prefs.ik_handles_enabled && char_prefs.ik_root.is_some() {
+        st.ik2_target = char_prefs.ik_target;
+        st.ik2_pole = char_prefs.ik_pole;
+    }
+
     sanitize_solver_state(&mut st, rig_check, scene.selected_bone);
     let active_bone_id = scene
         .selected_bone
@@ -1636,6 +1643,16 @@ pub fn show_rigging_and_solvers_section(
         show_pose_presets_sub(ui, rig, &mut st, &mut pending_cmds);
         show_foot_roll_sub(ui, rig, &mut st, &mut pending_cmds);
     }
+
+    super::inspector_dp5::show_dp5_character_parity_sections(ui, scene, &mut pending_cmds);
+
+    // Push resolved 2-Bone IK chain + target/pole into shared viewport gizmo prefs (`CH-06`).
+    char_prefs.ik_root = st.ik2_root;
+    char_prefs.ik_mid = st.ik2_mid;
+    char_prefs.ik_end = st.ik2_end;
+    char_prefs.ik_target = st.ik2_target;
+    char_prefs.ik_pole = st.ik2_pole;
+    super::set_character_viewport_gizmo_prefs(ui.ctx(), scene.scene_uid(), char_prefs);
 
     ui.ctx().data_mut(|d| d.insert_temp(state_id, st));
 
@@ -1679,9 +1696,32 @@ fn show_cloth_grid_sub(
         let mesh_nodes: Vec<(NodeId, String)> = scene
             .nodes
             .values()
-            .filter(|n| matches!(n.kind, NodeKind::LowPolyMesh | NodeKind::VoxelVolume))
+            .filter(|n| n.kind == NodeKind::LowPolyMesh)
             .map(|n| (n.id, n.name.clone()))
             .collect();
+        let explicit_tier = scene
+            .active_lowpoly_node()
+            .and_then(|nid| scene.render_ref_for_node(nid))
+            .map(|r| r.type_file)
+            .or_else(|| {
+                scene
+                    .render_refs
+                    .get(&tessel_core::GroupPath::single_asset_root())
+                    .map(|r| r.type_file)
+            });
+        let allows_cloth = match explicit_tier {
+            Some(tier) => tier.allows_cloth_bone_grid(),
+            None => !(scene.lowpoly_meshes.is_empty() && !scene.voxel_volumes.is_empty()),
+        };
+        if !allows_cloth {
+            ui.label(
+                RichText::new(
+                    "Cloth Bone Grid requires Low-Mid-Poly..Mid-High-Poly tier (Low-Poly & Voxel use rigid/hard-weight bones).",
+                )
+                .size(10.0)
+                .color(tokens::ON_SURFACE_VARIANT),
+            );
+        }
         st.grid_parent_bone = st
             .grid_parent_bone
             .filter(|bid| bones.iter().any(|(i, _)| i == bid));
@@ -1769,7 +1809,15 @@ fn show_cloth_grid_sub(
                     }
                 });
         });
-        if ui.small_button("Create Cloth Grid").clicked() {
+        if ui
+            .add_enabled(allows_cloth, egui::Button::new("Create Cloth Grid").small())
+            .on_hover_text(if allows_cloth {
+                "Generate cloth bone grid on active rig"
+            } else {
+                "Cloth Bone Grid is restricted to Low-Mid-Poly or higher Poly tiers"
+            })
+            .clicked()
+        {
             let prefix = if st.grid_prefix.trim().is_empty() {
                 "Cloth".to_string()
             } else {

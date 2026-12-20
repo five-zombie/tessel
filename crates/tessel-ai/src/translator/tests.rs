@@ -2893,7 +2893,7 @@ fn mcp_quick_wins_batch_schema_double_sided_duplicate_bulk_keyframes_and_playing
     let dir = std::env::temp_dir();
 
     // 1. scene_batch schema maxItems is synchronized to 512
-    let batch_def = crate::tools::tool_definitions()
+    let batch_def = crate::tools::legacy_tool_definitions()
         .into_iter()
         .find(|t| t["name"] == "scene_batch")
         .unwrap();
@@ -3076,7 +3076,8 @@ fn scene_group_and_per_node_transform_animation_without_bones_exports_valid_glb(
     .unwrap();
     assert_eq!(kf_res["ok"], true);
     assert_eq!(kf_res["count"], 4);
-    assert!(scene.character_rig.as_ref().unwrap().bones.is_empty());
+    assert!(scene.character_rig.is_none());
+    assert_eq!(scene.scene_animation.clips.len(), 1);
 
     // 4. Scrub to t=1.0: Pine world Y lifts by +0.5 from parent Group; Rock stays at Y=0
     execute_tool_call(
@@ -4845,7 +4846,7 @@ fn pixel_canvas_4k_and_resize_mcp_tools_roundtrip() {
 
 #[test]
 fn b1_scene_select_node_schema_and_null_deselect() {
-    let tools = crate::tools::tool_definitions();
+    let tools = crate::tools::legacy_tool_definitions();
     let select_schema = tools
         .iter()
         .find(|t| t["name"] == "scene_select_node")
@@ -5218,9 +5219,10 @@ fn b1_mesh_fill_smart_material_subdivided_sculpted_and_error_includes_node_id() 
             transform: tessel_core::Transform::default(),
         },
     );
-    scene
-        .lowpoly_meshes
-        .insert(empty_id, tessel_core::LowPolyMesh::new());
+    scene.lowpoly_meshes.insert(
+        empty_id,
+        std::sync::Arc::new(tessel_core::LowPolyMesh::new()),
+    );
     let err = execute_tool_call(
         "mesh_fill_smart_material",
         &json!({ "node_id": empty_id.0, "resolution": 32, "samples": 8 }),
@@ -6299,6 +6301,4489 @@ fn x1_node_name_parity_for_prefab_save_and_node_tint() {
         &dir,
     )
     .is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mf6_tessel_change_pagination_dry_run_gpu_budget_and_delta_rollback() {
+    use tessel_core::{GroupPath, GroupTypeFile};
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let dir = std::env::temp_dir().join("tessel_mf6_tessel_change_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Register 3 distinct studio MainGroup -> ChildGroup pairs in `studio/ref`.
+    for gname in ["zone_a", "zone_b", "zone_c"] {
+        let main_gp = GroupPath::studio_group(gname).unwrap();
+        let child_gp = main_gp.join("items").unwrap();
+        tessel_core::Command::CreateStudioGroup {
+            group_path: main_gp.clone(),
+            name: gname.to_string(),
+            type_file: GroupTypeFile::LowPoly,
+            transform: tessel_core::Transform::default(),
+        }
+        .apply(&mut scene)
+        .unwrap();
+        tessel_core::Command::CreateStudioGroup {
+            group_path: child_gp.clone(),
+            name: "items".to_string(),
+            type_file: GroupTypeFile::LowPoly,
+            transform: tessel_core::Transform::default(),
+        }
+        .apply(&mut scene)
+        .unwrap();
+        let entry = scene.render_refs.get_mut(&child_gp).unwrap();
+        entry.zone_id = gname.to_string();
+        entry.dirty = false;
+        scene.render_refs.get_mut(&main_gp).unwrap().dirty = false;
+    }
+    let anchor_nodes = scene.nodes.len(); // 3 Main + 3 Child = 6
+
+    let targets = json!([
+        { "group_path": "group-scenes/zone_a/items", "name": "mesh_create_primitive", "arguments": { "name": "BoxA1", "kind": "cube", "size": 1.0 } },
+        { "group_path": "group-scenes/zone_a/items", "name": "mesh_create_primitive", "arguments": { "name": "BoxA2", "kind": "cube", "size": 1.0 } },
+        { "group_path": "group-scenes/zone_b/items", "name": "mesh_create_primitive", "arguments": { "name": "BoxB1", "kind": "cube", "size": 1.0 } },
+        { "group_path": "group-scenes/zone_c/items", "name": "mesh_create_primitive", "arguments": { "name": "BoxC1", "kind": "cube", "size": 1.0 } },
+        { "group_path": "group-scenes/zone_c/items", "name": "mesh_create_primitive", "arguments": { "name": "BoxC2", "kind": "cube", "size": 1.0 } }
+    ]);
+
+    // 1. Dry-run previews affected groups without mutating scene or history.
+    let dry = execute_tool_call(
+        "tessel_change",
+        &json!({ "targets": targets, "max_targets": 2, "dry_run": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(dry["ok"], true);
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["planned_count"], 2);
+    assert_eq!(dry["next_cursor"], 2);
+    assert_eq!(dry["affected_groups"], json!(["group-scenes/zone_a/items"]));
+    assert_eq!(scene.nodes.len(), anchor_nodes);
+    assert_eq!(history.undo_len(), 0);
+
+    // 2. Paginated execution with `gpu_rebuild_budget: 2` stops before touching 3rd distinct group (`zone_c/items`).
+    let page1 = execute_tool_call(
+        "tessel_change",
+        &json!({ "targets": targets, "cursor": 0, "max_targets": 5, "gpu_rebuild_budget": 2 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(page1["ok"], true);
+    assert_eq!(page1["applied_count"], 3);
+    assert_eq!(page1["gpu_budget_reached"], true);
+    assert_eq!(page1["next_cursor"], 3);
+    assert_eq!(scene.nodes.len(), anchor_nodes + 3);
+    assert!(scene.render_refs[&GroupPath::new("group-scenes/zone_a/items").unwrap()].dirty);
+    assert!(scene.render_refs[&GroupPath::new("group-scenes/zone_b/items").unwrap()].dirty);
+    assert!(!scene.render_refs[&GroupPath::new("group-scenes/zone_c/items").unwrap()].dirty);
+
+    // 3. Resume from `next_cursor: 3` to finish remaining 2 targets.
+    let page2 = execute_tool_call(
+        "tessel_change",
+        &json!({ "targets": targets, "cursor": 3, "max_targets": 2, "compact": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(page2["ok"], true);
+    assert_eq!(page2["applied_count"], 2);
+    assert!(page2["next_cursor"].is_null());
+    assert!(page2.get("results").is_none());
+    assert_eq!(scene.nodes.len(), anchor_nodes + 5);
+    assert!(scene.render_refs[&GroupPath::new("group-scenes/zone_c/items").unwrap()].dirty);
+    assert!(tessel_core::validate_studio_hierarchy(&scene).is_ok());
+
+    // 4. Atomic Delta-Journal rollback reverts entire page on error without leaving partial nodes.
+    let nodes_before = scene.nodes.len();
+    let undo_before = history.undo_len();
+    let fail = execute_tool_call(
+        "tessel_change",
+        &json!({
+            "targets": [
+                { "group_path": "group-scenes/zone_a/items", "name": "mesh_create_primitive", "arguments": { "name": "TempOk", "kind": "cube", "size": 1.0 } },
+                { "group_path": "group-scenes/zone_a/items", "name": "scene_delete_node", "arguments": { "node_id": 999999 } }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    );
+    assert!(fail.is_err());
+    assert_eq!(scene.nodes.len(), nodes_before);
+    assert_eq!(history.undo_len(), undo_before);
+
+    // 5. Validation bounds: reject max_targets=0, max_targets=501, gpu_rebuild_budget=33, nested tessel_change.
+    for bad in [
+        json!({ "targets": [{ "name": "scene_inspect" }], "max_targets": 0 }),
+        json!({ "targets": [{ "name": "scene_inspect" }], "max_targets": 501 }),
+        json!({ "targets": [{ "name": "scene_inspect" }], "gpu_rebuild_budget": 33 }),
+        json!({ "targets": [{ "name": "tessel_change", "arguments": { "targets": [] } }] }),
+    ] {
+        assert!(execute_tool_call("tessel_change", &bad, &mut scene, &mut history, &dir).is_err());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mf6_scene_inspect_paginated_group_scoped_and_studio_ref_bounds() {
+    use tessel_core::{GroupPath, GroupTypeFile};
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let dir = std::env::temp_dir();
+
+    let gp_showroom_main = GroupPath::studio_group("zona_f_showroom").unwrap();
+    let gp_showroom = gp_showroom_main.join("pillars").unwrap();
+    let gp_signage_main = GroupPath::studio_group("papan_menu_digital").unwrap();
+    let gp_signage = gp_signage_main.join("screens").unwrap();
+    for (main_gp, child_gp, tf, zone) in [
+        (
+            &gp_showroom_main,
+            &gp_showroom,
+            GroupTypeFile::LowPoly,
+            "floor_1",
+        ),
+        (
+            &gp_signage_main,
+            &gp_signage,
+            GroupTypeFile::Pixel,
+            "floor_2",
+        ),
+    ] {
+        tessel_core::Command::CreateStudioGroup {
+            group_path: main_gp.clone(),
+            name: main_gp.leaf().to_string(),
+            type_file: tf,
+            transform: tessel_core::Transform::default(),
+        }
+        .apply(&mut scene)
+        .unwrap();
+        tessel_core::Command::CreateStudioGroup {
+            group_path: child_gp.clone(),
+            name: child_gp.leaf().to_string(),
+            type_file: tf,
+            transform: tessel_core::Transform::default(),
+        }
+        .apply(&mut scene)
+        .unwrap();
+        scene.render_refs.get_mut(child_gp).unwrap().zone_id = zone.to_string();
+    }
+
+    // Populate 5 meshes in zona_f_showroom/pillars and 1 pixel canvas in papan_menu_digital/screens via tessel_change.
+    let mut targets = Vec::new();
+    for i in 0..5 {
+        targets.push(json!({
+            "group_path": "group-scenes/zona_f_showroom/pillars",
+            "name": "mesh_create_primitive",
+            "arguments": { "name": format!("Pillar_{i}"), "kind": "cube", "size": 1.0, "position": [i as f32 * 2.0, 0.0, 0.0] }
+        }));
+    }
+    targets.push(json!({
+        "group_path": "group-scenes/papan_menu_digital/screens",
+        "name": "pixel_create_canvas",
+        "arguments": { "name": "MenuBoard", "width": 16, "height": 16 }
+    }));
+    execute_tool_call(
+        "tessel_change",
+        &json!({ "targets": targets }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert!(tessel_core::validate_studio_hierarchy(&scene).is_ok());
+
+    // Scoped + paginated inspect with `include_bounds: false`, `summary_only: true`, `include_palette: false`.
+    let page1 = execute_tool_call(
+        "scene_inspect",
+        &json!({
+            "group_path": "group-scenes/zona_f_showroom/pillars",
+            "limit": 2,
+            "offset": 0,
+            "include_bounds": false,
+            "summary_only": true,
+            "include_palette": false
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(page1["ok"], true);
+    assert!(page1.get("palette").is_none());
+    let sc = &page1["scene"];
+    assert_eq!(sc["total_nodes"], 10); // 4 group anchors + 5 pillars + 1 canvas
+    assert_eq!(sc["filtered_nodes"], 6); // pillars child group anchor + 5 pillars
+    assert_eq!(sc["returned_nodes"], 2);
+    assert_eq!(sc["has_more"], true);
+    assert_eq!(sc["next_offset"], 2);
+    let nodes = sc["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 2);
+    // `include_bounds: false` omits per-node world_bounds while `groups` carries O(1) studio/ref world_aabb.
+    assert!(nodes[0].get("world_bounds").is_none());
+    let groups = sc["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(
+        groups[0]["group_path"],
+        "group-scenes/zona_f_showroom/pillars"
+    );
+    assert_eq!(groups[0]["type_file"], "low-poly");
+    assert_eq!(groups[0]["zone_id"], "floor_1");
+    assert_eq!(groups[0]["member_count"], 6);
+    assert!(groups[0]["world_aabb"]["max"][0].as_f64().unwrap() > 7.0);
+
+    // Fetch final page (offset 4, limit 2 -> 2 nodes, has_more=false, next_offset=null).
+    let page3 = execute_tool_call(
+        "scene_inspect",
+        &json!({
+            "group_path": "group-scenes/zona_f_showroom/pillars",
+            "limit": 2,
+            "offset": 4,
+            "include_bounds": false,
+            "summary_only": true
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(page3["scene"]["returned_nodes"], 2);
+    assert_eq!(page3["scene"]["has_more"], false);
+    assert!(page3["scene"]["next_offset"].is_null());
+
+    // Invalid & nonexistent group_path errors map to structured codes.
+    let err_missing = execute_tool_call(
+        "scene_inspect",
+        &json!({ "group_path": "group-scenes/nonexistent" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(err_missing.structured_code(), "RENDER_REF_NOT_FOUND");
+
+    let err_bad = execute_tool_call(
+        "scene_inspect",
+        &json!({ "group_path": "../escape" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(err_bad.structured_code(), "INVALID_GROUP_PATH");
+}
+
+#[test]
+fn mf6_project_import_module_and_reject_nested_tesselstudio() {
+    use tessel_core::{GroupPath, GroupTypeFile};
+    use tessel_io::{save_asset_bundle, save_studio_bundle, SaveBundleOptions};
+
+    let dir = std::env::temp_dir().join("tessel_mf6_import_module_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Build a standalone `.tessel` v3 asset bundle inside sandbox.
+    let mut asset_scene = SceneState::new();
+    let mut asset_hist = HistoryStack::new();
+    execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "CarBody", "kind": "cube", "size": 1.0 }),
+        &mut asset_scene,
+        &mut asset_hist,
+        &dir,
+    )
+    .unwrap();
+    let asset_bundle_path = dir.join("sports_coupe.tessel");
+    save_asset_bundle(
+        &asset_bundle_path,
+        &asset_scene,
+        &SaveBundleOptions::default().with_asset_type_file(GroupTypeFile::MidPoly),
+    )
+    .unwrap();
+
+    // Build a valid `.tesselstudio` bundle inside sandbox (must be rejected when imported into studio).
+    let mut studio_src = SceneState::new();
+    let gp = GroupPath::studio_group("hall").unwrap();
+    tessel_core::Command::CreateStudioGroup {
+        group_path: gp,
+        name: "hall".to_string(),
+        type_file: GroupTypeFile::LowPoly,
+        transform: tessel_core::Transform::default(),
+    }
+    .apply(&mut studio_src)
+    .unwrap();
+    let studio_bundle_path = dir.join("nested.tesselstudio");
+    save_studio_bundle(
+        &studio_bundle_path,
+        &studio_src,
+        &SaveBundleOptions::default(),
+    )
+    .unwrap();
+
+    // Target studio workspace.
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // 1. Import `.tessel` as main group (SO1 Opsi 1: creates MainGroup + ChildGroup).
+    let imp_main = execute_tool_call(
+        "project_import_module",
+        &json!({
+            "filename": "sports_coupe.tessel",
+            "target": "studio",
+            "placement": "main_group",
+            "position": [2.0, 0.0, 0.0]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(imp_main["ok"], true);
+    assert_eq!(imp_main["source_kind"], "tessel_asset");
+    assert_eq!(imp_main["main_group_path"], "group-scenes/sports_coupe");
+    assert_eq!(imp_main["created_main_group"], true);
+    assert_eq!(
+        imp_main["group_path"],
+        "group-scenes/sports_coupe/sports_coupe"
+    );
+    assert_eq!(imp_main["type_file"], "mid-poly");
+    assert_eq!(imp_main["is_child_group"], true);
+    let main_gp = GroupPath::studio_group("sports_coupe").unwrap();
+    let child_gp = main_gp.join("sports_coupe").unwrap();
+    assert!(scene.render_refs.contains_key(&main_gp));
+    assert!(scene.render_refs.contains_key(&child_gp));
+    let main_nid = tessel_core::NodeId(imp_main["main_group_node_id"].as_u64().unwrap());
+    let child_nid = tessel_core::NodeId(imp_main["root_node_id"].as_u64().unwrap());
+    assert_eq!(scene.nodes[&main_nid].kind, tessel_core::NodeKind::Group);
+    assert_eq!(scene.nodes[&main_nid].parent, None);
+    assert_eq!(scene.nodes[&child_nid].kind, tessel_core::NodeKind::Group);
+    assert_eq!(scene.nodes[&child_nid].parent, Some(main_nid));
+
+    // 2. Import `.tessel` as child-group beneath `group-scenes/sports_coupe` (SO1 Opsi 2).
+    let imp_child = execute_tool_call(
+        "project_import_module",
+        &json!({
+            "filename": "sports_coupe.tessel",
+            "target": "studio",
+            "placement": "child_of",
+            "parent_group_path": "group-scenes/sports_coupe",
+            "group_name": "spoiler"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(imp_child["ok"], true);
+    assert_eq!(imp_child["main_group_path"], "group-scenes/sports_coupe");
+    assert_eq!(imp_child["created_main_group"], false);
+    assert_eq!(imp_child["is_child_group"], true);
+    assert_eq!(imp_child["group_path"], "group-scenes/sports_coupe/spoiler");
+
+    // 2b. Explicitly targeting a ChildGroup as `parent_group_path` must fail (strict 3-level hierarchy).
+    let bad_parent = execute_tool_call(
+        "project_import_module",
+        &json!({
+            "filename": "sports_coupe.tessel",
+            "target": "studio",
+            "placement": "child_of",
+            "parent_group_path": "group-scenes/sports_coupe/spoiler"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(bad_parent.structured_code(), "INVALID_BUNDLE_LAYOUT");
+
+    // 2c. Explicit `group_name` + `child_group_name` on `main_group` creates custom Main & Child names.
+    let imp_custom = execute_tool_call(
+        "project_import_module",
+        &json!({
+            "filename": "sports_coupe.tessel",
+            "target": "studio",
+            "placement": "main_group",
+            "group_name": "fleet",
+            "child_group_name": "coupe_alpha"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(imp_custom["main_group_path"], "group-scenes/fleet");
+    assert_eq!(imp_custom["created_main_group"], true);
+    assert_eq!(imp_custom["group_path"], "group-scenes/fleet/coupe_alpha");
+    assert_eq!(imp_custom["is_child_group"], true);
+    history.undo(&mut scene).unwrap();
+    assert!(!scene
+        .render_refs
+        .contains_key(&GroupPath::studio_group("fleet").unwrap()));
+
+    // Undo cleanly removes the child-group import.
+    history.undo(&mut scene).unwrap();
+    assert!(!scene
+        .render_refs
+        .contains_key(&GroupPath::new("group-scenes/sports_coupe/spoiler").unwrap()));
+
+    // 3. Reject nested `.tesselstudio` import with UNSUPPORTED_NESTED_STUDIO_IMPORT.
+    let nested_err = execute_tool_call(
+        "project_import_module",
+        &json!({ "filename": "nested.tesselstudio", "target": "studio" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(
+        nested_err.structured_code(),
+        "UNSUPPORTED_NESTED_STUDIO_IMPORT"
+    );
+
+    // 4. Reject path traversal & high-poly type_file.
+    let trav_err = execute_tool_call(
+        "project_import_module",
+        &json!({ "filename": "../outside.tessel" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(trav_err.structured_code(), "EXPORT_PATH_DENIED");
+
+    let hp_err = execute_tool_call(
+        "project_import_module",
+        &json!({ "filename": "sports_coupe.tessel", "type_file": "high-poly" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(hp_err.structured_code(), "INVALID_GROUP_TYPE_FILE");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mf6_project_convert_legacy_with_backup_and_open_after() {
+    let dir = std::env::temp_dir().join("tessel_mf6_convert_legacy_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Save a legacy ZIP+JSON `.tessel` file via `project_save`.
+    let mut legacy_scene = SceneState::new();
+    let mut legacy_hist = HistoryStack::new();
+    execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "LegacyCrate", "kind": "cube", "size": 1.0 }),
+        &mut legacy_scene,
+        &mut legacy_hist,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "project_save",
+        &json!({ "filename": "legacy_crate.tessel" }),
+        &mut legacy_scene,
+        &mut legacy_hist,
+        &dir,
+    )
+    .unwrap();
+    assert!(dir.join("legacy_crate.tessel").is_file());
+
+    // Convert legacy archive into v3 bundle + .bak backup and open it into a fresh scene.
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let res = execute_tool_call(
+        "project_convert_legacy",
+        &json!({
+            "filename": "legacy_crate.tessel",
+            "create_backup": true,
+            "cleanup_palette": true,
+            "type_file": "low-poly",
+            "open_after": true
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(res["ok"], true);
+    assert_eq!(res["target_kind"], "asset");
+    assert_eq!(res["opened"], true);
+    assert!(res["backup_path"].as_str().is_some());
+    assert!(dir.join("legacy_crate.tessel.bak").is_file());
+    assert!(dir.join("legacy_crate.tessel").is_dir());
+    assert_eq!(scene.nodes.len(), 1);
+    assert_eq!(
+        scene.standalone_asset_type_file_lock(),
+        Some(tessel_core::GroupTypeFile::LowPoly)
+    );
+
+    // Path traversal rejected.
+    let trav = execute_tool_call(
+        "project_convert_legacy",
+        &json!({ "filename": "../escape.tessel" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(trav.structured_code(), "EXPORT_PATH_DENIED");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mf6_viewport_set_view_renderer_locks_all_mutating_mcp_tools() {
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let dir = std::env::temp_dir();
+
+    let created = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "Floor", "kind": "cube", "size": 2.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let floor_id = created["node_id"].as_u64().unwrap();
+
+    // Enable strict read-only View Renderer mode with Spawn Character Helper.
+    let on = execute_tool_call(
+        "viewport_set_view_renderer",
+        &json!({ "active": true, "helper": "spawn_character_helper" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(on["ok"], true);
+    assert_eq!(on["active"], true);
+    assert_eq!(on["read_only"], true);
+    assert_eq!(on["active_helper"], "spawn_character_helper");
+
+    // Read-only tools remain accessible while locked.
+    assert!(execute_tool_call("scene_inspect", &json!({}), &mut scene, &mut history, &dir).is_ok());
+    assert!(execute_tool_call(
+        "mesh_inspect",
+        &json!({ "node_id": floor_id }),
+        &mut scene,
+        &mut history,
+        &dir
+    )
+    .is_ok());
+    assert!(execute_tool_call(
+        "camera_list_bookmarks",
+        &json!({}),
+        &mut scene,
+        &mut history,
+        &dir
+    )
+    .is_ok());
+    assert!(execute_tool_call(
+        "project_checkpoint",
+        &json!({ "action": "list" }),
+        &mut scene,
+        &mut history,
+        &dir
+    )
+    .is_ok());
+
+    // Mutating MCP tools are ALL strictly blocked with VIEW_RENDERER_READ_ONLY.
+    let blocked_calls = [
+        (
+            "mesh_create_primitive",
+            json!({ "name": "Blocked", "kind": "cube" }),
+        ),
+        (
+            "scene_set_node_transform",
+            json!({ "node_id": floor_id, "position": [1.0, 0.0, 0.0] }),
+        ),
+        ("scene_delete_node", json!({ "node_id": floor_id })),
+        (
+            "palette_set_color",
+            json!({ "palette_index": 5, "hex": "#FF0000" }),
+        ),
+        ("history_undo", json!({})),
+        ("project_new", json!({ "mode": "voxel" })),
+        (
+            "project_checkpoint",
+            json!({ "action": "save", "name": "blocked" }),
+        ),
+        (
+            "project_import_module",
+            json!({ "filename": "missing.glb" }),
+        ),
+        (
+            "project_convert_legacy",
+            json!({ "filename": "missing.tessel", "open_after": true }),
+        ),
+        (
+            "tessel_change",
+            json!({ "targets": [{ "name": "mesh_create_primitive", "arguments": { "name": "X" } }], "dry_run": true }),
+        ),
+        (
+            "tessel_change",
+            json!({ "targets": [{ "name": "mesh_create_primitive", "arguments": { "name": "X" } }] }),
+        ),
+        (
+            "scene_batch",
+            json!({ "calls": [{ "name": "mesh_create_primitive", "arguments": { "name": "X" } }] }),
+        ),
+    ];
+    for (tool, args) in blocked_calls {
+        let err = execute_tool_call(tool, &args, &mut scene, &mut history, &dir).unwrap_err();
+        assert_eq!(
+            err.structured_code(),
+            "VIEW_RENDERER_READ_ONLY",
+            "expected VIEW_RENDERER_READ_ONLY for tool '{tool}'"
+        );
+    }
+
+    // character_sample_pose is read-only and allowed while View Renderer is active (RA-10).
+    assert!(super::guards::is_allowed_in_view_renderer(
+        "character_sample_pose",
+        &json!({ "clip_name": "Idle", "time_secs": 0.0 })
+    ));
+
+    // Switch helper while still active, then disable View Renderer.
+    let switched = execute_tool_call(
+        "viewport_set_view_renderer",
+        &json!({ "helper": "camera_walk_noclip" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(switched["active"], true);
+    assert_eq!(switched["active_helper"], "camera_walk_noclip");
+
+    let off = execute_tool_call(
+        "viewport_set_view_renderer",
+        &json!({ "active": false }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(off["active"], false);
+    assert_eq!(off["read_only"], false);
+
+    // Mutations succeed again after exiting View Renderer.
+    assert!(execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "AfterUnlock", "kind": "cube" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_ok());
+}
+
+#[test]
+fn mf6_type_file_guard_enforces_medium_and_poly_tier_limits_across_mcp_tools() {
+    use tessel_core::{GroupPath, GroupTypeFile, RenderRefEntry};
+
+    let dir = std::env::temp_dir();
+
+    // 1. Standalone `.tessel` locked to `pixel` (`group-scene`).
+    let mut pixel_scene = SceneState::new();
+    let mut pixel_hist = HistoryStack::new();
+    pixel_scene.render_refs.insert(
+        GroupPath::single_asset_root(),
+        RenderRefEntry::new(GroupPath::single_asset_root(), GroupTypeFile::Pixel),
+    );
+    let px = execute_tool_call(
+        "pixel_create_canvas",
+        &json!({ "name": "Sprite", "width": 16, "height": 16 }),
+        &mut pixel_scene,
+        &mut pixel_hist,
+        &dir,
+    )
+    .unwrap();
+    let px_id = px["node_id"].as_u64().unwrap();
+    assert!(pixel_scene.render_refs[&GroupPath::single_asset_root()]
+        .member_node_ids
+        .contains(&NodeId(px_id)));
+
+    // Cross-medium creation & conversion rejected in standalone pixel `.tessel`.
+    for (tool, args) in [
+        (
+            "mesh_create_primitive",
+            json!({ "name": "BadCube", "kind": "cube" }),
+        ),
+        ("voxel_create_volume", json!({ "name": "BadVoxel" })),
+        (
+            "pixel_convert_to_voxel",
+            json!({ "node_id": px_id, "depth": 1, "name": "BadConv" }),
+        ),
+    ] {
+        let err =
+            execute_tool_call(tool, &args, &mut pixel_scene, &mut pixel_hist, &dir).unwrap_err();
+        assert_eq!(
+            err.structured_code(),
+            "GROUP_TYPE_MISMATCH",
+            "expected GROUP_TYPE_MISMATCH for '{tool}' inside standalone pixel asset"
+        );
+    }
+
+    // 2. `.tesselstudio` with `low-poly` vs `mid-poly` vs `voxel` groups.
+    let mut studio = SceneState::new();
+    let mut hist = HistoryStack::new();
+    for (mname, cname, tf) in [
+        ("arch_low", "walls", GroupTypeFile::LowPoly),
+        ("hero_mid", "heroes", GroupTypeFile::MidPoly),
+        ("props_vox", "crates", GroupTypeFile::Voxel),
+    ] {
+        let mgp = GroupPath::studio_group(mname).unwrap();
+        let cgp = mgp.join(cname).unwrap();
+        tessel_core::Command::CreateStudioGroup {
+            group_path: mgp,
+            name: mname.to_string(),
+            type_file: tf,
+            transform: tessel_core::Transform::default(),
+        }
+        .apply(&mut studio)
+        .unwrap();
+        tessel_core::Command::CreateStudioGroup {
+            group_path: cgp,
+            name: cname.to_string(),
+            type_file: tf,
+            transform: tessel_core::Transform::default(),
+        }
+        .apply(&mut studio)
+        .unwrap();
+    }
+
+    let res = execute_tool_call(
+        "tessel_change",
+        &json!({
+            "targets": [
+                { "group_path": "group-scenes/arch_low/walls", "name": "mesh_create_primitive", "arguments": { "name": "LowWall", "kind": "cube", "size": 1.0 } },
+                { "group_path": "group-scenes/hero_mid/heroes", "name": "mesh_create_primitive", "arguments": { "name": "MidHero", "kind": "cube", "size": 1.0 } },
+                { "group_path": "group-scenes/props_vox/crates", "name": "voxel_create_volume", "arguments": { "name": "VoxCrate" } }
+            ]
+        }),
+        &mut studio,
+        &mut hist,
+        &dir,
+    )
+    .unwrap();
+    let low_id = res["results"][0]["node_id"].as_u64().unwrap();
+    let mid_id = res["results"][1]["node_id"].as_u64().unwrap();
+    let vox_id = res["results"][2]["node_id"].as_u64().unwrap();
+
+    // Pure `low-poly` group blocks dense sculpt & smooth subdivide.
+    let sculpt_low = execute_tool_call(
+        "mesh_sculpt_stroke",
+        &json!({ "node_id": low_id, "brush": "inflate", "center": [0.0, 0.5, 0.0], "radius": 0.5, "strength": 0.3 }),
+        &mut studio,
+        &mut hist,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(sculpt_low.structured_code(), "GROUP_TYPE_MISMATCH");
+
+    let subdiv_low = execute_tool_call(
+        "mesh_smooth_subdivide",
+        &json!({ "node_id": low_id, "levels": 1 }),
+        &mut studio,
+        &mut hist,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(subdiv_low.structured_code(), "GROUP_TYPE_MISMATCH");
+
+    // Reparenting a VoxelVolume under a LowPoly group node is rejected.
+    let reparent_err = execute_tool_call(
+        "scene_set_parent",
+        &json!({ "node_id": vox_id, "parent_node_id": low_id }),
+        &mut studio,
+        &mut hist,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(reparent_err.structured_code(), "GROUP_TYPE_MISMATCH");
+
+    // `mid-poly` group allows sculpt & smooth_subdivide up to 2 levels, rejects level 3.
+    assert!(execute_tool_call(
+        "mesh_sculpt_stroke",
+        &json!({ "node_id": mid_id, "brush": "inflate", "center": [0.0, 0.5, 0.0], "radius": 0.5, "strength": 0.3 }),
+        &mut studio,
+        &mut hist,
+        &dir,
+    )
+    .is_ok());
+    assert!(execute_tool_call(
+        "mesh_smooth_subdivide",
+        &json!({ "node_id": mid_id, "levels": 1 }),
+        &mut studio,
+        &mut hist,
+        &dir,
+    )
+    .is_ok());
+    let subdiv_mid_3 = execute_tool_call(
+        "mesh_smooth_subdivide",
+        &json!({ "node_id": mid_id, "levels": 3 }),
+        &mut studio,
+        &mut hist,
+        &dir,
+    )
+    .unwrap_err();
+
+    assert_eq!(subdiv_mid_3.structured_code(), "GROUP_TYPE_MISMATCH");
+}
+
+#[test]
+fn f3_mcp_mesh_import_mesh_create_and_batch_enforce_studio_3_level_hierarchy() {
+    let dir = std::env::temp_dir().join("tessel_f3_studio_mcp_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Prepare a small .obj file inside sandbox.
+    let obj_path = dir.join("crate_unit.obj");
+    std::fs::write(&obj_path, "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n").unwrap();
+
+    // 1. In a Studio workspace with no ChildGroup selected, mesh_create_primitive is rejected at root.
+    let mut studio = SceneState::new();
+    studio.studio_workspace = true;
+    let mut history = HistoryStack::new();
+    let create_err = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "LooseMesh", "kind": "cube", "size": 1.0 }),
+        &mut studio,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(create_err.structured_code(), "STUDIO_HIERARCHY_VIOLATION");
+
+    // 2. mesh_import in a Studio workspace automatically wraps into MainGroup -> ChildGroup -> Object!
+    let imp = execute_tool_call(
+        "mesh_import",
+        &json!({ "filename": "crate_unit.obj", "name": "CrateUnit" }),
+        &mut studio,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(imp["ok"], true);
+    assert_eq!(imp["main_group_path"], "group-scenes/crateunit");
+    assert_eq!(imp["group_path"], "group-scenes/crateunit/crateunit");
+    assert!(tessel_core::validate_studio_hierarchy(&studio).is_ok());
+
+    // 3. With the newly imported mesh/ChildGroup selected, mesh_create_primitive places the new mesh
+    //    inside the active ChildGroup (maintaining strict 3-level invariant) and Undo/Redo works!
+    let created = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "SubProp", "kind": "cube", "size": 0.5 }),
+        &mut studio,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(created["ok"], true);
+    assert!(tessel_core::validate_studio_hierarchy(&studio).is_ok());
+    history.undo(&mut studio).unwrap();
+    assert!(tessel_core::validate_studio_hierarchy(&studio).is_ok());
+    history.redo(&mut studio).unwrap();
+    assert!(tessel_core::validate_studio_hierarchy(&studio).is_ok());
+
+    // 4. Batch runner saving to `.tesselstudio` wraps loose assets into valid 3-level hierarchy on disk.
+    let batch_out = dir.join("batch_scene.tesselstudio");
+    let cfg = crate::batch::BatchConfig {
+        open_path: None,
+        operations: vec![crate::batch::BatchOperation {
+            tool: "mesh_create_primitive".into(),
+            args: json!({ "name": "BatchCube", "kind": "cube", "size": 1.0 }),
+        }],
+        save_path: Some(batch_out.clone()),
+        save_format: crate::batch::BatchSaveFormat::Auto,
+        export_dir: dir.clone(),
+        export_filename: None,
+        export_preset: tessel_io::ExportPreset::Godot4,
+    };
+    let report = crate::batch::run_batch(&cfg).unwrap();
+    assert_eq!(report.operations_executed, 1);
+    let loaded = tessel_io::load_studio_bundle(&batch_out).unwrap();
+    assert!(tessel_core::validate_studio_hierarchy(&loaded.scene).is_ok());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn c3a_smart_material_noise_patterns_triplanar_and_pbr_presets_roundtrip() {
+    let dir = std::env::temp_dir().join("tessel_c3a_mcp_test");
+    let _ = std::fs::create_dir_all(&dir);
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // 1. palette_list_presets exposes all 5 built-in PBR presets (and works under View Renderer lock).
+    let list_res = execute_tool_call(
+        "palette_list_presets",
+        &json!({}),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("palette_list_presets");
+    assert_eq!(list_res["count"], json!(5));
+    let preset_names: Vec<&str> = list_res["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["preset"].as_str())
+        .collect();
+    assert_eq!(
+        preset_names,
+        vec![
+            "stone_weathered",
+            "terracotta",
+            "dark_iron",
+            "organic_matte",
+            "water"
+        ]
+    );
+
+    // 2. palette_set_color & palette_set_material support built-in PBR presets + explicit overrides.
+    let iron_pal = execute_tool_call(
+        "palette_set_color",
+        &json!({ "palette_index": 30, "preset": "dark_iron" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("palette_set_color dark_iron");
+    assert!(iron_pal["metallic"].as_f64().unwrap() >= 0.85);
+    assert!(iron_pal["roughness"].as_f64().unwrap() <= 0.45);
+
+    let water_pal = execute_tool_call(
+        "palette_set_material",
+        &json!({ "palette_index": 30, "preset": "water", "roughness": 0.12 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("palette_set_material water with override");
+    assert!(water_pal["transmission"].as_f64().unwrap() >= 0.8);
+    assert!((water_pal["roughness"].as_f64().unwrap() - 0.12).abs() < 1e-4);
+
+    // Reject unknown preset strictly.
+    assert!(execute_tool_call(
+        "palette_set_color",
+        &json!({ "palette_index": 31, "preset": "unobtanium" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_err());
+
+    // 3. Create target cube & test mesh_fill_smart_material with noise + auto-normal + triplanar + preset.
+    let created = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "WallMaria", "kind": "cube", "size": 2.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("create cube");
+    let wall_id = created["node_id"].as_u64().unwrap();
+
+    let sm_res = execute_tool_call(
+        "mesh_fill_smart_material",
+        &json!({
+            "node_id": wall_id,
+            "preset": "stone_weathered",
+            "noise_kind": "stone_grain",
+            "noise_scale": 6.0,
+            "noise_strength": 0.5,
+            "bump_strength": 1.3,
+            "triplanar": true,
+            "enable_gpu_triplanar": true,
+            "triplanar_scale": 2.0,
+            "resolution": 64,
+            "samples": 8
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("mesh_fill_smart_material with noise & triplanar");
+    assert_eq!(sm_res["ok"], json!(true));
+    assert_eq!(sm_res["normal_attached"], json!(true));
+    assert_eq!(sm_res["ao_attached"], json!(true));
+    assert_eq!(sm_res["noise_kind"], json!("stone_grain"));
+    assert_eq!(sm_res["triplanar"], json!(true));
+    assert_eq!(sm_res["gpu_triplanar"], json!(true));
+    {
+        let m = &scene.lowpoly_meshes[&NodeId(wall_id)];
+        assert!(m.texture.is_some());
+        assert!(m.normal_map.is_some());
+        assert!(m.ao_map.is_some());
+        assert!(m.material.triplanar_mapping);
+        assert!((m.material.triplanar_scale - 2.0).abs() < 1e-4);
+        assert!((m.material.roughness - 0.90).abs() < 1e-4);
+    }
+
+    // Single undo reverts albedo, normal, AO, and material atomically.
+    history.undo(&mut scene).expect("undo smart material");
+    {
+        let m = &scene.lowpoly_meshes[&NodeId(wall_id)];
+        assert!(m.texture.is_none());
+        assert!(m.normal_map.is_none());
+        assert!(m.ao_map.is_none());
+        assert!(!m.material.triplanar_mapping);
+    }
+
+    // 4. Test mesh_fill_pattern across all 4 patterns + GPU triplanar + atomic undo.
+    for pat in ["brick", "shingles", "cobblestone", "stripes"] {
+        let pat_res = execute_tool_call(
+            "mesh_fill_pattern",
+            &json!({
+                "node_id": wall_id,
+                "pattern": pat,
+                "primary_hex": "#B25C3E",
+                "secondary_hex": "#8F4830",
+                "mortar_hex": "#332E2C",
+                "repeat_x": 4.0,
+                "repeat_y": 4.0,
+                "bump_strength": 1.4,
+                "resolution": 64,
+                "gpu_triplanar": true,
+                "triplanar_scale": 1.5
+            }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap_or_else(|e| panic!("mesh_fill_pattern '{pat}' failed: {e}"));
+        assert_eq!(pat_res["ok"], json!(true));
+        assert_eq!(pat_res["pattern"], json!(pat));
+        assert_eq!(pat_res["normal_attached"], json!(true));
+        assert_eq!(pat_res["gpu_triplanar"], json!(true));
+    }
+    assert!(scene.lowpoly_meshes[&NodeId(wall_id)].texture.is_some());
+    assert!(scene.lowpoly_meshes[&NodeId(wall_id)].normal_map.is_some());
+    assert!(
+        scene.lowpoly_meshes[&NodeId(wall_id)]
+            .material
+            .triplanar_mapping
+    );
+
+    // Reject invalid pattern / invalid noise_kind.
+    assert!(execute_tool_call(
+        "mesh_fill_pattern",
+        &json!({ "node_id": wall_id, "pattern": "polka_dots" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_err());
+    assert!(execute_tool_call(
+        "mesh_fill_smart_material",
+        &json!({ "node_id": wall_id, "noise_kind": "lava" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_err());
+
+    // 5. mesh_set_material preset + triplanar params.
+    let mat_res = execute_tool_call(
+        "mesh_set_material",
+        &json!({
+            "node_id": wall_id,
+            "preset": "organic_matte",
+            "triplanar_mapping": true,
+            "triplanar_scale": 3.5,
+            "triplanar_sharpness": 6.0
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("mesh_set_material organic_matte + triplanar");
+    assert_eq!(mat_res["preset"], json!("organic_matte"));
+    assert_eq!(mat_res["triplanar_mapping"], json!(true));
+    assert!((mat_res["wrap_sss_strength"].as_f64().unwrap() - 0.35).abs() < 1e-4);
+    assert!((mat_res["triplanar_scale"].as_f64().unwrap() - 3.5).abs() < 1e-4);
+
+    // 6. View Renderer read-only guard: palette_list_presets allowed, mesh_fill_pattern blocked.
+    scene.view_renderer.active = true;
+    assert!(execute_tool_call(
+        "palette_list_presets",
+        &json!({}),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_ok());
+    let vr_err = execute_tool_call(
+        "mesh_fill_pattern",
+        &json!({ "node_id": wall_id, "pattern": "brick" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(vr_err.structured_code(), "VIEW_RENDERER_READ_ONLY");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase_d1b_array_linear_radial_and_scene_scatter_mcp_roundtrip_and_undo() {
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let dir = std::env::temp_dir().join("tessel_d1b_array_scatter_mcp_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. mesh_array_linear in instances, nodes, and merge modes + Undo
+    let p1 = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "Pillar", "kind": "cube", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let pillar_id = p1["node_id"].as_u64().unwrap();
+
+    let lin_inst = execute_tool_call(
+        "mesh_array_linear",
+        &json!({ "node_id": pillar_id, "count": 5, "offset": [2.0, 0.0, 0.0], "mode": "instances" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(lin_inst["ok"], json!(true));
+    assert_eq!(lin_inst["extra_instances"], json!(4));
+    assert_eq!(scene.mesh_instances[&NodeId(pillar_id)].len(), 4);
+    history.undo(&mut scene).unwrap();
+    assert!(!scene.mesh_instances.contains_key(&NodeId(pillar_id)));
+
+    let lin_nodes = execute_tool_call(
+        "mesh_array_linear",
+        &json!({ "node_id": pillar_id, "count": 3, "offset": [0.0, 0.0, 3.0], "mode": "nodes" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(lin_nodes["created_node_ids"].as_array().unwrap().len(), 2);
+    assert_eq!(scene.nodes.len(), 3);
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.nodes.len(), 1);
+
+    let orig_faces = scene.lowpoly_meshes[&NodeId(pillar_id)].faces.len();
+    let lin_merge = execute_tool_call(
+        "mesh_array_linear",
+        &json!({ "node_id": pillar_id, "count": 3, "offset": [1.5, 0.0, 0.0], "mode": "merge" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(lin_merge["faces"], json!(orig_faces * 3));
+    history.undo(&mut scene).unwrap();
+    assert_eq!(
+        scene.lowpoly_meshes[&NodeId(pillar_id)].faces.len(),
+        orig_faces
+    );
+
+    // 2. mesh_array_radial (12 pillars on 10m arc, aligned to arc) + Undo
+    let rad = execute_tool_call(
+        "mesh_array_radial",
+        &json!({
+            "node_id": pillar_id,
+            "count": 12,
+            "radius": 10.0,
+            "center": [0.0, 0.0, 0.0],
+            "start_angle_deg": 0.0,
+            "angle_deg": 180.0,
+            "axis": "y",
+            "align_to_arc": true,
+            "mode": "instances"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(rad["ok"], json!(true));
+    assert_eq!(rad["extra_instances"], json!(11));
+    assert_eq!(scene.mesh_instances[&NodeId(pillar_id)].len(), 11);
+    assert!((scene.nodes[&NodeId(pillar_id)].transform.translation.x - 10.0).abs() < 1e-4);
+    history.undo(&mut scene).unwrap();
+    assert!(!scene.mesh_instances.contains_key(&NodeId(pillar_id)));
+
+    // 3. scene_scatter in disc & along curve with min_spacing, random_rotation, scale_jitter + Undo
+    let scat_disc = execute_tool_call(
+        "scene_scatter",
+        &json!({
+            "node_id": pillar_id,
+            "count": 10,
+            "center": [0.0, 0.0, 0.0],
+            "radius": 8.0,
+            "min_spacing": 1.2,
+            "random_rotation": true,
+            "scale_jitter": 0.2,
+            "seed": 99,
+            "mode": "instances"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(scat_disc["ok"], json!(true));
+    assert_eq!(scat_disc["placed_count"], json!(10));
+    assert_eq!(scene.mesh_instances[&NodeId(pillar_id)].len(), 9);
+    history.undo(&mut scene).unwrap();
+
+    let scat_curve = execute_tool_call(
+        "scene_scatter",
+        &json!({
+            "node_id": pillar_id,
+            "count": 4,
+            "curve_points": [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
+            "curve_width": 0.4,
+            "min_spacing": 0.8,
+            "seed": 7,
+            "mode": "nodes",
+            "name_prefix": "Debris"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(scat_curve["placed_count"], json!(4));
+    assert_eq!(scat_curve["created_node_ids"].as_array().unwrap().len(), 4);
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.nodes.len(), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase_d1c_and_d1d_loop_cut_noise_autosmooth_modifiers_spatial_filter_and_proportional_mcp() {
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let dir = std::env::temp_dir().join("tessel_d1c_d1d_mcp_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let created = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "Tower", "kind": "cube", "size": 2.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let node_id = created["node_id"].as_u64().unwrap();
+
+    // 1. D1c: mesh_loop_cut (2 horizontal cuts along Y) + Undo/Redo
+    let lc = execute_tool_call(
+        "mesh_loop_cut",
+        &json!({ "node_id": node_id, "axis": "y", "cuts": 2, "factor": 0.5 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(lc["ok"], json!(true));
+    assert_eq!(lc["split_faces"], json!(4));
+    assert_eq!(lc["faces"], json!(14));
+    assert_eq!(lc["closed_loop"], json!(true));
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.lowpoly_meshes[&NodeId(node_id)].faces.len(), 6);
+    history.redo(&mut scene).unwrap();
+    assert_eq!(scene.lowpoly_meshes[&NodeId(node_id)].faces.len(), 14);
+
+    // 2. D1c: mesh_displace_noise (simplex, normal, filtered by y_range) + Undo
+    let verts_before = scene.lowpoly_meshes[&NodeId(node_id)].vertices.clone();
+    let disp = execute_tool_call(
+        "mesh_displace_noise",
+        &json!({
+            "node_id": node_id,
+            "noise_type": "simplex",
+            "direction": "normal",
+            "strength": 0.2,
+            "scale": 1.8,
+            "octaves": 3,
+            "seed": 11,
+            "y_range": [0.5, 2.5]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(disp["ok"], json!(true));
+    assert_eq!(disp["noise_type"], json!("simplex"));
+    assert_ne!(
+        scene.lowpoly_meshes[&NodeId(node_id)].vertices,
+        verts_before
+    );
+    history.undo(&mut scene).unwrap();
+    assert_eq!(
+        scene.lowpoly_meshes[&NodeId(node_id)].vertices,
+        verts_before
+    );
+
+    // 3. D1c: mesh_set_shading with auto_smooth_angle_deg + null clear + Undo
+    let sh = execute_tool_call(
+        "mesh_set_shading",
+        &json!({ "node_id": node_id, "auto_smooth_angle_deg": 42.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(sh["smooth"], json!(true));
+    assert!((sh["auto_smooth_angle_deg"].as_f64().unwrap() - 42.0).abs() < 1e-4);
+    assert_eq!(
+        scene.lowpoly_meshes[&NodeId(node_id)].auto_smooth_angle_deg,
+        Some(42.0)
+    );
+    history.undo(&mut scene).unwrap();
+    assert!(!scene.lowpoly_meshes[&NodeId(node_id)].smooth_shading);
+    assert_eq!(
+        scene.lowpoly_meshes[&NodeId(node_id)].auto_smooth_angle_deg,
+        None
+    );
+
+    // 4. D1d: Modifier stack MCP (add, list, remove, apply + Undo + View Renderer guard)
+    execute_tool_call(
+        "mesh_add_modifier",
+        &json!({ "node_id": node_id, "kind": "bevel", "width": 0.1 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "mesh_add_modifier",
+        &json!({ "node_id": node_id, "kind": "solidify", "thickness": 0.05 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // View Renderer allows mesh_list_modifiers (read-only) but blocks mesh_remove_modifier
+    scene.view_renderer.active = true;
+    let listed = execute_tool_call(
+        "mesh_list_modifiers",
+        &json!({ "node_id": node_id }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(listed["modifier_count"], json!(2));
+    assert_eq!(listed["modifiers"][0]["kind"], json!("bevel"));
+    assert_eq!(listed["modifiers"][1]["kind"], json!("solidify"));
+    let vr_rem = execute_tool_call(
+        "mesh_remove_modifier",
+        &json!({ "node_id": node_id, "index": 0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(vr_rem.structured_code(), "VIEW_RENDERER_READ_ONLY");
+    scene.view_renderer.active = false;
+
+    let rem = execute_tool_call(
+        "mesh_remove_modifier",
+        &json!({ "node_id": node_id, "index": 0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(rem["modifier_count"], json!(1));
+
+    let faces_before_apply = scene.lowpoly_meshes[&NodeId(node_id)].faces.len();
+    let app = execute_tool_call(
+        "mesh_apply_modifiers",
+        &json!({ "node_id": node_id }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(app["applied_count"], json!(1));
+    assert_eq!(app["faces"], json!(faces_before_apply * 2));
+    assert!(scene.lowpoly_meshes[&NodeId(node_id)].modifiers.is_empty());
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.lowpoly_meshes[&NodeId(node_id)].modifiers.len(), 1);
+    // Remove remaining modifier cleanly before testing spatial filters
+    execute_tool_call(
+        "mesh_remove_modifier",
+        &json!({ "node_id": node_id, "index": 0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // 5. D1d: Spatial Face/Vertex Filter across inspect, set_face_material, extrude_face, list_vertices
+    let insp = execute_tool_call(
+        "mesh_inspect",
+        &json!({ "node_id": node_id, "facing": "+y" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(insp["matched_face_count"], json!(1));
+
+    let mat_top = execute_tool_call(
+        "mesh_set_face_material",
+        &json!({ "node_id": node_id, "normal_dir": [0.0, 1.0, 0.0], "palette_index": 5 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(mat_top["faces_updated"], json!(1));
+
+    let ext_top = execute_tool_call(
+        "mesh_extrude_face",
+        &json!({ "node_id": node_id, "facing": "+y", "distance": 0.5 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(ext_top["extruded_count"], json!(1));
+
+    let top_verts = execute_tool_call(
+        "mesh_list_vertices",
+        &json!({ "node_id": node_id, "y_range": [2.4, 2.6] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(top_verts["matched_vertex_count"], json!(4));
+
+    // 6. D1d: Proportional Editing on mesh_move_vertices (falloff_radius + falloff_type) + Undo
+    let mv = execute_tool_call(
+        "mesh_move_vertices",
+        &json!({
+            "node_id": node_id,
+            "y_range": [2.4, 2.6],
+            "delta": [0.0, 0.4, 0.0],
+            "falloff_radius": 1.2,
+            "falloff_type": "smooth"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(mv["ok"], json!(true));
+    assert_eq!(mv["falloff_type"], json!("smooth"));
+    // Top 4 vertices + neighboring ring within 1.2m must both be affected (> 4)
+    assert!(mv["affected_vertices"].as_u64().unwrap() > 4);
+    history.undo(&mut scene).unwrap();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase_d2a_csg_boolean_bridge_stitch_and_live_symmetry_mirror_x_mcp_roundtrip() {
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let dir = std::env::temp_dir().join("tessel_d2a_csg_bridge_mirror_mcp_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. CSG Boolean Difference (Wall minus Gate cutter) + Undo/Redo + output_name Union/Intersection
+    let wall = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "Wall", "kind": "cube", "size": [4.0, 4.0, 1.0], "palette_index": 2 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let wall_id = wall["node_id"].as_u64().unwrap();
+
+    let gate = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "GateCutter", "kind": "cube", "size": [1.5, 2.5, 2.0], "palette_index": 5 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let gate_id = gate["node_id"].as_u64().unwrap();
+
+    // Create a non-destructive Intersection copy first via output_name
+    let inter = execute_tool_call(
+        "mesh_boolean",
+        &json!({
+            "operation": "intersection",
+            "target_node_name": "Wall",
+            "operand_node_name": "GateCutter",
+            "output_name": "GateIntersection"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(inter["ok"], json!(true));
+    assert_eq!(inter["operation"], json!("intersection"));
+    assert_eq!(inter["deleted_operand"], json!(false));
+    assert_eq!(inter["non_manifold_edges"], json!(0));
+    assert_eq!(inter["is_watertight"], json!(true));
+    assert_eq!(scene.nodes.len(), 3);
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.nodes.len(), 2);
+
+    // Cut doorway in-place on Wall (deletes GateCutter by default) + Undo restores GateCutter & Wall
+    let diff = execute_tool_call(
+        "mesh_boolean",
+        &json!({
+            "operation": "difference",
+            "target_node_id": wall_id,
+            "operand_node_id": gate_id
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(diff["ok"], json!(true));
+    assert_eq!(diff["deleted_operand"], json!(true));
+    assert_eq!(diff["non_manifold_edges"], json!(0));
+    assert_eq!(diff["boundary_edges"], json!(0));
+    assert_eq!(diff["is_watertight"], json!(true));
+    assert!(!scene.nodes.contains_key(&NodeId(gate_id)));
+    history.undo(&mut scene).unwrap();
+    assert!(scene.nodes.contains_key(&NodeId(gate_id)));
+    assert_eq!(scene.lowpoly_meshes[&NodeId(wall_id)].faces.len(), 6);
+
+    // Union Wall + GateCutter
+    let uni = execute_tool_call(
+        "mesh_boolean",
+        &json!({
+            "operation": "union",
+            "target_node_id": wall_id,
+            "operand_node_id": gate_id,
+            "delete_operand": false
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(uni["ok"], json!(true));
+    assert_eq!(uni["non_manifold_edges"], json!(0));
+    assert_eq!(uni["is_watertight"], json!(true));
+    assert!(scene.nodes.contains_key(&NodeId(gate_id)));
+    history.undo(&mut scene).unwrap();
+
+    // View Renderer read-only guard blocks mesh_boolean and mesh_bridge
+    scene.view_renderer.active = true;
+    let vr_bool = execute_tool_call(
+        "mesh_boolean",
+        &json!({
+            "operation": "union",
+            "target_node_id": wall_id,
+            "operand_node_id": gate_id
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(vr_bool.structured_code(), "VIEW_RENDERER_READ_ONLY");
+    let vr_bridge = execute_tool_call(
+        "mesh_bridge",
+        &json!({
+            "mode": "edge_loop",
+            "target_node_id": wall_id,
+            "other_node_id": gate_id
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(vr_bridge.structured_code(), "VIEW_RENDERER_READ_ONLY");
+    scene.view_renderer.active = false;
+
+    // 2. mesh_bridge: Edge-Loop bridge & Voxel-Remesh organic smooth union (Neck + Head) + Undo
+    let neck = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "Neck", "kind": "cylinder", "size": 1.0, "palette_index": 3 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let neck_id = neck["node_id"].as_u64().unwrap();
+    let head = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "Head", "kind": "sphere", "size": 1.2, "position": [0.0, 1.3, 0.0], "palette_index": 4 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let head_id = head["node_id"].as_u64().unwrap();
+
+    let edge_bridge = execute_tool_call(
+        "mesh_bridge",
+        &json!({
+            "mode": "edge_loop",
+            "target_node_name": "Neck",
+            "other_node_name": "Head",
+            "segments": 3,
+            "smoothness": 0.4,
+            "smooth_iterations": 1,
+            "output_name": "BridgedHeadNeck"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(edge_bridge["ok"], json!(true));
+    assert_eq!(edge_bridge["mode"], json!("edge_loop"));
+    assert_eq!(edge_bridge["non_manifold_edges"], json!(0));
+    assert_eq!(edge_bridge["is_watertight"], json!(true));
+    history.undo(&mut scene).unwrap();
+
+    let voxel_bridge = execute_tool_call(
+        "mesh_bridge",
+        &json!({
+            "mode": "voxel_remesh",
+            "target_node_id": neck_id,
+            "other_node_id": head_id,
+            "resolution": 18,
+            "blend_radius": 0.12,
+            "smooth_iterations": 2,
+            "delete_other": true
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(voxel_bridge["ok"], json!(true));
+    assert_eq!(voxel_bridge["mode"], json!("voxel_remesh"));
+    assert_eq!(voxel_bridge["deleted_other"], json!(true));
+    assert_eq!(voxel_bridge["non_manifold_edges"], json!(0));
+    assert_eq!(voxel_bridge["boundary_edges"], json!(0));
+    assert_eq!(voxel_bridge["is_watertight"], json!(true));
+    assert!(!scene.nodes.contains_key(&NodeId(head_id)));
+    history.undo(&mut scene).unwrap();
+    assert!(scene.nodes.contains_key(&NodeId(head_id)));
+
+    // 3. Live Symmetry `mirror_x: true` on mesh_extrude_face, mesh_inset_face, and mesh_move_vertices
+    let sym = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "SymCube", "kind": "cube", "size": 2.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let sym_id = sym["node_id"].as_u64().unwrap();
+
+    // Extrude +X face with mirror_x: true -> expands both +X and -X symmetrically
+    let ext = execute_tool_call(
+        "mesh_extrude_face",
+        &json!({ "node_id": sym_id, "facing": "+x", "distance": 0.5, "mirror_x": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(ext["ok"], json!(true));
+    assert_eq!(ext["mirror_x"], json!(true));
+    assert_eq!(ext["extruded_count"], json!(2));
+    let (mn, mx) = scene.lowpoly_meshes[&NodeId(sym_id)].bounds();
+    assert!((mx.x - 1.5).abs() < 1e-4);
+    assert!((mn.x - (-1.5)).abs() < 1e-4);
+    history.undo(&mut scene).unwrap();
+    assert_eq!(scene.lowpoly_meshes[&NodeId(sym_id)].faces.len(), 6);
+
+    // Inset +X face with mirror_x: true -> insets both +X and -X faces
+    let ins = execute_tool_call(
+        "mesh_inset_face",
+        &json!({ "node_id": sym_id, "facing": "+x", "factor": 0.3, "mirror_x": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(ins["ok"], json!(true));
+    assert_eq!(ins["mirror_x"], json!(true));
+    assert_eq!(ins["inset_count"], json!(2));
+    assert_eq!(scene.lowpoly_meshes[&NodeId(sym_id)].faces.len(), 14);
+    history.undo(&mut scene).unwrap();
+
+    // Move one +X vertex with mirror_x: true + proportional falloff -> symmetric left/right deformation
+    let pos_v = scene.lowpoly_meshes[&NodeId(sym_id)]
+        .vertices
+        .iter()
+        .position(|v| v.x > 0.9 && v.y > 1.9 && v.z > 0.9)
+        .unwrap();
+    let mv_sym = execute_tool_call(
+        "mesh_move_vertices",
+        &json!({
+            "node_id": sym_id,
+            "vertex_ids": [pos_v],
+            "delta": [0.3, 0.2, 0.0],
+            "mirror_x": true,
+            "falloff_radius": 1.2,
+            "falloff_type": "smooth"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(mv_sym["ok"], json!(true));
+    assert_eq!(mv_sym["mirror_x"], json!(true));
+    assert_eq!(mv_sym["vertex_ids"].as_array().unwrap().len(), 2);
+    let (mn2, mx2) = scene.lowpoly_meshes[&NodeId(sym_id)].bounds();
+    assert!((mx2.x - 1.3).abs() < 1e-4);
+    assert!((mn2.x - (-1.3)).abs() < 1e-4);
+    history.undo(&mut scene).unwrap();
+    let (mn3, mx3) = scene.lowpoly_meshes[&NodeId(sym_id)].bounds();
+    assert!((mx3.x - 1.0).abs() < 1e-4);
+    assert!((mn3.x - (-1.0)).abs() < 1e-4);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn d2b_sculpt_brushes_soft_paint_organic_voxel_remesh_and_billboard_roundtrip() {
+    let dir = std::env::temp_dir().join("tessel_d2b_roundtrip_test");
+    let _ = std::fs::create_dir_all(&dir);
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    scene.active_mode = tessel_core::AppMode::LowPoly;
+
+    // 1. New sculpt brushes: flatten, pinch, draw_sharp (+ undo)
+    let sph = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "TitanHead", "kind": "sphere", "size": 2.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let head_id = sph["node_id"].as_u64().unwrap();
+    let orig_verts = scene.lowpoly_meshes[&NodeId(head_id)].vertices.clone();
+
+    for brush in ["flatten", "pinch", "draw_sharp"] {
+        let res = execute_tool_call(
+            "mesh_sculpt_stroke",
+            &json!({
+                "node_id": head_id,
+                "brush": brush,
+                "center": [0.4, 1.5, 0.4],
+                "normal": [0.0, 1.0, 0.0],
+                "radius": 0.9,
+                "strength": 0.65,
+                "mirror_x": true,
+                "falloff": "smooth"
+            }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(res["ok"], json!(true), "brush {brush} failed");
+        assert_eq!(res["brush"], json!(brush));
+        assert_ne!(
+            scene.lowpoly_meshes[&NodeId(head_id)].vertices,
+            orig_verts,
+            "brush {brush} must deform vertices"
+        );
+        history.undo(&mut scene).unwrap();
+        assert_eq!(
+            scene.lowpoly_meshes[&NodeId(head_id)].vertices,
+            orig_verts,
+            "undo for brush {brush} must restore exact vertices"
+        );
+    }
+
+    // 2. Soft falloff on mesh_paint_spot (both 3D seam-aware and 2D UV + undo)
+    let _ = execute_tool_call(
+        "mesh_fill_texture",
+        &json!({ "node_id": head_id, "palette_index": 2 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let paint_3d = execute_tool_call(
+        "mesh_paint_spot",
+        &json!({
+            "node_id": head_id,
+            "point": [0.0, 2.0, 0.0],
+            "normal": [0.0, 1.0, 0.0],
+            "radius_world": 0.8,
+            "across_seams": true,
+            "palette_index": 4,
+            "falloff": "smooth",
+            "hardness": 0.2,
+            "opacity": 0.75
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(paint_3d["ok"], json!(true));
+    assert_eq!(paint_3d["falloff"], json!("smooth"));
+    assert!((paint_3d["hardness"].as_f64().unwrap() - 0.2).abs() < 1e-5);
+    assert!((paint_3d["opacity"].as_f64().unwrap() - 0.75).abs() < 1e-5);
+    let tex_after_3d = scene.lowpoly_meshes[&NodeId(head_id)]
+        .texture
+        .as_ref()
+        .unwrap()
+        .rgba
+        .clone();
+    history.undo(&mut scene).unwrap();
+    assert_ne!(
+        scene.lowpoly_meshes[&NodeId(head_id)]
+            .texture
+            .as_ref()
+            .unwrap()
+            .rgba,
+        tex_after_3d
+    );
+
+    let paint_2d = execute_tool_call(
+        "mesh_paint_spot",
+        &json!({
+            "node_id": head_id,
+            "uv": [0.5, 0.5],
+            "radius_px": 24.0,
+            "palette_index": 5,
+            "falloff": "linear",
+            "opacity": 0.6
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(paint_2d["ok"], json!(true));
+    assert_eq!(paint_2d["falloff"], json!("linear"));
+    assert_eq!(paint_2d["hardness"], json!(0.0));
+    history.undo(&mut scene).unwrap();
+
+    // 3. Organic voxel smooth remesh (dual_contouring & laplacian) on voxel_convert_to_lowpoly
+    let vox = execute_tool_call(
+        "voxel_create_volume",
+        &json!({ "name": "OrganicRock" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let vox_id = vox["node_id"].as_u64().unwrap();
+    execute_tool_call(
+        "voxel_fill_ellipsoid",
+        &json!({
+            "node_id": vox_id,
+            "center": [0, 0, 0],
+            "radii": [3, 3, 3],
+            "palette_index": 3
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    let dc = execute_tool_call(
+        "voxel_convert_to_lowpoly",
+        &json!({
+            "node_id": vox_id,
+            "name": "OrganicRockDC",
+            "mode": "dual_contouring",
+            "smooth_iterations": 2,
+            "auto_smooth_angle_deg": 45.0
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(dc["ok"], json!(true));
+    assert_eq!(dc["mode"], json!("dual_contouring"));
+    assert_eq!(dc["smooth_shading"], json!(true));
+    let dc_id = NodeId(dc["new_node_id"].as_u64().unwrap());
+    let dc_mesh = &scene.lowpoly_meshes[&dc_id];
+    assert!(dc_mesh.smooth_shading);
+    assert_eq!(dc_mesh.auto_smooth_angle_deg, Some(45.0));
+    assert_eq!(
+        tessel_core::validate_mesh_topology(dc_mesh).non_manifold_edges,
+        0
+    );
+    history.undo(&mut scene).unwrap();
+    assert!(!scene.lowpoly_meshes.contains_key(&dc_id));
+
+    let lap = execute_tool_call(
+        "voxel_convert_to_lowpoly",
+        &json!({
+            "node_id": vox_id,
+            "name": "OrganicRockLap",
+            "mode": "laplacian",
+            "smooth_iterations": 3,
+            "preserve_volume": true
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(lap["ok"], json!(true));
+    assert_eq!(lap["mode"], json!("laplacian"));
+    assert!(lap["faces"].as_u64().unwrap() > 0);
+    history.undo(&mut scene).unwrap();
+
+    // 4. mesh_create_billboard (crossed foliage & camera_spherical steam + mesh_set_material billboard_mode + View Renderer guard)
+    let bb_foliage = execute_tool_call(
+        "mesh_create_billboard",
+        &json!({
+            "name": "BushCard",
+            "width": 1.6,
+            "height": 1.8,
+            "style": "crossed",
+            "planes": 3,
+            "preset": "foliage",
+            "palette_index": 5,
+            "texture_size": 64,
+            "position": [2.0, 0.0, -1.0]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(bb_foliage["ok"], json!(true));
+    assert_eq!(bb_foliage["style"], json!("crossed"));
+    assert_eq!(bb_foliage["billboard_mode"], json!("none"));
+    assert_eq!(bb_foliage["faces"], json!(3));
+    assert_eq!(bb_foliage["has_texture"], json!(true));
+
+    let bb_steam = execute_tool_call(
+        "mesh_create_billboard",
+        &json!({
+            "name": "TitanSteam",
+            "width": 3.0,
+            "height": 3.0,
+            "style": "camera_spherical",
+            "preset": "soft_puff",
+            "palette_index": 2,
+            "opacity": 0.8,
+            "texture_size": 64
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(bb_steam["ok"], json!(true));
+    assert_eq!(bb_steam["billboard_mode"], json!("spherical"));
+    let steam_id = bb_steam["node_id"].as_u64().unwrap();
+    let mat_upd = execute_tool_call(
+        "mesh_set_material",
+        &json!({ "node_id": steam_id, "billboard_mode": "cylindrical" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(mat_upd["billboard_mode"], json!("cylindrical"));
+    assert_eq!(
+        scene.lowpoly_meshes[&NodeId(steam_id)]
+            .material
+            .billboard_mode,
+        tessel_core::BillboardMode::Cylindrical
+    );
+
+    // View Renderer read-only lock blocks mesh_create_billboard
+    scene.view_renderer.active = true;
+    let blocked = execute_tool_call(
+        "mesh_create_billboard",
+        &json!({ "name": "BlockedCard" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    );
+    assert!(matches!(
+        blocked,
+        Err(AiError::Core(tessel_core::CoreError::ViewRendererReadOnly))
+    ));
+    scene.view_renderer.active = false;
+
+    history.undo(&mut scene).unwrap(); // undo set_material
+    history.undo(&mut scene).unwrap(); // undo create billboard
+    assert!(!scene.nodes.contains_key(&NodeId(steam_id)));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase_d2c_auto_unwrap_and_polyguard_mcp_roundtrip_warnings_and_blocks() {
+    let dir = std::env::temp_dir().join("tessel_phase_d2c_tests");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // 1. mesh_unwrap_auto on sculpted sphere -> 0 overlapping triangles, write_seams, undo/redo, Smart Material + 3D paint
+    let sphere = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "OrganicHead", "kind": "sphere", "size": 1.4 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let sphere_id = sphere["node_id"].as_u64().unwrap();
+
+    execute_tool_call(
+        "mesh_displace_noise",
+        &json!({ "node_id": sphere_id, "strength": 0.18, "scale": 2.2, "octaves": 2, "seed": 11 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    let unwrap = execute_tool_call(
+        "mesh_unwrap_auto",
+        &json!({
+            "node_id": sphere_id,
+            "angle_limit_deg": 66.0,
+            "island_margin": 0.015,
+            "conformal": true,
+            "normalize_texel_density": true,
+            "write_seams": true
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(unwrap["ok"], json!(true));
+    assert!(unwrap["island_count"].as_u64().unwrap() >= 2);
+    assert_eq!(unwrap["overlapping_triangles"], json!(0));
+    assert!(unwrap["uv_coverage"].as_f64().unwrap() > 0.2);
+    assert!(!scene.lowpoly_meshes[&NodeId(sphere_id)].uv_seams.is_empty());
+
+    // Smart Material bake after auto-unwrap succeeds with polyguard metadata and zero warnings at 64px
+    let sm = execute_tool_call(
+        "mesh_fill_smart_material",
+        &json!({ "node_id": sphere_id, "resolution": 64, "samples": 8 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(sm["ok"], json!(true));
+    assert!(sm["covered_texels"].as_u64().unwrap() > 500);
+    assert_eq!(sm["polyguard"]["status"], json!("ok"));
+
+    // Undo Smart Material and Undo AutoUnwrap restores original empty seams
+    history.undo(&mut scene).unwrap();
+    history.undo(&mut scene).unwrap();
+    assert!(scene.lowpoly_meshes[&NodeId(sphere_id)].uv_seams.is_empty());
+
+    // View Renderer read-only lock blocks mesh_unwrap_auto
+    scene.view_renderer.active = true;
+    let locked = execute_tool_call(
+        "mesh_unwrap_auto",
+        &json!({ "node_id": sphere_id }),
+        &mut scene,
+        &mut history,
+        &dir,
+    );
+    assert!(matches!(
+        locked,
+        Err(AiError::Core(tessel_core::CoreError::ViewRendererReadOnly))
+    ));
+    scene.view_renderer.active = false;
+
+    // 2. Polycount Guard on mesh_smooth_subdivide: warning + hard block with structured POLYCOUNT_LIMIT_EXCEEDED
+    let cube = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "GuardCube", "kind": "cube", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let cube_id = cube["node_id"].as_u64().unwrap();
+
+    // 1 iteration: 12 -> 48 triangles; requesting max_triangles=30 must block before mutating mesh!
+    let sub_blocked = execute_tool_call(
+        "mesh_smooth_subdivide",
+        &json!({ "node_id": cube_id, "iterations": 1, "max_triangles": 30 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(sub_blocked.structured_code(), "POLYCOUNT_LIMIT_EXCEEDED");
+    let err_json = sub_blocked.to_structured_json();
+    assert_eq!(err_json["code"], json!("POLYCOUNT_LIMIT_EXCEEDED"));
+    assert_eq!(err_json["polyguard"]["blocked"], json!(true));
+    assert_eq!(err_json["polyguard"]["estimated"], json!(48));
+    assert_eq!(err_json["polyguard"]["limit"], json!(30));
+    assert_eq!(scene.lowpoly_meshes[&NodeId(cube_id)].triangle_count(), 12);
+
+    // Subdivide 3x -> 12 * 64 = 768 tris succeeds cleanly with polyguard status "ok"
+    let sub_ok = execute_tool_call(
+        "mesh_smooth_subdivide",
+        &json!({ "node_id": cube_id, "iterations": 3 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(sub_ok["ok"], json!(true));
+    assert_eq!(sub_ok["triangles"], json!(768));
+    assert_eq!(sub_ok["polyguard"]["status"], json!("ok"));
+
+    // Next 3x would be 768 * 64 = 49,152 tris (>= 16,000 soft warn, <= 65,536 hard cap) -> emits structured warning!
+    // Use 2 iterations first (768 * 16 = 12,288 tris), then 1 iteration (12,288 * 4 = 49,152 tris -> warning!)
+    // And verify 3 iterations from 12,288 tris (= 786,432 tris) is blocked by default 65,536 cap!
+    let sub2 = execute_tool_call(
+        "mesh_smooth_subdivide",
+        &json!({ "node_id": cube_id, "iterations": 2 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(sub2["triangles"], json!(12_288));
+
+    let explode_blocked = execute_tool_call(
+        "mesh_smooth_subdivide",
+        &json!({ "node_id": cube_id, "iterations": 3 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(
+        explode_blocked.structured_code(),
+        "POLYCOUNT_LIMIT_EXCEEDED"
+    );
+
+    let sub_warn = execute_tool_call(
+        "mesh_smooth_subdivide",
+        &json!({ "node_id": cube_id, "iterations": 1 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(sub_warn["triangles"], json!(49_152));
+    assert_eq!(sub_warn["polyguard"]["status"], json!("warn"));
+    assert!(!sub_warn["warnings"].as_array().unwrap().is_empty());
+
+    // 3. Polycount Guard on texture bakers (mesh_bake_maps & mesh_fill_pattern)
+    let bake_blocked = execute_tool_call(
+        "mesh_bake_maps",
+        &json!({ "node_id": cube_id, "maps": ["ao", "thickness"], "resolution": 4096, "samples": 64 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(bake_blocked.structured_code(), "POLYCOUNT_LIMIT_EXCEEDED");
+
+    let bake_tri_blocked = execute_tool_call(
+        "mesh_bake_maps",
+        &json!({ "node_id": cube_id, "maps": ["curvature"], "resolution": 64, "max_triangles": 1000 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(
+        bake_tri_blocked.structured_code(),
+        "POLYCOUNT_LIMIT_EXCEEDED"
+    );
+
+    let pattern_warn = execute_tool_call(
+        "mesh_fill_pattern",
+        &json!({ "node_id": sphere_id, "pattern": "brick", "resolution": 2048 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(pattern_warn["ok"], json!(true));
+    assert_eq!(pattern_warn["polyguard"]["status"], json!("warn"));
+    assert!(pattern_warn["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w["code"] == json!("polyguard_bake_high_resolution")));
+
+    // 4. Polycount Guard on voxel_convert_to_lowpoly remesh & mesh_bridge voxel_remesh
+    let vox = execute_tool_call(
+        "voxel_create_volume",
+        &json!({ "name": "RemeshBox" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let vox_id = vox["node_id"].as_u64().unwrap();
+    execute_tool_call(
+        "voxel_fill_box",
+        &json!({ "node_id": vox_id, "min": [0, 0, 0], "max": [3, 3, 3], "palette_index": 4 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let remesh_blocked = execute_tool_call(
+        "voxel_convert_to_lowpoly",
+        &json!({
+            "node_id": vox_id,
+            "mode": "dual_contouring",
+            "max_triangles": 50
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(remesh_blocked.structured_code(), "POLYCOUNT_LIMIT_EXCEEDED");
+
+    let remesh_ok = execute_tool_call(
+        "voxel_convert_to_lowpoly",
+        &json!({
+            "node_id": vox_id,
+            "mode": "dual_contouring",
+            "smooth_iterations": 2
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(remesh_ok["ok"], json!(true));
+    assert_eq!(remesh_ok["polyguard"]["status"], json!("ok"));
+
+    let b1 = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "BridgeA", "kind": "cube", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+    let b2 = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "BridgeB", "kind": "cube", "size": 1.0, "position": [0.8, 0.0, 0.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+    let bridge_blocked = execute_tool_call(
+        "mesh_bridge",
+        &json!({
+            "mode": "voxel_remesh",
+            "target_node_id": b1,
+            "other_node_id": b2,
+            "resolution": 48,
+            "max_triangles": 1000
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(bridge_blocked.structured_code(), "POLYCOUNT_LIMIT_EXCEEDED");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase_d2d_single_bounce_gi_lightmap_and_vertex_gi_mcp_roundtrip_and_undo() {
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let dir = std::env::temp_dir().join(format!("tessel_d2d_gi_mcp_test_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+
+    // Palette: white floor (20) & bright red wall (21)
+    execute_tool_call(
+        "palette_set_color",
+        &json!({ "palette_index": 20, "name": "WhiteFloor", "hex": "#F5F5F5" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "palette_set_color",
+        &json!({ "palette_index": 21, "name": "RedWall", "hex": "#F51414" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // Create white floor mesh
+    let floor_res = execute_tool_call(
+        "mesh_create_raw",
+        &json!({
+            "name": "GiFloor",
+            "vertices": [[-1.0, 0.0, -1.0], [1.0, 0.0, -1.0], [1.0, 0.0, 1.0], [-1.0, 0.0, 1.0]],
+            "faces": [{
+                "vertices": [0, 3, 2, 1],
+                "palette_index": 20,
+                "uvs": [[0.05, 0.05], [0.05, 0.95], [0.95, 0.95], [0.95, 0.05]]
+            }]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let floor_id = floor_res["node_id"].as_u64().unwrap();
+
+    // Create double-sided red bounce wall at +Z
+    let wall_res = execute_tool_call(
+        "mesh_create_raw",
+        &json!({
+            "name": "RedBounceWall",
+            "vertices": [[-1.5, 0.0, 0.9], [1.5, 0.0, 0.9], [1.5, 2.5, 0.9], [-1.5, 2.5, 0.9]],
+            "faces": [{ "vertices": [0, 1, 2, 3], "palette_index": 21 }]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let wall_id = wall_res["node_id"].as_u64().unwrap();
+    execute_tool_call(
+        "mesh_set_material",
+        &json!({ "node_id": wall_id, "double_sided": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // Add a point light illuminating the red wall & floor
+    execute_tool_call(
+        "scene_add_light",
+        &json!({
+            "name": "FillLamp",
+            "kind": "point",
+            "position": [0.0, 1.2, -0.4],
+            "color": [1.0, 1.0, 1.0],
+            "intensity": 3.0,
+            "range": 10.0
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // 1. Bake Single-Bounce GI lightmap + vertex_gi + PNG export + lightmap_intensity
+    let bake_res = execute_tool_call(
+        "mesh_bake_maps",
+        &json!({
+            "node_id": floor_id,
+            "maps": ["lightmap", "vertex_gi"],
+            "resolution": 32,
+            "samples": 16,
+            "direct_intensity": 0.8,
+            "bounce_intensity": 2.2,
+            "sky_intensity": 0.0,
+            "include_scene_occluders": true,
+            "lightmap_intensity": 1.35,
+            "output_prefix": "d2d_floor"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(bake_res["ok"], json!(true));
+    assert_eq!(bake_res["lightmap_attached"], json!(true));
+    assert_eq!(bake_res["vertex_gi_attached"], json!(true));
+    assert_eq!(bake_res["vertex_gi_vertices"], json!(4));
+    assert!(bake_res["gi_scene_triangles"].as_u64().unwrap() >= 4);
+    assert_eq!(bake_res["gi_scene_lights"], json!(1));
+    assert!(bake_res["files"]["lightmap"].is_string());
+    assert!(dir.join("d2d_floor_lightmap.png").exists());
+
+    let floor_mesh = &scene.lowpoly_meshes[&NodeId(floor_id)];
+    assert!(floor_mesh.lightmap.is_some());
+    assert_eq!(floor_mesh.vertex_colors.len(), 4);
+    assert!((floor_mesh.material.lightmap_intensity - 1.35).abs() < 1e-4);
+    // Warm red color bleed from red wall must lift vertex R above B
+    let avg_r: f32 = floor_mesh.vertex_colors.values().map(|c| c[0]).sum::<f32>() / 4.0;
+    let avg_b: f32 = floor_mesh.vertex_colors.values().map(|c| c[2]).sum::<f32>() / 4.0;
+    assert!(
+        avg_r > avg_b + 0.02,
+        "expected MCP GI bake red bounce on floor (R={avg_r:.3} > B={avg_b:.3})"
+    );
+
+    // 2. Atomic Undo / Redo reverts and restores lightmap + vertex_gi + lightmap_intensity cleanly
+    execute_tool_call("history_undo", &json!({}), &mut scene, &mut history, &dir).unwrap();
+    assert!(scene.lowpoly_meshes[&NodeId(floor_id)].lightmap.is_none());
+    assert!(scene.lowpoly_meshes[&NodeId(floor_id)]
+        .vertex_colors
+        .is_empty());
+    assert!(
+        (scene.lowpoly_meshes[&NodeId(floor_id)]
+            .material
+            .lightmap_intensity
+            - 1.0)
+            .abs()
+            < 1e-4
+    );
+
+    execute_tool_call("history_redo", &json!({}), &mut scene, &mut history, &dir).unwrap();
+    assert!(scene.lowpoly_meshes[&NodeId(floor_id)].lightmap.is_some());
+    assert_eq!(
+        scene.lowpoly_meshes[&NodeId(floor_id)].vertex_colors.len(),
+        4
+    );
+
+    // 3. mesh_set_material adjusts lightmap_intensity & clear_lightmap removes lightmap
+    let clear_res = execute_tool_call(
+        "mesh_set_material",
+        &json!({ "node_id": floor_id, "lightmap_intensity": 0.75, "clear_lightmap": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(clear_res["has_lightmap"], json!(false));
+    assert!((clear_res["lightmap_intensity"].as_f64().unwrap() - 0.75).abs() < 1e-4);
+    assert!(scene.lowpoly_meshes[&NodeId(floor_id)].lightmap.is_none());
+
+    // 4. Polycount Guard still blocks extreme GI lightmap ray budgets
+    let blocked = execute_tool_call(
+        "mesh_bake_maps",
+        &json!({
+            "node_id": floor_id,
+            "maps": ["lightmap"],
+            "resolution": 4096,
+            "samples": 64
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(blocked.structured_code(), "POLYCOUNT_LIMIT_EXCEEDED");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase_d3b_instancing_palette_names_lods_atlas_and_budget_preflight_roundtrip() {
+    let dir = std::env::temp_dir().join("tessel_phase_d3b_mcp_roundtrip_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // 1. Named palette slots + instanced pillar via scene_instance_node (instance + linked_node + undo).
+    execute_tool_call(
+        "palette_set_color",
+        &json!({ "palette_index": 1, "name": "Wall Stone", "hex": "#8c8a84" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "palette_set_color",
+        &json!({ "palette_index": 2, "name": "Roof Clay", "hex": "#b9583e" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let pillar = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "name": "PillarMaster", "kind": "sphere", "size": 1.0, "palette_index": 1 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let pillar_id = pillar["node_id"].as_u64().unwrap();
+    execute_tool_call(
+        "mesh_smooth_subdivide",
+        &json!({ "node_id": pillar_id }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    let inst_res = execute_tool_call(
+        "scene_instance_node",
+        &json!({
+            "node_id": pillar_id,
+            "transforms": [
+                { "position": [3.0, 0.0, 0.0] },
+                { "position": [6.0, 0.0, 0.0] }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(inst_res["extra_instances"], json!(2));
+    assert_eq!(inst_res["total_instances"], json!(3));
+
+    // Undo and redo scene_instance_node cleanly.
+    execute_tool_call("history_undo", &json!({}), &mut scene, &mut history, &dir).unwrap();
+    assert!(!scene.mesh_instances.contains_key(&NodeId(pillar_id)));
+    execute_tool_call("history_redo", &json!({}), &mut scene, &mut history, &dir).unwrap();
+    assert_eq!(scene.mesh_instances[&NodeId(pillar_id)].len(), 2);
+
+    // Linked node mode shares Arc<LowPolyMesh>.
+    let linked = execute_tool_call(
+        "scene_instance_node",
+        &json!({
+            "node_id": pillar_id,
+            "mode": "linked_node",
+            "name": "PillarLinked",
+            "position": [9.0, 0.0, 0.0]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let linked_id = linked["node_id"].as_u64().unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &scene.lowpoly_meshes[&NodeId(pillar_id)],
+        &scene.lowpoly_meshes[&NodeId(linked_id)]
+    ));
+
+    // 2. Add two textured cubes to verify Texture Atlas Merging + Preflight Budget Report.
+    for (idx, pal) in [1u8, 2u8].into_iter().enumerate() {
+        let cube = execute_tool_call(
+            "mesh_create_primitive",
+            &json!({ "name": format!("Crate_{idx}"), "kind": "cube", "size": 1.0, "palette_index": pal }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+        let cid = cube["node_id"].as_u64().unwrap();
+        execute_tool_call(
+            "mesh_project_uvs",
+            &json!({ "node_id": cid, "mode": "box" }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+        execute_tool_call(
+            "mesh_fill_texture",
+            &json!({ "node_id": cid, "palette_index": pal }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+    }
+
+    // 3. mesh_preflight returns rich Scene Budget & Performance Report.
+    let preflight = execute_tool_call(
+        "mesh_preflight",
+        &json!({ "max_triangles": 50000, "top_n": 3 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let budget = &preflight["budget"];
+    assert_eq!(budget["visible_node_count"], json!(4));
+    assert_eq!(budget["total_instance_count"], json!(6)); // 3 PillarMaster + 1 PillarLinked + 2 Crates
+    assert!(budget["unique_draw_calls"].as_u64().unwrap() >= 3);
+    assert!(budget["texture_memory_bytes"].as_u64().unwrap() > 0);
+    let top_nodes = budget["top_heavy_nodes"].as_array().unwrap();
+    assert_eq!(top_nodes.len(), 3);
+    assert_eq!(top_nodes[0]["name"], json!("PillarMaster"));
+    assert_eq!(top_nodes[0]["instance_count"], json!(3));
+
+    // 4. project_export with generate_lods + merge_texture_atlas + preserve_instances + split_palette_materials.
+    let export_res = execute_tool_call(
+        "project_export",
+        &json!({
+            "filename": "fortress.glb",
+            "format": "glb",
+            "preset": "godot4",
+            "generate_lods": [1.0, 0.5, 0.25],
+            "merge_texture_atlas": true,
+            "atlas_max_size": 1024,
+            "atlas_padding": 2,
+            "preserve_instances": true,
+            "split_palette_materials": true
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(export_res["atlas_merged_textures"], json!(2));
+    assert!(export_res["atlas_dimensions"].is_array());
+    assert_eq!(export_res["instanced_nodes_exported"], json!(3));
+    let lods = export_res["lod_outputs"].as_array().unwrap();
+    assert_eq!(lods.len(), 3);
+    let t0 = lods[0]["triangles"].as_u64().unwrap();
+    let t1 = lods[1]["triangles"].as_u64().unwrap();
+    let t2 = lods[2]["triangles"].as_u64().unwrap();
+    assert!(
+        t1 < t0 && t2 < t1,
+        "expected strict LOD reduction: {t0} > {t1} > {t2}"
+    );
+    assert!(dir.join("fortress.glb").exists());
+    assert!(dir.join("fortress_lod1.glb").exists());
+    assert!(dir.join("fortress_lod2.glb").exists());
+
+    // Verify exported GLB JSON chunk contains consistent Palette_001_Wall_Stone material name.
+    let glb_bytes = std::fs::read(dir.join("fortress.glb")).unwrap();
+    assert_eq!(&glb_bytes[0..4], b"glTF");
+    let json_len = u32::from_le_bytes(glb_bytes[12..16].try_into().unwrap()) as usize;
+    let gltf_json: Value = serde_json::from_slice(&glb_bytes[20..20 + json_len]).unwrap();
+    let mat_names: Vec<&str> = gltf_json["materials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["name"].as_str())
+        .collect();
+    assert!(
+        mat_names.contains(&"Palette_001_Wall_Stone"),
+        "expected Palette_001_Wall_Stone in {mat_names:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pt2_pt3_standalone_tessel_mid_poly_project_new_and_tier_upgrade_guard() {
+    let dir = std::env::temp_dir();
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // 1. project_new in standalone `tessel` mode with explicit `mid-poly` tier.
+    let init = execute_tool_call(
+        "project_new",
+        &json!({ "workspace_kind": "tessel", "mode": "poly", "type_file": "mid-poly" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("project_new mid-poly");
+    assert_eq!(init["ok"], true);
+    assert_eq!(init["workspace_kind"], "tessel");
+    assert_eq!(init["type_file"], "mid-poly");
+    assert_eq!(init["group_path"], "group-scene");
+    assert_eq!(init["max_triangles_per_mesh"], 100_000);
+    assert!(!scene.is_studio_workspace());
+    assert_eq!(
+        scene.standalone_asset_type_file_lock(),
+        Some(tessel_core::GroupTypeFile::MidPoly)
+    );
+
+    // 2. Rejects creating studio groups inside standalone `.tessel`.
+    let studio_err = execute_tool_call(
+        "scene_create_studio_group",
+        &json!({ "main_group_name": "arch", "child_group_name": "walls", "type_file": "low-poly" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(studio_err.structured_code(), "STUDIO_HIERARCHY_VIOLATION");
+
+    // 3. Create a 32x32 quad terrain (2048 tris) and subdivide above 10k triangles (permitted in mid-poly, blocked in low-poly).
+    let created = execute_tool_call(
+        "mesh_create_terrain",
+        &json!({ "name": "HeroTerrain", "width": 4.0, "depth": 4.0, "subdiv_x": 32, "subdiv_z": 32 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("create terrain");
+    let mesh_id = created["node_id"].as_u64().unwrap();
+
+    // 2 levels on 1024-quad terrain -> 32,768 tris (> 10k low-poly ceiling, <= 100k mid-poly ceiling).
+    let sub1 = execute_tool_call(
+        "mesh_smooth_subdivide",
+        &json!({ "node_id": mesh_id, "levels": 2 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("mid-poly allows smooth_subdivide past 10k");
+    assert_eq!(sub1["ok"], true);
+    let tri_count = scene.lowpoly_meshes[&NodeId(mesh_id)].triangle_count();
+    assert!(
+        tri_count > 10_000 && tri_count <= 100_000,
+        "expected tri_count in (10_000, 100_000], got {tri_count}"
+    );
+
+    // Sculpting is allowed in mid-poly.
+    assert!(execute_tool_call(
+        "mesh_sculpt_stroke",
+        &json!({ "node_id": mesh_id, "brush": "inflate", "center": [0.0, 0.5, 0.0], "radius": 0.5, "strength": 0.2 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_ok());
+
+    // Another 2-level smooth_subdivide would exceed 100k ceiling -> rejected by tier guard.
+    let exceed_err = execute_tool_call(
+        "mesh_smooth_subdivide",
+        &json!({ "node_id": mesh_id, "levels": 2 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(exceed_err.structured_code(), "GROUP_TYPE_MISMATCH");
+
+    // 4. Downgrading to `low-poly` (10k ceiling) while mesh has >10k tris is rejected.
+    let down_err = execute_tool_call(
+        "scene_set_group_type_file",
+        &json!({ "type_file": "low-poly" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(down_err.structured_code(), "POLYCOUNT_LIMIT_EXCEEDED");
+
+    // 5. Upgrading to `mid-high-poly` (250k ceiling) succeeds and supports Undo.
+    let up = execute_tool_call(
+        "scene_set_group_type_file",
+        &json!({ "type_file": "mid-high-poly" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("upgrade to mid-high-poly");
+    assert_eq!(up["previous_type_file"], "mid-poly");
+    assert_eq!(up["type_file"], "mid-high-poly");
+    assert_eq!(up["max_triangles_per_mesh"], 250_000);
+    assert_eq!(
+        scene.standalone_asset_type_file_lock(),
+        Some(tessel_core::GroupTypeFile::MidHighPoly)
+    );
+
+    history.undo(&mut scene).expect("undo tier upgrade");
+    assert_eq!(
+        scene.standalone_asset_type_file_lock(),
+        Some(tessel_core::GroupTypeFile::MidPoly)
+    );
+}
+
+#[test]
+fn pt2_pt3_tesselstudio_project_new_and_multi_tier_group_isolation() {
+    let dir = std::env::temp_dir();
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // 1. project_new `tesselstudio` with initial `low-poly` group.
+    let init = execute_tool_call(
+        "project_new",
+        &json!({
+            "workspace_kind": "tesselstudio",
+            "group_name": "arch",
+            "child_group_name": "walls",
+            "type_file": "low-poly"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("project_new tesselstudio");
+    assert_eq!(init["ok"], true);
+    assert_eq!(init["workspace_kind"], "tesselstudio");
+    assert_eq!(init["main_group_path"], "group-scenes/arch");
+    assert_eq!(init["child_group_path"], "group-scenes/arch/walls");
+    assert_eq!(init["type_file"], "low-poly");
+    assert!(scene.is_studio_workspace());
+    assert!(scene.studio_render_config.structural_clay_only);
+    assert!(tessel_core::validate_studio_hierarchy(&scene).is_ok());
+
+    // 2. Add a sibling `mid-poly` ChildGroup under the same MainGroup + a `voxel` group under a second MainGroup.
+    let g_mid = execute_tool_call(
+        "scene_create_studio_group",
+        &json!({
+            "main_group_name": "arch",
+            "child_group_name": "hero",
+            "type_file": "mid-poly",
+            "zone_id": "atrium",
+            "occluder_role": "occludee",
+            "collision_profile": "convex_or_box"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("create mid-poly studio group");
+    assert_eq!(g_mid["created_main_group"], false);
+    assert_eq!(g_mid["child_group_path"], "group-scenes/arch/hero");
+    assert_eq!(g_mid["type_file"], "mid-poly");
+    assert_eq!(g_mid["max_triangles_per_mesh"], 100_000);
+    let hero_gp = tessel_core::GroupPath::new("group-scenes/arch/hero").unwrap();
+    assert_eq!(scene.render_refs[&hero_gp].zone_id, "atrium");
+    assert_eq!(
+        scene.render_refs[&hero_gp].collision_profile,
+        tessel_core::CollisionProfile::ConvexOrBox
+    );
+
+    let g_vox = execute_tool_call(
+        "scene_create_studio_group",
+        &json!({
+            "main_group_name": "props",
+            "child_group_name": "crates",
+            "type_file": "voxel"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("create voxel studio group");
+    assert_eq!(g_vox["created_main_group"], true);
+    assert_eq!(g_vox["child_group_path"], "group-scenes/props/crates");
+    assert!(tessel_core::validate_studio_hierarchy(&scene).is_ok());
+
+    // 3. Populate each group via `tessel_change` and verify tier & medium isolation.
+    let batch = execute_tool_call(
+        "tessel_change",
+        &json!({
+            "targets": [
+                { "group_path": "group-scenes/arch/walls", "name": "mesh_create_primitive", "arguments": { "name": "LowWall", "kind": "cube", "size": 1.0 } },
+                { "group_path": "group-scenes/arch/hero", "name": "mesh_create_primitive", "arguments": { "name": "MidHero", "kind": "cube", "size": 1.0 } },
+                { "group_path": "group-scenes/props/crates", "name": "voxel_create_volume", "arguments": { "name": "VoxCrate" } }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("populate studio groups");
+    let low_id = batch["results"][0]["node_id"].as_u64().unwrap();
+    let mid_id = batch["results"][1]["node_id"].as_u64().unwrap();
+    let vox_id = batch["results"][2]["node_id"].as_u64().unwrap();
+
+    // `low-poly` group blocks dense sculpt, while `mid-poly` group allows it.
+    let low_sculpt_err = execute_tool_call(
+        "mesh_sculpt_stroke",
+        &json!({ "node_id": low_id, "brush": "inflate", "center": [0.0, 0.5, 0.0], "radius": 0.5, "strength": 0.2 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(low_sculpt_err.structured_code(), "GROUP_TYPE_MISMATCH");
+
+    assert!(execute_tool_call(
+        "mesh_sculpt_stroke",
+        &json!({ "node_id": mid_id, "brush": "inflate", "center": [0.0, 0.5, 0.0], "radius": 0.5, "strength": 0.2 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_ok());
+
+    // Cross-medium reparenting (`voxel` -> `low-poly` group) is blocked.
+    let mix_err = execute_tool_call(
+        "scene_set_parent",
+        &json!({ "node_id": vox_id, "parent_node_id": low_id }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(mix_err.structured_code(), "GROUP_TYPE_MISMATCH");
+
+    // 4. Upgrading `group-scenes/arch/walls` from `low-poly` to `low-mid-poly` unlocks sculpting on `low_id`.
+    let up = execute_tool_call(
+        "scene_set_group_type_file",
+        &json!({ "group_path": "group-scenes/arch/walls", "type_file": "low-mid-poly" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("upgrade walls to low-mid-poly");
+    assert_eq!(up["type_file"], "low-mid-poly");
+    assert_eq!(up["max_triangles_per_mesh"], 30_000);
+
+    assert!(execute_tool_call(
+        "mesh_sculpt_stroke",
+        &json!({ "node_id": low_id, "brush": "inflate", "center": [0.0, 0.5, 0.0], "radius": 0.5, "strength": 0.2 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_ok());
+    assert!(tessel_core::validate_studio_hierarchy(&scene).is_ok());
+}
+
+#[test]
+fn mg5_grouped_tools_enforce_view_renderer_type_file_node_name_and_undo_parity() {
+    let dir = std::env::temp_dir().join("tessel_mg5_grouped_parity");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // 0. Initialize a TesselStudio workspace via grouped `project` (`new`).
+    execute_tool_call(
+        "project",
+        &json!({ "action": "new", "workspace_kind": "tesselstudio", "name": "mg5_studio" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("grouped project new tesselstudio");
+
+    // 1. Studio group via `scene_node` (`create_studio_group`) with `type_file: "low-poly"`.
+    let g_low = execute_tool_call(
+        "scene_node",
+        &json!({
+            "action": "create_studio_group",
+            "main_group_name": "arch",
+            "child_group_name": "walls",
+            "type_file": "low-poly"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("grouped create_studio_group");
+    assert_eq!(g_low["type_file"], "low-poly");
+
+    // 2. Populate via `tessel_change` using grouped tool names inside `targets`.
+    let batch = execute_tool_call(
+        "tessel_change",
+        &json!({
+            "targets": [
+                {
+                    "group_path": "group-scenes/arch/walls",
+                    "name": "mesh_create",
+                    "arguments": { "action": "primitive", "name": "GroupedWall", "kind": "cube", "size": 1.0 }
+                }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("grouped tessel_change");
+    let wall_id = batch["results"][0]["node_id"].as_u64().unwrap();
+
+    // 3. `type_file` poly-tier guard blocks sculpt on `low-poly` even when resolved via `node_name`.
+    let sculpt_err = execute_tool_call(
+        "mesh_edit",
+        &json!({
+            "action": "sculpt_stroke",
+            "node_name": "GroupedWall",
+            "brush": "inflate",
+            "center": [0.0, 0.5, 0.0],
+            "radius": 0.5,
+            "strength": 0.2
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(sculpt_err.structured_code(), "GROUP_TYPE_MISMATCH");
+
+    // Upgrade via `scene_node` (`set_group_type_file`), then sculpt succeeds via `node_name`.
+    execute_tool_call(
+        "scene_node",
+        &json!({
+            "action": "set_group_type_file",
+            "group_path": "group-scenes/arch/walls",
+            "type_file": "low-mid-poly"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("upgrade type_file");
+
+    assert!(execute_tool_call(
+        "mesh_edit",
+        &json!({
+            "action": "sculpt_stroke",
+            "node_name": "GroupedWall",
+            "brush": "inflate",
+            "center": [0.0, 0.5, 0.0],
+            "radius": 0.5,
+            "strength": 0.2
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_ok());
+
+    // 4. `View Renderer` read-only guard parity across grouped tools.
+    execute_tool_call(
+        "viewport",
+        &json!({ "action": "set_view_renderer", "active": true }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("enable view renderer via grouped viewport");
+
+    assert!(execute_tool_call(
+        "camera",
+        &json!({ "action": "list_bookmarks" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_ok());
+    assert!(execute_tool_call(
+        "scene_node",
+        &json!({ "action": "inspect" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_ok());
+    assert!(execute_tool_call(
+        "mesh_material",
+        &json!({ "action": "analyze_curvature_uv", "node_id": wall_id }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_ok());
+    assert!(execute_tool_call(
+        "scene_spatial",
+        &json!({ "action": "check_overlaps" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_ok());
+    // GS3/GS5: read-only `action="describe"` remains allowed inside strict View Renderer mode.
+    let vr_desc = execute_tool_call(
+        "project",
+        &json!({ "action": "describe", "target_action": "export" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("describe must be permitted in View Renderer read-only mode");
+    assert_eq!(vr_desc["legacy_name"], json!("project_export"));
+
+    let blocked_rig = execute_tool_call(
+        "character_rig",
+        &json!({ "action": "apply_biped_rig", "node_id": wall_id }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        blocked_rig,
+        AiError::Core(tessel_core::CoreError::ViewRendererReadOnly)
+    ));
+
+    let blocked_create = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "primitive", "name": "BlockedBox", "kind": "cube" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        blocked_create,
+        AiError::Core(tessel_core::CoreError::ViewRendererReadOnly)
+    ));
+
+    let blocked_delete = execute_tool_call(
+        "scene_node",
+        &json!({ "action": "delete_node", "node_id": wall_id }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        blocked_delete,
+        AiError::Core(tessel_core::CoreError::ViewRendererReadOnly)
+    ));
+
+    // 5. Disable View Renderer and verify `project` `undo`/`redo` parity.
+    execute_tool_call(
+        "viewport",
+        &json!({ "action": "set_view_renderer", "active": false }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("disable view renderer");
+
+    let extra = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "primitive", "name": "UndoBox", "kind": "cube", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("create UndoBox");
+    let extra_id = extra["node_id"].as_u64().unwrap();
+    assert!(scene.nodes.contains_key(&tessel_core::NodeId(extra_id)));
+
+    execute_tool_call(
+        "project",
+        &json!({ "action": "undo" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("grouped undo");
+    assert!(!scene.nodes.contains_key(&tessel_core::NodeId(extra_id)));
+
+    execute_tool_call(
+        "project",
+        &json!({ "action": "redo" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("grouped redo");
+    assert!(scene.nodes.contains_key(&tessel_core::NodeId(extra_id)));
+}
+
+#[test]
+fn dp1_vx01_voxel_convert_accepts_method_alias_and_grouped_schema_complete() {
+    let dir = std::env::temp_dir().join("tessel_dp1_vx01");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Verify Layer-2 `voxel` schemas expose all DP1 properties and integer `center`.
+    let ellip_schema =
+        crate::tools::schema_registry::describe_action("voxel", "fill_ellipsoid", None)
+            .expect("voxel fill_ellipsoid schema");
+    assert_eq!(
+        ellip_schema["parameters"]["properties"]["center"]["items"]["type"],
+        "integer"
+    );
+    let merged_voxel = crate::tools::schema_registry::auto_merged_group_schema("voxel", None)
+        .expect("voxel merged schema");
+    let props = merged_voxel["properties"]
+        .as_object()
+        .expect("voxel merged properties");
+    for key in [
+        "hollow",
+        "method",
+        "mode",
+        "smooth_strength",
+        "preserve_volume",
+        "smooth_shading",
+        "auto_smooth_angle_deg",
+        "max_triangles",
+        "sharp_features",
+        "qef_threshold",
+    ] {
+        assert!(
+            props.contains_key(key),
+            "grouped voxel Layer-2 schema missing property '{key}'"
+        );
+    }
+
+    // 2. Verify `method: "dual_contouring"` works via grouped `voxel` tool.
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    execute_tool_call(
+        "voxel",
+        &json!({
+            "action": "fill_box",
+            "min": [0, 0, 0],
+            "max": [2, 2, 2],
+            "palette_index": 2
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("fill voxel box");
+
+    let converted = execute_tool_call(
+        "voxel",
+        &json!({
+            "action": "convert_to_lowpoly",
+            "name": "DcMesh",
+            "method": "dual_contouring",
+            "smooth_iterations": 1,
+            "sharp_features": true,
+            "qef_threshold": 0.15
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("convert_to_lowpoly with method alias");
+    assert_eq!(converted["mode"], "dual_contouring");
+}
+
+#[test]
+fn dp1_vx02_voxel_import_applies_palette_and_preserves_full_volume() {
+    let dir = std::env::temp_dir().join("tessel_dp1_vx02");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut vol = tessel_core::VoxelVolume::new();
+    let custom_idx = tessel_core::PaletteIndex::new(17).unwrap();
+    vol.set(tessel_core::VoxelCoord::new(0, 0, 0), Some(custom_idx));
+    vol.set(tessel_core::VoxelCoord::new(1, 0, 0), Some(custom_idx));
+    vol.set(tessel_core::VoxelCoord::new(0, 1, 0), Some(custom_idx));
+
+    let mut pal = tessel_core::Palette::default();
+    let custom_rgba = tessel_core::Rgba8::rgba(12, 234, 98, 255);
+    pal.set(
+        custom_idx,
+        tessel_core::PaletteEntry::matte("VoxEmerald", custom_rgba),
+    );
+    let vox_bytes = tessel_io::export_vox_bytes(&vol, &pal).expect("export vox");
+    std::fs::write(dir.join("emerald.vox"), &vox_bytes).unwrap();
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let res = execute_tool_call(
+        "voxel_import",
+        &json!({ "filename": "emerald.vox", "name": "EmeraldVox" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("voxel_import");
+    assert_eq!(res["voxels_imported"], 3);
+    assert_eq!(res["palette_entries_applied"], 1);
+    let applied = scene.palette.get(custom_idx).expect("applied palette slot");
+    assert_eq!(applied.color, custom_rgba);
+}
+
+#[test]
+fn dp1_pl02_poly_tier_guards_enforce_max_triangles_across_mesh_tools() {
+    let dir = std::env::temp_dir().join("tessel_dp1_pl02");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    execute_tool_call(
+        "project_new",
+        &json!({
+            "workspace_kind": "tessel",
+            "type_file": "low-poly",
+            "name": "dp1_lowpoly"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("new low-poly project");
+
+    // Terrain 80x80 => 12,800 tris > 10,000 low-poly cap -> blocked.
+    let terrain_err = execute_tool_call(
+        "mesh_create_terrain",
+        &json!({ "name": "TooDenseTerrain", "subdiv_x": 80, "subdiv_z": 80 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(terrain_err.structured_code(), "GROUP_TYPE_MISMATCH");
+
+    // Terrain 50x50 => 5,000 tris <= 10,000 -> allowed.
+    let ok_terrain = execute_tool_call(
+        "mesh_create_terrain",
+        &json!({ "name": "ValidTerrain", "subdiv_x": 50, "subdiv_z": 50 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("valid low-poly terrain");
+    let tid = ok_terrain["node_id"].as_u64().unwrap();
+
+    // Array linear merge with count=3 => 15,000 tris > 10,000 -> blocked.
+    let arr_err = execute_tool_call(
+        "mesh_array_linear",
+        &json!({ "node_id": tid, "count": 3, "offset": [12.0, 0.0, 0.0], "mode": "merge" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(arr_err.structured_code(), "GROUP_TYPE_MISMATCH");
+
+    // Bevel on 5,000-tri terrain => ~15,000+ tris > 10,000 -> blocked.
+    let bevel_err = execute_tool_call(
+        "mesh_bevel",
+        &json!({ "node_id": tid, "amount": 0.15 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(bevel_err.structured_code(), "GROUP_TYPE_MISMATCH");
+
+    // Solidify shell on a 5,001+ tri mesh (>10,000 doubled) -> blocked.
+    let ok_terrain2 = execute_tool_call(
+        "mesh_create_terrain",
+        &json!({ "name": "HalfCapTerrain", "subdiv_x": 51, "subdiv_z": 50 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("5100-tri terrain");
+    let tid2 = ok_terrain2["node_id"].as_u64().unwrap();
+    let solidify_err = execute_tool_call(
+        "mesh_solidify_shell",
+        &json!({ "node_id": tid2, "thickness": 0.1 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(solidify_err.structured_code(), "GROUP_TYPE_MISMATCH");
+
+    // Boolean combining 5,000 + 5,100 = 10,100 tris > 10,000 -> blocked.
+    let bool_err = execute_tool_call(
+        "mesh_boolean",
+        &json!({ "operation": "union", "target_node_id": tid, "operand_node_id": tid2 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(bool_err.structured_code(), "GROUP_TYPE_MISMATCH");
+}
+
+#[test]
+fn dp3_voxel_grouped_actions_and_direct_vox_export_roundtrip() {
+    let dir = std::env::temp_dir().join("tessel_dp3_voxel_actions");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // 1. Create volume & fill cylinder.
+    let created = execute_tool_call(
+        "voxel",
+        &json!({ "action": "create_volume", "name": "Tower" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("create_volume");
+    let nid = created["node_id"].as_u64().unwrap();
+
+    let cyl = execute_tool_call(
+        "voxel",
+        &json!({
+            "action": "fill_cylinder",
+            "node_id": nid,
+            "center": [0, 0, 0],
+            "axis": "y",
+            "radius": 2.0,
+            "height": 5,
+            "palette_index": 4
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("fill_cylinder");
+    assert!(cyl["voxels_modified"].as_u64().unwrap() > 20);
+
+    // 2. Hollow interior voxels.
+    let hollowed = execute_tool_call(
+        "voxel",
+        &json!({ "action": "hollow", "node_id": nid, "thickness": 1 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("hollow");
+    assert!(hollowed["voxels_removed"].as_u64().unwrap() > 0);
+
+    // 3. Draw 3D Bresenham line with color 6.
+    let line = execute_tool_call(
+        "voxel",
+        &json!({
+            "action": "draw_line",
+            "node_id": nid,
+            "start": [0, 5, 0],
+            "end": [4, 7, 2],
+            "palette_index": 6
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("draw_line");
+    assert_eq!(line["voxels_modified"].as_u64().unwrap(), 5);
+
+    // 4. Flood fill the connected color-6 line to color 8.
+    let flood = execute_tool_call(
+        "voxel",
+        &json!({
+            "action": "flood_fill",
+            "node_id": nid,
+            "seed": [0, 5, 0],
+            "palette_index": 8
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("flood_fill");
+    assert!(flood["voxels_modified"].as_u64().unwrap() >= 1);
+
+    // 5. Replace color 4 -> 9.
+    let replaced = execute_tool_call(
+        "voxel",
+        &json!({
+            "action": "replace_color",
+            "node_id": nid,
+            "from_palette_index": 4,
+            "to_palette_index": 9
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("replace_color");
+    assert!(replaced["voxels_modified"].as_u64().unwrap() > 0);
+
+    // 6. Read voxels & sample orthogonal slice.
+    let read = execute_tool_call(
+        "voxel",
+        &json!({
+            "action": "read_voxels",
+            "node_id": nid,
+            "min": [-2, 0, -2],
+            "max": [2, 0, 2]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("read_voxels");
+    assert!(read["count"].as_u64().unwrap() > 0);
+
+    let slice = execute_tool_call(
+        "voxel",
+        &json!({
+            "action": "sample_slice",
+            "node_id": nid,
+            "axis": "y",
+            "slice": 0
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("sample_slice");
+    assert_eq!(slice["u_axis"], json!("x"));
+    assert_eq!(slice["v_axis"], json!("z"));
+    assert_eq!(slice["count"], read["count"]);
+
+    // 7. Mirror volume & rotate 90° around Y.
+    let mirrored = execute_tool_call(
+        "voxel",
+        &json!({ "action": "mirror_volume", "node_id": nid, "axis": "x", "copy": false }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("mirror_volume");
+    assert_eq!(mirrored["ok"], json!(true));
+
+    let rotated = execute_tool_call(
+        "voxel",
+        &json!({ "action": "rotate_90", "node_id": nid, "axis": "y", "steps": 1 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("rotate_90");
+    assert_eq!(rotated["steps"], json!(1));
+
+    // 8. Enriched inspect reports span & limit flags.
+    let inspected = execute_tool_call(
+        "voxel",
+        &json!({ "action": "inspect", "node_id": nid }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("inspect");
+    assert_eq!(inspected["exceeds_vox_limit"], json!(false));
+    assert_eq!(inspected["exceeds_greedy_limit"], json!(false));
+    assert!(inspected["used_palette_colors"].as_u64().unwrap() >= 1);
+
+    // 9. Direct node-scoped `.vox` export works even in read-only View Renderer mode,
+    //    while mutating voxel actions are blocked.
+    scene.view_renderer.active = true;
+    assert!(execute_tool_call(
+        "voxel",
+        &json!({ "action": "hollow", "node_id": nid }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_err());
+
+    let exported = execute_tool_call(
+        "voxel",
+        &json!({ "action": "export", "node_id": nid, "filename": "tower_out.vox" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("voxel export allowed in view renderer");
+    assert!(exported["file_size_bytes"].as_u64().unwrap() > 20);
+    assert!(dir.join("tower_out.vox").exists());
+
+    let read_vr = execute_tool_call(
+        "voxel",
+        &json!({ "action": "read_voxels", "node_id": nid, "limit": 5 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("read_voxels allowed in view renderer");
+    assert_eq!(read_vr["count"].as_u64().unwrap(), 5);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dp4_pl06_sdf_and_rope_rehoming_aliases_and_lowpoly_guards() {
+    use crate::translator::dispatch::{legacy_to_grouped, resolve_grouped_tool_call};
+
+    // 1. Canonical grouped re-homing (`PL-06`):
+    //    - `mesh_sdf_cutout` -> `voxel` (`sdf_cutout`)
+    //    - `mesh_simulate_rope_whip` -> `character_rig` (`simulate_rope_whip`)
+    assert_eq!(
+        legacy_to_grouped("mesh_sdf_cutout"),
+        Some(("voxel", "sdf_cutout"))
+    );
+    assert_eq!(
+        legacy_to_grouped("mesh_simulate_rope_whip"),
+        Some(("character_rig", "simulate_rope_whip"))
+    );
+    // Backward-compatible hidden aliases remain operational:
+    let (alias_sdf, _) = resolve_grouped_tool_call("mesh_edit", &json!({ "action": "sdf_cutout" }))
+        .unwrap()
+        .unwrap();
+    assert_eq!(alias_sdf, "mesh_sdf_cutout");
+    let (alias_rope, _) =
+        resolve_grouped_tool_call("mesh_create", &json!({ "action": "simulate_rope_whip" }))
+            .unwrap()
+            .unwrap();
+    assert_eq!(alias_rope, "mesh_simulate_rope_whip");
+
+    // 2. Pure `LowPoly` tier rejects volumetric `mesh_bridge` (`voxel_remesh`) and `mesh_sdf_cutout`,
+    //    while allowing topological `edge_loop`.
+    let dir = std::env::temp_dir().join("tessel_dp4_pl06_guards_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    execute_tool_call(
+        "project",
+        &json!({ "action": "new", "mode": "poly", "type_file": "low-poly" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("new low-poly project");
+
+    let c1 = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "primitive", "name": "A", "kind": "cube", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("cube A");
+    let c2 = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "primitive", "name": "B", "kind": "cube", "size": 1.0, "position": [1.5, 0.0, 0.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("cube B");
+    let a_id = c1["node_id"].as_u64().unwrap();
+    let b_id = c2["node_id"].as_u64().unwrap();
+
+    // Volumetric SDF remesh bridge is rejected in pure LowPoly tier.
+    let err_remesh = execute_tool_call(
+        "mesh_edit",
+        &json!({ "action": "bridge", "node_id": a_id, "other_node_id": b_id, "mode": "voxel_remesh" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    );
+    assert!(
+        err_remesh.is_err(),
+        "mesh_bridge voxel_remesh must be rejected on pure LowPoly tier"
+    );
+
+    // Volumetric SDF cutout is rejected in pure LowPoly tier.
+    let err_sdf = execute_tool_call(
+        "voxel",
+        &json!({
+            "action": "sdf_cutout",
+            "kind": "box",
+            "host_size": [1.0, 1.0, 1.0],
+            "cutout_size": [0.4, 0.4, 0.4]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    );
+    assert!(
+        err_sdf.is_err(),
+        "sdf_cutout must be rejected on pure LowPoly tier"
+    );
+
+    // 3. RV-02 MCP voxel actions (`split_by_rig`, `flipbook_add_frame`, `flipbook_set_frame`, `flipbook_set_fps`).
+    let mut vscene = SceneState::new();
+    let mut vhistory = HistoryStack::new();
+    let vcreate = execute_tool_call(
+        "voxel",
+        &json!({ "action": "create_volume", "name": "HeroVox" }),
+        &mut vscene,
+        &mut vhistory,
+        &dir,
+    )
+    .expect("create_volume");
+    let vid = vcreate["node_id"].as_u64().unwrap();
+    execute_tool_call(
+        "voxel",
+        &json!({ "action": "fill_box", "node_id": vid, "min": [0, 0, 0], "max": [1, 10, 1], "palette_index": 1 }),
+        &mut vscene,
+        &mut vhistory,
+        &dir,
+    )
+    .expect("fill_box");
+
+    let fb_add = execute_tool_call(
+        "voxel",
+        &json!({ "action": "flipbook_add_frame", "node_id": vid, "name": "Step2", "duplicate_current": true }),
+        &mut vscene,
+        &mut vhistory,
+        &dir,
+    )
+    .expect("flipbook_add_frame");
+    assert_eq!(fb_add["frame_count"], json!(2));
+    assert_eq!(fb_add["active_frame"], json!(1));
+
+    let fb_fps = execute_tool_call(
+        "voxel",
+        &json!({ "action": "flipbook_set_fps", "node_id": vid, "fps": 10.0, "looping": true }),
+        &mut vscene,
+        &mut vhistory,
+        &dir,
+    )
+    .expect("flipbook_set_fps");
+    assert_eq!(fb_fps["fps"], json!(10.0));
+
+    let fb_set = execute_tool_call(
+        "voxel",
+        &json!({ "action": "flipbook_set_frame", "node_id": vid, "frame_index": 0 }),
+        &mut vscene,
+        &mut vhistory,
+        &dir,
+    )
+    .expect("flipbook_set_frame");
+    assert_eq!(fb_set["active_frame"], json!(0));
+
+    execute_tool_call(
+        "character_rig",
+        &json!({ "action": "apply_biped_rig", "preset": "starter" }),
+        &mut vscene,
+        &mut vhistory,
+        &dir,
+    )
+    .expect("apply_biped_rig");
+    let split = execute_tool_call(
+        "voxel",
+        &json!({ "action": "split_by_rig", "node_id": vid, "hide_source": true }),
+        &mut vscene,
+        &mut vhistory,
+        &dir,
+    )
+    .expect("split_by_rig");
+    assert!(!split["created_parts"].as_array().unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dp5_scene_anim_domain_separation_and_mixamo_retarget_roundtrip() {
+    let dir = std::env::temp_dir().join("tessel_dp5_scene_anim_mixamo");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // 1. Create a mesh and animate it using `scene_anim` without ever creating a CharacterRig (`CH-01`)
+    let mesh = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "primitive", "name": "PropBox", "kind": "cube", "size": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("create mesh");
+    let nid = mesh["node_id"].as_u64().unwrap();
+
+    execute_tool_call(
+        "scene_anim",
+        &json!({ "action": "create_clip", "name": "ShotA", "duration_secs": 2.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("scene_anim create_clip");
+    assert!(
+        scene.character_rig.is_none(),
+        "scene_anim must never initialize CharacterRig"
+    );
+
+    execute_tool_call(
+        "scene_anim",
+        &json!({
+            "action": "set_node_keyframe",
+            "clip_name": "ShotA",
+            "node_id": nid,
+            "time_secs": 1.0,
+            "translation": [0.0, 2.5, 0.0]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("set_node_keyframe");
+    execute_tool_call(
+        "scene_anim",
+        &json!({
+            "action": "set_visibility_keyframe",
+            "clip_name": "ShotA",
+            "node_id": nid,
+            "time_secs": 1.0,
+            "visible": false
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("set_visibility_keyframe");
+    execute_tool_call(
+        "scene_anim",
+        &json!({
+            "action": "set_camera_keyframe",
+            "clip_name": "ShotA",
+            "time_secs": 0.0,
+            "target": [0.0, 0.0, 0.0],
+            "yaw_deg": 0.0,
+            "pitch_deg": 15.0,
+            "distance": 4.0
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("set_camera_keyframe 0");
+    execute_tool_call(
+        "scene_anim",
+        &json!({
+            "action": "set_camera_keyframe",
+            "clip_name": "ShotA",
+            "time_secs": 2.0,
+            "target": [0.0, 2.0, 0.0],
+            "yaw_deg": 90.0,
+            "pitch_deg": 25.0,
+            "distance": 6.0
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("set_camera_keyframe 2");
+    execute_tool_call(
+        "scene_anim",
+        &json!({
+            "action": "add_event",
+            "clip_name": "ShotA",
+            "time_secs": 0.5,
+            "name": "DoorOpen",
+            "payload": "sfx=creak"
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("add_event");
+
+    let play = execute_tool_call(
+        "scene_anim",
+        &json!({ "action": "set_playback_time", "clip_name": "ShotA", "time_secs": 1.0 }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("set_playback_time");
+    assert_eq!(play["scope"], json!("scene"));
+    assert!(scene.character_rig.is_none());
+    assert_eq!(
+        scene.effective_node_visibility_override(NodeId(nid)),
+        Some(false)
+    );
+    let cam_pose = scene
+        .scene_animation
+        .active_camera_pose
+        .expect("camera pose sampled");
+    assert!((cam_pose.distance - 5.0).abs() < 1e-4);
+
+    let inspected = execute_tool_call(
+        "scene_anim",
+        &json!({ "action": "inspect_clip", "clip_name": "ShotA" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("inspect_clip");
+    assert_eq!(inspected["events"].as_array().unwrap().len(), 1);
+    assert_eq!(inspected["camera_keys"].as_array().unwrap().len(), 2);
+
+    // 2. Mixamo retarget via grouped `character_anim(action="retarget_mixamo")` (`CH-04`)
+    execute_tool_call(
+        "character_rig",
+        &json!({ "action": "apply_biped_rig", "preset": "humanoid" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("apply humanoid");
+
+    let ret = execute_tool_call(
+        "character_anim",
+        &json!({
+            "action": "retarget_mixamo",
+            "clip_name": "MixamoSprint",
+            "duration_secs": 1.0,
+            "height_scale": 1.25,
+            "tracks": [
+                {
+                    "bone": "mixamorig:Hips",
+                    "keyframes": [
+                        { "time_secs": 0.0, "translation": [0.0, 0.0, 0.0], "rotation_deg": [0.0, 0.0, 0.0] },
+                        { "time_secs": 0.5, "translation": [0.0, 0.2, 0.0], "rotation_deg": [5.0, 0.0, 0.0] }
+                    ]
+                },
+                {
+                    "bone": "mixamorig:LeftArm",
+                    "keyframes": [
+                        { "time_secs": 0.0, "rotation_deg": [0.0, 0.0, 0.0] },
+                        { "time_secs": 0.5, "rotation_deg": [35.0, 0.0, 0.0] }
+                    ]
+                }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("retarget_mixamo");
+    assert_eq!(ret["ok"], json!(true));
+    assert_eq!(ret["mapped_channels"], json!(2));
+    assert_eq!(ret["name"], json!("MixamoSprint"));
+    let ret_clip = scene
+        .character_rig
+        .as_ref()
+        .unwrap()
+        .animations
+        .iter()
+        .find(|c| c.name == "MixamoSprint")
+        .expect("MixamoSprint clip stored");
+    assert_eq!(ret_clip.channels.len(), 2);
+    history.undo(&mut scene).unwrap();
+    assert!(!scene
+        .character_rig
+        .as_ref()
+        .unwrap()
+        .animations
+        .iter()
+        .any(|c| c.name == "MixamoSprint"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn te2_poly_four_tier_entity_reports_and_preflight_caps_are_separated() {
+    let dir = std::env::temp_dir().join("tessel_te2_poly_tier_separation");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let tiers = [
+        ("low-poly", "Low-Poly", "LowPolyMesh", 10_000u64),
+        ("low-mid-poly", "Low-Mid-Poly", "LowMidPolyMesh", 30_000u64),
+        ("mid-poly", "Mid-Poly", "MidPolyMesh", 100_000u64),
+        (
+            "mid-high-poly",
+            "Mid-High-Poly",
+            "MidHighPolyMesh",
+            250_000u64,
+        ),
+    ];
+
+    for (type_file, expected_mode, expected_kind, expected_cap) in tiers {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+
+        let created = execute_tool_call(
+            "project_new",
+            &json!({ "workspace_kind": "tessel", "type_file": type_file }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(created["active_mode"], json!(expected_mode));
+        assert_eq!(created["type_file"], json!(type_file));
+        assert_eq!(created["max_triangles_per_mesh"], json!(expected_cap));
+
+        let prim = execute_tool_call(
+            "mesh_create_primitive",
+            &json!({ "kind": "cube", "name": "TierCube", "size": 1.0 }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+        let cube_id = prim["node_id"].as_u64().unwrap();
+
+        let inspected =
+            execute_tool_call("scene_inspect", &json!({}), &mut scene, &mut history, &dir).unwrap();
+        let inspected_scene = &inspected["scene"];
+        assert_eq!(inspected_scene["active_mode"], json!(expected_mode));
+        assert_eq!(inspected_scene["type_file"], json!(type_file));
+        assert_eq!(
+            inspected_scene["max_triangles_per_mesh"],
+            json!(expected_cap)
+        );
+        let cube_node = inspected_scene["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == json!(cube_id))
+            .expect("cube node present in scene_inspect");
+        assert_eq!(cube_node["kind"], json!(expected_kind));
+        assert_eq!(cube_node["type_file"], json!(type_file));
+
+        let inspected_mesh = execute_tool_call(
+            "mesh_inspect",
+            &json!({ "node_id": cube_id }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(inspected_mesh["type_file"], json!(type_file));
+        assert_eq!(inspected_mesh["entity_kind"], json!(expected_kind));
+        assert_eq!(
+            inspected_mesh["max_triangles_per_mesh"],
+            json!(expected_cap)
+        );
+
+        // mesh_preflight without explicit max_triangles must default to active tier cap, NOT 10_000.
+        let preflight =
+            execute_tool_call("mesh_preflight", &json!({}), &mut scene, &mut history, &dir)
+                .unwrap();
+        assert_eq!(preflight["type_file"], json!(type_file));
+        assert_eq!(preflight["max_triangles"], json!(expected_cap));
+        assert_eq!(
+            preflight["budget"]["top_heavy_nodes"][0]["kind"],
+            json!(type_file)
+        );
+
+        // Upper bound above ABSOLUTE_POLYGUARD_MAX_TRIANGLES (250_000) must be rejected.
+        let over_cap = execute_tool_call(
+            "mesh_preflight",
+            &json!({ "max_triangles": 250_001 }),
+            &mut scene,
+            &mut history,
+            &dir,
+        );
+        assert!(over_cap.is_err());
+
+        // Save and re-open preserves explicit tier identity in project_open response.
+        let filename = format!("{type_file}.tessel");
+        execute_tool_call(
+            "project_save",
+            &json!({ "filename": filename }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+        let reopened = execute_tool_call(
+            "project_open",
+            &json!({ "filename": filename }),
+            &mut scene,
+            &mut history,
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(reopened["active_mode"], json!(expected_mode));
+        assert_eq!(reopened["type_file"], json!(type_file));
+        assert_eq!(reopened["max_triangles_per_mesh"], json!(expected_cap));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn te3_mcp_mesh_create_primitive_tier_defaults_segments_sub_5mm_and_preflight_warning() {
+    let dir =
+        std::env::temp_dir().join(format!("tessel_te3_primitives_test_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let mut scene = SceneState::default();
+    let mut history = HistoryStack::default();
+
+    execute_tool_call(
+        "project_new",
+        &json!({ "type_file": "mid-high-poly" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // 1. Sub-5mm cylinder with explicit segments=24 in mid-high-poly
+    let cyl = execute_tool_call(
+        "mesh_create",
+        &json!({
+            "action": "primitive",
+            "name": "MicroPin",
+            "kind": "cylinder",
+            "size": [0.0038, 0.0022, 0.0038],
+            "segments": 24
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(cyl["clamped"], json!(false));
+    assert_eq!(cyl["type_file"], json!("mid-high-poly"));
+    assert_eq!(cyl["segments"], json!(24));
+    assert_eq!(cyl["smooth_shading"], json!(true));
+    assert_eq!(cyl["auto_smooth_angle_deg"], json!(45.0));
+    let pin_id = cyl["node_id"].as_u64().unwrap();
+    let pin_mesh = &scene.lowpoly_meshes[&NodeId(pin_id)];
+    assert_eq!(pin_mesh.vertices.len(), 48);
+    assert_eq!(pin_mesh.faces.len(), 26);
+
+    // 2. Coarse cylinder (segments=8) in mid-high-poly triggers COARSE_PRIMITIVE_FOR_TIER preflight warning
+    execute_tool_call(
+        "mesh_create",
+        &json!({
+            "action": "primitive",
+            "name": "CoarseCyl",
+            "kind": "cylinder",
+            "size": 0.5,
+            "segments": 8
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let preflight =
+        execute_tool_call("mesh_preflight", &json!({}), &mut scene, &mut history, &dir).unwrap();
+    let issues = preflight["issues"].as_array().unwrap();
+    assert!(
+        issues
+            .iter()
+            .any(|i| i["code"] == json!("COARSE_PRIMITIVE_FOR_TIER")),
+        "expected COARSE_PRIMITIVE_FOR_TIER in {issues:?}"
+    );
+
+    // 3. Thin/elongated beveled_cube passes validate_topology cleanly via MCP
+    let bev = execute_tool_call(
+        "mesh_create",
+        &json!({
+            "action": "surface_deform",
+            "name": "ThinPlate",
+            "kind": "beveled_cube",
+            "half_extents": [0.032, 0.044, 0.0032],
+            "bevel_radius": 0.001,
+            "edge_segments": 3
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let bev_id = bev["node_id"].as_u64().unwrap();
+    let topo = execute_tool_call(
+        "mesh_validate_topology",
+        &json!({ "node_id": bev_id }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(topo["report"]["is_clean"], json!(true), "topo={topo}");
+    assert_eq!(topo["report"]["degenerate_normals"], json!(0));
+    assert_eq!(topo["report"]["sliver_triangles"], json!(0));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn d20_01_03_grouped_project_new_rollback_snapshot_and_strict_light_hex() {
+    let dir = std::env::temp_dir().join(format!("tessel_d20_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let created = execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "primitive", "kind": "cube", "name": "KeepMe" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+    let keep_id = created["node_id"].as_u64().unwrap();
+
+    // D20-01: Grouped `project(action="new")` inside atomic `scene_batch` must roll back cleanly on failure.
+    let batch_err = execute_tool_call(
+        "scene_batch",
+        &json!({
+            "calls": [
+                { "name": "project", "arguments": { "action": "new" } },
+                { "name": "scene_node", "arguments": { "action": "delete_node", "node_id": 99999 } }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    );
+    assert!(batch_err.is_err());
+    assert!(
+        scene.nodes.contains_key(&tessel_core::NodeId(keep_id)),
+        "scene_batch must restore original scene when grouped project(new) is rolled back"
+    );
+
+    // D20-01: Same atomic rollback guarantee for `tessel_change`.
+    let tc_err = execute_tool_call(
+        "tessel_change",
+        &json!({
+            "targets": [
+                { "name": "project", "arguments": { "action": "new" } },
+                { "name": "scene_node", "arguments": { "action": "delete_node", "node_id": 99999 } }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    );
+    assert!(tc_err.is_err());
+    assert!(
+        scene.nodes.contains_key(&tessel_core::NodeId(keep_id)),
+        "tessel_change must restore original scene when grouped project(new) is rolled back"
+    );
+
+    // D20-03: Reject multi-hash, signed hex digits, and newline in light hex parsing.
+    for bad_hex in ["###ffffff", "+f+f+f", "#ffffff\n", "\u{00A0}#ffffff"] {
+        let err = execute_tool_call(
+            "scene_lighting",
+            &json!({ "action": "add_light", "kind": "point", "hex": bad_hex }),
+            &mut scene,
+            &mut history,
+            &dir,
+        );
+        assert!(
+            err.is_err(),
+            "expected rejection for malformed hex {bad_hex:?}"
+        );
+    }
+    assert!(execute_tool_call(
+        "scene_lighting",
+        &json!({ "action": "add_light", "kind": "point", "hex": "#ff8800" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_ok());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn d21_d22_strict_enum_retarget_keyframe_cap_and_side_hop_direction() {
+    let dir = std::env::temp_dir().join(format!("tessel_d21_d22_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+
+    // D21-02: Strict Level-1 enum normalizer rejects newline/NBSP in mesh_m2 `kind`.
+    assert!(execute_tool_call(
+        "mesh_create",
+        &json!({ "action": "surface_deform", "kind": "quad_sphere\n" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_err());
+
+    // Set up humanoid rig for D22-01 & D22-02.
+    execute_tool_call(
+        "character_rig",
+        &json!({ "action": "apply_biped_rig", "preset": "humanoid" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap();
+
+    // D22-01: Reject empty or oversized keyframe track in character_retarget_mixamo.
+    let empty_kf_err = execute_tool_call(
+        "character_anim",
+        &json!({
+            "action": "retarget_mixamo",
+            "tracks": [{ "bone": "mixamorig:Hips", "keyframes": [] }]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    );
+    assert!(empty_kf_err.is_err());
+
+    let too_many_kfs: Vec<Value> = (0..2049)
+        .map(|i| json!({ "time_secs": (i as f32) * 0.01 }))
+        .collect();
+    let cap_kf_err = execute_tool_call(
+        "character_anim",
+        &json!({
+            "action": "retarget_mixamo",
+            "tracks": [{ "bone": "mixamorig:Hips", "keyframes": too_many_kfs }]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    );
+    assert!(cap_kf_err.is_err());
+
+    // D22-02: Reject unknown or newline-tainted side_hop direction instead of silent fallback.
+    for bad_dir in ["banana", "left\n", "\u{00A0}right"] {
+        let dir_err = execute_tool_call(
+            "character_anim",
+            &json!({
+                "action": "generate_action_clip",
+                "clip_action": "side_hop",
+                "direction": bad_dir
+            }),
+            &mut scene,
+            &mut history,
+            &dir,
+        );
+        assert!(
+            dir_err.is_err(),
+            "expected error for side_hop direction {bad_dir:?}"
+        );
+    }
+    assert!(execute_tool_call(
+        "character_anim",
+        &json!({
+            "action": "generate_action_clip",
+            "clip_action": "side_hop",
+            "direction": " left "
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .is_ok());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn guards_sweep_profile_caps_smooth_and_vat_dry_run_stem_sandbox() {
+    let dir = std::env::temp_dir().join("tessel_guards_sweep_vat_regression");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    execute_tool_call(
+        "project_new",
+        &json!({ "workspace_kind": "tessel", "type_file": "low-poly" }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("new low-poly project");
+
+    // 1. mesh_bake_vat dry_run must read `stem` (not stale `output_stem`) and reject traversal/empty.
+    for bad_stem in ["../evil", "   ", ".json"] {
+        let err = execute_tool_call(
+            "tessel_change",
+            &json!({
+                "action": "batch",
+                "dry_run": true,
+                "calls": [
+                    { "name": "mesh_bake_vat", "arguments": { "stem": bad_stem } }
+                ]
+            }),
+            &mut scene,
+            &mut history,
+            &dir,
+        );
+        assert!(
+            err.is_err(),
+            "expected dry_run rejection for mesh_bake_vat stem={bad_stem:?}"
+        );
+    }
+    let ok_vat = execute_tool_call(
+        "tessel_change",
+        &json!({
+            "action": "batch",
+            "dry_run": true,
+            "calls": [
+                { "name": "mesh_bake_vat", "arguments": { "stem": "cape_vat" } }
+            ]
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    );
+    assert!(
+        ok_vat.is_ok(),
+        "valid VAT stem should pass dry_run: {ok_vat:?}"
+    );
+
+    // 2. mesh_create_sweep guard matches closed_profile + cap_ends + smooth_path math.
+    let profile: Vec<Value> = (0..64)
+        .map(|i| {
+            let a = (i as f32 / 64.0) * std::f32::consts::TAU;
+            json!([a.cos() * 0.1, a.sin() * 0.1])
+        })
+        .collect();
+    let path: Vec<Value> = (0..45)
+        .map(|i| json!([0.0, i as f32 * 0.05, 0.0]))
+        .collect();
+
+    // smooth_path=true => pts=90, spans=89, seg=64 => 11,392 + 124 = 11,516 tris > 10,000 -> blocked.
+    let smooth_err = execute_tool_call(
+        "mesh_create_sweep",
+        &json!({
+            "name": "TooDenseSmoothSweep",
+            "profile": profile,
+            "path": path,
+            "closed_profile": true,
+            "cap_ends": true,
+            "smooth_path": true
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .unwrap_err();
+    assert_eq!(smooth_err.structured_code(), "GROUP_TYPE_MISMATCH");
+
+    // smooth_path=false => spans=44, seg=64 => 5,632 + 124 = 5,756 tris <= 10,000 -> allowed.
+    let ok_sweep = execute_tool_call(
+        "mesh_create_sweep",
+        &json!({
+            "name": "ValidSweep",
+            "profile": profile,
+            "path": path,
+            "closed_profile": true,
+            "cap_ends": true,
+            "smooth_path": false
+        }),
+        &mut scene,
+        &mut history,
+        &dir,
+    );
+    assert!(
+        ok_sweep.is_ok(),
+        "valid low-poly sweep should pass: {ok_sweep:?}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

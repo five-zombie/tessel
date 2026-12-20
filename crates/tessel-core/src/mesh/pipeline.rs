@@ -1,11 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
 use crate::mesh::{LowPolyMesh, MeshTexture};
 use crate::palette::Rgba8;
-use crate::scene::{NodeId, SceneState};
+use crate::scene::{is_node_effectively_visible, NodeId, SceneState};
 
 /// Non-visual collision hull metadata attached to a scene node (`v5.8`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -51,8 +51,54 @@ pub enum MeshModifier {
     },
 }
 
-fn default_true() -> bool {
-    true
+use crate::math::default_true;
+
+/// Target engine texture VRAM budget preset for `mesh_preflight` (`AR4.1`, `au-028`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreflightVramPreset {
+    /// Mobile / WebGL budget (`64 MiB`).
+    Mobile,
+    /// Godot 4 mid-tier desktop budget (`256 MiB`).
+    Godot,
+    /// Unity mid-tier desktop budget (`256 MiB`).
+    Unity,
+    /// Unreal Engine 5 desktop budget (`512 MiB`).
+    Unreal,
+    /// High-end desktop budget (`512 MiB`).
+    Desktop,
+}
+
+impl PreflightVramPreset {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let norm = super::normalize_strict_enum_token(raw)?;
+        match norm.as_str() {
+            "mobile" | "web" | "webgl" => Some(Self::Mobile),
+            "godot" | "godot4" => Some(Self::Godot),
+            "unity" => Some(Self::Unity),
+            "unreal" | "ue5" => Some(Self::Unreal),
+            "desktop" | "pc" => Some(Self::Desktop),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Mobile => "mobile",
+            Self::Godot => "godot",
+            Self::Unity => "unity",
+            Self::Unreal => "unreal",
+            Self::Desktop => "desktop",
+        }
+    }
+
+    pub const fn max_texture_vram_bytes(self) -> usize {
+        match self {
+            Self::Mobile => 64 * 1024 * 1024,
+            Self::Godot | Self::Unity => 256 * 1024 * 1024,
+            Self::Unreal | Self::Desktop => 512 * 1024 * 1024,
+        }
+    }
 }
 
 /// Severity level for `preflight_check_scene` (`v5.9`).
@@ -72,13 +118,45 @@ pub struct PreflightIssue {
     pub message: String,
 }
 
-/// Unified pre-export QA report (`v5.9`).
+/// Per-node weight breakdown inside [`SceneBudgetReport`] (`D3b`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreflightHeavyNode {
+    pub node_id: u64,
+    pub name: String,
+    pub kind: String,
+    pub triangles: usize,
+    pub instance_count: usize,
+    pub texture_memory_bytes: usize,
+}
+
+/// Scene budget and runtime performance summary returned by `mesh_preflight` (`D3b`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SceneBudgetReport {
+    pub total_triangles: usize,
+    pub lowpoly_triangles: usize,
+    pub voxel_triangles: usize,
+    pub total_vertices: usize,
+    pub visible_node_count: usize,
+    pub total_instance_count: usize,
+    pub unique_draw_calls: usize,
+    pub unique_materials: usize,
+    pub unique_textures: usize,
+    pub texture_memory_bytes: usize,
+    /// Optional target texture VRAM budget in bytes checked by `mesh_preflight` (`AR4.1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_budget_bytes: Option<usize>,
+    pub top_heavy_nodes: Vec<PreflightHeavyNode>,
+}
+
+/// Unified pre-export QA report (`v5.9`, enriched with [`SceneBudgetReport`] in `D3b` and tier identity in `TE2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreflightReport {
     pub status: PreflightSeverity,
+    pub type_file: crate::scene::GroupTypeFile,
     pub total_triangles: usize,
     pub max_triangles: usize,
     pub issues: Vec<PreflightIssue>,
+    pub budget: SceneBudgetReport,
 }
 
 /// One-command mesh cleanup: welds near-duplicate vertices and drops degenerate faces (`v5.8`).
@@ -168,11 +246,16 @@ pub fn pack_orm_texture(
 }
 
 /// Evaluates a non-destructive `MeshModifier` stack over `base` without mutating `base` (`v5.9`).
+/// Enforces `ABSOLUTE_POLYGUARD_MAX_TRIANGLES` before geometry-expanding modifiers (`D05-01`).
 pub fn evaluate_modifier_stack(base: &LowPolyMesh, modifiers: &[MeshModifier]) -> LowPolyMesh {
+    let max_tris = super::polyguard::ABSOLUTE_POLYGUARD_MAX_TRIANGLES;
     let mut out = base.clone();
     for m in modifiers {
         match *m {
             MeshModifier::Mirror { axis, enabled } if enabled => {
+                if out.triangle_count().saturating_mul(2) > max_tris {
+                    continue;
+                }
                 if let Ok(m) = crate::mesh::ops::mirror_mesh(&out, axis.min(2), true) {
                     out = m;
                 }
@@ -180,6 +263,10 @@ pub fn evaluate_modifier_stack(base: &LowPolyMesh, modifiers: &[MeshModifier]) -
             MeshModifier::Bevel { width, enabled }
                 if enabled && width.is_finite() && width > 0.0 =>
             {
+                // Bevel splits each edge into a quad strip and adds corner caps (~5x upper bound).
+                if out.triangle_count().saturating_mul(5) > max_tris {
+                    continue;
+                }
                 if let Ok(m) = crate::mesh::ops::bevel_mesh(&out, width.clamp(0.05, 0.45)) {
                     out = m;
                 }
@@ -187,6 +274,9 @@ pub fn evaluate_modifier_stack(base: &LowPolyMesh, modifiers: &[MeshModifier]) -
             MeshModifier::Solidify { thickness, enabled }
                 if enabled && thickness.is_finite() && thickness.abs() > 1e-5 =>
             {
+                if out.triangle_count().saturating_mul(2) > max_tris {
+                    continue;
+                }
                 let orig_v = out.vertices.len();
                 let mut normals = vec![Vec3::ZERO; orig_v];
                 for f in &out.faces {
@@ -244,11 +334,55 @@ pub fn evaluate_modifier_stack(base: &LowPolyMesh, modifiers: &[MeshModifier]) -
     out
 }
 
-/// Runs unified pre-export QA checks across all meshes, textures, and naming conventions (`v5.9`).
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn tex_fingerprint(tex: &MeshTexture) -> (u32, u32, u64) {
+    (tex.width, tex.height, fnv1a_64(&tex.rgba))
+}
+
+/// Runs unified pre-export QA checks across all meshes, textures, and naming conventions (`v5.9`),
+/// including the Scene Budget & Performance Report (`D3b`).
 pub fn preflight_check_scene(scene: &SceneState, max_triangles: usize) -> PreflightReport {
+    preflight_check_scene_with_top_n(scene, max_triangles, 10)
+}
+
+/// Runs unified pre-export QA checks and limits `budget.top_heavy_nodes` to `top_n` entries (`D3b`).
+pub fn preflight_check_scene_with_top_n(
+    scene: &SceneState,
+    max_triangles: usize,
+    top_n: usize,
+) -> PreflightReport {
+    preflight_check_scene_with_options(scene, max_triangles, top_n, None)
+}
+
+/// Runs unified pre-export QA checks with an optional engine texture VRAM ceiling in bytes (`AR4.1`).
+/// Emits a `TEXTURE_VRAM_BUDGET` warning whenever `budget.texture_memory_bytes` exceeds `max_vram_bytes`.
+pub fn preflight_check_scene_with_options(
+    scene: &SceneState,
+    max_triangles: usize,
+    top_n: usize,
+    max_vram_bytes: Option<usize>,
+) -> PreflightReport {
     let mut issues = Vec::new();
-    let mut total_triangles = 0usize;
+    let mut lowpoly_triangles = 0usize;
+    let mut voxel_triangles = 0usize;
+    let mut total_vertices = 0usize;
+    let mut visible_node_count = 0usize;
+    let mut total_instance_count = 0usize;
     let mut seen_names: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
+    let mut unique_tex_bytes: BTreeMap<(u32, u32, u64), usize> = BTreeMap::new();
+    let mut unique_palette_slots: BTreeSet<u8> = BTreeSet::new();
+    let mut unique_custom_draw_keys: BTreeSet<u64> = BTreeSet::new();
+    let mut unique_custom_material_keys: BTreeSet<u64> = BTreeSet::new();
+    let mut uses_palette_lut = false;
+    let mut heavy_nodes: Vec<PreflightHeavyNode> = Vec::new();
 
     for (&nid, node) in &scene.nodes {
         seen_names.entry(node.name.clone()).or_default().push(nid);
@@ -265,17 +399,15 @@ pub fn preflight_check_scene(scene: &SceneState, max_triangles: usize) -> Prefli
     }
 
     for (&nid, mesh) in &scene.lowpoly_meshes {
-        let inst_mult = scene
-            .mesh_instances
-            .get(&nid)
-            .map_or(1usize, |v| v.len().max(1));
-        let tris: usize = mesh
+        let visible = is_node_effectively_visible(scene, nid);
+        let extra_instances = scene.mesh_instances.get(&nid).map_or(0usize, Vec::len);
+        let inst_count = 1usize.saturating_add(extra_instances);
+        let base_tris: usize = mesh
             .faces
             .iter()
             .map(|f| f.vertices.len().saturating_sub(2))
-            .sum::<usize>()
-            .saturating_mul(inst_mult);
-        total_triangles = total_triangles.saturating_add(tris);
+            .sum();
+        let tris = base_tris.saturating_mul(inst_count);
 
         if mesh.faces.is_empty() {
             issues.push(PreflightIssue {
@@ -285,6 +417,129 @@ pub fn preflight_check_scene(scene: &SceneState, max_triangles: usize) -> Prefli
                 message: "mesh has zero faces".into(),
             });
             continue;
+        }
+
+        if visible {
+            visible_node_count = visible_node_count.saturating_add(1);
+            total_instance_count = total_instance_count.saturating_add(inst_count);
+            lowpoly_triangles = lowpoly_triangles.saturating_add(tris);
+            total_vertices =
+                total_vertices.saturating_add(mesh.vertices.len().saturating_mul(inst_count));
+
+            let mut node_tex_bytes = 0usize;
+            for tex in [
+                mesh.texture.as_ref(),
+                mesh.normal_map.as_ref(),
+                mesh.ao_map.as_ref(),
+                mesh.roughness_map.as_ref(),
+                mesh.lightmap.as_ref(),
+                mesh.matcap_map.as_ref(),
+                mesh.face_sdf_map.as_ref(),
+                mesh.hatching_ramp_map.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let bytes = (tex.width as usize)
+                    .saturating_mul(tex.height as usize)
+                    .saturating_mul(4);
+                node_tex_bytes = node_tex_bytes.saturating_add(bytes);
+                unique_tex_bytes
+                    .entry(tex_fingerprint(tex))
+                    .or_insert(bytes);
+            }
+
+            let has_custom_material = mesh.texture.is_some()
+                || mesh.normal_map.is_some()
+                || mesh.ao_map.is_some()
+                || mesh.lightmap.is_some()
+                || !mesh.vertex_colors.is_empty()
+                || mesh.material != crate::mesh::MeshMaterial::default();
+
+            if mesh.texture.is_none() {
+                uses_palette_lut = true;
+            }
+
+            if !has_custom_material {
+                for face in &mesh.faces {
+                    unique_palette_slots.insert(face.material.get());
+                }
+            } else {
+                // Hash custom material signature + texture fingerprints so shared materials/draws deduplicate accurately.
+                let mut mhash = 0xcbf2_9ce4_8422_2325u64;
+                let mut mix = |v: u64| {
+                    mhash ^= v;
+                    mhash = mhash.wrapping_mul(0x0100_0000_01b3);
+                };
+                mix(u64::from(mesh.material.metallic.to_bits()));
+                mix(u64::from(mesh.material.roughness.to_bits()));
+                mix(u64::from(mesh.material.emissive[0].to_bits()));
+                mix(u64::from(mesh.material.emissive[1].to_bits()));
+                mix(u64::from(mesh.material.emissive[2].to_bits()));
+                mix(u64::from(mesh.material.emissive_intensity.to_bits()));
+                mix(u64::from(mesh.material.transmission.to_bits()));
+                mix(u64::from(mesh.material.ior.to_bits()));
+                mix(u64::from(mesh.material.double_sided));
+                mix(u64::from(mesh.material.unlit));
+                for opt_tex in [
+                    mesh.texture.as_ref(),
+                    mesh.normal_map.as_ref(),
+                    mesh.ao_map.as_ref(),
+                    mesh.lightmap.as_ref(),
+                ] {
+                    match opt_tex {
+                        Some(t) => {
+                            let (w, h, fp) = tex_fingerprint(t);
+                            mix(u64::from(w));
+                            mix(u64::from(h));
+                            mix(fp);
+                        }
+                        None => mix(0),
+                    }
+                }
+                unique_custom_material_keys.insert(mhash);
+                // Shared Arc<LowPolyMesh> instances + mesh_instances share one instanced draw call.
+                let arc_ptr = std::sync::Arc::as_ptr(mesh) as usize as u64;
+                unique_custom_draw_keys.insert(mhash ^ arc_ptr.rotate_left(17));
+            }
+
+            let name = scene
+                .nodes
+                .get(&nid)
+                .map(|n| n.name.clone())
+                .unwrap_or_else(|| format!("Node_{}", nid.0));
+            let node_tier = scene.resolve_node_type_file(nid);
+            heavy_nodes.push(PreflightHeavyNode {
+                node_id: nid.0,
+                name,
+                kind: node_tier.as_str().to_string(),
+                triangles: tris,
+                instance_count: inst_count,
+                texture_memory_bytes: node_tex_bytes,
+            });
+        }
+
+        let node_tier = scene.resolve_node_type_file(nid);
+        if matches!(
+            node_tier,
+            crate::scene::GroupTypeFile::MidPoly | crate::scene::GroupTypeFile::MidHighPoly
+        ) {
+            if let Some(segs) = mesh.primitive_segments {
+                if segs <= 8 {
+                    let recommended = node_tier
+                        .poly_tier_profile()
+                        .map_or(16, |p| p.default_radial_segments);
+                    issues.push(PreflightIssue {
+                        severity: PreflightSeverity::Warn,
+                        code: "COARSE_PRIMITIVE_FOR_TIER".into(),
+                        node_id: Some(nid.0),
+                        message: format!(
+                            "curved primitive uses coarse segments ({segs} <= 8) in '{}' tier; consider >= {recommended} segments",
+                            node_tier.as_str()
+                        ),
+                    });
+                }
+            }
         }
         let topo = crate::mesh::npr::validate_mesh_topology(mesh);
         if topo.degenerate_normals > 0 {
@@ -315,6 +570,8 @@ pub fn preflight_check_scene(scene: &SceneState, max_triangles: usize) -> Prefli
             ("albedo", mesh.texture.as_ref()),
             ("normal_map", mesh.normal_map.as_ref()),
             ("ao_map", mesh.ao_map.as_ref()),
+            ("roughness_map", mesh.roughness_map.as_ref()),
+            ("lightmap", mesh.lightmap.as_ref()),
         ] {
             if let Some(tex) = opt_tex {
                 if tex.width > 2048 || tex.height > 2048 {
@@ -332,6 +589,39 @@ pub fn preflight_check_scene(scene: &SceneState, max_triangles: usize) -> Prefli
         }
     }
 
+    for (&nid, vol) in &scene.voxel_volumes {
+        if vol.is_empty() || !is_node_effectively_visible(scene, nid) {
+            continue;
+        }
+        let meshed = crate::voxel::greedy_mesh_volume(vol, scene.unit_scale);
+        let v_tris = meshed.indices.len() / 3;
+        if v_tris == 0 {
+            continue;
+        }
+        uses_palette_lut = true;
+        visible_node_count = visible_node_count.saturating_add(1);
+        total_instance_count = total_instance_count.saturating_add(1);
+        voxel_triangles = voxel_triangles.saturating_add(v_tris);
+        total_vertices = total_vertices.saturating_add(meshed.vertices.len());
+        for v in &meshed.vertices {
+            unique_palette_slots.insert(v.palette_index.get());
+        }
+        let name = scene
+            .nodes
+            .get(&nid)
+            .map(|n| n.name.clone())
+            .unwrap_or_else(|| format!("Voxel_{}", nid.0));
+        heavy_nodes.push(PreflightHeavyNode {
+            node_id: nid.0,
+            name,
+            kind: "voxel".into(),
+            triangles: v_tris,
+            instance_count: 1,
+            texture_memory_bytes: 0,
+        });
+    }
+
+    let total_triangles = lowpoly_triangles.saturating_add(voxel_triangles);
     if total_triangles > max_triangles {
         issues.push(PreflightIssue {
             severity: PreflightSeverity::Warn,
@@ -343,6 +633,43 @@ pub fn preflight_check_scene(scene: &SceneState, max_triangles: usize) -> Prefli
         });
     }
 
+    heavy_nodes.sort_by(|a, b| {
+        b.triangles
+            .cmp(&a.triangles)
+            .then_with(|| b.texture_memory_bytes.cmp(&a.texture_memory_bytes))
+            .then_with(|| a.node_id.cmp(&b.node_id))
+    });
+    heavy_nodes.truncate(top_n.clamp(1, 50));
+
+    let palette_lut_bytes = if uses_palette_lut { 256 * 4 } else { 0 };
+    let unique_textures = unique_tex_bytes
+        .len()
+        .saturating_add(usize::from(uses_palette_lut));
+    let texture_memory_bytes = unique_tex_bytes
+        .values()
+        .copied()
+        .fold(palette_lut_bytes, usize::saturating_add);
+    if let Some(vram_limit) = max_vram_bytes {
+        if texture_memory_bytes > vram_limit {
+            issues.push(PreflightIssue {
+                severity: PreflightSeverity::Warn,
+                code: "TEXTURE_VRAM_BUDGET".into(),
+                node_id: None,
+                message: format!(
+                    "estimated texture memory ({:.2} MiB) exceeds target VRAM budget ({:.2} MiB)",
+                    texture_memory_bytes as f64 / (1024.0 * 1024.0),
+                    vram_limit as f64 / (1024.0 * 1024.0),
+                ),
+            });
+        }
+    }
+    let unique_materials = unique_palette_slots
+        .len()
+        .saturating_add(unique_custom_material_keys.len());
+    let unique_draw_calls = unique_palette_slots
+        .len()
+        .saturating_add(unique_custom_draw_keys.len());
+
     let status = if issues.iter().any(|i| i.severity == PreflightSeverity::Fail) {
         PreflightSeverity::Fail
     } else if issues.iter().any(|i| i.severity == PreflightSeverity::Warn) {
@@ -353,9 +680,24 @@ pub fn preflight_check_scene(scene: &SceneState, max_triangles: usize) -> Prefli
 
     PreflightReport {
         status,
+        type_file: scene.active_type_file(),
         total_triangles,
         max_triangles,
         issues,
+        budget: SceneBudgetReport {
+            total_triangles,
+            lowpoly_triangles,
+            voxel_triangles,
+            total_vertices,
+            visible_node_count,
+            total_instance_count,
+            unique_draw_calls,
+            unique_materials,
+            unique_textures,
+            texture_memory_bytes,
+            vram_budget_bytes: max_vram_bytes,
+            top_heavy_nodes: heavy_nodes,
+        },
     }
 }
 
@@ -478,5 +820,106 @@ mod tests {
         assert_eq!(sil.bbox_min, [1, 2]);
         assert_eq!(sil.bbox_max, [1, 2]);
         assert_eq!(sil.palette_hex.len(), 1);
+    }
+
+    #[test]
+    fn preflight_budget_report_counts_instances_textures_draw_calls_and_top_heavy_nodes() {
+        let mut scene = SceneState::new();
+        crate::Command::CreatePrimitiveMesh {
+            name: "HeavySphere".into(),
+            kind: PrimitiveKind::Sphere,
+            size: 1.0,
+            material: PaletteIndex::new(1).unwrap(),
+        }
+        .apply(&mut scene)
+        .unwrap();
+        let sphere_id = scene.selected_node.unwrap();
+        if let Some(mesh_arc) = scene.lowpoly_meshes.get_mut(&sphere_id) {
+            let m = std::sync::Arc::make_mut(mesh_arc);
+            m.texture = Some(MeshTexture {
+                width: 64,
+                height: 64,
+                rgba: vec![128; 64 * 64 * 4],
+            });
+        }
+        crate::Command::SetMeshInstances {
+            node_id: sphere_id,
+            transforms: vec![
+                crate::Transform {
+                    translation: Vec3::new(3.0, 0.0, 0.0),
+                    ..Default::default()
+                },
+                crate::Transform {
+                    translation: Vec3::new(6.0, 0.0, 0.0),
+                    ..Default::default()
+                },
+            ],
+        }
+        .apply(&mut scene)
+        .unwrap();
+
+        crate::Command::CreatePrimitiveMesh {
+            name: "LightCube".into(),
+            kind: PrimitiveKind::Cube,
+            size: 1.0,
+            material: PaletteIndex::new(2).unwrap(),
+        }
+        .apply(&mut scene)
+        .unwrap();
+
+        let report = preflight_check_scene(&scene, 100_000);
+        assert_eq!(report.budget.visible_node_count, 2);
+        assert_eq!(report.budget.total_instance_count, 4); // 3 spheres + 1 cube
+        assert_eq!(report.budget.unique_draw_calls, 2); // 1 instanced sphere draw + 1 palette cube slot
+        assert_eq!(report.budget.unique_textures, 2); // 64x64 sphere albedo + 256x1 palette LUT
+        assert_eq!(report.budget.texture_memory_bytes, 64 * 64 * 4 + 256 * 4);
+        assert_eq!(report.budget.top_heavy_nodes.len(), 2);
+        assert_eq!(report.budget.top_heavy_nodes[0].name, "HeavySphere");
+        assert_eq!(report.budget.top_heavy_nodes[0].instance_count, 3);
+        assert_eq!(
+            report.budget.top_heavy_nodes[0].texture_memory_bytes,
+            64 * 64 * 4
+        );
+    }
+
+    #[test]
+    fn ar4_1_preflight_warns_when_texture_memory_exceeds_vram_preset() {
+        use crate::Command;
+        let mut scene = SceneState::new();
+        let mat = PaletteIndex::new(1).unwrap();
+        Command::CreatePrimitiveMesh {
+            name: "BigTexCube".into(),
+            kind: PrimitiveKind::Cube,
+            size: 1.0,
+            material: mat,
+        }
+        .apply(&mut scene)
+        .unwrap();
+        let id = scene.selected_node.unwrap();
+        Command::SetMeshTexture {
+            node_id: id,
+            texture: Some(MeshTexture::solid(256, 256, Rgba8::rgb(200, 180, 160))),
+        }
+        .apply(&mut scene)
+        .unwrap();
+
+        // 256x256x4 = 262_144 bytes -> exceeds 100_000 byte budget -> TEXTURE_VRAM_BUDGET warning.
+        let over = preflight_check_scene_with_options(&scene, 100_000, 10, Some(100_000));
+        assert_eq!(over.status, PreflightSeverity::Warn);
+        assert_eq!(over.budget.vram_budget_bytes, Some(100_000));
+        assert!(
+            over.issues.iter().any(|i| i.code == "TEXTURE_VRAM_BUDGET"),
+            "expected TEXTURE_VRAM_BUDGET issue, got {:?}",
+            over.issues
+        );
+
+        // Within Godot preset (256 MiB) -> no VRAM warning.
+        let ok = preflight_check_scene_with_options(
+            &scene,
+            100_000,
+            10,
+            Some(PreflightVramPreset::Godot.max_texture_vram_bytes()),
+        );
+        assert!(!ok.issues.iter().any(|i| i.code == "TEXTURE_VRAM_BUDGET"));
     }
 }

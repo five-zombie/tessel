@@ -3,6 +3,7 @@ name = "tessel-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [[bin]]
 name = "tessel"
@@ -23,7 +24,7 @@ rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tessel-ai = { path = "../tessel-ai" }
-tessel-core = { path = "../tessel-core" }
+tessel-core = { path = "../tessel-core", features = ["parallel"] }
 tessel-io = { path = "../tessel-io" }
 tessel-render = { path = "../tessel-render" }
 thiserror.workspace = true

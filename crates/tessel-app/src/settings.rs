@@ -162,6 +162,194 @@ impl DefaultViewportBackground {
     }
 }
 
+/// Active tab in the right-hand Inspector sidebar (`UL3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InspectorTab {
+    #[default]
+    Scene,
+    Properties,
+    World,
+    Ai,
+}
+
+impl InspectorTab {
+    pub const ALL: [Self; 4] = [Self::Scene, Self::Properties, Self::World, Self::Ai];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Scene => "Scene",
+            Self::Properties => "Properties",
+            Self::World => "World",
+            Self::Ai => "AI",
+        }
+    }
+}
+
+/// One-click workspace layout presets in `View → Workspace Presets` (`UL1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiWorkspacePreset {
+    Default,
+    Modeling,
+    StudioAssembly,
+    CleanViewport,
+}
+
+impl UiWorkspacePreset {
+    pub const ALL: [Self; 4] = [
+        Self::Default,
+        Self::Modeling,
+        Self::StudioAssembly,
+        Self::CleanViewport,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Modeling => "Modeling",
+            Self::StudioAssembly => "Studio Assembly",
+            Self::CleanViewport => "Clean Viewport",
+        }
+    }
+}
+
+use tessel_core::math::default_true;
+
+/// Persistent panel, sidebar, and viewport overlay visibility settings (`UL1`–`UL4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiVisibilitySettings {
+    #[serde(default = "default_true")]
+    pub left_toolbar: bool,
+    #[serde(default = "default_true")]
+    pub left_toolbar_compact: bool,
+    #[serde(default = "default_true")]
+    pub right_sidebar: bool,
+    #[serde(default)]
+    pub active_inspector_tab: InspectorTab,
+    #[serde(default = "default_true")]
+    pub panel_outliner: bool,
+    #[serde(default = "default_true")]
+    pub panel_transform_material: bool,
+    #[serde(default = "default_true")]
+    pub panel_palette: bool,
+    #[serde(default = "default_true")]
+    pub panel_camera: bool,
+    #[serde(default = "default_true")]
+    pub panel_lighting: bool,
+    #[serde(default = "default_true")]
+    pub panel_environment_grid: bool,
+    #[serde(default = "default_true")]
+    pub panel_direct_ai: bool,
+    #[serde(default = "default_true")]
+    pub animation_timeline: bool,
+    #[serde(default = "default_true")]
+    pub status_bar: bool,
+    #[serde(default = "default_true")]
+    pub viewport_hud: bool,
+    #[serde(default = "default_true")]
+    pub camera_helper_dock: bool,
+    #[serde(default = "default_true")]
+    pub transform_gizmo: bool,
+    #[serde(default = "default_true")]
+    pub grid_and_axis: bool,
+    #[serde(default = "default_true")]
+    pub sun_camera_gadgets: bool,
+    #[serde(default = "default_true")]
+    pub light_gizmos: bool,
+}
+
+impl Default for UiVisibilitySettings {
+    fn default() -> Self {
+        Self {
+            left_toolbar: true,
+            left_toolbar_compact: true,
+            right_sidebar: true,
+            active_inspector_tab: InspectorTab::Scene,
+            panel_outliner: true,
+            panel_transform_material: true,
+            panel_palette: true,
+            panel_camera: true,
+            panel_lighting: true,
+            panel_environment_grid: true,
+            panel_direct_ai: true,
+            animation_timeline: true,
+            status_bar: true,
+            viewport_hud: true,
+            camera_helper_dock: true,
+            transform_gizmo: true,
+            grid_and_axis: true,
+            sun_camera_gadgets: true,
+            light_gizmos: true,
+        }
+    }
+}
+
+impl UiVisibilitySettings {
+    /// Applies a one-click workspace layout preset (`UL1`).
+    pub fn apply_preset(&mut self, preset: UiWorkspacePreset) {
+        match preset {
+            UiWorkspacePreset::Default => {
+                *self = Self::default();
+            }
+            UiWorkspacePreset::Modeling => {
+                self.left_toolbar = true;
+                self.left_toolbar_compact = true;
+                self.right_sidebar = true;
+                self.active_inspector_tab = InspectorTab::Properties;
+                self.panel_outliner = true;
+                self.panel_transform_material = true;
+                self.panel_palette = true;
+                self.panel_camera = false;
+                self.panel_lighting = false;
+                self.panel_environment_grid = false;
+                self.panel_direct_ai = false;
+                self.animation_timeline = false;
+                self.status_bar = true;
+                self.viewport_hud = true;
+                self.camera_helper_dock = false;
+                self.transform_gizmo = true;
+                self.grid_and_axis = true;
+                self.sun_camera_gadgets = false;
+                self.light_gizmos = false;
+            }
+            UiWorkspacePreset::StudioAssembly => {
+                self.left_toolbar = true;
+                self.left_toolbar_compact = false;
+                self.right_sidebar = true;
+                self.active_inspector_tab = InspectorTab::Scene;
+                self.panel_outliner = true;
+                self.panel_transform_material = true;
+                self.panel_palette = false;
+                self.panel_camera = true;
+                self.panel_lighting = true;
+                self.panel_environment_grid = true;
+                self.panel_direct_ai = true;
+                self.animation_timeline = false;
+                self.status_bar = true;
+                self.viewport_hud = true;
+                self.camera_helper_dock = true;
+                self.transform_gizmo = true;
+                self.grid_and_axis = true;
+                self.sun_camera_gadgets = true;
+                self.light_gizmos = true;
+            }
+            UiWorkspacePreset::CleanViewport => {
+                self.left_toolbar = false;
+                self.right_sidebar = false;
+                self.animation_timeline = false;
+                self.status_bar = false;
+                self.viewport_hud = false;
+                self.camera_helper_dock = false;
+                self.transform_gizmo = true;
+                self.grid_and_axis = true;
+                self.sun_camera_gadgets = false;
+                self.light_gizmos = false;
+            }
+        }
+    }
+}
+
 /// Non-secret user settings persisted to `<config_dir>/settings.json`.
 /// API keys are stored separately in the OS Keyring.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,6 +365,8 @@ pub struct AppSettings {
     pub workspaces: Vec<WorkspaceEntry>,
     #[serde(default)]
     pub default_viewport_background: DefaultViewportBackground,
+    #[serde(default)]
+    pub ui_visibility: UiVisibilitySettings,
 }
 
 impl Default for AppSettings {
@@ -195,13 +385,79 @@ impl Default for AppSettings {
             recent_projects: Vec::new(),
             workspaces: Vec::new(),
             default_viewport_background: DefaultViewportBackground::default(),
+            ui_visibility: UiVisibilitySettings::default(),
         }
     }
 }
 
+const MAX_SETTINGS_JSON_BYTES: u64 = 1024 * 1024;
+const MAX_MCP_TOKEN_BYTES: u64 = 4096;
+
+fn read_bounded_regular_text_file(
+    path: &std::path::Path,
+    max_bytes: u64,
+    label: &str,
+) -> Option<String> {
+    use std::io::Read;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        tracing::warn!(
+            path = %path.display(),
+            "Refusing to read non-regular or symlinked {label}"
+        );
+        return None;
+    }
+    if meta.len() > max_bytes {
+        tracing::warn!(
+            path = %path.display(),
+            bytes = meta.len(),
+            max_bytes,
+            "Refusing to read oversized {label}"
+        );
+        return None;
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(unix_o_nofollow())
+            .open(path)
+            .ok()?
+    };
+    #[cfg(not(unix))]
+    let file = fs::File::open(path).ok()?;
+    let fd_meta = file.metadata().ok()?;
+    if !fd_meta.is_file() {
+        tracing::warn!(
+            path = %path.display(),
+            "Refusing to read non-regular {label} descriptor"
+        );
+        return None;
+    }
+    let mut raw = String::new();
+    let n = file
+        .take(max_bytes.saturating_add(1))
+        .read_to_string(&mut raw)
+        .ok()?;
+    if n as u64 > max_bytes {
+        tracing::warn!(
+            path = %path.display(),
+            max_bytes,
+            "Refusing to read oversized {label}"
+        );
+        return None;
+    }
+    Some(raw)
+}
+
 impl AppSettings {
     pub fn load(paths: &AppPaths) -> Self {
-        let Ok(raw) = fs::read_to_string(&paths.settings_file) else {
+        let Some(raw) = read_bounded_regular_text_file(
+            &paths.settings_file,
+            MAX_SETTINGS_JSON_BYTES,
+            "settings.json",
+        ) else {
             return Self::default();
         };
         match serde_json::from_str::<Self>(&raw) {
@@ -508,39 +764,7 @@ const fn unix_o_nofollow() -> i32 {
 }
 
 fn read_mcp_token_file(path: &std::path::Path) -> Option<String> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        tracing::warn!(
-            path = %path.display(),
-            "Refusing to read non-regular or symlinked MCP token file"
-        );
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(unix_o_nofollow())
-            .open(path)
-            .ok()?;
-        let fd_meta = file.metadata().ok()?;
-        if !fd_meta.is_file() {
-            tracing::warn!(
-                path = %path.display(),
-                "Refusing to read non-regular MCP token file descriptor"
-            );
-            return None;
-        }
-        let mut raw = String::new();
-        file.read_to_string(&mut raw).ok()?;
-        Some(raw)
-    }
-    #[cfg(not(unix))]
-    {
-        fs::read_to_string(path).ok()
-    }
+    read_bounded_regular_text_file(path, MAX_MCP_TOKEN_BYTES, "MCP token file")
 }
 
 /// Loads the persistent Live MCP bearer token (OS Keyring or `<config_dir>/mcp_token`),
@@ -648,11 +872,29 @@ fn save_mcp_token(paths: &AppPaths, token: &str) {
     }
     #[cfg(not(unix))]
     {
-        if let Err(err) = fs::write(&token_path, token) {
+        use std::io::Write;
+        static TOKEN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TOKEN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = paths
+            .config_dir
+            .join(format!(".mcp-token.tmp.{}.{seq}", std::process::id()));
+        let write_res: std::io::Result<()> = (|| {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            file.write_all(token.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, &token_path)?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
             tracing::warn!(
                 path = %token_path.display(),
                 error = %err,
-                "Failed to write MCP token file"
+                "Failed to atomically write MCP token file"
             );
         }
     }
@@ -838,5 +1080,80 @@ mod tests {
         for preset in DefaultStudioBgPreset::ALL {
             assert!(preset.to_environment_settings().validated().is_ok());
         }
+    }
+
+    #[test]
+    fn ul1_ui_visibility_settings_roundtrip_legacy_and_presets() {
+        let legacy_json = serde_json::json!({
+            "ai_provider": "Ollama",
+            "ai_model": "qwen2.5-coder:7b",
+            "ai_base_url": "http://127.0.0.1:11434",
+            "allowed_export_dir": "/tmp/exports",
+            "recent_projects": []
+        });
+        let legacy: AppSettings = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy.ui_visibility, UiVisibilitySettings::default());
+        assert!(legacy.ui_visibility.left_toolbar);
+        assert!(legacy.ui_visibility.right_sidebar);
+        assert!(legacy.ui_visibility.viewport_hud);
+
+        let mut vis = UiVisibilitySettings::default();
+        vis.apply_preset(UiWorkspacePreset::CleanViewport);
+        assert!(!vis.left_toolbar);
+        assert!(!vis.right_sidebar);
+        assert!(!vis.viewport_hud);
+        assert!(!vis.status_bar);
+
+        vis.apply_preset(UiWorkspacePreset::Modeling);
+        assert!(vis.left_toolbar);
+        assert!(vis.right_sidebar);
+        assert_eq!(vis.active_inspector_tab, InspectorTab::Properties);
+        assert!(!vis.panel_direct_ai);
+
+        vis.apply_preset(UiWorkspacePreset::Default);
+        assert_eq!(vis, UiVisibilitySettings::default());
+    }
+
+    #[test]
+    fn d23_02_settings_and_mcp_token_readers_enforce_size_cap_and_reject_symlinks() {
+        let dir = std::env::temp_dir().join(format!("tessel_d23_02_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let paths = AppPaths {
+            config_dir: dir.clone(),
+            settings_file: dir.join("settings.json"),
+            recovery_file: dir.join("recovery.tessel"),
+            log_file: dir.join("tessel.log"),
+        };
+
+        // Oversized MCP token file is rejected instead of reading unbounded bytes.
+        let big_token = "a".repeat((MAX_MCP_TOKEN_BYTES as usize) + 64);
+        fs::write(mcp_token_file(&paths), big_token).unwrap();
+        assert_eq!(read_mcp_token_file(&mcp_token_file(&paths)), None);
+
+        // Oversized settings.json falls back safely to defaults.
+        let big_settings = " ".repeat((MAX_SETTINGS_JSON_BYTES as usize) + 64);
+        fs::write(&paths.settings_file, big_settings).unwrap();
+        let loaded = AppSettings::load(&paths);
+        assert_eq!(loaded.ai_provider, AppSettings::default().ai_provider);
+
+        #[cfg(unix)]
+        {
+            let target = dir.join("real_settings.json");
+            fs::write(&target, "{}").unwrap();
+            let _ = fs::remove_file(&paths.settings_file);
+            std::os::unix::fs::symlink(&target, &paths.settings_file).unwrap();
+            assert_eq!(
+                read_bounded_regular_text_file(
+                    &paths.settings_file,
+                    MAX_SETTINGS_JSON_BYTES,
+                    "settings.json"
+                ),
+                None
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

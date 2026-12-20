@@ -445,3 +445,289 @@ fn weight_paint_brush_blends_smoothly_and_normalizes() {
     assert!((dw.weights[2] - 0.1).abs() < 1e-4);
     assert!(!dup_painted.skin_weights.contains_key(&1));
 }
+
+#[test]
+fn d1c_auto_smooth_splits_sharp_edges_and_smooths_curved_sides() {
+    let mat = PaletteIndex::new(1).unwrap();
+    // PrimitiveKind::Cylinder is an 8-segment prism: side dihedral angle = 45°, cap rim = 90°.
+    let mut cyl = create_primitive(PrimitiveKind::Cylinder, 2.0, mat);
+    cyl.smooth_shading = true;
+
+    // At 40° (< 45°), even the 45° side edges stay hard-faceted.
+    cyl.auto_smooth_angle_deg = Some(40.0);
+    let tri_40 = cyl.to_triangulated_flat();
+    let flat_40_radial = tri_40
+        .vertices
+        .iter()
+        .filter(|v| {
+            let n = Vec3::from_array(v.normal);
+            let p_xz = Vec3::new(v.position[0], 0.0, v.position[2]).normalize_or_zero();
+            n.y.abs() < 0.01 && p_xz.length_squared() > 0.5 && n.dot(p_xz).abs() > 0.98
+        })
+        .count();
+    assert_eq!(
+        flat_40_radial, 0,
+        "40° threshold must keep 45° side edges split (|dot| = cos(22.5°) ≈ 0.924)"
+    );
+
+    // At 50° (45° <= 50° < 90°), side quads smooth radially while 90° caps stay razor-sharp!
+    cyl.auto_smooth_angle_deg = Some(50.0);
+    let tri = cyl.to_triangulated_flat();
+    let mut cap_normals_exact_y = 0usize;
+    let mut side_normals_smooth_radial = 0usize;
+    for v in &tri.vertices {
+        let n = Vec3::from_array(v.normal);
+        if n.y.abs() > 0.999 {
+            cap_normals_exact_y += 1;
+        } else if n.y.abs() < 0.01 {
+            // Side normal must be purely horizontal (zero bleeding from 90° top/bottom caps!)
+            let p_xz = Vec3::new(v.position[0], 0.0, v.position[2]).normalize_or_zero();
+            if p_xz.length_squared() > 0.5 && n.dot(p_xz).abs() > 0.98 {
+                side_normals_smooth_radial += 1;
+            }
+        }
+    }
+    assert!(
+        cap_normals_exact_y >= 12,
+        "caps must preserve sharp ±Y normals"
+    );
+    assert!(
+        side_normals_smooth_radial >= 24,
+        "cylinder barrel vertices must smooth radially without cap normal bleed"
+    );
+
+    // By contrast, full smooth shading (auto_smooth_angle_deg = None) tilts cap/side normals!
+    cyl.auto_smooth_angle_deg = None;
+    let full_smooth = cyl.to_triangulated_flat();
+    let tilted_count = full_smooth
+        .vertices
+        .iter()
+        .filter(|v| v.normal[1].abs() > 0.15 && v.normal[1].abs() < 0.95)
+        .count();
+    assert!(
+        tilted_count > 0,
+        "full smooth without auto_smooth_angle_deg should blend across 90° rim"
+    );
+}
+
+#[test]
+fn d1d_proportional_editing_falloff_curves_respect_radius_and_ordering() {
+    let mat = PaletteIndex::new(1).unwrap();
+    // 1D chain of vertices at x = 0, 0.5, 1.0, 2.0
+    let mut mesh = create_primitive(PrimitiveKind::Plane, 2.0, mat);
+    mesh.vertices = vec![
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.5, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(2.0, 0.0, 0.0),
+    ];
+
+    let delta = Vec3::new(0.0, 1.0, 0.0);
+    let (lin, cnt_l) =
+        move_mesh_vertices_proportional(&mesh, &[0], delta, Some(1.0), ProportionalFalloff::Linear)
+            .unwrap();
+    let (smo, cnt_s) =
+        move_mesh_vertices_proportional(&mesh, &[0], delta, Some(1.0), ProportionalFalloff::Smooth)
+            .unwrap();
+    let (shp, cnt_p) =
+        move_mesh_vertices_proportional(&mesh, &[0], delta, Some(1.0), ProportionalFalloff::Sharp)
+            .unwrap();
+
+    assert_eq!(cnt_l, 2);
+    assert_eq!(cnt_s, 2);
+    assert_eq!(cnt_p, 2);
+    // Vertex 0 moves full delta; vertices at dist >= radius stay untouched
+    for m in [&lin, &smo, &shp] {
+        assert!((m.vertices[0].y - 1.0).abs() < 1e-5);
+        assert!((m.vertices[2].y - 0.0).abs() < 1e-5);
+        assert!((m.vertices[3].y - 0.0).abs() < 1e-5);
+    }
+    // At u = 0.5: Linear = 0.5, Smooth = 0.5, Sharp = 0.25
+    assert!((lin.vertices[1].y - 0.5).abs() < 1e-5);
+    assert!((smo.vertices[1].y - 0.5).abs() < 1e-5);
+    assert!((shp.vertices[1].y - 0.25).abs() < 1e-5);
+
+    // At u = 0.25: Smooth (0.84375) > Linear (0.75) > Sharp (0.5625)
+    mesh.vertices[1] = Vec3::new(0.25, 0.0, 0.0);
+    let (lin2, _) =
+        move_mesh_vertices_proportional(&mesh, &[0], delta, Some(1.0), ProportionalFalloff::Linear)
+            .unwrap();
+    let (smo2, _) =
+        move_mesh_vertices_proportional(&mesh, &[0], delta, Some(1.0), ProportionalFalloff::Smooth)
+            .unwrap();
+    let (shp2, _) =
+        move_mesh_vertices_proportional(&mesh, &[0], delta, Some(1.0), ProportionalFalloff::Sharp)
+            .unwrap();
+    assert!(smo2.vertices[1].y > lin2.vertices[1].y);
+    assert!(lin2.vertices[1].y > shp2.vertices[1].y);
+}
+
+#[test]
+fn te3_tier_aware_primitives_sub_5mm_precision_and_preflight_coarse_warning() {
+    use crate::mesh::pipeline::preflight_check_scene_with_options;
+    use crate::scene::{GroupPath, GroupTypeFile, RenderRefEntry, SceneState};
+
+    const { assert!(MIN_PRIMITIVE_SIZE <= 0.0005) };
+    let mat = PaletteIndex::new(4).unwrap();
+
+    // 1. Sub-5mm cylinder preserves real millimeter dimensions and validates cleanly
+    let tiny = create_primitive_with_options(
+        PrimitiveKind::Cylinder,
+        0.0022,
+        mat,
+        GroupTypeFile::MidHighPoly,
+        PrimitiveOptions {
+            segments: Some(24),
+            ..PrimitiveOptions::default()
+        },
+    );
+    let (lo, hi) = tiny.bounds();
+    assert!(((hi.y - lo.y) - 0.0022).abs() < 1e-6);
+    assert_eq!(tiny.vertices.len(), 48);
+    assert_eq!(tiny.faces.len(), 26);
+    assert_eq!(tiny.primitive_segments, Some(24));
+    assert!(tiny.smooth_shading);
+    assert_eq!(tiny.auto_smooth_angle_deg, Some(45.0));
+    let topo = crate::mesh::validate_mesh_topology(&tiny);
+    assert!(topo.is_clean, "sub-5mm cylinder must be clean: {topo:?}");
+    assert_eq!(topo.degenerate_normals, 0);
+
+    // 2. Tier defaults differ across LowPoly vs MidHighPoly on curved primitives
+    let low_cyl = create_primitive_with_options(
+        PrimitiveKind::Cylinder,
+        1.0,
+        mat,
+        GroupTypeFile::LowPoly,
+        PrimitiveOptions::default(),
+    );
+    assert_eq!(low_cyl.primitive_segments, Some(8));
+    assert!(!low_cyl.smooth_shading);
+    assert_eq!(low_cyl.auto_smooth_angle_deg, None);
+
+    let hi_cyl = create_primitive_with_options(
+        PrimitiveKind::Cylinder,
+        1.0,
+        mat,
+        GroupTypeFile::MidHighPoly,
+        PrimitiveOptions::default(),
+    );
+    assert_eq!(hi_cyl.primitive_segments, Some(32));
+    assert!(hi_cyl.smooth_shading);
+    assert_eq!(hi_cyl.auto_smooth_angle_deg, Some(45.0));
+
+    for kind in [
+        PrimitiveKind::Cone,
+        PrimitiveKind::Sphere,
+        PrimitiveKind::Torus,
+        PrimitiveKind::Capsule,
+    ] {
+        let custom = create_primitive_with_options(
+            kind,
+            1.0,
+            mat,
+            GroupTypeFile::MidPoly,
+            PrimitiveOptions {
+                segments: Some(20),
+                smooth_shading: Some(true),
+                auto_smooth_angle_deg: Some(Some(38.0)),
+                ..PrimitiveOptions::default()
+            },
+        );
+        assert_eq!(custom.primitive_segments, Some(20));
+        assert!(custom.smooth_shading);
+        assert_eq!(custom.auto_smooth_angle_deg, Some(38.0));
+    }
+
+    // 3. Preflight warns when coarse primitive (segments <= 8) is used in mid-poly / mid-high-poly
+    let mut scene = SceneState::default();
+    let root = GroupPath::single_asset_root();
+    scene.render_refs.insert(
+        root.clone(),
+        RenderRefEntry::new(root, GroupTypeFile::MidHighPoly),
+    );
+    let coarse = create_primitive_with_options(
+        PrimitiveKind::Cylinder,
+        1.0,
+        mat,
+        GroupTypeFile::MidHighPoly,
+        PrimitiveOptions {
+            segments: Some(8),
+            ..PrimitiveOptions::default()
+        },
+    );
+    let mut history = crate::HistoryStack::default();
+    history
+        .execute(
+            &mut scene,
+            crate::Command::ImportLowPolyMesh {
+                name: "CoarseCyl".into(),
+                mesh: Box::new(coarse),
+            },
+        )
+        .unwrap();
+    let report = preflight_check_scene_with_options(&scene, 250_000, 10, None);
+    assert!(
+        report
+            .issues
+            .iter()
+            .any(|i| i.code == "COARSE_PRIMITIVE_FOR_TIER"),
+        "expected COARSE_PRIMITIVE_FOR_TIER warning: {:?}",
+        report.issues
+    );
+}
+
+#[test]
+fn d05_d06_modifier_polyguard_nan_raycast_and_strict_enum_parsers() {
+    use crate::mesh::{
+        BillboardMode, BillboardStyle, BillboardTexturePreset, CsgOperation, DisplaceDirection,
+        DisplaceNoiseKind, MeshBridgeMode, MeshModifier, PreflightVramPreset, ProportionalFalloff,
+        VoxelRemeshMode,
+    };
+
+    // D05-01: evaluate_modifier_stack stops expanding when triangle count would exceed ABSOLUTE_POLYGUARD_MAX_TRIANGLES.
+    let cube = create_primitive(PrimitiveKind::Cube, 1.0, PaletteIndex::DEFAULT_ACTIVE);
+    let mods = vec![
+        MeshModifier::Solidify {
+            thickness: 0.05,
+            enabled: true,
+        };
+        24
+    ];
+    let evaluated = crate::mesh::evaluate_modifier_stack(&cube, &mods);
+    assert!(
+        evaluated.triangle_count() <= crate::mesh::polyguard::ABSOLUTE_POLYGUARD_MAX_TRIANGLES,
+        "modifier stack must respect ABSOLUTE_POLYGUARD_MAX_TRIANGLES, got {}",
+        evaluated.triangle_count()
+    );
+    assert!(evaluated.triangle_count() > cube.triangle_count());
+
+    // D05-02: raycast_mesh_hit rejects non-finite ray origin/direction.
+    assert!(raycast_mesh_hit(&cube, Vec3::new(f32::NAN, 0.0, 0.0), Vec3::Z).is_none());
+    assert!(raycast_mesh_hit(&cube, Vec3::ZERO, Vec3::new(0.0, f32::INFINITY, 0.0)).is_none());
+
+    // D05-03 & D06-01: All 11 mesh enum parsers allow ASCII spaces/tabs and reject \n, \r\n, NBSP, BOM, ZWSP.
+    assert_eq!(
+        BillboardMode::parse(" cylindrical\t"),
+        Some(BillboardMode::Cylindrical)
+    );
+    assert_eq!(BillboardMode::parse("cylindrical\n"), None);
+    assert_eq!(BillboardStyle::parse("\u{00A0}crossed"), None);
+    assert_eq!(BillboardTexturePreset::parse("flame\u{200B}"), None);
+    assert_eq!(
+        DisplaceNoiseKind::parse(" perlin "),
+        Some(DisplaceNoiseKind::Perlin)
+    );
+    assert_eq!(DisplaceNoiseKind::parse("perlin\r\n"), None);
+    assert_eq!(DisplaceDirection::parse("\u{FEFF}normal"), None);
+    assert_eq!(ProportionalFalloff::parse("smooth\n"), None);
+    assert_eq!(parse_facing_direction(" left\t"), Some(Vec3::X));
+    assert_eq!(parse_facing_direction("left\n"), None);
+    assert_eq!(PreflightVramPreset::parse("godot4\u{00A0}"), None);
+    assert_eq!(
+        MeshBridgeMode::parse(" edge_loop "),
+        Some(MeshBridgeMode::EdgeLoop)
+    );
+    assert_eq!(MeshBridgeMode::parse("edge_loop\n"), None);
+    assert_eq!(CsgOperation::parse("union\u{200B}"), None);
+    assert_eq!(VoxelRemeshMode::parse("\u{FEFF}greedy"), None);
+}

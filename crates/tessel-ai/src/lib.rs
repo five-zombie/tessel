@@ -1,4 +1,5 @@
 pub mod batch;
+pub mod change_session_store;
 pub mod chunk_store;
 pub mod direct;
 pub mod error;
@@ -9,9 +10,10 @@ pub mod tools;
 pub mod translator;
 
 pub use batch::{
-    infer_export_format, parse_batch_script, parse_export_preset, run_batch, BatchConfig,
-    BatchOperation, BatchReport,
+    infer_export_format, parse_batch_save_format, parse_batch_script, parse_export_preset,
+    run_batch, BatchConfig, BatchOperation, BatchReport, BatchSaveFormat,
 };
+pub use change_session_store::TesselChangeSessionStore;
 pub use chunk_store::ScreenshotChunkStore;
 pub use direct::{AiProviderKind, DirectAiConfig};
 pub use error::AiError;
@@ -22,4 +24,8 @@ pub use mcp::{
     McpProgressUpdate, McpServer, WORKSPACE_ID_HEADER,
 };
 pub use observability::{redact_header_value, redact_sensitive_text, LogDecision, LogRateLimiter};
-pub use tools::{parse_tool_modes, tool_definitions, tool_definitions_for_modes, ToolMode};
+pub use tools::{
+    apply_tier_constraints, legacy_tool_definitions, parse_tool_modes, schema_registry,
+    tool_definitions, tool_definitions_for_modes, tool_definitions_for_modes_and_tier, ToolMode,
+};
+pub use translator::resolve_grouped_tool_call;

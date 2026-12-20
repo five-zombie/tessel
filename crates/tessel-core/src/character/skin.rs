@@ -49,7 +49,11 @@ impl AutoSkinSolver {
         scale: f32,
         inv_weight_xform: Mat4,
     ) -> Option<Self> {
-        if export_rig.bones.is_empty() || weight_rig.bones.len() != export_rig.bones.len() {
+        if export_rig.bones.is_empty()
+            || weight_rig.bones.len() != export_rig.bones.len()
+            || !scale.is_finite()
+            || !inv_weight_xform.is_finite()
+        {
             return None;
         }
         let has_deform_bone = export_rig.bones.iter().any(|b| b.deform);
@@ -72,7 +76,7 @@ impl AutoSkinSolver {
                     bone_index_by_id.insert(bone.id, joint);
                     let local = Mat4::from_scale_rotation_translation(
                         bone.rest_local.scale,
-                        bone.rest_local.rotation,
+                        super::constraints::safe_quat_normalize(bone.rest_local.rotation),
                         bone.rest_local.translation * s,
                     );
                     local_by_id.insert(bone.id, (bone.parent, local));
@@ -457,7 +461,7 @@ impl SkinnedBoundsCache {
             if excluded_nodes.contains(&node_id) {
                 return false;
             }
-            if !rig.should_skin_node(node_id) {
+            if !rig.should_skin_node_in_scene(scene, node_id) {
                 return false;
             }
             if rig.node_parent_overrides.contains_key(&node_id) {
@@ -677,7 +681,9 @@ mod tests {
                 transform: crate::scene::Transform::default(),
             },
         );
-        scene.lowpoly_meshes.insert(node_id, mesh);
+        scene
+            .lowpoly_meshes
+            .insert(node_id, std::sync::Arc::new(mesh));
 
         let mut rig = CharacterRig::humanoid_template();
         let cache = SkinnedBoundsCache::from_scene(&scene, &rig).unwrap();
@@ -784,7 +790,9 @@ mod tests {
                 transform: crate::scene::Transform::default(),
             },
         );
-        scene.lowpoly_meshes.insert(node_id, mesh);
+        scene
+            .lowpoly_meshes
+            .insert(node_id, std::sync::Arc::new(mesh));
 
         let mut rig = CharacterRig::humanoid_template();
         rig.unrigged_nodes.insert(node_id);
@@ -793,5 +801,20 @@ mod tests {
             cache.sub_skeleton_min_y(&rig, "").is_none(),
             "unrigged nodes must not be sampled into SkinnedBoundsCache"
         );
+    }
+
+    #[test]
+    fn d08_01_auto_skin_solver_rejects_non_finite_scale_and_xform_and_normalizes_zero_quat() {
+        let mut rig = CharacterRig::humanoid_template();
+        assert!(AutoSkinSolver::from_rig(&rig, f32::NAN).is_none());
+        assert!(AutoSkinSolver::from_rig(&rig, f32::INFINITY).is_none());
+        let nan_mat = Mat4::from_translation(Vec3::new(f32::NAN, 0.0, 0.0));
+        assert!(AutoSkinSolver::from_rig_with_export_space(&rig, &rig, 1.0, nan_mat).is_none());
+
+        // Degenerate zero rest_local.rotation is normalized safely without producing NaN weights.
+        rig.bones[0].rest_local.rotation = glam::Quat::from_xyzw(0.0, 0.0, 0.0, 0.0);
+        let solver = AutoSkinSolver::from_rig(&rig, 1.0).expect("valid solver with zero quat");
+        let w = solver.weights_for_vertex(None, Vec3::new(0.0, 1.0, 0.0));
+        assert!(w.weights.iter().all(|v| v.is_finite()));
     }
 }

@@ -4,7 +4,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
     vec![
         json!({
             "name": "mesh_create_primitive",
-            "description": "Create a low-poly primitive mesh (cube, plane, cylinder, cone, sphere, torus, capsule) with optional world position, rotation_deg, scale, and vertical pivot anchor ('bottom' default, 'center', or 'top'). 'size' accepts either a scalar (>= 0.005) or [sx, sy, sz] non-uniform dimensions.",
+            "description": "Create a tier-aware primitive mesh (cube, plane, cylinder, cone, sphere, torus, capsule) with optional segments, smooth_shading, auto_smooth_angle_deg, world position, rotation_deg, scale, and vertical pivot anchor ('bottom' default, 'center', or 'top'). 'size' accepts either a scalar (>= 0.0005) or [sx, sy, sz] non-uniform dimensions.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -12,10 +12,13 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                     "kind": { "type": "string", "enum": ["cube", "plane", "cylinder", "cone", "sphere", "torus", "capsule"] },
                     "size": {
                         "oneOf": [
-                            { "type": "number", "minimum": 0.005 },
-                            { "type": "array", "items": { "type": "number", "minimum": 0.005 }, "minItems": 3, "maxItems": 3 }
+                            { "type": "number", "minimum": 0.0005 },
+                            { "type": "array", "items": { "type": "number", "minimum": 0.0005 }, "minItems": 3, "maxItems": 3 }
                         ]
                     },
+                    "segments": { "type": "integer", "minimum": 3, "maximum": 128, "description": "Radial segment count for curved primitives (cylinder, cone, sphere, torus, capsule); defaults to active Poly tier profile" },
+                    "smooth_shading": { "type": "boolean", "description": "Enable smooth vertex normals; defaults to active Poly tier profile for curved primitives" },
+                    "auto_smooth_angle_deg": { "type": ["number", "null"], "minimum": 0.0, "maximum": 180.0, "description": "Optional auto-smooth dihedral angle threshold in degrees (0..=180) or null to clear; defaults to active Poly tier profile" },
                     "anchor": { "type": "string", "enum": ["bottom", "center", "top"], "description": "Local vertical pivot anchor (default 'bottom': y in [0, size_y]; 'center': y in [-size_y/2, +size_y/2]; 'top': y in [-size_y, 0])" },
                     "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
                     "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "World position of the selected pivot anchor [x, y, z]" },
@@ -239,11 +242,12 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_fill_smart_material",
-            "description": "Generate and apply a procedural Smart Material Lite RGBA texture (base color + curvature-driven convex edge wear + AO/concavity cavity dirt) onto a Low-Poly mesh in one atomic undoable command.",
+            "description": "Generate and apply a procedural Smart Material RGBA texture (base color + curvature-driven convex edge wear + AO/concavity cavity dirt + optional procedural noise 'stone_grain'/'plaster'/'wood'/'organic_muscle', auto-normal/bump map, 3D triplanar projection, and built-in PBR preset) onto a Low-Poly mesh in one atomic undoable command.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer" },
+                    "preset": { "type": "string", "enum": ["stone_weathered", "terracotta", "dark_iron", "organic_matte", "water"], "description": "Optional built-in PBR preset seeding base color, material properties, and default noise/bump" },
                     "base_palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
                     "edge_palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
                     "cavity_palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
@@ -252,11 +256,57 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                     "cavity_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
                     "cavity_threshold": { "type": "number", "minimum": 0.05, "maximum": 1.0 },
                     "ao_darken": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-                    "resolution": { "type": "integer", "minimum": 16, "maximum": 1024 },
+                    "noise_kind": { "type": "string", "enum": ["none", "stone_grain", "plaster", "wood", "organic_muscle"], "description": "Procedural micro-surface noise generator (default 'none' unless implied by preset)" },
+                    "noise_scale": { "type": "number", "minimum": 0.25, "maximum": 128.0, "description": "Spatial frequency of procedural noise (default 8.0)" },
+                    "noise_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Procedural noise albedo modulation strength (default 0.35)" },
+                    "bump_strength": { "type": "number", "minimum": 0.0, "maximum": 4.0, "description": "Auto-generated tangent-space normal/bump intensity (0 disables; defaults to 0.65 when noise_kind != none)" },
+                    "triplanar": { "type": "boolean", "description": "Project procedural noise in 3D mesh-local triplanar space to avoid UV stretching (defaults to true when noise_kind != none)" },
+                    "triplanar_sharpness": { "type": "number", "minimum": 1.0, "maximum": 16.0, "description": "Triplanar axis blend sharpness exponent (default 4.0)" },
+                    "enable_gpu_triplanar": { "type": "boolean", "description": "Also enable real-time GPU world-space triplanar mapping on the mesh material (default false)" },
+                    "triplanar_scale": { "type": "number", "minimum": 0.05, "maximum": 64.0, "description": "World-space GPU triplanar tiling scale when enable_gpu_triplanar=true (default 1.0)" },
+                    "roughness_variation": { "type": "number", "minimum": 0.0, "maximum": 0.5, "description": "Micro-surface roughness variation factor (default 0.0)" },
+                    "seed": { "type": "integer", "minimum": 0, "description": "Deterministic procedural variation seed (default 0)" },
+                    "resolution": { "type": "integer", "minimum": 16, "maximum": 4096 },
                     "samples": { "type": "integer", "minimum": 4, "maximum": 64 },
                     "dilation_px": { "type": "integer", "minimum": 0, "maximum": 16 },
-                    "attach_ao": { "type": "boolean" }
+                    "attach_ao": { "type": "boolean" },
+                    "attach_normal": { "type": "boolean", "description": "Attach auto-generated normal/bump map to the mesh (default true when bump_strength > 0)" },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000, "description": "Optional Polycount Guard triangle safety ceiling (default 65536, max 250000)" }
                 }
+            }
+        }),
+        json!({
+            "name": "mesh_fill_pattern",
+            "description": "Generate and apply a procedural tiled pattern texture ('brick', 'shingles', 'cobblestone', or 'stripes') with auto-generated tangent-space normal/bump map and optional 3D triplanar bake or GPU world-space triplanar mapping onto a Low-Poly mesh in one atomic undoable command.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer" },
+                    "pattern": { "type": "string", "enum": ["brick", "shingles", "cobblestone", "stripes"], "description": "Procedural pattern kind" },
+                    "primary_palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "secondary_palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "mortar_palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "primary_hex": { "type": "string", "description": "Optional '#RRGGBB' primary tile color alternative to primary_palette_index" },
+                    "secondary_hex": { "type": "string", "description": "Optional '#RRGGBB' secondary tile color alternative to secondary_palette_index" },
+                    "mortar_hex": { "type": "string", "description": "Optional '#RRGGBB' mortar/seam color alternative to mortar_palette_index" },
+                    "repeat_x": { "type": "number", "minimum": 1.0, "maximum": 64.0, "description": "Horizontal tile repeats (default 6.0)" },
+                    "repeat_y": { "type": "number", "minimum": 1.0, "maximum": 64.0, "description": "Vertical tile repeats (default 6.0)" },
+                    "mortar_width": { "type": "number", "minimum": 0.0, "maximum": 0.45, "description": "Mortar/grout width fraction (default 0.08)" },
+                    "color_variation": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Per-tile deterministic color variation (default 0.25)" },
+                    "grain_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Surface micro-grain intensity inside tiles (default 0.15)" },
+                    "bump_strength": { "type": "number", "minimum": 0.0, "maximum": 4.0, "description": "Auto-generated normal/bump intensity (0 disables, default 1.2)" },
+                    "resolution": { "type": "integer", "minimum": 16, "maximum": 4096, "description": "Texture resolution in pixels (default 256)" },
+                    "seed": { "type": "integer", "minimum": 0, "description": "Deterministic variation seed (default 0)" },
+                    "angle_deg": { "type": "number", "minimum": -360.0, "maximum": 360.0, "description": "Pattern rotation angle in degrees (default 0.0)" },
+                    "triplanar": { "type": "boolean", "description": "Bake pattern in 3D mesh-local triplanar space across UV islands (default false)" },
+                    "gpu_triplanar": { "type": "boolean", "description": "Enable GPU world-space triplanar mapping on the mesh material so the seamless tile repeats without UV stretching (default false)" },
+                    "triplanar_scale": { "type": "number", "minimum": 0.05, "maximum": 64.0, "description": "GPU triplanar tiling scale when gpu_triplanar=true (default 1.0)" },
+                    "triplanar_sharpness": { "type": "number", "minimum": 1.0, "maximum": 16.0, "description": "Triplanar axis blend sharpness exponent (default 4.0)" },
+                    "dilation_px": { "type": "integer", "minimum": 0, "maximum": 16, "description": "UV island border dilation when triplanar=true (default 4)" },
+                    "attach_normal": { "type": "boolean", "description": "Attach auto-generated normal map to mesh (default true when bump_strength > 0)" },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000, "description": "Optional Polycount Guard triangle safety ceiling (default 65536, max 250000)" }
+                },
+                "required": ["pattern"]
             }
         }),
         json!({
@@ -285,14 +335,14 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_bake_maps",
-            "description": "Deterministically bake CPU surface maps (Ambient Occlusion, Curvature, Thickness, tangent-space Normal) up to 4096px in UV space for a Low-Poly mesh. Optionally saves PNGs to the export directory and attaches baked AO/Normal maps to the mesh.",
+            "description": "Deterministically bake CPU surface maps (Ambient Occlusion, Curvature, Thickness, tangent-space Normal, and Phase D2d Single-Bounce GI 'lightmap' texture or per-vertex 'vertex_gi' COLOR_0) up to 4096px in UV space for a Low-Poly mesh. Optionally saves PNGs to the export directory and attaches baked AO/Normal/Lightmap/VertexGI to the mesh.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer" },
                     "maps": {
                         "type": "array",
-                        "items": { "type": "string", "enum": ["ao", "curvature", "thickness", "normal"] }
+                        "items": { "type": "string", "enum": ["ao", "curvature", "thickness", "normal", "lightmap", "vertex_gi"] }
                     },
                     "resolution": { "type": "integer", "minimum": 16, "maximum": 4096 },
                     "samples": { "type": "integer", "minimum": 4, "maximum": 64 },
@@ -301,7 +351,15 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                     "dilation_px": { "type": "integer", "minimum": 0, "maximum": 16 },
                     "output_prefix": { "type": "string" },
                     "attach_ao": { "type": "boolean" },
-                    "attach_normal": { "type": "boolean" }
+                    "attach_normal": { "type": "boolean" },
+                    "attach_lightmap": { "type": "boolean", "description": "Attach baked GI lightmap texture to mesh for live viewport preview & .glb export (default true)" },
+                    "attach_vertex_gi": { "type": "boolean", "description": "Write baked per-vertex GI into mesh COLOR_0 vertex colors (default true)" },
+                    "direct_intensity": { "type": "number", "minimum": 0.0, "maximum": 4.0, "description": "Direct sun + point/spot light multiplier for GI bake (default 1.0)" },
+                    "bounce_intensity": { "type": "number", "minimum": 0.0, "maximum": 4.0, "description": "Single-bounce indirect diffuse & emissive color bleed multiplier for GI bake (default 1.0)" },
+                    "sky_intensity": { "type": "number", "minimum": 0.0, "maximum": 4.0, "description": "Sky hemisphere visibility multiplier for GI bake (default 1.0)" },
+                    "include_scene_occluders": { "type": "boolean", "description": "Include all visible scene meshes and voxel volumes as GI shadow casters and bounce reflectors (default true)" },
+                    "lightmap_intensity": { "type": "number", "minimum": 0.0, "maximum": 4.0, "description": "Optional material lightmap preview intensity override applied when attaching lightmap" },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000, "description": "Optional Polycount Guard triangle safety ceiling (default 65536, max 250000)" }
                 }
             }
         }),
@@ -358,7 +416,7 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_paint_spot",
-            "description": "Paint a circular spot onto a Low-Poly mesh's RGBA texture at a 3D surface point+normal (or direct UV), with optional X mirror symmetry, seam-crossing 3D brush (`across_seams`/`radius_world`), and camera-ray visibility culling (`camera_pos`) so strokes never bleed onto back-facing or occluded geometry.",
+            "description": "Paint a circular spot onto a Low-Poly mesh's RGBA texture at a 3D surface point+normal (or direct UV), with optional soft radial falloff ('falloff', 'hardness', 'opacity'), X mirror symmetry, seam-crossing 3D brush ('across_seams'/'radius_world'), and camera-ray visibility culling ('camera_pos') so strokes never bleed onto back-facing or occluded geometry (Phase D2b).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -371,7 +429,10 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                     "across_seams": { "type": "boolean" },
                     "camera_pos": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
-                    "mirror_x": { "type": "boolean" }
+                    "mirror_x": { "type": "boolean" },
+                    "falloff": { "type": "string", "enum": ["constant", "smooth", "linear", "sharp"], "description": "Radial edge falloff curve: 'constant' (hard disc default), 'smooth' (airbrush), 'linear', or 'sharp'" },
+                    "hardness": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Inner full-strength core ratio (0.0..=1.0; defaults to 1.0 for 'constant', 0.0 for soft falloff; setting <1.0 auto-enables smooth falloff)" },
+                    "opacity": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Brush opacity multiplier (0.0..=1.0, default 1.0)" }
                 },
                 "required": ["palette_index"]
             }
@@ -419,89 +480,114 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_subdivide_face",
-            "description": "Locally subdivide one Low-Poly face into N quads around its centroid and edge midpoints (adds local joint/face topology density without subdividing the whole mesh).",
+            "description": "Locally subdivide one or more Low-Poly faces into N quads around centroid and edge midpoints. Target via explicit 'face_id' OR spatial filter ('normal_dir', 'facing', 'y_range').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer", "minimum": 1 },
-                    "face_id": { "type": "integer", "minimum": 0 }
-                },
-                "required": ["face_id"]
+                    "face_id": { "type": "integer", "minimum": 0 },
+                    "normal_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Spatial filter: select faces whose outward normal aligns within 45° of [nx, ny, nz]" },
+                    "facing": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z", "top", "bottom", "front", "back", "left", "right"], "description": "Spatial filter: cardinal normal direction" },
+                    "y_range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Spatial filter: inclusive local Y centroid range [y_min, y_max]" }
+                }
             }
         }),
         json!({
             "name": "mesh_inspect",
-            "description": "Inspect a Low-Poly mesh's bounding box and list its faces (face_id, center [x,y,z], outward normal [nx,ny,nz]) for targeted extrude, inset, translate_face, or paint_spot.",
+            "description": "Inspect a Low-Poly mesh's bounding box, shading/auto-smooth state, modifier count, and faces (optionally filtered by normal_dir, facing, or y_range).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "node_id": { "type": "integer", "minimum": 1 }
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "normal_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "facing": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z", "top", "bottom", "front", "back", "left", "right"] },
+                    "y_range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
                 }
             }
         }),
         json!({
             "name": "mesh_extrude_face",
-            "description": "Extrude a Low-Poly face outward (distance > 0) or inward (distance < 0) along its face normal, creating side quads (ideal for pockets, flaps, straps, details).",
+            "description": "Extrude one or more Low-Poly faces outward (distance > 0) or inward (distance < 0) along face normal, with optional live X-symmetry ('mirror_x': true). Target via explicit 'face_id' OR spatial filter ('normal_dir', 'facing', 'y_range').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer", "minimum": 1 },
                     "face_id": { "type": "integer", "minimum": 0 },
-                    "distance": { "type": "number" }
+                    "distance": { "type": "number" },
+                    "mirror_x": { "type": "boolean", "description": "Live X-symmetry: simultaneously extrude each target face's X-mirrored counterpart across x=0 with shared center seams (default false)" },
+                    "normal_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "facing": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z", "top", "bottom", "front", "back", "left", "right"] },
+                    "y_range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
                 },
-                "required": ["face_id", "distance"]
+                "required": ["distance"]
             }
         }),
         json!({
             "name": "mesh_inset_face",
-            "description": "Inset a Low-Poly face toward its center by factor (0.05..0.9) and create border quads (ideal for bevels, seams, zippers, panels before extruding).",
+            "description": "Inset one or more Low-Poly faces toward centroid by factor (0.05..0.9), with optional live X-symmetry ('mirror_x': true). Target via explicit 'face_id' OR spatial filter ('normal_dir', 'facing', 'y_range').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer", "minimum": 1 },
                     "face_id": { "type": "integer", "minimum": 0 },
-                    "factor": { "type": "number", "minimum": 0.05, "maximum": 0.9 }
+                    "factor": { "type": "number", "minimum": 0.05, "maximum": 0.9 },
+                    "mirror_x": { "type": "boolean", "description": "Live X-symmetry: simultaneously inset each target face's X-mirrored counterpart across x=0 (default false)" },
+                    "normal_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "facing": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z", "top", "bottom", "front", "back", "left", "right"] },
+                    "y_range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
                 },
-                "required": ["face_id", "factor"]
+                "required": ["factor"]
             }
         }),
         json!({
             "name": "mesh_list_vertices",
-            "description": "List Low-Poly vertex indices and positions (paginated; use to target mesh_move_vertices / mesh_set_vertex precisely).",
+            "description": "List Low-Poly vertex indices and positions (paginated; optionally filtered by normal_dir, facing, or y_range).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer" },
                     "offset": { "type": "integer", "minimum": 0 },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 512 }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 512 },
+                    "normal_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "facing": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z", "top", "bottom", "front", "back", "left", "right"] },
+                    "y_range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
                 },
                 "required": []
             }
         }),
         json!({
             "name": "mesh_translate_face",
-            "description": "Translate all vertices of a selected Low-Poly face by a 3D delta [dx, dy, dz].",
+            "description": "Translate all unique vertices of one or more Low-Poly faces by a 3D delta [dx, dy, dz]. Target via explicit 'face_id' OR spatial filter ('normal_dir', 'facing', 'y_range').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer" },
                     "face_id": { "type": "integer", "minimum": 0 },
-                    "delta": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                    "delta": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "normal_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "facing": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z", "top", "bottom", "front", "back", "left", "right"] },
+                    "y_range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
                 },
-                "required": ["face_id", "delta"]
+                "required": ["delta"]
             }
         }),
         json!({
             "name": "mesh_move_vertices",
-            "description": "Move an explicit list of Low-Poly vertices by a 3D delta [dx, dy, dz] (per-vertex editing for precise 1:1 shaping).",
+            "description": "Move Low-Poly vertices by a 3D delta [dx, dy, dz] with optional live X-symmetry ('mirror_x': true), spatial filter ('normal_dir', 'facing', 'y_range'), and proportional editing ('falloff_radius', 'falloff_type': smooth/linear/sharp) (Phase D1d/D2a).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer" },
                     "vertex_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 1 },
-                    "delta": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                    "delta": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "mirror_x": { "type": "boolean", "description": "Live X-symmetry: move each vertex's X-mirrored counterpart by [-dx, dy, dz] and keep x=0 seam vertices centered (default false)" },
+                    "falloff_radius": { "type": "number", "minimum": 0.0001, "description": "Optional proportional editing influence radius in local meters" },
+                    "falloff_type": { "type": "string", "enum": ["smooth", "linear", "sharp"], "description": "Proportional editing distance curve (default 'smooth')" },
+                    "normal_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "facing": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z", "top", "bottom", "front", "back", "left", "right"] },
+                    "y_range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
                 },
-                "required": ["vertex_ids", "delta"]
+                "required": ["delta"]
             }
         }),
         json!({
@@ -542,15 +628,18 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_set_face_material",
-            "description": "Assign a palette_index color to one or more faces on a Low-Poly mesh (enables multi-color unified meshes without splitting nodes).",
+            "description": "Assign a palette_index color to faces on a Low-Poly mesh via explicit 'face_ids' OR spatial filter ('normal_dir', 'facing', 'y_range').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer" },
                     "face_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 1 },
-                    "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 }
+                    "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "normal_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "facing": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z", "top", "bottom", "front", "back", "left", "right"] },
+                    "y_range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
                 },
-                "required": ["face_ids", "palette_index"]
+                "required": ["palette_index"]
             }
         }),
         json!({
@@ -641,12 +730,15 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_flip_normals",
-            "description": "Reverse face winding (flip outward normals) on all faces of a Low-Poly mesh or on explicit face_ids to fix inside-out faces.",
+            "description": "Reverse face winding (flip outward normals) on all faces, explicit face_ids, or faces matched by spatial filter ('normal_dir', 'facing', 'y_range').",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer" },
-                    "face_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 1 }
+                    "face_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 1 },
+                    "normal_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "facing": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z", "top", "bottom", "front", "back", "left", "right"] },
+                    "y_range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
                 }
             }
         }),
@@ -730,12 +822,13 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_smooth_subdivide",
-            "description": "Apply Catmull-Clark smooth subdivision to round sharp edges on a Low-Poly mesh (1-3 iterations).",
+            "description": "Apply Catmull-Clark smooth subdivision to round sharp edges on a Low-Poly mesh (1-3 iterations), protected by the Polycount Guard (structured warnings and safe triangle cap).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer" },
-                    "iterations": { "type": "integer", "minimum": 1, "maximum": 3 }
+                    "iterations": { "type": "integer", "minimum": 1, "maximum": 3 },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000, "description": "Optional Polycount Guard triangle safety ceiling (default 65536, max 250000; further bounded by active group type_file)" }
                 }
             }
         }),
@@ -752,23 +845,24 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_set_shading",
-            "description": "Toggle smooth vertex-normal shading (true = Shade Smooth, false = Flat) on a Low-Poly mesh.",
+            "description": "Configure smooth/flat shading and optional angle-based Auto-Smooth normal splitting ('auto_smooth_angle_deg', e.g. 35..45 degrees) on a Low-Poly mesh (Phase D1c).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer" },
-                    "smooth": { "type": "boolean" }
-                },
-                "required": ["smooth"]
+                    "smooth": { "type": "boolean", "description": "Enable smooth vertex-normal shading (defaults to true when auto_smooth_angle_deg is supplied)" },
+                    "auto_smooth_angle_deg": { "type": ["number", "null"], "minimum": 0.0, "maximum": 180.0, "description": "Optional dihedral angle threshold in degrees (e.g. 35..45); edges sharper than this split normals to stay crisp. Pass null to clear." }
+                }
             }
         }),
         json!({
             "name": "mesh_set_material",
-            "description": "Set PBR & optical material properties (metallic 0..1, roughness 0.05..1, emissive [r,g,b] 0..1, emissive_intensity 0..20, transmission 0..1, ior 1..2.5, double_sided, cast_shadow, receive_shadow) on a Low-Poly mesh.",
+            "description": "Set PBR & optical material properties (optional built-in preset, metallic 0..1, roughness 0.05..1, emissive [r,g,b] 0..1, emissive_intensity 0..20, transmission 0..1, ior 1..2.5, double_sided, cast_shadow, receive_shadow, wrap/SSS, Fresnel/dissolve, and world-space triplanar mapping) on a Low-Poly mesh.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer" },
+                    "preset": { "type": "string", "enum": ["stone_weathered", "terracotta", "dark_iron", "organic_matte", "water"], "description": "Optional built-in PBR material preset applied before explicit field overrides" },
                     "metallic": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
                     "roughness": { "type": "number", "minimum": 0.05, "maximum": 1.0 },
                     "emissive": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
@@ -780,7 +874,18 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                     "receive_shadow": { "type": "boolean", "description": "Whether this mesh receives shadows from the directional shadow map (default true)" },
                     "alpha_mode": { "type": "string", "enum": ["opaque", "mask", "blend"], "description": "glTF 2.0 alphaMode (default opaque)" },
                     "alpha_cutoff": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Alpha cutoff threshold when alpha_mode is 'mask' (default 0.5)" },
-                    "unlit": { "type": "boolean", "description": "Export with glTF KHR_materials_unlit extension for stylized/NPR shading (default false)" }
+                    "unlit": { "type": "boolean", "description": "Export with glTF KHR_materials_unlit extension for stylized/NPR shading (default false)" },
+                    "wrap_sss_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Wrap lighting / cheap subsurface scattering strength (0.0..=1.0)" },
+                    "sss_tint": { "type": "array", "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }, "minItems": 3, "maxItems": 3, "description": "Warm subsurface tint RGB [r,g,b] in 0.0..=1.0" },
+                    "fresnel_fade_power": { "type": "number", "minimum": 0.0, "maximum": 8.0, "description": "Fresnel soft-edge alpha falloff power (0.0 = disabled, 0.0..=8.0)" },
+                    "dissolve_noise_scale": { "type": "number", "minimum": 0.5, "maximum": 64.0, "description": "3D procedural dissolve noise scale (0.5..=64.0, default 6.0)" },
+                    "dissolve_threshold": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Procedural noise dissolve clip threshold (0.0..=1.0)" },
+                    "triplanar_mapping": { "type": "boolean", "description": "Enable GPU world-space triplanar texture & normal projection on custom-textured meshes (default false)" },
+                    "triplanar_scale": { "type": "number", "minimum": 0.05, "maximum": 64.0, "description": "World-space triplanar tiling frequency in cycles/meter (0.05..=64.0, default 1.0)" },
+                    "triplanar_sharpness": { "type": "number", "minimum": 1.0, "maximum": 16.0, "description": "Triplanar axis blend sharpness exponent (1.0..=16.0, default 4.0)" },
+                    "billboard_mode": { "type": "string", "enum": ["none", "cylindrical", "spherical"], "description": "GPU camera-facing billboard orientation mode: 'none' (default), 'cylindrical' (upright Y-axis), or 'spherical' (full 3D)" },
+                    "lightmap_intensity": { "type": "number", "minimum": 0.0, "maximum": 4.0, "description": "Preview intensity multiplier for an attached GI lightmap texture (0.0..=4.0, default 1.0)" },
+                    "clear_lightmap": { "type": "boolean", "description": "Remove any attached GI lightmap texture from this mesh (default false)" }
                 }
             }
         }),
@@ -1026,11 +1131,12 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_preflight",
-            "description": "Run unified pre-export QA gate (polycount budget, degenerate/non-manifold topology, missing UVs, texture resolution, duplicate node names) returning pass/warn/fail (v5.9).",
+            "description": "Run unified pre-export QA gate (polycount budget, degenerate/non-manifold topology, missing UVs, texture resolution, duplicate node names) plus Scene Budget & Performance Report (total/lowpoly/voxel triangles, unique draw calls, unique materials/textures, estimated texture memory bytes, and top_heavy_nodes) returning pass/warn/fail (v5.9, Phase D3b).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 500000 }
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000, "description": "Optional triangle budget ceiling (defaults to active tier cap: 10000/30000/100000/250000; max 250000)" },
+                    "top_n": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum number of top_heavy_nodes to return in the budget report (default 10)" }
                 }
             }
         }),
@@ -1093,12 +1199,12 @@ pub(super) fn mesh_tools() -> Vec<Value> {
         }),
         json!({
             "name": "mesh_sculpt_stroke",
-            "description": "Apply a deterministic organic sculpting brush stroke (smooth, inflate, grab, crease) with falloff curve (smooth, linear, sharp, constant), radius, strength, and optional mirror_x symmetry (Phase M2/S4).",
+            "description": "Apply a deterministic organic sculpting brush stroke (smooth, inflate, grab, crease, flatten, pinch, draw_sharp) with falloff curve (smooth, linear, sharp, constant), radius, strength, and optional mirror_x symmetry (Phase M2/S4/D2b).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node_id": { "type": "integer", "minimum": 1 },
-                    "brush": { "type": "string", "enum": ["smooth", "inflate", "grab", "crease"] },
+                    "brush": { "type": "string", "enum": ["smooth", "inflate", "grab", "crease", "flatten", "pinch", "draw_sharp"] },
                     "falloff": { "type": "string", "enum": ["smooth", "linear", "sharp", "constant"] },
                     "center": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "normal": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
@@ -1108,6 +1214,552 @@ pub(super) fn mesh_tools() -> Vec<Value> {
                     "mirror_x": { "type": "boolean" }
                 },
                 "required": ["brush", "center", "radius"]
+            }
+        }),
+        json!({
+            "name": "mesh_array_linear",
+            "description": "Repeat a Low-Poly mesh along a linear step (count, offset, optional rotation_step_deg and scale_step) using GPU 'instances' (default), separate shared-mesh 'nodes', or 'merge' baked geometry (Phase D1b).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "count": { "type": "integer", "minimum": 2, "maximum": 256, "description": "Total elements including the source element (2..=256)" },
+                    "offset": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Step translation [dx, dy, dz] between consecutive elements" },
+                    "rotation_step_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional incremental Euler rotation [rx, ry, rz] in degrees per step" },
+                    "scale_step": { "type": "array", "items": { "type": "number", "minimum": 0.01 }, "minItems": 3, "maxItems": 3, "description": "Optional multiplicative scale step [sx, sy, sz] per copy (default [1, 1, 1])" },
+                    "mode": { "type": "string", "enum": ["instances", "nodes", "merge"], "description": "Output mode: 'instances' (default, 1 GPU draw call), 'nodes' (duplicated scene nodes), or 'merge' (baked single mesh)" }
+                },
+                "required": ["count", "offset"]
+            }
+        }),
+        json!({
+            "name": "mesh_array_radial",
+            "description": "Repeat a Low-Poly mesh around a circle or arc (count, radius, center, start_angle_deg, angle_deg, axis, align_to_arc) using GPU 'instances' (default), separate 'nodes', or 'merge' baked geometry (Phase D1b).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "count": { "type": "integer", "minimum": 2, "maximum": 256, "description": "Total elements around the circle/arc (2..=256)" },
+                    "radius": { "type": "number", "minimum": 0.0, "description": "Radius from center in meters" },
+                    "center": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Center of the ring/arc [x, y, z] (default [0, 0, 0])" },
+                    "start_angle_deg": { "type": "number", "description": "Starting angle in degrees (default 0.0)" },
+                    "angle_deg": { "type": "number", "description": "Total angular sweep in degrees (default 360.0)" },
+                    "axis": { "type": "string", "enum": ["x", "y", "z"], "description": "Rotation axis (default 'y')" },
+                    "align_to_arc": { "type": "boolean", "description": "Rotate each copy to follow the arc orientation (default true)" },
+                    "include_end": { "type": "boolean", "description": "Include endpoint at start+angle_deg even on a 360° sweep (default false)" },
+                    "mode": { "type": "string", "enum": ["instances", "nodes", "merge"], "description": "Output mode: 'instances' (default, 1 GPU draw call), 'nodes' (duplicated scene nodes), or 'merge' (baked single mesh)" }
+                },
+                "required": ["count", "radius"]
+            }
+        }),
+        json!({
+            "name": "mesh_loop_cut",
+            "description": "Insert one or more parallel loop cuts across a quad edge ring on a Low-Poly mesh, preserving outward winding, materials, and UVs. Select the ring by 'edge' [v0, v1], 'face_id' + 'edge_index', or 'axis' ('x'|'y'|'z') with optional 'position' (Phase D1c).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "edge": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 2, "maxItems": 2, "description": "Explicit quad edge [v0, v1] seeding the loop cut ring" },
+                    "face_id": { "type": "integer", "minimum": 0, "description": "Quad face index (paired with edge_index)" },
+                    "edge_index": { "type": "integer", "minimum": 0, "maximum": 3, "description": "Edge slot 0..=3 within face_id (default 0)" },
+                    "axis": { "type": "string", "enum": ["x", "y", "z"], "description": "Automatically pick the quad ring whose cut edges align with this axis" },
+                    "position": { "type": "number", "description": "Optional coordinate along 'axis' to disambiguate among multiple parallel rings" },
+                    "cuts": { "type": "integer", "minimum": 1, "maximum": 16, "description": "Number of parallel loop cuts (default 1)" },
+                    "factor": { "type": "number", "minimum": 0.05, "maximum": 0.95, "description": "Slide factor along the cut edges (0.5 = centered)" }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_displace_noise",
+            "description": "Displace Low-Poly mesh vertices using deterministic 3D Perlin or Simplex fBm noise for rocks, steam/clouds, and organic contours, with optional vertex/spatial filtering (Phase D1c).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "strength": { "type": "number", "minimum": -10.0, "maximum": 10.0, "description": "Displacement amplitude in local meters (default 0.15)" },
+                    "scale": { "type": "number", "minimum": 0.01, "maximum": 100.0, "description": "Spatial noise frequency (default 2.0)" },
+                    "octaves": { "type": "integer", "minimum": 1, "maximum": 6, "description": "fBm octave count (default 3)" },
+                    "persistence": { "type": "number", "minimum": 0.1, "maximum": 1.0, "description": "Octave amplitude decay (default 0.5)" },
+                    "lacunarity": { "type": "number", "minimum": 1.1, "maximum": 4.0, "description": "Octave frequency multiplier (default 2.0)" },
+                    "seed": { "type": "integer", "minimum": 0, "description": "Deterministic noise seed (default 0)" },
+                    "noise_type": { "type": "string", "enum": ["perlin", "simplex"], "description": "3D noise algorithm (default 'perlin')" },
+                    "direction": { "type": "string", "enum": ["normal", "xyz", "x", "y", "z"], "description": "Displacement direction (default 'normal')" },
+                    "vertex_ids": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 1 },
+                    "normal_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "facing": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z", "top", "bottom", "front", "back", "left", "right"] },
+                    "y_range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_list_modifiers",
+            "description": "List all non-destructive modifiers currently attached to a Low-Poly mesh's modifier stack with indices and parameters (Phase D1d).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_remove_modifier",
+            "description": "Remove one modifier at zero-based 'index' from a Low-Poly mesh's non-destructive modifier stack (Phase D1d).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "index": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["index"]
+            }
+        }),
+        json!({
+            "name": "mesh_apply_modifiers",
+            "description": "Evaluate and permanently bake all enabled modifiers in a Low-Poly mesh's stack into its base geometry, clearing the stack (undoable) (Phase D1d).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_boolean",
+            "description": "Perform a manifold-safe CSG Boolean ('union', 'difference', or 'intersection') between target and operand Low-Poly meshes in target local space, preserving per-face materials (undoable). Ideal for arched gates, doorway cutouts, and sculpted eye/mouth sockets (Phase D2a).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "operation": { "type": "string", "enum": ["union", "difference", "intersection"], "description": "Boolean solid operation: 'union' (A U B), 'difference' (A \\ B), or 'intersection' (A ∩ B)" },
+                    "target_node_id": { "type": "integer", "minimum": 1, "description": "Primary mesh node ID (A)" },
+                    "target_node_name": { "type": "string", "description": "Exact name or unique glob pattern of primary mesh A" },
+                    "operand_node_id": { "type": "integer", "minimum": 1, "description": "Secondary/cutter mesh node ID (B)" },
+                    "operand_node_name": { "type": "string", "description": "Exact name or unique glob pattern of cutter mesh B" },
+                    "delete_operand": { "type": "boolean", "description": "Delete operand node after boolean (default true when mutating target in place, false when output_name is set)" },
+                    "output_name": { "type": "string", "description": "Optional name for a newly created output node instead of replacing target_node_id in place" }
+                },
+                "required": ["operation"]
+            }
+        }),
+        json!({
+            "name": "mesh_bridge",
+            "description": "Bridge/stitch two edge loops ('mode': 'edge_loop', explicit or auto-opened facing caps across two meshes or within one mesh) OR fuse two meshes with a local SDF smooth-min voxel-remesh union ('mode': 'voxel_remesh') for seamless organic head/neck/shoulder transitions (undoable) (Phase D2a).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["edge_loop", "voxel_remesh"], "description": "Stitching strategy: 'edge_loop' (default) or 'voxel_remesh' (organic smooth-min SDF Surface Nets union)" },
+                    "target_node_id": { "type": "integer", "minimum": 1, "description": "Primary Low-Poly mesh node ID" },
+                    "target_node_name": { "type": "string", "description": "Exact name or unique glob pattern of primary mesh" },
+                    "other_node_id": { "type": "integer", "minimum": 1, "description": "Second Low-Poly mesh node ID (required for 'voxel_remesh'; optional for single-mesh 'edge_loop')" },
+                    "other_node_name": { "type": "string", "description": "Exact name or unique glob pattern of second mesh" },
+                    "loop_a": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 3, "description": "Optional ordered vertex indices for edge loop A on target mesh ('edge_loop' mode)" },
+                    "loop_b": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 3, "description": "Optional ordered vertex indices for edge loop B on other mesh or target mesh ('edge_loop' mode)" },
+                    "segments": { "type": "integer", "minimum": 1, "maximum": 16, "description": "Longitudinal quad ring subdivisions in 'edge_loop' mode (default 2)" },
+                    "smoothness": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Hermite profile blend weight in 'edge_loop' mode (default 0.35)" },
+                    "resolution": { "type": "integer", "minimum": 8, "maximum": 64, "description": "Voxel grid resolution along longest axis in 'voxel_remesh' mode (default 28)" },
+                    "blend_radius": { "type": "number", "minimum": 0.0, "maximum": 5.0, "description": "Organic smooth-minimum fillet radius in meters in 'voxel_remesh' mode (default 0.08)" },
+                    "smooth_iterations": { "type": "integer", "minimum": 0, "maximum": 10, "description": "Volume-preserving Taubin smoothing passes (default 2)" },
+                    "palette_index": { "type": "integer", "minimum": 1, "maximum": 255, "description": "Optional palette index override for bridge faces" },
+                    "delete_other": { "type": "boolean", "description": "Delete other_node_id after bridging (default true when mutating target in place, false when output_name is set)" },
+                    "output_name": { "type": "string", "description": "Optional name for a newly created output node instead of replacing target_node_id in place" },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000, "description": "Optional Polycount Guard triangle safety ceiling (default 65536, max 250000)" }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_create_billboard",
+            "description": "Create a lightweight crossed-plane or camera-facing alpha-textured billboard card ('crossed', 'camera_cylindrical', 'camera_spherical') with procedural alpha presets ('soft_puff', 'foliage', 'flame', 'radial_glow', 'solid') for steam, dust, fire, or lush foliage (Phase D2b).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Node name (default 'Billboard')" },
+                    "width": { "type": "number", "minimum": 0.01, "maximum": 100.0, "description": "Card width in meters (default 1.0)" },
+                    "height": { "type": "number", "minimum": 0.01, "maximum": 100.0, "description": "Card height in meters (default 1.0)" },
+                    "style": { "type": "string", "enum": ["crossed", "camera_cylindrical", "camera_spherical"], "description": "Geometry/facing mode: 'crossed' (default, 2-4 intersecting cards), 'camera_cylindrical' (upright Y-axis billboard), or 'camera_spherical' (full 3D camera-facing)" },
+                    "planes": { "type": "integer", "minimum": 2, "maximum": 4, "description": "Number of intersecting vertical planes for 'crossed' style (default 2)" },
+                    "anchor": { "type": "string", "enum": ["bottom", "center", "top"], "description": "Vertical pivot anchor (default 'bottom' for crossed/cylindrical, 'center' for spherical)" },
+                    "palette_index": { "type": "integer", "minimum": 1, "maximum": 255, "description": "Base palette color index (default 2)" },
+                    "secondary_palette_index": { "type": "integer", "minimum": 1, "maximum": 255, "description": "Optional secondary highlight/core palette color index" },
+                    "preset": { "type": "string", "enum": ["soft_puff", "foliage", "flame", "radial_glow", "solid"], "description": "Procedural alpha texture preset (default 'soft_puff')" },
+                    "texture_size": { "type": "integer", "minimum": 32, "maximum": 512, "description": "Generated alpha texture resolution in pixels (default 128)" },
+                    "alpha_mode": { "type": "string", "enum": ["opaque", "mask", "blend"], "description": "Optional alpha mode override" },
+                    "alpha_cutoff": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Alpha cutoff threshold when alpha_mode is 'mask' (default 0.45)" },
+                    "opacity": { "type": "number", "minimum": 0.01, "maximum": 1.0, "description": "Texture alpha opacity multiplier (0.01..=1.0, default 1.0)" },
+                    "unlit": { "type": "boolean", "description": "Optional unlit shading override (defaults true for flame/radial_glow)" },
+                    "cast_shadow": { "type": "boolean", "description": "Optional shadow casting override (defaults true for crossed foliage, false for alpha-blend/camera billboards)" },
+                    "seed": { "type": "integer", "minimum": 0, "description": "Deterministic procedural texture seed (default 0)" },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional world placement position [x, y, z]" }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_unwrap_auto",
+            "description": "Automatically unwrap a Low-Poly/organic mesh into non-overlapping UV islands using angle-based chart segmentation, LSCM conformal flattening (with foldover/self-overlap auto-splitting), optional uniform texel-density scaling, and Skyline island packing into [0, 1] for overlap-free Smart Material baking and 3D painting (undoable) (Phase D2c).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "angle_limit_deg": { "type": "number", "minimum": 5.0, "maximum": 175.0, "description": "Dihedral angle threshold in degrees separating UV islands (default 66.0)" },
+                    "island_margin": { "type": "number", "minimum": 0.0, "maximum": 0.05, "description": "Padding margin between packed UV islands in [0, 1] UV units (default 0.01)" },
+                    "conformal": { "type": "boolean", "description": "Use LSCM conformal flattening for curved charts instead of rigid tangent projection (default true)" },
+                    "normalize_texel_density": { "type": "boolean", "description": "Equalize world-to-UV texel density across all islands before packing (default true)" },
+                    "respect_manual_seams": { "type": "boolean", "description": "Honor existing manual mesh.uv_seams as additional chart cuts (default true)" },
+                    "write_seams": { "type": "boolean", "description": "Persist detected chart boundary seams into mesh.uv_seams (default false)" }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_create_surface_deform",
+            "description": "Create an analytic deformed cube Low/Mid-Poly mesh: 'quad_sphere' (uniform all-quad sphere with analytic smooth normals and morph), 'half_cylinder' (all-quad elliptical half-disk cylinder with flat cut plane and hard/smooth split normals), or 'beveled_cube' (Inner-Core Clamp Lk Superellipse with edge-only subdivision, 44 tris at edge_segments=1) (Phase M2).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Optional node name" },
+                    "kind": { "type": "string", "enum": ["quad_sphere", "half_cylinder", "beveled_cube"], "description": "Analytic deformation mode (default 'quad_sphere')" },
+                    "radius": { "type": "number", "minimum": 0.001, "description": "Radius in meters for quad_sphere/half_cylinder (default 0.5)" },
+                    "height": { "type": "number", "minimum": 0.001, "description": "Height in meters for half_cylinder (default 1.0)" },
+                    "half_extents": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Box half-extents [ex, ey, ez] for beveled_cube (default [0.5, 0.5, 0.5])" },
+                    "subdivisions": { "type": "integer", "minimum": 1, "maximum": 64, "description": "Per-face grid subdivisions for quad_sphere or radial grid for half_cylinder (default 8)" },
+                    "height_subdivisions": { "type": "integer", "minimum": 1, "maximum": 64, "description": "Vertical subdivisions for half_cylinder (default 1)" },
+                    "morph": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Blend factor 0.0 (cube) .. 1.0 (fully deformed) (default 1.0)" },
+                    "bevel_radius": { "type": "number", "minimum": 0.0, "description": "Bevel radius in meters for beveled_cube (default 0.12)" },
+                    "profile_k": { "type": "number", "minimum": 0.25, "maximum": 16.0, "description": "Lk Superellipse exponent: 1.0=45° chamfer, 2.0=round fillet, >2=squircle, <1=concave (default 2.0)" },
+                    "edge_segments": { "type": "integer", "minimum": 0, "maximum": 32, "description": "Edge-only bevel strip segments for beveled_cube (default 3)" },
+                    "smooth_shading": { "type": "boolean", "description": "Enable smooth analytic shading for quad_sphere (default true)" },
+                    "palette_index": { "type": "integer", "minimum": 1, "maximum": 255, "description": "Palette material slot (default 4)" },
+                    "anchor": { "type": "string", "enum": ["bottom", "center", "top"], "description": "Vertical pivot anchor (default 'bottom')" },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000 }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_sdf_cutout",
+            "description": "Generate or replace a host box mesh with an adaptive localized SDF subtraction cutout supporting 5 conditions: 'box' (sharp/rounded), 'cylinder_fraction' (exact W_open=4R*sqrt(f(1-f))), 'sphere_fraction' (exact r_open=2R*sqrt(f(1-f))), 'organic' (fBM noise or swept spline), and 'thin_slit' (shell/onioning SDF with local cell_size <= slit_width/2) (Phase M2).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Name for newly created mesh (ignored when node_id is provided)" },
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Optional existing Low-Poly mesh node ID to replace in place" },
+                    "cutout_kind": { "type": "string", "enum": ["box", "cylinder_fraction", "sphere_fraction", "organic", "thin_slit"], "description": "Parameterized SDF cutout condition" },
+                    "host_center": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "host_half_extents": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "face_axis": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z"], "description": "Host face axis for cylinder_fraction/sphere_fraction (default '+z')" },
+                    "cutout_center": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "cutout_half_extents": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "corner_radius": { "type": "number", "minimum": 0.0 },
+                    "center_uv": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+                    "radius": { "type": "number", "minimum": 0.001 },
+                    "fraction": { "type": "number", "minimum": 0.02, "maximum": 0.98, "description": "Fractional penetration f (e.g. 0.5 = half, 0.333 = one-third)" },
+                    "axis_length": { "type": "number", "minimum": 0.001 },
+                    "smooth_k": { "type": "number", "minimum": 0.0, "description": "Smooth polynomial fillet blend k (0.0 = hard cut)" },
+                    "noise_amplitude": { "type": "number", "minimum": 0.0 },
+                    "noise_frequency": { "type": "number", "minimum": 0.01 },
+                    "octaves": { "type": "integer", "minimum": 1, "maximum": 6 },
+                    "seed": { "type": "integer", "minimum": 0 },
+                    "curve_points": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "minItems": 2 },
+                    "radii": { "type": "array", "items": { "type": "number" }, "minItems": 1 },
+                    "slit_width": { "type": "number", "minimum": 0.002 },
+                    "depth": { "type": "number", "minimum": 0.002 },
+                    "resolution": { "type": "integer", "minimum": 8, "maximum": 48, "description": "Local cutout grid subdivisions along longest cutout axis (default 16)" },
+                    "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000 }
+                },
+                "required": ["cutout_kind"]
+            }
+        }),
+        json!({
+            "name": "mesh_engrave_knife_cut",
+            "description": "Engrave a polygon-efficient localized Knife-Cut Ribbon ('v_groove' or 'u_groove') along a straight segment or smooth S-curve connected polyline with miter-clamped bends, tip tapering, optional lip micro-ridge, and hard-edge crease marking (Phase M2).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Name for newly created engraved mesh" },
+                    "node_id": { "type": "integer", "minimum": 1, "description": "Optional existing Low-Poly mesh node ID to replace in place" },
+                    "host_center": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "host_half_extents": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "face_axis": { "type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z"], "description": "Host face axis to engrave (default '+z')" },
+                    "points_2d": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }, "minItems": 2, "description": "2D polyline control points [[u, v], ...] in host face-local coordinates" },
+                    "profile": { "type": "string", "enum": ["v_groove", "u_groove"], "description": "Groove cross-section profile (default 'v_groove')" },
+                    "max_depth": { "type": "number", "minimum": 0.001, "description": "Maximum groove depth D in meters (default 0.06)" },
+                    "half_width": { "type": "number", "minimum": 0.001, "description": "Optional explicit half-width w (overrides blade_angle_deg)" },
+                    "blade_angle_deg": { "type": "number", "minimum": 5.0, "maximum": 160.0, "description": "Blade bevel angle alpha in degrees when half_width is omitted (default 60.0)" },
+                    "tip_taper": { "type": "number", "minimum": 0.0, "maximum": 0.49, "description": "Normalized start/end tip taper fraction tau (default 0.15)" },
+                    "lip_ridge_height": { "type": "number", "minimum": 0.0, "description": "Optional subtle raised lip micro-ridge height at r~1.0 (default 0.0)" },
+                    "subdivisions_per_segment": { "type": "integer", "minimum": 1, "maximum": 16, "description": "Catmull-Rom subdivisions per segment for S-curve smoothing (default 4)" },
+                    "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000 }
+                },
+                "required": ["points_2d"]
+            }
+        }),
+        json!({
+            "name": "mesh_create_surface_relief",
+            "description": "Generate raised Low/Mid-Poly surface relief features: 'creeping_roots'/'veins' (surface-crawling tangent projection + closest-point re-projection + Murray's Law branching sweep tubes), 'weld_seam' (periodic modulated bead sweep tube), or 'emboss' (ridged-noise height displacement along target mesh normals) (Phase M2).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Node name" },
+                    "kind": { "type": "string", "enum": ["creeping_roots", "veins", "weld_seam", "emboss"], "description": "Raised relief generator mode (default 'creeping_roots')" },
+                    "target_node_id": { "type": "integer", "minimum": 1, "description": "Optional host Low-Poly mesh ID for surface-crawling projection or emboss" },
+                    "target_node_name": { "type": "string", "description": "Exact name or unique glob of host mesh" },
+                    "start_point": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "direction": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "points_3d": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "minItems": 2, "description": "3D seam path for 'weld_seam'" },
+                    "surface_normal": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "base_radius": { "type": "number", "minimum": 0.001 },
+                    "taper_exponent": { "type": "number", "minimum": 0.05 },
+                    "step_size": { "type": "number", "minimum": 0.002 },
+                    "steps": { "type": "integer", "minimum": 1, "maximum": 128 },
+                    "branch_depth": { "type": "integer", "minimum": 0, "maximum": 5 },
+                    "branch_angle_deg": { "type": "number", "minimum": 5.0, "maximum": 80.0 },
+                    "branch_ratio": { "type": "number", "minimum": 0.05, "maximum": 0.95, "description": "Murray's Law split ratio alpha (default 0.5)" },
+                    "embed_fraction": { "type": "number", "minimum": 0.0, "maximum": 0.75 },
+                    "radial_sides": { "type": "integer", "minimum": 4, "maximum": 12 },
+                    "curl_strength": { "type": "number", "minimum": 0.0, "maximum": 1.5 },
+                    "ripple_amplitude": { "type": "number", "minimum": 0.0, "maximum": 0.6 },
+                    "ripple_frequency": { "type": "number", "minimum": 0.0 },
+                    "height": { "type": "number", "description": "Displacement height for 'emboss'" },
+                    "noise_frequency": { "type": "number", "minimum": 0.05 },
+                    "ridge_power": { "type": "number", "minimum": 1.0, "maximum": 16.0 },
+                    "in_place": { "type": "boolean", "description": "For 'emboss', mutate target_node_id in place instead of creating a copy (default false)" },
+                    "seed": { "type": "integer", "minimum": 0 },
+                    "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000 }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_create_blade",
+            "description": "Construct a Low/Mid-Poly (~300-900 tris) parametric blade/knife mesh via cross-section loft with grind profile ('flat', 'saber', 'hollow', 'convex', 'dagger'), tip convergence ('drop_point', 'clip_point', 'tanto', 'spear_dagger'), distal taper, optional fuller U-groove, serration, beveled guard (k=2), and ergonomic Superellipse handle with finger choil and rivets (Phase M2).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Node name (default 'Blade')" },
+                    "length": { "type": "number", "minimum": 0.02, "description": "Blade length in meters (default 0.24)" },
+                    "width": { "type": "number", "minimum": 0.005, "description": "Blade height/width in meters (default 0.042)" },
+                    "spine_thickness": { "type": "number", "minimum": 0.001, "description": "Spine thickness T0 in meters (default 0.006)" },
+                    "distal_taper_beta": { "type": "number", "minimum": 0.1, "maximum": 3.0, "description": "Distal taper exponent beta (default 0.45)" },
+                    "grind": { "type": "string", "enum": ["flat", "saber", "hollow", "convex", "dagger"], "description": "Cross-section grind profile (default 'saber')" },
+                    "grind_power": { "type": "number", "minimum": 0.4, "maximum": 2.2, "description": "Profile power p (hollow: 1.3..2.2, convex: 0.4..0.8)" },
+                    "bevel_ratio": { "type": "number", "minimum": 0.15, "maximum": 1.0, "description": "Normalized grind-line height v_bevel (default 0.55)" },
+                    "tip": { "type": "string", "enum": ["drop_point", "clip_point", "tanto", "spear_dagger"], "description": "Tip convergence profile (default 'drop_point')" },
+                    "length_segments": { "type": "integer", "minimum": 4, "maximum": 64, "description": "Longitudinal loft stations (default 14)" },
+                    "width_segments": { "type": "integer", "minimum": 3, "maximum": 24, "description": "Cross-section stations (default 6)" },
+                    "fuller": { "type": "boolean", "description": "Carve symmetric tapered U-groove fuller on both flats (default false)" },
+                    "serration": { "type": "boolean", "description": "Add serrated teeth near cutting edge base (default false)" },
+                    "include_guard": { "type": "boolean", "description": "Attach beveled guard/bolster at u=0 (default true)" },
+                    "include_handle": { "type": "boolean", "description": "Attach ergonomic Superellipse handle with finger choil and rivets (default true)" },
+                    "handle_length": { "type": "number", "minimum": 0.02, "description": "Handle length in meters (default 0.125)" },
+                    "handle_superellipse_k": { "type": "number", "minimum": 1.5, "maximum": 4.0, "description": "Handle Superellipse exponent k (default 2.5)" },
+                    "blade_palette_index": { "type": "integer", "minimum": 1, "maximum": 255, "description": "Palette slot for blade (default 1)" },
+                    "guard_palette_index": { "type": "integer", "minimum": 1, "maximum": 255, "description": "Palette slot for guard & rivets (default 2)" },
+                    "handle_palette_index": { "type": "integer", "minimum": 1, "maximum": 255, "description": "Palette slot for handle (default 3)" },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000 }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_deform_nonlinear",
+            "description": "Apply a non-linear math deformer ('bend' R=L/theta, 'twist', 'taper', or 'ffd_lattice' 3D Bernstein polynomial lattice) in-place to a Low-Poly mesh with full Undo/Redo (Phase M4).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "kind": { "type": "string", "enum": ["bend", "twist", "taper", "ffd_lattice"] },
+                    "axis": { "type": "string", "enum": ["x", "y", "z"], "description": "Primary longitudinal deform axis (default 'y')" },
+                    "curve_axis": { "type": "string", "enum": ["x", "y", "z"], "description": "Perpendicular arc bend axis for 'bend'" },
+                    "angle_deg": { "type": "number", "description": "Bend or Twist angle in degrees" },
+                    "origin_fraction": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Normalized pivot fraction along axis (default 0.5)" },
+                    "start_scale": { "type": "number", "minimum": 0.01, "maximum": 20.0, "description": "Taper start scale (default 1.0)" },
+                    "end_scale": { "type": "number", "minimum": 0.01, "maximum": 20.0, "description": "Taper end scale (default 0.5)" },
+                    "power": { "type": "number", "minimum": 0.1, "maximum": 8.0, "description": "Taper curve exponent (default 1.0)" },
+                    "lattice_dims": { "type": "array", "items": { "type": "integer", "minimum": 2, "maximum": 5 }, "minItems": 3, "maxItems": 3, "description": "FFD lattice dimensions [nx, ny, nz] (2..=5)" },
+                    "control_offsets": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "index": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 4 }, "minItems": 3, "maxItems": 3 },
+                                "delta": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                            },
+                            "required": ["index", "delta"]
+                        }
+                    }
+                },
+                "required": ["kind"]
+            }
+        }),
+        json!({
+            "name": "mesh_solidify_shell",
+            "description": "Solidify a Low-Poly mesh into a uniform-wall-thickness shell using angle-weighted miter-clamped normals and optional boundary rim bridging (Phase M4).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "thickness": { "type": "number", "minimum": 0.0001, "maximum": 50.0, "description": "Uniform wall thickness t in meters (default 0.08)" },
+                    "offset": { "type": "number", "minimum": -1.0, "maximum": 1.0, "description": "-1=inward, 0=centered, +1=outward (default -1.0)" },
+                    "miter_limit": { "type": "number", "minimum": 1.0, "maximum": 8.0, "description": "Maximum corner miter clamp multiplier (default 2.5)" },
+                    "rim_bridge": { "type": "boolean", "description": "Stitch open boundary loops with quad rim walls (default true)" },
+                    "inner_palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000 }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_create_math_curve",
+            "description": "Create natural or structural curve geometry: 'catenary' (y=a*cosh(x/a) hanging cable/chain), 'helix' (3D coil/spring/spiral), or 'phyllotaxis' (137.508° Golden-Angle disk/dome/cylinder organic distribution) (Phase M4).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["catenary", "helix", "phyllotaxis"], "description": "Curve/distribution kind (default 'catenary')" },
+                    "start": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "end": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "sag": { "type": "number", "minimum": 0.0 },
+                    "center": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "start_radius": { "type": "number", "minimum": 0.0 },
+                    "end_radius": { "type": "number", "minimum": 0.0 },
+                    "radius": { "type": "number", "minimum": 0.001 },
+                    "height": { "type": "number" },
+                    "turns": { "type": "number" },
+                    "phase_deg": { "type": "number" },
+                    "segments": { "type": "integer", "minimum": 2, "maximum": 512 },
+                    "count": { "type": "integer", "minimum": 1, "maximum": 512 },
+                    "surface": { "type": "string", "enum": ["disk", "dome", "cylinder"] },
+                    "petal_size": { "type": "number", "minimum": 0.005, "maximum": 2.0 },
+                    "tube_radius": { "type": "number", "minimum": 0.0005, "maximum": 10.0 },
+                    "radial_sides": { "type": "integer", "minimum": 3, "maximum": 16 },
+                    "cap_ends": { "type": "boolean" },
+                    "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000 }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_analyze_curvature_uv",
+            "description": "Read-only diagnostic computing discrete per-vertex Mean Curvature (convexity edge-wear & concave cavity masks) and per-face UV Texel Density (texels/meter), Jacobian stretch distortion, flipped UVs, and [0,1] bounds (Phase M4).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "texture_resolution": { "type": "integer", "minimum": 16, "maximum": 16384, "description": "Reference texture resolution in pixels (default 512)" },
+                    "include_samples": { "type": "boolean", "description": "Include full per-vertex curvature & per-face UV arrays (default false)" }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_simulate_rope_whip",
+            "description": "Simulate a Verlet/XPBD rope or whip chain with mass taper, bending constraints, capsule/tree-cylinder wrapping, and Capstan friction (T_hold = T_pull * exp(mu * theta)), generating a 6-8 sided swept tube mesh and optionally baking Rope_0..Rope_N bones + AnimationClip (Phase M6).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "origin": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "direction": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "wind_accel": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "particle_count": { "type": "integer", "minimum": 4, "maximum": 64 },
+                    "total_length": { "type": "number", "minimum": 0.1, "maximum": 100.0 },
+                    "mass_taper_gamma": { "type": "number", "minimum": 0.0, "maximum": 4.0 },
+                    "substeps": { "type": "integer", "minimum": 4, "maximum": 8 },
+                    "rope_radius": { "type": "number", "minimum": 0.002, "maximum": 1.0 },
+                    "capstan_mu": { "type": "number", "minimum": 0.0, "maximum": 3.0 },
+                    "steps": { "type": "integer", "minimum": 1, "maximum": 240 },
+                    "dt": { "type": "number", "minimum": 0.002, "maximum": 0.05 },
+                    "radial_sides": { "type": "integer", "minimum": 6, "maximum": 12 },
+                    "bake_to_rig": { "type": "boolean", "description": "Bake simulated rope trajectory into Rope_0..Rope_N skeletal bones + AnimationClip (default false)" },
+                    "tree_cylinders": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "a": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                                "b": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                                "radius": { "type": "number", "minimum": 0.01 }
+                            }
+                        }
+                    },
+                    "capsules": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "a": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                                "b": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                                "radius": { "type": "number", "minimum": 0.01 }
+                            }
+                        }
+                    },
+                    "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000 }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_apply_foliage_sway",
+            "description": "Apply multi-harmonic foliage/grass wind sway displacement anchored at the mesh base (w_pin in [0,1]) with full Undo/Redo (Phase M6).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "time_s": { "type": "number" },
+                    "wind_dir": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "amp_primary": { "type": "number" },
+                    "freq_primary": { "type": "number" },
+                    "amp_secondary": { "type": "number" },
+                    "freq_secondary": { "type": "number" },
+                    "seed": { "type": "integer", "minimum": 0 }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_fracture_voronoi",
+            "description": "Shatter a Low-Poly mesh volume via 3D Voronoi half-space bisector partitioning with optional impact-point seed clustering, spawning closed watertight shard nodes atomically with full Undo/Redo (Phase M6).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "minimum": 1 },
+                    "seed_count": { "type": "integer", "minimum": 2, "maximum": 48, "description": "Number of Voronoi shards (default 8)" },
+                    "impact_point": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional local-space impact focal point for denser fragmentation" },
+                    "impact_concentration": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "explode_offset": { "type": "number", "minimum": 0.0, "maximum": 10.0 },
+                    "seed": { "type": "integer", "minimum": 0 },
+                    "palette_index": { "type": "integer", "minimum": 1, "maximum": 255, "description": "Interior fracture surface palette slot (default 2)" },
+                    "hide_source": { "type": "boolean", "description": "Hide original intact mesh after shattering (default true)" },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000 }
+                }
+            }
+        }),
+        json!({
+            "name": "mesh_create_blondel_stairs",
+            "description": "Generate an ergonomic watertight staircase complying with Blondel's Law (2R + T ≈ 0.63m) and synchronized with View Renderer character step-up height (Phase M6).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "total_rise_m": { "type": "number", "minimum": 0.05, "maximum": 100.0, "description": "Total vertical climb in meters (default 2.72)" },
+                    "width_m": { "type": "number", "minimum": 0.1, "maximum": 50.0, "description": "Stair width in meters (default 1.2)" },
+                    "target_blondel_m": { "type": "number", "minimum": 0.55, "maximum": 0.70, "description": "Blondel target 2R + T in meters (default 0.63)" },
+                    "preferred_riser_m": { "type": "number", "minimum": 0.10, "maximum": 0.24, "description": "Preferred step riser height R (default 0.17)" },
+                    "max_character_step_up_m": { "type": "number", "minimum": 0.10, "maximum": 0.50 },
+                    "palette_index": { "type": "integer", "minimum": 1, "maximum": 255 },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "max_triangles": { "type": "integer", "minimum": 1, "maximum": 250000 }
+                }
             }
         }),
     ]

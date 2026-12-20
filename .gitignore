@@ -7,3 +7,11 @@ knl-config.json
 /AGENTS.md
 /GEMINI.md
 .agents/skills/knl-view/
+__pycache__/
+*.pyc
+/.serena/
+/data/
+.env
+.env.*
+*.pem
+*.key

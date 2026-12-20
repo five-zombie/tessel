@@ -21,24 +21,180 @@ const MAX_PITCH: f32 = 1.52;
 pub const MIN_CAMERA_DISTANCE: f32 = 0.25;
 /// Maximum orbit camera distance from `target` (meters) for large-scale scenes.
 pub const MAX_CAMERA_DISTANCE: f32 = 1000.0;
+/// Default half-extent (meters) for bounded panning when the scene has no geometry.
+pub const DEFAULT_PAN_BOUND_EXTENT: f32 = 150.0;
+const MAX_PAN_DELTA_PX: f32 = 120.0;
+const MIN_PAN_VIEWPORT_HEIGHT_PX: f32 = 64.0;
+const MAX_WORLD_PAN_EXTENT: f32 = 2000.0;
 const MIN_EFFECTIVE_FAR: f32 = 200.0;
 const MAX_EFFECTIVE_FAR: f32 = 5000.0;
+
+/// Axis constraint for bounded 3D camera panning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PanAxisLock {
+    /// Screen-plane pan (`right` + `up`) clamped inside [`PanBounds`].
+    #[default]
+    Free,
+    /// Horizontal XZ plane pan (`Y` locked constant) aligned to camera yaw.
+    Horizontal,
+    /// Vertical world `Y` axis pan (`X` and `Z` locked constant).
+    Vertical,
+}
+
+/// World-space AABB limits for clamping [`OrbitCamera::target`] during bounded panning.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PanBounds {
+    pub min: Vec3,
+    pub max: Vec3,
+}
+
+impl Default for PanBounds {
+    fn default() -> Self {
+        Self {
+            min: Vec3::splat(-DEFAULT_PAN_BOUND_EXTENT),
+            max: Vec3::splat(DEFAULT_PAN_BOUND_EXTENT),
+        }
+    }
+}
+
+impl PanBounds {
+    /// Creates normalized finite pan bounds, falling back to `[-150, +150]` m on non-finite input.
+    pub fn new(min: Vec3, max: Vec3) -> Self {
+        if !min.is_finite() || !max.is_finite() {
+            return Self::default();
+        }
+        let lo = min.min(max).clamp(
+            Vec3::splat(-MAX_WORLD_PAN_EXTENT),
+            Vec3::splat(MAX_WORLD_PAN_EXTENT),
+        );
+        let hi = min.max(max).clamp(
+            Vec3::splat(-MAX_WORLD_PAN_EXTENT),
+            Vec3::splat(MAX_WORLD_PAN_EXTENT),
+        );
+        Self { min: lo, max: hi }
+    }
+
+    /// Derives safe pan bounds from optional scene world AABB `(bmin, bmax)` plus an adaptive margin.
+    /// Falls back to `[-150, +150]` m when the scene is empty or bounds are non-finite.
+    pub fn from_scene_bounds(scene_bounds: Option<(Vec3, Vec3)>) -> Self {
+        let Some((bmin, bmax)) = scene_bounds.filter(|(a, b)| a.is_finite() && b.is_finite())
+        else {
+            return Self::default();
+        };
+        let lo = bmin.min(bmax);
+        let hi = bmin.max(bmax);
+        let extent = hi - lo;
+        let margin = (extent * 0.25).max(Vec3::splat(4.0)).min(Vec3::splat(50.0));
+        Self::new(lo - margin, hi + margin)
+    }
+
+    /// Clamps a world-space point into `[self.min, self.max]`.
+    pub fn clamp_point(&self, point: Vec3) -> Vec3 {
+        let lo = self.min.min(self.max);
+        let hi = self.min.max(self.max);
+        point.clamp(lo, hi)
+    }
+
+    /// Returns `true` when `point` touches or exceeds any face of this AABB within `epsilon` meters.
+    pub fn is_at_boundary(&self, point: Vec3, epsilon: f32) -> bool {
+        if !point.is_finite() || !epsilon.is_finite() {
+            return false;
+        }
+        let eps = epsilon.max(0.0);
+        let lo = self.min.min(self.max);
+        let hi = self.min.max(self.max);
+        point.x <= lo.x + eps
+            || point.x >= hi.x - eps
+            || point.y <= lo.y + eps
+            || point.y >= hi.y - eps
+            || point.z <= lo.z + eps
+            || point.z >= hi.z - eps
+    }
+}
+
+/// Inner offset (meters, normalized to default `GIZMO_AXIS_LEN = 0.85`) of Move gizmo planar handles.
+pub const GIZMO_PLANE_MIN: f32 = 0.20;
+/// Outer offset (meters, normalized to default `GIZMO_AXIS_LEN = 0.85`) of Move gizmo planar handles.
+pub const GIZMO_PLANE_MAX: f32 = 0.44;
+/// Target fraction of visible viewport height occupied by a single gizmo axis (`~0.85m` at `d = 9m`, `fov = 45°`).
+pub const GIZMO_SCREEN_HEIGHT_FRACTION: f32 = 0.114;
+/// Minimum world-space gizmo axis length (meters) so gizmos never collapse when zoomed very close.
+pub const MIN_GIZMO_WORLD_AXIS_LEN: f32 = 0.08;
+/// Maximum world-space gizmo axis length (meters) for large-scale scenes (`MAX_CAMERA_DISTANCE = 1000m`).
+pub const MAX_GIZMO_WORLD_AXIS_LEN: f32 = 250.0;
+
+/// Computes a world-space gizmo axis length at `world_origin` so Move & Scale gizmos maintain
+/// a constant visual size on screen across both Perspective and Orthographic cameras (`G1`).
+pub fn gizmo_world_axis_len(camera: &OrbitCamera, world_origin: Vec3) -> f32 {
+    let safe_fov = if camera.fov_y_radians.is_finite() {
+        camera.fov_y_radians.clamp(0.05, 2.8)
+    } else {
+        OrbitCamera::DEFAULT_FOV_Y_RADIANS
+    };
+    let tan_half_fov = (safe_fov * 0.5).tan();
+    let world_height = if camera.orthographic {
+        2.0 * (camera.safe_distance() * tan_half_fov).max(0.05)
+    } else {
+        let eff_dist = if world_origin.is_finite() {
+            let cam_pos = camera.position();
+            let forward = (camera.target - cam_pos).normalize_or_zero();
+            let depth = (world_origin - cam_pos).dot(forward);
+            if depth.is_finite() && depth > 0.05 {
+                depth
+            } else {
+                let euclid = (world_origin - cam_pos).length();
+                if euclid.is_finite() && euclid > 0.05 {
+                    euclid
+                } else {
+                    camera.safe_distance()
+                }
+            }
+        } else {
+            camera.safe_distance()
+        };
+        2.0 * eff_dist * tan_half_fov
+    };
+    let len = world_height * GIZMO_SCREEN_HEIGHT_FRACTION;
+    if len.is_finite() {
+        len.clamp(MIN_GIZMO_WORLD_AXIS_LEN, MAX_GIZMO_WORLD_AXIS_LEN)
+    } else {
+        0.85
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GizmoAxis {
     X,
     Y,
     Z,
+    XY,
+    XZ,
+    YZ,
 }
 
 impl GizmoAxis {
     pub const ALL: [Self; 3] = [Self::X, Self::Y, Self::Z];
+    pub const PLANES: [Self; 3] = [Self::XY, Self::XZ, Self::YZ];
+
+    pub const fn is_plane(self) -> bool {
+        matches!(self, Self::XY | Self::XZ | Self::YZ)
+    }
 
     pub const fn dir(self) -> Vec3 {
         match self {
-            Self::X => Vec3::X,
-            Self::Y => Vec3::Y,
-            Self::Z => Vec3::Z,
+            Self::X | Self::YZ => Vec3::X,
+            Self::Y | Self::XZ => Vec3::Y,
+            Self::Z | Self::XY => Vec3::Z,
+        }
+    }
+
+    /// Returns `(normal, axis_u, axis_v)` for planar handles (`XY`/`XZ`/`YZ`), or `None` for single axes.
+    pub const fn plane_basis(self) -> Option<(Vec3, Vec3, Vec3)> {
+        match self {
+            Self::XY => Some((Vec3::Z, Vec3::X, Vec3::Y)),
+            Self::XZ => Some((Vec3::Y, Vec3::X, Vec3::Z)),
+            Self::YZ => Some((Vec3::X, Vec3::Y, Vec3::Z)),
+            Self::X | Self::Y | Self::Z => None,
         }
     }
 }
@@ -152,6 +308,63 @@ impl OrbitCamera {
         self.target += (-right * delta_x + up * delta_y) * scale;
     }
 
+    /// Pans `self.target` with 1:1 FOV/viewport-height-calibrated sensitivity, per-frame delta
+    /// spike clamping, optional axis locking ([`PanAxisLock`]), and AABB clamping ([`PanBounds`]).
+    pub fn pan_bounded(
+        &mut self,
+        delta_x: f32,
+        delta_y: f32,
+        viewport_height_px: f32,
+        bounds: PanBounds,
+        axis_lock: PanAxisLock,
+    ) {
+        if !delta_x.is_finite() || !delta_y.is_finite() || !viewport_height_px.is_finite() {
+            return;
+        }
+        if delta_x == 0.0 && delta_y == 0.0 {
+            return;
+        }
+        let dx = delta_x.clamp(-MAX_PAN_DELTA_PX, MAX_PAN_DELTA_PX);
+        let dy = delta_y.clamp(-MAX_PAN_DELTA_PX, MAX_PAN_DELTA_PX);
+        let safe_h = viewport_height_px.max(MIN_PAN_VIEWPORT_HEIGHT_PX);
+        let safe_fov = if self.fov_y_radians.is_finite() {
+            self.fov_y_radians.clamp(0.05, 2.8)
+        } else {
+            Self::DEFAULT_FOV_Y_RADIANS
+        };
+        let world_height = 2.0 * self.safe_distance() * (safe_fov * 0.5).tan();
+        let scale = world_height / safe_h;
+        if !scale.is_finite() {
+            return;
+        }
+
+        let delta_world = match axis_lock {
+            PanAxisLock::Free => {
+                let forward = (self.target - self.position()).normalize_or_zero();
+                let mut right = forward.cross(Vec3::Y);
+                if right.length_squared() < 1e-6 {
+                    right = Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin());
+                }
+                let right = right.normalize_or_zero();
+                let up = right.cross(forward).normalize_or_zero();
+                (-right * dx + up * dy) * scale
+            }
+            PanAxisLock::Horizontal => {
+                let horiz_forward =
+                    Vec3::new(-self.yaw.sin(), 0.0, -self.yaw.cos()).normalize_or_zero();
+                let horiz_right =
+                    Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin()).normalize_or_zero();
+                (-horiz_right * dx + horiz_forward * dy) * scale
+            }
+            PanAxisLock::Vertical => Vec3::new(0.0, dy * scale, 0.0),
+        };
+
+        let next_target = bounds.clamp_point(self.target + delta_world);
+        if next_target.is_finite() {
+            self.target = next_target;
+        }
+    }
+
     /// Walks the camera target horizontally across the XZ plane (`Y` stays constant)
     /// relative to the current `yaw`, scaled proportionally to `safe_distance()`.
     pub fn walk(&mut self, forward_delta: f32, right_delta: f32) {
@@ -162,6 +375,21 @@ impl OrbitCamera {
         let right = Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin()).normalize_or_zero();
         let scale = self.safe_distance().max(1.0);
         self.target += (forward * forward_delta + right * right_delta) * scale;
+    }
+
+    /// Free-cam 3D noclip walkthrough (`§5.1`): translates `self.target` in world meters along
+    /// camera-aligned horizontal `forward` / `right` and vertical world `+Y` (`Q`/`E`) without
+    /// collision clamping, allowing creators to fly through walls and inspect internal joints.
+    pub fn walk_noclip(&mut self, forward_m: f32, right_m: f32, up_m: f32) {
+        if !forward_m.is_finite() || !right_m.is_finite() || !up_m.is_finite() {
+            return;
+        }
+        let forward = Vec3::new(-self.yaw.sin(), 0.0, -self.yaw.cos()).normalize_or_zero();
+        let right = Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin()).normalize_or_zero();
+        let next = self.target + forward * forward_m + right * right_m + Vec3::Y * up_m;
+        if next.is_finite() {
+            self.target = next;
+        }
     }
 
     pub fn zoom(&mut self, scroll_delta: f32) {
@@ -244,7 +472,8 @@ impl OrbitCamera {
         }
     }
 
-    pub fn view_proj(&self, aspect: f32) -> Mat4 {
+    /// Computes separate right-handed `(view, projection)` matrices (`z in [0, 1]`).
+    pub fn view_and_projection(&self, aspect: f32) -> (Mat4, Mat4) {
         let safe_aspect = if aspect.is_finite() {
             aspect.clamp(0.01, 100.0)
         } else {
@@ -265,6 +494,11 @@ impl OrbitCamera {
         } else {
             Mat4::perspective_rh(safe_fov, safe_aspect, eff_near, eff_far)
         };
+        (view, proj)
+    }
+
+    pub fn view_proj(&self, aspect: f32) -> Mat4 {
+        let (view, proj) = self.view_and_projection(aspect);
         proj * view
     }
 
@@ -524,7 +758,35 @@ pub fn closest_point_on_axis(
     Some((s, (p_line - p_ray).length()))
 }
 
-/// Picks the closest X/Y/Z move gizmo axis handle at `gizmo_origin`.
+/// Intersects ray `(ray_origin + t * ray_dir)` with plane `(plane_origin, plane_normal)`.
+/// Returns the world-space intersection point when `t >= 0.0` and the ray is not grazing-parallel.
+pub fn intersect_ray_plane(
+    ray_origin: Vec3,
+    ray_dir: Vec3,
+    plane_origin: Vec3,
+    plane_normal: Vec3,
+) -> Option<Vec3> {
+    if !ray_origin.is_finite()
+        || !ray_dir.is_finite()
+        || !plane_origin.is_finite()
+        || !plane_normal.is_finite()
+    {
+        return None;
+    }
+    let denom = ray_dir.dot(plane_normal);
+    if denom.abs() < 1e-3 {
+        return None;
+    }
+    let t = (plane_origin - ray_origin).dot(plane_normal) / denom;
+    if !t.is_finite() || t < 0.0 {
+        return None;
+    }
+    let hit = ray_origin + ray_dir * t;
+    hit.is_finite().then_some(hit)
+}
+
+/// Picks the closest Move gizmo handle (`XY`/`XZ`/`YZ` planar square or `X`/`Y`/`Z` axis shaft)
+/// at `gizmo_origin`.
 pub fn pick_move_gizmo(
     ray_origin: Vec3,
     ray_dir: Vec3,
@@ -532,14 +794,40 @@ pub fn pick_move_gizmo(
     axis_len: f32,
     hit_radius: f32,
 ) -> Option<GizmoAxis> {
+    let scale = (axis_len / 0.85).max(0.05);
+    let p_min = GIZMO_PLANE_MIN * scale;
+    let p_max = GIZMO_PLANE_MAX * scale;
+
+    let mut best_plane: Option<(GizmoAxis, f32)> = None;
+    for plane in GizmoAxis::PLANES {
+        let Some((normal, axis_u, axis_v)) = plane.plane_basis() else {
+            continue;
+        };
+        let Some(hit) = intersect_ray_plane(ray_origin, ray_dir, gizmo_origin, normal) else {
+            continue;
+        };
+        let rel = hit - gizmo_origin;
+        let u = rel.dot(axis_u);
+        let v = rel.dot(axis_v);
+        if (p_min..=p_max).contains(&u) && (p_min..=p_max).contains(&v) {
+            let t = (hit - ray_origin).dot(ray_dir);
+            if t >= 0.0 && best_plane.is_none_or(|(_, best_t)| t < best_t) {
+                best_plane = Some((plane, t));
+            }
+        }
+    }
+    if let Some((plane, _)) = best_plane {
+        return Some(plane);
+    }
+
     let mut best: Option<(GizmoAxis, f32)> = None;
     for axis in GizmoAxis::ALL {
         let Some((s, dist)) = closest_point_on_axis(ray_origin, ray_dir, gizmo_origin, axis.dir())
         else {
             continue;
         };
-        if s >= 0.05
-            && s <= axis_len + 0.12
+        if s >= 0.05 * scale
+            && s <= axis_len + 0.12 * scale
             && dist <= hit_radius
             && best.is_none_or(|(_, best_d)| dist < best_d)
         {
@@ -711,5 +999,239 @@ mod tests {
         cam.walk(f32::NAN, 1.0);
         cam.walk(1.0, f32::INFINITY);
         assert_eq!(cam.target, before);
+    }
+
+    #[test]
+    fn walk_noclip_moves_freely_in_3d_including_vertical_qe_and_guards_non_finite() {
+        let mut cam = OrbitCamera::new();
+        cam.target = Vec3::new(1.0, 2.0, 3.0);
+        cam.yaw = 0.0;
+        cam.distance = 0.5;
+
+        cam.walk_noclip(2.0, -1.5, 0.75);
+        assert!((cam.target.x - (1.0 - 1.5)).abs() < 1e-5);
+        assert!((cam.target.y - (2.0 + 0.75)).abs() < 1e-5);
+        assert!((cam.target.z - (3.0 - 2.0)).abs() < 1e-5);
+
+        let before = cam.target;
+        cam.walk_noclip(f32::NAN, 1.0, 1.0);
+        cam.walk_noclip(1.0, f32::INFINITY, 1.0);
+        cam.walk_noclip(1.0, 1.0, f32::NEG_INFINITY);
+        assert_eq!(cam.target, before);
+    }
+
+    #[test]
+    fn pan_bounded_calibrates_fov_clamps_bounds_and_locks_axes() {
+        // Default empty-scene bounds are [-150, +150] m.
+        let empty_bounds = PanBounds::from_scene_bounds(None);
+        assert_eq!(empty_bounds.min, Vec3::splat(-DEFAULT_PAN_BOUND_EXTENT));
+        assert_eq!(empty_bounds.max, Vec3::splat(DEFAULT_PAN_BOUND_EXTENT));
+
+        // Scene bounds include adaptive margin clamped to [4, 50] m.
+        let small = PanBounds::from_scene_bounds(Some((Vec3::ZERO, Vec3::splat(2.0))));
+        assert_eq!(small.min, Vec3::splat(-4.0));
+        assert_eq!(small.max, Vec3::splat(6.0));
+
+        // 1:1 FOV/viewport calibration at pitch = 0, yaw = 0.
+        let mut cam = OrbitCamera::new();
+        cam.target = Vec3::ZERO;
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+        cam.distance = 10.0;
+        cam.fov_y_radians = std::f32::consts::FRAC_PI_2; // tan(45 deg) = 1.0 -> world_height = 20.0
+        let wide = PanBounds::default();
+        cam.pan_bounded(100.0, 50.0, 1000.0, wide, PanAxisLock::Free);
+        // scale = 20 / 1000 = 0.02 m/px -> dx=100 => -2.0 on X, dy=50 => +1.0 on Y.
+        assert!((cam.target.x + 2.0).abs() < 1e-4);
+        assert!((cam.target.y - 1.0).abs() < 1e-4);
+        assert!(cam.target.z.abs() < 1e-4);
+
+        // Per-frame delta spike clamping caps extreme drag_delta at MAX_PAN_DELTA_PX.
+        let mut cam_spike = OrbitCamera::new();
+        cam_spike.target = Vec3::ZERO;
+        cam_spike.yaw = 0.0;
+        cam_spike.pitch = 0.0;
+        cam_spike.distance = 10.0;
+        cam_spike.fov_y_radians = std::f32::consts::FRAC_PI_2;
+        let mut cam_capped = cam_spike;
+        cam_spike.pan_bounded(10_000.0, -9_000.0, 1000.0, wide, PanAxisLock::Free);
+        cam_capped.pan_bounded(
+            MAX_PAN_DELTA_PX,
+            -MAX_PAN_DELTA_PX,
+            1000.0,
+            wide,
+            PanAxisLock::Free,
+        );
+        assert!((cam_spike.target - cam_capped.target).length() < 1e-5);
+
+        // Horizontal XZ lock keeps Y strictly constant even at oblique 3/4 pitch.
+        let mut cam_h = OrbitCamera::new();
+        cam_h.target = Vec3::new(0.0, 3.5, 0.0);
+        cam_h.yaw = 0.72;
+        cam_h.pitch = 0.6;
+        cam_h.distance = 12.0;
+        cam_h.pan_bounded(40.0, 60.0, 800.0, wide, PanAxisLock::Horizontal);
+        assert!((cam_h.target.y - 3.5).abs() < 1e-6);
+        assert!(cam_h.target.x.abs() > 1e-4 || cam_h.target.z.abs() > 1e-4);
+
+        // Vertical Y lock keeps X and Z strictly constant even with non-zero delta_x.
+        let mut cam_v = OrbitCamera::new();
+        cam_v.target = Vec3::new(2.0, 1.0, -3.0);
+        cam_v.yaw = 0.72;
+        cam_v.pitch = 0.6;
+        cam_v.distance = 12.0;
+        cam_v.pan_bounded(80.0, 50.0, 800.0, wide, PanAxisLock::Vertical);
+        assert!((cam_v.target.x - 2.0).abs() < 1e-6);
+        assert!((cam_v.target.z + 3.0).abs() < 1e-6);
+        assert!(cam_v.target.y > 1.0);
+
+        // Bounds clamping prevents target from leaving PanBounds.
+        let tight = PanBounds::new(Vec3::splat(-5.0), Vec3::splat(5.0));
+        let mut cam_tight = OrbitCamera::new();
+        cam_tight.target = Vec3::new(4.9, 4.9, 0.0);
+        cam_tight.distance = 100.0;
+        cam_tight.pan_bounded(-120.0, 120.0, 600.0, tight, PanAxisLock::Free);
+        assert!(cam_tight.target.x <= 5.0 + 1e-6 && cam_tight.target.x >= -5.0 - 1e-6);
+        assert!(cam_tight.target.y <= 5.0 + 1e-6 && cam_tight.target.y >= -5.0 - 1e-6);
+        assert!(cam_tight.target.z <= 5.0 + 1e-6 && cam_tight.target.z >= -5.0 - 1e-6);
+
+        // Non-finite inputs must not mutate camera state.
+        let before = cam_tight.target;
+        cam_tight.pan_bounded(f32::NAN, 10.0, 800.0, tight, PanAxisLock::Free);
+        cam_tight.pan_bounded(10.0, f32::INFINITY, 800.0, tight, PanAxisLock::Horizontal);
+        cam_tight.pan_bounded(10.0, 10.0, f32::NAN, tight, PanAxisLock::Vertical);
+        assert_eq!(cam_tight.target, before);
+
+        // Boundary detection reports clamped edge contact accurately.
+        assert!(tight.is_at_boundary(Vec3::new(5.0, 0.0, 0.0), 1e-3));
+        assert!(tight.is_at_boundary(Vec3::new(0.0, -5.0, 0.0), 1e-3));
+        assert!(!tight.is_at_boundary(Vec3::ZERO, 1e-3));
+        assert!(!tight.is_at_boundary(Vec3::splat(f32::NAN), 1e-3));
+    }
+
+    #[test]
+    fn ux1_move_gizmo_picks_planar_handles_and_intersects_planes() {
+        let origin = Vec3::new(1.0, 2.0, 3.0);
+        let mid = (GIZMO_PLANE_MIN + GIZMO_PLANE_MAX) * 0.5;
+
+        // Ray straight down onto XZ plane square center picks GizmoAxis::XZ.
+        let xz_hit = pick_move_gizmo(
+            origin + Vec3::new(mid, 4.0, mid),
+            Vec3::NEG_Y,
+            origin,
+            0.85,
+            0.14,
+        );
+        assert_eq!(xz_hit, Some(GizmoAxis::XZ));
+
+        // Ray from +Z onto XY plane square center picks GizmoAxis::XY.
+        let xy_hit = pick_move_gizmo(
+            origin + Vec3::new(mid, mid, 4.0),
+            Vec3::NEG_Z,
+            origin,
+            0.85,
+            0.14,
+        );
+        assert_eq!(xy_hit, Some(GizmoAxis::XY));
+
+        // Ray from +X onto YZ plane square center picks GizmoAxis::YZ.
+        let yz_hit = pick_move_gizmo(
+            origin + Vec3::new(4.0, mid, mid),
+            Vec3::NEG_X,
+            origin,
+            0.85,
+            0.14,
+        );
+        assert_eq!(yz_hit, Some(GizmoAxis::YZ));
+
+        // Ray onto outer X arrow tip still picks GizmoAxis::X.
+        let x_hit = pick_move_gizmo(
+            origin + Vec3::new(0.75, 0.0, 4.0),
+            Vec3::NEG_Z,
+            origin,
+            0.85,
+            0.14,
+        );
+        assert_eq!(x_hit, Some(GizmoAxis::X));
+
+        // Grazing parallel ray safely returns None.
+        assert!(
+            intersect_ray_plane(Vec3::new(0.0, 1.0, 0.0), Vec3::X, Vec3::ZERO, Vec3::Y).is_none()
+        );
+        let pt = intersect_ray_plane(Vec3::new(2.0, 5.0, -3.0), Vec3::NEG_Y, Vec3::ZERO, Vec3::Y)
+            .unwrap();
+        assert!((pt - Vec3::new(2.0, 0.0, -3.0)).length() < 1e-5);
+    }
+
+    #[test]
+    fn gizmo_world_axis_len_scales_proportionally_1x_vs_100x_perspective_and_ortho() {
+        let mut cam_1x = OrbitCamera::new();
+        cam_1x.target = Vec3::ZERO;
+        cam_1x.set_distance(9.0);
+        let len_1x_persp = gizmo_world_axis_len(&cam_1x, Vec3::ZERO);
+        assert!(
+            (len_1x_persp - 0.85).abs() < 0.05,
+            "default distance should match ~0.85m, got {len_1x_persp}"
+        );
+
+        let mut cam_100x = cam_1x;
+        cam_100x.set_distance(900.0);
+        let len_100x_persp = gizmo_world_axis_len(&cam_100x, Vec3::ZERO);
+        let ratio_persp = len_100x_persp / len_1x_persp;
+        assert!(
+            (ratio_persp - 100.0).abs() < 0.5,
+            "100x camera distance should scale perspective gizmo ~100x, got ratio={ratio_persp}"
+        );
+
+        cam_1x.set_orthographic(true);
+        cam_100x.set_orthographic(true);
+        let len_1x_ortho = gizmo_world_axis_len(&cam_1x, Vec3::ZERO);
+        let len_100x_ortho = gizmo_world_axis_len(&cam_100x, Vec3::ZERO);
+        let ratio_ortho = len_100x_ortho / len_1x_ortho;
+        assert!(
+            (ratio_ortho - 100.0).abs() < 0.5,
+            "100x camera distance should scale orthographic gizmo ~100x, got ratio={ratio_ortho}"
+        );
+
+        // Clamping & non-finite safety
+        let mut cam_close = OrbitCamera::new();
+        cam_close.set_distance(MIN_CAMERA_DISTANCE);
+        assert!(gizmo_world_axis_len(&cam_close, cam_close.position()) >= MIN_GIZMO_WORLD_AXIS_LEN);
+        assert!(gizmo_world_axis_len(&cam_1x, Vec3::splat(f32::NAN)).is_finite());
+    }
+
+    #[test]
+    fn pick_move_gizmo_succeeds_at_100m_scale_with_screen_space_axis_len() {
+        let mut cam = OrbitCamera::new();
+        cam.target = Vec3::new(100.0, 20.0, -50.0);
+        cam.set_distance(180.0);
+        let origin = cam.target;
+        let axis_len = gizmo_world_axis_len(&cam, origin);
+        let scale = (axis_len / 0.85).max(0.05);
+        assert!(
+            axis_len > 10.0,
+            "180m camera should produce >10m world axis, got {axis_len}"
+        );
+
+        // Pick near the X axis arrowhead tip at 100m+ scale.
+        let hit_x = pick_move_gizmo(
+            origin + Vec3::new(axis_len * 0.92, 0.0, 60.0),
+            Vec3::NEG_Z,
+            origin,
+            axis_len,
+            0.16 * scale,
+        );
+        assert_eq!(hit_x, Some(GizmoAxis::X));
+
+        // Pick center of scaled XY planar square at 100m+ scale.
+        let mid_plane = (GIZMO_PLANE_MIN + GIZMO_PLANE_MAX) * 0.5 * scale;
+        let hit_xy = pick_move_gizmo(
+            origin + Vec3::new(mid_plane, mid_plane, 60.0),
+            Vec3::NEG_Z,
+            origin,
+            axis_len,
+            0.16 * scale,
+        );
+        assert_eq!(hit_xy, Some(GizmoAxis::XY));
     }
 }

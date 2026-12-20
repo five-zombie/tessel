@@ -27,6 +27,7 @@ pub(super) fn execute(
     history: &mut HistoryStack,
     allowed_export_dir: &Path,
     active_workspace: Option<&tessel_io::WorkspaceEntry>,
+    target_group: Option<&tessel_core::GroupPath>,
 ) -> Result<Value, AiError> {
     match name {
         "pixel_create_canvas" => {
@@ -57,13 +58,16 @@ pub(super) fn execute(
                     "pixel canvas dimensions must be 1..={max_dim}"
                 )));
             }
-            history.execute(
+            super::guards::execute_node_creation(
+                history,
                 scene,
                 Command::CreatePixelCanvas {
                     name,
                     width: width as u32,
                     height: height as u32,
                 },
+                target_group,
+                None,
             )?;
             let node_id = scene
                 .active_pixel_node()
@@ -322,6 +326,173 @@ pub(super) fn execute(
                 "layer_id": layer_id.0
             }))
         }
+        "pixel_delete_layer" => {
+            let node_id = find_pixel_node(args, scene)?;
+            let canvas = scene
+                .pixel_canvases
+                .get(&node_id)
+                .ok_or_else(|| AiError::InvalidArguments("pixel canvas not found".into()))?;
+            let frame_idx = resolve_pixel_frame(args, canvas.frames.len(), canvas.active_frame)?;
+            let raw_lid = args
+                .get("layer_id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| AiError::InvalidArguments("missing 'layer_id'".into()))?;
+            let layer_id = LayerId(
+                u32::try_from(raw_lid)
+                    .map_err(|_| AiError::InvalidArguments("layer_id out of range".into()))?,
+            );
+            history.execute(
+                scene,
+                Command::DeletePixelLayer {
+                    node_id,
+                    frame: FrameIndex(frame_idx),
+                    layer_id,
+                },
+            )?;
+            let layers = scene
+                .pixel_canvases
+                .get(&node_id)
+                .and_then(|c| c.frame(FrameIndex(frame_idx)))
+                .map(pixel_frame_summary)
+                .unwrap_or_default();
+            Ok(json!({
+                "ok": true,
+                "node_id": node_id.0,
+                "frame": frame_idx,
+                "deleted_layer_id": layer_id.0,
+                "layers": layers
+            }))
+        }
+        "pixel_rename_layer" => {
+            let node_id = find_pixel_node(args, scene)?;
+            let canvas = scene
+                .pixel_canvases
+                .get(&node_id)
+                .ok_or_else(|| AiError::InvalidArguments("pixel canvas not found".into()))?;
+            let frame_idx = resolve_pixel_frame(args, canvas.frames.len(), canvas.active_frame)?;
+            let raw_lid = args
+                .get("layer_id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| AiError::InvalidArguments("missing 'layer_id'".into()))?;
+            let layer_id = LayerId(
+                u32::try_from(raw_lid)
+                    .map_err(|_| AiError::InvalidArguments("layer_id out of range".into()))?,
+            );
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 64)
+                .ok_or_else(|| {
+                    AiError::InvalidArguments(
+                        "'name' must be a non-empty string (<= 64 chars)".into(),
+                    )
+                })?
+                .to_string();
+            history.execute(
+                scene,
+                Command::RenamePixelLayer {
+                    node_id,
+                    frame: FrameIndex(frame_idx),
+                    layer_id,
+                    name: name.clone(),
+                },
+            )?;
+            Ok(json!({
+                "ok": true,
+                "node_id": node_id.0,
+                "frame": frame_idx,
+                "layer_id": layer_id.0,
+                "name": name
+            }))
+        }
+        "pixel_reorder_layer" => {
+            let node_id = find_pixel_node(args, scene)?;
+            let canvas = scene
+                .pixel_canvases
+                .get(&node_id)
+                .ok_or_else(|| AiError::InvalidArguments("pixel canvas not found".into()))?;
+            let frame_idx = resolve_pixel_frame(args, canvas.frames.len(), canvas.active_frame)?;
+            let layer_count = canvas
+                .frame(FrameIndex(frame_idx))
+                .map(|f| f.layers.len())
+                .unwrap_or(0);
+            let from_index = args
+                .get("from_index")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| AiError::InvalidArguments("missing 'from_index'".into()))?;
+            let to_index = args
+                .get("to_index")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| AiError::InvalidArguments("missing 'to_index'".into()))?;
+            if from_index >= layer_count || to_index >= layer_count {
+                return Err(AiError::InvalidArguments(format!(
+                    "layer index out of range (0..{layer_count})"
+                )));
+            }
+            history.execute(
+                scene,
+                Command::ReorderPixelLayer {
+                    node_id,
+                    frame: FrameIndex(frame_idx),
+                    from_index,
+                    to_index,
+                },
+            )?;
+            let layers = scene
+                .pixel_canvases
+                .get(&node_id)
+                .and_then(|c| c.frame(FrameIndex(frame_idx)))
+                .map(pixel_frame_summary)
+                .unwrap_or_default();
+            Ok(json!({
+                "ok": true,
+                "node_id": node_id.0,
+                "frame": frame_idx,
+                "from_index": from_index,
+                "to_index": to_index,
+                "layers": layers
+            }))
+        }
+        "pixel_merge_layer_down" => {
+            let node_id = find_pixel_node(args, scene)?;
+            let canvas = scene
+                .pixel_canvases
+                .get(&node_id)
+                .ok_or_else(|| AiError::InvalidArguments("pixel canvas not found".into()))?;
+            let frame_idx = resolve_pixel_frame(args, canvas.frames.len(), canvas.active_frame)?;
+            let raw_lid = args
+                .get("layer_id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| AiError::InvalidArguments("missing 'layer_id'".into()))?;
+            let layer_id = LayerId(
+                u32::try_from(raw_lid)
+                    .map_err(|_| AiError::InvalidArguments("layer_id out of range".into()))?,
+            );
+            history.execute(
+                scene,
+                Command::MergePixelLayerDown {
+                    node_id,
+                    frame: FrameIndex(frame_idx),
+                    layer_id,
+                },
+            )?;
+            let layers = scene
+                .pixel_canvases
+                .get(&node_id)
+                .and_then(|c| c.frame(FrameIndex(frame_idx)))
+                .map(pixel_frame_summary)
+                .unwrap_or_default();
+            Ok(json!({
+                "ok": true,
+                "node_id": node_id.0,
+                "frame": frame_idx,
+                "merged_layer_id": layer_id.0,
+                "layers": layers
+            }))
+        }
         "pixel_set_onion_skin" => {
             let node_id = find_pixel_node(args, scene)?;
             let (cur_enabled, cur_settings) = scene
@@ -464,6 +635,15 @@ pub(super) fn execute(
                 ));
             }
             let color = parse_opt_palette_index(args, None)?;
+            let global = match args.get("global") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'global' must be a boolean".into(),
+                    ));
+                }
+            };
             let start = PixelCoord::new(x as u32, y as u32);
             let filled = if layer.get(start) == color {
                 0
@@ -477,6 +657,7 @@ pub(super) fn execute(
                         layer_id,
                         start,
                         color,
+                        global,
                     },
                 )?;
                 let after_count = scene
@@ -493,6 +674,7 @@ pub(super) fn execute(
                 "node_id": node_id.0,
                 "frame": frame_idx,
                 "layer_id": layer_id.0,
+                "global": global,
                 "pixels_filled": filled
             }))
         }
@@ -657,6 +839,181 @@ pub(super) fn execute(
                 "pixels_painted": painted
             }))
         }
+        "pixel_draw_circle" | "pixel_draw_ellipse" => {
+            const MAX_ELLIPSE_PIXEL_EDITS: usize = 16_384;
+            let node_id = resolve_pixel_node(args, scene, history)?;
+            let canvas = scene
+                .pixel_canvases
+                .get(&node_id)
+                .ok_or_else(|| AiError::InvalidArguments("pixel canvas not found".into()))?;
+            let (width, height) = (canvas.width, canvas.height);
+            let frame_idx = resolve_pixel_frame(args, canvas.frames.len(), canvas.active_frame)?;
+            let frame = canvas
+                .frame(FrameIndex(frame_idx))
+                .ok_or_else(|| AiError::InvalidArguments("pixel frame not found".into()))?;
+            let layer_id = match args.get("layer_id").and_then(Value::as_u64) {
+                Some(raw) => LayerId(
+                    u32::try_from(raw)
+                        .map_err(|_| AiError::InvalidArguments("layer_id out of range".into()))?,
+                ),
+                None => frame
+                    .active_layer_id()
+                    .ok_or_else(|| AiError::InvalidArguments("pixel frame has no layers".into()))?,
+            };
+            if frame.layer(layer_id).is_none() {
+                return Err(AiError::InvalidArguments(format!(
+                    "pixel layer {} not found in frame {frame_idx}",
+                    layer_id.0
+                )));
+            }
+            let parse_pt = |key: &str| -> Result<(i64, i64), AiError> {
+                let arr = args
+                    .get(key)
+                    .and_then(Value::as_array)
+                    .filter(|a| a.len() == 2)
+                    .ok_or_else(|| AiError::InvalidArguments(format!("'{key}' must be [x, y]")))?;
+                let px = arr[0]
+                    .as_u64()
+                    .ok_or_else(|| AiError::InvalidArguments(format!("'{key}[0]' must be int")))?;
+                let py = arr[1]
+                    .as_u64()
+                    .ok_or_else(|| AiError::InvalidArguments(format!("'{key}[1]' must be int")))?;
+                if px >= u64::from(width) || py >= u64::from(height) {
+                    return Err(AiError::InvalidArguments(format!(
+                        "'{key}' ({px},{py}) outside {width}x{height} canvas"
+                    )));
+                }
+                Ok((px as i64, py as i64))
+            };
+            let (bx0, by0, bx1, by1): (i64, i64, i64, i64) = if args
+                .get("min")
+                .is_some_and(|v| !v.is_null())
+                || args.get("max").is_some_and(|v| !v.is_null())
+            {
+                let (x0, y0) = parse_pt("min")?;
+                let (x1, y1) = parse_pt("max")?;
+                (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))
+            } else if args.get("center").is_some_and(|v| !v.is_null()) {
+                let (cx, cy) = parse_pt("center")?;
+                let (rx, ry) = if name == "pixel_draw_circle" {
+                    let r = args.get("radius").and_then(Value::as_u64).ok_or_else(|| {
+                        AiError::InvalidArguments(
+                            "pixel_draw_circle requires 'center'+'radius' or 'min'+'max'".into(),
+                        )
+                    })?;
+                    if r > 2048 {
+                        return Err(AiError::InvalidArguments(
+                            "'radius' must be in 0..=2048".into(),
+                        ));
+                    }
+                    (r as i64, r as i64)
+                } else {
+                    let rx = args
+                        .get("radius_x")
+                        .or_else(|| args.get("radius"))
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| {
+                            AiError::InvalidArguments(
+                                "pixel_draw_ellipse requires 'min'+'max' or 'center'+'radius_x'+'radius_y'"
+                                    .into(),
+                            )
+                        })?;
+                    let ry = args
+                        .get("radius_y")
+                        .or_else(|| args.get("radius"))
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| {
+                            AiError::InvalidArguments(
+                                "pixel_draw_ellipse requires 'radius_y'".into(),
+                            )
+                        })?;
+                    if rx > 2048 || ry > 2048 {
+                        return Err(AiError::InvalidArguments(
+                            "'radius_x'/'radius_y' must be in 0..=2048".into(),
+                        ));
+                    }
+                    (rx as i64, ry as i64)
+                };
+                (cx - rx, cy - ry, cx + rx, cy + ry)
+            } else {
+                return Err(AiError::InvalidArguments(format!(
+                    "{name} requires 'center'+'radius' or 'min'+'max'"
+                )));
+            };
+
+            let filled = args.get("filled").and_then(Value::as_bool).unwrap_or(false);
+            let color = parse_opt_palette_index(args, None)?;
+            let sym = parse_symmetry_2d(args)?;
+
+            let box_w = (bx1 - bx0 + 1) as u64;
+            let box_h = (by1 - by0 + 1) as u64;
+            if filled
+                && box_w.saturating_mul(box_h) > (MAX_ELLIPSE_PIXEL_EDITS as u64).saturating_mul(2)
+            {
+                return Err(AiError::InvalidArguments(format!(
+                    "{name} exceeds {MAX_ELLIPSE_PIXEL_EDITS} pixels"
+                )));
+            }
+            // Shift negative coordinates to non-negative space so exact curvature is preserved before canvas clipping.
+            let shift_x = (-bx0).max(0);
+            let shift_y = (-by0).max(0);
+            let raw_pts = tessel_core::pixel::ops::ellipse_points(
+                PixelCoord::new((bx0 + shift_x) as u32, (by0 + shift_y) as u32),
+                PixelCoord::new((bx1 + shift_x) as u32, (by1 + shift_y) as u32),
+                filled,
+            );
+            let mut unique_coords = std::collections::BTreeSet::new();
+            for pt in raw_pts {
+                let real_x = i64::from(pt.x) - shift_x;
+                let real_y = i64::from(pt.y) - shift_y;
+                if real_x < 0
+                    || real_y < 0
+                    || real_x >= i64::from(width)
+                    || real_y >= i64::from(height)
+                {
+                    continue;
+                }
+                for mc in tessel_core::pixel::ops::expand_symmetry(
+                    PixelCoord::new(real_x as u32, real_y as u32),
+                    width,
+                    height,
+                    sym,
+                ) {
+                    if unique_coords.len() >= MAX_ELLIPSE_PIXEL_EDITS
+                        && !unique_coords.contains(&mc)
+                    {
+                        return Err(AiError::InvalidArguments(format!(
+                            "{name} exceeds {MAX_ELLIPSE_PIXEL_EDITS} pixels"
+                        )));
+                    }
+                    unique_coords.insert(mc);
+                }
+            }
+            let edits: Vec<PixelEdit> = unique_coords
+                .into_iter()
+                .map(|coord| PixelEdit { coord, color })
+                .collect();
+            let painted = edits.len();
+            if !edits.is_empty() {
+                history.execute(
+                    scene,
+                    Command::DrawPixels {
+                        node_id,
+                        frame: FrameIndex(frame_idx),
+                        layer_id,
+                        edits,
+                    },
+                )?;
+            }
+            Ok(json!({
+                "ok": true,
+                "node_id": node_id.0,
+                "frame": frame_idx,
+                "layer_id": layer_id.0,
+                "filled": filled,
+                "pixels_painted": painted
+            }))
+        }
         "pixel_convert_to_voxel" => {
             let pixel_node_id = find_pixel_node(args, scene)?;
             let depth = args
@@ -669,13 +1026,17 @@ pub(super) fn execute(
                 .and_then(Value::as_str)
                 .unwrap_or("Converted Voxel")
                 .to_string();
-            history.execute(
+            super::guards::execute_studio_conversion(
+                history,
                 scene,
                 Command::ConvertPixelToVoxel {
                     pixel_node_id,
                     depth,
                     name,
                 },
+                target_group,
+                "converted_voxel",
+                tessel_core::GroupTypeFile::Voxel,
             )?;
             Ok(json!({ "ok": true, "new_node_id": scene.selected_node.map(|n| n.0) }))
         }
@@ -723,6 +1084,121 @@ pub(super) fn execute(
             )?;
             Ok(json!({ "ok": true, "node_id": node_id.0, "frame": frame }))
         }
+        "pixel_delete_frame" => {
+            let node_id = find_pixel_node(args, scene)?;
+            let frame_count = scene
+                .pixel_canvases
+                .get(&node_id)
+                .map(|c| c.frames.len())
+                .unwrap_or(0);
+            let raw_frame = args
+                .get("frame")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| AiError::InvalidArguments("missing 'frame'".into()))?;
+            let frame = usize::try_from(raw_frame)
+                .map_err(|_| AiError::InvalidArguments("frame overflow".into()))?;
+            if frame >= frame_count {
+                return Err(AiError::InvalidArguments(format!(
+                    "pixel frame {frame} out of range (0..{frame_count})"
+                )));
+            }
+            history.execute(
+                scene,
+                Command::DeletePixelFrame {
+                    node_id,
+                    frame: FrameIndex(frame),
+                },
+            )?;
+            let (active_frame, remaining) = scene
+                .pixel_canvases
+                .get(&node_id)
+                .map(|c| (c.active_frame, c.frames.len()))
+                .unwrap_or((0, 0));
+            Ok(json!({
+                "ok": true,
+                "node_id": node_id.0,
+                "deleted_frame": frame,
+                "active_frame": active_frame,
+                "frame_count": remaining
+            }))
+        }
+        "pixel_duplicate_frame" => {
+            let node_id = find_pixel_node(args, scene)?;
+            let (frame_count, active_frame) = scene
+                .pixel_canvases
+                .get(&node_id)
+                .map(|c| (c.frames.len(), c.active_frame))
+                .ok_or_else(|| AiError::InvalidArguments("pixel canvas not found".into()))?;
+            let source_frame = resolve_pixel_frame(args, frame_count, active_frame)?;
+            history.execute(
+                scene,
+                Command::DuplicatePixelFrame {
+                    node_id,
+                    frame: FrameIndex(source_frame),
+                },
+            )?;
+            let canvas = scene
+                .pixel_canvases
+                .get(&node_id)
+                .ok_or_else(|| AiError::InvalidArguments("pixel canvas not found".into()))?;
+            let new_frame = canvas.active_frame;
+            let layers = canvas
+                .frame(FrameIndex(new_frame))
+                .map(pixel_frame_summary)
+                .unwrap_or_default();
+            Ok(json!({
+                "ok": true,
+                "node_id": node_id.0,
+                "source_frame": source_frame,
+                "new_frame": new_frame,
+                "frame_count": canvas.frames.len(),
+                "layers": layers
+            }))
+        }
+        "pixel_reorder_frame" => {
+            let node_id = find_pixel_node(args, scene)?;
+            let frame_count = scene
+                .pixel_canvases
+                .get(&node_id)
+                .map(|c| c.frames.len())
+                .unwrap_or(0);
+            let from_index = args
+                .get("from_index")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| AiError::InvalidArguments("missing 'from_index'".into()))?;
+            let to_index = args
+                .get("to_index")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| AiError::InvalidArguments("missing 'to_index'".into()))?;
+            if from_index >= frame_count || to_index >= frame_count {
+                return Err(AiError::InvalidArguments(format!(
+                    "pixel frame index out of range (0..{frame_count})"
+                )));
+            }
+            history.execute(
+                scene,
+                Command::ReorderPixelFrame {
+                    node_id,
+                    from_index,
+                    to_index,
+                },
+            )?;
+            let (active_frame, count) = scene
+                .pixel_canvases
+                .get(&node_id)
+                .map(|c| (c.active_frame, c.frames.len()))
+                .unwrap_or((0, 0));
+            Ok(json!({
+                "ok": true,
+                "node_id": node_id.0,
+                "from_index": from_index,
+                "to_index": to_index,
+                "active_frame": active_frame,
+                "frame_count": count
+            }))
+        }
         "pixel_set_fps" => {
             let node_id = find_pixel_node(args, scene)?;
             let fps = args
@@ -742,6 +1218,8 @@ pub(super) fn execute(
             Ok(json!({ "ok": true, "node_id": node_id.0, "fps": fps }))
         }
         "pixel_inspect" => {
+            const DEFAULT_INSPECT_PIXEL_LIMIT: usize = 4_096;
+            const MAX_INSPECT_PIXEL_LIMIT: usize = 16_384;
             let node_id = find_pixel_node(args, scene)?;
             let canvas = scene
                 .pixel_canvases
@@ -754,20 +1232,135 @@ pub(super) fn execute(
                 ),
                 None => None,
             };
+            let only_layer_id = match args.get("layer_id").filter(|v| !v.is_null()) {
+                Some(v) => {
+                    let raw = v.as_u64().ok_or_else(|| {
+                        AiError::InvalidArguments("'layer_id' must be a positive integer".into())
+                    })?;
+                    Some(LayerId(u32::try_from(raw).map_err(|_| {
+                        AiError::InvalidArguments("layer_id out of range".into())
+                    })?))
+                }
+                None => None,
+            };
+            let parse_opt_pt = |key: &str| -> Result<Option<(u32, u32)>, AiError> {
+                let Some(val) = args.get(key).filter(|v| !v.is_null()) else {
+                    return Ok(None);
+                };
+                let arr = val
+                    .as_array()
+                    .filter(|a| a.len() == 2)
+                    .ok_or_else(|| AiError::InvalidArguments(format!("'{key}' must be [x, y]")))?;
+                let px = arr[0]
+                    .as_u64()
+                    .ok_or_else(|| AiError::InvalidArguments(format!("'{key}[0]' must be int")))?;
+                let py = arr[1]
+                    .as_u64()
+                    .ok_or_else(|| AiError::InvalidArguments(format!("'{key}[1]' must be int")))?;
+                if px >= u64::from(canvas.width) || py >= u64::from(canvas.height) {
+                    return Err(AiError::InvalidArguments(format!(
+                        "'{key}' ({px},{py}) outside {}x{} canvas",
+                        canvas.width, canvas.height
+                    )));
+                }
+                Ok(Some((px as u32, py as u32)))
+            };
+            let crop_min = parse_opt_pt("min")?;
+            let crop_max = parse_opt_pt("max")?;
+            let has_crop = crop_min.is_some() || crop_max.is_some();
+            let include_pixels = match args.get("include_pixels").filter(|v| !v.is_null()) {
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(AiError::InvalidArguments(
+                        "'include_pixels' must be a boolean".into(),
+                    ))
+                }
+                None => has_crop,
+            };
+            let limit = match args.get("limit").filter(|v| !v.is_null()) {
+                Some(v) => {
+                    let raw = v.as_u64().ok_or_else(|| {
+                        AiError::InvalidArguments(format!(
+                            "'limit' must be an integer 1..={MAX_INSPECT_PIXEL_LIMIT}"
+                        ))
+                    })?;
+                    if raw == 0 || raw > MAX_INSPECT_PIXEL_LIMIT as u64 {
+                        return Err(AiError::InvalidArguments(format!(
+                            "'limit' must be in 1..={MAX_INSPECT_PIXEL_LIMIT}"
+                        )));
+                    }
+                    raw as usize
+                }
+                None => DEFAULT_INSPECT_PIXEL_LIMIT,
+            };
+            let (x0, y0, x1, y1) = if include_pixels {
+                let p0 = crop_min.unwrap_or((0, 0));
+                let p1 = crop_max.unwrap_or((
+                    canvas.width.saturating_sub(1),
+                    canvas.height.saturating_sub(1),
+                ));
+                (
+                    p0.0.min(p1.0),
+                    p0.1.min(p1.1),
+                    p0.0.max(p1.0),
+                    p0.1.max(p1.1),
+                )
+            } else {
+                (0, 0, 0, 0)
+            };
             let mut frames = Vec::with_capacity(canvas.frames.len());
             for (idx, frame) in canvas.frames.iter().enumerate() {
                 if only_frame.is_some_and(|f| f != idx) {
                     continue;
                 }
+                let layers_val = if include_pixels {
+                    let mut out_layers = Vec::with_capacity(frame.layers.len());
+                    for (layer_idx, layer) in frame.layers.iter().enumerate() {
+                        if only_layer_id.is_some_and(|lid| lid != layer.id) {
+                            continue;
+                        }
+                        let painted = layer.pixels().iter().filter(|p| p.is_some()).count();
+                        let mut sparse = Vec::new();
+                        let mut truncated = false;
+                        'scan: for y in y0..=y1 {
+                            for x in x0..=x1 {
+                                if let Some(col) = layer.get(PixelCoord::new(x, y)) {
+                                    if sparse.len() >= limit {
+                                        truncated = true;
+                                        break 'scan;
+                                    }
+                                    sparse.push(json!({
+                                        "x": x,
+                                        "y": y,
+                                        "palette_index": col.get()
+                                    }));
+                                }
+                            }
+                        }
+                        out_layers.push(json!({
+                            "id": layer.id.0,
+                            "name": layer.name,
+                            "visible": layer.visible,
+                            "opacity": layer.opacity,
+                            "active": layer_idx == frame.active_layer,
+                            "painted_pixels": painted,
+                            "pixels": sparse,
+                            "pixels_truncated": truncated,
+                        }));
+                    }
+                    out_layers
+                } else {
+                    pixel_frame_summary(frame)
+                };
                 frames.push(json!({
                     "index": idx,
-                    "layers": pixel_frame_summary(frame),
+                    "layers": layers_val,
                 }));
             }
             if frames.is_empty() {
                 return Err(AiError::InvalidArguments("pixel frame not found".into()));
             }
-            Ok(json!({
+            let mut resp = json!({
                 "ok": true,
                 "node_id": node_id.0,
                 "width": canvas.width,
@@ -778,7 +1371,11 @@ pub(super) fn execute(
                 "active_frame": canvas.active_frame,
                 "frame_count": canvas.frames.len(),
                 "frames": frames,
-            }))
+            });
+            if include_pixels {
+                resp["crop"] = json!({ "min": [x0, y0], "max": [x1, y1] });
+            }
+            Ok(resp)
         }
         "pixel_export_sprite_sheet" => {
             let node_id = find_pixel_node(args, scene)?;

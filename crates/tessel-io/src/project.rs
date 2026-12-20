@@ -1,4 +1,3 @@
-use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
 
@@ -70,13 +69,13 @@ pub fn encode_tessel_project_with_thumbnail(
 
 const MAX_MANIFEST_JSON_BYTES: u64 = 64 * 1024;
 const MAX_SCENE_JSON_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_SCENE_DECODED_PIXELS: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_SCENE_DECODED_PIXELS: usize = 256 * 1024 * 1024;
 const MAX_PIXEL_CANVASES: usize = 64;
 const MAX_PIXEL_CANVAS_DIM: u32 = tessel_core::MAX_PIXEL_CANVAS_DIM;
 const MAX_PIXEL_CANVAS_FRAMES: usize = 128;
 const MAX_PIXEL_LAYERS_PER_FRAME: usize = 32;
 const MAX_MESH_TEX_DIM: u32 = tessel_core::MAX_MESH_TEX_SIZE;
-const MAX_SCENE_MESH_TEX_BYTES: usize = 512 * 1024 * 1024;
+pub(crate) const MAX_SCENE_MESH_TEX_BYTES: usize = 512 * 1024 * 1024;
 
 fn validate_mesh_texture(
     tex: &tessel_core::MeshTexture,
@@ -107,7 +106,7 @@ fn validate_mesh_texture(
     Ok(())
 }
 
-fn validate_loaded_scene(scene: &mut SceneState) -> Result<(), IoError> {
+pub(crate) fn validate_loaded_scene(scene: &mut SceneState) -> Result<(), IoError> {
     if scene.pixel_canvases.len() > MAX_PIXEL_CANVASES {
         return Err(IoError::PayloadTooLarge(format!(
             "pixel canvas count {} exceeds limit {MAX_PIXEL_CANVASES}",
@@ -156,6 +155,22 @@ fn validate_loaded_scene(scene: &mut SceneState) -> Result<(), IoError> {
         .lighting
         .validated()
         .map_err(|e| IoError::InvalidFormat(format!("invalid lighting settings: {e}")))?;
+    scene.studio_render_config = scene
+        .studio_render_config
+        .validated()
+        .map_err(|e| IoError::InvalidFormat(format!("invalid studio_render_config: {e}")))?;
+    for (gp, entry) in &scene.render_refs {
+        if &entry.group_path != gp {
+            return Err(IoError::InvalidFormat(format!(
+                "render_ref key '{}' does not match entry group_path '{}'",
+                gp.as_str(),
+                entry.group_path.as_str()
+            )));
+        }
+        entry.validated().map_err(|e| {
+            IoError::InvalidFormat(format!("invalid render_ref entry '{}': {e}", gp.as_str()))
+        })?;
+    }
 
     if scene.scene_lights.len() > tessel_core::MAX_SCENE_LIGHT_NODES {
         return Err(IoError::PayloadTooLarge(format!(
@@ -204,6 +219,51 @@ fn validate_loaded_scene(scene: &mut SceneState) -> Result<(), IoError> {
         scene
             .scene_lights
             .insert(nid, tessel_core::SceneLight::default());
+    }
+
+    if scene.decals.len() > tessel_core::MAX_SCENE_DECAL_NODES {
+        return Err(IoError::PayloadTooLarge(format!(
+            "scene decal count {} exceeds limit {}",
+            scene.decals.len(),
+            tessel_core::MAX_SCENE_DECAL_NODES
+        )));
+    }
+    for (&nid, decal) in &mut scene.decals {
+        let Some(node) = scene.nodes.get(&nid) else {
+            return Err(IoError::InvalidFormat(format!(
+                "orphan decal entry references missing node {}",
+                nid.0
+            )));
+        };
+        if node.kind != tessel_core::NodeKind::Decal {
+            return Err(IoError::InvalidFormat(format!(
+                "decal entry {} attached to non-decal node kind {:?}",
+                nid.0, node.kind
+            )));
+        }
+        *decal = decal
+            .clone()
+            .validated()
+            .map_err(|e| IoError::InvalidFormat(format!("invalid decal {}: {e}", nid.0)))?;
+    }
+    let missing_decal_nodes: Vec<tessel_core::NodeId> = scene
+        .nodes
+        .iter()
+        .filter_map(|(&nid, n)| {
+            (n.kind == tessel_core::NodeKind::Decal && !scene.decals.contains_key(&nid))
+                .then_some(nid)
+        })
+        .collect();
+    if scene.decals.len().saturating_add(missing_decal_nodes.len())
+        > tessel_core::MAX_SCENE_DECAL_NODES
+    {
+        return Err(IoError::PayloadTooLarge(format!(
+            "scene decal count exceeds limit {}",
+            tessel_core::MAX_SCENE_DECAL_NODES
+        )));
+    }
+    for nid in missing_decal_nodes {
+        scene.decals.insert(nid, tessel_core::DecalNode::default());
     }
 
     if let Some(rig) = scene.character_rig.as_mut() {
@@ -264,6 +324,7 @@ fn validate_loaded_scene(scene: &mut SceneState) -> Result<(), IoError> {
             mesh.texture.as_ref(),
             mesh.normal_map.as_ref(),
             mesh.ao_map.as_ref(),
+            mesh.lightmap.as_ref(),
             mesh.matcap_map.as_ref(),
             mesh.face_sdf_map.as_ref(),
             mesh.hatching_ramp_map.as_ref(),
@@ -280,15 +341,54 @@ fn validate_loaded_scene(scene: &mut SceneState) -> Result<(), IoError> {
     Ok(())
 }
 
+const MAX_LEGACY_ZIP_ENTRIES: usize = 128;
+
+pub(crate) fn validate_legacy_zip_entries<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+) -> Result<(), IoError> {
+    if archive.len() > MAX_LEGACY_ZIP_ENTRIES {
+        return Err(IoError::InvalidFormat(format!(
+            "legacy .tessel archive has {} entries (limit {MAX_LEGACY_ZIP_ENTRIES})",
+            archive.len()
+        )));
+    }
+    for idx in 0..archive.len() {
+        let entry = archive.by_index(idx)?;
+        let raw_name = entry.name()?;
+        let name_str = raw_name.as_ref();
+        let has_drive_prefix = name_str.as_bytes().get(1) == Some(&b':');
+        let is_unsafe = name_str.is_empty()
+            || name_str.contains('\0')
+            || name_str.starts_with('/')
+            || name_str.starts_with('\\')
+            || name_str.contains('\\')
+            || name_str.split('/').any(|seg| seg == "..")
+            || has_drive_prefix
+            || entry.enclosed_name().is_none();
+        if is_unsafe {
+            return Err(IoError::InvalidFormat(format!(
+                "legacy .tessel archive contains unsafe ZIP entry path '{name_str}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Decodes `.tessel` archive bytes with forward schema version checking and decompression bounds.
 pub fn decode_tessel_project(bytes: &[u8]) -> Result<SceneState, IoError> {
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+    validate_legacy_zip_entries(&mut archive)?;
 
     let mut manifest_buf = String::new();
-    archive
+    let manifest_read = archive
         .by_name("manifest.json")?
-        .take(MAX_MANIFEST_JSON_BYTES)
+        .take(MAX_MANIFEST_JSON_BYTES.saturating_add(1))
         .read_to_string(&mut manifest_buf)?;
+    if manifest_read as u64 > MAX_MANIFEST_JSON_BYTES {
+        return Err(IoError::PayloadTooLarge(
+            "manifest.json exceeds 64 KiB decompressed limit".into(),
+        ));
+    }
     let manifest: ProjectManifest = serde_json::from_str(&manifest_buf)?;
     if manifest.format != PROJECT_FORMAT_ID {
         return Err(IoError::InvalidFormat(format!(
@@ -335,15 +435,9 @@ pub fn save_tessel_project_with_thumbnail(
     crate::write_file_bytes_atomic(path, &bytes)
 }
 
-/// Loads a `.tessel` project file from disk (bounded to 64 MiB).
+/// Loads a `.tessel` project file from disk (rejects symlinks and bounds read to 64 MiB).
 pub fn load_tessel_project(path: &Path) -> Result<SceneState, IoError> {
-    let meta = fs::metadata(path)?;
-    if meta.len() > 64 * 1024 * 1024 {
-        return Err(IoError::InvalidFormat(
-            "project file exceeds 64 MiB safety limit".into(),
-        ));
-    }
-    let bytes = fs::read(path)?;
+    let bytes = crate::read_regular_file_bounded_checked(path, 64 * 1024 * 1024, "project file")?;
     decode_tessel_project(&bytes)
 }
 

@@ -1,4 +1,6 @@
 #![allow(unused_imports, unused_variables)]
+use std::sync::Arc;
+
 use glam::Quat;
 use serde::{Deserialize, Serialize};
 
@@ -33,7 +35,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 None,
                 Transform::default(),
             )?;
-            scene.lowpoly_meshes.insert(id, mesh);
+            scene.lowpoly_meshes.insert(id, Arc::new(mesh));
             UndoDelta::RemoveNode {
                 id,
                 previous_selection,
@@ -47,7 +49,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             let mesh = mesh_ops::create_terrain_mesh(params)?;
             let (id, previous_selection) =
                 insert_validated_scene_node(scene, name, NodeKind::LowPolyMesh, None, *transform)?;
-            scene.lowpoly_meshes.insert(id, mesh);
+            scene.lowpoly_meshes.insert(id, Arc::new(mesh));
             UndoDelta::RemoveNode {
                 id,
                 previous_selection,
@@ -75,7 +77,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 None,
                 Transform::default(),
             )?;
-            scene.lowpoly_meshes.insert(id, mesh);
+            scene.lowpoly_meshes.insert(id, Arc::new(mesh));
             UndoDelta::RemoveNode {
                 id,
                 previous_selection,
@@ -107,7 +109,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 None,
                 Transform::default(),
             )?;
-            scene.lowpoly_meshes.insert(id, mesh);
+            scene.lowpoly_meshes.insert(id, Arc::new(mesh));
             UndoDelta::RemoveNode {
                 id,
                 previous_selection,
@@ -121,10 +123,24 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 None,
                 Transform::default(),
             )?;
-            scene.lowpoly_meshes.insert(id, (**mesh).clone());
+            scene.lowpoly_meshes.insert(id, Arc::new((**mesh).clone()));
             UndoDelta::RemoveNode {
                 id,
                 previous_selection,
+            }
+        }
+        Command::ReplaceLowPolyMesh { node_id, mesh } => {
+            let current = scene
+                .lowpoly_meshes
+                .get(node_id)
+                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
+                .clone();
+            let mut next = (**mesh).clone();
+            next.mark_dirty();
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
+            UndoDelta::RestoreLowPolyMesh {
+                node_id: *node_id,
+                previous_mesh: current,
             }
         }
         Command::ExtrudeMeshFace {
@@ -138,7 +154,26 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
             let next = mesh_ops::extrude_face(&current, *face_id, *distance)?;
-            scene.lowpoly_meshes.insert(*node_id, next);
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
+            UndoDelta::RestoreLowPolyMesh {
+                node_id: *node_id,
+                previous_mesh: current,
+            }
+        }
+        Command::ExtrudeMeshFaces {
+            node_id,
+            face_ids,
+            distance,
+            mirror_x,
+        } => {
+            let current = scene
+                .lowpoly_meshes
+                .get(node_id)
+                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
+                .clone();
+            let (next, _) =
+                mesh_ops::extrude_faces_with_mirror_x(&current, face_ids, *distance, *mirror_x)?;
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: current,
@@ -155,7 +190,26 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
             let next = mesh_ops::inset_face(&current, *face_id, *factor)?;
-            scene.lowpoly_meshes.insert(*node_id, next);
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
+            UndoDelta::RestoreLowPolyMesh {
+                node_id: *node_id,
+                previous_mesh: current,
+            }
+        }
+        Command::InsetMeshFaces {
+            node_id,
+            face_ids,
+            factor,
+            mirror_x,
+        } => {
+            let current = scene
+                .lowpoly_meshes
+                .get(node_id)
+                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
+                .clone();
+            let (next, _) =
+                mesh_ops::inset_faces_with_mirror_x(&current, face_ids, *factor, *mirror_x)?;
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: current,
@@ -172,7 +226,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
             let next = mesh_ops::translate_face(&current, *face_id, *delta)?;
-            scene.lowpoly_meshes.insert(*node_id, next);
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: current,
@@ -182,14 +236,24 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             node_id,
             vertex_ids,
             delta,
+            falloff_radius,
+            falloff_type,
+            mirror_x,
         } => {
             let current = scene
                 .lowpoly_meshes
                 .get(node_id)
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
-            let next = mesh_ops::move_mesh_vertices(&current, vertex_ids, *delta)?;
-            scene.lowpoly_meshes.insert(*node_id, next);
+            let (next, _, _) = mesh_ops::move_mesh_vertices_symmetric(
+                &current,
+                vertex_ids,
+                *delta,
+                *falloff_radius,
+                *falloff_type,
+                *mirror_x,
+            )?;
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: current,
@@ -206,7 +270,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
             let next = mesh_ops::set_mesh_vertex(&current, *vertex_id, *position)?;
-            scene.lowpoly_meshes.insert(*node_id, next);
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: current,
@@ -219,7 +283,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
             let next = mesh_ops::set_vertices_batch(&current, updates)?;
-            scene.lowpoly_meshes.insert(*node_id, next);
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: current,
@@ -236,7 +300,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
             let next = mesh_ops::set_face_materials(&current, face_ids, *material)?;
-            scene.lowpoly_meshes.insert(*node_id, next);
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: current,
@@ -253,7 +317,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
             let next = mesh_ops::mirror_mesh(&current, *axis, *merge_original)?;
-            scene.lowpoly_meshes.insert(*node_id, next);
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: current,
@@ -271,7 +335,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
             let next = mesh_ops::taper_mesh(&current, *axis, *start_scale, *end_scale)?;
-            scene.lowpoly_meshes.insert(*node_id, next);
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: current,
@@ -289,7 +353,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
             let next = mesh_ops::bend_mesh(&current, *bend_axis, *curve_axis, *angle_rad)?;
-            scene.lowpoly_meshes.insert(*node_id, next);
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: current,
@@ -312,7 +376,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             let previous_transform = node.transform;
             let world_shift = node.transform.rotation * (node.transform.scale * *origin_local);
             node.transform.translation += world_shift;
-            scene.lowpoly_meshes.insert(*node_id, next);
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             UndoDelta::Transaction(vec![
                 UndoDelta::RestoreLowPolyMesh {
                     node_id: *node_id,
@@ -337,7 +401,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             let previous_transform = node.transform;
             let baked = mesh_ops::apply_transform(&current, &previous_transform)?;
             node.transform = Transform::default();
-            scene.lowpoly_meshes.insert(*node_id, baked);
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(baked));
             UndoDelta::Transaction(vec![
                 UndoDelta::RestoreLowPolyMesh {
                     node_id: *node_id,
@@ -356,7 +420,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
             let (next, _) = mesh_ops::weld_vertices(&current, *tolerance)?;
-            scene.lowpoly_meshes.insert(*node_id, next);
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: current,
@@ -369,7 +433,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
             let next = mesh_ops::flip_normals(&current, face_ids.as_deref())?;
-            scene.lowpoly_meshes.insert(*node_id, next);
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: current,
@@ -392,7 +456,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 return Err(CoreError::OutOfBounds);
             }
             let target_inv = target_world.inverse();
-            let mut owned_sources: Vec<(NodeId, LowPolyMesh, glam::Mat4)> =
+            let mut owned_sources: Vec<(NodeId, Arc<LowPolyMesh>, glam::Mat4)> =
                 Vec::with_capacity(source_node_ids.len());
             for &src_id in source_node_ids {
                 if src_id == *target_node_id {
@@ -416,7 +480,9 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 parts.push((m, *w));
             }
             let merged = mesh_ops::join_meshes(&parts, target_inv)?;
-            scene.lowpoly_meshes.insert(*target_node_id, merged);
+            scene
+                .lowpoly_meshes
+                .insert(*target_node_id, Arc::new(merged));
             let mut deltas = Vec::with_capacity(1 + owned_sources.len());
             deltas.push(UndoDelta::RestoreLowPolyMesh {
                 node_id: *target_node_id,
@@ -440,7 +506,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
             let next = mesh_ops::set_face_uvs(&current, *face_id, uvs)?;
-            scene.lowpoly_meshes.insert(*node_id, next);
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: current,
@@ -458,7 +524,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
             let next = mesh_ops::set_vertex_weights(&current, vertex_ids, *joints, *weights)?;
-            scene.lowpoly_meshes.insert(*node_id, next);
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: current,
@@ -510,7 +576,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             else {
                 return Err(CoreError::OutOfBounds);
             };
-            scene.lowpoly_meshes.insert(*node_id, next);
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: current,
@@ -526,7 +592,42 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
             let next = mesh_ops::clear_vertex_weights(&current, vertex_ids.as_deref())?;
-            scene.lowpoly_meshes.insert(*node_id, next);
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
+            UndoDelta::RestoreLowPolyMesh {
+                node_id: *node_id,
+                previous_mesh: current,
+            }
+        }
+        Command::ProcessMeshSkinWeights { node_id, op } => {
+            let current = scene
+                .lowpoly_meshes
+                .get(node_id)
+                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
+                .clone();
+            let next = match *op {
+                crate::mesh::MeshWeightOp::Normalize { max_influences } => {
+                    mesh_ops::normalize_vertex_weights(&current, max_influences)?
+                }
+                crate::mesh::MeshWeightOp::Smooth {
+                    iterations,
+                    factor,
+                    max_influences,
+                } => mesh_ops::smooth_vertex_weights(&current, iterations, factor, max_influences)?,
+                crate::mesh::MeshWeightOp::MirrorX { left_to_right } => {
+                    let rig = scene
+                        .character_rig
+                        .as_ref()
+                        .ok_or(CoreError::CharacterRigNotFound)?;
+                    let max_inf = scene
+                        .group_path_for_node(*node_id)
+                        .and_then(|gp| scene.render_refs.get(gp).map(|r| r.type_file))
+                        .unwrap_or_else(|| scene.single_asset_type_file())
+                        .max_skin_influences()
+                        .max(1);
+                    mesh_ops::mirror_vertex_weights_x(&current, rig, left_to_right, max_inf)?
+                }
+            };
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: current,
@@ -544,7 +645,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
             let next = mesh_ops::add_morph_delta(&current, name, vertex_ids, *delta)?;
-            scene.lowpoly_meshes.insert(*node_id, next);
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: current,
@@ -557,20 +658,23 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
             let next = mesh_ops::clear_morphs(&current, name.as_deref())?;
-            scene.lowpoly_meshes.insert(*node_id, next);
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: current,
             }
         }
-        Command::SmoothSubdivideMesh { node_id } => {
+        Command::SmoothSubdivideMesh {
+            node_id,
+            max_triangles,
+        } => {
             let current = scene
                 .lowpoly_meshes
                 .get(node_id)
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
-            let next = mesh_ops::smooth_subdivide_mesh(&current)?;
-            scene.lowpoly_meshes.insert(*node_id, next);
+            let next = mesh_ops::smooth_subdivide_mesh_with_limit(&current, *max_triangles)?;
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: current,
@@ -583,7 +687,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
             let next = mesh_ops::bevel_mesh(&current, *amount)?;
-            scene.lowpoly_meshes.insert(*node_id, next);
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: current,
@@ -596,22 +700,40 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
             let next = mesh_ops::decimate_mesh(&current, *ratio)?;
-            scene.lowpoly_meshes.insert(*node_id, next);
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: current,
             }
         }
-        Command::SetMeshSmoothShading { node_id, smooth } => {
-            let mesh = scene
-                .lowpoly_meshes
-                .get_mut(node_id)
-                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+        Command::SetMeshSmoothShading {
+            node_id,
+            smooth,
+            auto_smooth_angle_deg,
+        } => {
+            if let Some(deg) = *auto_smooth_angle_deg {
+                if !deg.is_finite() || !(0.0..=180.0).contains(&deg) {
+                    return Err(CoreError::OutOfBounds);
+                }
+            }
+            let mesh = LowPolyMesh::cow_mut(
+                scene
+                    .lowpoly_meshes
+                    .get_mut(node_id)
+                    .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?,
+            );
             let previous = mesh.smooth_shading;
+            let previous_auto_smooth_angle_deg = mesh.auto_smooth_angle_deg;
             mesh.smooth_shading = *smooth;
+            mesh.auto_smooth_angle_deg = if *smooth {
+                *auto_smooth_angle_deg
+            } else {
+                None
+            };
             UndoDelta::RestoreMeshSmoothShading {
                 node_id: *node_id,
                 previous,
+                previous_auto_smooth_angle_deg,
             }
         }
         Command::SetMeshMaterial { node_id, material } => {
@@ -626,6 +748,18 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 || !material.emissive_intensity.is_finite()
                 || !material.transmission.is_finite()
                 || !material.ior.is_finite()
+                || !material.wrap_sss_strength.is_finite()
+                || material.sss_tint.iter().any(|c| !c.is_finite())
+                || !material.fresnel_fade_power.is_finite()
+                || !material.dissolve_noise_scale.is_finite()
+                || !material.dissolve_threshold.is_finite()
+                || !material.dissolve_edge_width.is_finite()
+                || material.dissolve_edge_color.iter().any(|c| !c.is_finite())
+                || !material.dissolve_edge_intensity.is_finite()
+                || !material.triplanar_scale.is_finite()
+                || !material.triplanar_sharpness.is_finite()
+                || !material.lightmap_intensity.is_finite()
+                || !material.lightmap_hdr_range.is_finite()
             {
                 return Err(CoreError::OutOfBounds);
             }
@@ -658,11 +792,36 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 emissive_intensity: material.emissive_intensity.clamp(0.0, 20.0),
                 transmission: material.transmission.clamp(0.0, 1.0),
                 ior: material.ior.clamp(1.0, 2.5),
+                wrap_sss_strength: material.wrap_sss_strength.clamp(0.0, 1.0),
+                sss_tint: [
+                    material.sss_tint[0].clamp(0.0, 1.0),
+                    material.sss_tint[1].clamp(0.0, 1.0),
+                    material.sss_tint[2].clamp(0.0, 1.0),
+                ],
+                fresnel_fade_power: material.fresnel_fade_power.clamp(0.0, 8.0),
+                dissolve_noise_scale: material.dissolve_noise_scale.clamp(0.5, 64.0),
+                dissolve_threshold: material.dissolve_threshold.clamp(0.0, 1.0),
+                dissolve_edge_width: material.dissolve_edge_width.clamp(0.0, 0.5),
+                dissolve_edge_color: [
+                    material.dissolve_edge_color[0].clamp(0.0, 1.0),
+                    material.dissolve_edge_color[1].clamp(0.0, 1.0),
+                    material.dissolve_edge_color[2].clamp(0.0, 1.0),
+                ],
+                dissolve_edge_intensity: material.dissolve_edge_intensity.clamp(0.0, 20.0),
+                triplanar_mapping: material.triplanar_mapping,
+                triplanar_scale: material.triplanar_scale.clamp(0.05, 64.0),
+                triplanar_sharpness: material.triplanar_sharpness.clamp(1.0, 16.0),
+                triplanar_local_space: material.triplanar_local_space,
+                billboard_mode: material.billboard_mode,
+                lightmap_intensity: material.lightmap_intensity.clamp(0.0, 4.0),
+                lightmap_hdr_range: material.lightmap_hdr_range.clamp(0.0, 64.0),
             };
-            let mesh = scene
-                .lowpoly_meshes
-                .get_mut(node_id)
-                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+            let mesh = LowPolyMesh::cow_mut(
+                scene
+                    .lowpoly_meshes
+                    .get_mut(node_id)
+                    .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?,
+            );
             let previous = mesh.material;
             mesh.material = sanitized;
             UndoDelta::RestoreMeshMaterial {
@@ -675,6 +834,9 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             uv,
             radius_px,
             color,
+            falloff,
+            hardness,
+            opacity,
         } => {
             let base_color = scene
                 .lowpoly_meshes
@@ -683,15 +845,17 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .and_then(|f| scene.palette.get(f.material))
                 .map(|e| e.color)
                 .unwrap_or(Rgba8::rgb(225, 226, 235));
-            let mesh = scene
-                .lowpoly_meshes
-                .get_mut(node_id)
-                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+            let mesh = LowPolyMesh::cow_mut(
+                scene
+                    .lowpoly_meshes
+                    .get_mut(node_id)
+                    .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?,
+            );
             if let Some(layer_idx) = mesh.active_paint_layer_index() {
                 let layer_id = mesh.paint_layers[layer_idx].id;
                 let previous_pixels = mesh.paint_layers[layer_idx]
                     .texture
-                    .paint_disc(*uv, *radius_px, *color);
+                    .paint_disc_soft(*uv, *radius_px, *color, *falloff, *hardness, *opacity);
                 mesh.recomposite_paint_layers();
                 UndoDelta::RestoreMeshPaintLayerPixels {
                     node_id: *node_id,
@@ -703,7 +867,8 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 let tex = mesh.texture.get_or_insert_with(|| {
                     MeshTexture::solid(DEFAULT_MESH_TEX_SIZE, DEFAULT_MESH_TEX_SIZE, base_color)
                 });
-                let previous_pixels = tex.paint_disc(*uv, *radius_px, *color);
+                let previous_pixels =
+                    tex.paint_disc_soft(*uv, *radius_px, *color, *falloff, *hardness, *opacity);
                 UndoDelta::RestoreMeshTexturePixels {
                     node_id: *node_id,
                     was_none,
@@ -718,6 +883,9 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             color,
             brush_normal,
             camera_pos,
+            falloff,
+            hardness,
+            opacity,
         } => {
             let base_color = scene
                 .lowpoly_meshes
@@ -726,16 +894,21 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .and_then(|f| scene.palette.get(f.material))
                 .map(|e| e.color)
                 .unwrap_or(Rgba8::rgb(225, 226, 235));
-            let mesh = scene
-                .lowpoly_meshes
-                .get_mut(node_id)
-                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+            let mesh = LowPolyMesh::cow_mut(
+                scene
+                    .lowpoly_meshes
+                    .get_mut(node_id)
+                    .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?,
+            );
             let params = crate::mesh::PaintSpot3DParams {
                 center: *center,
                 radius: *radius,
                 color: *color,
                 brush_normal: *brush_normal,
                 camera_pos: *camera_pos,
+                falloff: *falloff,
+                hardness: *hardness,
+                opacity: *opacity,
             };
             if let Some(layer_idx) = mesh.active_paint_layer_index() {
                 let layer_id = mesh.paint_layers[layer_idx].id;
@@ -783,10 +956,12 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .and_then(|f| scene.palette.get(f.material))
                 .map(|e| e.color)
                 .unwrap_or(Rgba8::rgb(225, 226, 235));
-            let mesh = scene
-                .lowpoly_meshes
-                .get_mut(node_id)
-                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+            let mesh = LowPolyMesh::cow_mut(
+                scene
+                    .lowpoly_meshes
+                    .get_mut(node_id)
+                    .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?,
+            );
             if let Some(layer_idx) = mesh.active_paint_layer_index() {
                 let layer_id = mesh.paint_layers[layer_idx].id;
                 let previous_pixels = mesh.paint_layers[layer_idx]
@@ -824,10 +999,12 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .and_then(|f| scene.palette.get(f.material))
                 .map(|e| e.color)
                 .unwrap_or(Rgba8::rgb(225, 226, 235));
-            let mesh = scene
-                .lowpoly_meshes
-                .get_mut(node_id)
-                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+            let mesh = LowPolyMesh::cow_mut(
+                scene
+                    .lowpoly_meshes
+                    .get_mut(node_id)
+                    .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?,
+            );
             if let Some(layer_idx) = mesh.active_paint_layer_index() {
                 let layer_id = mesh.paint_layers[layer_idx].id;
                 let previous_pixels = mesh.paint_layers[layer_idx]
@@ -859,10 +1036,24 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
             let next = mesh_ops::project_uvs(&current, *mode)?;
-            scene.lowpoly_meshes.insert(*node_id, next);
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: current,
+            }
+        }
+        Command::AutoUnwrapMesh { node_id, params } => {
+            let mesh_arc = scene
+                .lowpoly_meshes
+                .get_mut(node_id)
+                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+            let previous = Arc::clone(mesh_arc);
+            let mut next = (**mesh_arc).clone();
+            let _ = mesh_ops::auto_unwrap_mesh(&mut next, params)?;
+            *mesh_arc = Arc::new(next);
+            UndoDelta::RestoreLowPolyMesh {
+                node_id: *node_id,
+                previous_mesh: previous,
             }
         }
         Command::SubdivideMeshFace { node_id, face_id } => {
@@ -872,21 +1063,23 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
             let next = mesh_ops::subdivide_face(&current, *face_id)?;
-            scene.lowpoly_meshes.insert(*node_id, next);
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: current,
             }
         }
         Command::FillMeshTexture { node_id, color } => {
-            let mesh = scene
-                .lowpoly_meshes
-                .get_mut(node_id)
-                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+            let mesh = LowPolyMesh::cow_mut(
+                scene
+                    .lowpoly_meshes
+                    .get_mut(node_id)
+                    .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?,
+            );
             if let Some(layer_idx) = mesh.active_paint_layer_index() {
                 let previous_layers = mesh.paint_layers.clone();
                 let previous_active = mesh.active_paint_layer;
-                let previous_texture = mesh.texture.clone();
+                let previous_texture = mesh.texture.as_ref().map(MeshTexture::share);
                 mesh.paint_layers[layer_idx].texture.fill(*color);
                 mesh.recomposite_paint_layers();
                 UndoDelta::RestoreMeshPaintLayers {
@@ -896,7 +1089,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     previous_texture,
                 }
             } else {
-                let previous = mesh.texture.clone();
+                let previous = mesh.texture.as_ref().map(MeshTexture::share);
                 match &mut mesh.texture {
                     Some(tex) => tex.fill(*color),
                     None => {
@@ -927,14 +1120,16 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     return Err(CoreError::OutOfBounds);
                 }
             }
-            let mesh = scene
-                .lowpoly_meshes
-                .get_mut(node_id)
-                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+            let mesh = LowPolyMesh::cow_mut(
+                scene
+                    .lowpoly_meshes
+                    .get_mut(node_id)
+                    .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?,
+            );
             if !mesh.paint_layers.is_empty() {
                 let previous_layers = std::mem::take(&mut mesh.paint_layers);
                 let previous_active = mesh.active_paint_layer.take();
-                let previous_texture = mesh.texture.clone();
+                let previous_texture = mesh.texture.as_ref().map(MeshTexture::share);
                 mesh.texture = texture.clone();
                 UndoDelta::RestoreMeshPaintLayers {
                     node_id: *node_id,
@@ -943,7 +1138,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     previous_texture,
                 }
             } else {
-                let previous = mesh.texture.clone();
+                let previous = mesh.texture.as_ref().map(MeshTexture::share);
                 mesh.texture = texture.clone();
                 UndoDelta::RestoreMeshTextureFull {
                     node_id: *node_id,
@@ -968,11 +1163,13 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     return Err(CoreError::OutOfBounds);
                 }
             }
-            let mesh = scene
-                .lowpoly_meshes
-                .get_mut(node_id)
-                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
-            let previous = mesh.normal_map.clone();
+            let mesh = LowPolyMesh::cow_mut(
+                scene
+                    .lowpoly_meshes
+                    .get_mut(node_id)
+                    .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?,
+            );
+            let previous = mesh.normal_map.as_ref().map(MeshTexture::share);
             mesh.normal_map = normal_map.clone();
             UndoDelta::RestoreMeshNormalMap {
                 node_id: *node_id,
@@ -997,16 +1194,18 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     return Err(CoreError::OutOfBounds);
                 }
             }
-            let mesh = scene
-                .lowpoly_meshes
-                .get_mut(node_id)
-                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+            let mesh = LowPolyMesh::cow_mut(
+                scene
+                    .lowpoly_meshes
+                    .get_mut(node_id)
+                    .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?,
+            );
             let target_field = match slot {
                 crate::mesh::NprTextureSlot::MatCap => &mut mesh.matcap_map,
                 crate::mesh::NprTextureSlot::FaceSdf => &mut mesh.face_sdf_map,
                 crate::mesh::NprTextureSlot::HatchingRamp => &mut mesh.hatching_ramp_map,
             };
-            let previous = target_field.clone();
+            let previous = target_field.as_ref().map(MeshTexture::share);
             *target_field = texture.clone();
             UndoDelta::RestoreMeshNprSlot {
                 node_id: *node_id,
@@ -1020,17 +1219,18 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             replace,
             unwrap,
         } => {
-            let mesh = scene
+            let mesh_arc = scene
                 .lowpoly_meshes
                 .get_mut(node_id)
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
-            let v_count = mesh.vertices.len();
+            let v_count = mesh_arc.vertices.len();
             for &(a, b) in edges {
                 if a >= v_count || b >= v_count || a == b {
                     return Err(CoreError::OutOfBounds);
                 }
             }
-            let previous = mesh.clone();
+            let previous = Arc::clone(mesh_arc);
+            let mesh = LowPolyMesh::cow_mut(mesh_arc);
             if *replace {
                 mesh.uv_seams.clear();
             }
@@ -1061,11 +1261,12 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             {
                 return Err(CoreError::OutOfBounds);
             }
-            let mesh = scene
+            let mesh_arc = scene
                 .lowpoly_meshes
                 .get_mut(node_id)
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
-            let previous = mesh.clone();
+            let previous = Arc::clone(mesh_arc);
+            let mesh = LowPolyMesh::cow_mut(mesh_arc);
             let _ = crate::mesh::normalize_texel_density(
                 mesh,
                 *texture_size,
@@ -1087,10 +1288,12 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             {
                 return Err(CoreError::OutOfBounds);
             }
-            let mesh = scene
-                .lowpoly_meshes
-                .get_mut(node_id)
-                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+            let mesh = LowPolyMesh::cow_mut(
+                scene
+                    .lowpoly_meshes
+                    .get_mut(node_id)
+                    .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?,
+            );
             let previous = crate::mesh::apply_sculpt_stroke(mesh, *params);
             UndoDelta::RestoreMeshVertexPositions {
                 node_id: *node_id,
@@ -1111,13 +1314,72 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     return Err(CoreError::OutOfBounds);
                 }
             }
-            let mesh = scene
-                .lowpoly_meshes
-                .get_mut(node_id)
-                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
-            let previous = mesh.ao_map.clone();
+            let mesh = LowPolyMesh::cow_mut(
+                scene
+                    .lowpoly_meshes
+                    .get_mut(node_id)
+                    .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?,
+            );
+            let previous = mesh.ao_map.as_ref().map(MeshTexture::share);
             mesh.ao_map = ao_map.clone();
             UndoDelta::RestoreMeshAoMap {
+                node_id: *node_id,
+                previous,
+            }
+        }
+        Command::SetMeshRoughnessMap {
+            node_id,
+            roughness_map,
+        } => {
+            if let Some(tex) = roughness_map {
+                let expected = (tex.width as usize)
+                    .checked_mul(tex.height as usize)
+                    .and_then(|px| px.checked_mul(4));
+                if tex.width == 0
+                    || tex.height == 0
+                    || tex.width > crate::mesh::MAX_MESH_TEX_SIZE
+                    || tex.height > crate::mesh::MAX_MESH_TEX_SIZE
+                    || expected != Some(tex.rgba.len())
+                {
+                    return Err(CoreError::OutOfBounds);
+                }
+            }
+            let mesh = LowPolyMesh::cow_mut(
+                scene
+                    .lowpoly_meshes
+                    .get_mut(node_id)
+                    .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?,
+            );
+            let previous = mesh.roughness_map.as_ref().map(MeshTexture::share);
+            mesh.roughness_map = roughness_map.clone();
+            UndoDelta::RestoreMeshRoughnessMap {
+                node_id: *node_id,
+                previous,
+            }
+        }
+        Command::SetMeshLightmap { node_id, lightmap } => {
+            if let Some(tex) = lightmap {
+                let expected = (tex.width as usize)
+                    .checked_mul(tex.height as usize)
+                    .and_then(|px| px.checked_mul(4));
+                if tex.width == 0
+                    || tex.height == 0
+                    || tex.width > crate::mesh::MAX_MESH_TEX_SIZE
+                    || tex.height > crate::mesh::MAX_MESH_TEX_SIZE
+                    || expected != Some(tex.rgba.len())
+                {
+                    return Err(CoreError::OutOfBounds);
+                }
+            }
+            let mesh = LowPolyMesh::cow_mut(
+                scene
+                    .lowpoly_meshes
+                    .get_mut(node_id)
+                    .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?,
+            );
+            let previous = mesh.lightmap.as_ref().map(MeshTexture::share);
+            mesh.lightmap = lightmap.clone();
+            UndoDelta::RestoreMeshLightmap {
                 node_id: *node_id,
                 previous,
             }
@@ -1139,10 +1401,12 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .and_then(|f| palette_snapshot.get(f.material))
                 .map(|e| e.color)
                 .unwrap_or(Rgba8::rgb(225, 226, 235));
-            let mesh = scene
-                .lowpoly_meshes
-                .get_mut(node_id)
-                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+            let mesh = LowPolyMesh::cow_mut(
+                scene
+                    .lowpoly_meshes
+                    .get_mut(node_id)
+                    .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?,
+            );
             let added_slots = if mesh.paint_layers.is_empty() { 2 } else { 1 };
             if mesh.paint_layers.len().saturating_add(added_slots)
                 > crate::mesh::layer::MAX_PAINT_LAYERS
@@ -1151,7 +1415,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             }
             let previous_layers = mesh.paint_layers.clone();
             let previous_active = mesh.active_paint_layer;
-            let previous_texture = mesh.texture.clone();
+            let previous_texture = mesh.texture.as_ref().map(MeshTexture::share);
 
             let (w, h) = mesh
                 .paint_layers
@@ -1261,10 +1525,12 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             opacity,
             set_active,
         } => {
-            let mesh = scene
-                .lowpoly_meshes
-                .get_mut(node_id)
-                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+            let mesh = LowPolyMesh::cow_mut(
+                scene
+                    .lowpoly_meshes
+                    .get_mut(node_id)
+                    .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?,
+            );
             let Some(pos) = mesh.paint_layers.iter().position(|l| l.id == *layer_id) else {
                 return Err(CoreError::OutOfBounds);
             };
@@ -1275,7 +1541,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             }
             let previous_layers = mesh.paint_layers.clone();
             let previous_active = mesh.active_paint_layer;
-            let previous_texture = mesh.texture.clone();
+            let previous_texture = mesh.texture.as_ref().map(MeshTexture::share);
 
             if let Some(n) = name {
                 if !n.trim().is_empty() {
@@ -1301,16 +1567,18 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             }
         }
         Command::DeleteMeshPaintLayer { node_id, layer_id } => {
-            let mesh = scene
-                .lowpoly_meshes
-                .get_mut(node_id)
-                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+            let mesh = LowPolyMesh::cow_mut(
+                scene
+                    .lowpoly_meshes
+                    .get_mut(node_id)
+                    .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?,
+            );
             let Some(pos) = mesh.paint_layers.iter().position(|l| l.id == *layer_id) else {
                 return Err(CoreError::OutOfBounds);
             };
             let previous_layers = mesh.paint_layers.clone();
             let previous_active = mesh.active_paint_layer;
-            let previous_texture = mesh.texture.clone();
+            let previous_texture = mesh.texture.as_ref().map(MeshTexture::share);
 
             mesh.paint_layers.remove(pos);
             if mesh.active_paint_layer == Some(*layer_id) {
@@ -1330,10 +1598,12 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             }
         }
         Command::SetMeshVertexColors { node_id, updates } => {
-            let mesh = scene
-                .lowpoly_meshes
-                .get_mut(node_id)
-                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+            let mesh = LowPolyMesh::cow_mut(
+                scene
+                    .lowpoly_meshes
+                    .get_mut(node_id)
+                    .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?,
+            );
             for &(vid, rgba) in updates {
                 if vid >= mesh.vertices.len() || rgba.iter().any(|c| !c.is_finite()) {
                     return Err(CoreError::OutOfBounds);
@@ -1357,10 +1627,12 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             }
         }
         Command::ClearMeshVertexColors { node_id } => {
-            let mesh = scene
-                .lowpoly_meshes
-                .get_mut(node_id)
-                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+            let mesh = LowPolyMesh::cow_mut(
+                scene
+                    .lowpoly_meshes
+                    .get_mut(node_id)
+                    .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?,
+            );
             let previous = std::mem::take(&mut mesh.vertex_colors);
             UndoDelta::RestoreMeshVertexColors {
                 node_id: *node_id,
@@ -1368,10 +1640,12 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             }
         }
         Command::PaintMeshGradient { node_id, params } => {
-            let mesh = scene
-                .lowpoly_meshes
-                .get_mut(node_id)
-                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+            let mesh = LowPolyMesh::cow_mut(
+                scene
+                    .lowpoly_meshes
+                    .get_mut(node_id)
+                    .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?,
+            );
             let next_colors = crate::mesh::paint_mesh_gradient(mesh, params)?;
             let previous = std::mem::replace(&mut mesh.vertex_colors, next_colors);
             UndoDelta::RestoreMeshVertexColors {
@@ -1384,10 +1658,12 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             normals,
             clear,
         } => {
-            let mesh = scene
-                .lowpoly_meshes
-                .get_mut(node_id)
-                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+            let mesh = LowPolyMesh::cow_mut(
+                scene
+                    .lowpoly_meshes
+                    .get_mut(node_id)
+                    .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?,
+            );
             for &(vid, n) in normals {
                 if vid >= mesh.vertices.len() || !n.is_finite() || n.length_squared() < 1e-8 {
                     return Err(CoreError::OutOfBounds);
@@ -1406,10 +1682,12 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             }
         }
         Command::SetMeshCreaseEdges { node_id, edges } => {
-            let mesh = scene
-                .lowpoly_meshes
-                .get_mut(node_id)
-                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+            let mesh = LowPolyMesh::cow_mut(
+                scene
+                    .lowpoly_meshes
+                    .get_mut(node_id)
+                    .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?,
+            );
             for &(a, b) in edges {
                 if a >= mesh.vertices.len() || b >= mesh.vertices.len() || a == b {
                     return Err(CoreError::OutOfBounds);
@@ -1430,16 +1708,18 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             if !clear_color && !clear_normal {
                 return Err(CoreError::OutOfBounds);
             }
-            let mesh = scene
-                .lowpoly_meshes
-                .get_mut(node_id)
-                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+            let mesh = LowPolyMesh::cow_mut(
+                scene
+                    .lowpoly_meshes
+                    .get_mut(node_id)
+                    .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?,
+            );
             let mut deltas = Vec::with_capacity(2);
             if *clear_color {
                 if !mesh.paint_layers.is_empty() {
                     let previous_layers = std::mem::take(&mut mesh.paint_layers);
                     let previous_active = mesh.active_paint_layer.take();
-                    let previous_texture = mesh.texture.take();
+                    let previous_texture = mesh.texture.take().map(Arc::new);
                     deltas.push(UndoDelta::RestoreMeshPaintLayers {
                         node_id: *node_id,
                         previous_layers,
@@ -1447,7 +1727,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                         previous_texture,
                     });
                 } else {
-                    let previous = mesh.texture.take();
+                    let previous = mesh.texture.take().map(Arc::new);
                     deltas.push(UndoDelta::RestoreMeshTextureFull {
                         node_id: *node_id,
                         previous,
@@ -1455,7 +1735,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 }
             }
             if *clear_normal {
-                let previous = mesh.normal_map.take();
+                let previous = mesh.normal_map.take().map(Arc::new);
                 deltas.push(UndoDelta::RestoreMeshNormalMap {
                     node_id: *node_id,
                     previous,
@@ -1484,7 +1764,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .get(node_id)
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
-            let mut next = current.clone();
+            let mut next: LowPolyMesh = (*current).clone();
             let vcount = next.vertices.len();
             for &(vi, d) in position_deltas {
                 if vi >= vcount || !d.is_finite() {
@@ -1531,7 +1811,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     *entry += d;
                 }
             }
-            scene.lowpoly_meshes.insert(*node_id, next);
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: current,
@@ -1550,7 +1830,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .get(node_id)
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
                 .clone();
-            let mut next = current.clone();
+            let mut next: LowPolyMesh = (*current).clone();
             let target = next
                 .morphs
                 .iter_mut()
@@ -1558,7 +1838,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .ok_or(CoreError::OutOfBounds)?;
             let clamped = weight.clamp(0.0, 1.0);
             target.default_weight = clamped;
-            scene.lowpoly_meshes.insert(*node_id, next);
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             let previous_rig_weight = scene
                 .character_rig
                 .as_mut()
@@ -1584,7 +1864,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .clone();
             let mut cage = crate::mesh::ProxyCage::from_mesh_bounds(&current, *divisions, 0.0);
             cage.apply_control_deltas(control_deltas)?;
-            let mut next = current.clone();
+            let mut next: LowPolyMesh = (*current).clone();
             if let Some(morph_name) = bake_as_morph {
                 let trimmed = morph_name.trim();
                 if trimmed.is_empty() {
@@ -1599,7 +1879,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             } else {
                 next.vertices = cage.apply_to_mesh(&current, *floor_y);
             }
-            scene.lowpoly_meshes.insert(*node_id, next);
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: current,
@@ -1638,7 +1918,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     Transform::default(),
                 )?
             };
-            scene.lowpoly_meshes.insert(id, mesh);
+            scene.lowpoly_meshes.insert(id, Arc::new(mesh));
             scene.selected_node = Some(id);
             if params.bake_visibility_track {
                 let previous_rig = scene.character_rig.clone();
@@ -1671,35 +1951,349 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             node_id,
             weld_epsilon,
         } => {
-            let mesh = scene
+            let mesh_arc = scene
                 .lowpoly_meshes
                 .get_mut(node_id)
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
-            let previous = mesh.clone();
-            crate::mesh::cleanup_mesh(mesh, *weld_epsilon);
+            let previous = Arc::clone(mesh_arc);
+            crate::mesh::cleanup_mesh(LowPolyMesh::cow_mut(mesh_arc), *weld_epsilon);
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: previous,
             }
         }
         Command::AddMeshModifier { node_id, modifier } => {
-            let mesh = scene
+            let mesh_arc = scene
                 .lowpoly_meshes
                 .get_mut(node_id)
                 .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
-            if mesh.modifiers.len() >= 16 {
+            if mesh_arc.modifiers.len() >= 16 {
                 return Err(CoreError::OutOfBounds);
             }
-            let previous = mesh.clone();
-            mesh.modifiers.push(modifier.clone());
+            let previous = Arc::clone(mesh_arc);
+            let mesh_mut = LowPolyMesh::cow_mut(mesh_arc);
+            mesh_mut.modifiers.push(modifier.clone());
+            mesh_mut.mark_dirty();
             UndoDelta::RestoreLowPolyMesh {
                 node_id: *node_id,
                 previous_mesh: previous,
             }
         }
+        Command::RemoveMeshModifier { node_id, index } => {
+            let mesh_arc = scene
+                .lowpoly_meshes
+                .get_mut(node_id)
+                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+            if *index >= mesh_arc.modifiers.len() {
+                return Err(CoreError::OutOfBounds);
+            }
+            let previous = Arc::clone(mesh_arc);
+            let mesh_mut = LowPolyMesh::cow_mut(mesh_arc);
+            mesh_mut.modifiers.remove(*index);
+            mesh_mut.mark_dirty();
+            UndoDelta::RestoreLowPolyMesh {
+                node_id: *node_id,
+                previous_mesh: previous,
+            }
+        }
+        Command::MoveMeshModifier {
+            node_id,
+            from_index,
+            to_index,
+        } => {
+            let mesh_arc = scene
+                .lowpoly_meshes
+                .get_mut(node_id)
+                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?;
+            let len = mesh_arc.modifiers.len();
+            if *from_index >= len || *to_index >= len {
+                return Err(CoreError::OutOfBounds);
+            }
+            if *from_index != *to_index {
+                let mesh_mut = LowPolyMesh::cow_mut(mesh_arc);
+                let modifier = mesh_mut.modifiers.remove(*from_index);
+                mesh_mut.modifiers.insert(*to_index, modifier);
+            }
+            UndoDelta::MoveMeshModifier {
+                node_id: *node_id,
+                from_index: *to_index,
+                to_index: *from_index,
+            }
+        }
+        Command::ApplyMeshModifiers { node_id } => {
+            let current = scene
+                .lowpoly_meshes
+                .get(node_id)
+                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
+                .clone();
+            let mut evaluated = crate::mesh::evaluate_modifier_stack(&current, &current.modifiers);
+            evaluated.modifiers.clear();
+            evaluated.mark_dirty();
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(evaluated));
+            UndoDelta::RestoreLowPolyMesh {
+                node_id: *node_id,
+                previous_mesh: current,
+            }
+        }
+        Command::ArrayLinearMesh { node_id, params } => {
+            let current = scene
+                .lowpoly_meshes
+                .get(node_id)
+                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
+                .clone();
+            let next = mesh_ops::array_linear_mesh(&current, params)?;
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
+            UndoDelta::RestoreLowPolyMesh {
+                node_id: *node_id,
+                previous_mesh: current,
+            }
+        }
+        Command::ArrayRadialMesh { node_id, params } => {
+            let current = scene
+                .lowpoly_meshes
+                .get(node_id)
+                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
+                .clone();
+            let next = mesh_ops::array_radial_mesh(&current, params)?;
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
+            UndoDelta::RestoreLowPolyMesh {
+                node_id: *node_id,
+                previous_mesh: current,
+            }
+        }
+        Command::LoopCutMesh { node_id, params } => {
+            let current = scene
+                .lowpoly_meshes
+                .get(node_id)
+                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
+                .clone();
+            let res = mesh_ops::loop_cut_mesh(&current, params)?;
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(res.mesh));
+            UndoDelta::RestoreLowPolyMesh {
+                node_id: *node_id,
+                previous_mesh: current,
+            }
+        }
+        Command::DisplaceMeshNoise { node_id, params } => {
+            let current = scene
+                .lowpoly_meshes
+                .get(node_id)
+                .ok_or(CoreError::LowPolyMeshNotFound(*node_id))?
+                .clone();
+            let (next, _) = mesh_ops::displace_mesh_noise(&current, params)?;
+            scene.lowpoly_meshes.insert(*node_id, Arc::new(next));
+            UndoDelta::RestoreLowPolyMesh {
+                node_id: *node_id,
+                previous_mesh: current,
+            }
+        }
+        Command::BooleanLowPolyMesh {
+            target_node_id,
+            operand_node_id,
+            operation,
+            delete_operand,
+            output_name,
+        } => {
+            if target_node_id == operand_node_id {
+                return Err(CoreError::OutOfBounds);
+            }
+            let target_mesh = scene
+                .lowpoly_meshes
+                .get(target_node_id)
+                .ok_or(CoreError::LowPolyMeshNotFound(*target_node_id))?
+                .clone();
+            let operand_mesh = scene
+                .lowpoly_meshes
+                .get(operand_node_id)
+                .ok_or(CoreError::LowPolyMeshNotFound(*operand_node_id))?
+                .clone();
+            let target_node = scene
+                .nodes
+                .get(target_node_id)
+                .ok_or(CoreError::NodeNotFound(*target_node_id))?
+                .clone();
+            let target_world = scene.node_world_matrix(*target_node_id);
+            let operand_world = scene.node_world_matrix(*operand_node_id);
+            let res = mesh_ops::boolean_meshes(
+                &target_mesh,
+                target_world,
+                &operand_mesh,
+                operand_world,
+                *operation,
+            )?;
+            if let Some(name) = output_name {
+                let (new_id, previous_selection) = insert_validated_scene_node(
+                    scene,
+                    name,
+                    NodeKind::LowPolyMesh,
+                    target_node.parent,
+                    target_node.transform,
+                )?;
+                scene.lowpoly_meshes.insert(new_id, Arc::new(res.mesh));
+                if *delete_operand {
+                    let del = Command::DeleteNode(*operand_node_id).apply(scene)?;
+                    scene.selected_node = Some(new_id);
+                    UndoDelta::Transaction(vec![
+                        UndoDelta::RemoveNode {
+                            id: new_id,
+                            previous_selection,
+                        },
+                        del,
+                    ])
+                } else {
+                    UndoDelta::RemoveNode {
+                        id: new_id,
+                        previous_selection,
+                    }
+                }
+            } else {
+                scene
+                    .lowpoly_meshes
+                    .insert(*target_node_id, Arc::new(res.mesh));
+                if *delete_operand {
+                    let del = Command::DeleteNode(*operand_node_id).apply(scene)?;
+                    scene.selected_node = Some(*target_node_id);
+                    UndoDelta::Transaction(vec![
+                        UndoDelta::RestoreLowPolyMesh {
+                            node_id: *target_node_id,
+                            previous_mesh: target_mesh,
+                        },
+                        del,
+                    ])
+                } else {
+                    UndoDelta::RestoreLowPolyMesh {
+                        node_id: *target_node_id,
+                        previous_mesh: target_mesh,
+                    }
+                }
+            }
+        }
+        Command::BridgeLowPolyMeshes {
+            target_node_id,
+            other_node_id,
+            params,
+            delete_other,
+            output_name,
+        } => {
+            if *other_node_id == Some(*target_node_id) {
+                return Err(CoreError::OutOfBounds);
+            }
+            let target_mesh = scene
+                .lowpoly_meshes
+                .get(target_node_id)
+                .ok_or(CoreError::LowPolyMeshNotFound(*target_node_id))?
+                .clone();
+            let target_node = scene
+                .nodes
+                .get(target_node_id)
+                .ok_or(CoreError::NodeNotFound(*target_node_id))?
+                .clone();
+            let target_world = scene.node_world_matrix(*target_node_id);
+            let other_owned = match other_node_id {
+                Some(oid) => {
+                    let m = scene
+                        .lowpoly_meshes
+                        .get(oid)
+                        .ok_or(CoreError::LowPolyMeshNotFound(*oid))?
+                        .clone();
+                    let w = scene.node_world_matrix(*oid);
+                    Some((*oid, m, w))
+                }
+                None => None,
+            };
+            let other_ref = other_owned.as_ref().map(|(_, m, w)| (m.as_ref(), *w));
+            let res = mesh_ops::bridge_meshes(&target_mesh, target_world, other_ref, params)?;
+
+            if let Some(name) = output_name {
+                let (new_id, previous_selection) = insert_validated_scene_node(
+                    scene,
+                    name,
+                    NodeKind::LowPolyMesh,
+                    target_node.parent,
+                    target_node.transform,
+                )?;
+                scene.lowpoly_meshes.insert(new_id, Arc::new(res.mesh));
+                if *delete_other {
+                    if let Some((oid, _, _)) = other_owned {
+                        let del = Command::DeleteNode(oid).apply(scene)?;
+                        scene.selected_node = Some(new_id);
+                        UndoDelta::Transaction(vec![
+                            UndoDelta::RemoveNode {
+                                id: new_id,
+                                previous_selection,
+                            },
+                            del,
+                        ])
+                    } else {
+                        UndoDelta::RemoveNode {
+                            id: new_id,
+                            previous_selection,
+                        }
+                    }
+                } else {
+                    UndoDelta::RemoveNode {
+                        id: new_id,
+                        previous_selection,
+                    }
+                }
+            } else {
+                scene
+                    .lowpoly_meshes
+                    .insert(*target_node_id, Arc::new(res.mesh));
+                if *delete_other {
+                    if let Some((oid, _, _)) = other_owned {
+                        let del = Command::DeleteNode(oid).apply(scene)?;
+                        scene.selected_node = Some(*target_node_id);
+                        UndoDelta::Transaction(vec![
+                            UndoDelta::RestoreLowPolyMesh {
+                                node_id: *target_node_id,
+                                previous_mesh: target_mesh,
+                            },
+                            del,
+                        ])
+                    } else {
+                        UndoDelta::RestoreLowPolyMesh {
+                            node_id: *target_node_id,
+                            previous_mesh: target_mesh,
+                        }
+                    }
+                } else {
+                    UndoDelta::RestoreLowPolyMesh {
+                        node_id: *target_node_id,
+                        previous_mesh: target_mesh,
+                    }
+                }
+            }
+        }
+        Command::CreateBillboardMesh {
+            name,
+            params,
+            transform,
+        } => {
+            if !transform.translation.is_finite()
+                || !transform.scale.is_finite()
+                || !transform.rotation.is_finite()
+            {
+                return Err(CoreError::OutOfBounds);
+            }
+            let base_color = scene
+                .palette
+                .get(params.material)
+                .map(|e| e.color)
+                .unwrap_or(Rgba8::rgb(235, 240, 248));
+            let mesh = mesh_ops::create_billboard_mesh(params, base_color)?;
+            let (id, previous_selection) =
+                insert_validated_scene_node(scene, name, NodeKind::LowPolyMesh, None, *transform)?;
+            scene.lowpoly_meshes.insert(id, Arc::new(mesh));
+            UndoDelta::RemoveNode {
+                id,
+                previous_selection,
+            }
+        }
         _ => return Err(CoreError::OutOfBounds),
     };
     super::bump_mesh_versions_for_delta(&delta, scene);
-    scene.mark_modified();
+    super::bump_generation_counters_for_delta(&delta, scene);
+    scene.mark_command_revision();
     Ok(delta)
 }

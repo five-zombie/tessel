@@ -22,6 +22,9 @@ fn glb_export_embeds_painted_mesh_rgba_texture() {
         uv: [0.5, 0.75],
         radius_px: 12.0,
         color: Rgba8::rgb(255, 255, 255),
+        falloff: tessel_core::SculptFalloff::Constant,
+        hardness: 1.0,
+        opacity: 1.0,
     }
     .apply(&mut scene)
     .unwrap();
@@ -131,6 +134,13 @@ fn glb_export_passes_gltf_parser_validation_with_animations() {
     .apply(&mut scene)
     .unwrap();
     Command::ApplyBipedRig.apply(&mut scene).unwrap();
+    let root_bone = scene.character_rig.as_ref().unwrap().bones[0].id;
+    Command::BindNodeToBone {
+        node_id: id,
+        bone_id: Some(root_bone),
+    }
+    .apply(&mut scene)
+    .unwrap();
 
     let (glb, tris) = export_glb_bytes(&scene, ExportPreset::Godot4).unwrap();
     assert_eq!(tris, 12);
@@ -321,16 +331,21 @@ fn glb_export_writes_morph_targets_for_morphed_mesh() {
     assert_eq!(targets.len(), 1);
     assert_eq!(mesh_json["weights"], serde_json::json!([0.0]));
 
-    // Target deltas land on the triangulated corners of source vertex 0.
+    // Target deltas land on the welded face-corners of source vertex 0 (`24` welded cube vertices
+    // instead of `36` unwelded corners under B7 deduplication; vertex 0 touches 3 cube faces).
     let mesh = scene.lowpoly_meshes.get(&node_id).unwrap();
     let tri = mesh.to_triangulated_flat();
-    let expected: usize = tri.source_indices.iter().filter(|s| **s == 0).count();
-    assert!(expected > 0);
+    let pos_acc_idx = prim["attributes"]["POSITION"].as_u64().unwrap() as usize;
+    let pos_count = json["accessors"].as_array().unwrap()[pos_acc_idx]["count"]
+        .as_u64()
+        .unwrap() as usize;
+    assert_eq!(pos_count, 24);
+    assert!(pos_count < tri.vertices.len());
     let acc_idx = targets[0]["POSITION"].as_u64().unwrap() as usize;
     let acc = json["accessors"].as_array().unwrap()[acc_idx].clone();
-    assert_eq!(acc["count"], tri.vertices.len());
+    assert_eq!(acc["count"], pos_count);
     assert_eq!(acc["type"], "VEC3");
-    // Sum of absolute y deltas equals |delta.y| * corners sharing vertex 0.
+    // Sum of absolute y deltas equals |delta.y| * 3 welded face-corners sharing cube vertex 0.
     // BIN data starts right after the 12-byte header + 8-byte JSON chunk
     // header + padded JSON (BIN chunk header is 8 bytes).
     let bv = acc["bufferView"].as_u64().unwrap() as usize;
@@ -338,12 +353,12 @@ fn glb_export_writes_morph_targets_for_morphed_mesh() {
     let byte_offset: usize = bvs[bv]["byteOffset"].as_u64().unwrap_or(0) as usize;
     let bin_start = 12 + 8 + json_len + 8;
     let mut sum = 0.0f32;
-    for i in 0..tri.vertices.len() {
+    for i in 0..pos_count {
         let off = bin_start + byte_offset + i * 12 + 4; // y component
         let y = f32::from_le_bytes(glb[off..off + 4].try_into().unwrap()).abs();
         sum += y;
     }
-    assert!((sum - 0.5 * expected as f32).abs() < 1e-3, "sum {sum}");
+    assert!((sum - 0.5 * 3.0).abs() < 1e-3, "sum {sum}");
 }
 
 #[test]
@@ -1697,4 +1712,722 @@ fn empty_scene_glb_returns_empty_canvas_instead_of_zero_length_buffer() {
         export_glb_bytes(&scene, ExportPreset::Godot4),
         Err(crate::IoError::EmptyCanvas)
     ));
+}
+
+#[test]
+fn c2b_glb_export_writes_safe_alpha_fallback_and_roundtrips_wrap_sss_and_dissolve_extras() {
+    let mut scene = SceneState::default();
+    let mut history = tessel_core::HistoryStack::new();
+    let pal_idx = PaletteIndex::new(11).unwrap();
+    let mut steam_pal = tessel_core::PaletteEntry::matte("SteamMist", Rgba8::rgb(230, 235, 240));
+    steam_pal.fresnel_fade_power = 2.5;
+    steam_pal.dissolve_noise_scale = 10.0;
+    steam_pal.dissolve_threshold = 0.25;
+    history
+        .execute(
+            &mut scene,
+            Command::SetPaletteEntry {
+                index: pal_idx,
+                entry: steam_pal,
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::CreateVoxelVolume {
+                name: "SteamCloud".into(),
+            },
+        )
+        .unwrap();
+    let vox_id = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::SetVoxels {
+                node_id: vox_id,
+                edits: vec![tessel_core::VoxelEdit {
+                    coord: VoxelCoord::new(0, 0, 0),
+                    color: Some(pal_idx),
+                }],
+            },
+        )
+        .unwrap();
+
+    // Organic low-poly mesh with Wrap/SSS + dissolve (AlphaMode::Opaque -> safe MASK fallback).
+    history
+        .execute(
+            &mut scene,
+            Command::CreatePrimitiveMesh {
+                name: "OrganicLeaf".into(),
+                kind: PrimitiveKind::Sphere,
+                size: 1.0,
+                material: PaletteIndex::new(2).unwrap(),
+            },
+        )
+        .unwrap();
+    let leaf_id = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::SetMeshMaterial {
+                node_id: leaf_id,
+                material: tessel_core::MeshMaterial {
+                    wrap_sss_strength: 0.72,
+                    sss_tint: [0.85, 0.95, 0.25],
+                    dissolve_noise_scale: 14.0,
+                    dissolve_threshold: 0.3,
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+
+    let (glb, _) = export_glb_bytes(&scene, ExportPreset::Godot4).expect("C2b GLB export");
+    let _gltf_doc = gltf::Gltf::from_slice(&glb).expect("GLB must remain valid glTF 2.0");
+    let json_len = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
+    let root: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
+    let mats = root["materials"].as_array().expect("materials array");
+
+    // Steam palette group exports safe alphaMode="BLEND" + fresnel/dissolve extras.
+    assert!(
+        mats.iter().any(|m| {
+            m.get("alphaMode").and_then(|v| v.as_str()) == Some("BLEND")
+                && m.get("extras")
+                    .and_then(|e| e.get("tessel_fresnel_fade_power"))
+                    .and_then(|v| v.as_f64())
+                    .is_some_and(|p| (p - 2.5).abs() < 1e-3)
+        }),
+        "fresnel_fade_power palette group must emit safe glTF alphaMode=BLEND + extras"
+    );
+
+    // OrganicLeaf exports safe alphaMode="MASK" + wrap_sss/sss_tint/dissolve extras.
+    assert!(
+        mats.iter().any(|m| {
+            m.get("alphaMode").and_then(|v| v.as_str()) == Some("MASK")
+                && m.get("extras")
+                    .and_then(|e| e.get("tessel_wrap_sss_strength"))
+                    .and_then(|v| v.as_f64())
+                    .is_some_and(|w| (w - 0.72).abs() < 1e-3)
+                && m.get("extras")
+                    .and_then(|e| e.get("tessel_dissolve_threshold"))
+                    .and_then(|v| v.as_f64())
+                    .is_some_and(|t| (t - 0.3).abs() < 1e-3)
+        }),
+        "wrap_sss + dissolve mesh must emit safe glTF alphaMode=MASK + extras"
+    );
+
+    // Roundtrip GLB module import recovers C2b material extras cleanly.
+    let imported = crate::mesh_io::import_glb_module_bytes(&glb, PaletteIndex::new(1).unwrap())
+        .expect("import C2b GLB");
+    assert!(
+        imported.parts.iter().any(|p| {
+            (p.mesh.material.wrap_sss_strength - 0.72).abs() < 1e-3
+                && (p.mesh.material.dissolve_threshold - 0.3).abs() < 1e-3
+                && (p.mesh.material.dissolve_noise_scale - 14.0).abs() < 1e-3
+        }),
+        "GLB roundtrip must preserve C2b extras into MeshMaterial"
+    );
+}
+
+#[test]
+fn d2b_billboard_glb_export_and_roundtrip_preserves_alpha_and_mode() {
+    let mut scene = SceneState::new();
+    let mut history = tessel_core::HistoryStack::new();
+    scene.active_mode = tessel_core::AppMode::LowPoly;
+    history
+        .execute(
+            &mut scene,
+            Command::CreateBillboardMesh {
+                name: "SteamBillboard".into(),
+                params: tessel_core::BillboardParams {
+                    width: 2.0,
+                    height: 2.0,
+                    style: tessel_core::BillboardStyle::CameraSpherical,
+                    anchor: tessel_core::PrimitiveAnchor::Center,
+                    material: PaletteIndex::new(2).unwrap(),
+                    preset: tessel_core::BillboardTexturePreset::SoftPuff,
+                    texture_size: 32,
+                    ..tessel_core::BillboardParams::default()
+                },
+                transform: tessel_core::Transform::default(),
+            },
+        )
+        .unwrap();
+
+    let (glb, _) =
+        export_glb_bytes(&scene, ExportPreset::Godot4).expect("D2b billboard GLB export");
+    let imported = crate::mesh_io::import_glb_module_bytes(&glb, PaletteIndex::new(1).unwrap())
+        .expect("import billboard GLB");
+    assert!(
+        imported.parts.iter().any(|p| {
+            p.mesh.material.billboard_mode == tessel_core::BillboardMode::Spherical
+                && p.mesh.material.double_sided
+                && p.mesh.material.alpha_mode == tessel_core::AlphaMode::Blend
+                && p.mesh.texture.is_some()
+        }),
+        "GLB roundtrip must preserve billboard_mode, double_sided, alpha_mode, and alpha texture"
+    );
+}
+
+#[test]
+fn d2d_gi_lightmap_and_vertex_gi_glb_export_roundtrip() {
+    let mut scene = SceneState::new();
+    let mut history = tessel_core::HistoryStack::new();
+    scene.active_mode = tessel_core::AppMode::LowPoly;
+    history
+        .execute(
+            &mut scene,
+            Command::CreatePrimitiveMesh {
+                name: "LitBox".into(),
+                kind: PrimitiveKind::Cube,
+                size: 1.0,
+                material: PaletteIndex::new(3).unwrap(),
+            },
+        )
+        .unwrap();
+    let node_id = scene.active_lowpoly_node().unwrap();
+
+    let baked = tessel_core::bake_mesh_maps_in_scene(
+        &scene,
+        node_id,
+        &tessel_core::BakeParams {
+            resolution: 32,
+            samples: 8,
+            max_distance: 2.0,
+            bias: 1e-3,
+            dilation_px: 2,
+            maps: vec![
+                tessel_core::BakeMapKind::Lightmap,
+                tessel_core::BakeMapKind::VertexGi,
+            ],
+            max_triangles: None,
+        },
+        &tessel_core::GiBakeParams::default(),
+    )
+    .unwrap();
+    let lm_tex = baked.lightmap.expect("baked lightmap");
+    let vgi = baked.vertex_gi.expect("baked vertex_gi");
+
+    history
+        .execute(
+            &mut scene,
+            Command::SetMeshLightmap {
+                node_id,
+                lightmap: Some(lm_tex.clone()),
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::SetMeshVertexColors {
+                node_id,
+                updates: vgi.into_iter().collect(),
+            },
+        )
+        .unwrap();
+    let mut mat = scene.lowpoly_meshes[&node_id].material;
+    mat.lightmap_intensity = 1.45;
+    history
+        .execute(
+            &mut scene,
+            Command::SetMeshMaterial {
+                node_id,
+                material: mat,
+            },
+        )
+        .unwrap();
+
+    // 1. Untextured palette mesh with lightmap -> emits TEXCOORD_1 + embedded lightmap PNG + COLOR_0.
+    let (glb_pal, _) =
+        export_glb_bytes(&scene, ExportPreset::Godot4).expect("D2d palette+lightmap GLB export");
+    let parsed_pal = gltf::Gltf::from_slice(&glb_pal).expect("valid GLB");
+    let prim_pal = parsed_pal
+        .meshes()
+        .next()
+        .unwrap()
+        .primitives()
+        .next()
+        .unwrap();
+    assert!(
+        prim_pal.get(&gltf::Semantic::TexCoords(1)).is_some(),
+        "palette-based mesh with lightmap must emit TEXCOORD_1"
+    );
+    assert!(
+        prim_pal.get(&gltf::Semantic::Colors(0)).is_some(),
+        "vertex_gi must export standard glTF COLOR_0"
+    );
+    let raw_glb = gltf::Glb::from_slice(&glb_pal).unwrap();
+    let raw_json: Value = serde_json::from_slice(&raw_glb.json).unwrap();
+    let mat0_extras = &raw_json["materials"][0]["extras"];
+    assert_eq!(mat0_extras["tessel_lightmap_texture"]["texCoord"], 1);
+    assert!(
+        (mat0_extras["tessel_lightmap_intensity"]
+            .as_f64()
+            .unwrap_or(0.0)
+            - 1.45)
+            .abs()
+            < 1e-3
+    );
+
+    // 2. Roundtrip GLB module import recovers lightmap texture, lightmap_intensity, and COLOR_0 vertex GI!
+    let imported = crate::mesh_io::import_glb_module_bytes(&glb_pal, PaletteIndex::new(1).unwrap())
+        .expect("import D2d GLB");
+    let part = &imported.parts[0];
+    assert_eq!(
+        part.mesh.lightmap.as_ref().map(|t| (t.width, t.height)),
+        Some((32, 32))
+    );
+    assert!((part.mesh.material.lightmap_intensity - 1.45).abs() < 1e-3);
+    assert!(
+        !part.mesh.vertex_colors.is_empty(),
+        "roundtrip import must preserve vertex_gi COLOR_0"
+    );
+
+    // 3. Textured mesh with lightmap shares TEXCOORD_0 cleanly (no redundant TEXCOORD_1).
+    history
+        .execute(
+            &mut scene,
+            Command::FillMeshTexture {
+                node_id,
+                color: Rgba8::rgb(220, 220, 220),
+            },
+        )
+        .unwrap();
+    let (glb_tex, _) =
+        export_glb_bytes(&scene, ExportPreset::Godot4).expect("D2d textured+lightmap GLB export");
+    let raw_tex_glb = gltf::Glb::from_slice(&glb_tex).unwrap();
+    let raw_tex_json: Value = serde_json::from_slice(&raw_tex_glb.json).unwrap();
+    assert!(
+        raw_tex_json["materials"][0]["extras"]["tessel_lightmap_texture"]
+            .get("texCoord")
+            .is_none(),
+        "textured mesh lightmap shares TEXCOORD_0"
+    );
+}
+
+#[test]
+fn d3b_glb_export_preserves_palette_material_names_shared_mesh_instancing_lods_and_atlas() {
+    use super::{export_glb_with_metadata, GlbExportOptions};
+
+    // 1. Consistent palette slot material names + shared mesh instancing (`mesh_instances` & `DuplicateNode`).
+    let mut scene = SceneState::new();
+    let stone_idx = PaletteIndex::new(1).unwrap();
+    let roof_idx = PaletteIndex::new(2).unwrap();
+    Command::SetPaletteEntry {
+        index: stone_idx,
+        entry: tessel_core::PaletteEntry::matte("Stone Wall", Rgba8::rgb(140, 138, 132)),
+    }
+    .apply(&mut scene)
+    .unwrap();
+    Command::SetPaletteEntry {
+        index: roof_idx,
+        entry: tessel_core::PaletteEntry::matte("Terracotta Roof", Rgba8::rgb(185, 88, 62)),
+    }
+    .apply(&mut scene)
+    .unwrap();
+
+    Command::CreatePrimitiveMesh {
+        name: "WallPillar".into(),
+        kind: PrimitiveKind::Cube,
+        size: 1.0,
+        material: stone_idx,
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let pillar_id = scene.selected_node.unwrap();
+    // Paint top face with roof_idx so one instanced mesh spans 2 named palette materials.
+    Command::SetMeshFaceMaterials {
+        node_id: pillar_id,
+        face_ids: vec![tessel_core::FaceId(0)],
+        material: roof_idx,
+    }
+    .apply(&mut scene)
+    .unwrap();
+    Command::SetMeshInstances {
+        node_id: pillar_id,
+        transforms: vec![
+            tessel_core::Transform {
+                translation: glam::Vec3::new(3.0, 0.0, 0.0),
+                ..Default::default()
+            },
+            tessel_core::Transform {
+                translation: glam::Vec3::new(6.0, 0.0, 0.0),
+                ..Default::default()
+            },
+        ],
+    }
+    .apply(&mut scene)
+    .unwrap();
+    // Also duplicate node (shared Arc<LowPolyMesh>) to confirm linked-node instancing shares the same glTF mesh.
+    Command::DuplicateNode {
+        node_id: pillar_id,
+        name: Some("WallPillarLinked".into()),
+    }
+    .apply(&mut scene)
+    .unwrap();
+
+    let (glb, meta) = export_glb_with_metadata(&scene, GlbExportOptions::default(), None).unwrap();
+    let parsed = gltf::Gltf::from_slice(&glb).unwrap();
+    let mat_names: Vec<String> = parsed
+        .materials()
+        .filter_map(|m| m.name().map(str::to_string))
+        .collect();
+    assert!(
+        mat_names.contains(&"Palette_001_Stone_Wall".to_string()),
+        "missing named stone material: {mat_names:?}"
+    );
+    assert!(
+        mat_names.contains(&"Palette_002_Terracotta_Roof".to_string()),
+        "missing named roof material: {mat_names:?}"
+    );
+    // All 4 placed copies (master + 2 mesh_instances + 1 linked DuplicateNode) share ONE glTF mesh!
+    assert_eq!(parsed.meshes().count(), 1);
+    let mesh_node_count = parsed.nodes().filter(|n| n.mesh().is_some()).count();
+    assert_eq!(mesh_node_count, 4);
+    assert_eq!(meta.instanced_node_count, 3); // 1 linked Arc + 2 extra mesh_instances
+    assert_eq!(meta.triangles, 12 * 4);
+
+    // 2. Auto-LOD (`generate_lods: [1.0, 0.5, 0.25]`) embeds MSFT_lod + standalone sibling .glb files.
+    let mut lod_scene = SceneState::new();
+    Command::CreatePrimitiveMesh {
+        name: "TowerDome".into(),
+        kind: PrimitiveKind::Sphere,
+        size: 2.0,
+        material: stone_idx,
+    }
+    .apply(&mut lod_scene)
+    .unwrap();
+    let dome_id = lod_scene.selected_node.unwrap();
+    Command::SmoothSubdivideMesh {
+        node_id: dome_id,
+        max_triangles: None,
+    }
+    .apply(&mut lod_scene)
+    .unwrap();
+
+    let dir = std::env::temp_dir().join("tessel_d3b_lod_export_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lod_opts = GlbExportOptions {
+        generate_lods: vec![1.0, 0.5, 0.25],
+        ..GlbExportOptions::default()
+    };
+    let report = crate::export_scene_to_dir_in_sandbox_with_glb_options(
+        &lod_scene,
+        &dir,
+        "dome.glb",
+        crate::ExportFormat::Glb,
+        lod_opts,
+        false,
+    )
+    .unwrap();
+    assert_eq!(report.lod_outputs.len(), 3);
+    let t0 = report.lod_outputs[0].triangles;
+    let t1 = report.lod_outputs[1].triangles;
+    let t2 = report.lod_outputs[2].triangles;
+    assert!(t1 < t0, "expected LOD1 ({t1}) < LOD0 ({t0})");
+    assert!(t2 < t1, "expected LOD2 ({t2}) < LOD1 ({t1})");
+    assert!(dir.join("dome.glb").exists());
+    assert!(dir.join("dome_lod1.glb").exists());
+    assert!(dir.join("dome_lod2.glb").exists());
+
+    let primary_bytes = std::fs::read(dir.join("dome.glb")).unwrap();
+    let primary_glb = gltf::Glb::from_slice(&primary_bytes).unwrap();
+    let primary_json: Value = serde_json::from_slice(&primary_glb.json).unwrap();
+    let parsed_primary = gltf::Gltf::from_slice(&primary_bytes).unwrap();
+    assert_eq!(parsed_primary.meshes().count(), 3); // LOD0 + LOD1 + LOD2
+    assert!(primary_json["extensionsUsed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_str() == Some("MSFT_lod")));
+    assert!(primary_json.get("extensionsRequired").is_none());
+    let lod_meta = primary_json["nodes"][0]["extras"]["tessel_lods"]
+        .as_array()
+        .expect("tessel_lods metadata");
+    assert_eq!(lod_meta.len(), 2);
+    // Standalone LOD1 file parses cleanly.
+    let lod1_bytes = std::fs::read(dir.join("dome_lod1.glb")).unwrap();
+    assert!(gltf::Gltf::from_slice(&lod1_bytes).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 3. Texture Atlas Merging collapses 3 separate textured meshes (albedo + normal) into 1 material & 2 images.
+    let mut atlas_scene = SceneState::new();
+    for (idx, color) in [
+        Rgba8::rgb(220, 60, 60),
+        Rgba8::rgb(60, 220, 60),
+        Rgba8::rgb(60, 60, 220),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        Command::CreatePrimitiveMesh {
+            name: format!("SmartProp_{idx}"),
+            kind: PrimitiveKind::Cube,
+            size: 1.0,
+            material: stone_idx,
+        }
+        .apply(&mut atlas_scene)
+        .unwrap();
+        let nid = atlas_scene.selected_node.unwrap();
+        Command::SetNodeTransform {
+            node_id: nid,
+            transform: tessel_core::Transform {
+                translation: glam::Vec3::new((idx as f32) * 2.5, 0.0, 0.0),
+                ..Default::default()
+            },
+        }
+        .apply(&mut atlas_scene)
+        .unwrap();
+        Command::ProjectMeshUvs {
+            node_id: nid,
+            mode: tessel_core::mesh::UvProjection::Box,
+        }
+        .apply(&mut atlas_scene)
+        .unwrap();
+        let mut rgba = Vec::with_capacity(32 * 32 * 4);
+        let mut norm = Vec::with_capacity(32 * 32 * 4);
+        for _ in 0..(32 * 32) {
+            rgba.extend_from_slice(&[color.r, color.g, color.b, 255]);
+            norm.extend_from_slice(&[128 + idx as u8 * 10, 128, 255, 255]);
+        }
+        Command::SetMeshTexture {
+            node_id: nid,
+            texture: Some(tessel_core::MeshTexture {
+                width: 32,
+                height: 32,
+                rgba,
+            }),
+        }
+        .apply(&mut atlas_scene)
+        .unwrap();
+        Command::SetMeshNormalMap {
+            node_id: nid,
+            normal_map: Some(tessel_core::MeshTexture {
+                width: 32,
+                height: 32,
+                rgba: norm,
+            }),
+        }
+        .apply(&mut atlas_scene)
+        .unwrap();
+    }
+
+    let (unmerged_glb, unmerged_meta) =
+        export_glb_with_metadata(&atlas_scene, GlbExportOptions::default(), None).unwrap();
+    let parsed_unmerged = gltf::Gltf::from_slice(&unmerged_glb).unwrap();
+    assert_eq!(unmerged_meta.material_count, 3);
+    assert_eq!(parsed_unmerged.images().count(), 6); // 3 albedos + 3 normals
+
+    let atlas_opts = GlbExportOptions {
+        merge_texture_atlas: true,
+        atlas_options: tessel_core::AtlasOptions {
+            max_size: 512,
+            padding_px: 2,
+        },
+        ..GlbExportOptions::default()
+    };
+    let (merged_glb, merged_meta) =
+        export_glb_with_metadata(&atlas_scene, atlas_opts, None).unwrap();
+    let parsed_merged = gltf::Gltf::from_slice(&merged_glb).unwrap();
+    assert_eq!(merged_meta.atlas_merged_textures, 3);
+    assert!(merged_meta.atlas_dimensions.is_some());
+    assert_eq!(merged_meta.material_count, 1);
+    assert_eq!(parsed_merged.materials().count(), 1);
+    assert_eq!(parsed_merged.images().count(), 2); // 1 Albedo Atlas + 1 Normal Atlas!
+}
+
+#[test]
+fn ar4_1_glb_exports_orm_roughness_map_and_rebaked_lod_normals() {
+    use super::{export_glb_with_metadata, GlbExportOptions};
+    use tessel_core::mesh::ops::{create_primitive, smooth_subdivide_mesh};
+    use tessel_core::{
+        generate_smart_material_texture, NodeKind, PaletteIndex, PrimitiveKind, Rgba8, SceneNode,
+        SceneState, SmartMaterialNoiseKind, SmartMaterialParams, Transform,
+    };
+
+    let mut scene = SceneState::new();
+    let mat = PaletteIndex::new(1).unwrap();
+    let mut mesh = create_primitive(PrimitiveKind::Sphere, 1.0, mat);
+    mesh = smooth_subdivide_mesh(&mesh).unwrap();
+    mesh.smooth_shading = true;
+    let mut sm_params = SmartMaterialParams::from_base(Rgba8::rgb(160, 150, 140));
+    sm_params.resolution = 32;
+    sm_params.samples = 8;
+    sm_params.noise_kind = SmartMaterialNoiseKind::StoneGrain;
+    sm_params.roughness_variation = 0.35;
+    let sm = generate_smart_material_texture(&mesh, &sm_params).unwrap();
+    mesh.texture = Some(sm.albedo);
+    mesh.ao_map = sm.ao_map;
+    mesh.roughness_map = sm.roughness_map;
+    assert!(mesh.roughness_map.is_some());
+
+    let nid = scene.allocate_node_id();
+    scene.nodes.insert(
+        nid,
+        SceneNode {
+            id: nid,
+            name: "SmartStone".into(),
+            kind: NodeKind::LowPolyMesh,
+            visible: true,
+            parent: None,
+            transform: Transform::default(),
+        },
+    );
+    scene.lowpoly_meshes.insert(nid, mesh.share());
+
+    let opts = GlbExportOptions {
+        generate_lods: vec![1.0, 0.3],
+        rebake_lod_normals: true,
+        lod_normal_resolution: 64,
+        ..GlbExportOptions::default()
+    };
+    let (glb, meta) = export_glb_with_metadata(&scene, opts, None).unwrap();
+    assert_eq!(meta.embedded_lod_count, 1);
+
+    let parsed = gltf::Gltf::from_slice(&glb).unwrap();
+    let lod0_mat = parsed
+        .materials()
+        .find(|m| {
+            m.pbr_metallic_roughness()
+                .metallic_roughness_texture()
+                .is_some()
+        })
+        .expect(
+            "LOD0 material must export ORM metallicRoughnessTexture when roughness_map is present",
+        );
+    let mr_info = lod0_mat
+        .pbr_metallic_roughness()
+        .metallic_roughness_texture()
+        .unwrap();
+    let occ_info = lod0_mat
+        .occlusion_texture()
+        .expect("matching ao_map must share packed ORM texture for occlusionTexture");
+    assert_eq!(
+        mr_info.texture().index(),
+        occ_info.texture().index(),
+        "AO and Roughness must share one packed ORM texture without duplication"
+    );
+    assert!(
+        (lod0_mat.pbr_metallic_roughness().roughness_factor() - 1.0).abs() < 1e-5,
+        "roughnessFactor must be 1.0 when ORM metallicRoughnessTexture carries per-texel roughness"
+    );
+
+    let lod1_mat = parsed
+        .materials()
+        .find(|m| {
+            m.name()
+                .is_some_and(|n| n.starts_with("TesselLodMaterial_"))
+        })
+        .expect("LOD1 material must be emitted when rebake_lod_normals is enabled");
+    assert!(
+        lod1_mat.normal_texture().is_some(),
+        "re-baked LOD1 tangent-space normal map must be bound as normalTexture"
+    );
+}
+
+#[test]
+fn dp4_rv01_glb_export_voxel_rigid_default_vs_opt_in_smooth() {
+    let mut scene = SceneState::new();
+    Command::CreateVoxelVolume {
+        name: "BlockProp".into(),
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let vox_id = scene.selected_node.unwrap();
+    Command::FillVoxelBox {
+        node_id: vox_id,
+        min: tessel_core::VoxelCoord::new(0, 0, 0),
+        max: tessel_core::VoxelCoord::new(1, 3, 1),
+        color: Some(PaletteIndex::new(1).unwrap()),
+        hollow: false,
+    }
+    .apply(&mut scene)
+    .unwrap();
+    Command::ApplyBipedRig.apply(&mut scene).unwrap();
+
+    // 1. Unbound VoxelVolume exports unskinned (static) by default.
+    let (glb_static, tris) = export_glb_bytes(&scene, ExportPreset::Godot4).unwrap();
+    assert!(tris > 0);
+    let parsed_static = gltf::Gltf::from_slice(&glb_static).unwrap();
+    assert_eq!(
+        parsed_static.skins().count(),
+        0,
+        "unbound VoxelVolume must not emit auto-skinned glTF skin by default (RV-01)"
+    );
+
+    // 2. Rigidly-bound VoxelVolume exports skinned to its bound bone (1.0 rigid weight).
+    let root_bone = scene.character_rig.as_ref().unwrap().bones[0].id;
+    Command::BindNodeToBone {
+        node_id: vox_id,
+        bone_id: Some(root_bone),
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let (glb_rigid, _) = export_glb_bytes(&scene, ExportPreset::Godot4).unwrap();
+    let parsed_rigid = gltf::Gltf::from_slice(&glb_rigid).unwrap();
+    assert_eq!(
+        parsed_rigid.skins().count(),
+        1,
+        "rigidly-bound VoxelVolume must export with skeletal skinning"
+    );
+
+    // 3. Unbound VoxelVolume with explicit opt-in smooth skinning also exports skinned.
+    Command::BindNodeToBone {
+        node_id: vox_id,
+        bone_id: None,
+    }
+    .apply(&mut scene)
+    .unwrap();
+    Command::SetNodeRigSkinned {
+        node_id: vox_id,
+        skinned: true,
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let (glb_smooth, _) = export_glb_bytes(&scene, ExportPreset::Godot4).unwrap();
+    let parsed_smooth = gltf::Gltf::from_slice(&glb_smooth).unwrap();
+    assert_eq!(
+        parsed_smooth.skins().count(),
+        1,
+        "explicit smooth opt-in VoxelVolume must export skinned"
+    );
+}
+
+#[test]
+fn d12_01_02_nan_morph_weight_sanitized_to_zero_and_empty_quantize_bounds() {
+    // D12-02: Empty position slice returns zero bounds instead of q_min=u16::MAX > q_max=0.
+    let (bytes, q_min, q_max) = super::quantize::quantize_positions_u16x4(&[], [0.0; 3], [1.0; 3]);
+    assert!(bytes.is_empty());
+    assert_eq!(q_min, [0, 0, 0]);
+    assert_eq!(q_max, [0, 0, 0]);
+
+    // D12-01: Non-finite morph default_weight must serialize as 0.0 (never JSON null).
+    let mut scene = SceneState::new();
+    Command::CreatePrimitiveMesh {
+        name: "MorphCube".into(),
+        kind: PrimitiveKind::Cube,
+        size: 1.0,
+        material: PaletteIndex::DEFAULT_ACTIVE,
+    }
+    .apply(&mut scene)
+    .unwrap();
+    let id = scene.selected_node.unwrap();
+    let mesh = tessel_core::LowPolyMesh::cow_mut(scene.lowpoly_meshes.get_mut(&id).unwrap());
+    let mut deltas = std::collections::BTreeMap::new();
+    deltas.insert(0, glam::Vec3::new(0.0, 0.25, 0.0));
+    let morph = tessel_core::MorphTarget {
+        name: "BrokenWeight".into(),
+        deltas,
+        normal_deltas: std::collections::BTreeMap::new(),
+        default_weight: f32::NAN,
+    };
+    mesh.morphs.push(morph);
+
+    let (glb, _) = export_glb_bytes(&scene, ExportPreset::Godot4).unwrap();
+    let parsed = gltf::Gltf::from_slice(&glb).unwrap();
+    let first_mesh = parsed.meshes().next().expect("exported mesh");
+    assert_eq!(first_mesh.weights(), Some([0.0f32].as_slice()));
 }

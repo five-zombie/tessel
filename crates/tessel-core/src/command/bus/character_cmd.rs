@@ -1,4 +1,6 @@
 #![allow(unused_imports, unused_variables)]
+use std::sync::Arc;
+
 use glam::Quat;
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +24,7 @@ use super::{insert_validated_scene_node, Command, PropertyPatch, UndoDelta};
 fn apply_rig_template(scene: &mut SceneState, mut next: CharacterRig) -> UndoDelta {
     if let Some(existing) = scene.character_rig.as_ref() {
         next.unrigged_nodes = existing.unrigged_nodes.clone();
+        next.smooth_skinned_voxel_nodes = existing.smooth_skinned_voxel_nodes.clone();
     }
     let prev_selected_bone = scene.selected_bone.take();
     let prev = scene.character_rig.replace(next);
@@ -70,16 +73,11 @@ fn validate_keyframe_fields(keyframe: &Keyframe) -> Result<Keyframe, CoreError> 
 }
 
 pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, CoreError> {
-    const MAX_RIG_BONES: usize = 1024;
-    const MAX_RIG_CLIPS: usize = 256;
-    const MAX_KEYFRAMES_PER_CHANNEL: usize = 16_384;
-    const MAX_TRACKS_PER_CLIP: usize = 512;
-    const MAX_CLIP_LAYERS: usize = 64;
-    const MAX_CONSTRAINTS: usize = 256;
-    const MAX_SOCKETS: usize = 256;
-    const MAX_BONE_GROUPS: usize = 256;
-    const MAX_EVENTS_PER_CLIP: usize = 1024;
-    const MAX_EVENT_PAYLOAD_LEN: usize = 1024;
+    use crate::character::{
+        MAX_BONE_GROUPS, MAX_CLIP_LAYERS, MAX_CONSTRAINTS, MAX_EVENTS_PER_CLIP,
+        MAX_EVENT_PAYLOAD_LEN, MAX_KEYFRAMES_PER_CHANNEL, MAX_RIG_BONES, MAX_RIG_CLIPS,
+        MAX_SOCKETS, MAX_TRACKS_PER_CLIP,
+    };
 
     let delta = match cmd {
         Command::UpdateAnimationClipMeta {
@@ -134,6 +132,11 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                         }
                     }
                     for &nid in &validated.unrigged_nodes {
+                        if !scene.nodes.contains_key(&nid) {
+                            return Err(CoreError::NodeNotFound(nid));
+                        }
+                    }
+                    for &nid in &validated.smooth_skinned_voxel_nodes {
                         if !scene.nodes.contains_key(&nid) {
                             return Err(CoreError::NodeNotFound(nid));
                         }
@@ -218,14 +221,15 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                     }
                 }
                 let mut deltas = vec![UndoDelta::RestoreCharacterRig(previous)];
-                for (&nid, mesh) in &mut scene.lowpoly_meshes {
-                    if mesh.skin_weights.is_empty() {
+                for (&nid, mesh_arc) in &mut scene.lowpoly_meshes {
+                    if mesh_arc.skin_weights.is_empty() {
                         continue;
                     }
                     deltas.push(UndoDelta::RestoreLowPolyMesh {
                         node_id: nid,
-                        previous_mesh: mesh.clone(),
+                        previous_mesh: Arc::clone(mesh_arc),
                     });
+                    let mesh = LowPolyMesh::cow_mut(mesh_arc);
                     for sw in mesh.skin_weights.values_mut() {
                         for k in 0..4 {
                             if sw.weights[k] > 0.0 {
@@ -504,7 +508,8 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .nodes
                 .get(node_id)
                 .ok_or(CoreError::NodeNotFound(*node_id))?;
-            if !matches!(node.kind, NodeKind::VoxelVolume | NodeKind::LowPolyMesh) {
+            let node_kind = node.kind;
+            if !matches!(node_kind, NodeKind::VoxelVolume | NodeKind::LowPolyMesh) {
                 return Err(CoreError::OutOfBounds);
             }
             let rig = scene
@@ -512,7 +517,18 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
                 .as_mut()
                 .ok_or(CoreError::CharacterRigNotFound)?;
             let previous_unrigged = rig.unrigged_nodes.contains(node_id);
-            if *skinned {
+            let previous_voxel_smooth = rig.smooth_skinned_voxel_nodes.contains(node_id);
+            if node_kind == NodeKind::VoxelVolume {
+                if *skinned {
+                    rig.unrigged_nodes.remove(node_id);
+                    rig.smooth_skinned_voxel_nodes.insert(*node_id);
+                } else {
+                    rig.smooth_skinned_voxel_nodes.remove(node_id);
+                    if !rig.is_node_rigidly_bound(*node_id) {
+                        rig.unrigged_nodes.remove(node_id);
+                    }
+                }
+            } else if *skinned {
                 rig.unrigged_nodes.remove(node_id);
             } else {
                 rig.unrigged_nodes.insert(*node_id);
@@ -520,6 +536,7 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             UndoDelta::RestoreNodeRigSkinned {
                 node_id: *node_id,
                 previous_unrigged,
+                previous_voxel_smooth,
             }
         }
         Command::AddAnimationClip {
@@ -1050,14 +1067,15 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             if scene.selected_bone != previous_selected_bone {
                 deltas.push(UndoDelta::RestoreSelectedBone(previous_selected_bone));
             }
-            for (&nid, mesh) in &mut scene.lowpoly_meshes {
-                if mesh.skin_weights.is_empty() {
+            for (&nid, mesh_arc) in &mut scene.lowpoly_meshes {
+                if mesh_arc.skin_weights.is_empty() {
                     continue;
                 }
                 deltas.push(UndoDelta::RestoreLowPolyMesh {
                     node_id: nid,
-                    previous_mesh: mesh.clone(),
+                    previous_mesh: Arc::clone(mesh_arc),
                 });
+                let mesh = LowPolyMesh::cow_mut(mesh_arc);
                 if !has_remaining_bones {
                     mesh.skin_weights.clear();
                 } else {
@@ -1245,10 +1263,21 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             let prefix_tag = format!("{eff_prefix}_c");
             let mut col_map: std::collections::BTreeMap<usize, Vec<(usize, BoneId)>> =
                 std::collections::BTreeMap::new();
+            let parse_canonical_usize = |s: &str| -> Option<usize> {
+                if s.is_empty()
+                    || !s.bytes().all(|b| b.is_ascii_digit())
+                    || (s.len() > 1 && s.starts_with('0'))
+                {
+                    return None;
+                }
+                s.parse::<usize>().ok()
+            };
             for bone in &rig.bones {
                 if let Some(rest) = bone.name.strip_prefix(&prefix_tag) {
                     if let Some((c_str, r_str)) = rest.split_once("_r") {
-                        if let (Ok(c), Ok(r)) = (c_str.parse::<usize>(), r_str.parse::<usize>()) {
+                        if let (Some(c), Some(r)) =
+                            (parse_canonical_usize(c_str), parse_canonical_usize(r_str))
+                        {
                             col_map.entry(c).or_default().push((r, bone.id));
                         }
                     }
@@ -1736,9 +1765,76 @@ pub(super) fn apply(cmd: &Command, scene: &mut SceneState) -> Result<UndoDelta, 
             }
             UndoDelta::RestoreCharacterRig(prev)
         }
+        Command::SwapRigPoseLR => {
+            let prev = scene.character_rig.clone();
+            let rig = scene
+                .character_rig
+                .as_mut()
+                .ok_or(CoreError::CharacterRigNotFound)?;
+            let _ = crate::character::swap_rig_pose_lr(rig);
+            UndoDelta::RestoreCharacterRig(prev)
+        }
+        Command::RetargetClipFromMixamo {
+            tracks,
+            clip_name,
+            duration_secs,
+            height_scale,
+            activate,
+        } => {
+            let validated_name = crate::scene::validate_node_name(clip_name)?;
+            if !duration_secs.is_finite()
+                || !(0.05..=600.0).contains(duration_secs)
+                || !height_scale.is_finite()
+                || !(0.01..=100.0).contains(height_scale)
+            {
+                return Err(CoreError::OutOfBounds);
+            }
+            let mut validated_tracks = Vec::with_capacity(tracks.len());
+            for (src_name, kfs) in tracks {
+                let mut clean_kfs = Vec::with_capacity(kfs.len());
+                for kf in kfs {
+                    clean_kfs.push(validate_keyframe_fields(kf)?);
+                }
+                clean_kfs.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+                validated_tracks.push((src_name.clone(), clean_kfs));
+            }
+            let prev = scene.character_rig.clone();
+            let rig = scene
+                .character_rig
+                .as_mut()
+                .ok_or(CoreError::CharacterRigNotFound)?;
+            let retargeted = crate::character::retarget_clip_from_mixamo(
+                rig,
+                &validated_tracks,
+                validated_name.clone(),
+                *duration_secs,
+                *height_scale,
+            );
+            if retargeted.channels.is_empty() {
+                return Err(CoreError::OutOfBounds);
+            }
+            let clip_idx =
+                if let Some(pos) = rig.animations.iter().position(|c| c.name == validated_name) {
+                    rig.animations[pos] = retargeted;
+                    pos
+                } else {
+                    if rig.animations.len() >= MAX_RIG_CLIPS {
+                        return Err(CoreError::OutOfBounds);
+                    }
+                    rig.animations.push(retargeted);
+                    rig.animations.len() - 1
+                };
+            if *activate {
+                rig.active_animation = clip_idx;
+                rig.playback_time = 0.0;
+                rig.apply_active_animation();
+            }
+            UndoDelta::RestoreCharacterRig(prev)
+        }
         _ => return Err(CoreError::OutOfBounds),
     };
     super::bump_mesh_versions_for_delta(&delta, scene);
-    scene.mark_modified();
+    super::bump_generation_counters_for_delta(&delta, scene);
+    scene.mark_command_revision();
     Ok(delta)
 }

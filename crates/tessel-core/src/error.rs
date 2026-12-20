@@ -1,7 +1,7 @@
 use thiserror::Error;
 
 use crate::pixel::{FrameIndex, LayerId};
-use crate::scene::NodeId;
+use crate::scene::{NodeId, NodeKind};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum CoreError {
@@ -26,6 +26,9 @@ pub enum CoreError {
     #[error("scene light not found for node {0:?}")]
     LightNotFound(NodeId),
 
+    #[error("projected decal not found for node {0:?}")]
+    DecalNotFound(NodeId),
+
     #[error("character rig is not initialized")]
     CharacterRigNotFound,
 
@@ -40,4 +43,43 @@ pub enum CoreError {
 
     #[error("transaction contains no commands")]
     EmptyTransaction,
+
+    #[error("scene is locked read-only while View Renderer mode is active")]
+    ViewRendererReadOnly,
+
+    #[error("invalid group path: {0}")]
+    InvalidGroupPath(String),
+
+    #[error("invalid or unsupported group type_file: {0}")]
+    InvalidGroupTypeFile(String),
+
+    #[error("group '{group_path}' has type_file '{expected}' and cannot host {kind:?}")]
+    GroupTypeMismatch {
+        group_path: String,
+        expected: String,
+        kind: NodeKind,
+    },
+
+    #[error("render ref not found for group path '{0}'")]
+    RenderRefNotFound(String),
+
+    #[error("studio hierarchy violation: {0}")]
+    StudioHierarchyViolation(String),
+
+    #[error("rollback batch is not active")]
+    RollbackBatchNotActive,
+
+    #[error("rollback batch is already active")]
+    RollbackBatchAlreadyActive,
+
+    #[error("polycount guard blocked '{operation}': estimated {estimated} exceeds safe limit {limit} ({reason})")]
+    PolycountGuardExceeded {
+        operation: String,
+        estimated: u64,
+        limit: u64,
+        reason: String,
+    },
+
+    #[error("invalid geometry for '{operation}': {reason}")]
+    InvalidGeometry { operation: String, reason: String },
 }

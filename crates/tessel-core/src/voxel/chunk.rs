@@ -59,6 +59,11 @@ impl VoxelChunk {
     pub const fn is_empty(&self) -> bool {
         self.occupied == 0
     }
+
+    #[inline]
+    pub(crate) fn raw_cells(&self) -> &[u8] {
+        &self.cells
+    }
 }
 
 impl Default for VoxelChunk {

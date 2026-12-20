@@ -55,9 +55,7 @@ fn default_up() -> Vec3 {
     Vec3::Y
 }
 
-fn default_one() -> f32 {
-    1.0
-}
+use crate::math::default_one_f32 as default_one;
 
 /// Named bone group / visibility & lock layer (`v5.6`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,9 +68,7 @@ pub struct BoneGroup {
     pub locked: bool,
 }
 
-fn default_true() -> bool {
-    true
-}
+use crate::math::default_true;
 
 /// Named attachment socket anchored to a bone with a local TRS offset (`v5.6`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -142,15 +138,7 @@ pub fn prune_and_normalize_weights(w: &mut VertexSkinWeights) {
 }
 
 /// Safely normalizes a quaternion, falling back to `Quat::IDENTITY` on zero-length or non-finite inputs.
-pub fn safe_quat_normalize(q: Quat) -> Quat {
-    if q.is_finite() && q.length_squared() > 1e-12 {
-        let n = q.normalize();
-        if n.is_finite() {
-            return n;
-        }
-    }
-    Quat::IDENTITY
-}
+pub use crate::math::safe_quat_normalize;
 
 /// Safely extracts a rotation quaternion from a world transform matrix without panicking on zero scale.
 pub fn safe_matrix_rotation(m: glam::Mat4) -> Quat {

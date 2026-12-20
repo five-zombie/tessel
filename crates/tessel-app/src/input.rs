@@ -1,3 +1,4 @@
+use crate::settings::{UiVisibilitySettings, UiWorkspacePreset};
 use tessel_core::{AppMode, Command, FrameIndex, HistoryStack, PixelTool, SceneState};
 use tessel_render::{OrbitCamera, PixelCamera2D};
 
@@ -135,6 +136,10 @@ pub fn handle_global_shortcuts(
         focus_cam,
         reset_cam,
         delete_selected,
+        backspace_pressed,
+        escape_pressed,
+        copy_cmd,
+        paste_cmd,
         mode_switch,
         play_toggle,
         step_prev,
@@ -144,8 +149,14 @@ pub fn handle_global_shortcuts(
         key_e,
         key_g,
         key_i,
+        key_l,
+        key_r,
+        key_o,
+        key_m,
         key_x,
         key_y,
+        key_brush_dec,
+        key_brush_inc,
     ) = ctx.input(|i| {
         let cmd = i.modifiers.command;
         let shift = i.modifiers.shift;
@@ -157,9 +168,13 @@ pub fn handle_global_shortcuts(
             && !alt
             && ((shift && i.key_pressed(egui::Key::Z)) || (!shift && i.key_pressed(egui::Key::Y)));
         let duplicate = cmd && !shift && !alt && i.key_pressed(egui::Key::D);
+        let copy_cmd = cmd && !shift && !alt && i.key_pressed(egui::Key::C);
+        let paste_cmd = cmd && !shift && !alt && i.key_pressed(egui::Key::V);
         let focus_cam = plain && i.key_pressed(egui::Key::F);
         let reset_cam = !cmd && !alt && !i.modifiers.ctrl && shift && i.key_pressed(egui::Key::F);
         let delete_selected = plain && i.key_pressed(egui::Key::Delete);
+        let backspace_pressed = plain && i.key_pressed(egui::Key::Backspace);
+        let escape_pressed = plain && i.key_pressed(egui::Key::Escape);
         let play_toggle = plain && i.key_pressed(egui::Key::Space);
         let step_prev = plain && i.key_pressed(egui::Key::ArrowLeft);
         let step_next = plain && i.key_pressed(egui::Key::ArrowRight);
@@ -188,6 +203,10 @@ pub fn handle_global_shortcuts(
             focus_cam,
             reset_cam,
             delete_selected,
+            backspace_pressed,
+            escape_pressed,
+            copy_cmd,
+            paste_cmd,
             mode,
             play_toggle,
             step_prev,
@@ -197,12 +216,31 @@ pub fn handle_global_shortcuts(
             plain && i.key_pressed(egui::Key::E),
             plain && i.key_pressed(egui::Key::G),
             plain && i.key_pressed(egui::Key::I),
+            plain && i.key_pressed(egui::Key::L),
+            plain && i.key_pressed(egui::Key::R),
+            plain && i.key_pressed(egui::Key::O),
+            plain && i.key_pressed(egui::Key::M),
             plain && i.key_pressed(egui::Key::X),
             plain && i.key_pressed(egui::Key::Y),
+            plain && i.key_pressed(egui::Key::OpenBracket),
+            plain && i.key_pressed(egui::Key::CloseBracket),
         )
     });
 
     let mut last_err: Option<String> = None;
+
+    // View Renderer enforces a strict 100% read-only lock: block all mutating shortcuts,
+    // mode switching, and `Space` playback toggle (which is reserved for Character Helper jump).
+    if scene.is_view_renderer_locked() {
+        if focus_cam {
+            let mut goal = *camera_3d;
+            crate::ui::viewport::focus_camera_on_selection_or_scene(scene, &mut goal);
+            *camera_3d_target = Some(goal);
+        } else if reset_cam {
+            *camera_3d_target = Some(OrbitCamera::new());
+        }
+        return None;
+    }
 
     if undo {
         if let Err(err) = history.undo(scene) {
@@ -228,7 +266,8 @@ pub fn handle_global_shortcuts(
         }
     }
 
-    if delete_selected {
+    let pixel_sel_active = scene.active_mode == AppMode::Pixel && scene.pixel_selection.is_some();
+    if delete_selected && !scene.is_mesh_edit_active() && !pixel_sel_active {
         if let Some(id) = scene.selected_node {
             if let Err(err) = history.execute(scene, Command::DeleteNode(id)) {
                 last_err = Some(format!("Delete failed: {err}"));
@@ -237,7 +276,14 @@ pub fn handle_global_shortcuts(
     }
 
     if let Some(target_mode) = mode_switch {
-        if scene.active_mode != target_mode {
+        if scene.is_mesh_edit_active() {
+            match target_mode {
+                AppMode::Pixel => scene.set_sub_element_mode(tessel_core::SubElementMode::Vertex),
+                AppMode::Voxel => scene.set_sub_element_mode(tessel_core::SubElementMode::Edge),
+                AppMode::LowPoly => scene.set_sub_element_mode(tessel_core::SubElementMode::Face),
+                AppMode::Character => {}
+            }
+        } else if scene.active_mode != target_mode {
             *requested_mode = Some(target_mode);
         }
     }
@@ -295,6 +341,14 @@ pub fn handle_global_shortcuts(
                 scene.set_pixel_tool(PixelTool::Eraser);
             } else if key_g {
                 scene.set_pixel_tool(PixelTool::Fill);
+            } else if key_l {
+                scene.set_pixel_tool(PixelTool::Line);
+            } else if key_r {
+                scene.set_pixel_tool(PixelTool::Rect);
+            } else if key_o {
+                scene.set_pixel_tool(PixelTool::Circle);
+            } else if key_m {
+                scene.set_pixel_tool(PixelTool::Select);
             } else if key_i {
                 scene.set_pixel_tool(PixelTool::Eyedropper);
             }
@@ -304,28 +358,157 @@ pub fn handle_global_shortcuts(
             if key_y {
                 scene.toggle_pixel_symmetry_y();
             }
-        }
-        AppMode::Voxel | AppMode::LowPoly => {
-            let has_clips = scene
-                .character_rig
-                .as_ref()
-                .is_some_and(|r| !r.animations.is_empty());
-            if has_clips {
-                if play_toggle {
-                    toggle_character_playback(scene, history);
+            if key_brush_dec {
+                scene.set_pixel_brush_size(scene.pixel_brush_size.saturating_sub(1));
+            }
+            if key_brush_inc {
+                scene.set_pixel_brush_size(scene.pixel_brush_size.saturating_add(1));
+            }
+            if escape_pressed && scene.pixel_selection.is_some() {
+                scene.set_pixel_selection(None);
+            }
+            if (delete_selected || backspace_pressed) && scene.pixel_selection.is_some() {
+                if let Some((node_id, frame, layer_id, sel)) =
+                    scene.pixel_selection.and_then(|sel| {
+                        scene.active_pixel_node().and_then(|nid| {
+                            scene.pixel_canvases.get(&nid).and_then(|c| {
+                                c.current_frame().and_then(|f| {
+                                    f.active_layer_id()
+                                        .map(|lid| (nid, FrameIndex(c.active_frame), lid, sel))
+                                })
+                            })
+                        })
+                    })
+                {
+                    if let Err(err) = history.execute(
+                        scene,
+                        Command::ClearPixelRect {
+                            node_id,
+                            frame,
+                            layer_id,
+                            rect: sel,
+                        },
+                    ) {
+                        last_err = Some(format!("Clear selection failed: {err}"));
+                    }
                 }
-                if step_prev {
-                    step_character_frame(scene, history, -1);
-                } else if step_next {
-                    step_character_frame(scene, history, 1);
-                } else if rewind_home {
-                    rewind_character(scene, history);
+            }
+            if copy_cmd {
+                if let Some(sel) = scene.pixel_selection {
+                    if let Some(clip) = scene.active_pixel_node().and_then(|nid| {
+                        scene.pixel_canvases.get(&nid).and_then(|c| {
+                            c.current_frame()
+                                .and_then(|f| f.layers.get(f.active_layer))
+                                .and_then(|l| tessel_core::pixel::ops::copy_pixel_rect(l, sel))
+                        })
+                    }) {
+                        scene.pixel_clipboard = Some(clip);
+                    }
+                }
+            }
+            if paste_cmd {
+                if let Some(clip) = scene.pixel_clipboard.clone() {
+                    if let Some((node_id, frame, layer_id, cw, ch)) =
+                        scene.active_pixel_node().and_then(|nid| {
+                            scene.pixel_canvases.get(&nid).and_then(|c| {
+                                c.current_frame().and_then(|f| {
+                                    f.active_layer_id().map(|lid| {
+                                        (nid, FrameIndex(c.active_frame), lid, c.width, c.height)
+                                    })
+                                })
+                            })
+                        })
+                    {
+                        let dest = scene
+                            .pixel_selection
+                            .map(|r| tessel_core::PixelCoord::new(r.x, r.y))
+                            .unwrap_or(tessel_core::PixelCoord::new(0, 0));
+                        if let Err(err) = history.execute(
+                            scene,
+                            Command::PastePixelClipboard {
+                                node_id,
+                                frame,
+                                layer_id,
+                                dest,
+                                width: clip.width,
+                                height: clip.height,
+                                pixels: clip.pixels,
+                            },
+                        ) {
+                            last_err = Some(format!("Paste selection failed: {err}"));
+                        } else {
+                            scene.set_pixel_selection(
+                                tessel_core::PixelRect::new(
+                                    dest.x,
+                                    dest.y,
+                                    clip.width,
+                                    clip.height,
+                                )
+                                .clamp_to(cw, ch),
+                            );
+                        }
+                    }
                 }
             }
         }
+        AppMode::Voxel | AppMode::LowPoly => {}
     }
 
     last_err
+}
+
+/// Outcome of [`handle_ui_layout_shortcuts`] (`ARP2`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UiLayoutShortcutOutcome {
+    pub changed: bool,
+    pub grid_toggled: Option<bool>,
+}
+
+/// Handles studio UI panel/preset shortcuts (`T` Left Toolbar, `N` Right Sidebar, `Ctrl/Cmd+\` Clean Viewport).
+///
+/// Works in both authoring mode and `View Renderer` (non-mutating UI preference).
+pub fn handle_ui_layout_shortcuts(
+    ctx: &egui::Context,
+    ui_vis: &mut UiVisibilitySettings,
+) -> UiLayoutShortcutOutcome {
+    if ctx.wants_keyboard_input() {
+        return UiLayoutShortcutOutcome::default();
+    }
+
+    let (toggle_left, toggle_right, toggle_clean) = ctx.input(|i| {
+        let plain =
+            !i.modifiers.command && !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift;
+        let cmd_only = i.modifiers.command && !i.modifiers.shift && !i.modifiers.alt;
+        (
+            plain && i.key_pressed(egui::Key::T),
+            plain && i.key_pressed(egui::Key::N),
+            cmd_only && i.key_pressed(egui::Key::Backslash),
+        )
+    });
+
+    let mut out = UiLayoutShortcutOutcome::default();
+    if toggle_left {
+        ui_vis.left_toolbar = !ui_vis.left_toolbar;
+        out.changed = true;
+    }
+    if toggle_right {
+        ui_vis.right_sidebar = !ui_vis.right_sidebar;
+        out.changed = true;
+    }
+    if toggle_clean {
+        let is_clean_active = !ui_vis.left_toolbar
+            && !ui_vis.right_sidebar
+            && !ui_vis.viewport_hud
+            && !ui_vis.animation_timeline;
+        if is_clean_active {
+            ui_vis.apply_preset(UiWorkspacePreset::Default);
+        } else {
+            ui_vis.apply_preset(UiWorkspacePreset::CleanViewport);
+        }
+        out.changed = true;
+        out.grid_toggled = Some(ui_vis.grid_and_axis);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -524,5 +707,391 @@ mod tests {
         );
         let reset = reset_target.expect("Shift+F should populate camera_3d_target");
         assert!((reset.target - OrbitCamera::new().target).length() < 1e-5);
+    }
+
+    #[test]
+    fn view_renderer_lock_blocks_mutating_shortcuts_and_space_playback() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        history
+            .execute(&mut scene, Command::ApplyHumanoidRig)
+            .unwrap();
+        // Enable View Renderer read-only lock.
+        history
+            .execute(
+                &mut scene,
+                Command::SetViewRenderer {
+                    active: true,
+                    helper: Some(tessel_core::ViewRendererHelper::SpawnCharacterHelper),
+                },
+            )
+            .unwrap();
+        let node_count_before = scene.nodes.len();
+        let rev_before = scene.revision;
+
+        let ctx = egui::Context::default();
+        let mut cam3d = OrbitCamera::new();
+        let mut cam_target = None;
+        let mut cam2d = PixelCamera2D::new();
+        let mut req_mode = None;
+
+        // Press Delete, Ctrl+Z, Num1, and Space — ALL must be ignored under View Renderer lock!
+        let _ = ctx.run(
+            egui::RawInput {
+                modifiers: egui::Modifiers::NONE,
+                events: vec![
+                    egui::Event::Key {
+                        key: egui::Key::Delete,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::Key {
+                        key: egui::Key::Space,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::Key {
+                        key: egui::Key::Num1,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                let err = handle_global_shortcuts(
+                    ctx,
+                    GlobalShortcutContext {
+                        scene: &mut scene,
+                        history: &mut history,
+                        camera_3d: &mut cam3d,
+                        camera_3d_target: &mut cam_target,
+                        camera_2d: &mut cam2d,
+                        viewport_logical_size: [800.0, 600.0],
+                        requested_mode: &mut req_mode,
+                    },
+                );
+                assert!(err.is_none());
+            },
+        );
+        assert_eq!(scene.nodes.len(), node_count_before);
+        assert_eq!(scene.revision, rev_before);
+        assert!(req_mode.is_none());
+        assert!(!scene.character_rig.as_ref().unwrap().playing);
+    }
+
+    #[test]
+    fn ux3_edit_mode_routes_num123_to_sub_elements_and_guards_delete_node() {
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        history
+            .execute(&mut scene, Command::SetMode(AppMode::LowPoly))
+            .unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::CreatePrimitiveMesh {
+                    name: "EditBox".into(),
+                    kind: tessel_core::PrimitiveKind::Cube,
+                    size: 1.0,
+                    material: tessel_core::PaletteIndex::DEFAULT_ACTIVE,
+                },
+            )
+            .unwrap();
+        assert!(scene.set_mesh_edit_mode(tessel_core::MeshEditMode::Edit));
+
+        let ctx = egui::Context::default();
+        let mut cam3d = OrbitCamera::new();
+        let mut cam_target = None;
+        let mut cam2d = PixelCamera2D::new();
+        let mut req_mode = None;
+
+        let press = |key: egui::Key| egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+
+        // 1 -> Vertex, 2 -> Edge, 3 -> Face (without triggering AppMode switch).
+        for (key, expected) in [
+            (egui::Key::Num1, tessel_core::SubElementMode::Vertex),
+            (egui::Key::Num2, tessel_core::SubElementMode::Edge),
+            (egui::Key::Num3, tessel_core::SubElementMode::Face),
+        ] {
+            let _ = ctx.run(press(key), |ctx| {
+                handle_global_shortcuts(
+                    ctx,
+                    GlobalShortcutContext {
+                        scene: &mut scene,
+                        history: &mut history,
+                        camera_3d: &mut cam3d,
+                        camera_3d_target: &mut cam_target,
+                        camera_2d: &mut cam2d,
+                        viewport_logical_size: [800.0, 600.0],
+                        requested_mode: &mut req_mode,
+                    },
+                );
+            });
+            assert_eq!(scene.mesh_sub_element_mode, expected);
+            assert!(req_mode.is_none());
+        }
+
+        // Delete in Edit Mode must NOT delete the active mesh node.
+        let count_before = scene.nodes.len();
+        let _ = ctx.run(press(egui::Key::Delete), |ctx| {
+            handle_global_shortcuts(
+                ctx,
+                GlobalShortcutContext {
+                    scene: &mut scene,
+                    history: &mut history,
+                    camera_3d: &mut cam3d,
+                    camera_3d_target: &mut cam_target,
+                    camera_2d: &mut cam2d,
+                    viewport_logical_size: [800.0, 600.0],
+                    requested_mode: &mut req_mode,
+                },
+            );
+        });
+        assert_eq!(scene.nodes.len(), count_before);
+    }
+
+    #[test]
+    fn arp2_ui_layout_shortcuts_toggle_sidebars_and_clean_viewport() {
+        let ctx = egui::Context::default();
+        let mut vis = UiVisibilitySettings::default();
+        assert!(vis.left_toolbar);
+        assert!(vis.right_sidebar);
+
+        let key_event = |key: egui::Key, cmd: bool| {
+            let mods = egui::Modifiers {
+                command: cmd,
+                ctrl: cmd,
+                ..Default::default()
+            };
+            egui::RawInput {
+                modifiers: mods,
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: mods,
+                }],
+                ..Default::default()
+            }
+        };
+
+        let mut out = UiLayoutShortcutOutcome::default();
+        let _ = ctx.run(key_event(egui::Key::T, false), |c| {
+            out = handle_ui_layout_shortcuts(c, &mut vis);
+        });
+        assert!(out.changed);
+        assert!(!vis.left_toolbar);
+        assert!(vis.right_sidebar);
+
+        let _ = ctx.run(key_event(egui::Key::N, false), |c| {
+            out = handle_ui_layout_shortcuts(c, &mut vis);
+        });
+        assert!(out.changed);
+        assert!(!vis.right_sidebar);
+
+        // Cmd/Ctrl + \ toggles Clean Viewport, then back to Default on second press.
+        let _ = ctx.run(key_event(egui::Key::Backslash, true), |c| {
+            out = handle_ui_layout_shortcuts(c, &mut vis);
+        });
+        assert!(out.changed);
+        assert!(!vis.left_toolbar);
+        assert!(!vis.right_sidebar);
+        assert!(!vis.viewport_hud);
+        assert!(!vis.animation_timeline);
+        assert_eq!(out.grid_toggled, Some(vis.grid_and_axis));
+
+        let _ = ctx.run(key_event(egui::Key::Backslash, true), |c| {
+            out = handle_ui_layout_shortcuts(c, &mut vis);
+        });
+        assert!(out.changed);
+        assert!(vis.left_toolbar);
+        assert!(vis.right_sidebar);
+        assert!(vis.viewport_hud);
+        assert_eq!(out.grid_toggled, Some(true));
+    }
+
+    #[test]
+    fn dp3_voxel_mode_blocks_character_rig_playback_shortcuts() {
+        let ctx = egui::Context::default();
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        history
+            .execute(&mut scene, Command::ApplyHumanoidRig)
+            .expect("apply humanoid rig");
+        history
+            .execute(
+                &mut scene,
+                Command::AddAnimationClip {
+                    name: "Idle".into(),
+                    duration_secs: 1.0,
+                },
+            )
+            .expect("add clip");
+        scene.active_mode = AppMode::Voxel;
+        let mut cam3d = OrbitCamera::new();
+        let mut cam_target = None;
+        let mut cam2d = PixelCamera2D::default();
+        let mut req_mode = None;
+
+        let space_input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(space_input, |c| {
+            handle_global_shortcuts(
+                c,
+                GlobalShortcutContext {
+                    scene: &mut scene,
+                    history: &mut history,
+                    camera_3d: &mut cam3d,
+                    camera_3d_target: &mut cam_target,
+                    camera_2d: &mut cam2d,
+                    viewport_logical_size: [800.0, 600.0],
+                    requested_mode: &mut req_mode,
+                },
+            );
+        });
+        assert!(
+            !scene.character_rig.as_ref().is_some_and(|r| r.playing),
+            "Space in AppMode::Voxel must not toggle character rig playback"
+        );
+    }
+
+    #[test]
+    fn px3_pixel_tool_and_selection_shortcuts_work_and_guard_node_delete() {
+        let ctx = egui::Context::default();
+        let mut scene = SceneState::new();
+        let mut history = HistoryStack::new();
+        history
+            .execute(&mut scene, Command::SetMode(AppMode::Pixel))
+            .unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::CreatePixelCanvas {
+                    name: "PX3".into(),
+                    width: 8,
+                    height: 8,
+                },
+            )
+            .unwrap();
+        let nid = scene.active_pixel_node().unwrap();
+        let lid = scene.pixel_canvases[&nid].frames[0].layers[0].id;
+        let c1 = tessel_core::PaletteIndex::new(1).unwrap();
+        history
+            .execute(
+                &mut scene,
+                Command::DrawPixels {
+                    node_id: nid,
+                    frame: FrameIndex(0),
+                    layer_id: lid,
+                    edits: vec![tessel_core::PixelEdit {
+                        coord: tessel_core::PixelCoord::new(1, 1),
+                        color: Some(c1),
+                    }],
+                },
+            )
+            .unwrap();
+
+        let mut cam3d = OrbitCamera::new();
+        let mut cam_target = None;
+        let mut cam2d = PixelCamera2D::default();
+        let mut req_mode = None;
+
+        let mut fire =
+            |key: egui::Key, cmd: bool, scene: &mut SceneState, history: &mut HistoryStack| {
+                let mods = egui::Modifiers {
+                    command: cmd,
+                    ctrl: cmd,
+                    ..Default::default()
+                };
+                let raw = egui::RawInput {
+                    modifiers: mods,
+                    events: vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: mods,
+                    }],
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |c| {
+                    handle_global_shortcuts(
+                        c,
+                        GlobalShortcutContext {
+                            scene,
+                            history,
+                            camera_3d: &mut cam3d,
+                            camera_3d_target: &mut cam_target,
+                            camera_2d: &mut cam2d,
+                            viewport_logical_size: [800.0, 600.0],
+                            requested_mode: &mut req_mode,
+                        },
+                    );
+                });
+            };
+
+        for (key, expected) in [
+            (egui::Key::L, PixelTool::Line),
+            (egui::Key::R, PixelTool::Rect),
+            (egui::Key::O, PixelTool::Circle),
+            (egui::Key::M, PixelTool::Select),
+        ] {
+            fire(key, false, &mut scene, &mut history);
+            assert_eq!(scene.pixel_tool, expected);
+        }
+
+        // Brush size [ / ]
+        fire(egui::Key::CloseBracket, false, &mut scene, &mut history);
+        assert_eq!(scene.pixel_brush_size, 2);
+        fire(egui::Key::OpenBracket, false, &mut scene, &mut history);
+        assert_eq!(scene.pixel_brush_size, 1);
+
+        // Selection Copy -> Clear (Delete must NOT delete canvas node!) -> Paste -> Esc
+        scene.set_pixel_selection(Some(tessel_core::PixelRect::new(1, 1, 1, 1)));
+        fire(egui::Key::C, true, &mut scene, &mut history);
+        assert!(scene.pixel_clipboard.is_some());
+
+        let nodes_before = scene.nodes.len();
+        fire(egui::Key::Delete, false, &mut scene, &mut history);
+        assert_eq!(scene.nodes.len(), nodes_before);
+        assert_eq!(
+            scene.pixel_canvases[&nid].frames[0].layers[0].get(tessel_core::PixelCoord::new(1, 1)),
+            None
+        );
+
+        scene.set_pixel_selection(Some(tessel_core::PixelRect::new(4, 4, 1, 1)));
+        fire(egui::Key::V, true, &mut scene, &mut history);
+        assert_eq!(
+            scene.pixel_canvases[&nid].frames[0].layers[0].get(tessel_core::PixelCoord::new(4, 4)),
+            Some(c1)
+        );
+
+        fire(egui::Key::Escape, false, &mut scene, &mut history);
+        assert!(scene.pixel_selection.is_none());
     }
 }
