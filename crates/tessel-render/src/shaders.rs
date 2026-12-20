@@ -35,6 +35,8 @@ const DECAL_3D_WGSL: &str = include_str!("../../../assets/shaders/decal_3d.wgsl"
 const GROUND_SHADOW_BODY_WGSL: &str = include_str!("../../../assets/shaders/ground_shadow.wgsl");
 const GRID_BODY_WGSL: &str = include_str!("../../../assets/shaders/grid.wgsl");
 const OVERLAY_BODY_WGSL: &str = include_str!("../../../assets/shaders/overlay.wgsl");
+const REFERENCE_PLANE_BODY_WGSL: &str =
+    include_str!("../../../assets/shaders/reference_plane.wgsl");
 
 fn compose_wgsl(parts: &[&str]) -> String {
     let mut total_len = 0usize;
@@ -146,6 +148,10 @@ pub(crate) fn overlay_wgsl() -> String {
     compose_wgsl(&[CAMERA_UNIFORM_WGSL, OVERLAY_BODY_WGSL])
 }
 
+pub(crate) fn reference_plane_wgsl() -> String {
+    compose_wgsl(&[CAMERA_UNIFORM_WGSL, REFERENCE_PLANE_BODY_WGSL])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,6 +185,7 @@ mod tests {
             ("ground_shadow.wgsl", ground_shadow_wgsl()),
             ("grid.wgsl", grid_wgsl()),
             ("overlay.wgsl", overlay_wgsl()),
+            ("reference_plane.wgsl", reference_plane_wgsl()),
             ("background.wgsl", BACKGROUND_WGSL.to_string()),
             ("bloom_downsample.wgsl", BLOOM_DOWNSAMPLE_WGSL.to_string()),
             ("bloom_upsample.wgsl", BLOOM_UPSAMPLE_WGSL.to_string()),
@@ -217,6 +224,7 @@ mod tests {
         let ground_shadow = ground_shadow_wgsl();
         let grid = grid_wgsl();
         let overlay = overlay_wgsl();
+        let reference_plane = reference_plane_wgsl();
 
         // Each shared struct & camera binding appears exactly once in every shader that uses it.
         for (name, src) in [
@@ -226,6 +234,7 @@ mod tests {
             ("ground_shadow", &ground_shadow),
             ("grid", &grid),
             ("overlay", &overlay),
+            ("reference_plane", &reference_plane),
         ] {
             assert_eq!(
                 src.matches("struct CameraUniform").count(),
@@ -351,6 +360,7 @@ mod tests {
             ("ground_shadow.wgsl", GROUND_SHADOW_BODY_WGSL),
             ("grid.wgsl", GRID_BODY_WGSL),
             ("overlay.wgsl", OVERLAY_BODY_WGSL),
+            ("reference_plane.wgsl", REFERENCE_PLANE_BODY_WGSL),
         ] {
             assert!(
                 !body.contains("struct CameraUniform"),
@@ -454,5 +464,9 @@ mod tests {
             240
         );
         assert_eq!(std::mem::size_of::<crate::decal_pass::GpuDecalEntry>(), 192);
+        assert_eq!(
+            std::mem::size_of::<crate::reference_plane::ReferencePlaneVertex>(),
+            24
+        );
     }
 }
