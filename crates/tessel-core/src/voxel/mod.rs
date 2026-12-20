@@ -11,12 +11,14 @@ pub use flipbook::{
     MIN_VOXEL_FLIPBOOK_FPS,
 };
 pub use mesher::{
-    greedy_mesh_chunk_split, greedy_mesh_volume, greedy_mesh_volume_split, SplitVoxelMeshOutput,
-    VoxelMeshOutput, VoxelVertex,
+    greedy_mesh_chunk_split, greedy_mesh_volume, greedy_mesh_volume_split, try_greedy_mesh_volume,
+    SplitVoxelMeshOutput, VoxelMeshOutput, VoxelVertex,
 };
 pub use nano::{ChunkCoord, Symmetry3D, VoxelCoord, VoxelEdit, VoxelHit, VoxelTool};
 pub use ops::{
-    split_voxel_volume_by_rig, VoxelAxis, VoxelBoneRegion, VoxelSliceCell, VoxelSplitPart,
-    GREEDY_MESH_MAX_SPAN, MAX_VOXEL_COORD_ABS, MAX_VOXEL_OP_EDITS, VOX_MAX_DIM,
+    cone_fill_edits, crop_volume_edits, extrude_region_edits, move_or_copy_region_edits,
+    split_voxel_volume_by_rig, voxel_boolean_edits, VoxelAxis, VoxelBoneRegion, VoxelBooleanOp,
+    VoxelSliceCell, VoxelSplitPart, GREEDY_MESH_MAX_SPAN, MAX_VOXEL_COORD_ABS, MAX_VOXEL_OP_EDITS,
+    VOX_MAX_DIM,
 };
 pub use volume::VoxelVolume;
