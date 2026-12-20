@@ -17,5 +17,5 @@ webp.workspace = true
 wgpu.workspace = true
 
 [dev-dependencies]
-naga = { version = "24", features = ["wgsl-in"] }
+naga.workspace = true
 pollster.workspace = true

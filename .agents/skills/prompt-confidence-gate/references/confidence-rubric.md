@@ -14,7 +14,7 @@ or as a percentage:
 confidence_threshold: 85%
 ```
 
-Supported separators are `:` and `=`. Values with a `%` suffix or values greater than `1.0` and up to `100.0` are treated as percentages and normalized to `[0.0, 1.0]` (note: a `0.0` threshold still requires a non-empty prompt to execute). The first matching `confidence_threshold` directive outside fenced code blocks across `--config` paths is used and must be valid; `--threshold` overrides `--config`.
+Supported separators are `:` and `=`. Values with a `%` suffix or values greater than `1.0` and up to `100.0` are treated as percentages and normalized to `[0.0, 1.0]` (note: a `0.0` threshold still requires a non-empty prompt to execute). The first matching `confidence_threshold` directive outside fenced code blocks across `--config` paths is used and must be valid; `--threshold` overrides `--config`. Inline `#` comments on threshold lines (e.g., `confidence_threshold: 0.85 # min`) are intentionally rejected as parse errors rather than silently stripped.
 
 ## Scoring dimensions
 

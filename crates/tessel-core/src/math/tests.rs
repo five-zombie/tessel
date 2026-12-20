@@ -3336,3 +3336,32 @@ fn d10_m4_to_m6_audit_regressions() {
         "upper_arm_rig must not falsely match right side via '_r'"
     );
 }
+
+#[test]
+fn d09_09_rejects_unsupported_proper_euler_orders() {
+    let deg = Vec3::new(10.0, 20.0, 30.0);
+    assert!(euler_deg_to_quat(deg, EulerRot::XYX).is_err());
+    assert!(quat_to_euler_deg(Quat::IDENTITY, EulerRot::XYX).is_err());
+
+    for order in [
+        EulerRot::XYZ,
+        EulerRot::XZY,
+        EulerRot::YXZ,
+        EulerRot::YZX,
+        EulerRot::ZXY,
+        EulerRot::ZYX,
+        EulerRot::XYZEx,
+        EulerRot::XZYEx,
+        EulerRot::YXZEx,
+        EulerRot::YZXEx,
+        EulerRot::ZXYEx,
+        EulerRot::ZYXEx,
+    ] {
+        let q = euler_deg_to_quat(deg, order).unwrap();
+        let round = quat_to_euler_deg(q, order).unwrap();
+        assert!(
+            (round - deg).length() < 1e-3,
+            "round-trip failed for {order:?}"
+        );
+    }
+}
