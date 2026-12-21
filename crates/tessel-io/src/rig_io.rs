@@ -1,5 +1,3 @@
-use std::fs;
-use std::io::Read;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -122,39 +120,6 @@ pub fn import_rig_json_bytes(bytes: &[u8]) -> Result<CharacterRig, IoError> {
     Ok(clean)
 }
 
-fn read_regular_file_bounded(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, IoError> {
-    // Check stat() BEFORE File::open() so a Unix FIFO / device cannot block open() indefinitely.
-    let pre_meta = fs::metadata(path)?;
-    if !pre_meta.is_file() {
-        return Err(IoError::InvalidFormat(format!(
-            "{label} path is not a regular file"
-        )));
-    }
-    if pre_meta.len() > max_bytes {
-        return Err(IoError::PayloadTooLarge(format!(
-            "{label} exceeds {} MiB safety limit",
-            max_bytes / (1024 * 1024)
-        )));
-    }
-    let file = fs::File::open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(IoError::InvalidFormat(format!(
-            "{label} path is not a regular file"
-        )));
-    }
-    let mut bytes = Vec::with_capacity(meta.len().min(max_bytes) as usize);
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(IoError::PayloadTooLarge(format!(
-            "{label} exceeds {} MiB safety limit",
-            max_bytes / (1024 * 1024)
-        )));
-    }
-    Ok(bytes)
-}
-
 /// Loads a standalone rig from disk, supporting `.tesselrig.json` / `.json` and `.glb` skeletons.
 pub fn import_rig_from_path(path: &Path) -> Result<CharacterRig, IoError> {
     let ext = path
@@ -164,12 +129,16 @@ pub fn import_rig_from_path(path: &Path) -> Result<CharacterRig, IoError> {
         .unwrap_or_default();
     match ext.as_str() {
         "json" => {
-            let bytes =
-                read_regular_file_bounded(path, MAX_RIG_JSON_BYTES as u64, "rig JSON file")?;
+            let bytes = crate::read_regular_file_bounded_checked(
+                path,
+                MAX_RIG_JSON_BYTES as u64,
+                "rig JSON file",
+            )?;
             import_rig_json_bytes(&bytes)
         }
         "glb" => {
-            let bytes = read_regular_file_bounded(path, MAX_GLB_RIG_BYTES, "GLB file")?;
+            let bytes =
+                crate::read_regular_file_bounded_checked(path, MAX_GLB_RIG_BYTES, "GLB file")?;
             import_glb_rig_bytes(&bytes)
         }
         other => Err(IoError::InvalidFormat(format!(
@@ -295,5 +264,28 @@ mod tests {
         assert!(root_idx < head_idx);
         rig.validate_and_sort_bones().unwrap();
         assert_eq!(imported.world_rest_matrices(), rig.world_rest_matrices());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_rig_from_path_rejects_symlinked_rig_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "tessel_rig_symlink_test_{}",
+            crate::unique_temp_suffix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.tesselrig.json");
+        let link = dir.join("link.tesselrig.json");
+        let bytes = export_rig_json_bytes(&CharacterRig::biped_template(), "Biped").unwrap();
+        std::fs::write(&target, &bytes).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(import_rig_from_path(&target).is_ok());
+        assert!(matches!(
+            import_rig_from_path(&link),
+            Err(IoError::ExportPathDenied(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
