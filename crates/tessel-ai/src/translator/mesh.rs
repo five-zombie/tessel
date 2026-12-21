@@ -158,6 +158,24 @@ pub(super) fn execute(
             let use_custom_builder = active_tier != tessel_core::GroupTypeFile::LowPoly
                 || prim_opts.has_overrides()
                 || anchor != PrimitiveAnchor::Bottom;
+            let check_primitive_tier_cap =
+                |mesh: &tessel_core::LowPolyMesh| -> Result<(), AiError> {
+                    if active_tier.is_poly() {
+                        let cap = active_tier.max_triangles_per_mesh();
+                        if cap > 0 && mesh.triangle_count() > cap {
+                            let gp_str =
+                                target_group.map(|gp| gp.to_string()).unwrap_or_else(|| {
+                                    tessel_core::SINGLE_ASSET_GROUP_PATH.to_string()
+                                });
+                            return Err(AiError::Core(tessel_core::CoreError::GroupTypeMismatch {
+                                group_path: gp_str,
+                                expected: active_tier.to_string(),
+                                kind: tessel_core::NodeKind::LowPolyMesh,
+                            }));
+                        }
+                    }
+                    Ok(())
+                };
             let (actual_size_json, clamped) = if let Some(v) = size_vec_scale {
                 let actual_v = glam::Vec3::new(v.x.max(min_s), v.y.max(min_s), v.z.max(min_s));
                 let mut mesh = tessel_core::mesh::ops::create_primitive_with_options(
@@ -167,6 +185,7 @@ pub(super) fn execute(
                     active_tier,
                     prim_opts,
                 );
+                check_primitive_tier_cap(&mesh)?;
                 for vert in &mut mesh.vertices {
                     *vert *= actual_v;
                 }
@@ -192,6 +211,7 @@ pub(super) fn execute(
                     active_tier,
                     prim_opts,
                 );
+                check_primitive_tier_cap(&mesh)?;
                 apply_primitive_anchor(&mut mesh, anchor);
                 super::guards::execute_node_creation(
                     history,
@@ -1132,6 +1152,35 @@ pub(super) fn execute(
             };
             let verts = mesh.vertices.len();
             let faces = mesh.faces.len();
+            let mesh_tris = mesh.triangle_count();
+            let requested_type_file = match parse_opt_str(args, "type_file")? {
+                Some(raw) => {
+                    let tf = tessel_core::GroupTypeFile::parse(raw)?;
+                    if !tf.is_poly() {
+                        return Err(AiError::InvalidArguments(format!(
+                            "'type_file' for mesh_import must be a poly tier, got '{}'",
+                            tf.as_str()
+                        )));
+                    }
+                    Some(tf)
+                }
+                None => None,
+            };
+            let check_existing_group_cap = |gp: &tessel_core::GroupPath| -> Result<(), AiError> {
+                if let Some(entry) = scene.render_refs.get(gp) {
+                    if entry.type_file.is_poly() {
+                        let cap = entry.type_file.max_triangles_per_mesh();
+                        if cap > 0 && mesh_tris > cap {
+                            return Err(AiError::Core(tessel_core::CoreError::GroupTypeMismatch {
+                                group_path: entry.group_path.to_string(),
+                                expected: entry.type_file.to_string(),
+                                kind: tessel_core::NodeKind::LowPolyMesh,
+                            }));
+                        }
+                    }
+                }
+                Ok(())
+            };
             let name = args
                 .get("name")
                 .and_then(Value::as_str)
@@ -1141,6 +1190,7 @@ pub(super) fn execute(
             let imported_node_id = if scene.is_studio_workspace() {
                 if let Some(child_gp) = target_group.filter(|gp| gp.is_studio_direct_child_group())
                 {
+                    check_existing_group_cap(child_gp)?;
                     super::guards::execute_node_creation(
                         history,
                         scene,
@@ -1158,6 +1208,37 @@ pub(super) fn execute(
                     studio_import_meta = Some((main_str, child_gp.as_str().to_string(), None));
                     scene.selected_node
                 } else {
+                    let chosen_type_file = if let Some(tf) = requested_type_file {
+                        let cap = tf.max_triangles_per_mesh();
+                        if cap > 0 && mesh_tris > cap {
+                            return Err(AiError::InvalidArguments(format!(
+                                "imported mesh has {mesh_tris} triangles, exceeding '{}' cap of {cap}",
+                                tf.as_str()
+                            )));
+                        }
+                        tf
+                    } else if mesh_tris
+                        <= tessel_core::GroupTypeFile::LowPoly.max_triangles_per_mesh()
+                    {
+                        tessel_core::GroupTypeFile::LowPoly
+                    } else if mesh_tris
+                        <= tessel_core::GroupTypeFile::LowMidPoly.max_triangles_per_mesh()
+                    {
+                        tessel_core::GroupTypeFile::LowMidPoly
+                    } else if mesh_tris
+                        <= tessel_core::GroupTypeFile::MidPoly.max_triangles_per_mesh()
+                    {
+                        tessel_core::GroupTypeFile::MidPoly
+                    } else if mesh_tris
+                        <= tessel_core::GroupTypeFile::MidHighPoly.max_triangles_per_mesh()
+                    {
+                        tessel_core::GroupTypeFile::MidHighPoly
+                    } else {
+                        return Err(AiError::InvalidArguments(format!(
+                            "imported mesh has {mesh_tris} triangles, exceeding maximum poly tier cap of {}",
+                            tessel_core::GroupTypeFile::MidHighPoly.max_triangles_per_mesh()
+                        )));
+                    };
                     let existing_main = scene.selected_node.and_then(|nid| {
                         tessel_core::resolve_studio_main_group_for_node(scene, nid)
                     });
@@ -1220,7 +1301,7 @@ pub(super) fn execute(
                         scene,
                         Command::ImportModuleGroup {
                             group_path: child_gp.clone(),
-                            type_file: tessel_core::GroupTypeFile::LowPoly,
+                            type_file: chosen_type_file,
                             nodes,
                             palette_entries: Vec::new(),
                             root_parent,
@@ -1253,6 +1334,12 @@ pub(super) fn execute(
                     mesh_id
                 }
             } else {
+                if let Some(gp) = target_group {
+                    check_existing_group_cap(gp)?;
+                } else {
+                    let root_gp = tessel_core::GroupPath::single_asset_root();
+                    check_existing_group_cap(&root_gp)?;
+                }
                 history.execute(
                     scene,
                     Command::ImportLowPolyMesh {
@@ -4922,14 +5009,8 @@ pub(super) fn execute(
                 })?;
                 control_deltas.push((idx, d));
             }
-            let floor_y = args
-                .get("floor_y")
-                .and_then(Value::as_f64)
-                .map(|v| v as f32);
-            let bake_as_morph = args
-                .get("bake_as_morph")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
+            let floor_y = super::helpers::parse_opt_f32_opt(args, "floor_y")?;
+            let bake_as_morph = parse_opt_str(args, "bake_as_morph")?.map(ToOwned::to_owned);
             history.execute(
                 scene,
                 Command::ApplyProxyCageDeform {

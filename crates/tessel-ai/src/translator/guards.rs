@@ -506,6 +506,106 @@ fn validate_poly_tier_tool_limits(
                 return Err(tier_err());
             }
         }
+        "mesh_proxy_cage_deform" => {
+            let has_bake_morph = args.get("bake_as_morph").is_some_and(|v| !v.is_null());
+            if has_bake_morph && !entry.type_file.allows_morph_targets() {
+                return Err(tier_err());
+            }
+        }
+        "mesh_mirror" => {
+            if let Some((_, mesh)) = resolve_mesh(target_node) {
+                let merge_original = args
+                    .get("merge_original")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let est_tris = if merge_original {
+                    mesh.triangle_count().saturating_mul(2)
+                } else {
+                    mesh.triangle_count()
+                };
+                if est_tris > max_tris {
+                    return Err(tier_err());
+                }
+            }
+        }
+        "mesh_join" => {
+            if let Some((target_nid, target_mesh)) = resolve_mesh(target_node) {
+                let mut total_tris = target_mesh.triangle_count();
+                let mut seen = std::collections::BTreeSet::new();
+                seen.insert(target_nid);
+                if let Some(arr) = args.get("source_node_ids").and_then(Value::as_array) {
+                    for v in arr {
+                        if let Some(id) = v.as_u64() {
+                            let nid = NodeId(id);
+                            if seen.insert(nid) {
+                                if let Some(m) = scene.lowpoly_meshes.get(&nid) {
+                                    total_tris = total_tris.saturating_add(m.triangle_count());
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(sname) = args.get("source_node_name").and_then(Value::as_str) {
+                    if let Ok(matched) =
+                        super::helpers::match_node_ids_by_name_pattern(scene, sname)
+                    {
+                        for nid in matched {
+                            if seen.insert(nid) {
+                                if let Some(m) = scene.lowpoly_meshes.get(&nid) {
+                                    total_tris = total_tris.saturating_add(m.triangle_count());
+                                }
+                            }
+                        }
+                    }
+                }
+                if total_tris > max_tris {
+                    return Err(tier_err());
+                }
+            }
+        }
+        "mesh_inset_face" => {
+            if let Some((nid, mesh)) = resolve_mesh(target_node) {
+                let cur_tris = mesh.triangle_count();
+                let mirror_x = args
+                    .get("mirror_x")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let base_added: usize =
+                    match super::mesh_d1::resolve_single_or_filtered_faces(args, scene, nid) {
+                        Ok(face_ids) => face_ids
+                            .iter()
+                            .filter_map(|fid| mesh.faces.get(fid.0))
+                            .map(|f| f.vertices.len().saturating_mul(2))
+                            .sum(),
+                        Err(_) => 8,
+                    };
+                let added_tris = if mirror_x {
+                    base_added.saturating_mul(2)
+                } else {
+                    base_added
+                };
+                if cur_tris.saturating_add(added_tris) > max_tris {
+                    return Err(tier_err());
+                }
+            }
+        }
+        "mesh_loop_cut" => {
+            if let Some((_, mesh)) = resolve_mesh(target_node) {
+                let cuts = args.get("cuts").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
+                let cur_tris = mesh.triangle_count();
+                if cur_tris.saturating_add(cuts.saturating_mul(2)) > max_tris {
+                    return Err(tier_err());
+                }
+            }
+        }
+        "mesh_apply_modifiers" => {
+            if let Some((_, mesh)) = resolve_mesh(target_node) {
+                let evaluated = tessel_core::evaluate_modifier_stack(mesh, &mesh.modifiers);
+                if evaluated.triangle_count() > max_tris {
+                    return Err(tier_err());
+                }
+            }
+        }
         "mesh_set_vertex_weights" => {
             if !entry.type_file.allows_advanced_weight_paint() {
                 let active_count = args
@@ -982,6 +1082,7 @@ pub(super) fn validate_dry_run_disk_write(
         "project_save"
         | "project_export"
         | "pixel_export_sprite_sheet"
+        | "voxel_export"
         | "character_export_rig"
         | "viewport_render_turntable_gif" => {
             if let Some(filename) = sub_args.get("filename").and_then(Value::as_str) {

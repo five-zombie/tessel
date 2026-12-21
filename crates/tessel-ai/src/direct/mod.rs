@@ -671,71 +671,26 @@ pub fn sanitize_provider_error_body(raw_body: &str, api_key: &str) -> String {
     }
 }
 
-/// Sends a real HTTP chat completion request with Tessel tool definitions attached.
-/// Surfaces real network/auth errors with zero mocking.
-pub async fn send_prompt(
-    config: &DirectAiConfig,
-    scene: &SceneState,
-    user_prompt: &str,
-) -> Result<DirectAiResponse, AiError> {
-    if config.provider != AiProviderKind::Ollama && config.api_key.trim().is_empty() {
-        return Err(AiError::MissingApiKey);
+const MAX_DESCRIBE_ROUNDS: usize = 2;
+
+fn all_describe_tool_calls(calls: &[PlannedToolCall]) -> bool {
+    !calls.is_empty()
+        && calls
+            .iter()
+            .all(|tc| crate::translator::dispatch::is_describe_action_call(&tc.name, &tc.arguments))
+}
+
+fn resolve_direct_describe_call(group: &str, args: &Value, scene: &SceneState) -> Value {
+    match crate::translator::execute_describe_action(group, args, scene) {
+        Ok(val) => val,
+        Err(err) => json!({ "ok": false, "error": err.to_string() }),
     }
-    validate_direct_ai_config(config)?;
+}
 
-    let endpoint = resolve_endpoint(config);
-
-    let system_prompt = build_system_prompt(scene);
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(60))
-        .build()?;
-
-    let response = match config.provider {
-        AiProviderKind::OpenAi | AiProviderKind::Ollama => {
-            let mut req = client.post(&endpoint).json(&json!({
-                "model": config.model,
-                "messages": [
-                    { "role": "system", "content": system_prompt },
-                    { "role": "user", "content": user_prompt }
-                ],
-                "tools": openai_tools_payload(scene)
-            }));
-            if !config.api_key.trim().is_empty() {
-                req = req.bearer_auth(config.api_key.trim());
-            }
-            req.send().await?
-        }
-        AiProviderKind::Gemini => {
-            client
-                .post(&endpoint)
-                .header("x-goog-api-key", config.api_key.trim())
-                .json(&json!({
-                    "system_instruction": { "parts": [{ "text": system_prompt }] },
-                    "contents": [{ "parts": [{ "text": user_prompt }] }],
-                    "tools": [{ "function_declarations": gemini_tools_payload(scene) }]
-                }))
-                .send()
-                .await?
-        }
-        AiProviderKind::Anthropic => {
-            client
-                .post(&endpoint)
-                .header("x-api-key", config.api_key.trim())
-                .header("anthropic-version", "2023-06-01")
-                .json(&json!({
-                    "model": config.model,
-                    "max_tokens": 1024,
-                    "system": system_prompt,
-                    "messages": [{ "role": "user", "content": user_prompt }],
-                    "tools": anthropic_tools_payload(scene)
-                }))
-                .send()
-                .await?
-        }
-    };
-
+async fn read_direct_ai_response_json(
+    response: reqwest::Response,
+    config: &DirectAiConfig,
+) -> Result<Value, AiError> {
     let status = response.status();
     if response
         .content_length()
@@ -770,30 +725,217 @@ pub async fn send_prompt(
             message: sanitize_provider_error_body(&body_text, &config.api_key),
         });
     }
+    Ok(serde_json::from_str(&body_text)?)
+}
 
-    let val: Value = serde_json::from_str(&body_text)?;
+/// Sends a real HTTP chat completion request with Tessel tool definitions attached.
+/// Resolves read-only `<group>(action="describe", ...)` schema lookups locally in up to
+/// [`MAX_DESCRIBE_ROUNDS`] follow-up turns (`MG-04`) so the caller receives actionable tool calls.
+/// Surfaces real network/auth errors with zero mocking.
+pub async fn send_prompt(
+    config: &DirectAiConfig,
+    scene: &SceneState,
+    user_prompt: &str,
+) -> Result<DirectAiResponse, AiError> {
+    if config.provider != AiProviderKind::Ollama && config.api_key.trim().is_empty() {
+        return Err(AiError::MissingApiKey);
+    }
+    validate_direct_ai_config(config)?;
+
+    let endpoint = resolve_endpoint(config);
+    let system_prompt = build_system_prompt(scene);
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(60))
+        .build()?;
+
     match config.provider {
         AiProviderKind::OpenAi | AiProviderKind::Ollama => {
-            let Some(msg) = val
-                .get("choices")
-                .and_then(Value::as_array)
-                .and_then(|c| c.first())
-                .and_then(|c| c.get("message"))
-            else {
-                return Err(AiError::InvalidArguments(
-                    "malformed OpenAI/Ollama response: missing choices[0].message".into(),
-                ));
-            };
-            let reply = msg
-                .get("content")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let tool_calls = parse_openai_tool_calls(msg)?;
-            Ok(DirectAiResponse { reply, tool_calls })
+            let tools = openai_tools_payload(scene);
+            let mut messages = vec![
+                json!({ "role": "system", "content": system_prompt }),
+                json!({ "role": "user", "content": user_prompt }),
+            ];
+            for round in 0..=MAX_DESCRIBE_ROUNDS {
+                let mut req = client.post(&endpoint).json(&json!({
+                    "model": config.model,
+                    "messages": messages,
+                    "tools": tools
+                }));
+                if !config.api_key.trim().is_empty() {
+                    req = req.bearer_auth(config.api_key.trim());
+                }
+                let val = read_direct_ai_response_json(req.send().await?, config).await?;
+                let Some(msg) = val
+                    .get("choices")
+                    .and_then(Value::as_array)
+                    .and_then(|c| c.first())
+                    .and_then(|c| c.get("message"))
+                else {
+                    return Err(AiError::InvalidArguments(
+                        "malformed OpenAI/Ollama response: missing choices[0].message".into(),
+                    ));
+                };
+                let reply = msg
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let tool_calls = parse_openai_tool_calls(msg)?;
+                if round < MAX_DESCRIBE_ROUNDS && all_describe_tool_calls(&tool_calls) {
+                    messages.push(msg.clone());
+                    let raw_calls = msg
+                        .get("tool_calls")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    for (idx, tc) in tool_calls.iter().enumerate() {
+                        let call_id = raw_calls
+                            .get(idx)
+                            .and_then(|c| c.get("id"))
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| format!("call_describe_{round}_{idx}"));
+                        let desc = resolve_direct_describe_call(&tc.name, &tc.arguments, scene);
+                        messages.push(json!({
+                            "role": "tool",
+                            "tool_call_id": call_id,
+                            "content": desc.to_string()
+                        }));
+                    }
+                    continue;
+                }
+                return Ok(DirectAiResponse { reply, tool_calls });
+            }
+            Ok(DirectAiResponse {
+                reply: String::new(),
+                tool_calls: Vec::new(),
+            })
         }
-        AiProviderKind::Gemini => parse_gemini_response(&val),
-        AiProviderKind::Anthropic => parse_anthropic_response(&val),
+        AiProviderKind::Gemini => {
+            let tools = json!([{ "function_declarations": gemini_tools_payload(scene) }]);
+            let mut contents = vec![json!({
+                "role": "user",
+                "parts": [{ "text": user_prompt }]
+            })];
+            for round in 0..=MAX_DESCRIBE_ROUNDS {
+                let response = client
+                    .post(&endpoint)
+                    .header("x-goog-api-key", config.api_key.trim())
+                    .json(&json!({
+                        "system_instruction": { "parts": [{ "text": system_prompt }] },
+                        "contents": contents,
+                        "tools": tools
+                    }))
+                    .send()
+                    .await?;
+                let val = read_direct_ai_response_json(response, config).await?;
+                let parsed = parse_gemini_response(&val)?;
+                if round < MAX_DESCRIBE_ROUNDS && all_describe_tool_calls(&parsed.tool_calls) {
+                    if let Some(model_content) = val
+                        .get("candidates")
+                        .and_then(Value::as_array)
+                        .and_then(|c| c.first())
+                        .and_then(|c| c.get("content"))
+                        .cloned()
+                    {
+                        let mut mc = model_content;
+                        if let Some(obj) = mc.as_object_mut() {
+                            obj.entry("role".to_string())
+                                .or_insert_with(|| json!("model"));
+                        }
+                        contents.push(mc);
+                    }
+                    let response_parts: Vec<Value> = parsed
+                        .tool_calls
+                        .iter()
+                        .map(|tc| {
+                            let desc = resolve_direct_describe_call(&tc.name, &tc.arguments, scene);
+                            json!({
+                                "functionResponse": {
+                                    "name": tc.name,
+                                    "response": desc
+                                }
+                            })
+                        })
+                        .collect();
+                    contents.push(json!({
+                        "role": "user",
+                        "parts": response_parts
+                    }));
+                    continue;
+                }
+                return Ok(parsed);
+            }
+            Ok(DirectAiResponse {
+                reply: String::new(),
+                tool_calls: Vec::new(),
+            })
+        }
+        AiProviderKind::Anthropic => {
+            let tools = anthropic_tools_payload(scene);
+            let mut messages = vec![json!({ "role": "user", "content": user_prompt })];
+            for round in 0..=MAX_DESCRIBE_ROUNDS {
+                let response = client
+                    .post(&endpoint)
+                    .header("x-api-key", config.api_key.trim())
+                    .header("anthropic-version", "2023-06-01")
+                    .json(&json!({
+                        "model": config.model,
+                        "max_tokens": 1024,
+                        "system": system_prompt,
+                        "messages": messages,
+                        "tools": tools
+                    }))
+                    .send()
+                    .await?;
+                let val = read_direct_ai_response_json(response, config).await?;
+                let parsed = parse_anthropic_response(&val)?;
+                if round < MAX_DESCRIBE_ROUNDS && all_describe_tool_calls(&parsed.tool_calls) {
+                    let blocks = val
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    messages.push(json!({
+                        "role": "assistant",
+                        "content": blocks
+                    }));
+                    let mut tool_results = Vec::new();
+                    for (idx, block) in blocks.iter().enumerate() {
+                        if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+                            continue;
+                        }
+                        let Some(name) = block.get("name").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let tool_use_id = block
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| format!("toolu_describe_{round}_{idx}"));
+                        let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
+                        let desc = resolve_direct_describe_call(name, &input, scene);
+                        tool_results.push(json!({
+                            "type": "tool_result",
+                            "tool_use_id": tool_use_id,
+                            "content": desc.to_string()
+                        }));
+                    }
+                    messages.push(json!({
+                        "role": "user",
+                        "content": tool_results
+                    }));
+                    continue;
+                }
+                return Ok(parsed);
+            }
+            Ok(DirectAiResponse {
+                reply: String::new(),
+                tool_calls: Vec::new(),
+            })
+        }
     }
 }
 
@@ -1389,5 +1531,37 @@ mod tests {
                 "expected SSRF block for {blocked_url}"
             );
         }
+    }
+
+    #[test]
+    fn mg04_direct_describe_helpers_detect_and_resolve_read_only_calls() {
+        let scene = SceneState::new();
+        let describe_only = vec![PlannedToolCall {
+            name: "project".into(),
+            arguments: json!({ "action": "describe", "target_action": "export" }),
+        }];
+        assert!(all_describe_tool_calls(&describe_only));
+
+        let mixed = vec![
+            PlannedToolCall {
+                name: "project".into(),
+                arguments: json!({ "action": "describe", "target_action": "export" }),
+            },
+            PlannedToolCall {
+                name: "mesh_create".into(),
+                arguments: json!({ "action": "primitive", "kind": "cube" }),
+            },
+        ];
+        assert!(!all_describe_tool_calls(&mixed));
+        assert!(!all_describe_tool_calls(&[]));
+
+        let desc = resolve_direct_describe_call(
+            "project",
+            &json!({ "action": "describe", "target_action": "export" }),
+            &scene,
+        );
+        assert_eq!(desc["ok"], json!(true));
+        assert_eq!(desc["group"], json!("project"));
+        assert_eq!(desc["action"], json!("export"));
     }
 }

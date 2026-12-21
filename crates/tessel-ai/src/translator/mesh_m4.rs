@@ -47,9 +47,10 @@ pub(super) fn effective_creation_max_triangles(
     explicit_max: Option<usize>,
 ) -> Option<usize> {
     let tier_cap = target_group
-        .and_then(|gp| scene.render_refs.get(gp))
-        .filter(|entry| entry.type_file.is_poly())
-        .map(|entry| entry.type_file.max_triangles_per_mesh())
+        .and_then(|gp| scene.render_refs.get(gp).map(|entry| entry.type_file))
+        .or_else(|| scene.standalone_asset_type_file_lock())
+        .filter(|tf| tf.is_poly())
+        .map(|tf| tf.max_triangles_per_mesh())
         .filter(|&cap| cap > 0);
     match (explicit_max, tier_cap) {
         (Some(a), Some(b)) => Some(a.min(b)),

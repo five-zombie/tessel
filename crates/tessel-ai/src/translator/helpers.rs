@@ -251,6 +251,7 @@ pub(super) fn is_disk_write_tool(name: &str) -> bool {
             | "mesh_bake_vat"
             | "mesh_bake_maps"
             | "pixel_export_sprite_sheet"
+            | "voxel_export"
             | "viewport_render_turntable_gif"
             | "viewport_render_bookmarks"
     )

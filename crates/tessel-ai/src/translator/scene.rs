@@ -6,10 +6,7 @@ use tessel_core::{
 };
 
 use super::helpers::*;
-use super::{
-    execute_tool_call_with_context, palette_summary_json, scene_summary_json_with_options,
-    SceneInspectOptions,
-};
+use super::{palette_summary_json, scene_summary_json_with_options, SceneInspectOptions};
 use crate::error::AiError;
 use crate::tools::ToolMode;
 
@@ -798,6 +795,10 @@ pub(super) fn execute(
                         continue;
                     }
                 };
+                let sub_grouped_ctx: Option<(&'static str, String)> =
+                    super::dispatch::grouped_tool_static_name(sub_name).and_then(|g| {
+                        super::dispatch::extract_grouped_action(&sub_args).map(|a| (g, a))
+                    });
                 let (sub_name, sub_args) =
                     match super::dispatch::resolve_grouped_tool_call(sub_name, &sub_args) {
                         Ok(Some((legacy_name, legacy_args))) => (legacy_name, legacy_args),
@@ -917,7 +918,7 @@ pub(super) fn execute(
                     succeeded += 1;
                     continue;
                 }
-                match execute_tool_call_with_context(
+                match super::execute_tool_call_with_runtime(
                     sub_name,
                     &sub_args,
                     work_scene,
@@ -925,6 +926,11 @@ pub(super) fn execute(
                     allowed_export_dir,
                     tool_modes,
                     active_workspace,
+                    None,
+                    super::TranslatorRuntime {
+                        grouped_call_ctx: sub_grouped_ctx.as_ref().map(|(g, a)| (*g, a.as_str())),
+                        ..Default::default()
+                    },
                 ) {
                     Ok(val) => {
                         if !dry_run && is_disk_write_tool(sub_name) {
@@ -3130,6 +3136,11 @@ pub(super) fn execute(
                 None => tessel_core::GroupPath::single_asset_root(),
             };
 
+            if !scene.is_studio_workspace()
+                && group_path == tessel_core::GroupPath::single_asset_root()
+            {
+                tessel_core::validate_type_file_for_mode(scene.active_mode, target_type_file)?;
+            }
             tessel_core::validate_group_type_file_transition(scene, &group_path, target_type_file)?;
 
             let mut entry =
@@ -3274,25 +3285,44 @@ fn execute_scene_add_reference_plane(
 
     let opacity = read_opt_bounded_f32(args, "opacity", 0.0, 1.0)?.unwrap_or(0.5);
 
+    let rel_path = canon_file.strip_prefix(&canon_root).map_err(|_| {
+        AiError::InvalidArguments("reference image path escapes sandbox root".into())
+    })?;
+    let mut rel_parts = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                rel_parts.push(seg.to_string_lossy().into_owned());
+            }
+            _ => {
+                return Err(AiError::InvalidArguments(
+                    "reference image path must be a normalized relative path".into(),
+                ));
+            }
+        }
+    }
+    if rel_parts.is_empty() {
+        return Err(AiError::InvalidArguments(
+            "reference image path must point to a file".into(),
+        ));
+    }
+    let normalized_rel = rel_parts.join("/");
+
     let plane = tessel_core::ReferenceImagePlane {
         name: name.clone(),
-        path: canon_file.to_string_lossy().into_owned(),
+        path: normalized_rel.clone(),
         position,
         size,
         opacity,
     };
     history.execute(scene, Command::AddReferenceImagePlane { plane })?;
 
-    let display_path = match active_workspace {
-        Some(ws) => crate::mcp::workspace::rel_display(&ws.root_dir, &canon_file),
-        None => canon_file.display().to_string(),
-    };
     Ok(json!({
         "ok": true,
         "index": scene.reference_planes.len().saturating_sub(1),
         "reference_plane_count": scene.reference_planes.len(),
         "name": name,
-        "path": display_path,
+        "path": normalized_rel,
         "position": position,
         "size": size,
         "opacity": opacity

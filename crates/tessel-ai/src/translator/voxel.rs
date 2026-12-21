@@ -856,18 +856,8 @@ pub(super) fn execute(
                         .ok_or_else(|| {
                             AiError::InvalidArguments("region missing valid 'bone_id'".into())
                         })?;
-                    let min = parse_ivec3(
-                        item.get("min").ok_or_else(|| {
-                            AiError::InvalidArguments("region missing 'min'".into())
-                        })?,
-                        "region.min",
-                    )?;
-                    let max = parse_ivec3(
-                        item.get("max").ok_or_else(|| {
-                            AiError::InvalidArguments("region missing 'max'".into())
-                        })?,
-                        "region.max",
-                    )?;
+                    let min = parse_ivec3(item, "min")?;
+                    let max = parse_ivec3(item, "max")?;
                     regions.push(tessel_core::VoxelBoneRegion {
                         bone_id: bid,
                         min,

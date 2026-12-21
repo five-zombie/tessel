@@ -298,7 +298,10 @@ pub fn dispatch_mcp_message_with_options(
                     }));
                 }
             };
-            if let Err(err) = check_tool_mode_allowed(tool_name, options.tool_modes) {
+            let grouped_ctx =
+                crate::translator::dispatch::extract_normalized_grouped_ctx(&params, tool_name);
+            let mode_check_name = grouped_ctx.as_ref().map(|(g, _)| *g).unwrap_or(tool_name);
+            if let Err(err) = check_tool_mode_allowed(mode_check_name, options.tool_modes) {
                 return Some(json!({
                     "jsonrpc": "2.0",
                     "id": id.unwrap_or(Value::Null),
@@ -333,6 +336,7 @@ pub fn dispatch_mcp_message_with_options(
                 TranslatorRuntime {
                     change_sessions: options.change_sessions,
                     progress_tx: options.progress_tx,
+                    grouped_call_ctx: grouped_ctx.as_ref().map(|(g, a)| (*g, a.as_str())),
                 },
             ) {
                 Ok(val) => {
@@ -872,7 +876,14 @@ impl McpServer {
                         | "viewport_screenshot_read_chunk"
                         | "viewport_render_turntable_gif"
                 ) {
-                    if let Err(err) = check_tool_mode_allowed(name, &self.tool_modes) {
+                    let mode_check_name = request
+                        .get("params")
+                        .and_then(|p| {
+                            crate::translator::dispatch::extract_normalized_grouped_ctx(p, name)
+                        })
+                        .map(|(g, _)| g)
+                        .unwrap_or(name);
+                    if let Err(err) = check_tool_mode_allowed(mode_check_name, &self.tool_modes) {
                         return Some(json!({
                             "jsonrpc": "2.0",
                             "id": id,

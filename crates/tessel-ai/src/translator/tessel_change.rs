@@ -10,7 +10,6 @@ use tessel_core::{
     HARD_MAX_TESSEL_CHANGE_TARGETS, MAX_GPU_REBUILD_REFS_PER_FRAME,
 };
 
-use super::execute_tool_call_with_context_and_group;
 use super::guards::{
     enforce_type_file_guard, enforce_view_renderer_guard, sync_render_refs_after_tool,
     validate_dry_run_disk_write,
@@ -583,6 +582,9 @@ pub(super) fn execute_tessel_change(
             }
         };
 
+        let sub_grouped_ctx: Option<(&'static str, String)> =
+            super::dispatch::grouped_tool_static_name(sub_name)
+                .and_then(|g| super::dispatch::extract_grouped_action(&sub_args).map(|a| (g, a)));
         let (sub_name, sub_args) =
             match super::dispatch::resolve_grouped_tool_call(sub_name, &sub_args) {
                 Ok(Some((legacy_name, legacy_args))) => (legacy_name, legacy_args),
@@ -698,7 +700,7 @@ pub(super) fn execute_tessel_change(
                 .ok()
                 .flatten();
 
-        match execute_tool_call_with_context_and_group(
+        match super::execute_tool_call_with_runtime(
             sub_name,
             &sub_args,
             scene,
@@ -707,6 +709,10 @@ pub(super) fn execute_tessel_change(
             tool_modes,
             active_workspace,
             explicit_group.as_ref(),
+            super::TranslatorRuntime {
+                grouped_call_ctx: sub_grouped_ctx.as_ref().map(|(g, a)| (*g, a.as_str())),
+                ..Default::default()
+            },
         ) {
             Ok(val) => {
                 if is_disk_write_tool(sub_name) {

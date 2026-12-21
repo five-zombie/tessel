@@ -6781,7 +6781,8 @@ fn mf6_project_convert_legacy_with_backup_and_open_after() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    // Save a legacy ZIP+JSON `.tessel` file via `project_save`.
+    // Write a legacy v1/v2 ZIP+JSON `.tessel` file directly via `encode_tessel_project`
+    // (`project_save` now writes Schema v3 modular directory bundles).
     let mut legacy_scene = SceneState::new();
     let mut legacy_hist = HistoryStack::new();
     execute_tool_call(
@@ -6792,14 +6793,8 @@ fn mf6_project_convert_legacy_with_backup_and_open_after() {
         &dir,
     )
     .unwrap();
-    execute_tool_call(
-        "project_save",
-        &json!({ "filename": "legacy_crate.tessel" }),
-        &mut legacy_scene,
-        &mut legacy_hist,
-        &dir,
-    )
-    .unwrap();
+    let legacy_bytes = tessel_io::encode_tessel_project(&legacy_scene).unwrap();
+    std::fs::write(dir.join("legacy_crate.tessel"), &legacy_bytes).unwrap();
     assert!(dir.join("legacy_crate.tessel").is_file());
 
     // Convert legacy archive into v3 bundle + .bak backup and open it into a fresh scene.
@@ -11296,6 +11291,359 @@ fn wave2a_scene_add_reference_plane_sandbox_dispatch_undo_and_confirmation() {
     )
     .expect_err("blocked in View Renderer");
     assert_eq!(vr_err.structured_code(), "VIEW_RENDERER_READ_ONLY");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p1_mg01_mg02_mcp_grouped_hints_and_mode_checks_survive_normalization() {
+    let dir = std::env::temp_dir().join(format!("tessel_p1_mg01_mg02_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // MG-01: stdio McpServer::handle_message preserves GS4 self-healing hints on grouped tools.
+    let mut server = crate::mcp::McpServer::new(dir.clone());
+    let bad_export = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "project",
+            "arguments": { "action": "export", "format": "invalid_fmt" }
+        }
+    });
+    let resp = server.handle_message(&bad_export).expect("response");
+    assert_eq!(resp["result"]["isError"], json!(true));
+    let txt = resp["result"]["content"][0]["text"].as_str().unwrap();
+    let msg = serde_json::from_str::<Value>(txt).unwrap()["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        msg.contains("Call project(action=\"describe\", target_action=\"export\")"),
+        "expected GS4 hint on stdio MCP, got: {msg}"
+    );
+
+    // MG-01 HTTP path: normalize_mcp_tools_call_request + dispatch_mcp_message_with_options.
+    let normalized = super::dispatch::normalize_mcp_tools_call_request(&bad_export)
+        .expect("normalized grouped request");
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let http_resp = crate::mcp::dispatch_mcp_message_with_options(
+        &normalized,
+        &mut scene,
+        &mut history,
+        &dir,
+        crate::mcp::McpDispatchOptions::default(),
+    )
+    .expect("http response");
+    let http_txt = http_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let http_msg = serde_json::from_str::<Value>(http_txt).unwrap()["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        http_msg.contains("Call project(action=\"describe\", target_action=\"export\")"),
+        "expected GS4 hint on HTTP MCP, got: {http_msg}"
+    );
+
+    // MG-02: project(action="undo") succeeds under --modes project.
+    let mut proj_server =
+        crate::mcp::McpServer::with_tool_modes(dir.clone(), vec![crate::tools::ToolMode::Project]);
+    let undo_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "project",
+            "arguments": { "action": "undo" }
+        }
+    });
+    let undo_resp = proj_server.handle_message(&undo_req).expect("undo resp");
+    let undo_txt = undo_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !undo_txt.contains("TOOL_MODE_DISABLED"),
+        "project(action=\"undo\") must not be blocked under --modes project: {undo_txt}"
+    );
+
+    // MG-02: voxel(action="sdf_cutout") is mode-allowed under --modes voxel (not TOOL_MODE_DISABLED).
+    let mut vox_server =
+        crate::mcp::McpServer::with_tool_modes(dir.clone(), vec![crate::tools::ToolMode::Voxel]);
+    let sdf_req = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "voxel",
+            "arguments": { "action": "sdf_cutout" }
+        }
+    });
+    let sdf_resp = vox_server.handle_message(&sdf_req).expect("sdf resp");
+    let sdf_txt = sdf_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !sdf_txt.contains("TOOL_MODE_DISABLED"),
+        "voxel(action=\"sdf_cutout\") must not be blocked under --modes voxel: {sdf_txt}"
+    );
+
+    // MG-02: character_rig(action="simulate_rope_whip") is mode-allowed under --modes character.
+    let mut char_server = crate::mcp::McpServer::with_tool_modes(
+        dir.clone(),
+        vec![crate::tools::ToolMode::Character],
+    );
+    let rope_req = json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "character_rig",
+            "arguments": { "action": "simulate_rope_whip" }
+        }
+    });
+    let rope_resp = char_server.handle_message(&rope_req).expect("rope resp");
+    let rope_txt = rope_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !rope_txt.contains("TOOL_MODE_DISABLED"),
+        "character_rig(action=\"simulate_rope_whip\") must not be blocked under --modes character: {rope_txt}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p1_mg03_flatten_grouped_args_overwrites_null_placeholders() {
+    let raw1 = json!({
+        "action": null,
+        "args_json": "{\"action\":\"describe\",\"target_action\":\"export\"}"
+    });
+    let flat1 = super::dispatch::flatten_grouped_args(raw1.as_object().unwrap()).unwrap();
+    assert_eq!(flat1["action"], json!("describe"));
+    assert_eq!(flat1["target_action"], json!("export"));
+
+    let raw2 = json!({
+        "action": "inspect",
+        "node_id": null,
+        "args_json": "{\"node_id\": 7, \"action\": \"ignored\"}"
+    });
+    let flat2 = super::dispatch::flatten_grouped_args(raw2.as_object().unwrap()).unwrap();
+    assert_eq!(flat2["action"], json!("inspect"));
+    assert_eq!(flat2["node_id"], json!(7));
+}
+
+#[test]
+fn p1_dp01_dp02_dp03_dp04_dp07_px02_pt01_core_ai_fixes() {
+    let dir = std::env::temp_dir().join(format!("tessel_p1_combined_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("refs")).unwrap();
+    std::fs::write(dir.join("refs/front.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+
+    // DP-01: scene_add_reference_plane stores normalized relative path, never host absolute path.
+    let mut scene = SceneState::new();
+    let mut history = HistoryStack::new();
+    let ref_res = execute_tool_call(
+        "scene_add_reference_plane",
+        &json!({ "name": "Front", "path": "refs/front.png", "size": [1.0, 1.0] }),
+        &mut scene,
+        &mut history,
+        &dir,
+    )
+    .expect("add ref plane");
+    assert_eq!(scene.reference_planes[0].path, "refs/front.png");
+    assert_eq!(ref_res["path"], json!("refs/front.png"));
+
+    // DP-03: LowPoly tier (10k cap) rejects Torus with segments=128 (16,384 tris).
+    let mut lp_scene = SceneState::new();
+    let mut lp_hist = HistoryStack::new();
+    execute_tool_call(
+        "project_new",
+        &json!({ "mode": "lowpoly", "type_file": "low-poly" }),
+        &mut lp_scene,
+        &mut lp_hist,
+        &dir,
+    )
+    .unwrap();
+    let torus_err = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "kind": "torus", "segments": 128 }),
+        &mut lp_scene,
+        &mut lp_hist,
+        &dir,
+    );
+    assert!(torus_err.is_err(), "Torus(128) must exceed LowPoly 10k cap");
+
+    // PT-01: standalone empty low-poly scene cannot switch group-scene to pixel without mode match.
+    let pt_err = execute_tool_call(
+        "scene_set_group_type_file",
+        &json!({ "type_file": "pixel" }),
+        &mut lp_scene,
+        &mut lp_hist,
+        &dir,
+    );
+    assert!(
+        pt_err.is_err(),
+        "cross-medium standalone transition must fail"
+    );
+
+    // DP-07: LowPoly blocks mesh_proxy_cage_deform with bake_as_morph & rejects non-numeric floor_y.
+    let cube = execute_tool_call(
+        "mesh_create_primitive",
+        &json!({ "kind": "cube" }),
+        &mut lp_scene,
+        &mut lp_hist,
+        &dir,
+    )
+    .unwrap();
+    let cube_id = cube["node_id"].as_u64().unwrap();
+    let morph_err = execute_tool_call(
+        "mesh_proxy_cage_deform",
+        &json!({
+            "node_id": cube_id,
+            "control_deltas": [{ "index": 0, "delta": [0.0, 0.1, 0.0] }],
+            "bake_as_morph": "smile"
+        }),
+        &mut lp_scene,
+        &mut lp_hist,
+        &dir,
+    );
+    assert!(morph_err.is_err(), "LowPoly must block bake_as_morph");
+
+    let floor_err = execute_tool_call(
+        "mesh_proxy_cage_deform",
+        &json!({
+            "node_id": cube_id,
+            "control_deltas": [{ "index": 0, "delta": [0.0, 0.1, 0.0] }],
+            "floor_y": "bad"
+        }),
+        &mut lp_scene,
+        &mut lp_hist,
+        &dir,
+    );
+    assert!(floor_err.is_err(), "non-numeric floor_y must be rejected");
+
+    // DP-04: scene_batch(dry_run: true) with voxel_export must NOT write .vox to disk.
+    let mut vox_scene = SceneState::new();
+    let mut vox_hist = HistoryStack::new();
+    let vox = execute_tool_call(
+        "voxel_create_volume",
+        &json!({ "name": "V" }),
+        &mut vox_scene,
+        &mut vox_hist,
+        &dir,
+    )
+    .unwrap();
+    let vox_id = vox["node_id"].as_u64().unwrap();
+    execute_tool_call(
+        "voxel_fill_box",
+        &json!({ "node_id": vox_id, "min": [0, 0, 0], "max": [1, 1, 1], "palette_index": 1 }),
+        &mut vox_scene,
+        &mut vox_hist,
+        &dir,
+    )
+    .unwrap();
+    let dry = execute_tool_call(
+        "scene_batch",
+        &json!({
+            "dry_run": true,
+            "calls": [{ "name": "voxel_export", "arguments": { "node_id": vox_id, "filename": "dry_should_not_exist.vox" } }]
+        }),
+        &mut vox_scene,
+        &mut vox_hist,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(dry["results"][0]["dry_run_skipped"], json!(true));
+    assert!(!dir.join("dry_should_not_exist.vox").exists());
+
+    // DP-02: voxel_split_by_rig parses region min/max from each region object.
+    execute_tool_call(
+        "character_apply_biped_rig",
+        &json!({ "preset": "humanoid" }),
+        &mut vox_scene,
+        &mut vox_hist,
+        &dir,
+    )
+    .unwrap();
+    let split = execute_tool_call(
+        "voxel_split_by_rig",
+        &json!({
+            "node_id": vox_id,
+            "regions": [{ "bone_id": 0, "min": [0, 0, 0], "max": [1, 1, 1] }]
+        }),
+        &mut vox_scene,
+        &mut vox_hist,
+        &dir,
+    );
+    assert!(split.is_ok(), "DP-02 region min/max must parse: {split:?}");
+
+    // PX-02: pixel_inspect enforces cumulative response-wide limit, layer_id when include_pixels=false, and strict frame.
+    let mut px_scene = SceneState::new();
+    let mut px_hist = HistoryStack::new();
+    let canvas = execute_tool_call(
+        "pixel_create_canvas",
+        &json!({ "name": "Sprite", "width": 8, "height": 8 }),
+        &mut px_scene,
+        &mut px_hist,
+        &dir,
+    )
+    .unwrap();
+    let px_id = canvas["node_id"].as_u64().unwrap();
+    execute_tool_call(
+        "pixel_draw_rect",
+        &json!({ "node_id": px_id, "min": [0, 0], "max": [3, 0], "palette_index": 1, "filled": true }),
+        &mut px_scene,
+        &mut px_hist,
+        &dir,
+    )
+    .unwrap();
+    execute_tool_call(
+        "pixel_duplicate_frame",
+        &json!({ "node_id": px_id, "frame": 0 }),
+        &mut px_scene,
+        &mut px_hist,
+        &dir,
+    )
+    .unwrap();
+    let bad_frame = execute_tool_call(
+        "pixel_inspect",
+        &json!({ "node_id": px_id, "frame": -1 }),
+        &mut px_scene,
+        &mut px_hist,
+        &dir,
+    );
+    assert!(bad_frame.is_err(), "negative frame must be rejected");
+
+    let insp_limit = execute_tool_call(
+        "pixel_inspect",
+        &json!({ "node_id": px_id, "include_pixels": true, "limit": 5 }),
+        &mut px_scene,
+        &mut px_hist,
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(insp_limit["pixels_truncated"], json!(true));
+    let total_px: usize = insp_limit["frames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|f| f["layers"].as_array().unwrap())
+        .map(|l| l["pixels"].as_array().unwrap().len())
+        .sum();
+    assert_eq!(total_px, 5, "cumulative limit must cap total pixels at 5");
+
+    let layer_only = execute_tool_call(
+        "pixel_inspect",
+        &json!({ "node_id": px_id, "include_pixels": false, "layer_id": 999 }),
+        &mut px_scene,
+        &mut px_hist,
+        &dir,
+    )
+    .unwrap();
+    assert!(
+        layer_only["frames"][0]["layers"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "layer_id filter must apply when include_pixels=false"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

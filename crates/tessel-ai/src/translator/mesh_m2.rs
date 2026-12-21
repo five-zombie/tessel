@@ -32,6 +32,7 @@ use super::helpers::{
     resolve_optional_single_node_id,
 };
 use super::mesh_d2::{effective_node_max_triangles, parse_opt_max_triangles};
+use super::mesh_m4::effective_creation_max_triangles;
 use crate::error::AiError;
 
 use tessel_core::count_mesh_boundary_edges as count_boundary_edges;
@@ -364,7 +365,8 @@ pub(super) fn execute_create_surface_deform(
     let kind_raw = parse_opt_str(args, "kind")?.unwrap_or("quad_sphere");
     let kind = super::helpers::normalize_strict_enum_str(kind_raw, "kind")?;
     let material = parse_palette_index(args, 4)?;
-    let max_triangles = parse_opt_max_triangles(args)?;
+    let max_triangles =
+        effective_creation_max_triangles(scene, target_group, parse_opt_max_triangles(args)?);
     let anchor = parse_anchor(args, PrimitiveAnchor::Bottom)?;
 
     let (mut mesh, default_name) = match kind.as_str() {
@@ -553,7 +555,7 @@ pub(super) fn execute_sdf_cutout(
     let explicit_max = parse_opt_max_triangles(args)?;
     let max_triangles = replace_node_id
         .map(|nid| effective_node_max_triangles(scene, nid, explicit_max))
-        .unwrap_or(explicit_max);
+        .unwrap_or_else(|| effective_creation_max_triangles(scene, target_group, explicit_max));
 
     let cutout_kind_raw = parse_opt_str(args, "cutout_kind")?.ok_or_else(|| {
         AiError::InvalidArguments(
@@ -765,7 +767,10 @@ pub(super) fn execute_engrave_knife_cut(
     let lip_ridge_height = parse_opt_f32_finite(args, "lip_ridge_height", 0.0)?;
     let subdivisions_per_segment = parse_opt_u32(args, "subdivisions_per_segment", 4)?;
     let material = parse_palette_index(args, 4)?;
-    let max_triangles = parse_opt_max_triangles(args)?;
+    let explicit_max = parse_opt_max_triangles(args)?;
+    let max_triangles = replace_node_id
+        .map(|nid| effective_node_max_triangles(scene, nid, explicit_max))
+        .unwrap_or_else(|| effective_creation_max_triangles(scene, target_group, explicit_max));
 
     let res = generate_knife_cut_mesh(&KnifeCutParams {
         host_center,
@@ -840,7 +845,8 @@ pub(super) fn execute_create_surface_relief(
         None => None,
     };
     let material = parse_palette_index(args, 4)?;
-    let max_triangles = parse_opt_max_triangles(args)?;
+    let max_triangles =
+        effective_creation_max_triangles(scene, target_group, parse_opt_max_triangles(args)?);
 
     match kind.as_str() {
         "creeping_roots" | "roots" | "vines" | "veins" => {
@@ -1091,7 +1097,8 @@ pub(super) fn execute_create_blade(
     let blade_material = parse_palette_field(args, "blade_palette_index", 1)?;
     let guard_material = parse_palette_field(args, "guard_palette_index", 2)?;
     let handle_material = parse_palette_field(args, "handle_palette_index", 3)?;
-    let max_triangles = parse_opt_max_triangles(args)?;
+    let max_triangles =
+        effective_creation_max_triangles(scene, target_group, parse_opt_max_triangles(args)?);
 
     let mesh = generate_blade_mesh(&BladeParams {
         length,

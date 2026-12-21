@@ -1992,7 +1992,23 @@ pub fn is_describe_action_call(name: &str, args: &Value) -> bool {
 
 /// Flattens optional `args` (JSON object) and `args_json` (stringified JSON object for strict
 /// providers such as Gemini) into the top-level argument map without overwriting explicit
-/// top-level keys (`GS3`, `GS4`).
+/// Merges nested `args` (object) and `args_json` (JSON-encoded object string) into the top-level
+/// argument map so Gemini/OpenAI/Anthropic/MCP clients can pass action parameters either flat or
+/// nested (`GS3`, `GS4`). Explicit non-null top-level keys always win over `args` / `args_json`,
+/// while non-null values from `args` / `args_json` overwrite `Value::Null` placeholders (`MG-03`).
+fn merge_fallback_arg(merged: &mut Map<String, Value>, key: String, val: Value) {
+    if !val.is_null() {
+        match merged.get(&key) {
+            None | Some(Value::Null) => {
+                merged.insert(key, val);
+            }
+            Some(_) => {}
+        }
+    } else {
+        merged.entry(key).or_insert(val);
+    }
+}
+
 pub(crate) fn flatten_grouped_args(
     obj: &Map<String, Value>,
 ) -> Result<Map<String, Value>, AiError> {
@@ -2003,7 +2019,7 @@ pub(crate) fn flatten_grouped_args(
             Value::Null => {}
             Value::Object(inner) => {
                 for (k, v) in inner {
-                    merged.entry(k).or_insert(v);
+                    merge_fallback_arg(&mut merged, k, v);
                 }
             }
             _ => {
@@ -2029,7 +2045,7 @@ pub(crate) fn flatten_grouped_args(
                         ));
                     };
                     for (k, v) in inner {
-                        merged.entry(k.clone()).or_insert_with(|| v.clone());
+                        merge_fallback_arg(&mut merged, k.clone(), v.clone());
                     }
                 }
             }
@@ -2156,10 +2172,69 @@ pub fn resolve_grouped_tool_call(
     Ok(Some((entry.legacy_name, Value::Object(patched))))
 }
 
+/// Internal `params` key populated by [`normalize_mcp_tools_call_request`] so downstream MCP
+/// mode checks (`MG-02`) and `GS4` self-healing validation hints (`MG-01`) retain the original
+/// grouped `(group, action)` identity across both stdio and HTTP transports.
+const NORMALIZED_GROUPED_CTX_KEY: &str = "_tessel_grouped";
+
+/// Looks up the canonical `&'static str` grouped tool name for `name`, if it is a grouped tool.
+pub(crate) fn grouped_tool_static_name(name: &str) -> Option<&'static str> {
+    GROUPED_TOOL_NAMES.iter().copied().find(|&g| g == name)
+}
+
+fn find_grouped_dispatch_legacy_name(group: &str, action: &str) -> Option<&'static str> {
+    if group == "tessel_change" && action == "apply" {
+        return Some("tessel_change");
+    }
+    GROUPED_TOOL_DISPATCH
+        .iter()
+        .find(|e| e.group == group && e.action == action)
+        .or_else(|| match (group, action) {
+            ("mesh_edit", "sdf_cutout") => GROUPED_TOOL_DISPATCH
+                .iter()
+                .find(|e| e.legacy_name == "mesh_sdf_cutout"),
+            ("mesh_create", "simulate_rope_whip") => GROUPED_TOOL_DISPATCH
+                .iter()
+                .find(|e| e.legacy_name == "mesh_simulate_rope_whip"),
+            ("character_anim", "scene_create_clip") => GROUPED_TOOL_DISPATCH
+                .iter()
+                .find(|e| e.legacy_name == "scene_create_clip"),
+            ("character_anim", "set_node_keyframe") => GROUPED_TOOL_DISPATCH
+                .iter()
+                .find(|e| e.legacy_name == "scene_set_node_keyframe"),
+            ("character_anim", "remove_node_keyframe") => GROUPED_TOOL_DISPATCH
+                .iter()
+                .find(|e| e.legacy_name == "scene_remove_node_keyframe"),
+            _ => None,
+        })
+        .map(|e| e.legacy_name)
+}
+
+/// Extracts and verifies the preserved `(group_name, action_name)` context attached by
+/// [`normalize_mcp_tools_call_request`]. Verifies that `(group, action)` actually maps to
+/// `legacy_name` so spoofed metadata cannot bypass `ToolMode` checks (`MG-01`, `MG-02`).
+pub(crate) fn extract_normalized_grouped_ctx(
+    params: &Value,
+    legacy_name: &str,
+) -> Option<(&'static str, String)> {
+    let ctx = params.get(NORMALIZED_GROUPED_CTX_KEY)?.as_object()?;
+    let raw_group = ctx.get("group")?.as_str()?;
+    let group = grouped_tool_static_name(raw_group)?;
+    let action = ctx.get("action")?.as_str()?.trim();
+    if action.is_empty() {
+        return None;
+    }
+    if find_grouped_dispatch_legacy_name(group, action) != Some(legacy_name) {
+        return None;
+    }
+    Some((group, action.to_string()))
+}
+
 /// Rewrites an incoming JSON-RPC `tools/call` request whose `params.name` is a grouped domain tool
 /// into its resolved legacy `(name, arguments)` form so transport-level routers (HTTP timeouts,
 /// live GUI camera/viewport bridge, and headless GPU screenshot dispatch) automatically support
-/// both grouped and legacy tool calls through one path.
+/// both grouped and legacy tool calls through one path while preserving original grouped context
+/// in `params._tessel_grouped` (`MG-01`, `MG-02`).
 ///
 /// Returns `None` when the request is not a resolvable grouped `tools/call` (leaving invalid
 /// actions to be surfaced as structured tool errors by the normal MCP dispatch path).
@@ -2176,12 +2251,20 @@ pub(crate) fn normalize_mcp_tools_call_request(request: &Value) -> Option<Value>
     if is_describe_action_call(name, raw_args) {
         return None;
     }
+    let grouped_action = extract_grouped_action(raw_args)
+        .or_else(|| (name == "tessel_change").then(|| "apply".to_string()));
     let (legacy_name, legacy_args) = resolve_grouped_tool_call(name, raw_args).ok()??;
 
     let mut cloned = request.clone();
     if let Some(p) = cloned.get_mut("params").and_then(Value::as_object_mut) {
         p.insert("name".to_string(), Value::String(legacy_name.to_string()));
         p.insert("arguments".to_string(), legacy_args);
+        if let Some(action) = grouped_action {
+            p.insert(
+                NORMALIZED_GROUPED_CTX_KEY.to_string(),
+                serde_json::json!({ "group": name, "action": action }),
+            );
+        }
     }
     Some(cloned)
 }
