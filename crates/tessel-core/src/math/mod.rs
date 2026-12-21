@@ -144,11 +144,11 @@ pub use spatial3d::{
 };
 pub use surface_deform::{
     bevel_cube_normal, bevel_cube_normal_with_k, bevel_cube_point, beveled_cube_triangle_count,
-    eval_quad_sphere_point, generate_beveled_cube_mesh, generate_half_cylinder_mesh,
-    generate_quad_sphere_mesh, half_cylinder_analytic_normal, half_cylinder_cube_point,
-    quad_sphere_triangle_count, spherify_cube_point, BeveledCubeParams, HalfCylinderParams,
-    HalfCylinderRegion, QuadSphereParams, MAX_BEVEL_EDGE_SEGMENTS, MAX_SUPERELLIPSE_K,
-    MAX_SURFACE_DEFORM_SUBDIVISIONS, MIN_SUPERELLIPSE_K,
+    beveled_cube_triangle_count_for_params, eval_quad_sphere_point, generate_beveled_cube_mesh,
+    generate_half_cylinder_mesh, generate_quad_sphere_mesh, half_cylinder_analytic_normal,
+    half_cylinder_cube_point, quad_sphere_triangle_count, spherify_cube_point, BeveledCubeParams,
+    HalfCylinderParams, HalfCylinderRegion, QuadSphereParams, MAX_BEVEL_EDGE_SEGMENTS,
+    MAX_SUPERELLIPSE_K, MAX_SURFACE_DEFORM_SUBDIVISIONS, MIN_SUPERELLIPSE_K,
 };
 pub use surface_relief::{
     apply_height_emboss_to_mesh, closest_point_on_mesh, crawl_surface_branches, eval_vein_profile,

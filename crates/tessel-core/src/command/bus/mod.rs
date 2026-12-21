@@ -1423,6 +1423,8 @@ pub enum UndoDelta {
         created_nodes: Vec<NodeId>,
         previous_selection: Option<NodeId>,
         previous_bindings: Vec<SkinBinding>,
+        previous_render_ref_members:
+            Option<(crate::scene::GroupPath, std::collections::BTreeSet<NodeId>)>,
     },
     RestoreVoxelFlipbook {
         node_id: NodeId,

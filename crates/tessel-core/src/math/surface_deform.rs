@@ -134,6 +134,58 @@ pub const fn beveled_cube_triangle_count(edge_segments: u32) -> usize {
     12 + 24 * s + 8 * s * s
 }
 
+/// Computes per-axis flat-face subdivisions `(nx, ny, nz)` for [`generate_beveled_cube_mesh`].
+fn beveled_cube_axis_subdivs(
+    half_extents: Vec3,
+    r_safe: f32,
+    edge_segments: u32,
+) -> (u32, u32, u32) {
+    let core = (half_extents - Vec3::splat(r_safe)).max(Vec3::ZERO);
+    let bevel_strip_w =
+        (std::f32::consts::FRAC_PI_2 * r_safe / (edge_segments.max(1) as f32)).max(MATH_EPSILON);
+    let span_x = 2.0 * core.x;
+    let span_y = 2.0 * core.y;
+    let span_z = 2.0 * core.z;
+    let axis_subdivs = |span: f32, other_a: f32, other_b: f32| -> u32 {
+        let mut min_perp = bevel_strip_w;
+        if other_a > MATH_EPSILON {
+            min_perp = min_perp.min(other_a);
+        }
+        if other_b > MATH_EPSILON {
+            min_perp = min_perp.min(other_b);
+        }
+        if span > min_perp * 16.0 {
+            ((span / (min_perp * 14.0)).ceil() as u32).clamp(1, 128)
+        } else {
+            1
+        }
+    };
+    (
+        axis_subdivs(span_x, span_y, span_z),
+        axis_subdivs(span_y, span_x, span_z),
+        axis_subdivs(span_z, span_x, span_y),
+    )
+}
+
+/// Exact triangle count produced by [`generate_beveled_cube_mesh`] for `params`, including
+/// elongated-axis subdivisions `(nx, ny, nz)` (`TE-09`).
+pub fn beveled_cube_triangle_count_for_params(params: &BeveledCubeParams) -> usize {
+    if !params.half_extents.is_finite()
+        || !params.bevel_radius.is_finite()
+        || params.edge_segments == 0
+    {
+        return 12;
+    }
+    let r_safe = clamp_bevel_radius(params.half_extents, params.bevel_radius);
+    if r_safe <= MATH_EPSILON {
+        return 12;
+    }
+    let s = params.edge_segments;
+    let (nx, ny, nz) = beveled_cube_axis_subdivs(params.half_extents, r_safe, s);
+    let (nx, ny, nz, s) = (nx as usize, ny as usize, nz as usize, s as usize);
+    4 * (nx * ny + ny * nz + nx * nz) + 8 * s * (nx + ny + nz) + 8 * s * s
+}
+
 /// Maps a point `p` on the unit cube `[-1, 1]³` analytically onto the unit sphere with uniform quad
 /// distribution and zero pole pinching (`§2.1`).
 #[inline]
@@ -595,28 +647,11 @@ pub fn generate_beveled_cube_mesh(params: &BeveledCubeParams) -> Result<LowPolyM
     let core = (params.half_extents - Vec3::splat(r_safe)).max(Vec3::ZERO);
 
     // Subdivide elongated axes only when aspect ratio vs bevel strip or perpendicular flat span
-    // would produce sliver triangles (`GH-07`); standard proportions keep `nx = ny = nz = 1`.
-    let bevel_strip_w = (std::f32::consts::FRAC_PI_2 * r_safe / (s as f32)).max(MATH_EPSILON);
+    // would produce sliver triangles (`GH-07`, `TE-09`); standard proportions keep `nx = ny = nz = 1`.
     let span_x = 2.0 * core.x;
     let span_y = 2.0 * core.y;
     let span_z = 2.0 * core.z;
-    let axis_subdivs = |span: f32, other_a: f32, other_b: f32| -> u32 {
-        let mut min_perp = bevel_strip_w;
-        if other_a > MATH_EPSILON {
-            min_perp = min_perp.min(other_a);
-        }
-        if other_b > MATH_EPSILON {
-            min_perp = min_perp.min(other_b);
-        }
-        if span > min_perp * 16.0 {
-            ((span / (min_perp * 14.0)).ceil() as u32).clamp(1, 32)
-        } else {
-            1
-        }
-    };
-    let nx = axis_subdivs(span_x, span_y, span_z);
-    let ny = axis_subdivs(span_y, span_x, span_z);
-    let nz = axis_subdivs(span_z, span_x, span_y);
+    let (nx, ny, nz) = beveled_cube_axis_subdivs(params.half_extents, r_safe, s);
 
     let est_tris = 4
         * (nx as usize * ny as usize + ny as usize * nz as usize + nx as usize * nz as usize)
@@ -880,4 +915,43 @@ pub fn generate_beveled_cube_mesh(params: &BeveledCubeParams) -> Result<LowPolyM
         Some(65.0)
     };
     Ok(mesh)
+}
+
+#[cfg(test)]
+mod te09_tests {
+    use super::*;
+
+    #[test]
+    fn te09_beveled_cube_triangle_count_for_params_matches_generated_mesh() {
+        // Standard 1x1x1 cube matches uniform formula.
+        let uniform = BeveledCubeParams::default();
+        assert_eq!(
+            beveled_cube_triangle_count_for_params(&uniform),
+            beveled_cube_triangle_count(uniform.edge_segments)
+        );
+        let uniform_mesh = generate_beveled_cube_mesh(&uniform).unwrap();
+        assert_eq!(
+            uniform_mesh.triangle_count(),
+            beveled_cube_triangle_count_for_params(&uniform)
+        );
+
+        // Elongated thin beam subdivides past the old 32 cap (up to 128) and matches exact count.
+        let elongated = BeveledCubeParams {
+            half_extents: Vec3::new(10.0, 0.05, 0.05),
+            bevel_radius: 0.01,
+            edge_segments: 2,
+            ..BeveledCubeParams::default()
+        };
+        let expected = beveled_cube_triangle_count_for_params(&elongated);
+        assert!(expected > beveled_cube_triangle_count(elongated.edge_segments));
+        let mesh = generate_beveled_cube_mesh(&elongated).unwrap();
+        assert_eq!(mesh.triangle_count(), expected);
+
+        // Zero-bevel degenerate box returns 12 triangles.
+        let zero_bevel = BeveledCubeParams {
+            bevel_radius: 0.0,
+            ..BeveledCubeParams::default()
+        };
+        assert_eq!(beveled_cube_triangle_count_for_params(&zero_bevel), 12);
+    }
 }

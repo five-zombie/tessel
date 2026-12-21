@@ -4055,3 +4055,290 @@ fn dp07_proxy_cage_bake_as_morph_blocked_on_low_poly_allowed_on_low_mid_poly() {
         .unwrap();
     assert_eq!(scene.lowpoly_meshes[&node_id].morphs.len(), 1);
 }
+
+#[test]
+fn dp08_split_voxel_volume_by_rig_updates_and_reverts_render_refs() {
+    let mut scene = SceneState::new();
+    let mut history = crate::HistoryStack::default();
+    history
+        .execute(
+            &mut scene,
+            Command::CreateGroupNode {
+                name: "main".into(),
+                transform: Transform::default(),
+                parent: None,
+            },
+        )
+        .unwrap();
+    let main_id = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::CreateGroupNode {
+                name: "hero".into(),
+                transform: Transform::default(),
+                parent: Some(main_id),
+            },
+        )
+        .unwrap();
+    let hero_id = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::CreateVoxelVolume {
+                name: "HeroVox".into(),
+            },
+        )
+        .unwrap();
+    let vox_id = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::SetNodeParent {
+                node_id: vox_id,
+                parent: Some(hero_id),
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::FillVoxelBox {
+                node_id: vox_id,
+                min: VoxelCoord::new(0, 0, 0),
+                max: VoxelCoord::new(1, 2, 1),
+                color: Some(PaletteIndex::DEFAULT_ACTIVE),
+                hollow: false,
+            },
+        )
+        .unwrap();
+
+    let gp = crate::scene::GroupPath::new("group-scenes/main/hero").unwrap();
+    let mut entry = crate::scene::RenderRefEntry::new(gp.clone(), GroupTypeFile::Voxel);
+    entry.root_node_id = Some(hero_id);
+    entry.member_node_ids.insert(vox_id);
+    scene.render_refs.insert(gp.clone(), entry);
+
+    history.execute(&mut scene, Command::ApplyBipedRig).unwrap();
+    let head_bone = scene
+        .character_rig
+        .as_ref()
+        .unwrap()
+        .bones
+        .iter()
+        .find(|b| b.name == "Head")
+        .unwrap()
+        .id;
+
+    history
+        .execute(
+            &mut scene,
+            Command::SplitVoxelVolumeByRig {
+                node_id: vox_id,
+                regions: vec![crate::voxel::VoxelBoneRegion {
+                    bone_id: head_bone,
+                    min: VoxelCoord::new(0, 0, 0),
+                    max: VoxelCoord::new(1, 2, 1),
+                }],
+                hide_source: true,
+            },
+        )
+        .unwrap();
+
+    let created_id = scene.selected_node.unwrap();
+    assert_ne!(created_id, vox_id);
+    assert!(scene.render_refs[&gp].member_node_ids.contains(&created_id));
+    assert!(scene.render_refs[&gp].dirty);
+
+    history.undo(&mut scene).unwrap();
+    assert!(!scene.render_refs[&gp].member_node_ids.contains(&created_id));
+    assert!(scene.render_refs[&gp].member_node_ids.contains(&vox_id));
+    assert!(scene.render_refs[&gp].dirty);
+}
+
+#[test]
+fn dp10_set_voxels_and_fill_voxel_box_sync_active_flipbook_frame_and_undo() {
+    let mut scene = SceneState::new();
+    let mut history = crate::HistoryStack::default();
+    history
+        .execute(
+            &mut scene,
+            Command::CreateVoxelVolume {
+                name: "AnimVox".into(),
+            },
+        )
+        .unwrap();
+    let vox_id = scene.selected_node.unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::AddVoxelFlipbookFrame {
+                node_id: vox_id,
+                name: Some("Frame 2".into()),
+                duplicate_current: false,
+            },
+        )
+        .unwrap();
+
+    let c1 = PaletteIndex::new(2).unwrap();
+    let p0 = VoxelCoord::new(1, 1, 1);
+    history
+        .execute(
+            &mut scene,
+            Command::SetVoxels {
+                node_id: vox_id,
+                edits: vec![VoxelEdit {
+                    coord: p0,
+                    color: Some(c1),
+                }],
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        scene.voxel_flipbooks[&vox_id].frames[1].volume.get(p0),
+        Some(c1)
+    );
+
+    let c2 = PaletteIndex::new(3).unwrap();
+    let p1 = VoxelCoord::new(2, 2, 2);
+    history
+        .execute(
+            &mut scene,
+            Command::FillVoxelBox {
+                node_id: vox_id,
+                min: p1,
+                max: p1,
+                color: Some(c2),
+                hollow: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        scene.voxel_flipbooks[&vox_id].frames[1].volume.get(p1),
+        Some(c2)
+    );
+
+    history.undo(&mut scene).unwrap();
+    assert_eq!(
+        scene.voxel_flipbooks[&vox_id].frames[1].volume.get(p1),
+        None
+    );
+    history.undo(&mut scene).unwrap();
+    assert_eq!(
+        scene.voxel_flipbooks[&vox_id].frames[1].volume.get(p0),
+        None
+    );
+}
+
+#[test]
+fn px06_rename_pixel_layer_unicode_and_control_and_merge_hidden_layer_down() {
+    let mut scene = SceneState::new();
+    let mut history = crate::HistoryStack::default();
+    history
+        .execute(
+            &mut scene,
+            Command::CreatePixelCanvas {
+                name: "Sprite".into(),
+                width: 4,
+                height: 4,
+            },
+        )
+        .unwrap();
+    let node_id = scene.selected_node.unwrap();
+    let frame = FrameIndex(0);
+    let base_layer = scene.pixel_canvases[&node_id].frames[0].layers[0].id;
+
+    // 64 multi-byte Unicode chars must be accepted (chars().count() == 64, byte len > 64).
+    let ok_unicode = "あ".repeat(64);
+    history
+        .execute(
+            &mut scene,
+            Command::RenamePixelLayer {
+                node_id,
+                frame,
+                layer_id: base_layer,
+                name: ok_unicode,
+            },
+        )
+        .unwrap();
+
+    // 65 chars and control characters must be rejected.
+    let too_long_unicode = "あ".repeat(65);
+    assert!(matches!(
+        history.execute(
+            &mut scene,
+            Command::RenamePixelLayer {
+                node_id,
+                frame,
+                layer_id: base_layer,
+                name: too_long_unicode,
+            },
+        ),
+        Err(CoreError::OutOfBounds)
+    ));
+    assert!(matches!(
+        history.execute(
+            &mut scene,
+            Command::RenamePixelLayer {
+                node_id,
+                frame,
+                layer_id: base_layer,
+                name: "Layer\nEvil".into(),
+            },
+        ),
+        Err(CoreError::OutOfBounds)
+    ));
+
+    // MergePixelLayerDown on a hidden upper layer removes upper without materializing its pixels.
+    history
+        .execute(
+            &mut scene,
+            Command::AddPixelLayer {
+                node_id,
+                frame,
+                name: "HiddenUpper".into(),
+            },
+        )
+        .unwrap();
+    let upper_layer = scene.pixel_canvases[&node_id].frames[0].layers[1].id;
+    let pt = PixelCoord::new(1, 1);
+    history
+        .execute(
+            &mut scene,
+            Command::DrawPixels {
+                node_id,
+                frame,
+                layer_id: upper_layer,
+                edits: vec![PixelEdit {
+                    coord: pt,
+                    color: Some(PaletteIndex::DEFAULT_ACTIVE),
+                }],
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::SetPixelLayerVisible {
+                node_id,
+                frame,
+                layer_id: upper_layer,
+                visible: false,
+            },
+        )
+        .unwrap();
+    history
+        .execute(
+            &mut scene,
+            Command::MergePixelLayerDown {
+                node_id,
+                frame,
+                layer_id: upper_layer,
+            },
+        )
+        .unwrap();
+
+    let f0 = &scene.pixel_canvases[&node_id].frames[0];
+    assert_eq!(f0.layers.len(), 1);
+    assert_eq!(f0.layers[0].get(pt), None);
+}

@@ -17,8 +17,8 @@ pub use mesher::{
 pub use nano::{ChunkCoord, Symmetry3D, VoxelCoord, VoxelEdit, VoxelHit, VoxelTool};
 pub use ops::{
     cone_fill_edits, crop_volume_edits, extrude_region_edits, move_or_copy_region_edits,
-    split_voxel_volume_by_rig, voxel_boolean_edits, VoxelAxis, VoxelBoneRegion, VoxelBooleanOp,
-    VoxelSliceCell, VoxelSplitPart, GREEDY_MESH_MAX_SPAN, MAX_VOXEL_COORD_ABS, MAX_VOXEL_OP_EDITS,
-    VOX_MAX_DIM,
+    split_voxel_volume_by_rig, try_crop_volume_edits, try_cylinder_fill_edits, voxel_boolean_edits,
+    VoxelAxis, VoxelBoneRegion, VoxelBooleanOp, VoxelSliceCell, VoxelSplitPart,
+    GREEDY_MESH_MAX_SPAN, MAX_VOXEL_COORD_ABS, MAX_VOXEL_OP_EDITS, VOX_MAX_DIM,
 };
 pub use volume::VoxelVolume;

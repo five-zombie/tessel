@@ -252,6 +252,68 @@ pub fn sample_voxel_slice(
     (out, truncated)
 }
 
+/// Generates solid or 1-voxel hollow cylinder edits along `axis` starting at `base_center`,
+/// returning `Err(CoreError::OutOfBounds)` if parameters are invalid or generated edits exceed
+/// `max_edits.min(MAX_VOXEL_OP_EDITS)` (`DP-11`).
+pub fn try_cylinder_fill_edits(
+    base_center: VoxelCoord,
+    axis: VoxelAxis,
+    radius: f32,
+    height: i32,
+    color: Option<PaletteIndex>,
+    hollow: bool,
+    max_edits: usize,
+) -> Result<Vec<VoxelEdit>, CoreError> {
+    if !radius.is_finite() || radius <= 0.0 || height <= 0 {
+        return Err(CoreError::OutOfBounds);
+    }
+    let cap = max_edits.min(MAX_VOXEL_OP_EDITS);
+    let r = radius.clamp(0.5, 128.0);
+    let ir = r.ceil() as i32;
+    let r_sq = r * r;
+    let inner_r = (r - 1.0).max(0.0);
+    let inner_r_sq = inner_r * inner_r;
+    let h = height.clamp(1, 256);
+
+    let mut edits = Vec::new();
+    for step in 0..h {
+        let on_cap = step == 0 || step == h - 1;
+        for dv in -ir..=ir {
+            for du in -ir..=ir {
+                let dist_sq = (du as f32) * (du as f32) + (dv as f32) * (dv as f32);
+                if dist_sq > r_sq {
+                    continue;
+                }
+                if hollow && !on_cap && inner_r > 0.0 && dist_sq < inner_r_sq {
+                    continue;
+                }
+                if edits.len() >= cap {
+                    return Err(CoreError::OutOfBounds);
+                }
+                let coord = match axis {
+                    VoxelAxis::X => VoxelCoord::new(
+                        base_center.x.saturating_add(step),
+                        base_center.y.saturating_add(du),
+                        base_center.z.saturating_add(dv),
+                    ),
+                    VoxelAxis::Y => VoxelCoord::new(
+                        base_center.x.saturating_add(du),
+                        base_center.y.saturating_add(step),
+                        base_center.z.saturating_add(dv),
+                    ),
+                    VoxelAxis::Z => VoxelCoord::new(
+                        base_center.x.saturating_add(du),
+                        base_center.y.saturating_add(dv),
+                        base_center.z.saturating_add(step),
+                    ),
+                };
+                edits.push(VoxelEdit { coord, color });
+            }
+        }
+    }
+    Ok(edits)
+}
+
 /// Generates solid or 1-voxel hollow cylinder edits along `axis` starting at `base_center`.
 pub fn cylinder_fill_edits(
     base_center: VoxelCoord,
@@ -466,6 +528,29 @@ pub fn cone_fill_edits(
         .into_iter()
         .map(|(coord, color)| VoxelEdit { coord, color })
         .collect())
+}
+
+/// Returns erase edits (`color: None`) for every occupied voxel strictly outside normalized
+/// inclusive `[min..=max]`, returning `Err(CoreError::OutOfBounds)` if occupied voxels outside
+/// `[min..=max]` exceed `max_edits.min(MAX_VOXEL_OP_EDITS)` (`DP-17`).
+pub fn try_crop_volume_edits(
+    volume: &VoxelVolume,
+    min: VoxelCoord,
+    max: VoxelCoord,
+    max_edits: usize,
+) -> Result<Vec<VoxelEdit>, CoreError> {
+    let cap = max_edits.min(MAX_VOXEL_OP_EDITS);
+    let (mn, mx) = normalize_bounds(min, max);
+    let mut edits = Vec::new();
+    for (coord, _) in volume.iter_voxels() {
+        if !coord_in_aabb(coord, mn, mx) {
+            if edits.len() >= cap {
+                return Err(CoreError::OutOfBounds);
+            }
+            edits.push(VoxelEdit { coord, color: None });
+        }
+    }
+    Ok(edits)
 }
 
 /// Returns erase edits (`color: None`) for every occupied voxel strictly outside normalized
@@ -2340,5 +2425,68 @@ mod tests {
         assert_eq!(vol.get(VoxelCoord::new(0, 1, 0)), Some(blue));
         assert_eq!(vol.get(VoxelCoord::new(0, 2, 0)), Some(blue));
         assert_eq!(vol.get(VoxelCoord::new(0, 3, 0)), Some(blue));
+    }
+
+    #[test]
+    fn dp11_try_cylinder_fill_edits_rejects_cap_overflow_and_invalid_params() {
+        let color = Some(PaletteIndex::new(1).unwrap());
+        let expected =
+            cylinder_fill_edits(VoxelCoord::new(0, 0, 0), VoxelAxis::Y, 2.0, 3, color, false);
+        assert!(!expected.is_empty());
+
+        let exact = try_cylinder_fill_edits(
+            VoxelCoord::new(0, 0, 0),
+            VoxelAxis::Y,
+            2.0,
+            3,
+            color,
+            false,
+            expected.len(),
+        )
+        .unwrap();
+        assert_eq!(exact, expected);
+
+        assert_eq!(
+            try_cylinder_fill_edits(
+                VoxelCoord::new(0, 0, 0),
+                VoxelAxis::Y,
+                2.0,
+                3,
+                color,
+                false,
+                expected.len() - 1,
+            ),
+            Err(CoreError::OutOfBounds)
+        );
+        assert_eq!(
+            try_cylinder_fill_edits(
+                VoxelCoord::new(0, 0, 0),
+                VoxelAxis::Y,
+                0.0,
+                3,
+                color,
+                false,
+                100,
+            ),
+            Err(CoreError::OutOfBounds)
+        );
+    }
+
+    #[test]
+    fn dp17_try_crop_volume_edits_rejects_cap_overflow() {
+        let mut vol = VoxelVolume::new();
+        let c = PaletteIndex::new(1).unwrap();
+        for x in 0..5 {
+            vol.set(VoxelCoord::new(x, 0, 0), Some(c));
+        }
+        // Keep only x=0; 4 voxels (x=1..=4) fall outside.
+        let ok = try_crop_volume_edits(&vol, VoxelCoord::new(0, 0, 0), VoxelCoord::new(0, 0, 0), 4)
+            .unwrap();
+        assert_eq!(ok.len(), 4);
+
+        assert_eq!(
+            try_crop_volume_edits(&vol, VoxelCoord::new(0, 0, 0), VoxelCoord::new(0, 0, 0), 3,),
+            Err(CoreError::OutOfBounds)
+        );
     }
 }

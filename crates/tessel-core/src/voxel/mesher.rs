@@ -40,13 +40,14 @@ struct MaskCell {
 /// `unit_scale` maps 1 voxel to world meters (e.g. `0.1` or `1.0`).
 ///
 /// # Errors
-/// Returns [`CoreError::OutOfBounds`] when `unit_scale` is non-finite or when the volume's
-/// bounding-box span exceeds [`super::ops::GREEDY_MESH_MAX_SPAN`] (`513`) voxels along any axis.
+/// Returns [`CoreError::OutOfBounds`] when `unit_scale` is non-finite or `<= 0.0`, or when the
+/// volume's bounding-box span exceeds [`super::ops::GREEDY_MESH_MAX_SPAN`] (`513`) voxels along
+/// any axis.
 pub fn try_greedy_mesh_volume(
     volume: &VoxelVolume,
     unit_scale: f32,
 ) -> Result<VoxelMeshOutput, CoreError> {
-    if !unit_scale.is_finite() {
+    if !unit_scale.is_finite() || unit_scale <= 0.0 {
         return Err(CoreError::OutOfBounds);
     }
     let mut output = VoxelMeshOutput::default();
@@ -262,6 +263,9 @@ pub fn greedy_mesh_volume_split(
     palette: &Palette,
     unit_scale: f32,
 ) -> SplitVoxelMeshOutput {
+    if !unit_scale.is_finite() || unit_scale <= 0.0 {
+        return SplitVoxelMeshOutput::default();
+    }
     let mut is_translucent_slot = [false; 256];
     let mut any_translucent_palette = false;
     for raw in 1u8..=255 {
@@ -1205,7 +1209,7 @@ mod tests {
             Ok(VoxelMeshOutput::default())
         );
 
-        // Non-finite unit_scale is rejected explicitly.
+        // Non-finite or non-positive unit_scale is rejected explicitly (`DP-18`).
         assert_eq!(
             try_greedy_mesh_volume(&empty, f32::NAN),
             Err(CoreError::OutOfBounds)
@@ -1213,6 +1217,33 @@ mod tests {
         assert_eq!(
             try_greedy_mesh_volume(&empty, f32::INFINITY),
             Err(CoreError::OutOfBounds)
+        );
+        assert_eq!(
+            try_greedy_mesh_volume(&empty, 0.0),
+            Err(CoreError::OutOfBounds)
+        );
+        assert_eq!(
+            try_greedy_mesh_volume(&empty, -0.5),
+            Err(CoreError::OutOfBounds)
+        );
+        let mut pal = Palette::default();
+        if let Some(mut entry) = pal.get(color).cloned() {
+            entry.transmission = 0.5;
+            pal.set(color, entry);
+        }
+        let mut glass_vol = VoxelVolume::new();
+        glass_vol.set(VoxelCoord::new(0, 0, 0), Some(color));
+        assert_eq!(
+            greedy_mesh_volume_split(&glass_vol, &pal, 0.0),
+            SplitVoxelMeshOutput::default()
+        );
+        assert_eq!(
+            greedy_mesh_volume_split(&glass_vol, &pal, -1.0),
+            SplitVoxelMeshOutput::default()
+        );
+        assert_eq!(
+            greedy_mesh_volume_split(&glass_vol, &pal, f32::NAN),
+            SplitVoxelMeshOutput::default()
         );
 
         // Valid volume matches greedy_mesh_volume 1:1.

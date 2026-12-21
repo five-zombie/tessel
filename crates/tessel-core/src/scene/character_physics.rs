@@ -1423,36 +1423,23 @@ fn ray_aabb_hit_with_normal(
     bmax: Vec3,
     max_t: f32,
 ) -> Option<(f32, Vec3)> {
-    let mut tmin = 0.0_f32;
-    let mut tmax = max_t;
-    let mut hit_normal = Vec3::Y;
-
-    for axis in 0..3 {
-        let d = dir[axis];
-        if d.abs() < 1e-9 {
-            if origin[axis] < bmin[axis] || origin[axis] > bmax[axis] {
-                return None;
-            }
-            continue;
-        }
-        let inv = 1.0 / d;
-        let mut t0 = (bmin[axis] - origin[axis]) * inv;
-        let mut t1 = (bmax[axis] - origin[axis]) * inv;
-        let mut n = Vec3::ZERO;
-        n[axis] = if d > 0.0 { -1.0 } else { 1.0 };
-        if t0 > t1 {
-            std::mem::swap(&mut t0, &mut t1);
-        }
-        if t0 > tmin {
-            tmin = t0;
-            hit_normal = n;
-        }
-        tmax = tmax.min(t1);
-        if tmax < tmin {
-            return None;
-        }
+    if origin.x >= bmin.x
+        && origin.x <= bmax.x
+        && origin.y >= bmin.y
+        && origin.y <= bmax.y
+        && origin.z >= bmin.z
+        && origin.z <= bmax.z
+    {
+        return (max_t >= 0.0).then_some((0.0, Vec3::Y));
     }
-    (tmax >= 0.0 && tmin <= max_t).then_some((tmin, hit_normal))
+    crate::math::ray_aabb(
+        crate::math::Ray3 { origin, dir },
+        &crate::math::Aabb3 {
+            min: bmin,
+            max: bmax,
+        },
+        max_t,
+    )
 }
 
 #[inline]

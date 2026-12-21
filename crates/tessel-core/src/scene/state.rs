@@ -1784,22 +1784,10 @@ impl SceneState {
                     }
                 }
                 AppMode::Pixel => {
-                    if self
-                        .render_refs
-                        .values()
-                        .any(|e| e.type_file == GroupTypeFile::Pixel)
-                    {
-                        return GroupTypeFile::Pixel;
-                    }
+                    return GroupTypeFile::Pixel;
                 }
                 AppMode::Voxel => {
-                    if self
-                        .render_refs
-                        .values()
-                        .any(|e| e.type_file == GroupTypeFile::Voxel)
-                    {
-                        return GroupTypeFile::Voxel;
-                    }
+                    return GroupTypeFile::Voxel;
                 }
             }
             if let Some(highest) = self.render_refs.values().map(|e| e.type_file).max() {
@@ -3054,5 +3042,24 @@ mod tests {
         assert!(!scene.set_pixel_playback_frame(nid, 1));
         assert_eq!(scene.pixel_canvases[&nid].active_frame, 0);
         assert!(!scene.dirty_viewport);
+    }
+
+    #[test]
+    fn te08_active_type_file_respects_voxel_and_pixel_modes_without_selection() {
+        let mut scene = SceneState::new();
+        let gp = GroupPath::new("group-scenes/main/props").unwrap();
+        scene
+            .render_refs
+            .insert(gp.clone(), RenderRefEntry::new(gp, GroupTypeFile::MidPoly));
+        scene.selected_node = None;
+
+        scene.active_mode = AppMode::Voxel;
+        assert_eq!(scene.active_type_file(), GroupTypeFile::Voxel);
+
+        scene.active_mode = AppMode::Pixel;
+        assert_eq!(scene.active_type_file(), GroupTypeFile::Pixel);
+
+        scene.active_mode = AppMode::LowPoly;
+        assert_eq!(scene.active_type_file(), GroupTypeFile::MidPoly);
     }
 }
