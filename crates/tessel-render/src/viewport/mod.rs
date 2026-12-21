@@ -220,7 +220,7 @@ impl ViewportRenderer {
             HDR_VIEWPORT_FORMAT,
             safe_size,
             sample_count,
-            ssao_pass.depth_view(),
+            ssao_pass.depth_color_view(),
             ssao_pass.normal_view(),
         );
         let reference_plane_pass =
@@ -231,7 +231,7 @@ impl ViewportRenderer {
             safe_size,
             &hdr_color_view,
             ssao_pass.output_view(),
-            ssao_pass.depth_view(),
+            ssao_pass.depth_color_view(),
         );
         let overlay_pass = OverlayPass::new(device, VIEWPORT_FORMAT);
         let pixel_pass = PixelPass::new(device, VIEWPORT_FORMAT);
@@ -396,7 +396,7 @@ impl ViewportRenderer {
             lut,
             &self.hdr_color_view,
             self.ssao_pass.output_view(),
-            self.ssao_pass.depth_view(),
+            self.ssao_pass.depth_color_view(),
         );
         self.last_lut_fingerprint = lut.map(ColorGradingLut3D::fingerprint);
         self.last_rendered_frame_key.set(None);
@@ -723,7 +723,7 @@ impl ViewportRenderer {
         self.decal_pass.resize(
             device,
             next,
-            self.ssao_pass.depth_view(),
+            self.ssao_pass.depth_color_view(),
             self.ssao_pass.normal_view(),
         );
         self.post_process_pass.resize(
@@ -731,7 +731,7 @@ impl ViewportRenderer {
             next,
             &self.hdr_color_view,
             self.ssao_pass.output_view(),
-            self.ssao_pass.depth_view(),
+            self.ssao_pass.depth_color_view(),
         );
         self.last_rendered_frame_key.set(None);
         true

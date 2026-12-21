@@ -15,6 +15,10 @@ const SSAO_BLUR_WGSL: &str = include_str!("../../../assets/shaders/ssao_blur.wgs
 const SSAO_UPSAMPLE_WGSL: &str = include_str!("../../../assets/shaders/ssao_upsample.wgsl");
 
 const SSAO_NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Companion `R32Float` color attachment mirroring `Depth32Float` so fragment shaders fetch
+/// exact 32-bit NDC depth via `texture_2d<f32>` + `textureLoad`, avoiding `naga` GLSL backend's
+/// unsupported `textureLoad` on `texture_depth_2d` (Linux OpenGL/GLES runners).
+const SSAO_DEPTH_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 const SSAO_AO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 const SSAO_KERNEL_LEN: usize = 32;
 const SSAO_NOISE_DIM: u32 = 4;
@@ -100,6 +104,8 @@ struct SsaoTargets {
     normal_view: wgpu::TextureView,
     _depth_tex: wgpu::Texture,
     depth_view: wgpu::TextureView,
+    _depth_color_tex: wgpu::Texture,
+    depth_color_view: wgpu::TextureView,
     _raw_ao_tex: wgpu::Texture,
     raw_ao_view: wgpu::TextureView,
     _blur_h_tex: wgpu::Texture,
@@ -154,6 +160,18 @@ fn create_ssao_targets(device: &wgpu::Device, width: u32, height: u32) -> SsaoTa
     });
     let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
+    let depth_color_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("tessel-ssao-depth-color"),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: SSAO_DEPTH_COLOR_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let depth_color_view = depth_color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
     let make_ao_tex = |label: &str, size: wgpu::Extent3d| {
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
@@ -182,6 +200,8 @@ fn create_ssao_targets(device: &wgpu::Device, width: u32, height: u32) -> SsaoTa
         normal_view,
         _depth_tex: depth_tex,
         depth_view,
+        _depth_color_tex: depth_color_tex,
+        depth_color_view,
         _raw_ao_tex: raw_ao_tex,
         raw_ao_view,
         _blur_h_tex: blur_h_tex,
@@ -225,11 +245,18 @@ fn create_gbuffer_pipelines(
             fragment: Some(wgpu::FragmentState {
                 module: gbuffer_shader,
                 entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: SSAO_NORMAL_FORMAT,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+                targets: &[
+                    Some(wgpu::ColorTargetState {
+                        format: SSAO_NORMAL_FORMAT,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: SSAO_DEPTH_COLOR_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::RED,
+                    }),
+                ],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             }),
             primitive: wgpu::PrimitiveState {
@@ -286,11 +313,18 @@ fn create_gbuffer_cutout_pipelines(
             fragment: Some(wgpu::FragmentState {
                 module: cutout_shader,
                 entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: SSAO_NORMAL_FORMAT,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+                targets: &[
+                    Some(wgpu::ColorTargetState {
+                        format: SSAO_NORMAL_FORMAT,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: SSAO_DEPTH_COLOR_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::RED,
+                    }),
+                ],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             }),
             primitive: wgpu::PrimitiveState {
@@ -460,7 +494,7 @@ impl SsaoPass {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
@@ -553,7 +587,7 @@ impl SsaoPass {
                     binding: 3,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
@@ -771,9 +805,15 @@ impl SsaoPass {
         &self.targets.blur_v_view
     }
 
-    /// Returns the single-sample `Depth32Float` prepass depth texture view shared by SSAO, DoF, and Decals (`C1c`, `C2c`, `C2e`).
+    /// Returns the single-sample `Depth32Float` prepass hardware depth-stencil view (`ref_pass`).
     pub fn depth_view(&self) -> &wgpu::TextureView {
         &self.targets.depth_view
+    }
+
+    /// Returns the single-sample `R32Float` prepass color depth view shared by SSAO, DoF, and Decals
+    /// (`texture_2d<f32>` + `textureLoad`, GLSL/OpenGL-compatible across all backends).
+    pub fn depth_color_view(&self) -> &wgpu::TextureView {
+        &self.targets.depth_color_view
     }
 
     /// Returns the single-sample `Rgba16Float` view-space normal prepass texture view shared by SSAO and Decals (`C1c`, `C2e`).
@@ -863,14 +903,29 @@ impl SsaoPass {
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("tessel-dof-depth-prepass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &self.targets.normal_view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
+            color_attachments: &[
+                Some(wgpu::RenderPassColorAttachment {
+                    view: &self.targets.normal_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+                Some(wgpu::RenderPassColorAttachment {
+                    view: &self.targets.depth_color_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 1.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+            ],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &self.targets.depth_view,
                 depth_ops: Some(wgpu::Operations {
@@ -1003,14 +1058,29 @@ impl SsaoPass {
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("tessel-ssao-gbuffer-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.targets.normal_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.targets.normal_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.targets.depth_color_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 1.0,
+                                g: 0.0,
+                                b: 0.0,
+                                a: 1.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                ],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.targets.depth_view,
                     depth_ops: Some(wgpu::Operations {
@@ -1175,7 +1245,7 @@ fn build_ssao_bind_groups(
             },
             wgpu::BindGroupEntry {
                 binding: 2,
-                resource: wgpu::BindingResource::TextureView(&targets.depth_view),
+                resource: wgpu::BindingResource::TextureView(&targets.depth_color_view),
             },
             wgpu::BindGroupEntry {
                 binding: 3,
@@ -1207,7 +1277,7 @@ fn build_ssao_bind_groups(
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&targets.depth_view),
+                    resource: wgpu::BindingResource::TextureView(&targets.depth_color_view),
                 },
             ],
         })

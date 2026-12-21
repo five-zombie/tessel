@@ -212,6 +212,12 @@ mod tests {
             validator
                 .validate(&module)
                 .unwrap_or_else(|err| panic!("Naga validation failed for {name}: {err:?}"));
+            // Guard against `naga` GLSL backend error: WGSL `textureLoad` from depth textures
+            // fails on Linux OpenGL/GLES runners.
+            assert!(
+                !(src.contains("texture_depth_2d") && src.contains("textureLoad(depth_tex")),
+                "{name} must not call textureLoad on texture_depth_2d (use R32Float depth color attachment)"
+            );
         }
     }
 

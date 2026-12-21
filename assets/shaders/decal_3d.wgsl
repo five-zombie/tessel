@@ -37,7 +37,7 @@ var<uniform> decal_cam: DecalCameraUniform;
 var<storage, read> decals: array<GpuDecalEntry>;
 
 @group(0) @binding(2)
-var depth_tex: texture_depth_2d;
+var depth_tex: texture_2d<f32>;
 
 @group(0) @binding(3)
 var normal_tex: texture_2d<f32>;
@@ -194,7 +194,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     if (gbuf_n.w < 0.5) {
         discard;
     }
-    let depth = textureLoad(depth_tex, px, 0);
+    let depth = textureLoad(depth_tex, px, 0).r;
     if (depth >= 0.99999) {
         discard;
     }

@@ -19,7 +19,7 @@ var ssao_tex: texture_2d<f32>;
 var normal_tex: texture_2d<f32>;
 
 @group(0) @binding(3)
-var depth_tex: texture_depth_2d;
+var depth_tex: texture_2d<f32>;
 
 struct VertexOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -64,7 +64,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     }
 
     let center_ao = textureLoad(ssao_tex, px, 0).r;
-    let center_depth = textureLoad(depth_tex, center_full_px, 0);
+    let center_depth = textureLoad(depth_tex, center_full_px, 0).r;
     let center_uv = (vec2<f32>(center_full_px) + vec2<f32>(0.5)) * full_inv_dims;
     let center_z = reconstruct_view_z(center_uv, center_depth);
     let cn_len = length(center_n_sample.xyz);
@@ -106,7 +106,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         );
         let normal_w = pow(max(dot(center_n, sample_n), 0.0), normal_power);
 
-        let sample_depth = textureLoad(depth_tex, sample_full_px, 0);
+        let sample_depth = textureLoad(depth_tex, sample_full_px, 0).r;
         let sample_uv = (vec2<f32>(sample_full_px) + vec2<f32>(0.5)) * full_inv_dims;
         let sample_z = reconstruct_view_z(sample_uv, sample_depth);
         let depth_w = exp(-abs(center_z - sample_z) / depth_sigma);

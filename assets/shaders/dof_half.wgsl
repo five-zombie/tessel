@@ -19,7 +19,7 @@ var hdr_tex: texture_2d<f32>;
 var linear_sampler: sampler;
 
 @group(0) @binding(3)
-var depth_tex: texture_depth_2d;
+var depth_tex: texture_2d<f32>;
 
 const DOF_DISK: array<vec2<f32>, 12> = array<vec2<f32>, 12>(
     vec2<f32>(0.288675, 0.000000),
@@ -74,7 +74,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let dims_f = vec2<f32>(dims_u);
     let max_coord = vec2<i32>(dims_u) - vec2<i32>(1, 1);
     let center_px = clamp(vec2<i32>(in.uv * dims_f), vec2<i32>(0, 0), max_coord);
-    let center_ndc = textureLoad(depth_tex, center_px, 0);
+    let center_ndc = textureLoad(depth_tex, center_px, 0).r;
     let center_depth = linearize_dof_depth(center_ndc);
     let center_coc = compute_dof_coc(center_depth);
     let center_rgb = max(textureSampleLevel(hdr_tex, linear_sampler, in.uv, 0.0).rgb, vec3<f32>(0.0));
@@ -92,7 +92,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     for (var i: u32 = 0u; i < 12u; i = i + 1u) {
         let tap_uv = clamp(in.uv + disk[i] * radius_px * inv_dims, vec2<f32>(0.0), vec2<f32>(1.0));
         let tap_px = clamp(vec2<i32>(tap_uv * dims_f), vec2<i32>(0, 0), max_coord);
-        let tap_ndc = textureLoad(depth_tex, tap_px, 0);
+        let tap_ndc = textureLoad(depth_tex, tap_px, 0).r;
         let tap_depth = linearize_dof_depth(tap_ndc);
         let tap_coc = compute_dof_coc(tap_depth);
 

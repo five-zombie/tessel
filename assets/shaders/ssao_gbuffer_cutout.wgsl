@@ -61,8 +61,13 @@ fn vs_main(in: VertexIn, inst: InstanceIn) -> VertexOut {
     return out;
 }
 
+struct GbufferOut {
+    @location(0) normal: vec4<f32>,
+    @location(1) depth: vec4<f32>,
+};
+
 @fragment
-fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> GbufferOut {
     let alpha_cutoff = material.pbr.w;
     if (alpha_cutoff > 0.0) {
         let sampled_alpha = textureSampleLevel(palette_tex, palette_sampler, in.palette_uv, 0.0).a;
@@ -92,5 +97,5 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
     );
     let eff_front = select(front_facing, !front_facing, in.det_negative > 0.5);
     let n = select(-raw_n, raw_n, eff_front);
-    return vec4<f32>(n, 1.0);
+    return GbufferOut(vec4<f32>(n, 1.0), vec4<f32>(in.clip_pos.z, 0.0, 0.0, 1.0));
 }

@@ -35,7 +35,7 @@ var linear_sampler: sampler;
 var ssao_tex: texture_2d<f32>;
 
 @group(0) @binding(5)
-var depth_tex: texture_depth_2d;
+var depth_tex: texture_2d<f32>;
 
 @group(0) @binding(6)
 var dof_half_tex: texture_2d<f32>;
@@ -104,7 +104,7 @@ fn eval_dof_hdr(uv: vec2<f32>, center_rgb: vec3<f32>) -> vec3<f32> {
     let dims_f = vec2<f32>(dims_u);
     let max_coord = vec2<i32>(dims_u) - vec2<i32>(1, 1);
     let center_px = clamp(vec2<i32>(uv * dims_f), vec2<i32>(0, 0), max_coord);
-    let center_ndc = textureLoad(depth_tex, center_px, 0);
+    let center_ndc = textureLoad(depth_tex, center_px, 0).r;
     let center_depth = linearize_dof_depth(center_ndc);
     let center_coc = compute_dof_coc(center_depth);
     let max_blur_px = max(params.dof.w, 0.0);
@@ -121,7 +121,7 @@ fn eval_dof_hdr(uv: vec2<f32>, center_rgb: vec3<f32>) -> vec3<f32> {
     for (var i: u32 = 0u; i < 12u; i = i + 1u) {
         let tap_uv = clamp(uv + disk[i] * radius_px * inv_dims, vec2<f32>(0.0), vec2<f32>(1.0));
         let tap_px = clamp(vec2<i32>(tap_uv * dims_f), vec2<i32>(0, 0), max_coord);
-        let tap_ndc = textureLoad(depth_tex, tap_px, 0);
+        let tap_ndc = textureLoad(depth_tex, tap_px, 0).r;
         let tap_depth = linearize_dof_depth(tap_ndc);
         let tap_coc = compute_dof_coc(tap_depth);
 
@@ -144,7 +144,7 @@ fn eval_dof_half_bilateral_upsample(uv: vec2<f32>, center_rgb: vec3<f32>) -> vec
     let full_f = vec2<f32>(full_u);
     let full_max = vec2<i32>(full_u) - vec2<i32>(1, 1);
     let center_px = clamp(vec2<i32>(uv * full_f), vec2<i32>(0, 0), full_max);
-    let center_depth = linearize_dof_depth(textureLoad(depth_tex, center_px, 0));
+    let center_depth = linearize_dof_depth(textureLoad(depth_tex, center_px, 0).r);
     let center_coc = compute_dof_coc(center_depth);
 
     let half_u = max(textureDimensions(dof_half_tex), vec2<u32>(1u));
@@ -165,7 +165,7 @@ fn eval_dof_half_bilateral_upsample(uv: vec2<f32>, center_rgb: vec3<f32>) -> vec
             let hpx = clamp(base_i + vec2<i32>(dx, dy), vec2<i32>(0, 0), half_max);
             let tap_uv = (vec2<f32>(hpx) + vec2<f32>(0.5)) / half_f;
             let fpx = clamp(vec2<i32>(floor(tap_uv * full_f)), vec2<i32>(0, 0), full_max);
-            let tap_depth = linearize_dof_depth(textureLoad(depth_tex, fpx, 0));
+            let tap_depth = linearize_dof_depth(textureLoad(depth_tex, fpx, 0).r);
             let tap_dof = textureLoad(dof_half_tex, hpx, 0);
             let depth_w = exp(-abs(center_depth - tap_depth) / depth_sigma);
             let w = wx * wy * max(depth_w, 1e-4);

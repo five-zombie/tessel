@@ -307,7 +307,7 @@ impl ViewportRenderer {
                 scene.color_grading_lut.as_deref(),
                 &self.hdr_color_view,
                 self.ssao_pass.output_view(),
-                self.ssao_pass.depth_view(),
+                self.ssao_pass.depth_color_view(),
             );
             self.last_lut_fingerprint = next_lut_fp;
             self.last_rendered_frame_key.set(None);

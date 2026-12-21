@@ -19,7 +19,7 @@ var<uniform> ssao: SsaoUniform;
 var normal_tex: texture_2d<f32>;
 
 @group(0) @binding(2)
-var depth_tex: texture_depth_2d;
+var depth_tex: texture_2d<f32>;
 
 @group(0) @binding(3)
 var noise_tex: texture_2d<f32>;
@@ -66,7 +66,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         return vec4<f32>(1.0, 0.0, 0.0, 1.0);
     }
 
-    let depth = textureLoad(depth_tex, px, 0);
+    let depth = textureLoad(depth_tex, px, 0).r;
     if (depth >= 0.99999) {
         return vec4<f32>(1.0, 0.0, 0.0, 1.0);
     }
@@ -120,7 +120,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             vec2<i32>(0),
             full_dims - vec2<i32>(1),
         );
-        let sampled_depth = textureLoad(depth_tex, sample_px, 0);
+        let sampled_depth = textureLoad(depth_tex, sample_px, 0).r;
         if (sampled_depth >= 0.99999) {
             continue;
         }
