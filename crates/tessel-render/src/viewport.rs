@@ -957,7 +957,7 @@ impl ViewportRenderer {
             ssao_pass.normal_view(),
         );
         let reference_plane_pass =
-            ReferencePlanePass::new(device, HDR_VIEWPORT_FORMAT, DEPTH_FORMAT, sample_count);
+            ReferencePlanePass::new(device, VIEWPORT_FORMAT, DEPTH_FORMAT, 1);
         let post_process_pass = PostProcessPass::new(
             device,
             VIEWPORT_FORMAT,
@@ -1403,8 +1403,6 @@ impl ViewportRenderer {
         );
         self.skinning_pool.retain_ids(&HashSet::new());
         self.decal_pass.set_sample_count(device, normalized);
-        self.reference_plane_pass
-            .set_sample_count(device, normalized);
         self.last_uploaded_revision = u64::MAX;
         self.last_uploaded_geometry_gen = u64::MAX;
         self.last_uploaded_transform_gen = u64::MAX;
@@ -4823,10 +4821,10 @@ impl ViewportRenderer {
             );
             self.mesh_pass.update_camera(queue, &uniform);
             self.overlay_pass.update_camera(queue, &uniform);
-            if !render_preview
+            let draw_ref_planes = !render_preview
                 && !scene.view_renderer.active
-                && self.reference_plane_pass.has_draws()
-            {
+                && self.reference_plane_pass.has_draws();
+            if draw_ref_planes {
                 self.reference_plane_pass.update_camera(queue, &uniform);
             }
 
@@ -5010,7 +5008,8 @@ impl ViewportRenderer {
             }
 
             // Pass 1.5: Real-Time SSAO (`C1c`, `AR3.2` half-res bilateral upsample & cutout prepass)
-            // & shared 1x Depth+Normal Prepass for DoF (`C2c`) and Decals (`C2e`).
+            // & shared 1x Depth+Normal Prepass for DoF (`C2c`), Decals (`C2e`), and 4x-MSAA
+            // post-tonemap Reference Planes (`DP-13`).
             if run_ssao {
                 self.ssao_pass.execute(
                     queue,
@@ -5020,7 +5019,10 @@ impl ViewportRenderer {
                     &self.mesh_pass,
                     culling.as_ref(),
                 );
-            } else if run_dof || !active_decals.is_empty() {
+            } else if run_dof
+                || !active_decals.is_empty()
+                || (draw_ref_planes && self.sample_count > 1)
+            {
                 self.ssao_pass.execute_depth_prepass_only(
                     queue,
                     encoder,
@@ -5205,36 +5207,6 @@ impl ViewportRenderer {
                 );
             }
 
-            // Pass 2.7: Editor-only 3D Reference Image Planes (`E7`), depth-tested against solid &
-            // translucent geometry (`LessEqual`, no depth write) and skipped in preview/walkthrough.
-            if !render_preview
-                && !scene.view_renderer.active
-                && self.reference_plane_pass.has_draws()
-            {
-                let mut ref_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("tessel-3d-reference-planes-pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: hdr_target,
-                        resolve_target,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &self.depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    occlusion_query_set: None,
-                    timestamp_writes: None,
-                });
-                self.reference_plane_pass.draw(&mut ref_pass, cam_pos);
-            }
-
             // Pass 3 & 4: Dual-Kawase Bloom (bypassed in Draft & Structural Clay mode) + HDR/DoF/SSAO/Grading/Vignette -> LDR Composite
             let effective_pp = if draft_mode || structural_clay_only {
                 let mut pp = scene.post_process;
@@ -5256,6 +5228,40 @@ impl ViewportRenderer {
                 camera_3d,
                 &self.color_view,
             );
+
+            // Pass 4.5: Editor-only 3D Reference Image Planes (`E7`, `DP-13`), rendered in the
+            // post-tonemap SDR stage directly onto `color_view` (`VIEWPORT_FORMAT`, 1x) so ACES,
+            // bloom, DoF, and color grading never distort blueprint/reference imagery, while depth-
+            // testing (`LessEqual`, no depth write) against the matching 1x depth attachment.
+            if draw_ref_planes {
+                let ref_depth_view = if self.sample_count > 1 {
+                    self.ssao_pass.depth_view()
+                } else {
+                    &self.depth_view
+                };
+                let mut ref_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("tessel-3d-reference-planes-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.color_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: ref_depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                });
+                self.reference_plane_pass.draw(&mut ref_pass, cam_pos);
+            }
 
             // Pass 5: Crisp UI & Overlay Pass directly over post-ACES LDR color_view
             if !render_preview {

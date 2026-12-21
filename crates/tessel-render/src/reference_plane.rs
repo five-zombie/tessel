@@ -124,6 +124,44 @@ pub fn build_reference_plane_quad(
     Some([bl, br, tr, bl, tr, tl])
 }
 
+fn linear_to_srgb_u8(linear: f32) -> u8 {
+    let srgb = tessel_core::math::linear_to_srgb_channel(linear);
+    (srgb * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+fn linear_alpha_u8(alpha: f32) -> u8 {
+    let clamped = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (clamped * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+fn normalize_reference_plane_cache_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let slashed = trimmed.replace('\\', "/");
+    let mut rest = slashed.as_str();
+    while let Some(stripped) = rest.strip_prefix("./") {
+        rest = stripped;
+    }
+    if rest.starts_with('/') {
+        return rest.to_string();
+    }
+    let mut segments = Vec::new();
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        segments.push(seg);
+    }
+    if segments.is_empty() {
+        rest.to_string()
+    } else {
+        segments.join("/")
+    }
+}
+
 fn has_windows_drive_prefix(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
@@ -366,6 +404,7 @@ pub fn load_reference_image_rgba(
             reader.set_format(fmt);
         }
     }
+    let is_open_exr = reader.format() == Some(image::ImageFormat::OpenExr);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_REF_PLANE_DIM);
     limits.max_image_height = Some(MAX_REF_PLANE_DIM);
@@ -373,16 +412,36 @@ pub fn load_reference_image_rgba(
     reader.limits(limits);
 
     let img = reader.decode()?;
-    let rgba = img.to_rgba8();
-    let (width, height) = rgba.dimensions();
-    if width == 0 || height == 0 || width > MAX_REF_PLANE_DIM || height > MAX_REF_PLANE_DIM {
-        return Err(RefPlaneLoadError::DimensionsExceeded {
-            width,
-            height,
-            limit: MAX_REF_PLANE_DIM,
-        });
-    }
-    let raw = rgba.into_raw();
+    let (width, height, raw) = if is_open_exr {
+        let rgba32f = img.to_rgba32f();
+        let (width, height) = rgba32f.dimensions();
+        if width == 0 || height == 0 || width > MAX_REF_PLANE_DIM || height > MAX_REF_PLANE_DIM {
+            return Err(RefPlaneLoadError::DimensionsExceeded {
+                width,
+                height,
+                limit: MAX_REF_PLANE_DIM,
+            });
+        }
+        let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
+        for px in rgba32f.pixels() {
+            out.push(linear_to_srgb_u8(px.0[0]));
+            out.push(linear_to_srgb_u8(px.0[1]));
+            out.push(linear_to_srgb_u8(px.0[2]));
+            out.push(linear_alpha_u8(px.0[3]));
+        }
+        (width, height, out)
+    } else {
+        let rgba = img.to_rgba8();
+        let (width, height) = rgba.dimensions();
+        if width == 0 || height == 0 || width > MAX_REF_PLANE_DIM || height > MAX_REF_PLANE_DIM {
+            return Err(RefPlaneLoadError::DimensionsExceeded {
+                width,
+                height,
+                limit: MAX_REF_PLANE_DIM,
+            });
+        }
+        (width, height, rgba.into_raw())
+    };
     let expected = (width as usize)
         .checked_mul(height as usize)
         .and_then(|px| px.checked_mul(4));
@@ -827,18 +886,27 @@ impl ReferencePlanePass {
                 continue;
             };
             accepted += 1;
-            active_paths.insert(plane.path.clone());
+            if plane.path != plane.path.trim() {
+                tracing::warn!(
+                    plane_name = %plane.name,
+                    path = %plane.path,
+                    "Skipping reference image plane with leading or trailing whitespace"
+                );
+                continue;
+            }
+            let cache_key = normalize_reference_plane_cache_key(&plane.path);
+            active_paths.insert(cache_key.clone());
 
             let stamp = probe_file_stamp(&plane.path, self.sandbox_root.as_deref());
             let cache_hit = self
                 .cache
-                .get(&plane.path)
+                .get(&cache_key)
                 .is_some_and(|entry| entry.stamp() == stamp);
 
             if !cache_hit {
                 let was_loaded = self
                     .cache
-                    .get(&plane.path)
+                    .get(&cache_key)
                     .is_some_and(CachedRefTexture::is_loaded);
                 match load_reference_image_rgba(
                     Path::new(&plane.path),
@@ -853,7 +921,7 @@ impl ReferencePlanePass {
                             &decoded,
                         );
                         self.cache.insert(
-                            plane.path.clone(),
+                            cache_key.clone(),
                             CachedRefTexture::Loaded {
                                 stamp,
                                 _texture: texture,
@@ -870,7 +938,7 @@ impl ReferencePlanePass {
                             "Skipping reference image plane due to load failure"
                         );
                         self.cache
-                            .insert(plane.path.clone(), CachedRefTexture::Failed { stamp });
+                            .insert(cache_key.clone(), CachedRefTexture::Failed { stamp });
                         if was_loaded {
                             texture_changed = true;
                         }
@@ -880,13 +948,13 @@ impl ReferencePlanePass {
 
             if self
                 .cache
-                .get(&plane.path)
+                .get(&cache_key)
                 .is_some_and(CachedRefTexture::is_loaded)
             {
                 let vertex_start = next_vertices.len() as u32;
                 next_vertices.extend_from_slice(&quad);
                 next_draws.push(PreparedPlaneDraw {
-                    path: plane.path.clone(),
+                    path: cache_key,
                     center: plane.position,
                     vertex_start,
                     vertex_count: 6,
@@ -1301,5 +1369,101 @@ mod tests {
             "expected SymlinkRejected for nested symlinked ancestor directory, got {nested_err:?}"
         );
         assert!(probe_file_stamp("nested/escape_link/secret.png", root).is_none());
+    }
+
+    #[test]
+    fn exr_linear_to_srgb_conversion_avoids_double_gamma_and_preserves_linear_alpha() {
+        assert_eq!(linear_to_srgb_u8(0.0), 0);
+        assert_eq!(linear_to_srgb_u8(1.0), 255);
+        assert_eq!(linear_to_srgb_u8(f32::NAN), 0);
+        assert_eq!(linear_to_srgb_u8(-0.25), 0);
+        assert_eq!(linear_to_srgb_u8(2.5), 255);
+
+        let mid_srgb = linear_to_srgb_u8(0.5);
+        assert!(
+            (187..=189).contains(&mid_srgb),
+            "0.5 linear must encode to ~188 sRGB u8, got {mid_srgb}"
+        );
+        let recovered_linear =
+            tessel_core::math::srgb_to_linear_channel(f32::from(mid_srgb) / 255.0);
+        assert!(
+            (recovered_linear - 0.5).abs() < 0.005,
+            "hardware sRGB decode of {mid_srgb} must recover ~0.5 linear, got {recovered_linear}"
+        );
+
+        let dir = TempDirGuard::new("exr_gamma");
+        let root = Some(dir.path.as_path());
+        let exr_path = dir.path.join("linear_mid.exr");
+        let pixel = [0.5_f32, 0.25_f32, 0.0_f32, 0.5_f32];
+        let mut raw_f32 = Vec::with_capacity(2 * 2 * 4);
+        for _ in 0..4 {
+            raw_f32.extend_from_slice(&pixel);
+        }
+        let img = image::Rgba32FImage::from_raw(2, 2, raw_f32).unwrap();
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba32F(img)
+            .write_to(&mut encoded, image::ImageFormat::OpenExr)
+            .unwrap();
+        std::fs::write(&exr_path, encoded.into_inner()).unwrap();
+
+        let decoded = load_reference_image_rgba(Path::new("linear_mid.exr"), root).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 2));
+        let [r, g, b, a] = [
+            decoded.rgba[0],
+            decoded.rgba[1],
+            decoded.rgba[2],
+            decoded.rgba[3],
+        ];
+        assert!(
+            (187..=189).contains(&r),
+            "EXR R=0.5 linear must encode to ~188 sRGB u8, got {r}"
+        );
+        let r_linear = tessel_core::math::srgb_to_linear_channel(f32::from(r) / 255.0);
+        assert!(
+            (r_linear - 0.5).abs() < 0.005,
+            "hardware sRGB decode of EXR R={r} must recover ~0.5 linear, got {r_linear}"
+        );
+        let g_linear = tessel_core::math::srgb_to_linear_channel(f32::from(g) / 255.0);
+        assert!(
+            (g_linear - 0.25).abs() < 0.005,
+            "hardware sRGB decode of EXR G={g} must recover ~0.25 linear, got {g_linear}"
+        );
+        assert_eq!(b, 0);
+        assert!(
+            (127..=128).contains(&a),
+            "EXR alpha=0.5 must stay linear (~128), got {a}"
+        );
+    }
+
+    #[test]
+    fn cache_key_normalization_deduplicates_equivalent_relative_paths() {
+        assert_eq!(
+            normalize_reference_plane_cache_key("foo.png"),
+            normalize_reference_plane_cache_key("./foo.png")
+        );
+        assert_eq!(
+            normalize_reference_plane_cache_key("foo.png"),
+            normalize_reference_plane_cache_key("././foo.png")
+        );
+        assert_eq!(
+            normalize_reference_plane_cache_key("foo.png"),
+            normalize_reference_plane_cache_key("  ./foo.png  ")
+        );
+        assert_eq!(
+            normalize_reference_plane_cache_key("dir/sub/foo.png"),
+            normalize_reference_plane_cache_key(r".\dir\sub\./foo.png")
+        );
+        assert_eq!(
+            normalize_reference_plane_cache_key("dir/sub/foo.png"),
+            normalize_reference_plane_cache_key("dir//sub\\foo.png")
+        );
+        assert_ne!(
+            normalize_reference_plane_cache_key("/etc/passwd"),
+            normalize_reference_plane_cache_key("etc/passwd")
+        );
+        assert_ne!(
+            normalize_reference_plane_cache_key("../escape.png"),
+            normalize_reference_plane_cache_key("escape.png")
+        );
     }
 }
