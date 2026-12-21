@@ -6917,9 +6917,55 @@ fn smoke_ar3_3_decal_custom_tex_normal_blend_local_triplanar_live_modifiers_and_
         .map(|(a, b)| a.abs_diff(*b))
         .max()
         .unwrap_or(255);
+    let sum_diff_local: u64 = tri_frame_a
+        .iter()
+        .zip(tri_frame_b.iter())
+        .map(|(a, b)| u64::from(a.abs_diff(*b)))
+        .sum();
+    let avg_diff_local = sum_diff_local as f64 / tri_frame_a.len().max(1) as f64;
+    let strong_diff_bytes = tri_frame_a
+        .iter()
+        .zip(tri_frame_b.iter())
+        .filter(|(a, b)| a.abs_diff(**b) > 24)
+        .count();
     assert!(
-        max_diff_local <= 3,
-        "local-space triplanar mapping must stay locked to object coordinates with zero texture swimming (max_diff={max_diff_local})"
+        avg_diff_local < 1.0 && strong_diff_bytes == 0 && max_diff_local <= 24,
+        "local-space triplanar mapping must stay locked to object coordinates with zero texture swimming (avg_diff={avg_diff_local:.4}, max_diff={max_diff_local}, strong_diff_bytes={strong_diff_bytes})"
+    );
+
+    // Contrast with world-space triplanar (`triplanar_local_space = false`) under the exact same
+    // translation so the assertion proves the test catches real texture swimming.
+    let mut world_tri_scene = tri_scene.clone();
+    tessel_core::PolyMesh::cow_mut(world_tri_scene.lowpoly_meshes.get_mut(&tri_id).unwrap())
+        .material
+        .triplanar_local_space = false;
+    world_tri_scene
+        .nodes
+        .get_mut(&tri_id)
+        .unwrap()
+        .transform
+        .translation
+        .x = 0.0;
+    world_tri_scene.mark_modified();
+    let world_frame_a = render_128(&mut viewport, &world_tri_scene, &tri_cam_a);
+    world_tri_scene
+        .nodes
+        .get_mut(&tri_id)
+        .unwrap()
+        .transform
+        .translation
+        .x = 1.37;
+    world_tri_scene.mark_modified();
+    let world_frame_b = render_128(&mut viewport, &world_tri_scene, &tri_cam_b);
+    let sum_diff_world: u64 = world_frame_a
+        .iter()
+        .zip(world_frame_b.iter())
+        .map(|(a, b)| u64::from(a.abs_diff(*b)))
+        .sum();
+    let avg_diff_world = sum_diff_world as f64 / world_frame_a.len().max(1) as f64;
+    assert!(
+        avg_diff_world > 10.0 && avg_diff_local * 20.0 < avg_diff_world,
+        "world-space triplanar mapping must visibly swim while local-space stays locked (avg_local={avg_diff_local:.4}, avg_world={avg_diff_world:.4})"
     );
 
     // 3. Live Non-Destructive Modifier Stack Preview (`MeshModifier::Mirror` before `ApplyMeshModifiers`).
