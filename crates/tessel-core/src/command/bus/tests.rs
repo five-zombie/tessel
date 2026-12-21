@@ -1057,7 +1057,6 @@ fn c2b_wrap_sss_and_fresnel_dissolve_validation_clamp_and_undo() {
 #[test]
 fn pixel_canvas_4k_bounds_and_resize_undo_redo() {
     use crate::pixel::{PixelCoord, MAX_PIXEL_CANVAS_DIM};
-    use crate::HistoryStack;
 
     let mut scene = SceneState::new();
     let mut history = crate::HistoryStack::new();
@@ -2013,7 +2012,7 @@ fn mf1a_cached_local_bounds_and_generation_counters() {
 
 #[test]
 fn b4_environment_background_modes_and_sky_presets_undo_redo() {
-    use crate::{EnvironmentSettings, HistoryStack, SkyPreset, ViewportBackgroundMode};
+    use crate::{EnvironmentSettings, SkyPreset, ViewportBackgroundMode};
 
     let mut scene = SceneState::new();
     let mut history = crate::HistoryStack::new();
@@ -2126,7 +2125,7 @@ fn b4_environment_background_modes_and_sky_presets_undo_redo() {
 
 #[test]
 fn c1a_ibl_and_hemisphere_environment_undo_redo() {
-    use crate::{EnvironmentSettings, HistoryStack};
+    use crate::EnvironmentSettings;
 
     let mut scene = SceneState::new();
     let mut history = crate::HistoryStack::new();

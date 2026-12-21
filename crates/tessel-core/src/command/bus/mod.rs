@@ -1,4 +1,3 @@
-#![allow(unused_imports)]
 mod character_cmd;
 mod mesh_cmd;
 mod pixel_cmd;
@@ -34,15 +33,14 @@ use crate::character::{
 };
 use crate::error::CoreError;
 use crate::mesh::{
-    ops as mesh_ops, FaceId, LowPolyMesh, MeshMaterial, MeshPaintLayer, MeshTexture, PrimitiveKind,
-    UvProjection, DEFAULT_MESH_TEX_SIZE,
+    FaceId, LowPolyMesh, MeshMaterial, MeshPaintLayer, MeshTexture, PrimitiveKind, UvProjection,
 };
 use crate::palette::{PaletteEntry, PaletteIndex, Rgba8};
 use crate::pixel::{
     FrameIndex, LayerId, PixelCanvas, PixelCoord, PixelEdit, PixelFrame, PixelLayer,
 };
 use crate::scene::{AppMode, NodeId, NodeKind, SceneNode, SceneState, Transform};
-use crate::voxel::{ops as voxel_ops, VoxelCoord, VoxelEdit, VoxelVolume};
+use crate::voxel::{VoxelCoord, VoxelEdit, VoxelVolume};
 
 /// Explicit tri-state patch for nullable properties so JSON serialization preserves
 /// the distinction between leaving a field unchanged vs clearing it to `None`.
