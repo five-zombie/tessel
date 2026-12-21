@@ -1644,7 +1644,7 @@ pub fn show_rigging_and_solvers_section(
         show_foot_roll_sub(ui, rig, &mut st, &mut pending_cmds);
     }
 
-    super::inspector_dp5::show_dp5_character_parity_sections(ui, scene, &mut pending_cmds);
+    super::inspector_rig_parity::show_dp5_character_parity_sections(ui, scene, &mut pending_cmds);
 
     // Push resolved 2-Bone IK chain + target/pole into shared viewport gizmo prefs (`CH-06`).
     char_prefs.ik_root = st.ik2_root;

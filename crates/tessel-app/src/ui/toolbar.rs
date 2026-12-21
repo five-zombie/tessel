@@ -191,7 +191,7 @@ pub fn show_toolbar(
     let view_locked = scene.is_view_renderer_locked();
     if !view_locked {
         poll_texture_load_job(ctx, scene, history);
-        super::inspector_s4::poll_async_bake_job(ctx, scene, history);
+        super::inspector_mesh_bake::poll_async_bake_job(ctx, scene, history);
     }
     let mut rig_io = super::RigIoRequests::default();
     let frame = Frame::NONE

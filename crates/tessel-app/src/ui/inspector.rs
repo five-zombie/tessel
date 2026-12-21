@@ -350,7 +350,7 @@ pub fn show_inspector(
     if !view_locked {
         ai_state.poll_response_for_tab(active_tab_id, scene, history, allowed_export_dir);
     }
-    super::inspector_s4::set_active_export_dir(ctx, allowed_export_dir);
+    super::inspector_mesh_bake::set_active_export_dir(ctx, allowed_export_dir);
     let mut rig_io = super::RigIoRequests::default();
 
     let frame = Frame::NONE
@@ -537,7 +537,7 @@ pub fn show_inspector(
                                 "Onion Skin",
                                 false,
                                 |ui| {
-                                    super::inspector_s4::show_pixel_onion_skin_section(
+                                    super::inspector_mesh_bake::show_pixel_onion_skin_section(
                                         ui, scene, history,
                                     );
                                 },
@@ -562,7 +562,7 @@ pub fn show_inspector(
                                     "Rigging & Solvers",
                                     false,
                                     |ui| {
-                                        super::inspector_s5::show_rigging_and_solvers_section(
+                                        super::inspector_rig::show_rigging_and_solvers_section(
                                             ui, scene, history,
                                         );
                                     },
@@ -577,7 +577,7 @@ pub fn show_inspector(
                                 "Cloth & Secondary Motion",
                                 false,
                                 |ui| {
-                                    super::inspector_s5::show_cloth_and_secondary_section(
+                                    super::inspector_rig::show_cloth_and_secondary_section(
                                         ui, scene, history,
                                     );
                                 },
@@ -589,7 +589,7 @@ pub fn show_inspector(
                                 "Procedural Mesh",
                                 false,
                                 |ui| {
-                                    super::inspector_s4::show_procedural_mesh_section(
+                                    super::inspector_mesh_bake::show_procedural_mesh_section(
                                         ui, scene, history,
                                     );
                                 },
@@ -604,7 +604,7 @@ pub fn show_inspector(
                                     "Deformers & Pipeline",
                                     false,
                                     |ui| {
-                                        super::inspector_s4::show_mesh_deformers_and_pipeline_section(
+                                        super::inspector_mesh_bake::show_mesh_deformers_and_pipeline_section(
                                             ui, scene, history, lp_id,
                                         );
                                     },
@@ -618,7 +618,7 @@ pub fn show_inspector(
                                     "Paint Layers & Bake Maps",
                                     false,
                                     |ui| {
-                                        super::inspector_s4::show_paint_layers_and_bake_section(
+                                        super::inspector_mesh_bake::show_paint_layers_and_bake_section(
                                             ui, scene, history, lp_id,
                                         );
                                     },
@@ -4465,7 +4465,7 @@ fn show_transform_section(
             }
             if scene.active_mode == AppMode::Character {
                 ui.add_space(4.0);
-                super::inspector_s5::show_node_transform_quick_key(ui, scene, history, node_id);
+                super::inspector_rig::show_node_transform_quick_key(ui, scene, history, node_id);
             }
             if scene.active_mode != AppMode::Pixel {
                 if matches!(scene.active_mode, AppMode::LowPoly) {
@@ -4720,7 +4720,7 @@ fn show_transform_section(
                 }
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    let bake_busy = super::inspector_s4::is_async_bake_busy(ui.ctx());
+                    let bake_busy = super::inspector_mesh_bake::is_async_bake_busy(ui.ctx());
                     if ui
                         .add_enabled(
                             !bake_busy,
@@ -4733,7 +4733,7 @@ fn show_transform_section(
                             maps: vec![tessel_core::BakeMapKind::Ao],
                             ..tessel_core::BakeParams::default()
                         };
-                        super::inspector_s4::spawn_async_bake_job(ui.ctx(), scene, node_id, params);
+                        super::inspector_mesh_bake::spawn_async_bake_job(ui.ctx(), scene, node_id, params);
                     }
                     if ui
                         .add_enabled(!bake_busy, egui::Button::new("Smart Mat"))
@@ -4747,7 +4747,7 @@ fn show_transform_section(
                             .get(scene.active_color)
                             .map_or(tessel_core::Rgba8::rgba(180, 180, 180, 255), |e| e.color);
                         let params = tessel_core::SmartMaterialParams::from_base(base_rgba);
-                        super::inspector_s4::spawn_async_smart_mat_job(
+                        super::inspector_mesh_bake::spawn_async_smart_mat_job(
                             ui.ctx(),
                             scene,
                             node_id,
@@ -9072,9 +9072,9 @@ mod tests {
         let wait_async_bake =
             |ctx: &egui::Context, scene: &mut SceneState, history: &mut HistoryStack| {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                while crate::ui::inspector_s4::is_async_bake_busy(ctx) {
-                    crate::ui::inspector_s4::poll_async_bake_job(ctx, scene, history);
-                    if !crate::ui::inspector_s4::is_async_bake_busy(ctx) {
+                while crate::ui::inspector_mesh_bake::is_async_bake_busy(ctx) {
+                    crate::ui::inspector_mesh_bake::poll_async_bake_job(ctx, scene, history);
+                    if !crate::ui::inspector_mesh_bake::is_async_bake_busy(ctx) {
                         break;
                     }
                     assert!(
@@ -9083,7 +9083,7 @@ mod tests {
                     );
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
-                crate::ui::inspector_s4::poll_async_bake_job(ctx, scene, history);
+                crate::ui::inspector_mesh_bake::poll_async_bake_job(ctx, scene, history);
             };
 
         let out = ctx.run(base_input.clone(), |c| {
@@ -10783,7 +10783,11 @@ mod tests {
 
         let out_proc = ctx.run(base_input.clone(), |c| {
             egui::CentralPanel::default().show(c, |ui| {
-                crate::ui::inspector_s4::show_procedural_mesh_section(ui, &mut scene, &mut history);
+                crate::ui::inspector_mesh_bake::show_procedural_mesh_section(
+                    ui,
+                    &mut scene,
+                    &mut history,
+                );
             });
         });
         for label in ["Lathe", "Loft", "Extruded Polygon", "Curve Tube", "Ribbon"] {
@@ -10795,7 +10799,7 @@ mod tests {
 
         let out_def = ctx.run(base_input.clone(), |c| {
             egui::CentralPanel::default().show(c, |ui| {
-                crate::ui::inspector_s4::show_mesh_deformers_and_pipeline_section(
+                crate::ui::inspector_mesh_bake::show_mesh_deformers_and_pipeline_section(
                     ui,
                     &mut scene,
                     &mut history,
@@ -10812,7 +10816,7 @@ mod tests {
 
         let out_paint = ctx.run(base_input, |c| {
             egui::CentralPanel::default().show(c, |ui| {
-                crate::ui::inspector_s4::show_paint_layers_and_bake_section(
+                crate::ui::inspector_mesh_bake::show_paint_layers_and_bake_section(
                     ui,
                     &mut scene,
                     &mut history,
@@ -10858,7 +10862,7 @@ mod tests {
 
         let out_solvers = ctx.run(base_input.clone(), |c| {
             egui::CentralPanel::default().show(c, |ui| {
-                crate::ui::inspector_s5::show_rigging_and_solvers_section(
+                crate::ui::inspector_rig::show_rigging_and_solvers_section(
                     ui,
                     &mut scene,
                     &mut history,
@@ -10881,7 +10885,7 @@ mod tests {
 
         let out_cloth = ctx.run(base_input.clone(), |c| {
             egui::CentralPanel::default().show(c, |ui| {
-                crate::ui::inspector_s5::show_cloth_and_secondary_section(
+                crate::ui::inspector_rig::show_cloth_and_secondary_section(
                     ui,
                     &mut scene,
                     &mut history,
@@ -10902,7 +10906,7 @@ mod tests {
         // Quick non-rig node transform keyframe button executes via Command Bus and is undoable
         let out_quick = ctx.run(base_input, |c| {
             egui::CentralPanel::default().show(c, |ui| {
-                crate::ui::inspector_s5::show_node_transform_quick_key(
+                crate::ui::inspector_rig::show_node_transform_quick_key(
                     ui,
                     &mut scene,
                     &mut history,
@@ -10913,7 +10917,7 @@ mod tests {
         let btn_pos = find_label_center(&out_quick.shapes, "+ Node Transform Key").unwrap();
         click_at(&ctx, btn_pos, |c| {
             egui::CentralPanel::default().show(c, |ui| {
-                crate::ui::inspector_s5::show_node_transform_quick_key(
+                crate::ui::inspector_rig::show_node_transform_quick_key(
                     ui,
                     &mut scene,
                     &mut history,
@@ -11771,13 +11775,13 @@ mod tests {
             egui::SidePanel::right("ux4_test_deformers")
                 .default_width(320.0)
                 .show(c, |ui| {
-                    super::super::inspector_s4::show_mesh_deformers_and_pipeline_section(
+                    super::super::inspector_mesh_bake::show_mesh_deformers_and_pipeline_section(
                         ui,
                         &mut scene,
                         &mut history,
                         node_a,
                     );
-                    super::super::inspector_s4::show_paint_layers_and_bake_section(
+                    super::super::inspector_mesh_bake::show_paint_layers_and_bake_section(
                         ui,
                         &mut scene,
                         &mut history,
@@ -11799,7 +11803,7 @@ mod tests {
             egui::SidePanel::right("ux4_test_deformers")
                 .default_width(320.0)
                 .show(c, |ui| {
-                    super::super::inspector_s4::show_mesh_deformers_and_pipeline_section(
+                    super::super::inspector_mesh_bake::show_mesh_deformers_and_pipeline_section(
                         ui,
                         &mut scene,
                         &mut history,
@@ -11832,7 +11836,7 @@ mod tests {
             egui::SidePanel::right("ux4_test_deformers")
                 .default_width(320.0)
                 .show(c, |ui| {
-                    super::super::inspector_s4::show_mesh_deformers_and_pipeline_section(
+                    super::super::inspector_mesh_bake::show_mesh_deformers_and_pipeline_section(
                         ui,
                         &mut scene,
                         &mut history,

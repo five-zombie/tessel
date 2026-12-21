@@ -3,9 +3,9 @@ pub mod converter_dialog;
 pub mod export_dialog;
 pub mod icons;
 pub mod inspector;
-pub mod inspector_dp5;
-pub mod inspector_s4;
-pub mod inspector_s5;
+pub mod inspector_mesh_bake;
+pub mod inspector_rig;
+pub mod inspector_rig_parity;
 pub mod mcp_dialog;
 pub mod pixel_preview;
 pub mod quick_start;
@@ -94,7 +94,7 @@ const UI_CONVERTER_DIALOG_OPEN_ID: &str = "tessel_converter_dialog_open";
 const UI_CHAR_VIEWPORT_GIZMO_PREFS_ID: &str = "tessel_char_viewport_gizmo_prefs";
 
 /// Shared Character viewport gizmo & overlay state synchronized between `toolbar.rs`,
-/// `inspector_s5.rs`, and `viewport.rs` (`CH-06`).
+/// `inspector_rig.rs`, and `viewport.rs` (`CH-06`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CharacterViewportGizmoPrefs {
     pub ik_handles_enabled: bool,

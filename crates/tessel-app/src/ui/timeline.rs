@@ -7,7 +7,7 @@ use tessel_core::{
 };
 
 use super::icons::{self, ToolIcon};
-use super::inspector_s5::InterpChoice;
+use super::inspector_rig::InterpChoice;
 use super::theme::tokens;
 use super::timeline_curve::{
     copy_animation_clip_keys, delete_animation_clip_keys, paste_animation_clip_keys,
@@ -233,11 +233,6 @@ pub fn scrub_x_to_time(x: f32, rect_left: f32, rect_width: f32, duration_secs: f
     }
     let frac = ((x - rect_left) / rect_width).clamp(0.0, 1.0);
     frac * duration_secs.max(0.01)
-}
-
-#[cfg(test)]
-pub fn show_timeline(ctx: &egui::Context, scene: &mut SceneState, history: &mut HistoryStack) {
-    show_timeline_with_camera(ctx, scene, history, None);
 }
 
 pub fn show_timeline_with_camera(
@@ -3467,6 +3462,10 @@ fn show_standalone_scene_timeline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn show_timeline(ctx: &egui::Context, scene: &mut SceneState, history: &mut HistoryStack) {
+        show_timeline_with_camera(ctx, scene, history, None);
+    }
 
     #[test]
     fn timeline_frame_and_scrub_math() {
