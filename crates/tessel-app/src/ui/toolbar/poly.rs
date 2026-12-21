@@ -10,7 +10,7 @@ use crate::ui::icons::{self, IconItem, ToolbarAction};
 use crate::ui::theme::tokens;
 use crate::ui::viewport::{PolyInteractiveTool, ViewportInteractionTool};
 
-pub(super) fn show_lowpoly_toolbar(
+pub(super) fn show_poly_toolbar(
     ui: &mut egui::Ui,
     scene: &mut SceneState,
     history: &mut HistoryStack,
@@ -275,7 +275,7 @@ pub(super) fn show_lowpoly_toolbar(
             set_primitive_toolbar_options(ui.ctx(), prim_opts);
         }
     }
-    if icons::text_icon_button(ui, "Terrain", "Create Low-Poly Terrain (v4.1)", false) {
+    if icons::text_icon_button(ui, "Terrain", "Create Poly Terrain (tier-aware)", false) {
         fire_toolbar_action(
             ui.ctx(),
             ToolbarAction::CreateTerrain,

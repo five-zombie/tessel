@@ -9,8 +9,8 @@ use super::AsyncJobSlot;
 
 mod actions;
 mod character;
-mod lowpoly;
 mod pixel_voxel;
+mod poly;
 
 #[cfg(test)]
 mod tests;
@@ -278,7 +278,7 @@ pub fn show_toolbar(
                             );
                         }
                         AppMode::LowPoly => {
-                            lowpoly::show_lowpoly_toolbar(
+                            poly::show_poly_toolbar(
                                 ui,
                                 scene,
                                 history,
