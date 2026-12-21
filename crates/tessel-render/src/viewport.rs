@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Cursor;
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -1146,6 +1147,17 @@ impl ViewportRenderer {
     /// Number of editor-only 3D reference image plane draw calls executed (`E7`).
     pub fn reference_plane_draw_count(&self) -> u64 {
         self.reference_plane_pass.draw_call_count()
+    }
+
+    /// Configures the sandbox root directory for resolving and loading 3D reference image planes.
+    ///
+    /// Passing `None` fails closed and refuses to open any reference image files from disk.
+    pub fn set_reference_plane_root(&mut self, root: Option<PathBuf>) {
+        let prev_gen = self.reference_plane_pass.generation();
+        self.reference_plane_pass.set_reference_plane_root(root);
+        if self.reference_plane_pass.generation() != prev_gen {
+            self.last_rendered_frame_key.set(None);
+        }
     }
 
     /// Number of HDR Sky/Environment Cubemap Reflection Probe bakes executed (`C2d`).

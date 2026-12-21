@@ -8,7 +8,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use bytemuck::{Pod, Zeroable};
@@ -34,6 +34,10 @@ pub const MAX_REF_PLANES: usize = 16;
 pub enum RefPlaneLoadError {
     #[error("invalid reference image path: {0}")]
     InvalidPath(&'static str),
+    #[error("reference image sandbox root is not configured")]
+    SandboxRootUnset,
+    #[error("reference image path escapes sandbox root")]
+    SandboxEscape,
     #[error("reference image path must not be a symlink")]
     SymlinkRejected,
     #[error("reference image path is not a regular file")]
@@ -120,21 +124,185 @@ pub fn build_reference_plane_quad(
     Some([bl, br, tr, bl, tr, tl])
 }
 
-/// Safely loads and decodes a reference image file (PNG/JPEG/WebP/TGA/TIFF/EXR) into RGBA8 pixels.
-///
-/// Rejects empty/NUL paths, symlinks, non-regular files, files larger than `MAX_REF_PLANE_BYTES`,
-/// and images whose dimensions exceed `MAX_REF_PLANE_DIM × MAX_REF_PLANE_DIM`.
-pub fn load_reference_image_rgba(path: &Path) -> Result<DecodedReferenceImage, RefPlaneLoadError> {
-    if path.as_os_str().is_empty()
-        || path.to_str().is_some_and(|s| s.trim().is_empty())
-        || path.as_os_str().as_encoded_bytes().contains(&0)
+fn has_windows_drive_prefix(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+#[cfg(unix)]
+const fn unix_o_nofollow() -> i32 {
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "arm", target_arch = "aarch64")
+    ))]
     {
+        0o100_000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "powerpc", target_arch = "powerpc64")
+    ))]
+    {
+        0o200_000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    {
+        0o400_000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+}
+
+fn resolve_and_validate_reference_path(
+    raw: &str,
+    sandbox_root: &Path,
+) -> Result<PathBuf, RefPlaneLoadError> {
+    if raw.is_empty() || raw.trim().is_empty() || raw.contains('\0') {
         return Err(RefPlaneLoadError::InvalidPath(
             "path must be non-empty and must not contain NUL bytes",
         ));
     }
+    if raw != raw.trim() {
+        return Err(RefPlaneLoadError::InvalidPath(
+            "path must not have leading or trailing whitespace",
+        ));
+    }
+    if raw.starts_with('/') || raw.starts_with('\\') {
+        return Err(RefPlaneLoadError::InvalidPath(
+            "absolute reference image paths are not allowed",
+        ));
+    }
+    if has_windows_drive_prefix(raw) {
+        return Err(RefPlaneLoadError::InvalidPath(
+            "drive-prefixed reference image paths are not allowed",
+        ));
+    }
+    if raw.ends_with('/') || raw.ends_with('\\') {
+        return Err(RefPlaneLoadError::InvalidPath(
+            "reference image path must refer to a file",
+        ));
+    }
 
-    let pre_meta = std::fs::symlink_metadata(path)?;
+    let mut rel_path = PathBuf::new();
+    for seg in raw.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(RefPlaneLoadError::InvalidPath(
+                "parent directory traversal ('..') is not allowed",
+            ));
+        }
+        if has_windows_drive_prefix(seg) {
+            return Err(RefPlaneLoadError::InvalidPath(
+                "drive-prefixed reference image paths are not allowed",
+            ));
+        }
+        rel_path.push(seg);
+    }
+
+    if rel_path.as_os_str().is_empty() {
+        return Err(RefPlaneLoadError::InvalidPath(
+            "path must reference a file inside the sandbox root",
+        ));
+    }
+
+    let canon_root = std::fs::canonicalize(sandbox_root)?;
+    if !canon_root.is_dir() {
+        return Err(RefPlaneLoadError::InvalidPath(
+            "sandbox root must be an existing directory",
+        ));
+    }
+
+    // Verify every ancestor component and the leaf between `canon_root` and target is not a symlink.
+    let mut cursor = canon_root.clone();
+    let mut leaf_is_file = false;
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(seg) => {
+                cursor.push(seg);
+                let meta = std::fs::symlink_metadata(&cursor)?;
+                if meta.file_type().is_symlink() {
+                    return Err(RefPlaneLoadError::SymlinkRejected);
+                }
+                leaf_is_file = meta.is_file();
+            }
+            _ => {
+                return Err(RefPlaneLoadError::InvalidPath(
+                    "path contains disallowed component",
+                ));
+            }
+        }
+    }
+
+    if !leaf_is_file {
+        return Err(RefPlaneLoadError::NotRegularFile);
+    }
+
+    let canon_file = std::fs::canonicalize(&cursor)?;
+    if !canon_file.starts_with(&canon_root) {
+        return Err(RefPlaneLoadError::SandboxEscape);
+    }
+    let canon_meta = std::fs::symlink_metadata(&canon_file)?;
+    if canon_meta.file_type().is_symlink() {
+        return Err(RefPlaneLoadError::SymlinkRejected);
+    }
+    if !canon_meta.is_file() {
+        return Err(RefPlaneLoadError::NotRegularFile);
+    }
+
+    Ok(canon_file)
+}
+
+/// Safely loads and decodes a reference image file (PNG/JPEG/WebP/TGA/TIFF/EXR) into RGBA8 pixels.
+///
+/// Enforces strict sandbox containment within `sandbox_root` (failing closed when `None`),
+/// rejecting empty/NUL/absolute/traversal/drive-prefixed paths, leaf or ancestor symlinks,
+/// non-regular files, files larger than `MAX_REF_PLANE_BYTES`, and images whose dimensions
+/// exceed `MAX_REF_PLANE_DIM × MAX_REF_PLANE_DIM`.
+pub fn load_reference_image_rgba(
+    path: &Path,
+    sandbox_root: Option<&Path>,
+) -> Result<DecodedReferenceImage, RefPlaneLoadError> {
+    let Some(root) = sandbox_root else {
+        return Err(RefPlaneLoadError::SandboxRootUnset);
+    };
+    let Some(raw) = path.to_str() else {
+        return Err(RefPlaneLoadError::InvalidPath("path must be valid UTF-8"));
+    };
+    let resolved = resolve_and_validate_reference_path(raw, root)?;
+
+    let pre_meta = std::fs::symlink_metadata(&resolved)?;
     if pre_meta.file_type().is_symlink() {
         return Err(RefPlaneLoadError::SymlinkRejected);
     }
@@ -154,7 +322,17 @@ pub fn load_reference_image_rgba(path: &Path) -> Result<DecodedReferenceImage, R
         });
     }
 
-    let file = std::fs::File::open(path)?;
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(unix_o_nofollow())
+            .open(&resolved)?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(&resolved)?;
+
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(RefPlaneLoadError::NotRegularFile);
@@ -184,7 +362,7 @@ pub fn load_reference_image_rgba(path: &Path) -> Result<DecodedReferenceImage, R
 
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
     if reader.format().is_none() {
-        if let Ok(fmt) = image::ImageFormat::from_path(path) {
+        if let Ok(fmt) = image::ImageFormat::from_path(&resolved) {
             reader.set_format(fmt);
         }
     }
@@ -226,15 +404,15 @@ pub fn load_reference_image_rgba(path: &Path) -> Result<DecodedReferenceImage, R
 struct FileProbeStamp {
     len: u64,
     modified_ns: u128,
-    is_symlink: bool,
-    is_file: bool,
 }
 
-fn probe_file_stamp(raw_path: &str) -> Option<FileProbeStamp> {
-    if raw_path.trim().is_empty() || raw_path.contains('\0') {
+fn probe_file_stamp(raw_path: &str, sandbox_root: Option<&Path>) -> Option<FileProbeStamp> {
+    let root = sandbox_root?;
+    let resolved = resolve_and_validate_reference_path(raw_path, root).ok()?;
+    let meta = std::fs::symlink_metadata(&resolved).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return None;
     }
-    let meta = std::fs::symlink_metadata(raw_path).ok()?;
     let modified_ns = meta
         .modified()
         .ok()
@@ -243,8 +421,6 @@ fn probe_file_stamp(raw_path: &str) -> Option<FileProbeStamp> {
     Some(FileProbeStamp {
         len: meta.len(),
         modified_ns,
-        is_symlink: meta.file_type().is_symlink(),
-        is_file: meta.is_file(),
     })
 }
 
@@ -420,6 +596,7 @@ pub struct ReferencePlanePass {
     camera_bg: wgpu::BindGroup,
     tex_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    sandbox_root: Option<PathBuf>,
     cache: HashMap<String, CachedRefTexture>,
     vertex_buffer: Option<wgpu::Buffer>,
     vertex_capacity: usize,
@@ -535,6 +712,7 @@ impl ReferencePlanePass {
             camera_bg,
             tex_bgl,
             sampler,
+            sandbox_root: None,
             cache: HashMap::new(),
             vertex_buffer: None,
             vertex_capacity: 0,
@@ -542,6 +720,39 @@ impl ReferencePlanePass {
             prepared_draws: Vec::new(),
             generation: 0,
             draw_call_count: Cell::new(0),
+        }
+    }
+
+    /// Sets the sandbox root directory for resolving and loading reference image planes.
+    ///
+    /// Canonicalizes `root` safely (failing closed to `None` if it cannot be canonicalized or is
+    /// not an existing directory) and invalidates cached textures and prepared draws whenever the
+    /// effective root changes.
+    pub fn set_reference_plane_root(&mut self, root: Option<PathBuf>) {
+        let next_root = root.and_then(|dir| match std::fs::canonicalize(&dir) {
+            Ok(canon) if canon.is_dir() => Some(canon),
+            Ok(canon) => {
+                tracing::warn!(
+                    path = %canon.display(),
+                    "Reference plane sandbox root is not a directory; failing closed"
+                );
+                None
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %dir.display(),
+                    error = %err,
+                    "Failed to canonicalize reference plane sandbox root; failing closed"
+                );
+                None
+            }
+        });
+        if self.sandbox_root != next_root {
+            self.sandbox_root = next_root;
+            self.cache.clear();
+            self.prepared_draws.clear();
+            self.prepared_vertices.clear();
+            self.generation = self.generation.saturating_add(1);
         }
     }
 
@@ -618,7 +829,7 @@ impl ReferencePlanePass {
             accepted += 1;
             active_paths.insert(plane.path.clone());
 
-            let stamp = probe_file_stamp(&plane.path);
+            let stamp = probe_file_stamp(&plane.path, self.sandbox_root.as_deref());
             let cache_hit = self
                 .cache
                 .get(&plane.path)
@@ -629,7 +840,10 @@ impl ReferencePlanePass {
                     .cache
                     .get(&plane.path)
                     .is_some_and(CachedRefTexture::is_loaded);
-                match load_reference_image_rgba(Path::new(&plane.path)) {
+                match load_reference_image_rgba(
+                    Path::new(&plane.path),
+                    self.sandbox_root.as_deref(),
+                ) {
                     Ok(decoded) => {
                         let (texture, bind_group) = upload_reference_texture(
                             device,
@@ -761,7 +975,6 @@ impl ReferencePlanePass {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct TempDirGuard {
@@ -880,35 +1093,38 @@ mod tests {
     #[test]
     fn load_reference_image_rejects_invalid_paths_corrupt_files_and_oversize_inputs() {
         let dir = TempDirGuard::new("security");
+        let root = Some(dir.path.as_path());
 
-        // 1. Empty, whitespace-only, and NUL-containing paths are rejected.
-        for bad in ["", "   \t ", "ref\0evil.png"] {
-            let err = load_reference_image_rgba(Path::new(bad)).unwrap_err();
+        // 1. Empty, whitespace-only, leading/trailing whitespace, and NUL-containing paths are rejected.
+        for bad in ["", "   \t ", " valid.png", "valid.png ", "ref\0evil.png"] {
+            let err = load_reference_image_rgba(Path::new(bad), root).unwrap_err();
             assert!(
                 matches!(err, RefPlaneLoadError::InvalidPath(_)),
                 "expected InvalidPath for {bad:?}, got {err:?}"
             );
         }
 
-        // 2. Non-existent path and directory path are rejected.
+        // 2. Non-existent path and directory path inside sandbox are rejected.
         assert!(matches!(
-            load_reference_image_rgba(&dir.path.join("missing.png")),
+            load_reference_image_rgba(Path::new("missing.png"), root),
             Err(RefPlaneLoadError::Io(_))
         ));
+        let sub_dir = dir.path.join("subdir");
+        std::fs::create_dir_all(&sub_dir).unwrap();
         assert!(matches!(
-            load_reference_image_rgba(&dir.path),
+            load_reference_image_rgba(Path::new("subdir"), root),
             Err(RefPlaneLoadError::NotRegularFile)
         ));
 
         // 3. Empty file and corrupt non-image file are rejected cleanly without panic.
         let empty_path = dir.path.join("empty.png");
         std::fs::write(&empty_path, b"").unwrap();
-        assert!(load_reference_image_rgba(&empty_path).is_err());
+        assert!(load_reference_image_rgba(Path::new("empty.png"), root).is_err());
 
         let corrupt_path = dir.path.join("corrupt.png");
         std::fs::write(&corrupt_path, b"not-a-valid-image-payload").unwrap();
         assert!(matches!(
-            load_reference_image_rgba(&corrupt_path),
+            load_reference_image_rgba(Path::new("corrupt.png"), root),
             Err(RefPlaneLoadError::Decode(_))
         ));
 
@@ -918,14 +1134,14 @@ mod tests {
         huge_file.set_len(MAX_REF_PLANE_BYTES + 1).unwrap();
         drop(huge_file);
         assert!(matches!(
-            load_reference_image_rgba(&huge_path),
+            load_reference_image_rgba(Path::new("oversize_bytes.png"), root),
             Err(RefPlaneLoadError::FileTooLarge { .. })
         ));
 
         // 5. Image with dimension > MAX_REF_PLANE_DIM (4097x1) is rejected by reader limits.
         let wide_path = dir.path.join("oversize_dim.png");
         write_test_png(&wide_path, MAX_REF_PLANE_DIM + 1, 1, [200, 100, 50, 255]);
-        let wide_err = load_reference_image_rgba(&wide_path).unwrap_err();
+        let wide_err = load_reference_image_rgba(Path::new("oversize_dim.png"), root).unwrap_err();
         assert!(
             matches!(
                 wide_err,
@@ -934,43 +1150,156 @@ mod tests {
             "expected dimension/limit error for 4097x1 PNG, got {wide_err:?}"
         );
 
-        // 6. Valid regular PNG decodes cleanly to exact RGBA bytes.
+        // 6. Valid regular PNG decodes cleanly to exact RGBA bytes (including nested relative path).
         let valid_path = dir.path.join("valid.png");
         write_test_png(&valid_path, 2, 2, [12, 34, 56, 200]);
-        let decoded = load_reference_image_rgba(&valid_path).unwrap();
+        let decoded = load_reference_image_rgba(Path::new("valid.png"), root).unwrap();
         assert_eq!((decoded.width, decoded.height), (2, 2));
         assert_eq!(decoded.rgba.len(), 2 * 2 * 4);
         assert_eq!(&decoded.rgba[0..4], &[12, 34, 56, 200]);
 
-        // 7. Probe stamp tracks missing vs present files and file-size updates.
-        assert!(probe_file_stamp("").is_none());
-        assert!(probe_file_stamp("bad\0path").is_none());
-        let valid_str = valid_path.to_str().unwrap();
-        let stamp_a = probe_file_stamp(valid_str).expect("existing regular file must yield stamp");
-        assert!(stamp_a.is_file && !stamp_a.is_symlink);
+        let nested_path = sub_dir.join("nested.png");
+        write_test_png(&nested_path, 2, 2, [45, 67, 89, 255]);
+        let nested_decoded =
+            load_reference_image_rgba(Path::new("subdir/nested.png"), root).unwrap();
+        assert_eq!(&nested_decoded.rgba[0..4], &[45, 67, 89, 255]);
+
+        // 7. Probe stamp is sandbox-aware and tracks missing vs present files and file-size updates.
+        assert!(probe_file_stamp("valid.png", None).is_none());
+        assert!(probe_file_stamp("", root).is_none());
+        assert!(probe_file_stamp("bad\0path", root).is_none());
+        assert!(probe_file_stamp("/etc/passwd", root).is_none());
+        assert!(probe_file_stamp("../escape.png", root).is_none());
+        let stamp_a =
+            probe_file_stamp("valid.png", root).expect("existing regular file must yield stamp");
         write_test_png(&valid_path, 4, 4, [90, 80, 70, 255]);
-        let stamp_b = probe_file_stamp(valid_str).expect("updated file must yield stamp");
+        let stamp_b = probe_file_stamp("valid.png", root).expect("updated file must yield stamp");
         assert_ne!(stamp_a.len, stamp_b.len);
+    }
+
+    #[test]
+    fn load_reference_image_enforces_sandbox_containment_and_fails_closed() {
+        let sandbox = TempDirGuard::new("sandbox");
+        let outside = TempDirGuard::new("outside");
+        let inside_path = sandbox.path.join("inside.png");
+        let outside_path = outside.path.join("escape.png");
+        write_test_png(&inside_path, 2, 2, [10, 20, 30, 255]);
+        write_test_png(&outside_path, 2, 2, [99, 88, 77, 255]);
+
+        // 1. `sandbox_root = None` fails closed and never opens disk files.
+        assert!(matches!(
+            load_reference_image_rgba(Path::new("inside.png"), None),
+            Err(RefPlaneLoadError::SandboxRootUnset)
+        ));
+        assert!(matches!(
+            load_reference_image_rgba(&inside_path, None),
+            Err(RefPlaneLoadError::SandboxRootUnset)
+        ));
+        assert!(probe_file_stamp("inside.png", None).is_none());
+
+        let root = Some(sandbox.path.as_path());
+
+        // 2. Absolute paths (`/etc/passwd` and even absolute paths inside sandbox) are rejected.
+        for abs in [
+            "/etc/passwd",
+            inside_path.to_str().unwrap(),
+            outside_path.to_str().unwrap(),
+        ] {
+            let err = load_reference_image_rgba(Path::new(abs), root).unwrap_err();
+            assert!(
+                matches!(err, RefPlaneLoadError::InvalidPath(_)),
+                "expected InvalidPath for absolute path {abs:?}, got {err:?}"
+            );
+            assert!(probe_file_stamp(abs, root).is_none());
+        }
+
+        // 3. Parent directory traversal (`..`) with forward or backslashes is rejected.
+        for traversal in [
+            "../escape.png",
+            "sub/../../escape.png",
+            r"..\escape.png",
+            r"sub\..\..\escape.png",
+        ] {
+            let err = load_reference_image_rgba(Path::new(traversal), root).unwrap_err();
+            assert!(
+                matches!(err, RefPlaneLoadError::InvalidPath(_)),
+                "expected InvalidPath for traversal {traversal:?}, got {err:?}"
+            );
+            assert!(probe_file_stamp(traversal, root).is_none());
+        }
+
+        // 4. Windows drive prefixes and UNC paths are rejected on all platforms.
+        for win_path in [
+            r"C:\secret.png",
+            "c:/secret.png",
+            "D:secret.png",
+            r"\\server\share\secret.png",
+        ] {
+            let err = load_reference_image_rgba(Path::new(win_path), root).unwrap_err();
+            assert!(
+                matches!(err, RefPlaneLoadError::InvalidPath(_)),
+                "expected InvalidPath for Windows prefix path {win_path:?}, got {err:?}"
+            );
+            assert!(probe_file_stamp(win_path, root).is_none());
+        }
+
+        // 5. Valid relative path inside sandbox succeeds.
+        assert!(load_reference_image_rgba(Path::new("inside.png"), root).is_ok());
     }
 
     #[cfg(unix)]
     #[test]
     fn load_reference_image_rejects_symlinks() {
         let dir = TempDirGuard::new("symlink");
+        let root = Some(dir.path.as_path());
         let target_path = dir.path.join("real.png");
         write_test_png(&target_path, 2, 2, [255, 0, 128, 255]);
 
         let link_path = dir.path.join("link.png");
         std::os::unix::fs::symlink(&target_path, &link_path).unwrap();
 
-        assert!(load_reference_image_rgba(&target_path).is_ok());
-        let err = load_reference_image_rgba(&link_path).unwrap_err();
+        assert!(load_reference_image_rgba(Path::new("real.png"), root).is_ok());
+        let err = load_reference_image_rgba(Path::new("link.png"), root).unwrap_err();
         assert!(
             matches!(err, RefPlaneLoadError::SymlinkRejected),
             "expected SymlinkRejected for symlink target, got {err:?}"
         );
+        assert!(probe_file_stamp("link.png", root).is_none());
+    }
 
-        let link_stamp = probe_file_stamp(link_path.to_str().unwrap()).unwrap();
-        assert!(link_stamp.is_symlink);
+    #[cfg(unix)]
+    #[test]
+    fn load_reference_image_rejects_symlinked_ancestor_directory() {
+        let sandbox = TempDirGuard::new("ancestor_sandbox");
+        let outside = TempDirGuard::new("ancestor_outside");
+        let secret_path = outside.path.join("secret.png");
+        write_test_png(&secret_path, 2, 2, [255, 128, 0, 255]);
+
+        // Direct symlinked ancestor directory inside sandbox pointing outside sandbox.
+        let linked_dir = sandbox.path.join("linked_dir");
+        std::os::unix::fs::symlink(&outside.path, &linked_dir).unwrap();
+
+        let root = Some(sandbox.path.as_path());
+        let err = load_reference_image_rgba(Path::new("linked_dir/secret.png"), root).unwrap_err();
+        assert!(
+            matches!(err, RefPlaneLoadError::SymlinkRejected),
+            "expected SymlinkRejected for symlinked ancestor directory, got {err:?}"
+        );
+        assert!(probe_file_stamp("linked_dir/secret.png", root).is_none());
+
+        // Deeper nested symlinked ancestor directory pointing outside sandbox.
+        let real_parent = sandbox.path.join("nested");
+        std::fs::create_dir_all(&real_parent).unwrap();
+        let nested_link = real_parent.join("escape_link");
+        std::os::unix::fs::symlink(&outside.path, &nested_link).unwrap();
+
+        let nested_err =
+            load_reference_image_rgba(Path::new("nested/escape_link/secret.png"), root)
+                .unwrap_err();
+        assert!(
+            matches!(nested_err, RefPlaneLoadError::SymlinkRejected),
+            "expected SymlinkRejected for nested symlinked ancestor directory, got {nested_err:?}"
+        );
+        assert!(probe_file_stamp("nested/escape_link/secret.png", root).is_none());
     }
 }
