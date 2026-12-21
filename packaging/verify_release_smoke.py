@@ -286,7 +286,7 @@ def main() -> int:
                             {"name": "scene_clear", "arguments": {}},
                             {
                                 "name": "mesh_create_primitive",
-                                "arguments": {"name": "SmokeCube", "primitive": "cube", "size": 1.0},
+                                "arguments": {"name": "SmokeCube", "kind": "cube", "size": 1.0},
                             },
                             {
                                 "name": "character_apply_biped_rig",
@@ -321,7 +321,7 @@ def main() -> int:
         script_path = tmp_path / "ops.json"
         script_path.write_text(
             json.dumps(
-                [{"tool": "mesh_create_primitive", "args": {"name": "Box", "primitive": "cube", "size": 1.0}}]
+                [{"tool": "mesh_create_primitive", "args": {"name": "Box", "kind": "cube", "size": 1.0}}]
             ),
             encoding="utf-8",
         )
