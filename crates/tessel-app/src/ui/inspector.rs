@@ -43,7 +43,49 @@ pub struct DirectAiUiState {
     pub last_opened_path: Option<std::path::PathBuf>,
 }
 
+fn project_tool_io_kind(name: &str, arguments: &serde_json::Value) -> Option<&'static str> {
+    match name {
+        "project_save" => Some("save"),
+        "project_open" => Some("open"),
+        "project" => {
+            let action = arguments
+                .get("action")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    arguments
+                        .get("args")
+                        .and_then(|a| a.get("action"))
+                        .and_then(|v| v.as_str())
+                })?
+                .trim()
+                .to_ascii_lowercase();
+            match action.as_str() {
+                "save" => Some("save"),
+                "open" => Some("open"),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 impl DirectAiUiState {
+    fn record_project_tool_paths(&mut self, call: &PlannedToolCall, val: &serde_json::Value) {
+        match project_tool_io_kind(&call.name, &call.arguments) {
+            Some("save") => {
+                if let Some(p) = val.get("output_path").and_then(|v| v.as_str()) {
+                    self.last_saved_path = Some(std::path::PathBuf::from(p));
+                }
+            }
+            Some("open") => {
+                if let Some(p) = val.get("path").and_then(|v| v.as_str()) {
+                    self.last_opened_path = Some(std::path::PathBuf::from(p));
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Cancels any in-flight or pending confirmation Direct AI task bound to `closed_tab_id` (`F-06`).
     pub fn cancel_if_bound_to_tab(&mut self, closed_tab_id: crate::tabs::TabId) {
         if self.origin_tab_id == Some(closed_tab_id) {
@@ -106,15 +148,7 @@ impl DirectAiUiState {
                         allowed_export_dir,
                     ) {
                         Ok(val) => {
-                            if call.name == "project_save" {
-                                if let Some(p) = val.get("output_path").and_then(|v| v.as_str()) {
-                                    self.last_saved_path = Some(std::path::PathBuf::from(p));
-                                }
-                            } else if call.name == "project_open" {
-                                if let Some(p) = val.get("path").and_then(|v| v.as_str()) {
-                                    self.last_opened_path = Some(std::path::PathBuf::from(p));
-                                }
-                            }
+                            self.record_project_tool_paths(call, &val);
                             summary_lines.push(format!("[OK] {}", call.name));
                         }
                         Err(err) => summary_lines.push(format!("[ERR] {}: {err}", call.name)),
@@ -161,15 +195,7 @@ impl DirectAiUiState {
                 allowed_export_dir,
             ) {
                 Ok(val) => {
-                    if call.name == "project_save" {
-                        if let Some(p) = val.get("output_path").and_then(|v| v.as_str()) {
-                            self.last_saved_path = Some(std::path::PathBuf::from(p));
-                        }
-                    } else if call.name == "project_open" {
-                        if let Some(p) = val.get("path").and_then(|v| v.as_str()) {
-                            self.last_opened_path = Some(std::path::PathBuf::from(p));
-                        }
-                    }
+                    self.record_project_tool_paths(call, &val);
                     lines.push(format!("[APPROVED OK] {}", call.name));
                 }
                 Err(err) => lines.push(format!("[APPROVED ERR] {}: {err}", call.name)),
@@ -1810,7 +1836,8 @@ fn show_character_rig_section(
                         }
                     });
                     ui.add_space(4.0);
-                    let hide_src_id = egui::Id::new(("dp4_split_voxel_hide_src", selected_id));
+                    let hide_src_id =
+                        egui::Id::new(("dp4_split_voxel_hide_src", scene.scene_uid(), selected_id));
                     let mut hide_source = ui
                         .ctx()
                         .data(|d| d.get_temp::<bool>(hide_src_id))
@@ -5518,8 +5545,7 @@ fn show_scene_budget_section(ui: &mut egui::Ui, scene: &SceneState) {
         }
         return;
     }
-    let active_tier = scene.active_type_file();
-    let max_triangles = active_tier.preflight_default_max_triangles();
+    let max_triangles = scene.active_preflight_max_triangles();
     let report = tessel_core::preflight_check_scene(scene, max_triangles);
     let b = &report.budget;
     ui.label(
@@ -7260,7 +7286,7 @@ fn show_reference_planes_section(
             {
                 let mut dialog = rfd::FileDialog::new().add_filter(
                     "Images",
-                    &["png", "jpg", "jpeg", "webp", "tga", "tiff", "exr"],
+                    &["png", "jpg", "jpeg", "webp", "tga", "tif", "tiff", "exr"],
                 );
                 if let Some(root_dir) = active_root.as_deref() {
                     if root_dir.is_dir() {
@@ -7837,7 +7863,7 @@ fn show_voxel_volume_section(
     );
     ui.add_space(3.0);
 
-    let state_id = egui::Id::new("tessel_dp3_voxel_ops_ui");
+    let state_id = egui::Id::new(("tessel_dp3_voxel_ops_ui", scene.scene_uid(), node_id));
     let mut ops_ui = ui
         .ctx()
         .data(|d| d.get_temp::<VoxelVolumeOpsUiState>(state_id))
@@ -11923,5 +11949,77 @@ mod tests {
         assert!(tick_voxel_flipbook_preview(&mut scene, node_id, 0.12).is_some());
         assert_eq!(scene.voxel_flipbooks[&node_id].active_frame, 0);
         assert!(scene.revision > rev_before);
+    }
+
+    #[test]
+    fn direct_ai_records_project_save_and_open_for_legacy_and_grouped_tools() {
+        let mut st = DirectAiUiState::default();
+
+        // Legacy names
+        st.record_project_tool_paths(
+            &PlannedToolCall {
+                name: "project_save".into(),
+                arguments: serde_json::json!({}),
+            },
+            &serde_json::json!({ "output_path": "/tmp/legacy_save.tessel" }),
+        );
+        assert_eq!(
+            st.last_saved_path.as_deref(),
+            Some(std::path::Path::new("/tmp/legacy_save.tessel"))
+        );
+        st.record_project_tool_paths(
+            &PlannedToolCall {
+                name: "project_open".into(),
+                arguments: serde_json::json!({}),
+            },
+            &serde_json::json!({ "path": "/tmp/legacy_open.tessel" }),
+        );
+        assert_eq!(
+            st.last_opened_path.as_deref(),
+            Some(std::path::Path::new("/tmp/legacy_open.tessel"))
+        );
+
+        // Grouped `project` with top-level `action`
+        st.record_project_tool_paths(
+            &PlannedToolCall {
+                name: "project".into(),
+                arguments: serde_json::json!({ "action": "save" }),
+            },
+            &serde_json::json!({ "output_path": "/tmp/grouped_save.tessel" }),
+        );
+        assert_eq!(
+            st.last_saved_path.as_deref(),
+            Some(std::path::Path::new("/tmp/grouped_save.tessel"))
+        );
+
+        // Grouped `project` with nested `args.action`
+        st.record_project_tool_paths(
+            &PlannedToolCall {
+                name: "project".into(),
+                arguments: serde_json::json!({ "args": { "action": "open" } }),
+            },
+            &serde_json::json!({ "path": "/tmp/grouped_open.tessel" }),
+        );
+        assert_eq!(
+            st.last_opened_path.as_deref(),
+            Some(std::path::Path::new("/tmp/grouped_open.tessel"))
+        );
+
+        // Non-save/open action must not overwrite recorded paths
+        st.record_project_tool_paths(
+            &PlannedToolCall {
+                name: "project".into(),
+                arguments: serde_json::json!({ "action": "new" }),
+            },
+            &serde_json::json!({ "output_path": "/tmp/ignored.tessel", "path": "/tmp/ignored.tessel" }),
+        );
+        assert_eq!(
+            st.last_saved_path.as_deref(),
+            Some(std::path::Path::new("/tmp/grouped_save.tessel"))
+        );
+        assert_eq!(
+            st.last_opened_path.as_deref(),
+            Some(std::path::Path::new("/tmp/grouped_open.tessel"))
+        );
     }
 }

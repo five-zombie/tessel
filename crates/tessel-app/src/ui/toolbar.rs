@@ -369,7 +369,7 @@ pub fn show_toolbar(
                                             .pixel_selection
                                             .map(|r| tessel_core::PixelCoord::new(r.x, r.y))
                                             .unwrap_or(tessel_core::PixelCoord::new(0, 0));
-                                        super::exec_history(
+                                        if super::exec_history_ok(
                                             ui.ctx(),
                                             history,
                                             scene,
@@ -382,17 +382,18 @@ pub fn show_toolbar(
                                                 height: clip.height,
                                                 pixels: clip.pixels,
                                             },
-                                        );
-                                        if let Some(c) = scene.pixel_canvases.get(&nid) {
-                                            scene.set_pixel_selection(
-                                                tessel_core::PixelRect::new(
-                                                    dest.x,
-                                                    dest.y,
-                                                    clip.width,
-                                                    clip.height,
-                                                )
-                                                .clamp_to(c.width, c.height),
-                                            );
+                                        ) {
+                                            if let Some(c) = scene.pixel_canvases.get(&nid) {
+                                                scene.set_pixel_selection(
+                                                    tessel_core::PixelRect::new(
+                                                        dest.x,
+                                                        dest.y,
+                                                        clip.width,
+                                                        clip.height,
+                                                    )
+                                                    .clamp_to(c.width, c.height),
+                                                );
+                                            }
                                         }
                                     }
                                 }

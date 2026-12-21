@@ -686,7 +686,7 @@ fn parse_camera_snap_from(args: &serde_json::Value) -> Result<&'static str, tess
         None | Some(serde_json::Value::Null) => Ok("scene"),
         Some(serde_json::Value::String(raw)) => {
             if raw.chars().any(|c| {
-                c.is_control()
+                (c.is_control() && c != '\t')
                     || matches!(
                         c,
                         '\u{00A0}' | '\u{FEFF}' | '\u{200B}' | '\u{200C}' | '\u{200D}'
@@ -696,7 +696,7 @@ fn parse_camera_snap_from(args: &serde_json::Value) -> Result<&'static str, tess
                     "'from' must be 'scene' or 'viewport'".into(),
                 ));
             }
-            match raw.trim_matches(' ').to_ascii_lowercase().as_str() {
+            match raw.trim_matches([' ', '\t']).to_ascii_lowercase().as_str() {
                 "scene" => Ok("scene"),
                 "viewport" => Ok("viewport"),
                 _ => Err(AiError::InvalidArguments(
@@ -2994,7 +2994,17 @@ impl GpuState {
             {
                 let tab = studio.tabs.active_mut();
                 if studio.settings.ui_visibility.animation_timeline {
-                    ui::timeline::show_timeline(ctx, &mut tab.scene, &mut tab.history);
+                    let live_cam = if tab.render_preview {
+                        &tab.showcase_camera
+                    } else {
+                        &tab.camera_3d
+                    };
+                    ui::timeline::show_timeline_with_camera(
+                        ctx,
+                        &mut tab.scene,
+                        &mut tab.history,
+                        Some(live_cam),
+                    );
                 }
                 if studio.settings.ui_visibility.left_toolbar {
                     let prev_compact = studio.settings.ui_visibility.left_toolbar_compact;
@@ -7367,6 +7377,23 @@ mod tests {
         assert_eq!(res_null["from"], "scene");
         assert_eq!(res_null["target_camera"], "viewport");
 
+        // 3b. Spaces and tabs are trimmed/accepted to match `normalize_strict_enum_str` (`DP-19`).
+        for (raw, expected_from) in [
+            ("\t scene \t", "scene"),
+            ("viewport\t", "viewport"),
+            ("  SCENE  ", "scene"),
+        ] {
+            let res_ws = handle_camera_tool_call(
+                "camera_snap",
+                &serde_json::json!({ "from": raw }),
+                &scene,
+                &mut viewport_cam,
+                &mut scene_cam,
+            )
+            .unwrap();
+            assert_eq!(res_ws["from"], expected_from);
+        }
+
         // 4. Invalid `from` values are strictly rejected.
         for bad in [
             serde_json::json!({ "from": "other" }),
@@ -7374,7 +7401,7 @@ mod tests {
             serde_json::json!({ "from": 123 }),
             serde_json::json!({ "from": true }),
             serde_json::json!({ "from": "scene\n" }),
-            serde_json::json!({ "from": "scene\t" }),
+            serde_json::json!({ "from": "scene\r" }),
             serde_json::json!({ "from": "\u{00A0}scene" }),
             serde_json::json!({ "from": "viewport\u{200B}" }),
             serde_json::json!({ "from": "\u{FEFF}scene" }),

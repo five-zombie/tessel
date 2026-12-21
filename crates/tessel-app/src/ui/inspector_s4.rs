@@ -1305,11 +1305,13 @@ fn commit_generated_mesh_for_node(
         .get(&node_id)
         .map(|n| n.transform)
         .unwrap_or_default();
+    let source_parent = scene.nodes.get(&node_id).and_then(|n| n.parent);
     let resolved_child = if scene.is_studio_workspace() {
         tessel_core::resolve_studio_child_group_for_node(scene, node_id)
     } else {
         None
     };
+    let in_studio_child_group = resolved_child.is_some();
     let predicted_id = NodeId(scene.next_node_id());
     let base_cmd = Command::ImportLowPolyMesh {
         name,
@@ -1324,21 +1326,28 @@ fn commit_generated_mesh_for_node(
     } else {
         base_cmd
     };
+    let mut cmds = Vec::with_capacity(3);
+    cmds.push(create_cmd);
+    if !in_studio_child_group {
+        if let Some(parent) = source_parent {
+            cmds.push(Command::SetNodeParent {
+                node_id: predicted_id,
+                parent: Some(parent),
+            });
+        }
+    }
     if source_transform != tessel_core::Transform::default() {
-        super::exec_history(
-            ctx,
-            history,
-            scene,
-            Command::Transaction(vec![
-                create_cmd,
-                Command::SetNodeTransform {
-                    node_id: predicted_id,
-                    transform: source_transform,
-                },
-            ]),
-        );
+        cmds.push(Command::SetNodeTransform {
+            node_id: predicted_id,
+            transform: source_transform,
+        });
+    }
+    if cmds.len() == 1 {
+        if let Some(single) = cmds.pop() {
+            super::exec_history(ctx, history, scene, single);
+        }
     } else {
-        super::exec_history(ctx, history, scene, create_cmd);
+        super::exec_history(ctx, history, scene, Command::Transaction(cmds));
     }
 }
 
@@ -1883,7 +1892,7 @@ pub fn show_mesh_deformers_and_pipeline_section(
     });
     let active_preflight_tier = scene.active_type_file();
     if st.preflight_tier != Some(active_preflight_tier) {
-        st.preflight_max_tris = active_preflight_tier.preflight_default_max_triangles();
+        st.preflight_max_tris = scene.active_preflight_max_triangles();
         st.preflight_tier = Some(active_preflight_tier);
     }
     ui.horizontal_wrapped(|ui| {
@@ -2728,6 +2737,7 @@ pub fn show_mesh_deformers_and_pipeline_section(
                     .get(&node_id)
                     .map(|n| n.transform)
                     .unwrap_or_default();
+                let source_parent = scene.nodes.get(&node_id).and_then(|n| n.parent);
                 match tessel_core::math::fracture_mesh_voronoi(
                     &mesh,
                     &tessel_core::math::VoronoiFractureParams {
@@ -2774,6 +2784,12 @@ pub fn show_mesh_deformers_and_pipeline_section(
                                     });
                                 } else {
                                     cmds.push(base_cmd);
+                                    if let Some(parent) = source_parent {
+                                        cmds.push(Command::SetNodeParent {
+                                            node_id: predicted_id,
+                                            parent: Some(parent),
+                                        });
+                                    }
                                 }
                                 if apply_xform {
                                     cmds.push(Command::SetNodeTransform {

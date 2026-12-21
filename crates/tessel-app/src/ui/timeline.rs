@@ -235,7 +235,17 @@ pub fn scrub_x_to_time(x: f32, rect_left: f32, rect_width: f32, duration_secs: f
     frac * duration_secs.max(0.01)
 }
 
+#[cfg(test)]
 pub fn show_timeline(ctx: &egui::Context, scene: &mut SceneState, history: &mut HistoryStack) {
+    show_timeline_with_camera(ctx, scene, history, None);
+}
+
+pub fn show_timeline_with_camera(
+    ctx: &egui::Context,
+    scene: &mut SceneState,
+    history: &mut HistoryStack,
+    live_camera: Option<&tessel_render::OrbitCamera>,
+) {
     // View Renderer enforces a strict 100% read-only lock: hide editing timeline & freeze playback mutations.
     if scene.is_view_renderer_locked() {
         return;
@@ -256,10 +266,10 @@ pub fn show_timeline(ctx: &egui::Context, scene: &mut SceneState, history: &mut 
 
     match scene.active_mode {
         AppMode::Pixel => show_pixel_timeline(ctx, scene, history),
-        AppMode::Character => show_character_timeline(ctx, scene, history),
+        AppMode::Character => show_character_timeline(ctx, scene, history, live_camera),
         AppMode::Voxel => {
             if scene.scene_animation.has_clips() {
-                show_character_timeline(ctx, scene, history);
+                show_character_timeline(ctx, scene, history, live_camera);
             }
         }
         AppMode::LowPoly => {
@@ -269,7 +279,7 @@ pub fn show_timeline(ctx: &egui::Context, scene: &mut SceneState, history: &mut 
                     .as_ref()
                     .is_some_and(|r| r.bones.is_empty() && !r.animations.is_empty())
             {
-                show_character_timeline(ctx, scene, history);
+                show_character_timeline(ctx, scene, history, live_camera);
             }
         }
     }
@@ -2744,6 +2754,7 @@ fn show_character_timeline(
     ctx: &egui::Context,
     scene: &mut SceneState,
     history: &mut HistoryStack,
+    live_camera: Option<&tessel_render::OrbitCamera>,
 ) {
     let frame = Frame::NONE
         .fill(tokens::SURFACE_CONTAINER)
@@ -2817,7 +2828,15 @@ fn show_character_timeline(
     }
 
     if s5.source_tab == TimelineSourceTab::SceneClips {
-        show_standalone_scene_timeline(ctx, scene, history, frame, &mut prefs, &mut s5);
+        show_standalone_scene_timeline(
+            ctx,
+            scene,
+            history,
+            frame,
+            &mut prefs,
+            &mut s5,
+            live_camera,
+        );
         ctx.data_mut(|d| {
             d.insert_temp(prefs_id, prefs);
             d.insert_temp(s5_id, s5);
@@ -2913,9 +2932,17 @@ fn show_standalone_scene_timeline(
     frame: Frame,
     prefs: &mut TimelineViewPrefs,
     s5: &mut TimelineS5State,
+    live_camera: Option<&tessel_render::OrbitCamera>,
 ) {
+    if let Some(cam) = live_camera {
+        s5.scene_cam_target = cam.target.to_array();
+        s5.scene_cam_yaw_deg = cam.yaw.to_degrees();
+        s5.scene_cam_pitch_deg = cam.pitch.to_degrees();
+        s5.scene_cam_distance = cam.distance;
+    }
     let mut pending_cmds: Vec<Command> = Vec::new();
     let mut pending_scrub: Option<(f32, bool, bool, bool)> = None;
+    let mut pending_duration: Option<(f32, bool, bool, bool)> = None;
     let active_idx = scene.scene_animation.active_clip;
     let clip_opt = scene.scene_animation.clips.get(active_idx).cloned();
     let duration = clip_opt
@@ -3001,22 +3028,19 @@ fn show_standalone_scene_timeline(
                         });
                     }
                     let mut dur = clip.duration_secs;
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut dur)
-                                .speed(0.05)
-                                .range(0.05..=600.0)
-                                .suffix("s"),
-                        )
-                        .changed()
-                    {
-                        pending_cmds.push(Command::UpdateSceneClipMeta {
-                            clip_index: active_idx,
-                            name: None,
-                            duration_secs: Some(dur),
-                            looping: None,
-                            stepped_fps: None,
-                        });
+                    let dur_resp = ui.add(
+                        egui::DragValue::new(&mut dur)
+                            .speed(0.05)
+                            .range(0.05..=600.0)
+                            .suffix("s"),
+                    );
+                    if dur_resp.changed() || dur_resp.drag_stopped() {
+                        pending_duration = Some((
+                            dur,
+                            dur_resp.changed(),
+                            dur_resp.dragged(),
+                            dur_resp.drag_stopped(),
+                        ));
                     }
                     let mut looping = clip.looping;
                     if ui.checkbox(&mut looping, "Loop").changed() {
@@ -3389,6 +3413,36 @@ fn show_standalone_scene_timeline(
             }
         });
 
+    if let Some((new_dur, changed, dragged, stopped)) = pending_duration {
+        super::commit_debounced_command(
+            ctx,
+            egui::Id::new(("scene_timeline_duration_debounce", active_idx)),
+            history,
+            scene,
+            changed,
+            dragged,
+            stopped,
+            |s| {
+                s.scene_animation
+                    .clips
+                    .get(active_idx)
+                    .map(|c| Command::UpdateSceneClipMeta {
+                        clip_index: active_idx,
+                        name: None,
+                        duration_secs: Some(c.duration_secs),
+                        looping: None,
+                        stepped_fps: None,
+                    })
+            },
+            Command::UpdateSceneClipMeta {
+                clip_index: active_idx,
+                name: None,
+                duration_secs: Some(new_dur),
+                looping: None,
+                stepped_fps: None,
+            },
+        );
+    }
     if let Some((target_time, changed, dragged, stopped)) = pending_scrub {
         super::commit_debounced_command(
             ctx,
